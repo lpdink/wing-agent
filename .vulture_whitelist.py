@@ -26,6 +26,7 @@ default_agent
 # 会话列表推送能力与跨端排序键由客户端读取。
 session_list_watch
 session_list_token
+event_epoch
 archive_changed
 sort_time
 

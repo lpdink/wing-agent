@@ -68,10 +68,11 @@ pub(crate) const ASK_WITHOUT_QUESTIONS_WARNING: &str =
     "The agent sent an ask without questions; answered as cancelled";
 
 use self::images::Images;
+use self::transport::CursorStore;
 use self::transport::GatewayEndpoint;
 use self::transport::Transport;
 use self::transport::backoff;
-use self::transport::connect_transport;
+use self::transport::connect_transport_with_cursors;
 use crate::tui::TermEvent;
 use crate::tui::WingTerminal;
 use crate::ui::chat_view::ChatView;
@@ -240,6 +241,8 @@ pub struct App {
     palette: ThemePalette,
     /// Whether the gateway connection is active.
     connected: bool,
+    /// Confirmed stream cursors survive transport replacement during reconnect.
+    stream_cursors: CursorStore,
     /// TUI 启动时的工作目录，用于初始化草稿 workspace。
     launch_workspace: Option<String>,
     /// Geometry of the last drawn frame — the contract every input path
@@ -386,6 +389,7 @@ impl App {
             config,
             palette,
             connected: true,
+            stream_cursors: CursorStore::default(),
             launch_workspace,
             // Nothing drawn yet: no band, no composer, no hit testing before
             // anything is on screen (the terminal width falls back to the
@@ -1625,7 +1629,10 @@ pub async fn run_app(
             }, if transport.is_some() && !app.draft_opening() => {
                 match event {
                     Some(e) => {
-                        app.handle_event(e);
+                        app.handle_event(e.clone());
+                        if let Some(transport) = transport.as_ref() {
+                            transport.subscriptions.ack_event(&e);
+                        }
                         // Any gateway event may have mutated chat state;
                         // coalesced by the frame gate.
                         app.chat_dirty = true;
@@ -1658,7 +1665,7 @@ pub async fn run_app(
                 if transport.is_none() {
                     // Phase 1: transport-level reconnect. One WebSocket for
                     // everything that follows, including phase-2 retries.
-                    match connect_transport(&endpoint).await {
+                    match connect_transport_with_cursors(&endpoint, app.stream_cursors.clone()).await {
                         Ok(new_transport) => {
                             transport = Some(new_transport);
                             recovery_pending = true;

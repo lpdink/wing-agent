@@ -29,6 +29,7 @@ from .base import (
     NoticeEvent,
     SessionInfo,
     SessionStatus,
+    StreamCursor,
     WingEvent,
 )
 from .query_response import (
@@ -153,6 +154,7 @@ __all__ = [
     "CommandInfo",
     "SessionInfo",
     "SessionStatus",
+    "StreamCursor",
     "BUSY_STATES",
     "ErrorEvent",
     "NoticeEvent",

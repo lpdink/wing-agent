@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import asyncio
+import uuid
 
 from wing.agent import SessionBusyError
 from wing.agent.event_sink import emit_best_effort
@@ -34,6 +35,7 @@ from wing.event import (
     SessionInitEvent,
     SessionStateChangedEvent,
     SettingsChangedEvent,
+    StreamCursor,
     WingEvent,
 )
 from wing.common.fs import atomic_write_bytes, atomic_write_text
@@ -43,6 +45,7 @@ from wing.context import CacheLedger, empty_report
 from wing.metrics import ensure_usage_rollup as build_usage_rollup
 from wing.metrics import usage_report as build_usage_report
 from wing.event_bus import event_bus, normalize_event_kinds
+from wing.event_stream import EventStreamRegistry
 from wing.config import (
     Config,
     ConfigProblem,
@@ -286,6 +289,8 @@ class WingRuntime:
         on_config_reload: ConfigReloadHook | None = None,
     ) -> None:
         self._on_config_reload = on_config_reload
+        self._event_stream: EventStreamRegistry | None = None
+        self._enqueue_recovery: Any = None
         # 显式安装内置能力（顶层 wing/__init__ 不再有 import 副作用）：
         #   - import wing.tools：装饰器注册内置工具（第一次 tool_registry.resolve
         #     之前必须完成，否则 AgentTemplate.from_config 解析不到任何工具）
@@ -701,6 +706,12 @@ class WingRuntime:
     # 订阅管理
     # ============================================================
 
+    def configure_event_stream(
+        self, stream: EventStreamRegistry, enqueue_recovery: Any
+    ) -> None:
+        self._event_stream = stream
+        self._enqueue_recovery = enqueue_recovery
+
     def subscribe(
         self,
         client_id: str,
@@ -708,6 +719,7 @@ class WingRuntime:
         *,
         replay: bool = True,
         kinds: Collection[str] | None = None,
+        after: object | None = None,
     ) -> None:
         """订阅 session 事件。
 
@@ -727,6 +739,39 @@ class WingRuntime:
         route_kinds = normalize_event_kinds(kinds)
         session = self.sm.ensure_loaded(session_id)
         event_bus.route_attach(client_id, session_id, kinds=route_kinds)
+        if after is not None and self._event_stream is not None:
+            if not isinstance(after, StreamCursor):
+                try:
+                    after = StreamCursor.model_validate(after)
+                except (TypeError, ValueError):
+                    self._push_sync(
+                        client_id, session, replay=True, fallback_reason="invalid"
+                    )
+                    return
+            try:
+                recovery = self._event_stream.recovery(session_id, after)
+            except Exception as error:
+                log.error(f"session event recovery failed: {error}")
+                recovery = None
+            if recovery is not None and recovery.fallback_reason is None:
+                for entry in recovery.events:
+                    if not self._enqueue_recovery(
+                        client_id, entry.payload, entry.of_type
+                    ):
+                        raise RuntimeError("event recovery sender is unavailable")
+                return
+            self._push_sync(
+                client_id,
+                session,
+                replay=True,
+                fallback_reason=(
+                    "internal" if recovery is None else recovery.fallback_reason
+                ),
+            )
+            return
+        if after is not None:
+            self._push_sync(client_id, session, replay=True, fallback_reason="internal")
+            return
         self._push_sync(client_id, session, replay=replay)
 
     def unsubscribe(self, client_id: str, session_id: str) -> None:
@@ -1225,34 +1270,61 @@ class WingRuntime:
             )
         )
 
-    def _push_sync(self, client_id: str, session: Session, *, replay: bool) -> None:
-        """向指定 client 推送初始化事件、上下文统计和可选的会话快照。"""
+    def _push_sync(
+        self,
+        client_id: str,
+        session: Session,
+        *,
+        replay: bool,
+        fallback_reason: str | None = None,
+    ) -> None:
+        """向指定 client 推送一个有序 bootstrap batch。"""
         client_target = EventTarget(scope="client", client_ids=[client_id])
+        baseline = (
+            self._event_stream.current_cursor(session.session_id)
+            if self._event_stream is not None
+            else None
+        )
+        bootstrap_id = uuid.uuid4().hex if baseline is not None else None
 
         cm = session.context_manager
         agent = session.agent
 
+        def mark_baseline(event: WingEvent) -> WingEvent:
+            event.baseline_cursor = baseline
+            event.bootstrap_id = bootstrap_id
+            event.fallback_reason = fallback_reason
+            return event
+
         if replay:
-            event_bus.emit(session.sync_event(target=client_target, include_agent=True))
+            event_bus.emit(
+                mark_baseline(
+                    session.sync_event(target=client_target, include_agent=True)
+                )
+            )
 
         event_bus.emit(
-            SessionInitEvent(
-                session_id=session.session_id,
-                tools=[t.effective_llm_name for t in agent.tools],
-                model=agent.model,
-                permission_mode="bypassPermissions" if agent.yolo else "default",
-                cwd=str(agent.cwd) if agent.cwd else "",
-                target=client_target,
+            mark_baseline(
+                SessionInitEvent(
+                    session_id=session.session_id,
+                    tools=[t.effective_llm_name for t in agent.tools],
+                    model=agent.model,
+                    permission_mode="bypassPermissions" if agent.yolo else "default",
+                    cwd=str(agent.cwd) if agent.cwd else "",
+                    target=client_target,
+                )
             )
         )
 
         count, tokens = cm.get_context_stats()
         event_bus.emit(
-            ContextStatsEvent(
-                session_id=session.session_id,
-                message_count=count,
-                total_tokens=tokens,
-                context_window_tokens=cm.context_window_tokens,
-                target=client_target,
+            mark_baseline(
+                ContextStatsEvent(
+                    session_id=session.session_id,
+                    message_count=count,
+                    total_tokens=tokens,
+                    context_window_tokens=cm.context_window_tokens,
+                    target=client_target,
+                )
             )
         )

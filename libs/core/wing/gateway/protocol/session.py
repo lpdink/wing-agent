@@ -131,6 +131,10 @@ class SubscribeRequest(BaseModel):
             "会话照旧算「被订阅」（钉住不逐出）。"
         ),
     )
+    after: object | None = Field(
+        default=None,
+        description="已完成应用投影的 session 游标。无效时显式回退快照",
+    )
 
 
 class UnsubscribeRequest(BaseModel):

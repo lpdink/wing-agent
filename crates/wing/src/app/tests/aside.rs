@@ -26,6 +26,10 @@ fn meta(request_id: &str) -> EventMeta {
         created_at: "2026-01-01T00:00:00+00:00".into(),
         session_id: Some("test-session".into()),
         request_id: request_id.into(),
+        cursor: None,
+        baseline_cursor: None,
+        bootstrap_id: None,
+        fallback_reason: None,
     }
 }
 

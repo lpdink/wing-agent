@@ -30,6 +30,7 @@ use crate::protocol::WingEvent;
 #[derive(Debug, Clone)]
 pub struct ConnectionInfo {
     pub client_id: String,
+    pub event_epoch: Option<String>,
     session_list_token: Option<String>,
 }
 
@@ -233,6 +234,7 @@ impl GatewayClient {
 
         let info = ConnectionInfo {
             client_id: connect_resp.client_id,
+            event_epoch: connect_resp.event_epoch,
             session_list_token: connect_resp
                 .session_list_token
                 .filter(|_| connect_resp.session_list_watch == Some(1)),
@@ -438,6 +440,11 @@ impl GatewayClient {
 
     pub fn session_list_token(&self) -> Option<&str> {
         self.info.session_list_token.as_deref()
+    }
+
+    /// Epoch advertised by the gateway for session event recovery.
+    pub fn event_epoch(&self) -> Option<&str> {
+        self.info.event_epoch.as_deref()
     }
 
     /// Why the event stream ended, or `None` while the read task is running.

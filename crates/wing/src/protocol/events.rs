@@ -14,7 +14,7 @@ use serde::Serialize;
 use super::MessageSender;
 use super::media::tool_media_refs;
 use wing_api_client::models::SessionUsage;
-use wing_api_client::models::{MediaRef, SessionListDelta};
+use wing_api_client::models::{MediaRef, SessionListDelta, StreamCursor};
 
 // HTTP and WS share these nested payloads.
 pub use wing_api_client::models::{AgentInfo, BranchTargetInfo, CommandInfo};
@@ -54,6 +54,14 @@ pub struct EventMeta {
     pub session_id: Option<String>,
     /// Unique request correlation id.
     pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<StreamCursor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_cursor: Option<StreamCursor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
 }
 
 /// Session runtime status — mirror of `wing/event/base.py::SessionStatus`.

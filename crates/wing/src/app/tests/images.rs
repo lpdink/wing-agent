@@ -2137,6 +2137,10 @@ fn a_submitted_picture_draws_before_the_upload_lands() {
         created_at: String::new(),
         session_id: app.session_id().map(str::to_owned),
         request_id: "gateway-event".into(),
+        cursor: None,
+        baseline_cursor: None,
+        bootstrap_id: None,
+        fallback_reason: None,
     };
     app.handle_event(crate::protocol::WingEvent::UserMessageQueued {
         message: crate::protocol::QueuedUserMessage {

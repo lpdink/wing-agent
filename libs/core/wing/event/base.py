@@ -153,6 +153,20 @@ class CommandInfo(BaseModel):
 
 
 # ============================================================
+# Session stream recovery metadata
+# ============================================================
+
+
+class StreamCursor(BaseModel):
+    """Opaque position in one gateway/session/generation stream."""
+
+    epoch: str = Field(min_length=1)
+    session_id: str = Field(min_length=1)
+    generation: int = Field(ge=0)
+    seq: int = Field(ge=0)
+
+
+# ============================================================
 # 基类
 # ============================================================
 
@@ -192,6 +206,10 @@ class WingEvent(ChainNode):
     session_id: str | None = None
     request_id: str = Field(default_factory=lambda: uuid.uuid4().hex)
     target: EventTarget | None = None
+    cursor: StreamCursor | None = None
+    baseline_cursor: StreamCursor | None = None
+    bootstrap_id: str | None = None
+    fallback_reason: str | None = None
     persist: ClassVar[bool] = True
     disk_exclude: ClassVar[frozenset[str]] = frozenset()
 

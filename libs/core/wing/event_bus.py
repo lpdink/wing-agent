@@ -23,12 +23,16 @@ from collections.abc import Callable, Collection
 from itertools import count
 from time import perf_counter
 from weakref import ReferenceType, ref
+from typing import TYPE_CHECKING
 
 from wing.common.logger import log
 from wing.common.utils import InvalidInputError
 from wing.event import EVENT_TYPES, EventTarget, WingEvent
 from wing.request_context import get_request_context
 from wing.telemetry.registry import registry
+
+if TYPE_CHECKING:
+    from wing.event_stream import EventStreamRegistry
 
 _event_bus_events = registry.counter(
     "wing_event_bus_events_total", "Events emitted through the event bus", ("type",)
@@ -102,6 +106,10 @@ class EventBus:
         self._sessions_by_client: dict[str, tuple[int, dict[str, EventKinds]]] = {}
         self._clients_by_session: dict[str, list[str]] = {}
         self._client_order = count()
+        self._stream_registry: EventStreamRegistry | None = None
+
+    def set_stream_registry(self, registry: EventStreamRegistry | None) -> None:
+        self._stream_registry = registry
 
     def emit(self, event: "WingEvent") -> None:
         """投递事件：根据 scope 查路由表，计算 EventTarget，注入到 event.target。
@@ -124,6 +132,9 @@ class EventBus:
             event.request_id = ctx.request_id
         if ctx.session_id is not None and event.session_id is None:
             event.session_id = ctx.session_id
+
+        if self._stream_registry is not None:
+            self._stream_registry.observe(event)
 
         target = event.target
         if target is None:

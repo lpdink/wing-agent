@@ -6,9 +6,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use futures_util::future::join_all;
+use wing_api_client::models::StreamCursor;
 use wing_api_client::{ApiClientError, GatewayClient as GatewayApiClient};
 
 use crate::gateway::GatewayClient;
+use crate::protocol::WingEvent;
 use crate::ui::toast::Toast;
 
 /// Gateway connection parameters for reconnection.
@@ -26,11 +28,27 @@ pub struct Transport {
     pub(super) subscriptions: SessionSubscriptions,
 }
 
+#[derive(Default, Clone)]
+pub(super) struct CursorStore(Arc<Mutex<BTreeMap<String, CursorState>>>);
+
+#[derive(Default)]
+struct CursorState {
+    confirmed: Option<StreamCursor>,
+    bootstrap: Option<BootstrapProgress>,
+}
+
+struct BootstrapProgress {
+    id: String,
+    cursor: StreamCursor,
+    seen: u8,
+}
+
 #[derive(Clone)]
 pub(super) struct SessionSubscriptions {
     http: GatewayApiClient,
     client_id: String,
     owned: Arc<Mutex<BTreeMap<String, Attachment>>>,
+    cursors: CursorStore,
 }
 
 #[derive(PartialEq, Eq)]
@@ -55,6 +73,82 @@ impl SessionSubscriptions {
             .unwrap()
             .insert(id.to_owned(), Attachment::Confirmed);
         Ok(())
+    }
+
+    async fn subscribe_recover(&self, id: &str, replay: bool) -> Result<(), Box<ApiClientError>> {
+        self.owned
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), Attachment::Unknown);
+        let cursor = self
+            .cursors
+            .0
+            .lock()
+            .unwrap()
+            .get(id)
+            .and_then(|state| state.confirmed.clone());
+        if let Some(cursor) = cursor {
+            draft_request(
+                self.http
+                    .subscribe_after(id, &self.client_id, Some(replay), cursor),
+            )
+            .await?;
+        } else if replay {
+            draft_request(self.http.subscribe(id, &self.client_id)).await?;
+        } else {
+            draft_request(self.http.subscribe_live(id, &self.client_id)).await?;
+        }
+        self.owned
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), Attachment::Confirmed);
+        Ok(())
+    }
+
+    pub fn ack_event(&self, event: &WingEvent) {
+        let Some(meta) = event.meta() else { return };
+        let Some(session_id) = event.session_id() else {
+            return;
+        };
+        let mut cursors = self.cursors.0.lock().unwrap();
+        let state = cursors.entry(session_id.to_owned()).or_default();
+        if let (Some(id), Some(cursor)) = (&meta.bootstrap_id, &meta.baseline_cursor) {
+            if event.event_type() == "session_history_refreshed" {
+                state.confirmed = Some(cursor.clone());
+                state.bootstrap = None;
+                return;
+            }
+            let bit = match event.event_type() {
+                "sync_session" => 1,
+                "session_init" => 2,
+                "context_stats" => 4,
+                _ => 0,
+            };
+            if bit != 0 {
+                let progress = state.bootstrap.get_or_insert_with(|| BootstrapProgress {
+                    id: id.clone(),
+                    cursor: cursor.clone(),
+                    seen: 0,
+                });
+                if progress.id == *id {
+                    progress.seen |= bit;
+                    if progress.seen == 7 {
+                        state.confirmed = Some(progress.cursor.clone());
+                        state.bootstrap = None;
+                    }
+                }
+                return;
+            }
+        }
+        let Some(cursor) = &meta.cursor else { return };
+        if state.confirmed.as_ref().is_none_or(|old| {
+            old.epoch == cursor.epoch
+                && old.session_id == cursor.session_id
+                && cursor.generation == old.generation
+                && cursor.seq == old.seq + 1
+        }) {
+            state.confirmed = Some(cursor.clone());
+        }
     }
 
     pub fn is_confirmed(&self, id: &str) -> bool {
@@ -129,11 +223,20 @@ impl Recovery {
 
 impl Transport {
     pub(crate) fn new(ws: GatewayClient, http: GatewayApiClient) -> Self {
+        Self::new_with_cursors(ws, http, CursorStore::default())
+    }
+
+    pub(super) fn new_with_cursors(
+        ws: GatewayClient,
+        http: GatewayApiClient,
+        cursors: CursorStore,
+    ) -> Self {
         let client_id = ws.client_id().to_owned();
         let subscriptions = SessionSubscriptions {
             http: http.clone(),
             client_id: client_id.clone(),
             owned: Arc::default(),
+            cursors,
         };
         Self {
             ws,
@@ -171,7 +274,7 @@ impl Transport {
             Err(error) => return Err(error).context("resume failed during session recovery"),
         };
         self.subscriptions
-            .subscribe(&response.session_id, (!replay).then_some(false))
+            .subscribe_recover(&response.session_id, replay)
             .await
             .context("subscribe failed during session recovery")?;
         Ok(Recovery::Resumed(response.session_id))
@@ -193,15 +296,19 @@ pub fn backoff(attempt: u32) -> Duration {
 ///
 /// Session recovery can retry on this connection after transient failures.
 pub async fn connect_transport(endpoint: &GatewayEndpoint) -> Result<Transport> {
-    // 1. WS connect (performs the handshake; yields our client_id).
+    connect_transport_with_cursors(endpoint, CursorStore::default()).await
+}
+
+pub(super) async fn connect_transport_with_cursors(
+    endpoint: &GatewayEndpoint,
+    cursors: CursorStore,
+) -> Result<Transport> {
     let ws = GatewayClient::connect(&endpoint.ws_url, endpoint.api_key.as_deref())
         .await
         .context("WS connect failed")?;
-
     let http = GatewayApiClient::new(&endpoint.http_base, endpoint.api_key.as_deref())
         .context("failed to create HTTP client")?;
-
-    Ok(Transport::new(ws, http))
+    Ok(Transport::new_with_cursors(ws, http, cursors))
 }
 
 #[cfg(test)]

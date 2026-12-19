@@ -195,7 +195,8 @@ impl GatewayClient {
 
     /// 订阅 session 事件。`client_id` 来自 WS 连接。
     pub async fn subscribe(&self, session_id: &str, client_id: &str) -> Result<(), ApiClientError> {
-        self.subscribe_with(session_id, client_id, None, None).await
+        self.subscribe_with_cursor(session_id, client_id, None, None, None)
+            .await
     }
 
     /// Subscribe to a session's live events without requesting its history snapshot.
@@ -238,8 +239,19 @@ impl GatewayClient {
             .await
     }
 
-    /// 三个 `subscribe*` 的公共出口：`replay` / `kinds` 只在有值时进请求体
-    /// （两者缺省都回到网关的老语义：完整快照 + 全部事件）。
+    /// Subscribe with the last application-confirmed cursor.
+    pub async fn subscribe_after(
+        &self,
+        session_id: &str,
+        client_id: &str,
+        replay: Option<bool>,
+        after: StreamCursor,
+    ) -> Result<(), ApiClientError> {
+        self.subscribe_with_cursor(session_id, client_id, replay, None, Some(after))
+            .await
+    }
+
+    /// Three subscription entry points share the legacy request builder.
     async fn subscribe_with(
         &self,
         session_id: &str,
@@ -247,10 +259,23 @@ impl GatewayClient {
         replay: Option<bool>,
         kinds: Option<&[&str]>,
     ) -> Result<(), ApiClientError> {
+        self.subscribe_with_cursor(session_id, client_id, replay, kinds, None)
+            .await
+    }
+
+    async fn subscribe_with_cursor(
+        &self,
+        session_id: &str,
+        client_id: &str,
+        replay: Option<bool>,
+        kinds: Option<&[&str]>,
+        after: Option<StreamCursor>,
+    ) -> Result<(), ApiClientError> {
         let body = SubscribeRequest {
             session_id: session_id.to_owned(),
             replay,
             kinds: kinds.map(|kinds| kinds.iter().map(|k| (*k).to_owned()).collect()),
+            after,
         };
         self.post_json_with_client_id("/api/session/subscribe", &body, client_id)
             .await
