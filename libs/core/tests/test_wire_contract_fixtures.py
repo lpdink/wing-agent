@@ -28,7 +28,7 @@ Rust 镜像声明 ``DateTime<Utc>``（要求时区偏移）→ 整个列表响�
 ``_flush`` 的分批 / ``sub.visible`` 过滤 / archive 脏标记消费等**合并语义**由
 ``test_gateway_session_list.py`` 覆盖，不在本门禁内。
 
-五份产物：``session_list_wire.json``（HTTP 会话列表 + 订阅快照）、
+产物：``session_list_wire.json``（HTTP 会话列表 + 订阅快照）、
 ``aside_response_wire.json``（``POST /api/session/aside`` 的 200 响应体，**每个字段都
 是非默认值**——那个镜像除 ``request_id`` 外全带 ``#[serde(default)]``，全默认样本挡不住
 "Python 改名 → Rust 静默回默认"）、``session_info_wire.json``（``GET /api/session/info``
@@ -41,6 +41,9 @@ Rust 镜像声明 ``DateTime<Utc>``（要求时区偏移）→ 整个列表响�
 非 null**——同一条理由：``CreateSessionResponse.title`` 也带 ``#[serde(default)]``）、
 ``wire_events.jsonl``（WS 事件帧：``EVENT_TYPES`` 里的**全部**可广播类型 + 两个列表帧 +
 旁路四型，一类型至少一帧）。
+
+``memory_wire.json`` 直接使用 Python 请求、公开结果与错误响应模型的序列化，覆盖来源、
+搜索摘要、展开、空结果与警告。Rust 契约和 CLI 的 loopback 用例均读取该产物。
 
 消费方：``crates/wing-api-client/tests/wire_contract.rs``（HTTP 列表面 + 旁路响应 +
 ``/api/session/info`` + 状态响应 + 创建响应）与 ``crates/wing/tests/wire_contract.rs``
@@ -68,6 +71,7 @@ import pytest
 from _support import REPO_ROOT
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from starlette.websockets import WebSocket
 from wing.event import (
     ASIDE_DELTA_REASONING,
@@ -117,9 +121,12 @@ from wing.event import (
     UserMessagesDroppedEvent,
     wire_dump,
 )
+from wing.gateway.protocol.errors import error_response
+from wing.gateway.protocol.memory import MemoryQueryRequest, MemorySaveRequest
 from wing.gateway.protocol.session import AsideResponse, AsideUsage
 from wing.gateway.routes.session import router as session_router
 from wing.gateway.session_list import SessionListWatch, _list_row
+from wing.memory.types import Detail, Hit, Origin, QueryResult, Receipt
 from wing.schema import HistoryMessage, MediaRef, Message, TextBlock, ToolUseBlock
 from wing.session.session import serialize_message
 from wing.store.models import SessionUsage, TagMeta
@@ -166,6 +173,7 @@ STATUS_FIXTURE = (
 CREATE_FIXTURE = (
     REPO_ROOT / "crates/wing-api-client/tests/fixtures/session_create_wire.json"
 )
+MEMORY_FIXTURE = REPO_ROOT / "crates/wing-api-client/tests/fixtures/memory_wire.json"
 EVENTS_FIXTURE = REPO_ROOT / "crates/wing/tests/fixtures/wire_events.jsonl"
 
 #: 创建即带名用的标题。ASCII：本文件的值全 ASCII（规避 ensure_ascii 差异），
@@ -1071,6 +1079,136 @@ def create_response_payload() -> dict[str, str]:
     return {"create_response": created.content.decode()}
 
 
+def memory_payloads() -> dict[str, object]:
+    summary = "归档优先读 history.jsonl"
+    content = "Read the plain history first.\n    Preserve indentation.\n"
+    saved = Receipt(id="m_example", source="explicit", ts=_CREATED_ISO)
+    trace = Receipt(
+        id="m_trace",
+        source="trace",
+        ts=_INTERACTED_ISO,
+        session_id=_OTHER_SESSION,
+        message_uuid=_node_uuid(0x29),
+    )
+    bodies = {
+        "save_human": MemorySaveRequest(summary=summary, content=content),
+        "save_agent": MemorySaveRequest(
+            summary=summary,
+            content=content,
+            origin=Origin(
+                session_id=_SESSION, model_name="model-a", workspace="/tmp/fixture"
+            ),
+        ),
+        "save_agent_without_workspace": MemorySaveRequest(
+            summary=summary,
+            content=content,
+            origin=Origin(session_id=_SESSION, model_name="model-a"),
+        ),
+        "query_text": MemoryQueryRequest(text="归档"),
+        "query_text_with_limit": MemoryQueryRequest(text="归档", limit=3),
+        "query_id": MemoryQueryRequest(id=trace.id),
+        "saved_human": saved,
+        "saved_agent": saved.model_copy(update={"session_id": _SESSION}),
+        "search_results": QueryResult(
+            items=[
+                Hit(id=saved.id, source=saved.source, summary=summary, ts=saved.ts),
+                Hit(id="m_dream", source="dream", summary="Check the gzip archive"),
+                Hit(**trace.model_dump(), summary="Bash · failed · gzip"),
+            ]
+        ),
+        "explicit_detail": QueryResult(
+            items=[
+                Detail(
+                    id=saved.id, source=saved.source, summary=summary, content=content
+                )
+            ]
+        ),
+        "trace_detail": QueryResult(
+            items=[
+                Detail(
+                    **trace.model_dump(),
+                    content="Bash · failed\n$ gzip -t history.jsonl.gz",
+                )
+            ],
+            warnings=["History indexing is still catching up."],
+        ),
+        "empty_results": QueryResult(items=[]),
+    }
+    payloads = {
+        key: body.model_dump(
+            mode="json",
+            exclude_none=True,
+            exclude_unset=isinstance(body, MemoryQueryRequest),
+        )
+        for key, body in bodies.items()
+    }
+    return {
+        **payloads,
+        "not_found": json.loads(bytes(error_response(404, "Memory not found").body)),
+        "timed_out": json.loads(
+            bytes(error_response(504, "Memory save timed out").body)
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    "model, body, field",
+    [
+        (MemorySaveRequest, {"summary": 1, "content": "text"}, "summary"),
+        (MemorySaveRequest, {"summary": "note", "content": None}, "content"),
+        (
+            MemorySaveRequest,
+            {"summary": "note", "content": "text", "origin": None},
+            "origin",
+        ),
+        (
+            MemorySaveRequest,
+            {"summary": "note", "content": "text", "source": "trace"},
+            "source",
+        ),
+        (MemoryQueryRequest, {"text": None}, "text"),
+        (MemoryQueryRequest, {"id": None}, "id"),
+        (MemoryQueryRequest, {"limit": None}, "limit"),
+        (MemoryQueryRequest, {"limit": "5"}, "limit"),
+        (MemoryQueryRequest, {"limit": True}, "limit"),
+        (MemoryQueryRequest, {"limit": 5.0}, "limit"),
+        (MemoryQueryRequest, {"text": []}, "text"),
+        (MemoryQueryRequest, {"id": 3}, "id"),
+        (MemoryQueryRequest, {"sources": ["trace"]}, "sources"),
+    ],
+)
+def test_memory_request_shape_is_strict(
+    model: type[MemorySaveRequest] | type[MemoryQueryRequest],
+    body: dict[str, object],
+    field: str,
+) -> None:
+    with pytest.raises(ValidationError) as exc:
+        model.model_validate(body)
+    assert exc.value.errors()[0]["loc"] == (field,)
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        {"session_id": _SESSION},
+        {"session_id": _SESSION, "model_name": 1},
+        {"session_id": _SESSION, "model_name": "model-a", "workspace": None},
+        {"session_id": _SESSION, "model_name": "model-a", "source": "trace"},
+    ],
+)
+def test_memory_origin_is_strict(origin: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        MemorySaveRequest.model_validate(
+            {"summary": "note", "content": "text", "origin": origin}
+        )
+
+
+def test_memory_business_validation_belongs_to_service() -> None:
+    assert MemorySaveRequest(summary="", content="").origin is None
+    assert MemoryQueryRequest().limit == 5
+    assert MemoryQueryRequest(text="", id="", limit=0).limit == 0
+
+
 def _render(value: object) -> str:
     return json.dumps(value, indent=2, ensure_ascii=True) + "\n"
 
@@ -1094,6 +1232,7 @@ def test_fixtures_match_real_serialization() -> None:
         INFO_FIXTURE: _render(session_info_payloads()),
         STATUS_FIXTURE: _render(session_status_payload()),
         CREATE_FIXTURE: _render(create_response_payload()),
+        MEMORY_FIXTURE: _render(memory_payloads()),
         EVENTS_FIXTURE: _render_jsonl(event_frames()),
     }
     for path, content in expected.items():
@@ -1365,10 +1504,12 @@ if __name__ == "__main__":
         INFO_FIXTURE.write_text(_render(session_info_payloads()))
         STATUS_FIXTURE.write_text(_render(session_status_payload()))
         CREATE_FIXTURE.write_text(_render(create_response_payload()))
+        MEMORY_FIXTURE.write_text(_render(memory_payloads()))
         EVENTS_FIXTURE.write_text(_render_jsonl(event_frames()))
     print(f"wrote {API_FIXTURE}")
     print(f"wrote {ASIDE_FIXTURE}")
     print(f"wrote {INFO_FIXTURE}")
     print(f"wrote {STATUS_FIXTURE}")
     print(f"wrote {CREATE_FIXTURE}")
+    print(f"wrote {MEMORY_FIXTURE}")
     print(f"wrote {EVENTS_FIXTURE}")

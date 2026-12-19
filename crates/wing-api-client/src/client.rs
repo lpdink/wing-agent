@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, HeaderMap};
+use reqwest::redirect::Policy;
 use reqwest::{Client, RequestBuilder, Response};
 
 use crate::error::{ApiClientError, extract_api_error};
@@ -10,6 +11,7 @@ use crate::models::*;
 
 /// 常规请求的 client 级超时。
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+const MEMORY_SAVE_PATH: &str = "/api/memory/save";
 
 /// 手动压缩的请求预算：服务端给 1200s（`gateway/routes/session.py`），客户端留 100s
 /// 余量——长压缩在客户端先超时会让前端以为失败，后端却已经把链换成了摘要。
@@ -111,6 +113,18 @@ impl GatewayClient {
         let http = Client::builder()
             .timeout(DEFAULT_TIMEOUT)
             .default_headers(build_auth_headers(api_key)?)
+            .redirect(Policy::custom(|attempt| {
+                // A 307 or 308 would replay the append with its original body.
+                if attempt
+                    .previous()
+                    .first()
+                    .is_some_and(|url| url.path().ends_with(MEMORY_SAVE_PATH))
+                {
+                    attempt.stop()
+                } else {
+                    Policy::default().redirect(attempt)
+                }
+            }))
             .build()?;
         Ok(Self {
             http,
@@ -819,6 +833,23 @@ impl GatewayClient {
             .header("X-Client-Id", client_id)
             .json(&body);
         Self::send_json(request).await
+    }
+
+    /// Append one explicit memory and return its receipt.
+    /// After an ambiguous failure, query by keyword before retrying.
+    pub async fn memory_save(
+        &self,
+        req: &MemorySaveRequest,
+    ) -> Result<MemoryReceipt, ApiClientError> {
+        self.post_json(MEMORY_SAVE_PATH, req).await
+    }
+
+    /// Search summaries or read one memory by ID.
+    pub async fn memory_query(
+        &self,
+        req: &MemoryQueryRequest,
+    ) -> Result<MemoryQueryResult, ApiClientError> {
+        self.post_json("/api/memory/query", req).await
     }
 
     // ============================================================
