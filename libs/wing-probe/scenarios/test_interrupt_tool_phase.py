@@ -275,6 +275,13 @@ async def test_interrupt_collects_each_parallel_call_individually(probe: Probe) 
     assert result_events[-1].data["tool_success"] is False, result_events[-1].data
     session.watch.assert_ordered(["tool_call_result", "interrupted"], since=0)
 
+    fast_turn, slow_turn = session.watch.events(type="tool_result_turn")
+    assert fast_turn.data["tool_use_id"] == FAST_CALL
+    assert "interrupted" not in fast_turn.data
+    assert slow_turn.data["tool_use_id"] == SLOW_CALL
+    assert slow_turn.data["interrupted"] is True
+    session.watch.assert_ordered(["tool_result_turn", "interrupted"], since=0)
+
     result = await session.chat("continue")
     assert result.data["result"] == "after interrupt", result.data
     probe.context(BATCH_MODEL, 1).assert_tool_pairing()

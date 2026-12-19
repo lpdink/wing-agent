@@ -315,12 +315,12 @@ class AgentEventSink:
         model: str,
         media: list[MediaRef] | None = None,
         duration_ms: int | None = None,
+        interrupted: bool = False,
     ) -> None:
         """一次调用发射 ToolCallResultEvent + ToolResultTurnEvent。
 
-        media 只进 ToolCallResultEvent（tool_media 字段）——ToolResultTurnEvent
-        是 Claude SDK 兼容形状（纯文本），不扩展。duration_ms 同只进前者
-        （工具执行器实测；None = 中断合成的结果，不是一次执行）。
+        ToolCallResultEvent carries media and measured execution time.
+        ToolResultTurnEvent carries the stdio interruption signal.
         """
         self.emit(
             ToolCallResultEvent.from_execution(
@@ -334,7 +334,9 @@ class AgentEventSink:
             )
         )
         self.emit(
-            ToolResultTurnEvent.from_execution(tc, result, success, self._session_id)
+            ToolResultTurnEvent.from_execution(
+                tc, result, success, self._session_id, interrupted=interrupted
+            )
         )
 
     # ── LLM streaming events ──

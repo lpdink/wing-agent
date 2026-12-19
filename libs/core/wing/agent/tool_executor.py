@@ -260,7 +260,12 @@ class ToolExecutor:
                     )
                 )
                 self._sink.tool_finished(
-                    tc, content, success=False, model=model, duration_ms=duration_ms
+                    tc,
+                    content,
+                    success=False,
+                    model=model,
+                    duration_ms=duration_ms,
+                    interrupted=True,
                 )
 
             synthesized = sum(1 for item in raw if not isinstance(item, Message))

@@ -12,7 +12,7 @@ import pytest
 
 from wing.agent.tool_context import tool_execution_origin
 from wing.agent.tool_executor import InterruptedToolResults
-from wing.event import ToolCallResultEvent
+from wing.event import ToolCallResultEvent, ToolResultTurnEvent, wire_dump
 from wing.event_bus import event_bus
 from wing.hooks import hooks
 from wing.memory.service import MemoryService
@@ -476,4 +476,7 @@ async def test_cancelling_after_commit_reports_uncertain_save(tmp_path):
     assert result.content.endswith("Tool call interrupted by user.")
     (event,) = [event for event in events if isinstance(event, ToolCallResultEvent)]
     assert event.duration_ms is not None and event.tool_result == result.content
+    (settled,) = [event for event in events if isinstance(event, ToolResultTurnEvent)]
+    assert settled.content == result.content
+    assert wire_dump(settled)["interrupted"] is True
     assert len((await memory.query(text="Archive rule")).items) == 1

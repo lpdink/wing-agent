@@ -183,6 +183,13 @@ class TestInterruptDuringToolExec:
         assert len(turn_events) == 1
         assert turn_events[0].is_error is True
         assert turn_events[0].content == _INTERRUPTED_RESULT
+        assert turn_events[0].interrupted is True
+        (completed,) = [
+            e
+            for e in events
+            if isinstance(e, ToolResultTurnEvent) and e.tool_use_id == "call-fast"
+        ]
+        assert completed.interrupted is None
 
         await agent.shutdown()
 
@@ -413,6 +420,13 @@ class TestInterruptDuringStreaming:
         assert len(result_events) == 1
         assert result_events[0].tool_success is False
         assert result_events[0].tool_result == _INTERRUPTED_RESULT
+
+        (settled,) = [
+            e
+            for e in events
+            if isinstance(e, ToolResultTurnEvent) and e.tool_use_id == "call-done"
+        ]
+        assert settled.interrupted is True
 
         # ── 打断后继续对话：下一次 LLM 调用收到合法历史（无悬空）──
         seen_messages: list[list[Message]] = []

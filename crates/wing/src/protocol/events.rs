@@ -771,6 +771,8 @@ pub enum WingEvent {
         content: String,
         #[serde(default)]
         is_error: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        interrupted: Option<bool>,
         #[serde(flatten)]
         meta: EventMeta,
     },
