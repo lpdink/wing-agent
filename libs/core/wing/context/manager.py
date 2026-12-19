@@ -1013,6 +1013,16 @@ class ContextManager:
         """
         return [m for m in self._messages if isinstance(m, Message)]
 
+    def last_context_message_uuid(self) -> str | None:
+        return next(
+            (
+                node.uuid
+                for node in reversed(self._messages)
+                if isinstance(node, Message)
+            ),
+            None,
+        )
+
     def get_active_events(
         self, pending_ask_ids: set[str] | None = None
     ) -> list["WingEvent"]:

@@ -647,13 +647,13 @@ pub enum WingEvent {
         meta: EventMeta,
     },
 
-    // ---- aside (`/btw`) ----
+    // ---- aside ----
     // 四个事件都 `persist=False`：只广播、永不重放（不进 history / `get_active_events`），客户端按自己发起
     // 的 `request_id` 认领。`aside_started` 不带用户原文（隐私面）。
     /// 旁路调用被受理：其它订阅者据此知道「有个旁路在跑」。
     #[serde(rename = "aside_started")]
     AsideStarted {
-        /// 旁路的消费者（`btw` / 将来的 `dream` / `predict`）；空串 = 未声明。
+        /// 旁路的消费者（`btw` / `dream`）；空串 = 未声明。
         #[serde(default)]
         purpose: String,
         #[serde(flatten)]
@@ -2208,7 +2208,7 @@ mod tests {
         assert_eq!(event.session_id(), None);
     }
 
-    // ---- aside (`/btw`) ----
+    // ---- aside ----
 
     /// `aside_started`：只有 `purpose` + 元数据（不带用户原文）。可空字段缺席也成立。
     #[test]

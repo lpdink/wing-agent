@@ -18,11 +18,13 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from wing.provider.base import StreamAccumulator
 from wing.schema import ContentBlock, LLMUsage, Message
 
 from .spec import (
     DELTA_REASONING,
     DELTA_TEXT,
+    PURPOSE_DREAM,
     AsideEmpty,
     AsideProtocolError,
     AsideResult,
@@ -79,6 +81,8 @@ class AsideRunner:
         content_blocks: list[ContentBlock] | None = None
         last_usage: LLMUsage | None = None
         stop_reason: str | None = None
+        accumulator = StreamAccumulator() if spec.purpose == PURPOSE_DREAM else None
+        tool_attempted = False
 
         async for chunk in provider.generate(
             messages=snapshot.extend(spec.tail),
@@ -86,6 +90,7 @@ class AsideRunner:
             tools=list(snapshot.tools),
             stream=stream,
             options=call_options,
+            accumulator=accumulator,
         ):
             if on_delta is not None:
                 # reasoning 与正文分开流：卡片在答案到达前显示最近两行思考。
@@ -93,6 +98,8 @@ class AsideRunner:
                     on_delta(DELTA_REASONING, chunk.reasoning_content)
                 if chunk.content:
                     on_delta(DELTA_TEXT, chunk.content)
+            if accumulator is not None and (chunk.tool_calls or chunk.tool_call_deltas):
+                tool_attempted = True
             if chunk.usage.stop_reason is not None:
                 stop_reason = chunk.usage.stop_reason
             if chunk.usage.prompt_tokens or chunk.usage.completion_tokens:
@@ -115,6 +122,12 @@ class AsideRunner:
         content = message.content or ""
         tool_calls = message.tool_calls or []
         tools_ignored = tuple(call.name for call in tool_calls)
+        if (
+            accumulator is not None
+            and not tools_ignored
+            and (tool_attempted or provider.unfinished_tool_calls(accumulator))
+        ):
+            raise AsideProtocolError("model attempted an unfinished tool call")
         if not content.strip():
             if tools_ignored:
                 raise AsideEmpty(

@@ -62,7 +62,7 @@ from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from types import SimpleNamespace
-from typing import cast
+from typing import TypedDict, cast
 
 import pytest
 from _support import REPO_ROOT
@@ -484,6 +484,7 @@ def event_frames() -> list[str]:
     frames.extend(payload for _, payload in sent)
     # 旁路（`/btw`）四帧：与 Rust 镜像同一批落（见 `aside_frames` 的说明）。
     frames.extend(aside_frames())
+    frames.extend(dream_frames())
     # 其余 25 个可广播事件类型：门禁覆盖面本身由下面那条穷尽性断言钉住。
     frames.extend(remaining_event_frames())
     return frames
@@ -974,6 +975,36 @@ def aside_frames() -> list[str]:
         ),
     ]
     return [json.dumps(wire_dump(event)) for event in events]
+
+
+def dream_frames() -> list[str]:
+    from wing.aside import PURPOSE_DREAM
+
+    class EventMetadata(TypedDict):
+        created_at: datetime
+        request_id: str
+        session_id: str
+
+    meta: EventMetadata = {
+        "created_at": _CREATED,
+        "request_id": "req-contract-dream",
+        "session_id": _SESSION,
+    }
+    return [
+        json.dumps(wire_dump(event))
+        for event in (
+            AsideStartedEvent(purpose=PURPOSE_DREAM, **meta),
+            AsideDeltaEvent(
+                purpose=PURPOSE_DREAM, kind=ASIDE_DELTA_TEXT, content="[]", **meta
+            ),
+            AsideDoneEvent(
+                purpose=PURPOSE_DREAM, content="[]", model="qwen4-max", **meta
+            ),
+            AsideFailedEvent(
+                purpose=PURPOSE_DREAM, message="model returned no text", **meta
+            ),
+        )
+    ]
 
 
 def aside_response_payload() -> dict[str, str]:

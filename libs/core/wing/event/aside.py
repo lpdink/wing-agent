@@ -5,7 +5,7 @@
 客户端按自己发起的 `request_id` 认领（`set_request_context` 注入）；另一个订阅者看到
 不认识的 id 直接忽略即可。`aside_started` 不带用户原文（隐私面）。
 
-字段与语义的冻结形状见任务约定的 wire 契约：`purpose` 目前恒为 ``"btw"``；
+`purpose` 标识旁路消费者（``"btw"`` 或 ``"dream"``）。
 `tools_ignored` 是模型试图调用、被丢弃的工具名（**永不执行**）；`cache_verdict` 取缓存
 账本的判定词表（空串 = 未记账 / 探针关闭）。
 """

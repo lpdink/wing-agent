@@ -114,6 +114,8 @@ def create_app(server: GatewayServer, terminals: TerminalService) -> FastAPI:
             await server.start_fleet()
             yield
         finally:
+            if not server.in_setup_mode:
+                await server.runtime.sm.stop_dreaming()
             await server.fleet.stop()
             await loop_lag_sampler.stop()
             await watchdog.stop()

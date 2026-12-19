@@ -128,6 +128,7 @@ class ReActLoop:
         self._current_tools = current_tools
         self._current_options = current_options
         self._stream = stream
+        self.successful_main_calls = 0
         self._set_working = set_working
         # 运行时可变配置（由 WingAgent 在构造与 provider 切换时同步）
         self.max_turns: int | None = None
@@ -277,8 +278,8 @@ class ReActLoop:
     def _can_call_llm(self, num_turns: int) -> bool:
         return self.max_turns is None or num_turns < self.max_turns
 
-    async def run_turn(self) -> None:
-        """处理一个 turn：drain inbox → merge → ReAct loop → TurnResult/Done。"""
+    async def run_turn(self) -> bool:
+        """处理一个 turn，返回是否正常完成。"""
         first = await self._inbox.get()
         batch = [first] + self._inbox.drain()
         if self._set_working:
@@ -292,7 +293,7 @@ class ReActLoop:
                 batch, ctx, next_turn_index=ctx.num_turns
             )
             if message is None:
-                return
+                return False
             self._sink.turn_started()
 
             while True:
@@ -307,7 +308,7 @@ class ReActLoop:
                         errors=[f"Reached max turns limit: {self.max_turns}"],
                     )
                     self._sink.done(turn)
-                    return
+                    return False
 
                 log.info("run with %s, turn %s", utf8_safe(str(message)), ctx.num_turns)
                 if not await self._llm_turn(ctx):
@@ -324,6 +325,7 @@ class ReActLoop:
                 usage=ctx.usage_dict(),
             )
             self._sink.done(turn)
+            return True
         except Exception as e:
             from wing.common.utils import format_exception_chain
 
@@ -345,6 +347,7 @@ class ReActLoop:
                 )
                 self._sink.error(f"处理消息失败：异常：{error_detail}")
                 self._sink.done(turn)
+            return False
         finally:
             # 兜底置空当前 accumulator（错误/取消路径轮边界未触达时；
             # 正常路径轮边界已置空，此处幂等）。未提交投影随之失效——
@@ -380,6 +383,8 @@ class ReActLoop:
             interrupted_exc = e
 
         self._cm.add_messages([assistant_msg, *tc_results])
+        if interrupted_exc is None:
+            self.successful_main_calls += 1
 
         # 轮边界：本轮内容已提交进链（assistant Message + tool 结果），
         # 当前 accumulator 置空——未提交投影失效，避免中途订阅者把已提交
