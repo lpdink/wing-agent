@@ -108,7 +108,9 @@ class Watcher:
             where=describe_where(where),
         )
         match = await self.timeline.wait_for(
-            lambda event: event.matches(types, where), within=limit
+            lambda event: event.matches(types, where),
+            within=limit,
+            stable_predicate=where is None,
         )
         if match is None:
             raise self._failure(expectation)
@@ -138,7 +140,9 @@ class Watcher:
             where=describe_where(where),
         )
         unexpected = await self.timeline.wait_for(
-            lambda event: event.matches(target, where), within=limit
+            lambda event: event.matches(target, where),
+            within=limit,
+            stable_predicate=where is None,
         )
         if unexpected is not None:
             raise self._failure(

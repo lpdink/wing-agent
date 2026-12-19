@@ -323,17 +323,26 @@ class Timeline:
         *,
         within: float,
         from_cursor: bool = True,
+        stable_predicate: bool = False,
     ) -> Event | None:
         """等待首个满足 ``predicate`` 的事件（有界，``within`` 秒后返回 None）。
 
         不推进游标（那是断言原语的职责）；``within=0`` 退化为"只看当下已有"。
+        ``stable_predicate`` 为真时，本次等待内已排除的事件不再重复检查。
         永远不会有无限等待——调用方无法传 None。
         """
         if within < 0:
             raise ValueError(f"within must be >= 0, got {within}")
         deadline = self._clock() + within
+        previous = scanned = 0
         while True:
-            for index in range(self._cursor if from_cursor else 0, len(self._events)):
+            start = self._cursor if from_cursor else 0
+            stop = len(self._events)
+            first = (
+                max(start, scanned) if stable_predicate and start >= previous else start
+            )
+            previous, scanned = start, stop
+            for index in range(first, stop):
                 event = self._events[index]
                 if predicate(event):
                     return event

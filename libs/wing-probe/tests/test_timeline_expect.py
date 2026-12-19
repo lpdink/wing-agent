@@ -200,6 +200,147 @@ async def test_expect_waits_for_an_event_appended_later() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("negative", [False, True])
+async def test_type_wait_scans_each_event_once(
+    negative: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    timeline = Timeline("test", started_at=0.0)
+    timeline.append("text")
+    watcher = Watcher(timeline, default_within=1.0)
+    original_matches = Event.matches
+    checked: list[int] = []
+    scheduled: set[int] = set()
+
+    def counted_matches(
+        event: Event, types: tuple[str, ...] | None, where: Any = None
+    ) -> bool:
+        checked.append(event.index)
+        if event.index not in scheduled and event.index <= 5:
+            scheduled.add(event.index)
+            next_type = "text" if event.index < 5 else "error"
+            asyncio.get_running_loop().call_soon(timeline.append, next_type)
+        return original_matches(event, types, where)
+
+    monkeypatch.setattr(Event, "matches", counted_matches)
+
+    if negative:
+        with pytest.raises(ExpectationError):
+            await watcher.expect_none("error")
+        assert watcher.cursor == 0
+    else:
+        event = await watcher.expect(["turn_result", "error"])
+        assert event.index == 6
+        assert watcher.cursor == 7
+
+    assert checked == list(range(7))
+
+
+@pytest.mark.asyncio
+async def test_where_wait_rechecks_old_events_after_condition_changes() -> None:
+    timeline = build(("text", {"value": "old"}))
+    watcher = Watcher(timeline, default_within=1.0)
+    first_check = asyncio.Event()
+    expected = "new"
+
+    def where(event: Event) -> bool:
+        first_check.set()
+        return event["value"] == expected
+
+    task = asyncio.create_task(watcher.expect("text", where=where))
+    await first_check.wait()
+    expected = "old"
+    timeline.append("heartbeat")
+
+    match = await task
+
+    assert match.index == 0
+    assert watcher.cursor == 1
+
+
+@pytest.mark.asyncio
+async def test_stable_wait_handles_cursor_advance_and_rollback() -> None:
+    timeline = Timeline("test", started_at=0.0)
+    timeline.append("text")
+    first_check = asyncio.Event()
+    tail_check = asyncio.Event()
+
+    def predicate(event: Event) -> bool:
+        if event.index == 0:
+            first_check.set()
+        if event.index == 2:
+            tail_check.set()
+        return event.type == "result"
+
+    task = asyncio.create_task(
+        timeline.wait_for(predicate, within=1.0, stable_predicate=True)
+    )
+    await first_check.wait()
+
+    timeline.append("result")
+    timeline.set_cursor(2)
+    timeline.append("text")
+    await tail_check.wait()
+
+    timeline.set_cursor(0)
+    timeline.append("heartbeat")
+    match = await task
+
+    assert match is not None
+    assert match.index == 1
+    assert timeline.cursor == 0
+
+
+@pytest.mark.asyncio
+async def test_cancelling_one_stable_wait_does_not_cancel_another() -> None:
+    timeline = Timeline("test", started_at=0.0)
+    timeline.append("text")
+    result_started = asyncio.Event()
+    error_started = asyncio.Event()
+
+    def result_predicate(event: Event) -> bool:
+        result_started.set()
+        return event.type == "result"
+
+    def error_predicate(event: Event) -> bool:
+        error_started.set()
+        return event.type == "error"
+
+    result_task = asyncio.create_task(
+        timeline.wait_for(result_predicate, within=1.0, stable_predicate=True)
+    )
+    error_task = asyncio.create_task(
+        timeline.wait_for(error_predicate, within=1.0, stable_predicate=True)
+    )
+    await asyncio.gather(result_started.wait(), error_started.wait())
+
+    result_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await result_task
+
+    timeline.append("error")
+    match = await error_task
+
+    assert match is not None
+    assert match.index == 1
+
+
+@pytest.mark.asyncio
+async def test_stable_wait_can_scan_from_start_without_waiting() -> None:
+    timeline = build("text", "result")
+    timeline.set_cursor(2)
+
+    match = await timeline.wait_for(
+        lambda event: event.type == "text",
+        within=0,
+        from_cursor=False,
+        stable_predicate=True,
+    )
+
+    assert match is not None
+    assert match.index == 0
+
+
+@pytest.mark.asyncio
 async def test_expect_timeout_reports_timeline_and_frames() -> None:
     timeline = build("turn_started")
     frames = FrameLog()
