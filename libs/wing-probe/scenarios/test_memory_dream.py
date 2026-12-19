@@ -4,14 +4,60 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime
 
 import pytest
 import yaml
+from _metrics_helpers import scrape_metrics
 
 from wing_probe import Probe, Turn, Usage, read_only_connect
+from wing_probe.driver import DriverHttpError
+from wing_probe.metrics_text import MetricsText, Series
 
 MODEL = "probe/dream"
 DREAM = {"purpose": "dream"}
+
+
+def _dream_metrics(metrics: MetricsText) -> dict[Series, float]:
+    return {
+        (name, labels): sample.value
+        for (name, labels), sample in metrics.samples.items()
+        if name.startswith(("wing_aside_", "wing_dream_"))
+    }
+
+
+def _assert_dream_metrics(
+    before: MetricsText,
+    after: MetricsText,
+    *,
+    aside: dict[str, int],
+    batches: dict[str, int],
+    inserted: int = 0,
+) -> None:
+    old = _dream_metrics(before)
+    new = _dream_metrics(after)
+    assert new.keys() == old.keys()
+    attempts = sum(batches.values())
+    expected = {
+        ("wing_aside_started_total", (("purpose", "dream"),)): attempts,
+        ("wing_dream_started_total", ()): attempts,
+        **{
+            (
+                "wing_aside_finished_total",
+                (("outcome", outcome), ("purpose", "dream")),
+            ): count
+            for outcome, count in aside.items()
+        },
+        **{
+            ("wing_dream_finished_total", (("outcome", outcome),)): count
+            for outcome, count in batches.items()
+        },
+    }
+    if inserted:
+        expected["wing_dream_notes_total", (("outcome", "inserted"),)] = inserted
+    assert {
+        key: value - old[key] for key, value in new.items() if value != old[key]
+    } == expected
 
 
 def _answer(text: str) -> Turn:
@@ -48,6 +94,7 @@ async def test_dreams_append_with_the_frozen_prefix_and_visible_outcomes(
     )
     session = await probe.session(model=MODEL)
     http = probe.driver_required.http
+    metrics_before = await scrape_metrics(http)
     partial = await session.chat("truncated main")
     assert partial.data["subtype"] == "success"
     assert partial.data["result"] == "partial main reply"
@@ -55,6 +102,7 @@ async def test_dreams_append_with_the_frozen_prefix_and_visible_outcomes(
         await session.chat(f"task {index}")
     await session.watch.expect_none("aside_started", where=DREAM, within=1.2)
     assert len(probe.requests_for(MODEL)) == 6
+    assert _dream_metrics(await scrape_metrics(http)) == _dream_metrics(metrics_before)
 
     await session.chat("task 6")
     await session.watch.expect("done")
@@ -94,29 +142,44 @@ async def test_dreams_append_with_the_frozen_prefix_and_visible_outcomes(
     assert head is not None and head["fp"] == main_call["fp"]
 
     first = (
-        await http.request("POST", "/api/memory/query", body={"text": "zeolite policy"})
+        await http.request(
+            "POST", "/api/memory/search", body={"text": "zeolite policy"}
+        )
     )["items"][0]
     assert first["source"] == "dream" and first["session_id"] == session.session_id
     assert first["message_uuid"] == frozen_message["uuid"]
-    assert (
-        "content" not in first
-        and "model_name" not in first
-        and "workspace" not in first
-    )
+    assert type(first["id"]) is int and first["id"] > 0
+    assert first["workspace"] == str(probe.workspace)
+    assert first["model_name"] == MODEL
+    assert datetime.fromisoformat(first["ts"]).tzinfo is not None
+    assert "content" not in first and "updated_at" not in first
 
     for index in range(7, 13):
         await session.chat(f"task {index}")
     await session.watch.expect("notice", where={"message": "记忆整理已保存 1 条。"})
     third = (
         await http.request(
-            "POST", "/api/memory/query", body={"text": "basalt verification"}
+            "POST", "/api/memory/search", body={"text": "basalt verification"}
         )
     )["items"][0]
     assert third["id"] != first["id"]
-    detail = (
-        await http.request("POST", "/api/memory/query", body={"id": first["id"]})
-    )["items"][0]
+    first_path = f"/api/memory/{first['id']}"
+    detail = await http.request("GET", first_path)
     assert detail["content"] == "Instructions for zeolite policy"
+    updated = await http.request("PATCH", first_path, body={"content": "Use corundum"})
+    assert updated["id"] == first["id"] and updated["source"] == "dream"
+    assert updated["ts"] == first["ts"] and updated["updated_at"]
+    edited = await http.request("GET", first_path)
+    assert edited["content"] == "Use corundum" and edited["summary"] == first["summary"]
+    assert edited["message_uuid"] == frozen_message["uuid"]
+    matches = await http.request(
+        "POST", "/api/memory/search", body={"text": "corundum"}
+    )
+    assert [item["id"] for item in matches["items"]] == [first["id"]]
+    assert await http.request("DELETE", first_path) == {"id": first["id"]}
+    with pytest.raises(DriverHttpError) as removed:
+        await http.request("GET", first_path)
+    assert removed.value.status == 404
 
     for index in range(13, 19):
         await session.chat(f"task {index}")
@@ -126,9 +189,106 @@ async def test_dreams_append_with_the_frozen_prefix_and_visible_outcomes(
     await session.watch.expect_none("aside_started", where=DREAM, within=1.2)
     assert len(probe.requests_for(MODEL)) == 22
     missing = await http.request(
-        "POST", "/api/memory/query", body={"text": "forbidden halite"}
+        "POST", "/api/memory/search", body={"text": "forbidden halite"}
     )
     assert missing["items"] == []
+    _assert_dream_metrics(
+        metrics_before,
+        await scrape_metrics(http),
+        aside={"success": 3},
+        batches={"saved": 2, "invalid": 1},
+        inserted=3,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.probe_env(models=[MODEL])
+@pytest.mark.parametrize(
+    "body,aside_outcome,dream_outcome",
+    [("[]", "success", "empty"), ("", "error", "generation_error")],
+)
+async def test_dream_terminal_metrics_without_notes(
+    probe: Probe, body: str, aside_outcome: str, dream_outcome: str
+) -> None:
+    await _enable_dream(probe)
+    http = probe.driver_required.http
+    before = await scrape_metrics(http)
+    assert before.value("wing_dream_started_total") == 0
+    for outcome in (
+        "timeout",
+        "cancelled",
+        "generation_error",
+        "invalid",
+        "empty",
+        "unconfirmed",
+        "partial",
+        "write_error",
+        "saved",
+    ):
+        assert before.value("wing_dream_finished_total", outcome=outcome) == 0
+    for outcome in ("inserted", "failed", "unconfirmed", "skipped"):
+        assert before.value("wing_dream_notes_total", outcome=outcome) == 0
+    for purpose in ("btw", "dream", "other"):
+        assert before.value("wing_aside_started_total", purpose=purpose) == 0
+        for outcome in ("success", "error", "cancelled"):
+            assert (
+                before.value(
+                    "wing_aside_finished_total", purpose=purpose, outcome=outcome
+                )
+                == 0
+            )
+    probe.register(MODEL, *(_answer(f"main {i}") for i in range(6)), _answer(body))
+    session = await probe.session(model=MODEL)
+    for i in range(6):
+        await session.chat(f"task {i}")
+    await session.watch.expect(
+        "aside_done" if aside_outcome == "success" else "aside_failed", where=DREAM
+    )
+    _assert_dream_metrics(
+        before,
+        await scrape_metrics(http),
+        aside={aside_outcome: 1},
+        batches={dream_outcome: 1},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(160)
+@pytest.mark.probe_env(models=[MODEL], provider_extra={"timeout_first_chunk": 150})
+@pytest.mark.parametrize("outcome", ["cancelled", "timeout"])
+async def test_delayed_dream_reply_is_discarded(probe: Probe, outcome: str) -> None:
+    await _enable_dream(probe)
+    http = probe.driver_required.http
+    before = await scrape_metrics(http)
+    delay = 123 if outcome == "timeout" else 2
+    probe.register(
+        MODEL,
+        *(_answer(f"main {i}") for i in range(6)),
+        Turn.of(text=json.dumps([_record("late note")]), header_delay=delay),
+    )
+    session = await probe.session(model=MODEL)
+    for i in range(6):
+        await session.chat(f"task {i}")
+    await session.watch.expect("aside_started", where=DREAM)
+    async with asyncio.timeout(5):
+        while len(probe.requests_for(MODEL)) < 7:
+            await asyncio.sleep(0.01)
+    if outcome == "cancelled":
+        await session.interrupt()
+    else:
+        await session.watch.expect(
+            "notice", where={"message": "记忆整理超时，未保存记录。"}, within=130
+        )
+    await session.watch.expect(
+        "aside_failed", where={**DREAM, "message": "interrupted"}
+    )
+    _assert_dream_metrics(
+        before, await scrape_metrics(http), aside={"cancelled": 1}, batches={outcome: 1}
+    )
+    await session.watch.expect_none("aside_done", where=DREAM, within=4)
+    _assert_dream_metrics(
+        before, await scrape_metrics(http), aside={"cancelled": 1}, batches={outcome: 1}
+    )
 
 
 @pytest.mark.asyncio
