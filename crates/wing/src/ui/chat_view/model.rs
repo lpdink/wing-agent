@@ -694,7 +694,10 @@ impl ChatView {
     pub fn invalidate_cells(&mut self) {
         self.cell_heights.structure_changed(0);
         for cached in &mut self.cells {
-            cached.invalidate();
+            cached.invalidate_palette();
+        }
+        for pending in &mut self.pending {
+            pending.cell.invalidate_palette();
         }
     }
 

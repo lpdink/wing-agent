@@ -9,6 +9,8 @@
 //! 够走完「搜索定位 → 编辑提交 → 预览 / 保存」的真实按键路径。
 
 use std::collections::HashMap;
+use std::fs;
+use std::process::Command;
 
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
@@ -53,6 +55,7 @@ use crate::app::settings::InterfaceSaveReport;
 use crate::app::settings::changed_leaf_paths;
 use crate::app::settings::save_notice_ok;
 use crate::app::settings::save_notice_text;
+use crate::config::Appearance;
 use crate::config::rendering::ImagesMode;
 use crate::shared::panels::settings::InterfaceSource;
 use crate::shared::panels::settings::RowAction;
@@ -62,6 +65,7 @@ use crate::shared::panels::settings::SettingsAction;
 use crate::shared::panels::settings::SettingsPanel;
 use crate::shared::panels::settings::View;
 use crate::ui::chat_view::ChatCell;
+use crate::ui::chat_view::Submission;
 use crate::ui::toast::ToastKind;
 
 // ── 目录夹具 ───────────────────────────────────────────────
@@ -1305,6 +1309,47 @@ fn closing_the_panel_drops_the_open_and_reload_flags() {
     app.close_settings_panel(false);
     assert!(!app.settings_pending && !app.settings_reload_pending);
     assert!(app.interface_catalog.is_none());
+}
+
+#[test]
+fn r_reload_reads_disk_palette_in_an_isolated_home() {
+    const CHILD_ENV: &str = "WING_P102_R_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let mut app = app_with_settings_panel();
+        app.chat
+            .push_pending("queued".into(), Submission::text("queued body"));
+        let pending_generation = app.chat.pending[0].cell.generation();
+
+        app.reload_settings();
+
+        assert_eq!(app.palette.appearance, Appearance::Light);
+        assert_eq!(
+            app.palette.surface,
+            ratatui::style::Color::Rgb(231, 236, 243)
+        );
+        assert_eq!(
+            app.chat.pending[0].cell.generation(),
+            pending_generation + 1,
+            "R must invalidate queued cells after reading the disk palette"
+        );
+        return;
+    }
+
+    let home = std::env::temp_dir().join(format!("wing-p102-r-{}", std::process::id()));
+    fs::create_dir_all(home.join("tui")).unwrap();
+    fs::write(home.join("tui/config.yaml"), "colors:\n  preset: light\n").unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "app::tests::settings::r_reload_reads_disk_palette_in_an_isolated_home",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .env("WING_HOME", &home)
+        .status()
+        .unwrap();
+    fs::remove_dir_all(&home).unwrap();
+    assert!(status.success(), "isolated R child failed: {status}");
 }
 
 // ── 9. 保存载荷：密文红线（接线级） ────────────────────────

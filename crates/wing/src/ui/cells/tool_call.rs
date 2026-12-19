@@ -109,6 +109,25 @@ fn strip_cr(s: &str) -> &str {
 }
 
 impl WriteHighlightCache {
+    fn highlight(content: &str, lang: &str, syntax_theme: SyntaxTheme) -> Vec<MarkdownLine> {
+        content
+            .split('\n')
+            .map(|line| {
+                let clean = strip_cr(line);
+                syntax::highlight_single_line(clean, lang, syntax_theme)
+                    .unwrap_or_else(|| plain_line(clean))
+            })
+            .collect()
+    }
+
+    pub(crate) fn set_syntax(&mut self, syntax_theme: SyntaxTheme) {
+        if self.syntax == syntax_theme {
+            return;
+        }
+        self.highlighted_lines = Self::highlight(&self.raw_content, &self.lang, syntax_theme);
+        self.syntax = syntax_theme;
+    }
+
     /// Create or update the cache incrementally.
     ///
     /// Falls back to plain-text rendering when path has no detectable
@@ -136,19 +155,8 @@ impl WriteHighlightCache {
             // Use split('\n') (not .lines()) to preserve trailing empty line
             // from content ending with '\n' — keeps incremental path consistent.
             _ => {
-                let raw_lines: Vec<&str> = content.split('\n').collect();
-                let highlighted: Vec<MarkdownLine> = raw_lines
-                    .iter()
-                    .map(|line| {
-                        let clean = strip_cr(line);
-                        syntax::highlight_single_line(clean, &lang, syntax_theme)
-                            .unwrap_or_else(|| plain_line(clean))
-                    })
-                    .collect();
-                let last_line_raw = raw_lines
-                    .last()
-                    .map(|s| strip_cr(s).to_string())
-                    .unwrap_or_default();
+                let highlighted = Self::highlight(content, &lang, syntax_theme);
+                let last_line_raw = strip_cr(content.rsplit('\n').next().unwrap_or("")).to_string();
                 return Some(WriteHighlightCache {
                     raw_content: content.to_string(),
                     lang,
@@ -488,6 +496,12 @@ impl ToolCallBlock {
             self.args_parse_count += 1;
         }
         true
+    }
+
+    pub(crate) fn refresh_stream_syntax(&mut self, syntax: SyntaxTheme) {
+        if let Some(cache) = self.stream_highlight.as_mut() {
+            cache.set_syntax(syntax);
+        }
     }
 
     pub fn set_execution_timing(&mut self, timing: ToolExecutionTiming) {
