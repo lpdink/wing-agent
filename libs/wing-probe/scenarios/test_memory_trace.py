@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import os
+import shlex
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -358,3 +360,61 @@ async def test_trace_reports_a_replaced_archive_and_recovers_original_prefix(
         replacement.replace(archive)
     recovered = await _wait_query(probe, original, warnings=False)
     assert recovered["items"] == [hit]
+
+
+@pytest.mark.skipif(
+    "WING_BIN" not in os.environ, reason="WING_BIN must point to a built Rust wing CLI"
+)
+async def test_trace_keeps_bash_memory_cli_output_but_skips_the_memory_tool(
+    probe: Probe,
+) -> None:
+    cli = Path(os.environ["WING_BIN"]).resolve(strict=True)
+    note = {
+        "summary": "Synthetic recall evidence",
+        "content": "Exact body contains --bash-recall-sphene.",
+    }
+    receipt = await probe.driver_required.http.request(
+        "POST", "/api/memory/save", body=note
+    )
+    command = shlex.join([str(cli), "memory", "query", "--id", receipt["id"], "--json"])
+    probe.register(
+        MODEL,
+        Turn.of(
+            tool_calls=[
+                ToolCall("Bash", {"command": command}, id="cli-query"),
+                ToolCall("MemoryQuery", {"id": receipt["id"]}, id="builtin-query"),
+            ]
+        ),
+        Turn.of(text="Both queries completed."),
+    )
+    session = await probe.session(tools=["Bash", "MemoryQuery"], yolo=True)
+    assert (await session.chat("Read the saved fixture through both tools.")).data[
+        "subtype"
+    ] == "success"
+    events = {
+        event.data["tool_call_id"]: event.data
+        for event in session.watch.events("tool_call_result")
+    }
+    assert set(events) == {"cli-query", "builtin-query"}, events
+    assert all(event["tool_success"] is True for event in events.values()), events
+    cli_output = events["cli-query"]["tool_result"].split("\n", 1)[1]
+    assert json.loads(cli_output) == {"items": [{**receipt, **note}]}
+    assert note["content"] in events["builtin-query"]["tool_result"]
+    view = probe.history(session)
+    (bash_row,) = [
+        row for row in view.messages() if row.get("tool_call_id") == "cli-query"
+    ]
+    assert not probe.check_invariants([view])
+
+    await _restart(probe, _config(probe), enabled=True)
+    result = await _wait_query(probe, "--bash-recall-sphene", warnings=False)
+    assert len(result["items"]) == 2, result
+    (explicit,) = [hit for hit in result["items"] if hit["source"] == "explicit"]
+    (trace,) = [hit for hit in result["items"] if hit["source"] == "trace"]
+    assert explicit["id"] == receipt["id"]
+    assert (
+        trace["session_id"] == session.session_id
+        and trace["message_uuid"] == bash_row["uuid"]
+    ), trace
+    (detail,) = (await _query(probe, id=trace["id"]))["items"]
+    assert command in detail["content"] and note["content"] in detail["content"], detail
