@@ -498,12 +498,13 @@ class FileMessageLog(MessageLog):
             self.delete_aux(key)
             return None
 
-    def write_aux(self, key: str, data: dict[str, Any]) -> None:
+    def write_aux(self, key: str, data: dict[str, Any]) -> bool:
         if self._sealed:
             record_error("store", "sealed_drop")
             log.warning(f"Message log sealed ('{self._path.name}'), dropping write_aux")
-            return
+            return False
         atomic_write_json(self._aux_path(key), data)
+        return True
 
     def delete_aux(self, key: str) -> bool:
         if self._sealed:

@@ -74,11 +74,7 @@ class PendingCompact:
 
 
 class CompactionAborted(RuntimeError):
-    """手动压缩在写链前发现窗口已被改动（并发 rewind / 热切工具注入 reminder）。
-
-    这次摘要作废、链未被触碰，调用方可以**原样重试**。网关因此把它映射成 409
-    （"等它过去再试"这类可行动结论），而不是 400（参数 / 状态错误）。
-    """
+    """手动压缩无法继续，消息链未变，调用方可以重试。网关映射为 409。"""
 
 
 class CompactionGenerationError(RuntimeError):
@@ -147,6 +143,8 @@ _COMPACT_TAGS = (
     _COMPACT_MODIFIED_FILES_TAG,
 )
 """摘要嵌入前剥掉的标签：`<summary>`（输出契约）与本模板的三个块。"""
+
+_COMPACT_TAG_PATTERN = re.compile(rf"</?(?:{'|'.join(_COMPACT_TAGS)})(?:\s[^<>]*)?/?>")
 
 _FILE_OP_TOOLS = frozenset({"Read", "Write", "Edit"})
 """计入文件清单的工具。ReadImage / Glob / Grep / Bash 不算——它们不表示"动过这个文件"。"""
@@ -498,7 +496,7 @@ class Compactor:
             return summary, CompactOutputFormat.EMPTY_SUMMARY
         if response.tool_attempted or response.tool_calls or response.tool_call_deltas:
             return summary, CompactOutputFormat.TOOL_ATTEMPTED
-        if match.span() != (0, len(text)) or body != summary:
+        if match.span() != (0, len(text)) or _COMPACT_TAG_PATTERN.search(body):
             return summary, CompactOutputFormat.NONCANONICAL
         return summary, CompactOutputFormat.VALID
 

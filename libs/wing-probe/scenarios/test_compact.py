@@ -675,6 +675,16 @@ async def test_interrupt_cancels_manual_compact(probe: Probe) -> None:
         ("<summary>first</summary><summary>second</summary>", "noncanonical", "first"),
         ("<summary>  </summary>", "empty_summary", ""),
         ("<summary><read-files></read-files></summary>", "empty_summary", ""),
+        (
+            "<summary>valid text<read-files /></summary>",
+            "noncanonical",
+            "valid text<read-files />",
+        ),
+        (
+            '<summary>x<summary attr="bad">foo</summary>',
+            "noncanonical",
+            'x<summary attr="bad">foo',
+        ),
     ],
 )
 async def test_manual_compact_accepts_noncanonical_output(

@@ -444,6 +444,33 @@ async def test_manual_compaction_http_timeout_settles_actual_cancellation(
             False,
         ),
         (
+            LLMResponse(content="<summary>valid text<read-files /></summary>"),
+            "generated",
+            "noncanonical",
+            False,
+        ),
+        (
+            LLMResponse(content='<summary>x<summary attr="bad">foo</summary>'),
+            "generated",
+            "noncanonical",
+            False,
+        ),
+        (
+            LLMResponse(
+                content="<summary>visible<read-files /></summary>",
+                tool_attempted=True,
+            ),
+            "generated",
+            "tool_attempted",
+            False,
+        ),
+        (
+            LLMResponse(content="<summary>mentions <summary-example /></summary>"),
+            "generated",
+            "valid",
+            False,
+        ),
+        (
             LLMResponse(
                 content="<summary>visible</summary>", reasoning_content="hidden"
             ),
@@ -656,21 +683,20 @@ def test_restored_compaction_does_not_settle_an_applied_candidate_twice(
 
 
 @pytest.mark.parametrize("recovery", ["restart", "retry", "replace"])
-def test_discard_waits_for_confirmed_pending_cleanup(tmp_path, monkeypatch, recovery):
+def test_discard_persists_invalidation_when_unlink_fails(
+    tmp_path, monkeypatch, recovery
+):
     cm, pending = _pending_compaction_on_disk(tmp_path)
     log = cm._messages._log
     assert isinstance(log, FileMessageLog)
     before = _samples()
+    discarded = 'wing_compactions_total{mode="auto",outcome="discarded"}'
     with monkeypatch.context() as patch:
         patch.setattr(Path, "unlink", MagicMock(side_effect=PermissionError))
-        unreadable = MagicMock(return_value=None)
-        patch.setattr(log, "read_aux", unreadable)
-        cm._discard_pending_compact()
-        unreadable.assert_not_called()
-    assert cm._pending_compact_result is None
-    assert cm._load_pending_compact() == pending
-    discarded = 'wing_compactions_total{mode="auto",outcome="discarded"}'
-    assert _delta(before, discarded) == 0
+        assert cm._discard_pending_compact()
+        assert cm._pending_compact_result is None
+        assert log.read_aux("pending_compact") == {"discarded": pending.node_uuid}
+    assert _delta(before, discarded) == 1
 
     if recovery == "restart":
         cm = ContextManager(
@@ -682,7 +708,6 @@ def test_discard_waits_for_confirmed_pending_cleanup(tmp_path, monkeypatch, reco
         )
         cm._persist_pending_compact(replacement)
         cm._pending_compact_result = replacement
-        assert cm._load_pending_compact() == replacement
         assert cm.append_with_pending_compact(
             Message(role="user", content="next"), list
         )
@@ -690,10 +715,120 @@ def test_discard_waits_for_confirmed_pending_cleanup(tmp_path, monkeypatch, reco
             _delta(before, 'wing_compactions_total{mode="auto",outcome="applied"}') == 1
         )
     else:
-        cm._discard_pending_compact()
-        assert log.read_aux("pending_compact") is None
+        assert cm._load_pending_compact() is None
     assert _delta(before, discarded) == 1
     cm._discard_pending_compact()
+    assert _delta(before, discarded) == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_manual_compaction_cannot_revive_discarded_candidate(
+    tmp_path, monkeypatch
+):
+    cm, pending = _pending_compaction_on_disk(tmp_path)
+    log = cm._messages._log
+    assert isinstance(log, FileMessageLog)
+    provider = MagicMock(spec=ModelProvider)
+
+    async def generate(*args, **kwargs):
+        yield LLMResponse(content="missing summary tags")
+
+    provider.generate = generate
+    original_window = cm.get_context_window()
+    before = _samples()
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", MagicMock(side_effect=PermissionError))
+        with pytest.raises(RuntimeError, match="can't extract summary"):
+            await cm.do_manual_compact("m", provider, list)
+        assert cm._pending_compact_result is None
+        assert cm.get_context_window() == original_window
+        assert log.read_aux("pending_compact") == {"discarded": pending.node_uuid}
+
+    restored_log = FileMessageLog(log.path)
+    restored = ContextManager(
+        cm.id, TrackedList.load(restored_log, Message), "system", Compactor(200, 50)
+    )
+    message = Message(role="user", content="next")
+    assert not restored.append_with_pending_compact(message, list)
+    restored.add_message(message)
+    assert restored.get_context_window() == [*original_window, message]
+    assert restored._messages.find(pending.node_uuid) is None
+    assert restored_log.read_aux("pending_compact") is None
+    for mode, expected in (("auto", "discarded"), ("manual", "failed")):
+        for outcome in ("applied", "discarded", "failed", "cancelled"):
+            assert _delta(
+                before, f'wing_compactions_total{{mode="{mode}",outcome="{outcome}"}}'
+            ) == (outcome == expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["replace", "sealed"])
+async def test_unconfirmed_discard_keeps_candidate_and_blocks_manual_generation(
+    tmp_path, monkeypatch, failure
+):
+    cm, pending = _pending_compaction_on_disk(tmp_path)
+    log = cm._messages._log
+    assert isinstance(log, FileMessageLog)
+    provider = MagicMock(spec=ModelProvider)
+    original_window = cm.get_context_window()
+    before = _samples()
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", MagicMock(side_effect=PermissionError))
+        if failure == "sealed":
+            log.seal()
+        else:
+            patch.setattr("wing.common.fs.os.replace", MagicMock(side_effect=OSError))
+        with pytest.raises(CompactionAborted, match="could not confirm.*discard"):
+            await cm.do_manual_compact("m", provider, list)
+    provider.generate.assert_not_called()
+    assert cm._pending_compact_result == cm._load_pending_compact() == pending
+    assert cm.get_context_window() == original_window
+    assert _delta(before, 'wing_compaction_started_total{mode="manual"}') == 0
+    for mode in ("auto", "manual"):
+        for outcome in ("applied", "discarded", "failed", "cancelled"):
+            assert (
+                _delta(
+                    before,
+                    f'wing_compactions_total{{mode="{mode}",outcome="{outcome}"}}',
+                )
+                == 0
+            )
+
+    restored_log = FileMessageLog(log.path)
+    restored = ContextManager(
+        cm.id, TrackedList.load(restored_log, Message), "system", Compactor(200, 50)
+    )
+    assert restored._pending_compact_result == pending
+    assert restored._discard_pending_compact()
+    assert restored_log.read_aux("pending_compact") is None
+    assert restored._discard_pending_compact()
+    assert (
+        _delta(before, 'wing_compactions_total{mode="auto",outcome="discarded"}') == 1
+    )
+
+
+def test_stale_pending_compaction_warns_and_retries_unconfirmed_discard(
+    tmp_path, monkeypatch
+):
+    cm, pending = _pending_compaction_on_disk(tmp_path)
+    cm.rewind(pending.start_uuid)
+    notice = MagicMock()
+    cm.on_background_compaction_failure = notice
+    before = _samples()
+    discarded = 'wing_compactions_total{mode="auto",outcome="discarded"}'
+    message = Message(role="user", content="next")
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", MagicMock(side_effect=PermissionError))
+        patch.setattr("wing.common.fs.os.replace", MagicMock(side_effect=OSError))
+        assert not cm.append_with_pending_compact(message, list)
+        assert not cm.append_with_pending_compact(message, list)
+        notice.assert_called_once_with()
+        assert cm._pending_compact_result == cm._load_pending_compact() == pending
+        assert _delta(before, discarded) == 0
+
+    assert not cm.append_with_pending_compact(message, list)
+    assert cm._pending_compact_result is None
+    assert cm._load_pending_compact() is None
     assert _delta(before, discarded) == 1
 
 

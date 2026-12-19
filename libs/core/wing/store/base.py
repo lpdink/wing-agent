@@ -125,8 +125,8 @@ class MessageLog(ABC):
         """
 
     @abstractmethod
-    def write_aux(self, key: str, data: dict[str, Any]) -> None:
-        """写入辅助数据。"""
+    def write_aux(self, key: str, data: dict[str, Any]) -> bool:
+        """Write auxiliary data. Return false if the backend skipped the write."""
 
     @abstractmethod
     def delete_aux(self, key: str) -> bool:
