@@ -125,6 +125,8 @@ jobs:
       - name: Install ripgrep
         run: sudo apt-get update && sudo apt-get install -y ripgrep
 
+      - uses: dtolnay/rust-toolchain@stable
+
       # 采集链路与两个比对脚本的自检（纯 stdlib，不跑场景）：链路坏了要在这里红，
       # 而不是产出一份"跑了但没数据"的评论。
       - name: Selftests (coverage plumbing)

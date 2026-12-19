@@ -15,7 +15,9 @@ from wing.schema import CacheObservation, LLMUsage, Message
 from wing.schema.cache import PURPOSE_ASIDE
 
 PURPOSE_BTW = "btw"
-"""`/btw` 的 purpose 词（事件与账本共用；将来 ``dream`` / ``predict`` 平级）。"""
+"""`/btw` 的 purpose 词（事件与账本共用）。"""
+
+PURPOSE_DREAM = "dream"
 
 DELTA_TEXT: Final = "text"
 DELTA_REASONING: Final = "reasoning"
@@ -70,6 +72,8 @@ class AsideResult:
     model: str
     provider: str
     duration_ms: int
+    tool_attempted: bool = False
+    """Includes unusable tool blocks observed by the provider during a Dream."""
 
 
 class AsideError(RuntimeError):
@@ -94,6 +98,7 @@ __all__ = [
     "DELTA_TEXT",
     "DeltaKind",
     "PURPOSE_BTW",
+    "PURPOSE_DREAM",
     "AsideEmpty",
     "AsideError",
     "AsideInterrupted",

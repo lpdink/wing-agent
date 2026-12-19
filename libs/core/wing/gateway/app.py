@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import TYPE_CHECKING
 
 from fastapi import FastAPI, Request
@@ -107,32 +107,33 @@ def create_app(server: GatewayServer, terminals: TerminalService) -> FastAPI:
         单测与嵌入式使用零副作用。
         """
         install_loop_exception_logger()
-        server.start_background()
-        loop_lag_sampler.start()
-        await watchdog.start()
         try:
+            server.start_background()
+            loop_lag_sampler.start()
+            await watchdog.start()
             await server.start_fleet()
             yield
         finally:
-            await server.fleet.stop()
-            await loop_lag_sampler.stop()
-            await watchdog.stop()
-            await terminals.shutdown()
-            # 在场会话的用量账本先落盘（回合收尾之外的兜底：回合进行中进程
-            # 退出也不丢最后一次累计）；setup mode 下没有会话（runtime 是替身）。
-            if not server.in_setup_mode:
-                server.runtime.sm.flush_usage()
-            await server.stop_background()
-            # provider 池是全进程共享资源，生命周期随进程：lifespan 收尾
-            # （uvicorn 优雅停机，含 /api/shutdown → SIGTERM 路径）是它的
-            # 终结入口——关掉全部 client，释放 keepalive socket。
+            from wing.db import close_database
             from wing.provider.pool import close_providers
 
-            await close_providers()
-            # 进程级 SQLite（审计行 / 唤醒触发器）：连接同样随进程收尾，幂等。
-            from wing.db import close_database
-
-            close_database()
+            runtime = None if server.in_setup_mode else server.runtime
+            async with AsyncExitStack() as cleanup:
+                # 逆序收尾。后台任务停稳后再关闭其依赖的存储。
+                cleanup.callback(close_database)
+                cleanup.push_async_callback(close_providers)
+                if runtime is not None:
+                    cleanup.push_async_callback(runtime.close_memory)
+                cleanup.push_async_callback(server.stop_background)
+                if runtime is not None:
+                    cleanup.callback(runtime.sm.flush_usage)
+                cleanup.push_async_callback(terminals.shutdown)
+                cleanup.push_async_callback(watchdog.stop)
+                cleanup.push_async_callback(loop_lag_sampler.stop)
+                cleanup.push_async_callback(server.fleet.stop)
+                if runtime is not None:
+                    # LIFO: drain Dream before the provider, memory, and cache dependencies.
+                    cleanup.push_async_callback(runtime.sm.stop_dreaming)
 
     app = FastAPI(
         title=OPENAPI_METADATA["title"],

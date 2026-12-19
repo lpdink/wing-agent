@@ -74,7 +74,9 @@ from .tags import TagMutation, apply_tag_ops, sanitize_tag_meta, sanitize_tags
 from .usage import UsageTracker
 
 if TYPE_CHECKING:
+    from wing.memory.service import MemoryService
     from wing.agent import WingAgent
+    from wing.agent.dream import DreamSettings
     from wing.agent.inbox import InputRequestIds
     from wing.event.base import AgentInfo, SessionStatus
 
@@ -190,7 +192,9 @@ def _build_runtime(
     store: SessionStore,
     workspace: str | None,
     *,
+    memory: MemoryService | None = None,
     input_request_ids: InputRequestIds | None = None,
+    dream_settings: DreamSettings | None = None,
 ) -> tuple[ContextManager, "WingAgent"]:
     """按模板装配一对 (ContextManager, WingAgent)。
 
@@ -222,7 +226,9 @@ def _build_runtime(
         max_turns=template.max_turns,
         yolo=template.yolo,
         media=media,
+        memory=memory,
         input_request_ids=input_request_ids,
+        dream_settings=dream_settings if store.name == "file" else None,
     )
     return context_manager, agent
 
@@ -297,6 +303,8 @@ class Session:
         agent: "WingAgent",
         store: SessionStore,
         workspace: str | None = None,
+        *,
+        dream_settings: DreamSettings | None = None,
     ) -> None:
         """底层构造器——由 from_template 调用，不建议直接使用。"""
         # 摘除标志（见 `detach`）：封住摘除后的 metadata / 账本落盘。构造期就要
@@ -306,6 +314,7 @@ class Session:
         self._session_id = session_id
         self._messages = messages
         self._store = store
+        self._dream_settings = dream_settings
         # 元数据写入成功或运行状态变更后通知列表。在场会话通过这个绑定方法
         # 有意强引用 SessionManager，维持记账分派，直到 detach 解绑。
         self.on_list_change: Callable[[str], None] | None = None
@@ -361,6 +370,9 @@ class Session:
         messages: TrackedList[ChainNode],
         store: SessionStore,
         workspace: str | None = None,
+        *,
+        memory: MemoryService | None = None,
+        dream_settings: DreamSettings | None = None,
     ) -> "Session":
         """从模板构建全新 Session。
 
@@ -372,7 +384,13 @@ class Session:
             workspace: 工作目录
         """
         context_manager, agent = _build_runtime(
-            template, session_id, messages, store, workspace
+            template,
+            session_id,
+            messages,
+            store,
+            workspace,
+            memory=memory,
+            dream_settings=dream_settings,
         )
 
         session = cls(
@@ -382,6 +400,7 @@ class Session:
             agent=agent,
             store=store,
             workspace=workspace,
+            dream_settings=dream_settings,
         )
         session._template_name = template.name
         session._metadata.template_name = template.name
@@ -464,7 +483,9 @@ class Session:
             self._messages,
             self._store,
             self._metadata.workspace,
+            memory=old_agent.memory,
             input_request_ids=old_agent.input_request_ids,
+            dream_settings=self._dream_settings,
         )
         old_agent.on_status_change = None
         self._agent.on_status_change = self._list_changed
@@ -885,6 +906,10 @@ class Session:
         """把用量账本落一次盘（回合收尾 / 释放 / 进程退出前的落盘点；no-op 幂等）。"""
         self._usage.flush()
 
+    def stop_dreaming(self) -> asyncio.Task[None] | None:
+        self._dream_settings = None
+        return self._agent.stop_dreaming()
+
     def detach(self) -> None:
         """与会话解绑（逐出路径专用）：此后本对象的落盘写口全部封住（幂等）。
 
@@ -899,6 +924,7 @@ class Session:
         列表通知（``on_list_change``）解绑后，Session 释放对 SessionManager 的引用。
         """
         self._detached = True
+        self.stop_dreaming()
         self.on_list_change = None
         self._agent.on_status_change = None
         self._usage.seal()

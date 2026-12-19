@@ -51,8 +51,11 @@ def _make_server() -> GatewayServer:
         patch("wing.gateway.server.load_config") as mock_load_config,
     ):
         runtime = MagicMock()
+        runtime.trace = None
         # lifespan shutdown 会 await 唤醒调度循环的收尾
         runtime.wake.stop = AsyncMock()
+        runtime.close_memory = AsyncMock()
+        runtime.sm.stop_dreaming = AsyncMock()
         MockRuntime.return_value = runtime
         mock_load_config.return_value = gateway_auth_config(
             keys=[ApiKeyEntry(key="k", role="admin")]

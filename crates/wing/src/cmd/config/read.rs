@@ -146,14 +146,8 @@ impl GetOutput {
         let overridden = value.is_some();
         // 防线：即便上游没有掩码，密文也不会经本 CLI 的任一输出流出。
         let value = value.map(|value| redact_secrets(node, &value));
-        let default = if node.secret {
-            None
-        } else {
-            node.default.clone()
-        };
-        let effective = value
-            .clone()
-            .or_else(|| default.clone().filter(|_| node.has_default));
+        let default = node.display_default().cloned();
+        let effective = value.or_else(|| default.clone());
         Self {
             path: path.to_string(),
             kind: node.kind.as_str().to_string(),
@@ -416,7 +410,11 @@ pub(super) fn make_row(
             value.map(|value| redact_secrets(node, value))
         },
         has_default: node.has_default,
-        default: if masked { None } else { node.default.clone() },
+        default: if masked {
+            None
+        } else {
+            node.display_default().cloned()
+        },
         secret,
         problem,
         structural,
@@ -631,6 +629,47 @@ mod tests {
         let text = output.render_text();
         assert!(text.contains("(未设置)"), "{text}");
         assert!(text.contains("必填"), "{text}");
+    }
+
+    #[test]
+    fn memory_settings_render_declared_defaults() {
+        let mut root = catalog();
+        root.children.push(
+            serde_json::from_str(include_str!(
+                "../../../tests/fixtures/memory_settings_wire.json"
+            ))
+            .expect("Python settings projection"),
+        );
+        let path = "memory.dream_idle_seconds";
+        let node = root.node_at(path).unwrap();
+        assert!(node.has_default && node.nullable);
+        assert_eq!(node.default, None);
+        let output = GetOutput::new(path, node, None, None, None);
+        let text = output.render_text();
+        assert!(
+            text.starts_with("memory.dream_idle_seconds = null\n"),
+            "{text}"
+        );
+        assert!(text.contains("默认 null"), "{text}");
+        assert!(text.contains("大于 0 的有限秒数"), "{text}");
+        let rows = build_rows(
+            &root,
+            &document(),
+            &HashMap::new(),
+            &[],
+            Some("Memory"),
+            false,
+        )
+        .unwrap();
+        let text = render_list_text(&rows);
+        assert!(
+            text.contains("memory.dream_idle_seconds = null  默认 null"),
+            "{text}"
+        );
+        assert!(
+            text.contains("memory.index_history = false  默认 false"),
+            "{text}"
+        );
     }
 
     /// 把目录里的 `providers[].api_key` 改成"带默认值的密文"（对抗性 fixture：真实声明没有默认值）。

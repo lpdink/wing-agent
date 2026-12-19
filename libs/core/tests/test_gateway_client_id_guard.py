@@ -48,14 +48,17 @@ def client() -> Iterator[TestClient]:
         patch("wing.gateway.server.WingRuntime") as MockRuntime,
         patch("wing.gateway.server.load_config") as mock_load_config,
     ):
-        MockRuntime.return_value = MagicMock()
+        MockRuntime.return_value = MagicMock(trace=None)
         mock_load_config.return_value = _mock_config()
         from wing.gateway.server import GatewayServer
 
         server = GatewayServer()
         runtime = MagicMock()
+        runtime.trace = None
         # lifespan 的 shutdown 会 await runtime.wake.stop()（无 async 替身会炸 teardown）。
         runtime.wake.stop = AsyncMock()
+        runtime.close_memory = AsyncMock()
+        runtime.sm.stop_dreaming = AsyncMock()
         server.runtime = runtime
         with TestClient(server._app) as tc:
             yield tc

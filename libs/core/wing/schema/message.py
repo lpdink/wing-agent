@@ -232,6 +232,10 @@ class Message(ChainNode):
     usage: "LLMUsage | None" = (
         None  # assistant 消息的 token 审计信息，持久化后重放可恢复
     )
+    model_name: str | None = None
+    """存储归因。仅在 assistant 缺少 usage.model 时写入调用名。"""
+    workspace: str | None = None
+    """存储归因。user 和 assistant 当时的会话 Bash 默认目录。"""
     stop_reason: str | None = None
     """assistant 消息的终止原因（正常 stop / max_tokens 截断 / interrupted 补提交）。
 
@@ -292,6 +296,8 @@ class Message(ChainNode):
         tool_call_id: str | None = None,
         tool_success: bool | None = None,
         usage: LLMUsage | None = None,
+        model_name: str | None = None,
+        workspace: str | None = None,
         stop_reason: str | None = None,
         uuid: str | None = None,
         ts: str | None = None,
@@ -320,6 +326,8 @@ class Message(ChainNode):
                 ("tool_call_id", tool_call_id),
                 ("tool_success", tool_success),
                 ("usage", usage),
+                ("model_name", model_name),
+                ("workspace", workspace),
                 ("stop_reason", stop_reason),
                 ("uuid", uuid),
                 ("ts", ts),

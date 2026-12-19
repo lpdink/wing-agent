@@ -27,6 +27,7 @@ from wing.hooks import hooks
 from wing.request_context import reset_request_context, set_request_context
 from wing.schema import ContentBlock, LLMRetryStage, LLMUsage, Message, usage_wire
 from wing.schema.cache import PURPOSE_MAIN
+from wing.schema.llm import TEXT_STOP_REASONS
 from wing.store import HistoryWriteUncertain
 
 from .event_sink import AgentEventSink
@@ -38,6 +39,8 @@ from .tool_executor import (
 )
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from wing.context import ContextManager
     from wing.event import PendingUserMessage
     from wing.provider.base import ModelProvider, RequestOptions, StreamAccumulator
@@ -117,6 +120,7 @@ class ReActLoop:
         current_options: Callable[[], "RequestOptions"],
         stream: bool = True,
         set_working: Callable[[bool], None] | None = None,
+        current_cwd: Callable[[], Path | None] = lambda: None,
     ) -> None:
         self._executor = tool_executor
         self._sink = sink
@@ -127,7 +131,10 @@ class ReActLoop:
         self._current_provider = current_provider
         self._current_tools = current_tools
         self._current_options = current_options
+        self._current_cwd = current_cwd
         self._stream = stream
+        self.successful_main_calls = 0
+        self._dream_call_confirmed = False
         self._set_working = set_working
         # 运行时可变配置（由 WingAgent 在构造与 provider 切换时同步）
         self.max_turns: int | None = None
@@ -214,12 +221,14 @@ class ReActLoop:
             if modified is not None:
                 content = modified
             require_utf8(content, field="message content")
+            cwd = self._current_cwd()
             message = Message(
                 role="user",
                 content=content,
                 media=media or None,
                 origin_session_id=origin,
                 sender=sender,
+                workspace=str(cwd) if cwd is not None else None,
             )
             can_call = self._can_call_llm(next_turn_index)
             if steer and not can_call:
@@ -277,8 +286,8 @@ class ReActLoop:
     def _can_call_llm(self, num_turns: int) -> bool:
         return self.max_turns is None or num_turns < self.max_turns
 
-    async def run_turn(self) -> None:
-        """处理一个 turn：drain inbox → merge → ReAct loop → TurnResult/Done。"""
+    async def run_turn(self) -> bool:
+        """处理一个 turn，返回是否正常完成。"""
         first = await self._inbox.get()
         batch = [first] + self._inbox.drain()
         if self._set_working:
@@ -292,7 +301,7 @@ class ReActLoop:
                 batch, ctx, next_turn_index=ctx.num_turns
             )
             if message is None:
-                return
+                return False
             self._sink.turn_started()
 
             while True:
@@ -307,7 +316,7 @@ class ReActLoop:
                         errors=[f"Reached max turns limit: {self.max_turns}"],
                     )
                     self._sink.done(turn)
-                    return
+                    return False
 
                 log.info("run with %s, turn %s", utf8_safe(str(message)), ctx.num_turns)
                 if not await self._llm_turn(ctx):
@@ -324,6 +333,7 @@ class ReActLoop:
                 usage=ctx.usage_dict(),
             )
             self._sink.done(turn)
+            return True
         except Exception as e:
             from wing.common.utils import format_exception_chain
 
@@ -345,6 +355,7 @@ class ReActLoop:
                 )
                 self._sink.error(f"处理消息失败：异常：{error_detail}")
                 self._sink.done(turn)
+            return False
         finally:
             # 兜底置空当前 accumulator（错误/取消路径轮边界未触达时；
             # 正常路径轮边界已置空，此处幂等）。未提交投影随之失效——
@@ -373,13 +384,23 @@ class ReActLoop:
 
         pending_tool_calls = assistant_msg.tool_calls or []
         try:
-            tc_results = await self._executor.execute(pending_tool_calls, model)
+            tc_results = await self._executor.execute(
+                pending_tool_calls, model, workspace=assistant_msg.workspace
+            )
             interrupted_exc: InterruptedToolResults | None = None
         except InterruptedToolResults as e:
             tc_results = e.results
             interrupted_exc = e
 
         self._cm.add_messages([assistant_msg, *tc_results])
+        if interrupted_exc is None and self._dream_call_confirmed:
+            call_ids = [call.id for call in pending_tool_calls]
+            if (
+                all(call_ids)
+                and len(set(call_ids)) == len(call_ids)
+                and call_ids == [result.tool_call_id for result in tc_results]
+            ):
+                self.successful_main_calls += 1
 
         # 轮边界：本轮内容已提交进链（assistant Message + tool 结果），
         # 当前 accumulator 置空——未提交投影失效，避免中途订阅者把已提交
@@ -473,6 +494,8 @@ class ReActLoop:
         )
 
         if assistant_msg.tool_calls:
+            if self._dream_call_confirmed and self._has_unfinished_tool_calls(provider):
+                self._dream_call_confirmed = False
             return assistant_msg
 
         if not (assistant_msg.content or "").strip():
@@ -540,8 +563,12 @@ class ReActLoop:
         final_stop_reason: str | None = None
         final_attempt: int | None = None
         usage_attempt: int | None = None
+        tool_attempts: set[int | None] = set()
+        self._dream_call_confirmed = False
         # 缓存账本本次调用只记一次账（上游多帧报 usage 时按第一帧）。
         observed = False
+        cwd = self._current_cwd()
+        workspace = str(cwd) if cwd is not None else None
         # 本次调用从发起到 usage 帧的时长（会话用量账本的 llm_time_ms 来源）。
         started = time.monotonic()
         # accumulator 上提为 turn 级持有（self._current_acc）——未提交投影
@@ -564,6 +591,11 @@ class ReActLoop:
                 if chunk.content:
                     self._sink.llm_text(chunk.content)
 
+                if chunk.tool_attempted or chunk.tool_calls or chunk.tool_call_deltas:
+                    tool_attempts.add(
+                        accumulator.attempt if accumulator is not None else None
+                    )
+
                 if chunk.content_blocks is not None:
                     # provider 产出的权威块数组（最终 chunk 携带）
                     content_blocks = chunk.content_blocks
@@ -577,7 +609,7 @@ class ReActLoop:
                         self._sink.llm_tool_call_delta(
                             tool_call_id=delta.id,
                             tool_name=delta.name,
-                            args_fragment=delta.args_fragment,
+                            args_fragment=utf8_safe(delta.args_fragment),
                             is_final=delta.is_final,
                         )
 
@@ -633,6 +665,8 @@ class ReActLoop:
                     content_blocks=partial_blocks,
                     usage=last_usage,
                     stop_reason="interrupted",
+                    model_name=model if not (last_usage and last_usage.model) else None,
+                    workspace=workspace,
                 )
                 # 已终结未执行的 tool_use → 合成打断结果补配对（先落链，
                 # 再广播关卡片事件——日志是事实源，广播是投影）。
@@ -649,7 +683,11 @@ class ReActLoop:
                 self._cm.add_messages([partial_msg] + tool_results)
                 for tc in interrupted_calls:
                     self._sink.tool_finished(
-                        tc, INTERRUPTED_RESULT, success=False, model=model
+                        tc,
+                        INTERRUPTED_RESULT,
+                        success=False,
+                        model=model,
+                        interrupted=True,
                     )
                 # 补提交完成：内容已进链，未提交投影失效（不再双重渲染）。
                 self._current_acc = None
@@ -669,9 +707,24 @@ class ReActLoop:
             and final_attempt == usage_attempt == current_attempt
         ):
             self._sink.llm_call_finished(final_stop_reason)
-        return Message(
+        message = Message(
             role="assistant",
             content_blocks=content_blocks,
             usage=last_usage,
             stop_reason=stop_reason,
+            model_name=model if not (last_usage and last_usage.model) else None,
+            workspace=workspace,
         )
+        # Dream admission uses the final attempt's confirmation. The main turn keeps its existing tolerance.
+        if final_attempt == current_attempt:
+            if message.tool_calls:
+                self._dream_call_confirmed = final_stop_reason in {
+                    "tool_calls",
+                    "tool_use",
+                }
+            else:
+                self._dream_call_confirmed = (
+                    final_stop_reason in TEXT_STOP_REASONS
+                    and current_attempt not in tool_attempts
+                )
+        return message

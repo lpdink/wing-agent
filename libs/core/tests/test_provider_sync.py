@@ -158,6 +158,24 @@ class TestAnthropicSync:
         assert resp.usage.first_chunk_rt_ms >= 0
 
     @pytest.mark.asyncio
+    async def test_marks_server_tool_use_in_a_text_completion(self):
+        provider = _provider(AnthropicProvider)
+        payload = {
+            "content": [
+                {"type": "server_tool_use", "id": "srv_1", "name": "web_search"},
+                {"type": "text", "text": "[]"},
+            ],
+            "stop_reason": "end_turn",
+        }
+        await _install(provider, _FakeResponse(payload))
+
+        (response,) = await _sync_items(provider._generate_sync({}, "claude-x"))
+        assert response.content == "[]"
+        assert response.usage.stop_reason == "end_turn"
+        assert response.tool_attempted
+        assert not response.tool_calls
+
+    @pytest.mark.asyncio
     async def test_redacted_thinking_replayed_opaque(self):
         """redacted_thinking 当不透明黑盒：payload 存进 signature，原样回放。"""
         provider = _provider(AnthropicProvider)

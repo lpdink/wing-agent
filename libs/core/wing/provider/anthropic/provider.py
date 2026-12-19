@@ -34,6 +34,7 @@ from wing.provider.base import (
     StreamAccumulator,
     configured_thinking,
     pending_views,
+    tool_args_utf8_error,
 )
 from wing.provider.transport import (
     STREAM_IDLE_TIMEOUT,
@@ -336,9 +337,11 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         text_parts: list[str] = []
         reasoning_parts: list[str] = []
         tool_calls: list[ToolCall] = []
+        tool_attempted = False
 
         for block in raw_blocks:
             btype = block.get("type")
+            tool_attempted |= btype in ("tool_use", "server_tool_use")
             if btype == "text":
                 text = block.get("text") or ""
                 text_parts.append(text)
@@ -362,11 +365,24 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                 tool_id = block.get("id") or ""
                 tool_name = block.get("name") or ""
                 tool_input = block.get("input") or {}
+                args_error = tool_args_utf8_error(tool_input)
+                if args_error is not None:
+                    tool_input = {}
                 tool_calls.append(
-                    ToolCall(id=tool_id, name=tool_name, arguments=tool_input)
+                    ToolCall(
+                        id=tool_id,
+                        name=tool_name,
+                        arguments=tool_input,
+                        arguments_error=args_error,
+                    )
                 )
                 blocks.append(
-                    ToolUseBlock(id=tool_id, name=tool_name, input=tool_input)
+                    ToolUseBlock(
+                        id=tool_id,
+                        name=tool_name,
+                        input=tool_input,
+                        input_error=args_error,
+                    )
                 )
 
         # 零信息块剔除（与流式路径 / OpenAI 路径对齐）
@@ -388,6 +404,7 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
             # 轮有效性由 ReActLoop 判定——空数组会被判无效并重试）
             content_blocks=blocks,
             tool_calls=tool_calls or None,
+            tool_attempted=tool_attempted,
             usage=LLMUsage(
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,

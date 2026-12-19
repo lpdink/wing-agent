@@ -8,6 +8,9 @@ from typing import overload
 from pydantic import BaseModel
 
 
+TEXT_STOP_REASONS = frozenset({"stop", "end_turn", "stop_sequence"})
+
+
 class LLMRetryStage(StrEnum):
     """Model call boundaries that own retry observations."""
 
@@ -106,6 +109,8 @@ class LLMResponse(BaseModel):
     chunk 给出，ReActLoop 组装进 Message。"""
     tool_calls: list[ToolCall] | None = None
     tool_call_deltas: list[ToolCallDelta] | None = None
+    tool_attempted: bool = False
+    """Tool use observed on the provider protocol, including unusable tool blocks."""
     usage: LLMUsage = LLMUsage()
 
 

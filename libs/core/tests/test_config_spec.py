@@ -26,12 +26,12 @@ from pathlib import Path
 from typing import Any, Literal, get_args, get_origin
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from pydantic.fields import FieldInfo
 
 from wing.config import models as models_module
 from wing.config.catalog import SettingKind, SettingNode, build_catalog
-from wing.config.models import Config
+from wing.config.models import Config, MemoryConfig
 from wing.config.spec import ApplyScope, setting_meta
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -128,7 +128,13 @@ def test_every_declared_model_is_reachable() -> None:
 
 def test_field_count_is_sane() -> None:
     """健全性：字段规模与声明层现状一致（防止遍历器写坏导致假绿）。"""
-    assert len(_ALL_FIELDS) == 92, [path for path, _ in _ALL_FIELDS]
+    assert len(_ALL_FIELDS) == 95, [path for path, _ in _ALL_FIELDS]
+
+
+@pytest.mark.parametrize("seconds", [-1, float("inf"), float("nan"), True, "270"])
+def test_memory_idle_seconds_requires_positive_finite_number(seconds) -> None:
+    with pytest.raises(ValidationError, match="dream_idle_seconds"):
+        MemoryConfig.model_validate({"dream_idle_seconds": seconds})
 
 
 @pytest.mark.parametrize("path", _FIELD_IDS)

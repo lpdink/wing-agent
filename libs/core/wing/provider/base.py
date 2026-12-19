@@ -20,7 +20,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, AsyncIterator, Sequence, cast
 
-from wing.common.logger import log
+from wing.common.logger import log, utf8_safe
+from wing.common.utils import is_utf8_encodable
 from wing.common.with_retry import notify_retry_failure, with_retry
 from wing.provider.transport import is_retryable_error
 from wing.schema import (
@@ -141,10 +142,25 @@ def pending_views(pending: Mapping[int, PendingCall]) -> list[PendingToolView]:
             PendingToolView(
                 tool_call_id=call.id,
                 tool_name=call.name,
-                args_fragment=call.args_buffer,
+                args_fragment=utf8_safe(call.args_buffer),
             )
         )
     return views
+
+
+def tool_args_utf8_error(args: dict) -> str | None:
+    """Validate decoded arguments before they reach events or history."""
+    pending: list[object] = [args]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value)
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, str) and not is_utf8_encodable(value):
+            return "Tool call arguments must be valid UTF-8. Replace lone surrogate characters."
+    return None
 
 
 def parse_tool_args(raw: str) -> tuple[dict, str | None]:
@@ -159,7 +175,7 @@ def parse_tool_args(raw: str) -> tuple[dict, str | None]:
         (arguments, arguments_error)：
         - 成功 → (解析出的 dict, None)
         - 空/空白串 → ({}, None)——无参工具的部分服务端不下发 "{}"
-        - 非法 JSON 或非 object → ({}, 错误描述 + 完整原始文本)
+        - 非法 JSON、非 object 或非 UTF-8 → ({}, 可安全回传的错误描述)
     """
     if not raw or not raw.strip():
         return {}, None
@@ -167,13 +183,15 @@ def parse_tool_args(raw: str) -> tuple[dict, str | None]:
         parsed = json.loads(raw)
     except json.JSONDecodeError as e:
         return {}, (
-            f"Invalid JSON in tool call arguments: {e}. Arguments received:\n{raw}"
+            f"Invalid JSON in tool call arguments: {e}. Arguments received:\n{utf8_safe(raw)}"
         )
     if not isinstance(parsed, dict):
         return {}, (
             f"Tool call arguments must be a JSON object, "
-            f"got {type(parsed).__name__}. Arguments received:\n{raw}"
+            f"got {type(parsed).__name__}. Arguments received:\n{utf8_safe(raw)}"
         )
+    if error := tool_args_utf8_error(parsed):
+        return {}, error
     return parsed, None
 
 

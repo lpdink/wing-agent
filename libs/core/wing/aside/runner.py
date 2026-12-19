@@ -23,6 +23,7 @@ from wing.schema import ContentBlock, LLMUsage, Message
 from .spec import (
     DELTA_REASONING,
     DELTA_TEXT,
+    PURPOSE_DREAM,
     AsideEmpty,
     AsideProtocolError,
     AsideResult,
@@ -79,6 +80,10 @@ class AsideRunner:
         content_blocks: list[ContentBlock] | None = None
         last_usage: LLMUsage | None = None
         stop_reason: str | None = None
+        accumulator = (
+            provider.create_accumulator() if spec.purpose == PURPOSE_DREAM else None
+        )
+        tool_attempted = False
 
         async for chunk in provider.generate(
             messages=snapshot.extend(spec.tail),
@@ -86,6 +91,7 @@ class AsideRunner:
             tools=list(snapshot.tools),
             stream=stream,
             options=call_options,
+            accumulator=accumulator,
         ):
             if on_delta is not None:
                 # reasoning 与正文分开流：卡片在答案到达前显示最近两行思考。
@@ -93,6 +99,10 @@ class AsideRunner:
                     on_delta(DELTA_REASONING, chunk.reasoning_content)
                 if chunk.content:
                     on_delta(DELTA_TEXT, chunk.content)
+            if spec.purpose == PURPOSE_DREAM and (
+                chunk.tool_attempted or chunk.tool_calls or chunk.tool_call_deltas
+            ):
+                tool_attempted = True
             if chunk.usage.stop_reason is not None:
                 stop_reason = chunk.usage.stop_reason
             if chunk.usage.prompt_tokens or chunk.usage.completion_tokens:
@@ -134,6 +144,11 @@ class AsideRunner:
             model=model,
             provider=getattr(provider, "name", ""),
             duration_ms=int((time.monotonic() - started) * 1000),
+            tool_attempted=tool_attempted
+            or (
+                accumulator is not None
+                and provider.unfinished_tool_calls(accumulator) > 0
+            ),
         )
 
 

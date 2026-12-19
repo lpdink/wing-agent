@@ -80,7 +80,9 @@ class _FakeCM:
 class _FakeExecutor:
     """最小工具执行器桩：不执行、无结果。"""
 
-    async def execute(self, calls: list, model: str) -> list:
+    async def execute(
+        self, calls: list, model: str, *, workspace: str | None = None
+    ) -> list:
         return []
 
 

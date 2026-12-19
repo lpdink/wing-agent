@@ -319,6 +319,7 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
             content=message.get("content"),
             reasoning_content=message.get("reasoning_content"),
             tool_calls=tool_calls or None,
+            tool_attempted=bool(message.get("function_call")),
             content_blocks=self._build_content_blocks(
                 message.get("reasoning_content"), message.get("content"), tool_calls
             ),
@@ -436,6 +437,9 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                     reasoning_content=reasoning,
                     tool_calls=tcs,
                     tool_call_deltas=deltas,
+                    tool_attempted=bool(
+                        delta.get("tool_calls") or delta.get("function_call")
+                    ),
                     usage=chunk_usage,
                 )
 

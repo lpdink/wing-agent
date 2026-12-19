@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol, TYPE_CHECKING
 
+from wing.agent.dream import DreamSettings
 from wing.attribution import validate_origin_session_id
 from wing.audit import AuditRecorder
 from wing.chain import TrackedList
@@ -87,6 +88,7 @@ from .tags import PIN_TAG, TagMutation, apply_tag_ops, sanitize_tag_meta, saniti
 from .template import AgentTemplate, AgentTemplateManager
 
 if TYPE_CHECKING:
+    from wing.memory.service import MemoryService
     from wing.event import WingEvent
 
 
@@ -216,7 +218,9 @@ class SessionManager:
         stores: dict[str, SessionStore],
         default_backend: str = "file",
         *,
+        config: Config | None = None,
         list_observer: SessionListObserver | None = None,
+        memory: MemoryService | None = None,
     ) -> None:
         if not stores:
             raise ValueError("stores cannot be empty")
@@ -228,6 +232,7 @@ class SessionManager:
         # 谁拥有 ``self._sessions``：列表投影的跨线程入口（``snapshot_live_sessions``）
         # 只允许在这个线程上取内存态（见那里的 RuntimeError 说明）。
         self._owner_thread = threading.get_ident()
+        self._memory = memory
         self._stores = stores
         self._default_backend = default_backend
         self._list_observer = list_observer
@@ -241,7 +246,13 @@ class SessionManager:
         self._last_active: dict[str, float] = {}
         self._teardowns: set[asyncio.Task[None]] = set()
 
-        config = get_config()
+        config = config if config is not None else get_config()
+        idle_seconds = config.memory.dream_idle_seconds
+        self._dream_settings = (
+            DreamSettings(idle_seconds)
+            if idle_seconds is not None and memory is not None
+            else None
+        )
         self._template_manager = AgentTemplateManager(config.agents, config)
         event_bus.subscribe_weak(self, SessionManager._on_session_event)
 
@@ -425,6 +436,8 @@ class SessionManager:
         messages: TrackedList[ChainNode] = TrackedList(store.open_log(sid))
 
         session = Session.from_template(
+            memory=self._memory,
+            dream_settings=self._dream_settings,
             template=template,
             session_id=sid,
             messages=messages,
@@ -637,6 +650,8 @@ class SessionManager:
         # workspace=None 构建、patterns 退化到进程 cwd 展开，把错误文件加载进系统提示词（`Session.__init__` 的事后回填
         # 救不回来——rules/skills 在 CM.__init__ 里就已急切加载并缓存）。
         session = Session.from_template(
+            memory=self._memory,
+            dream_settings=self._dream_settings,
             template=tpl,
             session_id=resolved,
             messages=messages,
@@ -781,6 +796,8 @@ class SessionManager:
             source.agent, name=source.template_name, model_id=source.model_id
         )
         new_session = Session.from_template(
+            memory=self._memory,
+            dream_settings=self._dream_settings,
             template=template,
             session_id=new_session_id,
             messages=new_messages,
@@ -1092,6 +1109,25 @@ class SessionManager:
         """
         while pending := [t for t in self._teardowns if not t.done()]:
             await asyncio.gather(*pending, return_exceptions=True)
+
+    async def stop_dreaming(self) -> None:
+        settings = self._dream_settings
+        self._dream_settings = None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 5
+        tasks = [
+            task
+            for session in self._sessions.values()
+            if (task := session.stop_dreaming()) is not None
+        ]
+        if tasks:
+            _, pending = await asyncio.wait(tasks, timeout=deadline - loop.time())
+            if pending:
+                log.warning(
+                    f"Dream shutdown: {len(pending)} task(s) survived cancellation"
+                )
+        if settings is not None:
+            await settings.slot.finish_cancellations(timeout=deadline - loop.time())
 
     def flush_usage(self) -> None:
         """把所有在场会话的用量账本落盘（进程退出前的最后落盘点）。

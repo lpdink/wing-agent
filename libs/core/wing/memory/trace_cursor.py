@@ -1,0 +1,36 @@
+"""Trace progress storage, separate from the replaceable document kernel."""
+
+from dataclasses import dataclass, field
+from typing import Protocol
+
+
+@dataclass
+class TraceCounts:
+    bad: int = 0
+    unmatched: int = 0
+    model_known: int = 0
+    model_total: int = 0
+    workspace_known: int = 0
+    workspace_total: int = 0
+
+
+@dataclass(frozen=True)
+class TraceCursor:
+    offset: int = 0
+    prefix: bytes | None = None
+    version: str | None = None
+    lineage: str | None = None
+    settled: bool = False
+    paused: bool = False
+    rejected_version: str | None = None
+    counts: TraceCounts = field(default_factory=TraceCounts)
+
+
+class TraceCursors(Protocol):
+    async def initialize(self) -> tuple[str, set[str], TraceCounts]: ...
+
+    async def load(self, session_id: str) -> TraceCursor: ...
+
+    async def session_ids(self, after: str, limit: int) -> list[str]: ...
+
+    async def save(self, session_id: str, cursor: TraceCursor) -> None: ...

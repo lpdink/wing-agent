@@ -382,6 +382,31 @@ fn test_events_with_a_foreign_request_id_are_ignored() {
     assert_eq!(card.phase, Phase::Running);
 }
 
+#[test]
+fn dream_events_leave_the_btw_card_intact() {
+    let mut app = app_with_aside("why?");
+    let request_id = aside_id(&app);
+    let mut delta = aside_delta(&request_id, AsideDeltaKind::Text, "[]");
+    let mut done = aside_done(&request_id, "[]");
+    if let WingEvent::AsideDelta { purpose, .. } = &mut delta {
+        *purpose = "dream".into();
+    }
+    if let WingEvent::AsideDone { purpose, .. } = &mut done {
+        *purpose = "dream".into();
+    }
+    app.handle_event(delta);
+    app.handle_event(done);
+    app.handle_event(WingEvent::AsideFailed {
+        purpose: "dream".into(),
+        message: "Dream failed".into(),
+        meta: meta(&request_id),
+    });
+
+    let card = app.aside_card().unwrap();
+    assert!(card.answer.is_empty());
+    assert_eq!(card.phase, Phase::Running);
+}
+
 /// `aside_failed`：相转 Failed，文案进正文（渲染用 error 色）。
 #[test]
 fn test_aside_failed_shows_the_message() {

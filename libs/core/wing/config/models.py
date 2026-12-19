@@ -542,6 +542,34 @@ class ArchiveConfig(BaseModel):
     )
 
 
+class MemoryConfig(BaseModel):
+    dream_idle_seconds: float | None = S(
+        doc="累计六次已提交且确认正常结束的主调用后，连续空闲多少秒才整理记忆（null 关闭）",
+        notes=(
+            "默认 null，开启须填大于 0 的有限秒数（如 270）。仅文件会话。"
+            "每次整理会额外向当前模型发送上下文并可能产生费用。"
+            "会话的 WS 订阅者可收到瞬态旁路生成事件，包括模型正文。"
+            "旁路超时会通知；若 Provider 尚未退出，整理队列会暂停，退出后恢复。"
+        ),
+        apply=ApplyScope.RESTART,
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+        strict=True,
+    )
+    index_history: bool = S(
+        doc="后台索引文件会话的历史轨迹",
+        notes=(
+            "包括存量、归档和已回退的内容。可能含敏感信息，同一 WING_HOME 跨工作目录可查。"
+            "已确认的历史前缀发生变化时暂停该会话，恢复原前缀后可续跑。"
+            "关闭时停采，文本和 ID 查询隐藏轨迹。磁盘保留轨迹，它们仍计入全库 BM25 统计，可能影响返回结果的排序。"
+        ),
+        apply=ApplyScope.RESTART,
+        default=False,
+        strict=True,
+    )
+
+
 class SessionsConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -1067,6 +1095,12 @@ class Config(BaseModel):
         doc="会话管理",
         apply=ApplyScope.RESTART,
         default_factory=SessionsConfig,
+    )
+    # ── Memory ─────────────────────────────────────
+    memory: MemoryConfig = S(
+        doc="跨会话记忆（同一 WING_HOME 共享）",
+        apply=ApplyScope.RESTART,
+        default_factory=MemoryConfig,
     )
     # ── Gateway ────────────────────────────────────
     gateway: GatewayConfig = S(

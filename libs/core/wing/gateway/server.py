@@ -354,6 +354,7 @@ class GatewayServer:
         # ④ runtime（hooks 随之加载；providers 池按需懒建）。
         try:
             runtime = WingRuntime(
+                config=config,
                 list_observer=self.session_list,
                 on_config_reload=self._apply_fleet_config,
             )

@@ -591,7 +591,7 @@ impl App {
                     yolo,
                 );
             }
-            // ---- 旁路（`/btw`）：卡片的状态机在 `app::aside`，这里只按 request_id 归位。
+            // ---- 旁路帧由 `app::aside` 负责认领。
             WingEvent::AsideStarted { .. }
             | WingEvent::AsideDelta { .. }
             | WingEvent::AsideDone { .. }

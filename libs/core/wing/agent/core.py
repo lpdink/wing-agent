@@ -13,6 +13,7 @@ import inspect
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -50,12 +51,14 @@ from wing.telemetry.errors import record_error
 
 from .aside import AsideChannel
 from .diagnostics import _worker_frames
+from .dream import Dreaming, DreamSettings
 from .event_sink import AgentEventSink
 from .inbox import Inbox, InputRequestIds
 from .react_loop import ReActLoop
 from .tool_executor import ToolExecutor, _current_tool_call_id
 
 if TYPE_CHECKING:
+    from wing.memory.service import MemoryService
     from wing.aside import AsideResult, AsideSpec
     from wing.event import PendingUserMessage
     from wing.media import MediaAccess
@@ -108,7 +111,10 @@ class WingAgent:
         yolo: bool | None = None,
         media: MediaAccess | None = None,
         input_request_ids: InputRequestIds | None = None,
+        memory: MemoryService | None = None,
+        dream_settings: DreamSettings | None = None,
     ) -> None:
+        self.memory = memory
         self.model = model
         self._provider_name = provider_name
         self.context_manager = context_manager
@@ -143,6 +149,7 @@ class WingAgent:
             current_provider=lambda: self.model_provider,
             current_tools=lambda: self.tools,
             current_options=self.request_options,
+            current_cwd=lambda: self.cwd,
             stream=stream,
             set_working=self._set_working,
         )
@@ -179,10 +186,16 @@ class WingAgent:
             context_manager=context_manager,
             sink=self._sink,
             model=lambda: self.model,
-            provider=lambda: self.model_provider,
+            provider_name=lambda: self.provider_name,
+            provider=get_provider,
             options=self.request_options,
             stream=lambda: self.stream,
             closing=lambda: self.closing,
+        )
+        self._dream = (
+            Dreaming(self, self._loop, self._aside, memory, dream_settings)
+            if memory is not None and dream_settings is not None
+            else None
         )
         self._worker = self._spawn_worker()
 
@@ -552,6 +565,8 @@ class WingAgent:
             origin_session_id=origin_session_id,
             sender=sender,
         )
+        if item is not None and self._dream is not None:
+            self._dream.leave_idle()
         pending = item.pending_user_message() if item is not None else None
         if pending is not None:
             self._sink.user_message_queued(pending)
@@ -595,6 +610,13 @@ class WingAgent:
         """
         return await self._aside.run(spec, request_id)
 
+    def reset_dream(self) -> None:
+        if self._dream is not None:
+            self._dream.reset()
+
+    def stop_dreaming(self) -> asyncio.Task[None] | None:
+        return self._dream.stop() if self._dream is not None else None
+
     async def compact(self, instruction: str | None = None) -> tuple[int, int]:
         """手动压缩上下文：会话级**独占**操作（唯一入口）。
 
@@ -634,6 +656,8 @@ class WingAgent:
         self._inbox.hold()
         task = asyncio.create_task(self._run_compact(instruction))
         self._compact_task = task
+        if self._dream is not None:
+            self._dream.pause_idle()
         # 收口只挂在 task 的终局上（不挂在调用方的 finally）：取消可能被吸收，
         # 有界等待超时后压缩仍会写链——那时闸门与 `compacting` 必须继续持有，
         # 否则新 turn 会在它写链之前跑起来。
@@ -655,6 +679,8 @@ class WingAgent:
             return
         self._compact_task = None
         self._inbox.release()
+        if self._dream is not None:
+            self._dream.resume_idle()
 
     async def _run_compact(self, instruction: str | None) -> tuple[int, int]:
         """压缩本体（独立 task：interrupt / shutdown 取消的是它，不是调用方协程）。"""
@@ -710,6 +736,10 @@ class WingAgent:
         直投不带 id，被清但不计数）——打断过程本身必须可 grep。阶梯中间步骤是 WARNING 级、阶梯耗尽
         另有 ERROR + notice。
         """
+        with self._dream.interrupting() if self._dream is not None else nullcontext():
+            return await self._interrupt()
+
+    async def _interrupt(self) -> list[str]:
         started = time.monotonic()
         self._cancel_feedback_waiters()
         dropped = [
@@ -766,6 +796,7 @@ class WingAgent:
         name，没有任何 client 所有权要终结。
         """
         self._closing = True
+        self.stop_dreaming()
         dropped = [
             b.request_id for b in self._inbox.clear() if b.request_id is not None
         ]
@@ -959,6 +990,8 @@ class WingAgent:
     # ── 内部 ──
 
     def _set_working(self, value: bool) -> None:
+        if value and self._dream is not None:
+            self._dream.start_turn()
         previous = self.status
         self._turn_started_at = datetime.now(timezone.utc) if value else None
         self._notify_status(previous)
@@ -989,7 +1022,9 @@ class WingAgent:
         """
         while True:
             try:
-                await self._loop.run_turn()
+                completed = await self._loop.run_turn()
+                if completed and self._dream is not None:
+                    self._dream.enter_idle()
             except asyncio.CancelledError:
                 raise
             except Exception as e:

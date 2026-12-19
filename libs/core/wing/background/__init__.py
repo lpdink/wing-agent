@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from wing.background.archive_compress import archive_compress_job
 from wing.background.db_reclaim import db_reclaim_job
 from wing.background.job import PeriodicJob
+from wing.background.memory_trace import trace_job
 from wing.background.scheduler import BackgroundScheduler
 from wing.background.session_archive import archive_job
 from wing.background.session_catalog import catalog_job
@@ -45,7 +46,7 @@ def build_background_jobs(
     实例）：它不挂在 runtime 上，所以在这里显式交进来，``terminal-reap`` 装的那一刻
     就能拿到（组合根在 ``create_app`` 之前装配）。
     """
-    return [
+    jobs = [
         eviction_job(config, runtime),
         archive_job(config, runtime),
         catalog_job(runtime),
@@ -55,6 +56,9 @@ def build_background_jobs(
         usage_rollup_job(runtime),
         terminal_reap_job(terminals),
     ]
+    if runtime.trace is not None:
+        jobs.append(trace_job(runtime.trace))
+    return jobs
 
 
 def install_background_jobs(

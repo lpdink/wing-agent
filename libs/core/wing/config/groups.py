@@ -85,6 +85,12 @@ SETTING_GROUPS: tuple[SettingGroup, ...] = (
         members=("sessions",),
     ),
     SettingGroup(
+        id="memory",
+        title="Memory",
+        doc="跨会话记忆与历史检索",
+        members=("memory",),
+    ),
+    SettingGroup(
         id="gateway",
         title="Gateway",
         doc="网关监听 / 鉴权 / 远程工具",

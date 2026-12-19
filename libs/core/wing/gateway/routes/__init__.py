@@ -13,6 +13,7 @@ def register_routes(app: FastAPI) -> None:
     from ..workspace import workspace_router
 
     from .health import router as health_router
+    from .memory import router as memory_router
     from .metrics import router as metrics_router
     from .session import router as session_router
     from .settings import router as settings_router
@@ -30,6 +31,7 @@ def register_routes(app: FastAPI) -> None:
     app.include_router(tools_router)
     app.include_router(wake_router)
     app.include_router(usage_router)
+    app.include_router(memory_router)
     app.include_router(workspace_router)
     app.include_router(terminal_router)
     app.include_router(ws_router)

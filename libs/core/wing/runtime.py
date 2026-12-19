@@ -50,6 +50,7 @@ from wing.config import (
     build_catalog,
     get_config,
     get_config_path,
+    get_wing_home,
 )
 from wing.config.document import (
     ConfigDocumentError,
@@ -64,6 +65,9 @@ from wing.config.document import (
     restart_required_paths,
 )
 from wing.hooks import load_hooks
+from wing.memory.service import MemoryService
+from wing.memory.sqlite import SQLiteKernel
+from wing.memory.trace import TraceIndexer
 from wing.request_context import (
     get_request_context,
     reset_request_context,
@@ -277,6 +281,7 @@ class WingRuntime:
     def __init__(
         self,
         *,
+        config: Config | None = None,
         list_observer: SessionListObserver | None = None,
         on_config_reload: ConfigReloadHook | None = None,
     ) -> None:
@@ -291,14 +296,32 @@ class WingRuntime:
         install_audit()
         install_metrics(identity=_metrics_identity)
 
-        load_hooks(get_config().hooks)
+        config = config if config is not None else get_config()
+        load_hooks(config.hooks)
+        memory_path = get_wing_home() / "memory" / "memory.db"
+        self._memory_kernel = SQLiteKernel(memory_path)
+        self.memory = MemoryService(
+            self._memory_kernel, index_history=config.memory.index_history
+        )
         # TODO(future): config 驱动的 backend 选择（sessions.backend / dsn）——
         # SQL 后端（SQLite/PG/Supabase）到来时的扩展点。
+        file_store = FileSessionStore(config.sessions.resolved_path())
         stores: dict[str, SessionStore] = {
-            "file": FileSessionStore(get_config().sessions.resolved_path()),
+            "file": file_store,
             "memory": MemorySessionStore(),
         }
-        self.sm = SessionManager(stores, list_observer=list_observer)
+        self.sm = SessionManager(
+            stores, config=config, list_observer=list_observer, memory=self.memory
+        )
+        self.trace = (
+            TraceIndexer(
+                file_store,
+                self.memory,
+                self._memory_kernel.trace_cursors(file_store.root),
+            )
+            if config.memory.index_history
+            else None
+        )
         self.reaper = SessionReaper(self.sm)
         """空闲会话逐出器（gateway lifespan 负责 attach/detach）。"""
         self.archiver = SessionArchiver(self.sm)
@@ -310,6 +333,13 @@ class WingRuntime:
         ``start()`` 起（与 ``BackgroundScheduler`` 同层）——构造期没有运行中的事件循环。
         """
         self.wake.install()
+
+    async def close_memory(self) -> None:
+        try:
+            if self.trace is not None:
+                await self.trace.close()
+        finally:
+            await self._memory_kernel.close()
 
     @property
     def template_manager(self) -> AgentTemplateManager:
@@ -884,6 +914,8 @@ class WingRuntime:
         cm = agent.context_manager
 
         draft = cm.rewind(target_uuid)
+        if target_uuid != "current":
+            agent.reset_dream()
         self._emit_context_stats(session)
         self._emit_session_event(session.sync_event(draft=draft))
 

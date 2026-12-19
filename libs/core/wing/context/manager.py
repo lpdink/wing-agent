@@ -1013,6 +1013,16 @@ class ContextManager:
         """
         return [m for m in self._messages if isinstance(m, Message)]
 
+    def last_context_message_uuid(self) -> str | None:
+        return next(
+            (
+                node.uuid
+                for node in reversed(self._messages)
+                if isinstance(node, Message)
+            ),
+            None,
+        )
+
     def get_active_events(
         self, pending_ask_ids: set[str] | None = None
     ) -> list["WingEvent"]:
@@ -1140,6 +1150,9 @@ class ContextManager:
                 media=parent_msg.media,
                 origin_session_id=parent_msg.origin_session_id,
                 sender=parent_msg.sender,
+                workspace=parent_msg.workspace,
+                model_name=(parent_msg.usage.model if parent_msg.usage else None)
+                or parent_msg.model_name,
                 parent_uuid=parent_msg.parent_uuid,
                 unzip_last_uuid=parent_msg.unzip_last_uuid,
             )

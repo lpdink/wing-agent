@@ -100,6 +100,8 @@ wing         # start fresh
 Backend config: `~/.wing/core/config.yaml` — generated on first run from the declaration layer, fully annotated.
 Frontend config: `~/.wing/tui/config.yaml`
 
+Wing memory lets people and agents save decisions and search across sessions. See the [memory guide (中文)](docs/memory.md) for commands, background indexing, and data boundaries.
+
 ### Fleet gateways
 
 At startup, Fleet discovers explicit aliases in `~/.ssh/config` and its included
@@ -133,6 +135,10 @@ selected gateway. When a remote gateway uses its own key, set
 | `ReadImage` | Feed an image (screenshot, diagram, chart) to a vision model |
 | `AskUserQuestion` | Ask the user a question |
 | `TodoWrite` | Track task progress |
+
+Memory tools are opt-in. Add `MemoryQuery` to an agent's `tools` list to find
+preferences, project knowledge, and past operations across sessions. Add `MemorySave`
+to let the agent save durable notes.
 
 Custom tools: register them through the tool registry (`libs/core/wing/tool_registry.py`), or host them remotely with the SDK (`libs/wing-sdk`).
 

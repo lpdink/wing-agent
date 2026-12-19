@@ -34,6 +34,7 @@ from wing.store import ArchivedSession, SessionUsage, TagMeta
 def mock_runtime():
     """创建 mock WingRuntime，避免初始化真实 LLM 连接。"""
     runtime = MagicMock()
+    runtime.trace = None
 
     # create_session 默认返回 mock session
     mock_session = MagicMock()
@@ -89,6 +90,8 @@ def mock_runtime():
 
     # 唤醒调度循环的收尾（lifespan shutdown 会 await）——MagicMock 不是 awaitable
     runtime.wake.stop = AsyncMock()
+    runtime.close_memory = AsyncMock()
+    runtime.sm.stop_dreaming = AsyncMock()
 
     return runtime
 

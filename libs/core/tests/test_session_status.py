@@ -34,10 +34,11 @@ def _sid(label: str) -> str:
 def _make_agent(working: bool = False) -> WingAgent:
     """构造最小化 WingAgent（绕过 __init__，避免启动 worker task）。
 
-    仅设置 status 依赖的 inbox 与 turn 相位。
+    初始化 inbox 和 turn 相位，关闭后台整理。
     """
     agent = object.__new__(WingAgent)
     agent._inbox = Inbox()
+    agent._dream = None
     agent._turn_started_at = None
     agent.on_status_change = None
     agent._set_working(working)

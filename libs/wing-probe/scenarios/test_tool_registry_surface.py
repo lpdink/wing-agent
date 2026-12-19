@@ -108,3 +108,69 @@ async def test_explicit_override_with_unknown_name_is_rejected(probe: Probe) -> 
 
     sessions = await probe.driver_required.http.list_sessions()
     assert sessions == {"sessions": []}, sessions
+
+
+MEMORY_MODEL = "probe/registry-memory-opt-in"
+
+
+@pytest.mark.probe_env(models=[MEMORY_MODEL])
+@pytest.mark.asyncio
+async def test_memory_tools_require_opt_in_and_report_invalid_input(
+    probe: Probe,
+) -> None:
+    assert {"MemorySave", "MemoryQuery"} <= await _registry_names(probe)
+    probe.register(
+        MEMORY_MODEL,
+        Turn.of(tool_calls=[ToolCall("MemoryQuery", {"text": "archive"}, id="denied")]),
+        Turn.of(text="handled"),
+        Turn.of(
+            tool_calls=[
+                ToolCall("MemoryQuery", {"text": "archive", "id": None}, id="invalid"),
+                ToolCall(
+                    "Bash",
+                    {
+                        "command": 'printf \'%s\\n\' "$WING_SESSION_ID" "$WING_MODEL_NAME" "$WING_WORKSPACE" "$(pwd -P)" > origin.env',
+                    },
+                    id="origin",
+                ),
+            ]
+        ),
+        Turn.of(text="handled in opted-in session"),
+    )
+    default = await probe.session(model=MEMORY_MODEL)
+    result = await default.chat("check permissions")
+    assert result.data["subtype"] == "success"
+    assert not {"MemorySave", "MemoryQuery"} & set(
+        probe.context(MEMORY_MODEL, 0).tool_names
+    )
+    (denied,) = default.watch.events(
+        type="tool_call_result", where={"tool_call_id": "denied"}
+    )
+    assert denied.data["tool_success"] is False
+    assert "unknown tool: MemoryQuery" in denied.data["tool_result"]
+
+    workspace = probe.workspace / "attributed workspace"
+    opted = await probe.session(
+        model=MEMORY_MODEL,
+        tools=["MemoryQuery", "Bash"],
+        workspace=workspace,
+        yolo=True,
+    )
+    result = await opted.chat("check query validation and Bash attribution")
+    assert result.data["subtype"] == "success"
+    assert set(probe.context(MEMORY_MODEL, 2).tool_names) == {"MemoryQuery", "Bash"}
+    (invalid,) = opted.watch.events(
+        type="tool_call_result", where={"tool_call_id": "invalid"}
+    )
+    assert invalid.data["tool_success"] is False
+    assert "Use a string for text or id" in invalid.data["tool_result"]
+    (origin,) = opted.watch.events(
+        type="tool_call_result", where={"tool_call_id": "origin"}
+    )
+    assert origin.data["tool_success"] is True
+    assert (workspace / "origin.env").read_text().splitlines() == [
+        opted.session_id,
+        MEMORY_MODEL,
+        str(workspace.resolve()),
+        str(workspace.resolve()),
+    ]

@@ -50,8 +50,7 @@ pub struct StdioRenderer {
     /// 已发出、还没等到结果的工具调用数（stream-json 模式下由 assistant /
     /// tool_result 帧维护）。
     pending_tools: i64,
-    /// 本相位里是否出现过「中断收口合成的工具结果」（见
-    /// [`INTERRUPTED_TOOL_RESULT`]）——工具阶段被打断的判据之一。
+    /// Whether an interruption already settled some pending tool calls.
     tool_phase_aborted: bool,
     /// 自上一次**关轮**以来，是否已经出过终态帧（`turn_result` / `interrupted`
     /// 合成帧 / `done` 补的失败帧）。关轮点是 `turn_started`、`done` 与 `interrupted`
@@ -114,16 +113,6 @@ const INTERRUPTED_BY_USER: &str = "Interrupted by user";
 /// 在那里）；两段都写清，编排器一看就知道该去翻网关日志。
 const NO_TERMINAL_FRAME: &str = "turn ended without a terminal frame: the gateway reported \
                                   done but sent no turn_result (check the gateway log for the cause)";
-
-/// 后端中断收口时给未完成工具调用合成的结果文本
-/// （`INTERRUPTED_RESULT`，`libs/core/wing/agent/tool_executor.py`）。
-///
-/// 工具阶段被打断时，后端**先**把每个未完成的调用按这条文本补成 tool_result
-/// 并广播、**再**发 `interrupted` 事件（收口顺序，实测：Bash `sleep` 中打断
-/// → `user(tool_result "Tool call interrupted by user.", is_error=true)` →
-/// `interrupted`）。因此「中断落在工具阶段」只能靠这条合成结果识别；两侧一致
-/// 由 `tests::interrupted_marker_matches_backend` 钉住。
-const INTERRUPTED_TOOL_RESULT: &str = "Tool call interrupted by user.";
 
 /// 事件不带 `usage` 时的占位（三个 `result` 发出点同形）。
 fn zero_usage() -> serde_json::Value {
@@ -526,15 +515,13 @@ impl StdioRenderer {
                 tool_name,
                 content,
                 is_error,
+                interrupted,
                 meta,
-                ..
             } => {
                 // `content` deliberately lands in two protocol fields: `message.content[0]` (the tool_result block) and
                 // `tool_use_result` — the SDK's per-tool metadata slot, filled with wing's own flat shape. Two contract
-                // slots, one rendering: no consumer in this repo reads both. 合成结果 = 中断收口的痕迹。
-                if *is_error && content == INTERRUPTED_TOOL_RESULT {
-                    self.tool_phase_aborted = true;
-                }
+                // slots, one rendering: no consumer in this repo reads both.
+                self.tool_phase_aborted |= *interrupted == Some(true);
                 self.pending_tools = (self.pending_tools - 1).max(0);
                 let msg = UserMessage {
                     msg_type: "user".into(),
@@ -1027,30 +1014,44 @@ mod tests {
         assert_eq!(parsed["terminal_reason"], "aborted_streaming");
     }
 
-    /// 真实收口顺序（实测）：中断落在工具阶段时，后端先把未完成的调用补成
-    /// 「合成失败结果」广播，再发 `interrupted` —— 此时 `pending_tools` 已归零，
-    /// 相位只能靠合成结果识别。
+    fn interrupted_tool_results() -> impl Iterator<Item = WingEvent> {
+        include_str!("../../tests/fixtures/wire_events.jsonl")
+            .lines()
+            .map(|frame| serde_json::from_str(frame).unwrap())
+            .filter(|event| {
+                matches!(
+                    event,
+                    WingEvent::ToolResultTurn {
+                        interrupted: Some(true),
+                        ..
+                    }
+                )
+            })
+    }
+
     #[test]
     fn stream_json_marks_aborted_tools_when_results_were_synthesized() {
-        let (mut renderer, buf) = setup(OutputFormat::StreamJson);
+        let results: Vec<_> = interrupted_tool_results().collect();
+        assert_eq!(results.len(), 2);
+        for result in results {
+            let (mut renderer, buf) = setup(OutputFormat::StreamJson);
 
-        assert!(!renderer.handle_event(&assistant_with_tool_call()));
-        let synthesized = decode(json!({
-            "type": "tool_result_turn",
-            "uuid": "u-4",
-            "tool_use_id": "call_1",
-            "tool_name": "Bash",
-            "content": INTERRUPTED_TOOL_RESULT,
-            "is_error": true,
-            "created_at": "2025-01-01T00:00:00",
-            "request_id": "req-1",
-        }));
-        assert!(!renderer.handle_event(&synthesized));
-        assert!(renderer.handle_event(&interrupted()));
+            assert!(!renderer.handle_event(&assistant_with_tool_call()));
+            assert!(!renderer.handle_event(&result));
+            assert_eq!(renderer.pending_tools, 0);
+            assert!(renderer.handle_event(&interrupted()));
 
-        let parsed: serde_json::Value =
-            serde_json::from_str(buf.text().lines().last().unwrap()).unwrap();
-        assert_eq!(parsed["terminal_reason"], "aborted_tools");
+            let text = buf.text();
+            let parsed: serde_json::Value =
+                serde_json::from_str(text.lines().last().unwrap()).unwrap();
+            assert_eq!(parsed["terminal_reason"], "aborted_tools");
+            let WingEvent::ToolResultTurn { content, .. } = result else {
+                unreachable!()
+            };
+            let tool_result: serde_json::Value =
+                serde_json::from_str(text.lines().nth(1).unwrap()).unwrap();
+            assert_eq!(tool_result["message"]["content"][0]["content"], content);
+        }
     }
 
     /// 合成结果之后又开了新的一轮（assistant）→ 相位标记复位：那之后的打断
@@ -1060,17 +1061,7 @@ mod tests {
         let (mut renderer, buf) = setup(OutputFormat::StreamJson);
 
         assert!(!renderer.handle_event(&assistant_with_tool_call()));
-        let synthesized = decode(json!({
-            "type": "tool_result_turn",
-            "uuid": "u-4",
-            "tool_use_id": "call_1",
-            "tool_name": "Bash",
-            "content": INTERRUPTED_TOOL_RESULT,
-            "is_error": true,
-            "created_at": "2025-01-01T00:00:00",
-            "request_id": "req-1",
-        }));
-        assert!(!renderer.handle_event(&synthesized));
+        assert!(!renderer.handle_event(&synthesized_tool_result()));
         let next_round = decode(json!({
             "type": "assistant_turn",
             "uuid": "u-5",
@@ -1090,18 +1081,8 @@ mod tests {
 
     // ---- 常驻多轮：每轮重置与退出码口径 ----
 
-    /// 中断收口的合成工具结果（后端 `INTERRUPTED_RESULT` 文案）。
     fn synthesized_tool_result() -> WingEvent {
-        decode(json!({
-            "type": "tool_result_turn",
-            "uuid": "u-4",
-            "tool_use_id": "call_1",
-            "tool_name": "Bash",
-            "content": INTERRUPTED_TOOL_RESULT,
-            "is_error": true,
-            "created_at": "2025-01-01T00:00:00",
-            "request_id": "req-1",
-        }))
+        interrupted_tool_results().next().unwrap()
     }
 
     /// 每轮重置：上一轮留在账本里的相位痕迹（工具在飞 + 合成结果）不得影响
@@ -1177,21 +1158,26 @@ mod tests {
         assert_eq!(renderer.exit_code(), std::process::ExitCode::FAILURE);
     }
 
-    /// Drift guard：相位判据依赖的合成文本必须与后端常量逐字一致
-    /// （`libs/core/wing/agent/tool_executor.py` 的 `INTERRUPTED_RESULT`）。
-    /// 后端改了文案而这里没跟 → 工具阶段的打断会被误报成 aborted_streaming。
     #[test]
-    fn interrupted_marker_matches_backend() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../libs/core/wing/agent/tool_executor.py"
-        );
-        let src = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
-        let expected = format!("INTERRUPTED_RESULT = \"{INTERRUPTED_TOOL_RESULT}\"");
-        assert!(
-            src.contains(&expected),
-            "backend constant drifted: expected `{expected}` in {path}"
-        );
+    fn tool_result_text_alone_does_not_mark_an_interruption() {
+        let (mut renderer, buf) = setup(OutputFormat::StreamJson);
+        let mut ordinary_failure = synthesized_tool_result();
+        let WingEvent::ToolResultTurn {
+            interrupted: marker,
+            ..
+        } = &mut ordinary_failure
+        else {
+            unreachable!()
+        };
+        *marker = None;
+
+        assert!(!renderer.handle_event(&assistant_with_tool_call()));
+        assert!(!renderer.handle_event(&ordinary_failure));
+        assert!(renderer.handle_event(&interrupted()));
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(buf.text().lines().last().unwrap()).unwrap();
+        assert_eq!(parsed["terminal_reason"], "aborted_streaming");
     }
 
     /// json 模式同样以终态帧收尾（契约：一个 result 对象）。

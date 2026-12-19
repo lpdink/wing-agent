@@ -116,6 +116,11 @@ impl App {
     /// 一条 `aside_*` 事件落到卡片上（事件族分派唯一入口，见 `projection`）。
     pub(super) fn project_aside_event(&mut self, event: WingEvent) {
         match event {
+            WingEvent::AsideStarted { ref purpose, .. }
+            | WingEvent::AsideDelta { ref purpose, .. }
+            | WingEvent::AsideDone { ref purpose, .. }
+            | WingEvent::AsideFailed { ref purpose, .. }
+                if purpose == "dream" => {}
             // 受理信号：卡片由命令登记（问题在本地），没有要补的状态 —— 只确认 id
             // 归属，别条旁路的 started 不该在这张卡上留下任何痕迹。
             WingEvent::AsideStarted { meta, .. } => {
