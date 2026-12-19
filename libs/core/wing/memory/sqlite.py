@@ -49,6 +49,9 @@ CREATE TABLE memory_documents (
 )
 """
 _CREATE_FTS = "CREATE VIRTUAL TABLE memory_fts USING fts5(exact, words, content='')"
+_CREATE_RANK_INDEX = """
+CREATE INDEX IF NOT EXISTS memory_document_rank ON memory_documents (rowid, source, ts, id)
+"""
 
 
 def prepare_memory_database(path: Path) -> None:
@@ -151,6 +154,24 @@ def _has_schema(conn: sqlite3.Connection) -> bool:
     return True
 
 
+def _prepare_rank_index(conn: sqlite3.Connection) -> bool:
+    if conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'memory_document_rank'"
+    ).fetchone():
+        return True
+    # An older database is still readable while another connection holds the writer lock.
+    conn.execute("PRAGMA busy_timeout = 0")
+    try:
+        conn.execute(_CREATE_RANK_INDEX)
+    except sqlite3.Error as exc:
+        if not _is_busy(exc):
+            raise
+        return False
+    finally:
+        conn.execute(f"PRAGMA busy_timeout = {round(_BUSY_SECONDS * 1000)}")
+    return True
+
+
 def _lookup(conn: sqlite3.Connection, request: Lookup) -> Document | None:
     sources = sorted(request.sources)
     if not sources:
@@ -162,7 +183,9 @@ def _lookup(conn: sqlite3.Connection, request: Lookup) -> Document | None:
     return Document(**dict(row)) if row is not None else None
 
 
-def _search(conn: sqlite3.Connection, request: Search) -> list[Hit]:
+def _search(
+    conn: sqlite3.Connection, request: Search, *, rank_index: bool
+) -> list[Hit]:
     if not 1 <= request.limit <= 10:
         raise InvalidMemory("Memory search limit must be between 1 and 10.")
     stages = search_stages(request.text)
@@ -174,12 +197,14 @@ def _search(conn: sqlite3.Connection, request: Search) -> list[Hit]:
     seen: list[int] = []
     scoped = () if request.sources == _ALL_SOURCES else tuple(sources)
     visibility = f"AND d.source IN ({_marks(len(scoped))})" if scoped else ""
+    # Rank candidates from the covering index before fetching the winning documents.
+    index = "INDEXED BY memory_document_rank" if rank_index else ""
     for stage in stages:
         exclude = f"AND d.rowid NOT IN ({_marks(len(seen))})" if seen else ""
         rows = conn.execute(
             f"""
             SELECT d.rowid
-            FROM memory_fts JOIN memory_documents AS d ON d.rowid = memory_fts.rowid
+            FROM memory_fts JOIN memory_documents AS d {index} ON d.rowid = memory_fts.rowid
             WHERE memory_fts MATCH ? {visibility} {exclude}
             ORDER BY bm25(memory_fts),
                 CASE d.source WHEN 'explicit' THEN 0 WHEN 'dream' THEN 1 ELSE 2 END,
@@ -223,6 +248,7 @@ class SQLiteKernel:
         )
         self._connection: sqlite3.Connection | None = None
         self._read_uri: str | None = None
+        self._rank_index = False
         self._ready: asyncio.Future[None] | None = None
         self._pending: set[asyncio.Task[object]] = set()
         self._closing: asyncio.Task[None] | None = None
@@ -287,6 +313,8 @@ class SQLiteKernel:
                     if not _has_schema(conn):
                         conn.execute(_CREATE_DOCUMENTS)
                         conn.execute(_CREATE_FTS)
+                        conn.execute(_CREATE_RANK_INDEX)
+            self._rank_index = _prepare_rank_index(conn)
         except BaseException:
             conn.close()
             raise
@@ -337,12 +365,10 @@ class SQLiteKernel:
             sqlite3.connect(uri, uri=True, timeout=_BUSY_SECONDS, autocommit=True)
         ) as conn:
             conn.row_factory = sqlite3.Row
+            if isinstance(request, Lookup):
+                return _lookup(conn, request)
             conn.execute("BEGIN")
-            return (
-                _lookup(conn, request)
-                if isinstance(request, Lookup)
-                else _search(conn, request)
-            )
+            return _search(conn, request, rank_index=self._rank_index)
 
     async def _close(self) -> None:
         await asyncio.gather(*self._pending, return_exceptions=True)
