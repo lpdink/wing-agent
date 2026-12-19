@@ -87,6 +87,8 @@ Gateway 串行运行 Dream。准入时复查会话状态，冻结来源和待整
 | 同轮配对的工具调用和结果 | 工具名、成功/失败/未知状态、有限参数及可见结果。Bash 保留命令，文件工具保留路径，搜索工具保留模式等定位参数 |
 | 记忆工具和孤立结果 | `MemorySave`、`MemoryQuery` 的调用和结果跳过，避免回灌。配对缺失或歧义的工具动作跳过，其他可确定的正文照常处理 |
 
+排除规则只适用于内置的 `MemorySave` 和 `MemoryQuery`。Agent 通过 Bash 运行 `wing memory` 时，命令与可见输出沿用普通 Bash 的投影规则。比如 `wing memory query --id … --json` 打印的记忆正文可能另存为一条 `trace`，与原记忆同时命中。启用历史索引后，这条轨迹是额外的持久副本。
+
 工具定位使用结果消息 UUID，普通发言使用自身 UUID。长证据按换行优先分段，每段最多 8192 个字符。搜索摘要最多 240 字符，从匹配附近取片段。详情给该段完整投影。完整原始内容需查原历史。索引不会打开结果引用的文件或 spill 临时文件。
 
 Gateway 每 5 秒调度一次历史索引，分批发现活跃和归档会话，优先读 plain 日志，缺失再读 gzip。只读可确认的完整前缀，用逻辑字节偏移跟进。批次内的文档全部持久可读后才确认游标，游标与数据同库保存。记录 ID 随历史根、会话、消息和分段稳定，因此崩溃重放同一输入不会重复入库。fork 产生新消息 UUID，回退前的尝试仍可能被查到，语义相似的记录可能并列出现。
@@ -107,14 +109,30 @@ Gateway 每 5 秒调度一次历史索引，分批发现活跃和归档会话，
 |---|---|
 | L1 跨入口契约 | `libs/wing-probe/scenarios/test_memory_explicit.py` 经真实 Gateway 与假 Provider 验证 HTTP、工具、工作目录和模型快照、重启、鉴权、错误及无主动注入 |
 | L2 增量整理 | `libs/wing-probe/scenarios/test_memory_dream.py` 与 `libs/core/tests/test_dream.py` 验证整理条件、旁路调用与入库 |
-| L3 轨迹行为 | `libs/wing-probe/scenarios/test_memory_trace.py` 验证存量及 gzip 归档、增量、私有字段、记忆工具排除、停用隐藏和损坏来源恢复 |
+| L3 轨迹行为 | `libs/wing-probe/scenarios/test_memory_trace.py` 验证存量及 gzip 归档、增量、私有字段、记忆工具排除、停用隐藏、损坏来源恢复及显式启用的 Bash CLI 探针 |
 | 跨语言契约 | `libs/core/tests/test_wire_contract_fixtures.py` 从 Python 序列化生成契约样例，Rust 测试读取同一产物 |
 
-全文检索选择参考了 `3e49d0d06` 上的只读仓库实验。实验从 457 个 Python/Rust 文件每 8 行取一段，得到 28,619 段和约 8.98 MB UTF-8 文本。在 Python 3.12.14、SQLite 3.53.1 的内存 FTS5 中，`unicode61`、`trigram`、双字加标识符拆分的热查询 p95 分别为 0.294、0.408、0.375 ms。人工选题用字面可达性判定。要求前五段原样包含 `--session-id` 时，双字加拆分方案命中 0/5 段，补入精确代码词后命中 5/5 段。原始样本、取段命令和判定口径可查 `682ee8471:docs/memory.md` 第 6 节。
+从检出的仓库根目录运行以下命令。Bash CLI 探针需要 `WING_BIN` 指向本 checkout 构建的 `wing` 二进制。
 
-### 10 万条本机 HTTP 实测
+```sh
+uv sync --locked
+cargo build --locked -p wing
+WING_BIN="$PWD/target/debug/wing" uv run --locked pytest -q \
+  libs/wing-probe/scenarios/test_memory_trace.py
+```
 
-覆盖索引版本 `3b147e393` 和优化前基线 `7a864b067` 在同一台 Apple M6 上测量，使用 16 GiB 内存、macOS 27.2.1、本地 SSD、Python 3.12.14 和 SQLite 3.53.1。两次都用隔离数据目录、真实 Gateway、本机 HTTP 和假 Provider。底库含 5,012 条 L1、5,027 条 L2 和 89,961 条 L3 合成记录，摘要与正文平均约 479 UTF-8 字节。
+### 独立复测
+
+```sh
+uv run --locked python scripts/perf/bench_memory.py --quick --out /tmp/wing-memory-quick.json
+uv run --locked python scripts/perf/bench_memory.py --out /tmp/wing-memory-full.json
+```
+
+脚本生成固定的合成语料和 60 道标注问题，创建独立的临时数据目录，只使用本机 Gateway 和假 Provider。快速档用 500 条记录走通相同的查询和回填路径。完整档用 10 万条记录，在 1 路与 8 路下分别跑空载、追赶和单独的高频词负载。JSON 保存检出版本、数据规模、前五条命中、逐请求耗时及索引进度。选一段无并行编译或测试的时间跑完整档，输出路径可改为本次实验的文件。脚本和参数随仓库交付，数据与结果由执行命令生成。
+
+### 历史 10 万条本机 HTTP 实测
+
+下列数据来自覆盖索引版本 `3b147e393` 和优化前基线 `7a864b067`，适用范围限于这两个版本。当前检出的行为以独立复测为准。两次测量都在同一台 Apple M6 上使用 16 GiB 内存、macOS 27.2.1、本地 SSD、Python 3.12.14、SQLite 3.53.1、隔离数据目录、真实 Gateway 和假 Provider。底库含 5,012 条 L1、5,027 条 L2 和 89,961 条 L3 合成记录，摘要与正文平均约 479 UTF-8 字节。
 
 混合负载下，每个并发客户端至少发出 120 个请求，交替搜索前五条和按 ID 展开。高频负载下，每个客户端至少发出 48 次搜索，关键词 `fixture` 在底库中匹配 99,848 条记录。追赶测试每次追加 640 条合成历史，查询持续至少 8 秒，测量期间观测到新的索引提交。
 
