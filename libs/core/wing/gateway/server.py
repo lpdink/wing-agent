@@ -236,7 +236,7 @@ class GatewayServer:
         self._ws_to_client: dict[WebSocket, str] = {}
         self._event_senders: dict[WebSocket, _EventSender] = {}
         self._event_stream = EventStreamRegistry()
-        event_bus.set_stream_registry(self._event_stream)
+        event_bus.attach_stream_registry(self._event_stream)
         self._remote_tools = RemoteToolManager()
         self.session_list = SessionListWatch(
             lambda session_id: self.runtime.read_list_session(session_id),
@@ -541,8 +541,7 @@ class GatewayServer:
         await self._background.stop()
         if not self._in_setup_mode:
             self.runtime.reaper.detach()
-        if event_bus.stream_registry is self._event_stream:
-            event_bus.set_stream_registry(None)
+        event_bus.detach_stream_registry(self._event_stream)
 
     def _start_wake(self) -> None:
         """启动唤醒调度循环（幂等；生命周期与 ``BackgroundScheduler`` 同层）。
@@ -622,7 +621,7 @@ class GatewayServer:
         if target is None or (target.scope == "client" and not target.client_ids):
             return
 
-        payload = json.dumps(wire_dump(event))
+        payload = event._wire_payload or json.dumps(wire_dump(event))
         frames = _event_frames(payload, event.type)
 
         if target.scope == "global":

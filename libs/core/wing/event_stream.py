@@ -145,6 +145,7 @@ class EventStreamRegistry:
         stream.next_seq += 1
         event.cursor = cursor
         payload = json.dumps(wire_dump(event))
+        event._wire_payload = payload
         entry = ReplayEntry(
             cursor, payload, event.type, len(payload.encode()), self._order
         )

@@ -68,6 +68,7 @@ pub(crate) const ASK_WITHOUT_QUESTIONS_WARNING: &str =
     "The agent sent an ask without questions; answered as cancelled";
 
 use self::images::Images;
+use self::transport::CursorAck;
 use self::transport::CursorStore;
 use self::transport::GatewayEndpoint;
 use self::transport::Transport;
@@ -1641,15 +1642,16 @@ pub async fn run_app(
             }, if transport.is_some() && !app.draft_opening() => {
                 match event {
                     Some(e) => {
-                        app.handle_event(e.clone());
-                        if let Some(session_id) = e.session_id()
-                            && app.subscription_target() == Some(session_id)
+                        let ack = CursorAck::from_event(&e);
+                        app.handle_event(e);
+                        if let Some(ack) = ack
+                            && app.subscription_target() == Some(ack.session_id.as_str())
                         {
-                            if e.recovery_complete() {
-                                app.complete_session_recovery(session_id);
+                            if ack.recovery_complete {
+                                app.complete_session_recovery(&ack.session_id);
                             }
                             if let Some(transport) = transport.as_ref() {
-                                transport.subscriptions.ack_event(&e);
+                                transport.subscriptions.ack_metadata(&ack);
                             }
                         }
                         // Any gateway event may have mutated chat state;

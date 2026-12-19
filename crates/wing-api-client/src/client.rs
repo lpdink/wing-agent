@@ -251,7 +251,7 @@ impl GatewayClient {
             .await
     }
 
-    /// Three subscription entry points share the legacy request builder.
+    /// Three subscription entry points share the common request builder.
     async fn subscribe_with(
         &self,
         session_id: &str,

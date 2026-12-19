@@ -75,6 +75,31 @@ def test_event_count_and_byte_eviction_falls_back_explicitly() -> None:
     assert result.fallback_reason == "evicted"
 
 
+def test_total_byte_budget_evicts_oldest_entry_across_sessions() -> None:
+    stream = EventStreamRegistry(
+        session_event_limit=10,
+        session_byte_limit=10_000,
+        total_byte_limit=500,
+    )
+    first = _text("s-1", "first")
+    second = _text("s-2", "second")
+    third = _text("s-2", "third")
+    for event in (first, second, third):
+        stream.observe(event)
+
+    assert first.cursor is not None
+    result = stream.recovery(
+        "s-1",
+        StreamCursor(
+            epoch=first.cursor.epoch,
+            session_id="s-1",
+            generation=0,
+            seq=0,
+        ),
+    )
+    assert result.fallback_reason == "evicted"
+
+
 def test_generation_reset_rejects_old_cursor() -> None:
     stream = EventStreamRegistry(session_event_limit=4, session_byte_limit=10_000)
     event = _text("s-1")

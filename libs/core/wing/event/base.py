@@ -13,7 +13,7 @@ import uuid
 from datetime import datetime
 from typing import ClassVar, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from wing.schema import ChainNode
 
@@ -210,6 +210,7 @@ class WingEvent(ChainNode):
     baseline_cursor: StreamCursor | None = None
     bootstrap_id: str | None = None
     fallback_reason: str | None = None
+    _wire_payload: str | None = PrivateAttr(default=None)
     persist: ClassVar[bool] = True
     disk_exclude: ClassVar[frozenset[str]] = frozenset()
 

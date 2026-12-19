@@ -28,7 +28,7 @@ async def test_valid_cursor_replays_gap_and_closes_recovery_batch(probe: Probe) 
             "/api/session/subscribe",
             body={
                 "session_id": session.session_id,
-                "replay": False,
+                "replay": True,
                 "after": baseline,
             },
             headers={"X-Client-Id": resumed.client_id},
@@ -59,7 +59,7 @@ async def test_invalid_cursor_explicitly_falls_back_to_snapshot(probe: Probe) ->
             "/api/session/subscribe",
             body={
                 "session_id": session.session_id,
-                "replay": False,
+                "replay": True,
                 "after": {
                     "epoch": "old-gateway",
                     "session_id": session.session_id,

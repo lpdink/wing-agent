@@ -843,7 +843,17 @@ class Session:
             tool_execution_timings=agent.tool_execution_timings(),
             pending_user_messages=agent.pending_user_messages(),
             events=[
-                wire_dump(e)
+                {
+                    key: value
+                    for key, value in wire_dump(e).items()
+                    if key
+                    not in {
+                        "cursor",
+                        "baseline_cursor",
+                        "bootstrap_id",
+                        "fallback_reason",
+                    }
+                }
                 for e in cm.get_active_events(pending_ask_ids=agent.pending_ask_ids())
             ],
             status=self.status,

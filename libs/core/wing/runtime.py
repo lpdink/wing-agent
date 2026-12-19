@@ -40,7 +40,7 @@ from wing.event import (
 )
 from wing.common.fs import atomic_write_bytes, atomic_write_text
 from wing.common.logger import log
-from wing.common.utils import validate_request_id
+from wing.common.utils import InvalidInputError, validate_request_id
 from wing.context import CacheLedger, empty_report
 from wing.metrics import ensure_usage_rollup as build_usage_rollup
 from wing.metrics import usage_report as build_usage_report
@@ -739,8 +739,15 @@ class WingRuntime:
         """
         # 先验白名单再水合：非法 kinds 是 400 的输入问题，不该顺带触发一次加载。
         route_kinds = normalize_event_kinds(kinds)
+        if after is not None and route_kinds is not None:
+            raise InvalidInputError("after cannot be combined with kinds")
         session = self.sm.ensure_loaded(session_id)
         event_bus.route_attach(client_id, session_id, kinds=route_kinds)
+        if after is not None and not replay:
+            self._push_sync(
+                client_id, session, replay=False, fallback_reason="replay_disabled"
+            )
+            return
         if after is not None and self._event_stream is not None:
             if not isinstance(after, StreamCursor):
                 try:
