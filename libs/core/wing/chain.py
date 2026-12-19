@@ -64,6 +64,10 @@ class TrackedList(Generic[T]):
         """冷读时跳过的不可读记录摘要，供严格诊断面 fail closed。"""
         return tuple(self._load_errors)
 
+    def all_items(self) -> list[T]:
+        """返回全部已加载记录，包含当前活跃链之外的分支节点。"""
+        return [self._all_items[uuid] for uuid in self._lines_order]
+
     # ── 内部：类型与序列化 ────────────────────
 
     @staticmethod

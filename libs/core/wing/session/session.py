@@ -212,6 +212,7 @@ def _build_runtime(
         rules_patterns=template.rules_patterns,
         workspace=workspace,
     )
+    context_manager.tool_execution_recovery()
     # provider name 先校验（不可解析 = 模板/配置错误，创建即失败）；
     # 实例经共享池解析（无状态化，见 wing.provider.pool）。
     get_config().get_provider(template.provider_name)

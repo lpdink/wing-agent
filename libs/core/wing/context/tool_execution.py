@@ -8,6 +8,20 @@ from typing import Iterable, Literal, Sequence
 from wing.event import ToolExecutionFinishedEvent, ToolExecutionStartedEvent
 from wing.schema import ChainNode, Message, ToolCall
 
+LifecycleEvent = ToolExecutionStartedEvent | ToolExecutionFinishedEvent
+
+
+def lifecycle_key(event: LifecycleEvent) -> tuple[str, str]:
+    phase = "started" if isinstance(event, ToolExecutionStartedEvent) else "finished"
+    return event.tool_call_id, phase
+
+
+def lifecycle_payload(event: LifecycleEvent) -> tuple[object, ...]:
+    if isinstance(event, ToolExecutionStartedEvent):
+        return event.tool_call_id, event.tool_name
+    return event.tool_call_id, event.outcome, event.duration_ms
+
+
 RecoveryState = Literal[
     "not_started", "started_unknown", "returned_uncommitted", "committed"
 ]
@@ -36,6 +50,7 @@ def classify_tool_execution(
     started: dict[str, ToolExecutionStartedEvent] = {}
     finished: dict[str, ToolExecutionFinishedEvent] = {}
     tool_messages: dict[str, Message] = {}
+    tool_message_counts: dict[str, int] = {}
 
     for node in nodes:
         if isinstance(node, ToolExecutionStartedEvent):
@@ -55,10 +70,9 @@ def classify_tool_execution(
                 raise ToolExecutionHistoryError("finished fact has an empty identifier")
             finished[node.tool_call_id] = node
         elif isinstance(node, Message) and node.role == "tool" and node.tool_call_id:
-            if node.tool_call_id in tool_messages:
-                raise ToolExecutionHistoryError(
-                    f"duplicate tool message for {node.tool_call_id!r}"
-                )
+            tool_message_counts[node.tool_call_id] = (
+                tool_message_counts.get(node.tool_call_id, 0) + 1
+            )
             tool_messages[node.tool_call_id] = node
 
     if set(finished) - set(started):
@@ -70,6 +84,13 @@ def classify_tool_execution(
     expected = {call.id: call.name for call in expected_tool_calls}
     if not started and not finished and not expected:
         return []
+    duplicates = sorted(
+        call_id for call_id, count in tool_message_counts.items() if count > 1
+    )
+    if duplicates:
+        raise ToolExecutionHistoryError(
+            f"duplicate tool message for {', '.join(duplicates)}"
+        )
 
     call_ids = list(dict.fromkeys([*expected, *started, *finished]))
     results: list[ToolExecutionRecovery] = []

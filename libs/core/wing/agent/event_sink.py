@@ -129,7 +129,6 @@ class AgentEventSink:
         # （无持久化语义的场景，如测试）。
         self._append_event = append_event
         self._append_events = append_events
-        self._lifecycle_payloads: dict[tuple[str, str, str], tuple[object, ...]] = {}
         # 降级发射窗口（见 `best_effort`）：只由错误上报路径进入。
         self._best_effort = False
 
@@ -314,35 +313,15 @@ class AgentEventSink:
         if self._append_events is None:
             return
         prepared: list[WingEvent] = []
-        new_payloads: list[tuple[tuple[str, str, str], tuple[object, ...]]] = []
         for event in events:
             if not isinstance(
                 event, (ToolExecutionStartedEvent, ToolExecutionFinishedEvent)
             ):
                 raise TypeError("lifecycle batch contains an unrelated event")
             self._prepare(event)
-            phase = (
-                "started"
-                if isinstance(event, ToolExecutionStartedEvent)
-                else "finished"
-            )
-            call_id = event.tool_call_id
-            payload = (
-                (event.tool_call_id, event.tool_name)
-                if isinstance(event, ToolExecutionStartedEvent)
-                else (event.tool_call_id, event.outcome, event.duration_ms)
-            )
-            key = (self._session_id, call_id, phase)
-            previous = self._lifecycle_payloads.get(key)
-            if previous is not None:
-                if previous != payload:
-                    raise ValueError(f"conflicting tool lifecycle payload for {key!r}")
-                continue
             prepared.append(event)
-            new_payloads.append((key, payload))
         if prepared:
             self._append_events(prepared)
-            self._lifecycle_payloads.update(new_payloads)
 
     def tool_execution_started(self, tool_calls: Sequence[ToolCall]) -> None:
         """Durably admit every call before any tool task is scheduled."""

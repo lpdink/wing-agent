@@ -97,6 +97,8 @@ async def test_tool_execution_normal_success_commits_once(probe: Probe) -> None:
     result = await session.chat("run the tool")
 
     assert result.data["subtype"] == "success"
+    session.watch.assert_never("tool_execution_started")
+    session.watch.assert_never("tool_execution_finished")
     assert count_file.read_text(encoding="utf-8") == "x"
     states = tool_execution_states(session.history.records, [CALL_ID])
     assert states == {CALL_ID: "committed"}

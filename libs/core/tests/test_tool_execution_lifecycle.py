@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -9,9 +10,11 @@ from unittest.mock import patch
 
 import pytest
 
-from _support import make_cm
+from _support import default_compactor, make_cm, make_tool
 from wing.agent.event_sink import AgentEventSink, ToolExecutionCompletion
+from wing.agent.tool_executor import InterruptedToolResults, ToolExecutor
 from wing.chain import TrackedList
+from wing.context import ContextManager
 from wing.context.tool_execution import (
     ToolExecutionHistoryError,
     classify_tool_execution,
@@ -91,12 +94,76 @@ def test_recovery_classifier_fails_closed_for_invalid_history() -> None:
         classify_tool_execution([_started(), _finished()])
 
 
-def test_context_filters_lifecycle_facts_from_model_context(tmp_path: Path) -> None:
+def test_context_filters_lifecycle_facts_from_model_context() -> None:
     chain: TrackedList = TrackedList(MemoryMessageLog())
     chain.extend([_started(), Message(role="user", content="hi"), _tool_message()])
 
     context_messages = [node for node in chain if isinstance(node, Message)]
     assert context_messages == chain.active_chain[1:]
+
+
+def test_lifecycle_writer_checks_inactive_branches_and_batch_duplicates() -> None:
+    chain: TrackedList = TrackedList(MemoryMessageLog())
+    root = Message(role="user", content="root")
+    chain.append(root)
+    chain.append(_started(name="Read"))
+    chain.append(Message(role="user", content="old branch"))
+    chain.set_tip(root.uuid or "")
+    chain.append(Message(role="user", content="active branch"))
+    context = ContextManager(
+        session_id="session-1",
+        messages=chain,
+        system_prompt="",
+        compactor=default_compactor(),
+    )
+
+    with pytest.raises(ToolExecutionHistoryError, match="conflicting"):
+        context.append_events([_started(name="Write")])
+    with pytest.raises(ToolExecutionHistoryError, match="duplicate"):
+        context.append_events([_started("new"), _started("new")])
+
+
+@pytest.mark.asyncio
+async def test_executor_records_non_success_outcomes() -> None:
+    sink = AgentEventSink(session_id="session-1")
+    executor = ToolExecutor(sink)
+
+    async def broken() -> str:
+        raise RuntimeError("broken")
+
+    executor.set_tools({"Broken": make_tool("Broken", broken)})
+    results = await executor.execute(
+        [
+            ToolCall(id="unknown", name="Missing", arguments={}),
+            ToolCall(id="broken", name="Broken", arguments={}),
+        ],
+        "model",
+        durable_lifecycle=True,
+    )
+    facts = {fact.tool_call_id: fact.outcome for fact in executor.take_finished_facts()}
+    assert [result.tool_success for result in results] == [False, False]
+    assert facts == {"unknown": "not_executed", "broken": "error"}
+
+    entered = asyncio.Event()
+
+    async def hanging() -> str:
+        entered.set()
+        await asyncio.sleep(30)
+        return "never"
+
+    executor.set_tools({"Slow": make_tool("Slow", hanging)})
+    task = asyncio.create_task(
+        executor.execute(
+            [ToolCall(id="interrupted", name="Slow", arguments={})],
+            "model",
+            durable_lifecycle=True,
+        )
+    )
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(InterruptedToolResults):
+        await task
+    assert [fact.outcome for fact in executor.take_finished_facts()] == ["interrupted"]
 
 
 def test_lifecycle_writes_are_three_fsync_batches(tmp_path: Path) -> None:
@@ -117,6 +184,7 @@ def test_lifecycle_writes_are_three_fsync_batches(tmp_path: Path) -> None:
         sink.tool_execution_finished([ToolExecutionCompletion("call-1", "success", 7)])
 
     assert fsync.call_count == 3
+    assert context.get_active_events() == []
     records = [
         json.loads(line)
         for line in (tmp_path / "test-session" / "history.jsonl")
