@@ -545,7 +545,11 @@ class ArchiveConfig(BaseModel):
 class MemoryConfig(BaseModel):
     dream_idle_seconds: float | None = S(
         doc="累计六次成功主调用后，连续空闲多少秒才整理记忆（null 关闭）",
-        notes="默认 null，开启须填大于 0 的有限秒数（如 270）。仅文件会话。每次整理会额外向当前模型发送上下文并可能产生费用。",
+        notes=(
+            "默认 null，开启须填大于 0 的有限秒数（如 270）。仅文件会话。"
+            "每次整理会额外向当前模型发送上下文并可能产生费用。"
+            "会话的 WS 订阅者可收到瞬态旁路生成事件，包括模型正文。"
+        ),
         apply=ApplyScope.RESTART,
         default=None,
         gt=0,

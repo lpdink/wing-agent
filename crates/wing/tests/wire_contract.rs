@@ -398,6 +398,23 @@ fn session_list_changed_without_archive_key_decode() {
     assert_eq!(wire(&delta.upsert[0])["created_at"], CREATED_NAIVE);
 }
 
+#[test]
+fn dream_frames_decode() {
+    for kind in ["aside_started", "aside_delta", "aside_done", "aside_failed"] {
+        let event = decode(kind, |raw| raw["purpose"] == "dream");
+        let meta = event.meta().expect("aside event metadata");
+        assert_eq!(meta.request_id, "req-contract-dream");
+        assert_eq!(meta.session_id.as_deref(), Some(SESSION));
+        match event {
+            WingEvent::AsideStarted { purpose, .. }
+            | WingEvent::AsideDelta { purpose, .. }
+            | WingEvent::AsideDone { purpose, .. }
+            | WingEvent::AsideFailed { purpose, .. } => assert_eq!(purpose, "dream"),
+            _ => panic!("expected an aside event"),
+        }
+    }
+}
+
 /// 旁路（`/btw`）四帧：受理 / 增量 / 终局 / 失败。终局样本是全字段非 null 的那一条
 /// （`tools_ignored` / `cache_expected_tokens` 都在），所以「镜像漏字段」在这里就红。
 #[test]

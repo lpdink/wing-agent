@@ -10,13 +10,14 @@
 ``wing.agent.aside.AsideChannel``——那里才允许知道「会话」。
 """
 
-from .prompts import btw_spec
+from .prompts import btw_spec, dream_spec
 from .runner import AsideRunner
 from .spec import (
     DELTA_KINDS,
     DELTA_REASONING,
     DELTA_TEXT,
     PURPOSE_BTW,
+    PURPOSE_DREAM,
     AsideEmpty,
     AsideError,
     AsideInterrupted,
@@ -32,6 +33,7 @@ __all__ = [
     "DELTA_REASONING",
     "DELTA_TEXT",
     "PURPOSE_BTW",
+    "PURPOSE_DREAM",
     "AsideEmpty",
     "AsideError",
     "AsideInterrupted",
@@ -41,5 +43,6 @@ __all__ = [
     "AsideSpec",
     "DeltaKind",
     "btw_spec",
+    "dream_spec",
     "ledger_purpose",
 ]

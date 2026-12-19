@@ -40,6 +40,7 @@ class _StreamState:
     # 块保留上次快照的前缀，缓冲区只存此后新增的正文或思考。
     text_suffixes: dict[int, StringIO] = field(default_factory=dict)
     pending_tools: dict[int, PendingCall] = field(default_factory=dict)
+    tool_attempted: bool = False
     # usage 累计
     prompt_tokens: int = 0
     completion_tokens: int = 0
@@ -129,6 +130,8 @@ class _StreamMixin:
         idx = data.get("index", 0)
         block = data.get("content_block", {})
         btype = block.get("type", "")
+        if btype in ("tool_use", "server_tool_use"):
+            state.tool_attempted = True
         if btype == "thinking":
             state.start_block(idx, ThinkingBlock(thinking="", signature=""))
         elif btype == "redacted_thinking":
@@ -211,6 +214,7 @@ class _StreamMixin:
             return None
 
         if delta_type == "input_json_delta":
+            state.tool_attempted = True
             call = state.pending_tools.get(idx)
             if call is None:
                 return None
@@ -345,6 +349,7 @@ class _StreamMixin:
         ordered_blocks = _StreamMixin._ordered_finalized_blocks(state)
         return LLMResponse(
             content_blocks=ordered_blocks,
+            tool_attempted=state.tool_attempted,
             usage=LLMUsage(
                 prompt_tokens=total_prompt,
                 completion_tokens=state.completion_tokens,

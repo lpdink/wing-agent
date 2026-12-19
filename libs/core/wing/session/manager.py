@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol, TYPE_CHECKING
 
+from wing.agent.dream import DreamSettings
 from wing.attribution import validate_origin_session_id
 from wing.audit import AuditRecorder
 from wing.chain import TrackedList
@@ -245,6 +246,12 @@ class SessionManager:
         self._teardowns: set[asyncio.Task[None]] = set()
 
         config = get_config()
+        idle_seconds = config.memory.dream_idle_seconds
+        self._dream_settings = (
+            DreamSettings(idle_seconds, asyncio.Lock())
+            if idle_seconds is not None and memory is not None
+            else None
+        )
         self._template_manager = AgentTemplateManager(config.agents, config)
         event_bus.subscribe_weak(self, SessionManager._on_session_event)
 
@@ -429,6 +436,7 @@ class SessionManager:
 
         session = Session.from_template(
             memory=self._memory,
+            dream_settings=self._dream_settings,
             template=template,
             session_id=sid,
             messages=messages,
@@ -642,6 +650,7 @@ class SessionManager:
         # 救不回来——rules/skills 在 CM.__init__ 里就已急切加载并缓存）。
         session = Session.from_template(
             memory=self._memory,
+            dream_settings=self._dream_settings,
             template=tpl,
             session_id=resolved,
             messages=messages,
@@ -787,6 +796,7 @@ class SessionManager:
         )
         new_session = Session.from_template(
             memory=self._memory,
+            dream_settings=self._dream_settings,
             template=template,
             session_id=new_session_id,
             messages=new_messages,
@@ -1098,6 +1108,20 @@ class SessionManager:
         """
         while pending := [t for t in self._teardowns if not t.done()]:
             await asyncio.gather(*pending, return_exceptions=True)
+
+    async def stop_dreaming(self) -> None:
+        self._dream_settings = None
+        tasks = [
+            task
+            for session in self._sessions.values()
+            if (task := session.stop_dreaming()) is not None
+        ]
+        if tasks:
+            _, pending = await asyncio.wait(tasks, timeout=5)
+            if pending:
+                log.warning(
+                    f"Dream shutdown: {len(pending)} task(s) survived cancellation"
+                )
 
     def flush_usage(self) -> None:
         """把所有在场会话的用量账本落盘（进程退出前的最后落盘点）。

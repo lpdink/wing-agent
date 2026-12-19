@@ -898,6 +898,8 @@ class WingRuntime:
         cm = agent.context_manager
 
         draft = cm.rewind(target_uuid)
+        if target_uuid != "current":
+            agent.reset_dream()
         self._emit_context_stats(session)
         self._emit_session_event(session.sync_event(draft=draft))
 

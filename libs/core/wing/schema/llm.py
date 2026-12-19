@@ -106,6 +106,8 @@ class LLMResponse(BaseModel):
     chunk 给出，ReActLoop 组装进 Message。"""
     tool_calls: list[ToolCall] | None = None
     tool_call_deltas: list[ToolCallDelta] | None = None
+    tool_attempted: bool = False
+    """Tool use observed on the provider protocol, including unusable tool blocks."""
     usage: LLMUsage = LLMUsage()
 
 
