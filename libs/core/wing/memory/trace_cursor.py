@@ -24,9 +24,13 @@ class TraceCursor:
     paused: bool = False
     rejected_version: str | None = None
     counts: TraceCounts = field(default_factory=TraceCounts)
+    pending_offset: int = 0
+    pending_prefix: bytes | None = None
 
 
 class TraceCursors(Protocol):
+    """A history-root cursor store. Initialize it before reading or changing cursors."""
+
     async def initialize(self) -> tuple[str, set[str], TraceCounts]: ...
 
     async def load(self, session_id: str) -> TraceCursor: ...
@@ -34,3 +38,7 @@ class TraceCursors(Protocol):
     async def session_ids(self, after: str, limit: int) -> list[str]: ...
 
     async def save(self, session_id: str, cursor: TraceCursor) -> None: ...
+
+    async def reset(self, session_id: str) -> None:
+        """Clear one source and its checkpoint atomically after draining its collector."""
+        ...
