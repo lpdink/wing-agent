@@ -578,6 +578,7 @@ impl StreamingRender {
         (self.stream_lines(), prefix)
     }
 
+    /// Drop the width key so the next composition rebuilds retained source text.
     pub(crate) fn invalidate_palette(&mut self) {
         self.width = None;
     }

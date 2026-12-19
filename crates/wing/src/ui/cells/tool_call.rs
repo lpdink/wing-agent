@@ -109,6 +109,7 @@ fn strip_cr(s: &str) -> &str {
 }
 
 impl WriteHighlightCache {
+    // Keep trailing empty lines so incremental and full highlight paths agree.
     fn highlight(content: &str, lang: &str, syntax_theme: SyntaxTheme) -> Vec<MarkdownLine> {
         content
             .split('\n')
@@ -152,8 +153,6 @@ impl WriteHighlightCache {
                 c
             }
             // Full rebuild: new cache or content doesn't match prefix.
-            // Use split('\n') (not .lines()) to preserve trailing empty line
-            // from content ending with '\n' — keeps incremental path consistent.
             _ => {
                 let highlighted = Self::highlight(content, &lang, syntax_theme);
                 let last_line_raw = strip_cr(content.rsplit('\n').next().unwrap_or("")).to_string();

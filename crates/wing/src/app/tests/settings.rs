@@ -1338,7 +1338,7 @@ fn r_reload_reads_disk_palette_in_an_isolated_home() {
     let home = std::env::temp_dir().join(format!("wing-p102-r-{}", std::process::id()));
     fs::create_dir_all(home.join("tui")).unwrap();
     fs::write(home.join("tui/config.yaml"), "colors:\n  preset: light\n").unwrap();
-    let status = Command::new(std::env::current_exe().unwrap())
+    let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "app::tests::settings::r_reload_reads_disk_palette_in_an_isolated_home",
@@ -1346,10 +1346,19 @@ fn r_reload_reads_disk_palette_in_an_isolated_home() {
         ])
         .env(CHILD_ENV, "1")
         .env("WING_HOME", &home)
-        .status()
+        .output()
         .unwrap();
+    assert!(
+        output.status.success(),
+        "isolated R child failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed"),
+        "isolated R child did not run exactly one test:\n{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
     fs::remove_dir_all(&home).unwrap();
-    assert!(status.success(), "isolated R child failed: {status}");
 }
 
 // ── 9. 保存载荷：密文红线（接线级） ────────────────────────

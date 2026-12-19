@@ -684,7 +684,7 @@ impl ChatView {
         self.thinking_expanded
     }
 
-    /// 作废**每一个** cell 的行 / 高度缓存 —— 呈现参数（调色板）变了但内容没变。
+    /// 作废每个已提交 cell 和 pending 消息的行 / 高度缓存。
     ///
     /// `CellContext`（调色板 / 思考模式 / 布局）不是缓存的键：行缓存按
     /// `(宽度, 内容 generation)` 索引，所以任何影响**呈现**的全局变化都必须显式

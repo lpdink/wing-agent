@@ -473,6 +473,7 @@ impl CachedCell {
         self.prewrapped_width = None;
     }
 
+    /// Invalidate palette-dependent rows and the active stream composition.
     pub(crate) fn invalidate_palette(&mut self) {
         self.invalidate();
         if let Some(stream) = self.stream.as_mut() {
@@ -1211,13 +1212,26 @@ mod tests {
             "write-1".into(),
         )));
         cell.append_tool_args_fragment(r#"{"path":"main.rs","content":"fn demo() {}"}"#);
-        let _ = cell.compute_lines(60, &dark_ctx);
+        let dark_lines = cell.compute_lines(60, &dark_ctx).to_vec();
         let parse_count = match cell.cell() {
             ChatCell::ToolCall(block) => block.args_parse_count,
             _ => unreachable!(),
         };
         cell.invalidate_palette();
-        let _ = cell.compute_lines(60, &light_ctx);
+        let light_lines = cell.compute_lines(60, &light_ctx).to_vec();
+        let mut light_reference = CachedCell::new(ChatCell::ToolCall(
+            ToolCallBlock::new_streaming("Write".into(), "write-2".into()),
+        ));
+        light_reference.append_tool_args_fragment(r#"{"path":"main.rs","content":"fn demo() {}"}"#);
+        assert_eq!(
+            light_lines,
+            light_reference.compute_lines(60, &light_ctx).to_vec(),
+            "theme invalidation must match a fresh light-theme highlight"
+        );
+        assert_ne!(
+            dark_lines, light_lines,
+            "syntax colors must change with the theme"
+        );
         assert_eq!(
             match cell.cell() {
                 ChatCell::ToolCall(block) => block.args_parse_count,

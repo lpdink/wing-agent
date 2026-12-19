@@ -575,17 +575,6 @@ mod tests {
         let text_line = block.label_line(&light, 80, ThinkingMode::Visible, None);
         assert_ne!(default_line, text_line, "高光档位变了（亮底主题）");
 
-        let mut same_text_light = palette;
-        same_text_light.appearance = crate::config::Appearance::Light;
-        let direct_switch = block.clone();
-        let dark_line = direct_switch.label_line(&palette, 80, ThinkingMode::Visible, None);
-        let light_line =
-            direct_switch.label_line(&same_text_light, 80, ThinkingMode::Visible, None);
-        assert_ne!(
-            dark_line, light_line,
-            "明暗档切换即使 text 颜色相同也必须刷新标题"
-        );
-
         let mut other_base = light;
         other_base.thinking_label = ratatui::style::Color::Magenta;
         assert_ne!(

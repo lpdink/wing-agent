@@ -99,6 +99,9 @@ impl ChatCell {
         )
     }
 
+    /// Synchronize palette-derived cell caches before `render_lines` runs.
+    ///
+    /// New palette-derived caches must be added here so theme changes cannot leave stale rows.
     pub(crate) fn refresh_palette(&mut self, palette: &ThemePalette) {
         if let Self::ToolCall(block) = self {
             block.refresh_stream_syntax(palette.syntax);
