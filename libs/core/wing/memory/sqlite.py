@@ -58,7 +58,7 @@ _FIELDS = f"{_RECEIPT_FIELDS}, summary, content, history_root, segment"
 _TRACE_COUNTS = (
     "bad, unmatched, model_known, model_total, workspace_known, workspace_total"
 )
-_TRACE_FIELDS = "offset, prefix, version, lineage, settled, paused, rejected_version"
+_TRACE_FIELDS = "offset, prefix, version, lineage, settled, paused, rejected_version, pending_offset, pending_prefix"
 _TABLES = {
     "memory_documents": """CREATE TABLE memory_documents (
     id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (id > 0),
@@ -88,6 +88,10 @@ _TABLES = {
     bad INTEGER NOT NULL, unmatched INTEGER NOT NULL,
     model_known INTEGER NOT NULL, model_total INTEGER NOT NULL,
     workspace_known INTEGER NOT NULL, workspace_total INTEGER NOT NULL,
+    pending_offset INTEGER NOT NULL DEFAULT 0 CHECK (typeof(pending_offset) = 'integer' AND pending_offset >= 0),
+    pending_prefix BLOB,
+    CHECK ((pending_offset = 0 AND pending_prefix IS NULL) OR
+           (pending_offset > 0 AND typeof(pending_prefix) = 'blob')),
     PRIMARY KEY (root, session_id)
 ) WITHOUT ROWID""",
 }
@@ -661,17 +665,21 @@ class _SQLiteTraceCursors:
                 settled,
                 paused,
                 rejected_version,
+                pending_offset,
+                pending_prefix,
                 *counts,
             ) = row
             return TraceCursor(
-                offset,
-                prefix,
-                version,
-                lineage,
-                bool(settled),
-                bool(paused),
-                rejected_version,
-                TraceCounts(*counts),
+                offset=offset,
+                prefix=prefix,
+                version=version,
+                lineage=lineage,
+                settled=bool(settled),
+                paused=bool(paused),
+                rejected_version=rejected_version,
+                counts=TraceCounts(*counts),
+                pending_offset=pending_offset,
+                pending_prefix=pending_prefix,
             )
 
         return await self._kernel._write(run)
@@ -683,7 +691,7 @@ class _SQLiteTraceCursors:
                 for row in db.execute(
                     """
                     SELECT session_id FROM trace_cursors
-                    WHERE root = ? AND session_id > ? AND (offset > 0 OR paused = 1)
+                    WHERE root = ? AND session_id > ? AND (offset > 0 OR paused = 1 OR pending_offset > 0)
                     ORDER BY session_id LIMIT ?
                     """,
                     (self._initialized_root(), after, limit),
@@ -704,6 +712,8 @@ class _SQLiteTraceCursors:
                 cursor.settled,
                 cursor.paused,
                 cursor.rejected_version,
+                cursor.pending_offset,
+                cursor.pending_prefix,
                 *astuple(cursor.counts),
             )
             with _write_transaction(db):

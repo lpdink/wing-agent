@@ -24,6 +24,8 @@ class TraceCursor:
     paused: bool = False
     rejected_version: str | None = None
     counts: TraceCounts = field(default_factory=TraceCounts)
+    pending_offset: int = 0
+    pending_prefix: bytes | None = None
 
 
 class TraceCursors(Protocol):

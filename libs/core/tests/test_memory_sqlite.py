@@ -701,6 +701,55 @@ async def test_paused_source_visibility_and_rebuild_are_scoped_to_root_and_sessi
 
 
 @pytest.mark.asyncio
+async def test_pending_trace_batch_survives_reopen_and_is_discoverable_at_zero_offset(
+    kernel, tmp_path
+):
+    root_path = tmp_path / "history"
+    cursors = kernel.trace_cursors(root_path)
+    root, _, _ = await cursors.initialize()
+    guard = TraceCursor(pending_offset=21, pending_prefix=b"\x00batch-prefix\xff")
+    await cursors.save("s0", TraceCursor(settled=True))
+    await cursors.save("s1", TraceCursor(offset=3, prefix=b"confirmed"))
+    await cursors.save("s2", guard)
+    entry = await kernel.index_trace(trace("indexed", root=root, session="s2"))
+    await kernel.close()
+
+    reopened = SQLiteKernel(tmp_path / "memory.db")
+    try:
+        cursors = reopened.trace_cursors(root_path)
+        assert await cursors.initialize() == (root, set(), TraceCounts())
+        assert await cursors.session_ids("", 1) == ["s1"]
+        assert await cursors.session_ids("s1", 1) == ["s2"]
+        assert await cursors.session_ids("s2", 1) == []
+        pending = await cursors.load("s2")
+        assert pending == guard
+        await cursors.save(
+            "s2", replace(pending, paused=True, rejected_version="changed")
+        )
+        paused = await cursors.load("s2")
+        assert paused.pending_offset == guard.pending_offset
+        assert paused.pending_prefix == guard.pending_prefix
+        assert await reopened.get(entry.id) is None
+        confirmed = TraceCursor(
+            offset=guard.pending_offset,
+            prefix=guard.pending_prefix,
+            settled=True,
+            counts=TraceCounts(model_known=1, model_total=1),
+        )
+        await cursors.save("s2", confirmed)
+        assert await cursors.load("s2") == confirmed
+        assert await reopened.get(entry.id) is not None
+        await cursors.save(
+            "s2", replace(confirmed, pending_offset=35, pending_prefix=b"next")
+        )
+        await cursors.reset("s2")
+        assert await cursors.load("s2") == TraceCursor()
+        assert await cursors.session_ids("", 10) == ["s1"]
+    finally:
+        await reopened.close()
+
+
+@pytest.mark.asyncio
 async def test_paused_trace_still_contributes_to_global_bm25(kernel, tmp_path):
     a = await kernel.create(note("alpha alpha beta"))
     b = await kernel.create(note("alpha beta beta"))
