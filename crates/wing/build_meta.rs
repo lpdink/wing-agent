@@ -24,6 +24,7 @@ pub(crate) fn read_commit_file(path: &Path) -> Option<String> {
 }
 
 /// Git 目录中应由 Cargo 监听的路径，无法确认布局时保留目录级监听。
+/// 精确结果始终包含当前 worktree 的 HEAD，保守回退可能暂时保留更多监听开销。
 pub(crate) fn git_watch_paths(git_dir: Option<&Path>, common_dir: Option<&Path>) -> Vec<PathBuf> {
     let fallback_dirs = unique_dirs(git_dir, common_dir);
     let Some(git_dir) = git_dir else {
@@ -312,9 +313,34 @@ mod tests {
         std::fs::write(&head, "not-an-object-id\n").unwrap();
         assert_eq!(
             git_watch_paths(Some(&worktree), Some(&common)),
+            vec![head.clone(), refs.clone(), packed_refs.clone()]
+        );
+
+        for contents in [
+            "ref: refs/heads/../../etc/passwd\n",
+            "ref: refs/heads/a//b\n",
+            "ref: refs/tags/v1\n",
+        ] {
+            std::fs::write(&head, contents).unwrap();
+            assert_eq!(
+                git_watch_paths(Some(&worktree), Some(&common)),
+                vec![head.clone(), refs.clone(), packed_refs.clone()]
+            );
+        }
+
+        let directory_ref = common.join("refs/heads/directory");
+        std::fs::create_dir(&directory_ref).unwrap();
+        std::fs::write(&head, "ref: refs/heads/directory\n").unwrap();
+        assert_eq!(
+            git_watch_paths(Some(&worktree), Some(&common)),
             vec![head, refs, packed_refs]
         );
         std::fs::remove_dir_all(worktree).unwrap();
         std::fs::remove_dir_all(common).unwrap();
+    }
+
+    #[test]
+    fn missing_git_directories_have_no_watch_paths() {
+        assert!(git_watch_paths(None, None).is_empty());
     }
 }
