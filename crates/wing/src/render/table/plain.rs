@@ -178,15 +178,19 @@ pub fn borderless_overhead(col_count: usize) -> usize {
 fn framed_lines(table: &PlainTable, widths: &[usize], opts: &PlainOpts) -> Vec<String> {
     let col_count = widths.len();
     let skin = TableSkin::framed();
-    let outer_v = paint(opts.frame, &skin.outer_v.to_string(), opts.color);
-    let inner_v = paint(opts.frame, &skin.inner_v.to_string(), opts.color);
+    let mut outer_v = None;
+    let mut inner_v = None;
     let mut body_sep = None;
     let mut lines = Vec::with_capacity(table.rows.len() * 2 + 3);
     lines.push(rule_line(&skin.top, widths, opts));
     lines.push(header_line(table, widths, opts, &skin));
     lines.push(rule_line(&skin.header_sep, widths, opts));
     for (row_idx, row) in table.rows.iter().enumerate() {
-        lines.push(body_line(row, col_count, widths, opts, &outer_v, &inner_v));
+        let outer_v =
+            outer_v.get_or_insert_with(|| paint(opts.frame, &skin.outer_v.to_string(), opts.color));
+        let inner_v =
+            inner_v.get_or_insert_with(|| paint(opts.frame, &skin.inner_v.to_string(), opts.color));
+        lines.push(body_line(row, col_count, widths, opts, outer_v, inner_v));
         if row_idx + 1 < table.rows.len() {
             let separator = body_sep.get_or_insert_with(|| rule_line(&skin.body_sep, widths, opts));
             lines.push(separator.clone());
@@ -280,6 +284,7 @@ fn header_line(table: &PlainTable, widths: &[usize], opts: &PlainOpts, skin: &Ta
 }
 
 /// A body row: per-cell ink, cells truncated to their column width.
+/// `outer_v` and `inner_v` must come from this table's `opts` and `skin`.
 fn body_line(
     row: &[PlainCell],
     col_count: usize,
@@ -532,6 +537,14 @@ mod tests {
         }
         assert!(colored[3].contains("\u{1b}[38;2;91;100;120m┃"));
         assert!(colored[4].contains("\u{1b}[38;2;91;100;120m┠"));
+        assert!(
+            colored[6].contains("\u{1b}[38;2;91;100;120m┠"),
+            "reused separator keeps frame ink"
+        );
+        assert!(
+            colored[7].contains("\u{1b}[38;2;91;100;120m│"),
+            "reused inner divider keeps frame ink"
+        );
     }
 
     #[test]
