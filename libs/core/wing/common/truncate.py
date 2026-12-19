@@ -56,8 +56,23 @@ def already_truncated(result: str, *, keep_chars: int) -> bool:
     判据是**长度**而不是「出现过这串字」：我们只会拼出「头 + 标记 + 尾」，整条字符串的
     长度被标记本身与头尾钉死；打印源码时恰好含这串字样的输出要长得多，照常截断。
     """
-    lines = [line for line in result.split("\n") if line.startswith(MARKER_PREFIX)]
-    if not lines:
+    budget = 0
+    start = 0
+    found_marker = False
+    while start < len(result):
+        if result.startswith(MARKER_PREFIX, start):
+            marker_start = start
+        else:
+            marker = result.find("\n" + MARKER_PREFIX, start)
+            if marker < 0:
+                break
+            marker_start = marker + 1
+        line_end = result.find("\n", marker_start)
+        if line_end < 0:
+            line_end = len(result)
+        budget += line_end - marker_start + 2 * keep_chars + _ENVELOPE_CHARS
+        found_marker = True
+        start = line_end + 1
+    if not found_marker:
         return False
-    budget = sum(len(line) + 2 * keep_chars + _ENVELOPE_CHARS for line in lines)
     return len(result) <= budget + _ENVELOPE_CHARS

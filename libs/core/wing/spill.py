@@ -44,6 +44,7 @@ SPILL_SUFFIX = ".txt"
 #: 落盘文件的字节上限：越过就停止写盘（调用方继续排空，只计数不写）。
 #: 取值只是「远大于 100k 阈值、又不至于撑爆盘」——64 MiB ≈ 650 倍阈值。
 SPILL_CAP_BYTES = 64 * 1024 * 1024
+_WRITE_CHUNK_CHARS = 64 * 1024
 
 
 def spill_dir(wing_home: Path) -> Path:
@@ -87,6 +88,14 @@ class SpillWriter:
     def write(self, text: str) -> None:
         if self._file is None or self._capped or not text:
             return
+        for start in range(0, len(text), _WRITE_CHUNK_CHARS):
+            if not self._write_chunk(text[start : start + _WRITE_CHUNK_CHARS]):
+                return
+
+    def _write_chunk(self, text: str) -> bool:
+        handle = self._file
+        if handle is None:
+            return False
         data = text.encode("utf-8", errors="replace")
         room = self._cap - self._written
         if len(data) > room:
@@ -94,12 +103,13 @@ class SpillWriter:
             data = data[:room].decode("utf-8", errors="ignore").encode("utf-8")
             self._capped = True
         try:
-            self._file.write(data)
+            handle.write(data)
         except OSError:
             log.warning("Failed to save truncated tool result to a spill file")
             self._discard()
-            return
+            return False
         self._written += len(data)
+        return not self._capped
 
     def note(self) -> str:
         """标记括号里那段话。"""

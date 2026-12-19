@@ -17,9 +17,10 @@ from __future__ import annotations
 
 import stat
 from pathlib import Path
-
+from typing import IO, cast
 
 from wing.common.logger import RETENTION_DAYS as LOG_RETENTION_DAYS
+from wing.common.truncate import MARKER_PREFIX, already_truncated
 from wing.spill import (
     SPILL_CAP_BYTES,
     SPILL_PREFIX,
@@ -50,6 +51,107 @@ def _write(tmp_path: Path, text: str, **kwargs: int) -> SpillWriter:
     spill.write(text)
     spill.close()
     return spill
+
+
+def test_already_truncated_scans_marker_positions_without_splitting() -> None:
+    marker = f"{MARKER_PREFIX}10 chars, saved]"
+    keep_chars = 20
+    exact_budget = len(marker) + 2 * keep_chars + 64 + 64
+
+    assert already_truncated(marker, keep_chars=keep_chars)
+    assert already_truncated(marker + "\r\n", keep_chars=keep_chars)
+    assert not already_truncated("prefix\r" + marker, keep_chars=keep_chars)
+    assert already_truncated(
+        "prefix\n" + marker + "\n" + "x" * (exact_budget - len(marker) - 8),
+        keep_chars=keep_chars,
+    )
+    assert not already_truncated(
+        marker + "\n" + "x" * (exact_budget - len(marker)), keep_chars=keep_chars
+    )
+    assert not already_truncated(
+        "the text " + MARKER_PREFIX + "10 chars, saved]", keep_chars=keep_chars
+    )
+
+
+def test_spill_writer_stops_at_utf8_boundary_across_chunks(tmp_path: Path) -> None:
+    spill = SpillWriter(spill_dir(tmp_path), cap_bytes=65_537)
+    spill.write("a" * 65_536 + "z🙂tail")
+
+    assert spill.path is not None
+    assert spill._capped
+    spill.write("")
+    path = spill.path
+    assert path is not None
+    spill.close()
+    assert path.read_bytes() == b"a" * 65_536 + b"z"
+
+
+def test_spill_writer_distinguishes_exact_fill_from_following_input(
+    tmp_path: Path,
+) -> None:
+    spill = SpillWriter(spill_dir(tmp_path), cap_bytes=3)
+    spill.write("abc")
+    spill.write("")
+
+    assert spill.path is not None
+    assert not spill._capped
+
+    spill.write("d")
+    assert spill._capped
+    path = spill.path
+    assert path is not None
+    spill.close()
+    assert path.read_bytes() == b"abc"
+
+
+class _FailingSpillHandle:
+    def __init__(self, handle, fail_on: int, *, fail_close: bool = False) -> None:
+        self._handle = handle
+        self._fail_on = fail_on
+        self._writes = 0
+        self._fail_close = fail_close
+
+    def write(self, data: bytes) -> None:
+        self._writes += 1
+        if self._writes == self._fail_on:
+            raise OSError("injected spill write failure")
+        self._handle.write(data)
+
+    def close(self) -> None:
+        self._handle.close()
+        if self._fail_close:
+            raise OSError("injected spill close failure")
+
+
+def test_spill_writer_removes_file_after_a_later_write_failure(
+    tmp_path: Path, wing_warnings: list[str]
+) -> None:
+    spill = SpillWriter(spill_dir(tmp_path))
+    assert spill._file is not None and spill.path is not None
+    path = spill.path
+    spill._file = cast(IO[bytes], _FailingSpillHandle(spill._file, 2))
+
+    spill.write("a" * 65_537)
+
+    assert spill.path is None
+    assert not path.exists()
+    assert any("to a spill file" in message for message in wing_warnings)
+
+
+def test_spill_writer_removes_file_after_close_failure(
+    tmp_path: Path, wing_warnings: list[str]
+) -> None:
+    spill = SpillWriter(spill_dir(tmp_path))
+    assert spill._file is not None and spill.path is not None
+    path = spill.path
+    spill._file = cast(IO[bytes], _FailingSpillHandle(spill._file, 2, fail_close=True))
+    spill.write("content")
+
+    spill.close()
+
+    assert spill.path is None
+    assert not path.exists()
+    assert any("to a spill file" in message for message in wing_warnings)
 
 
 def test_spill_writer_round_trips_with_private_permissions(tmp_path: Path) -> None:
