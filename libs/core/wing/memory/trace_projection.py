@@ -138,7 +138,7 @@ class _Turn:
             if uuid and body
             else None
         )
-        calls = [] if _is_rewind(record) else message.tool_calls or []
+        calls = message.tool_calls or []
         frequencies = Counter(call.id for call in calls)
         unique = {
             call.id: call
@@ -221,9 +221,12 @@ class TraceProjection:
                 self.offset, self.prefix = self._last
             return
         record = line.record
-        role = record.get("role") if record is not None else None
-        if role == "tool" and record is not None and _is_rewind(record):
-            role = None
+        # Rewind copies close any preceding tool group without contributing evidence.
+        role = (
+            record.get("role")
+            if record is not None and not _is_rewind(record)
+            else None
+        )
         if role != "tool":
             yield from self.finish(counts, broken=record is None)
         self._last = line.end, line.prefix
