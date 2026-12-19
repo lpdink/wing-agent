@@ -6,12 +6,14 @@ import json
 import sqlite3
 import threading
 from contextlib import closing
+from stat import S_IMODE
 
 import pytest
 
 from wing.background.memory_trace import trace_job
 from wing.memory import trace
 from wing.memory.service import MemoryService
+from wing.memory.sqlite import SQLiteKernel
 from wing.memory.trace import TraceIndexer
 from wing.memory.types import Lookup, MemoryConflict, MemoryNotFound, MemoryUnavailable
 from wing.schema import Message, TextBlock, ThinkingBlock, ToolUseBlock
@@ -828,3 +830,53 @@ async def test_close_drains_a_batch_parked_between_ticks(rig, monkeypatch):
         await index.close()
     assert {doc.message_uuid for doc in kernel.docs.values()} == {"a", "t"}
     assert _cursor(path, "one")[0] == _history(store, "one").stat().st_size
+
+
+@pytest.mark.asyncio
+async def test_trace_omits_invalid_legacy_times_and_confirms_the_batch(rig):
+    store, kernel, path = rig
+    stamp = "2026-06-01T10:20:00"
+    history_path = _history(store, "one")
+    history_path.parent.mkdir(parents=True)
+    records = [
+        _user("legacy-user", "Old user text", ts="legacy timezone"),
+        _assistant(
+            "legacy-assistant", TextBlock(text="Old answer"), _call("call"), ts=42
+        ),
+        {**_tool("legacy-tool", "call", "Old result"), "ts": "2026-13-01T00:00:00"},
+        _user("valid", "Later user text", ts=stamp),
+    ]
+    history_path.write_bytes(b"".join(map(_jsonl, records)))
+    index, memory = _index(rig)
+    try:
+        await _steps(index)
+        assert _cursor(path, "one")[0] == history_path.stat().st_size
+        assert {doc.message_uuid: doc.ts for doc in kernel.docs.values()} == {
+            "legacy-user": None,
+            "legacy-assistant": None,
+            "legacy-tool": None,
+            "valid": stamp,
+        }
+        assert memory.trace_warnings == []
+    finally:
+        await index.close()
+
+
+@pytest.mark.asyncio
+async def test_trace_and_kernel_keep_a_shared_database_private(tmp_path):
+    path = tmp_path / "memory" / "memory.db"
+    kernel = SQLiteKernel(path)
+    memory = MemoryService(kernel, index_history=True)
+    index = TraceIndexer(FileSessionStore(tmp_path / "sessions"), memory, path)
+    try:
+        await _step(index)
+        assert S_IMODE(path.parent.stat().st_mode) & 0o077 == 0
+        assert S_IMODE(path.stat().st_mode) & 0o077 == 0
+        path.chmod(0o644)
+        await memory.save_explicit(summary="A private note", content="Private details")
+        for suffix in ("", "-wal", "-shm"):
+            file = path.with_name(path.name + suffix)
+            assert S_IMODE(file.stat().st_mode) & 0o077 == 0
+    finally:
+        await index.close()
+        await kernel.close()

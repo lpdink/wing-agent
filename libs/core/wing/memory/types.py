@@ -1,6 +1,7 @@
 """Storage contract and public projections for cross-session memory."""
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Literal, Protocol, overload
 
 from pydantic import BaseModel, ConfigDict
@@ -8,6 +9,16 @@ from pydantic import BaseModel, ConfigDict
 Source = Literal["explicit", "dream", "trace"]
 SUMMARY_LIMIT = 240
 CONTENT_LIMIT = 8192
+
+
+def is_memory_timestamp(value: object) -> bool:
+    if not isinstance(value, str) or len(value) < 19 or value[10] != "T":
+        return False
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
 
 
 class InvalidMemory(ValueError):

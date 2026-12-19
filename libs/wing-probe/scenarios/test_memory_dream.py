@@ -21,6 +21,7 @@ def _record(summary: str) -> dict[str, str]:
     return {"summary": summary, "content": f"Instructions for {summary}"}
 
 
+@pytest.mark.asyncio
 @pytest.mark.probe_env(models=[MODEL])
 async def test_dreams_append_with_the_frozen_prefix_and_visible_outcomes(
     probe: Probe,
@@ -28,7 +29,7 @@ async def test_dreams_append_with_the_frozen_prefix_and_visible_outcomes(
     config_path = probe.env.gateway_config_path()
     config = yaml.safe_load(config_path.read_text())
     config["memory"] = {"dream_idle_seconds": 1}
-    config_path.write_text(yaml.safe_dump(config))
+    probe.env.config_text = yaml.safe_dump(config)
     await probe.restart_gateway()
     probe.register(
         MODEL,

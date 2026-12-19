@@ -218,6 +218,7 @@ class SessionManager:
         stores: dict[str, SessionStore],
         default_backend: str = "file",
         *,
+        config: Config | None = None,
         list_observer: SessionListObserver | None = None,
         memory: MemoryService | None = None,
     ) -> None:
@@ -245,7 +246,7 @@ class SessionManager:
         self._last_active: dict[str, float] = {}
         self._teardowns: set[asyncio.Task[None]] = set()
 
-        config = get_config()
+        config = config if config is not None else get_config()
         idle_seconds = config.memory.dream_idle_seconds
         self._dream_settings = (
             DreamSettings(idle_seconds, asyncio.Lock())

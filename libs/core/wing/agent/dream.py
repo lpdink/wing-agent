@@ -239,7 +239,8 @@ class Dreaming:
                 try:
                     await self._memory.save(document)
                 except Exception as error:
-                    failed += 1
+                    if not isinstance(error, TimeoutError):
+                        failed += 1
                     log.warning(
                         f"Dream save failed: session={agent.session_id} "
                         f"request={request_id} kind={type(error).__name__}"
@@ -247,12 +248,13 @@ class Dreaming:
                 else:
                     written += 1
         finally:
-            if failed or self._active_id == request_id:
+            pending = attempted - written - failed
+            if failed or pending or self._active_id == request_id:
                 log.info(
-                    f"Dream storage: session={agent.session_id} request={request_id} saved={written} failed={failed}"
+                    f"Dream storage: session={agent.session_id} request={request_id} "
+                    f"saved={written} failed={failed} unconfirmed={pending}"
                 )
-            if failed:
-                pending = attempted - written - failed
+            if failed or pending:
                 skipped = len(notes) - attempted
                 message = f"记忆整理已保存 {written} 条，{failed} 条保存失败。"
                 if pending:
@@ -261,7 +263,7 @@ class Dreaming:
                     message += f"{skipped} 条未尝试。"
                 self._notice("warning", message)
 
-        if self._active_id == request_id and not failed:
+        if self._active_id == request_id and not (failed or pending):
             self._reviewed_through = through
             if written:
                 self._notice("info", f"记忆整理已保存 {written} 条。")

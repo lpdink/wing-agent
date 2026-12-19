@@ -648,7 +648,38 @@ async def test_cancelled_partial_save_reports_the_confirmed_failure(
     )
     assert [doc.summary for doc in run.kernel.attempts] == ["fails", "in flight"]
     warning = next(event for event in run.events if isinstance(event, NoticeEvent))
-    assert warning.message == "记忆整理已保存 1 条，1 条保存失败。1 条未尝试。"
+    assert (
+        warning.message
+        == "记忆整理已保存 0 条，1 条保存失败。1 条提交结果未确认。1 条未尝试。"
+    )
+    await run.until(lambda: bool(run.kernel.documents))
+    assert [doc.summary for doc in run.kernel.documents.values()] == ["in flight"]
+
+
+async def test_save_timeout_leaves_the_dream_revision_unconfirmed(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = harness
+    session = run.manager.create_session()
+    original_save = run.kernel.save
+
+    async def save(document: Document) -> None:
+        if document.summary == "timed out":
+            raise TimeoutError
+        await original_save(document)
+
+    monkeypatch.setattr(run.kernel, "save", save)
+    run.provider.replies.extend((notes("timed out", "committed"), "[]"))
+    await run.chat(session, 6)
+    await run.advance(271)
+    await run.completed(1)
+    notice = next(event for event in run.events if isinstance(event, NoticeEvent))
+    assert notice.message == "记忆整理已保存 1 条，0 条保存失败。1 条提交结果未确认。"
+
+    await run.chat(session, 6)
+    await run.advance(271)
+    await run.completed(2)
+    assert _frozen_count(run.provider.dreams[1], 12)
 
 
 async def test_notice_uses_dream_request_id_after_cold_hydration(

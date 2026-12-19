@@ -27,6 +27,7 @@ from wing.memory.types import (
     Receipt,
     Search,
     Source,
+    is_memory_timestamp,
 )
 
 logger = logging.getLogger(__name__)
@@ -66,13 +67,8 @@ def _validate_metadata(value: Document | Receipt) -> None:
     if value.ts is None:
         if value.source != "trace":
             raise InvalidMemory("ts is required for explicit and dream records.")
-    else:
-        try:
-            if len(value.ts) < 19 or value.ts[10] != "T":
-                raise ValueError
-            datetime.fromisoformat(value.ts)
-        except (TypeError, ValueError):
-            raise InvalidMemory("ts must be an ISO timestamp.") from None
+    elif not is_memory_timestamp(value.ts):
+        raise InvalidMemory("ts must be an ISO timestamp.")
     if value.message_uuid is not None or value.source == "dream":
         _validate("message_uuid", value.message_uuid)
 

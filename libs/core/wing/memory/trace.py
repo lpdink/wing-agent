@@ -12,6 +12,7 @@ from pathlib import Path
 
 from wing.common.logger import log
 from wing.memory.service import MemoryService
+from wing.memory.sqlite import prepare_memory_database
 from wing.memory.trace_projection import TraceCounts, TraceProjection
 from wing.memory.types import Document, MemoryConflict
 from wing.store.base import UNREADABLE_HISTORY_ERRORS
@@ -51,7 +52,7 @@ class _Cursors:
 
     def initialize(self, root: Path) -> tuple[int, TraceCounts]:
         self.root = str(root.resolve())
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        prepare_memory_database(self.path)
         with closing(self._connect()) as db, db:
             db.execute("""CREATE TABLE IF NOT EXISTS trace_cursors (
                 root TEXT NOT NULL, session_id TEXT NOT NULL,

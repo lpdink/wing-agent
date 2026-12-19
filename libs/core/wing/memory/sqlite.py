@@ -1,7 +1,10 @@
 """Local WAL-backed memory kernel."""
 
 import asyncio
+import os
 import sqlite3
+import stat
+import threading
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
@@ -26,6 +29,7 @@ from .types import (
 
 _T = TypeVar("_T")
 _BUSY_SECONDS = 5.0
+_CREATE_FILE_LOCK = threading.Lock()
 _ALL_SOURCES = frozenset(get_args(Source))
 _FIELDS = (
     "id, source, content, summary, ts, session_id, message_uuid, model_name, workspace"
@@ -45,6 +49,33 @@ CREATE TABLE memory_documents (
 )
 """
 _CREATE_FTS = "CREATE VIRTUAL TABLE memory_fts USING fts5(exact, words, content='')"
+
+
+def prepare_memory_database(path: Path) -> None:
+    """Keep the shared note database private whichever writer opens it first."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Closing a raw fd on an open SQLite inode can release this process's locks.
+    # Only open a fresh inode here, and let competing initializers wait for its close.
+    with _CREATE_FILE_LOCK:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(fd)
+
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        file = path.with_name(path.name + suffix)
+        try:
+            mode = file.lstat().st_mode
+            if not stat.S_ISREG(mode):
+                raise OSError("Memory database files must be regular files.")
+            permissions = stat.S_IMODE(mode)
+            if permissions & ~0o600:
+                file.chmod(permissions & 0o600, follow_symlinks=False)
+        except FileNotFoundError:
+            if not suffix:
+                raise
 
 
 def _is_busy(exc: sqlite3.Error) -> bool:
@@ -245,7 +276,7 @@ class SQLiteKernel:
         path = self._path.absolute()
         if "\0" in str(path):
             raise MemoryUnavailable("Memory storage path is invalid.")
-        path.parent.mkdir(parents=True, exist_ok=True)
+        prepare_memory_database(path)
         conn = sqlite3.connect(path, timeout=0, autocommit=True)
         try:
             _enable_wal(conn)

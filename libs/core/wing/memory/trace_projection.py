@@ -12,7 +12,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from wing.common.utils import is_utf8_encodable
-from wing.memory.types import CONTENT_LIMIT, Document
+from wing.memory.types import CONTENT_LIMIT, Document, is_memory_timestamp
 from wing.schema import Message, ToolCall
 from wing.store.history import HistoryLine, HistoryTooLarge
 
@@ -41,6 +41,11 @@ def _text(value: Any) -> str | None:
     ):
         return value
     return None
+
+
+def _timestamp(record: dict[str, Any]) -> str | None:
+    value = _text(record.get("ts"))
+    return value if is_memory_timestamp(value) else None
 
 
 @dataclass(frozen=True)
@@ -134,9 +139,7 @@ class _Turn:
         ):
             counts.bad += 1
         plain = (
-            _Evidence(
-                uuid, "Assistant", body, _text(record.get("ts")), model, workspace
-            )
+            _Evidence(uuid, "Assistant", body, _timestamp(record), model, workspace)
             if uuid and body
             else None
         )
@@ -180,7 +183,7 @@ class _Turn:
             raise HistoryTooLarge("tool group exceeds trace text limit")
         title = _tool_title(call.name, record.get("tool_success"))
         self.results[call.id] = _Evidence(
-            uuid, title, body, _text(record.get("ts")), self.model, self.workspace
+            uuid, title, body, _timestamp(record), self.model, self.workspace
         )
 
     def finish(self, counts: TraceCounts, *, broken: bool) -> Iterator[_Evidence]:
@@ -262,7 +265,7 @@ class TraceProjection:
                 uuid,
                 "User",
                 body,
-                _text(record.get("ts")),
+                _timestamp(record),
                 None,
                 _text(record.get("workspace")),
             )

@@ -337,9 +337,11 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         text_parts: list[str] = []
         reasoning_parts: list[str] = []
         tool_calls: list[ToolCall] = []
+        tool_attempted = False
 
         for block in raw_blocks:
             btype = block.get("type")
+            tool_attempted |= btype in ("tool_use", "server_tool_use")
             if btype == "text":
                 text = block.get("text") or ""
                 text_parts.append(text)
@@ -402,6 +404,7 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
             # 轮有效性由 ReActLoop 判定——空数组会被判无效并重试）
             content_blocks=blocks,
             tool_calls=tool_calls or None,
+            tool_attempted=tool_attempted,
             usage=LLMUsage(
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,

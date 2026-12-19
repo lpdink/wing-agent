@@ -67,6 +67,7 @@ from wing.config.document import (
 from wing.hooks import load_hooks
 from wing.memory.service import MemoryService
 from wing.memory.sqlite import SQLiteKernel
+from wing.memory.trace import TraceIndexer
 from wing.request_context import (
     get_request_context,
     reset_request_context,
@@ -297,18 +298,25 @@ class WingRuntime:
 
         config = config if config is not None else get_config()
         load_hooks(config.hooks)
-        self._memory_kernel = SQLiteKernel(get_wing_home() / "memory" / "memory.db")
+        memory_path = get_wing_home() / "memory" / "memory.db"
+        self._memory_kernel = SQLiteKernel(memory_path)
         self.memory = MemoryService(
             self._memory_kernel, index_history=config.memory.index_history
         )
         # TODO(future): config 驱动的 backend 选择（sessions.backend / dsn）——
         # SQL 后端（SQLite/PG/Supabase）到来时的扩展点。
+        file_store = FileSessionStore(config.sessions.resolved_path())
         stores: dict[str, SessionStore] = {
-            "file": FileSessionStore(config.sessions.resolved_path()),
+            "file": file_store,
             "memory": MemorySessionStore(),
         }
         self.sm = SessionManager(
-            stores, list_observer=list_observer, memory=self.memory
+            stores, config=config, list_observer=list_observer, memory=self.memory
+        )
+        self.trace = (
+            TraceIndexer(file_store, self.memory, memory_path)
+            if config.memory.index_history
+            else None
         )
         self.reaper = SessionReaper(self.sm)
         """空闲会话逐出器（gateway lifespan 负责 attach/detach）。"""
@@ -323,7 +331,11 @@ class WingRuntime:
         self.wake.install()
 
     async def close_memory(self) -> None:
-        await self._memory_kernel.close()
+        try:
+            if self.trace is not None:
+                await self.trace.close()
+        finally:
+            await self._memory_kernel.close()
 
     @property
     def template_manager(self) -> AgentTemplateManager:

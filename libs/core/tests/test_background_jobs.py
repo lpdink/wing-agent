@@ -56,6 +56,8 @@ JOB_NAMES = [
 class _FakeRuntime:
     """只当「依赖」用：三个 job 各自要的回调入口在这里各有一个。"""
 
+    trace = None
+
     async def reap_idle_sessions(self) -> list[str]:
         return []
 

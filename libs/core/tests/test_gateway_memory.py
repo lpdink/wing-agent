@@ -14,6 +14,7 @@ pytestmark = pytest.mark.usefixtures("cleanup_event_bus")
 
 SAVE = "/api/memory/save"
 QUERY = "/api/memory/query"
+STAMP = "2026-06-01T10:20:00"
 NOTE = {"summary": "Use the example config", "content": "  exact body\n"}
 SOURCES: frozenset[Source] = frozenset({"explicit", "dream"})
 
@@ -22,7 +23,11 @@ SOURCES: frozenset[Source] = frozenset({"explicit", "dream"})
 def kernel_factory(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Mock:
     monkeypatch.setenv("WING_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("WING_SESSIONS_PATH", str(tmp_path / "sessions"))
-    kernel = Mock(save=AsyncMock(), query=AsyncMock(return_value=[]), close=AsyncMock())
+    kernel = Mock(
+        save=AsyncMock(return_value=None),
+        query=AsyncMock(return_value=[]),
+        close=AsyncMock(),
+    )
     factory = Mock(return_value=kernel)
     monkeypatch.setattr("wing.runtime.SQLiteKernel", factory)
     return factory
@@ -61,26 +66,30 @@ def test_save_uses_public_receipt(client: TestClient, kernel: Mock, attributed: 
 
 def test_query_projects_summary_then_detail(client: TestClient, kernel: Mock):
     kernel.query.return_value = [
-        Hit(id="m_1", source="explicit", summary=NOTE["summary"])
+        Hit(id="m_1", source="explicit", ts=STAMP, summary=NOTE["summary"])
     ]
     response = client.post(QUERY, json={"text": "config"})
     assert response.status_code == 200
     kernel.query.assert_awaited_once_with(Search("config", 5, SOURCES))
-    hit = {"id": "m_1", "source": "explicit", "summary": NOTE["summary"]}
+    hit = {"id": "m_1", "source": "explicit", "ts": STAMP, "summary": NOTE["summary"]}
     assert response.json() == {"items": [hit]}
 
     kernel.query.return_value = Document(
         id="m_1",
         source="explicit",
+        ts=STAMP,
         summary=NOTE["summary"],
         content=NOTE["content"],
+        session_id="s17",
         model_name="private-model",
         workspace="/private",
     )
     response = client.post(QUERY, json={"id": "m_1"})
     assert response.status_code == 200
     assert kernel.query.await_args.args == (Lookup("m_1", SOURCES),)
-    assert response.json() == {"items": [{**hit, "content": NOTE["content"]}]}
+    assert response.json() == {
+        "items": [{**hit, "session_id": "s17", "content": NOTE["content"]}]
+    }
 
 
 def test_query_missing_and_invisible_return_same_error(
@@ -227,10 +236,44 @@ def test_runtime_uses_startup_config_and_closes_memory(
         )
         assert client.post("/api/system/reload").json()["ok"]
         assert get_config().memory.index_history is True
+        assert runtime.trace is None
+        assert "memory-trace" not in server._background.jobs
         response = client.post(QUERY, json={"text": "config"})
         assert response.status_code == 200
         assert response.json() == {"items": []}
         kernel.query.assert_awaited_once_with(Search("config", 5, SOURCES))
         kernel.close.assert_not_awaited()
 
+    kernel.close.assert_awaited_once()
+
+
+def test_trace_is_scheduled_and_closes_before_the_kernel(
+    kernel: Mock, _isolate_config: Config, monkeypatch: pytest.MonkeyPatch
+):
+    _isolate_config.memory.index_history = True
+    trace = Mock(close=AsyncMock(), tick=Mock(return_value=None))
+    trace_factory = Mock(return_value=trace)
+    monkeypatch.setattr("wing.runtime.TraceIndexer", trace_factory)
+    server = GatewayServer()
+    assert server.runtime.trace is trace
+    assert "memory-trace" in server._background.jobs
+    file_store, service, path = trace_factory.call_args.args
+    assert file_store.root == _isolate_config.sessions.resolved_path()
+    assert service is server.runtime.memory
+    assert path == get_config_path().parent / "memory" / "memory.db"
+    kernel.close.side_effect = trace.close.assert_awaited_once
+    monkeypatch.setattr(
+        server._terminals,
+        "shutdown",
+        AsyncMock(side_effect=RuntimeError("terminal shutdown failed")),
+    )
+
+    with (
+        pytest.raises(RuntimeError, match="terminal shutdown failed"),
+        TestClient(server._app) as client,
+    ):
+        assert client.get("/api/health").status_code == 200
+        trace.close.assert_not_awaited()
+
+    trace.close.assert_awaited_once()
     kernel.close.assert_awaited_once()
