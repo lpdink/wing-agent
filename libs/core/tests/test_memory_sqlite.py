@@ -30,6 +30,7 @@ from wing.memory.types import (
     MemorySchemaError,
     MemoryTraceReadOnly,
     MemoryUnavailable,
+    MemoryWriteUnconfirmed,
     Origin,
     PageWindow,
     Patch,
@@ -683,8 +684,8 @@ async def test_paused_source_visibility_and_rebuild_are_scoped_to_root_and_sessi
     await first.save("s1", replace(checkpoint, paused=True))
     delete_terms = storage._delete_terms
 
-    def fail_second(conn, id, summary, content):
-        delete_terms(conn, id, summary, content)
+    def fail_second(conn, id, summary, content, *, analyzer=None):
+        delete_terms(conn, id, summary, content, analyzer=analyzer)
         if id == b.id:
             raise sqlite3.OperationalError("private reset fault")
 
@@ -805,9 +806,11 @@ async def test_update_fault_rolls_back_at_every_write_boundary(
     patch_connections(monkeypatch, FaultConnection)
     original = await kernel.create(note("oldcontent"))
     fail = True
-    expected = TimeoutError if fault == "COMMIT" else MemoryUnavailable
-    with pytest.raises(expected, match=r"^Memory storage is (unavailable|busy)\.$"):
+    with pytest.raises(
+        MemoryUnavailable, match=r"^Memory storage is unavailable\.$"
+    ) as raised:
         await kernel.update(original.id, Patch(content="newcontent"))
+    assert type(raised.value) is MemoryUnavailable
     assert await kernel.get(original.id) == original
     assert await page_ids(kernel, "oldcontent") == ([original.id], False)
     assert await page_ids(kernel, "newcontent") == ([], False)
@@ -815,6 +818,40 @@ async def test_update_fault_rolls_back_at_every_write_boundary(
     assert (
         await kernel.update(original.id, Patch(content="newcontent"))
     ).content == "newcontent"
+
+
+@pytest.mark.parametrize("commit_executed", [True, False])
+@pytest.mark.asyncio
+async def test_create_reports_unconfirmed_commit_and_recovers(
+    kernel, monkeypatch, commit_executed
+):
+    fault = False
+
+    class FaultConnection(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            if fault and sql == "COMMIT":
+                if commit_executed:
+                    super().execute(sql, parameters)
+                raise sqlite3.OperationalError("private commit fault")
+            if fault and not commit_executed and sql == "ROLLBACK":
+                raise sqlite3.OperationalError("private rollback fault")
+            return super().execute(sql, parameters)
+
+    patch_connections(monkeypatch, FaultConnection)
+    memory = MemoryService(kernel)
+    assert (await memory.browse()).items == []
+    fault = True
+    with pytest.raises(
+        MemoryWriteUnconfirmed, match="may have committed.*before retrying"
+    ):
+        await memory.create(summary="Note", content="firsttoken")
+    fault = False
+
+    matches = (await memory.browse(text="firsttoken")).items
+    assert [hit.id for hit in matches] == ([1] if commit_executed else [])
+    recovered = await memory.create(summary="Note", content="latertoken")
+    assert recovered.id == (2 if commit_executed else 1)
+    assert await page_ids(kernel, "latertoken") == ([recovered.id], False)
 
 
 @pytest.mark.asyncio
@@ -1232,6 +1269,142 @@ async def test_fts_rebuild_keeps_documents_sequence_and_cursors(
             )
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_open_old_tokenizer_cannot_write_or_search_after_fts_rebuild(
+    kernel, tmp_path, monkeypatch
+):
+    path = tmp_path / "memory.db"
+    history = tmp_path / "history"
+    old_fingerprint = storage._INDEX_VERSION ^ 0x10000
+
+    def old_terms(summary, content):
+        return f"alegacy{content}", ""
+
+    with monkeypatch.context() as old:
+        old.setattr(storage, "_INDEX_VERSION", old_fingerprint)
+        old.setattr(storage, "index_text", old_terms)
+        old_kernel = SQLiteKernel(path)
+        old_cursor = old_kernel.trace_cursors(history)
+        root, _, _ = await old_cursor.initialize()
+        original = await old_kernel.create(note("alpha"))
+        segment = trace("tracealpha", root=root)
+        entry = await old_kernel.index_trace(segment)
+        checkpoint = TraceCursor(offset=10, prefix=b"prefix", settled=True)
+        await old_cursor.save("s1", checkpoint)
+    old_kernel._analyzer = old_terms
+
+    current = SQLiteKernel(path)
+    try:
+        assert await page_ids(current, "alpha") == ([original.id], False)
+        assert await page_ids(current, "tracealpha") == ([entry.id], False)
+        for operation in (
+            old_kernel.update(original.id, Patch(content="beta")),
+            old_kernel.create(note("beta")),
+            old_kernel.delete(original.id),
+            old_kernel.index_trace(replace(segment, segment=2, content="beta")),
+            old_cursor.reset("s1"),
+            page_ids(old_kernel, "alpha"),
+        ):
+            with pytest.raises(MemoryUnavailable, match="index rules changed"):
+                await operation
+        assert await current.get(original.id) == original
+        assert set((await page_ids(current))[0]) == {original.id, entry.id}
+        cursors = current.trace_cursors(history)
+        await cursors.initialize()
+        assert await cursors.load("s1") == checkpoint
+        assert await current.get(original.id) == original
+        assert await page_ids(current, "alpha") == ([original.id], False)
+        assert await page_ids(current, "beta") == ([], False)
+        assert await page_ids(current, "tracealpha") == ([entry.id], False)
+        updated = await current.update(original.id, Patch(content="beta"))
+        assert updated is not None and updated.content == "beta"
+        assert await page_ids(current, "alpha") == ([], False)
+        assert await page_ids(current, "beta") == ([original.id], False)
+    finally:
+        await current.close()
+        await old_kernel.close()
+
+
+@pytest.mark.asyncio
+async def test_new_projection_rebuilds_all_trace_roots_and_fences_old_collectors(
+    kernel, tmp_path, monkeypatch
+):
+    path = tmp_path / "memory.db"
+    history, other_history = tmp_path / "history", tmp_path / "other"
+    cursors, other = kernel.trace_cursors(history), kernel.trace_cursors(other_history)
+    root, _, _ = await cursors.initialize()
+    other_root, _, _ = await other.initialize()
+    explicit = await kernel.create(note("noteterm"))
+    dream = await kernel.create(
+        DreamNote(
+            summary="Note",
+            content="noteterm",
+            ts=TS,
+            session_id="s1",
+            model_name="model",
+            message_uuid="dream",
+        )
+    )
+    original = trace("oldtrace", root=root)
+    await kernel.index_trace(original)
+    second = await kernel.index_trace(replace(original, history_root=other_root))
+    checkpoint = TraceCursor(offset=10, prefix=b"prefix", settled=True)
+    paused = replace(checkpoint, paused=True, pending_offset=20, pending_prefix=b"more")
+    await cursors.save("s1", checkpoint)
+    await other.save("s1", paused)
+    new_version = storage.TRACE_PROJECTION_VERSION + 1
+    current = SQLiteKernel(path)
+    upgraded = None
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(storage, "TRACE_PROJECTION_VERSION", new_version)
+            upgraded = SQLiteKernel(path)
+            next_cursors = upgraded.trace_cursors(history)
+            next_other = upgraded.trace_cursors(other_history)
+            assert (await next_cursors.initialize())[1:] == (set(), TraceCounts())
+            assert (await next_other.initialize())[1:] == (set(), TraceCounts())
+            assert await next_cursors.load("s1") == TraceCursor()
+            assert await next_other.load("s1") == TraceCursor()
+            assert await upgraded.trace_state() == TraceState(False, False)
+            assert await page_ids(upgraded, "oldtrace") == ([], False)
+            rebuilt = await upgraded.index_trace(replace(original, content="newtrace"))
+            assert rebuilt.id > second.id
+            await next_cursors.save("s1", checkpoint)
+
+        for operation in (
+            cursors.load("s1"),
+            other.load("s1"),
+            cursors.session_ids("", 10),
+            cursors.save("s1", paused),
+            cursors.reset("s1"),
+            kernel.index_trace(replace(original, segment=2)),
+        ):
+            with pytest.raises(MemoryUnavailable, match="projection rules changed"):
+                await operation
+        with pytest.raises(MemoryUnavailable, match="newer trace projection"):
+            await current.get(explicit.id)
+        assert await upgraded.get(explicit.id) == explicit
+        assert await upgraded.get(dream.id) == dream
+        assert {hit.id for hit in (await upgraded.browse(Browse()))[0]} == {
+            explicit.id,
+            dream.id,
+            rebuilt.id,
+        }
+        outdated = SQLiteKernel(path)
+        try:
+            with pytest.raises(MemoryUnavailable, match="newer trace projection"):
+                await outdated.browse(Browse())
+        finally:
+            await outdated.close()
+        assert await next_cursors.load("s1") == checkpoint
+        assert await page_ids(upgraded, "oldtrace") == ([], False)
+        assert await page_ids(upgraded, "newtrace") == ([rebuilt.id], False)
+    finally:
+        await current.close()
+        if upgraded is not None:
+            await upgraded.close()
 
 
 @pytest.mark.asyncio
