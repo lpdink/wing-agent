@@ -8,6 +8,7 @@ import threading
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from dataclasses import astuple
 from functools import partial
 from pathlib import Path
 from time import monotonic, sleep
@@ -16,6 +17,7 @@ from typing import TypeVar, get_args, overload
 from wing.common.logger import log
 
 from .analyzer import index_text, search_stages, trace_excerpt
+from .trace_cursor import TraceCounts, TraceCursor, TraceCursors
 from .types import (
     Document,
     Hit,
@@ -236,6 +238,18 @@ class SQLiteKernel:
         self._pending: set[asyncio.Task[object]] = set()
         self._closing: asyncio.Task[None] | None = None
 
+    def trace_cursors(self, root: Path) -> TraceCursors:
+        return _SQLiteTraceCursors(self, root)
+
+    async def _trace_cursor_operation(
+        self, operation: Callable[[sqlite3.Connection], _T]
+    ) -> _T:
+        def run() -> _T:
+            assert self._connection is not None
+            return operation(self._connection)
+
+        return await self._submit(run, write=True)
+
     async def save(self, document: Document) -> None:
         await self._submit(partial(self._save, document), write=True)
 
@@ -366,3 +380,113 @@ class SQLiteKernel:
         if self._connection is not None:
             self._connection.close()
             self._connection = None
+
+
+_TRACE_COUNTS = (
+    "bad, unmatched, model_known, model_total, workspace_known, workspace_total"
+)
+_TRACE_FIELDS = "offset, prefix, version, lineage, settled, paused, rejected_version"
+
+
+class _SQLiteTraceCursors:
+    def __init__(self, kernel: SQLiteKernel, root: Path) -> None:
+        self._kernel = kernel
+        self._root_path = root
+        self._root = ""
+
+    async def initialize(self) -> tuple[str, set[str], TraceCounts]:
+        return await self._kernel._trace_cursor_operation(self._initialize)
+
+    def _initialize(self, db: sqlite3.Connection) -> tuple[str, set[str], TraceCounts]:
+        self._root = str(self._root_path.resolve())
+        db.execute("""CREATE TABLE IF NOT EXISTS trace_cursors (
+            root TEXT NOT NULL, session_id TEXT NOT NULL,
+            offset INTEGER NOT NULL, prefix BLOB, version TEXT, lineage TEXT,
+            settled INTEGER NOT NULL, paused INTEGER NOT NULL, rejected_version TEXT,
+            bad INTEGER NOT NULL, unmatched INTEGER NOT NULL,
+            model_known INTEGER NOT NULL, model_total INTEGER NOT NULL,
+            workspace_known INTEGER NOT NULL, workspace_total INTEGER NOT NULL,
+            PRIMARY KEY (root, session_id)
+        ) WITHOUT ROWID""")
+        paused = {
+            row[0]
+            for row in db.execute(
+                "SELECT session_id FROM trace_cursors WHERE root = ? AND paused = 1",
+                (self._root,),
+            )
+        }
+        sums = ", ".join(
+            f"coalesce(sum({field}), 0)" for field in _TRACE_COUNTS.split(", ")
+        )
+        counts = db.execute(
+            f"SELECT {sums} FROM trace_cursors WHERE root = ?", (self._root,)
+        ).fetchone()
+        return self._root, paused, TraceCounts(*counts)
+
+    async def load(self, session_id: str) -> TraceCursor:
+        return await self._kernel._trace_cursor_operation(
+            partial(self._load, session_id)
+        )
+
+    def _load(self, session_id: str, db: sqlite3.Connection) -> TraceCursor:
+        row = db.execute(
+            f"SELECT {_TRACE_FIELDS}, {_TRACE_COUNTS} FROM trace_cursors WHERE root = ? AND session_id = ?",
+            (self._root, session_id),
+        ).fetchone()
+        if row is None:
+            return TraceCursor()
+        offset, prefix, version, lineage, settled, paused, rejected_version, *counts = (
+            row
+        )
+        return TraceCursor(
+            offset,
+            prefix,
+            version,
+            lineage,
+            bool(settled),
+            bool(paused),
+            rejected_version,
+            TraceCounts(*counts),
+        )
+
+    async def session_ids(self, after: str, limit: int) -> list[str]:
+        return await self._kernel._trace_cursor_operation(
+            partial(self._session_ids, after, limit)
+        )
+
+    def _session_ids(self, after: str, limit: int, db: sqlite3.Connection) -> list[str]:
+        return [
+            row[0]
+            for row in db.execute(
+                """SELECT session_id FROM trace_cursors
+            WHERE root = ? AND session_id > ? AND (offset > 0 OR paused = 1)
+            ORDER BY session_id LIMIT ?""",
+                (self._root, after, limit),
+            )
+        ]
+
+    async def save(self, session_id: str, cursor: TraceCursor) -> None:
+        await self._kernel._trace_cursor_operation(
+            partial(self._save, session_id, cursor)
+        )
+
+    def _save(
+        self, session_id: str, cursor: TraceCursor, db: sqlite3.Connection
+    ) -> None:
+        values = (
+            self._root,
+            session_id,
+            cursor.offset,
+            cursor.prefix,
+            cursor.version,
+            cursor.lineage,
+            cursor.settled,
+            cursor.paused,
+            cursor.rejected_version,
+            *astuple(cursor.counts),
+        )
+        db.execute(
+            f"""INSERT OR REPLACE INTO trace_cursors (root, session_id, {_TRACE_FIELDS}, {_TRACE_COUNTS})
+            VALUES ({_marks(len(values))})""",
+            values,
+        )

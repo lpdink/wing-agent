@@ -314,7 +314,11 @@ class WingRuntime:
             stores, config=config, list_observer=list_observer, memory=self.memory
         )
         self.trace = (
-            TraceIndexer(file_store, self.memory, memory_path)
+            TraceIndexer(
+                file_store,
+                self.memory,
+                self._memory_kernel.trace_cursors(file_store.root),
+            )
             if config.memory.index_history
             else None
         )

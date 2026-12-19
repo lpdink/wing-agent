@@ -33,13 +33,21 @@ async def _query(probe: Probe, **selector: str) -> dict[str, Any]:
     return await probe.driver_required.http.request("POST", QUERY, body=selector)
 
 
-async def _wait_query(probe: Probe, text: str, *, warnings: bool) -> dict[str, Any]:
+async def _wait_query(
+    probe: Probe, text: str, *, warnings: bool | str
+) -> dict[str, Any]:
     result: dict[str, Any] = {}
     try:
         async with asyncio.timeout(45):
             while True:
                 result = await _query(probe, text=text)
-                if result["items"] and bool(result.get("warnings")) == warnings:
+                shown = result.get("warnings", [])
+                matches = (
+                    any(warnings in warning for warning in shown)
+                    if isinstance(warnings, str)
+                    else bool(shown) == warnings
+                )
+                if result["items"] and matches:
                     return result
                 await asyncio.sleep(0.2)
     except TimeoutError:
@@ -316,3 +324,37 @@ async def test_trace_warns_while_one_archive_is_unreadable_and_recovers(
     recovered = await _wait_query(probe, "--recoverable-sphene", warnings=False)
     assert "warnings" not in recovered, recovered
     assert [item["session_id"] for item in recovered["items"]] == [archive.session_id]
+
+
+async def test_trace_reports_a_replaced_archive_and_recovers_original_prefix(
+    probe: Probe,
+) -> None:
+    original = "--original-sphene"
+    modified = "--modified-sphene"
+    config = _config(probe)
+    probe.register(MODEL, Turn.of(text="Recorded archive evidence."))
+    session = await probe.session()
+    await session.chat(original)
+    archive = _compressed_history(await _archive(probe, session))
+    healthy = archive.read_bytes()
+    changed = gzip.decompress(healthy).replace(original.encode(), modified.encode())
+    assert changed != gzip.decompress(healthy)
+
+    await _restart(probe, config, enabled=True)
+    indexed = await _wait_query(probe, original, warnings=False)
+    (hit,) = indexed["items"]
+    replacement = archive.with_suffix(".replacement")
+    replacement.write_bytes(gzip.compress(changed))
+    replacement.replace(archive)
+    try:
+        paused = await _wait_query(probe, original, warnings="已暂停")
+        assert any(
+            "已暂停" in warning and session.session_id in warning
+            for warning in paused["warnings"]
+        ), paused
+        assert (await _query(probe, text=modified))["items"] == []
+    finally:
+        replacement.write_bytes(healthy)
+        replacement.replace(archive)
+    recovered = await _wait_query(probe, original, warnings=False)
+    assert recovered["items"] == [hit]

@@ -12,6 +12,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from wing.common.utils import is_utf8_encodable
+from wing.memory.trace_cursor import TraceCounts
 from wing.memory.types import CONTENT_LIMIT, Document, is_memory_timestamp
 from wing.schema import Message, ToolCall
 from wing.store.history import HistoryLine, HistoryTooLarge
@@ -20,16 +21,6 @@ _MEMORY_TOOLS = frozenset({"MemoryQuery", "MemorySave"})
 _FILE_TOOLS = frozenset({"Read", "ReadImage", "Write", "Edit"})
 _MAX_TOOL_ROWS = 4096
 _MAX_TOOL_CHARS = 32 * 1024 * 1024
-
-
-@dataclass
-class TraceCounts:
-    bad: int = 0
-    unmatched: int = 0
-    model_known: int = 0
-    model_total: int = 0
-    workspace_known: int = 0
-    workspace_total: int = 0
 
 
 def _text(value: Any) -> str | None:
@@ -203,23 +194,24 @@ class _Turn:
 class TraceProjection:
     """Accumulate a tool group across read budgets, releasing only whole groups."""
 
-    def __init__(self, offset: int) -> None:
+    def __init__(self, offset: int, prefix: bytes | None) -> None:
         self.offset = offset
-        self._last = offset
+        self.prefix = prefix
+        self._last = offset, prefix
         self._turn: _Turn | None = None
         self._turn_counts = TraceCounts()
 
     def consume(self, line: HistoryLine, counts: TraceCounts) -> Iterator[_Evidence]:
         if line.blank:
-            self._last = line.end
+            self._last = line.end, line.prefix
             if self._turn is None:
-                self.offset = line.end
+                self.offset, self.prefix = self._last
             return
         record = line.record
         role = record.get("role") if record is not None else None
         if role != "tool":
             yield from self.finish(counts, broken=record is None)
-        self._last = line.end
+        self._last = line.end, line.prefix
         if record is None:
             counts.bad += 1
         elif role == "assistant":
@@ -237,17 +229,26 @@ class TraceProjection:
         elif role == "user":
             yield from self._user(record, counts)
         if self._turn is None:
-            self.offset = line.end
+            self.offset, self.prefix = self._last
 
     def finish(
-        self, counts: TraceCounts, *, broken: bool = False
+        self, counts: TraceCounts, *, broken: bool = False, damaged_tail: bool = False
     ) -> Iterator[_Evidence]:
         if self._turn is not None:
+            turn = self._turn
+            if damaged_tail and (
+                turn.ambiguous
+                or any(
+                    call.name not in _MEMORY_TOOLS and turn.results.get(call_id) is None
+                    for call_id, call in turn.calls.items()
+                )
+            ):
+                return
             counts.bad += self._turn_counts.bad
-            yield from self._turn.finish(counts, broken=broken)
+            yield from turn.finish(counts, broken=broken)
             self._turn = None
             self._turn_counts = TraceCounts()
-        self.offset = self._last
+        self.offset, self.prefix = self._last
 
     @staticmethod
     def _user(record: dict[str, Any], counts: TraceCounts) -> Iterator[_Evidence]:
