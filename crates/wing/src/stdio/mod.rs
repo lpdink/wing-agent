@@ -662,7 +662,10 @@ async fn run_stdio_inner(args: StdioArgs) -> Result<ExitCode> {
     let start_time = Instant::now();
 
     let (host, port) = crate::cmd::common::ensure_gateway().await?;
-    tracing::info!("stdio mode: gateway at ws://{host}:{port}/ws");
+    tracing::info!(
+        "stdio mode: gateway at {}",
+        crate::cmd::common::gateway_ws_url(&host, port)
+    );
     let HeadlessGateway {
         http,
         ws_url,

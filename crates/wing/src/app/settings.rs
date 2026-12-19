@@ -712,19 +712,34 @@ pub(super) async fn restart_gateway(
     let backend = crate::cmd::backend_config::read_backend_gateway_config();
     let api_key = AppConfig::load().api_key.filter(|key| !key.is_empty());
     *endpoint = GatewayEndpoint {
-        ws_url: format!("ws://{}:{}/ws", backend.host, backend.port),
-        http_base: format!("http://{}:{}", backend.host, backend.port),
+        ws_url: crate::cmd::common::gateway_ws_url(&backend.host, backend.port),
+        http_base: format!(
+            "http://{}",
+            crate::cmd::common::format_host_port(&backend.host, backend.port)
+        ),
         api_key,
     };
 
     // 4. 重新拉起（复用 `wing start` 的守护进程启动）。
-    if let Err(e) = crate::cmd::start::start_gateway(&backend.host, backend.port).await {
-        tracing::warn!("gateway restart failed: {e:#}");
+    let start_outcome =
+        match crate::cmd::start::start_gateway_outcome(&backend.host, backend.port).await {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                tracing::warn!("gateway restart failed: {e:#}");
+                app.show_toast(Toast::warning(
+                    format!("网关重启失败：{e}"),
+                    Duration::from_secs(5),
+                ));
+                *transport = None;
+                app.set_connected(false);
+                return;
+            }
+        };
+    if let crate::cmd::start::StartOutcome::SpawnedUnconfirmed { .. } = start_outcome {
         app.show_toast(Toast::warning(
-            format!("网关重启失败：{e}"),
+            "网关进程已拉起，但 5 秒内未确认就绪",
             Duration::from_secs(5),
         ));
-        // 交给既有重连退避（目标 = 刚写回的新端点）。
         *transport = None;
         app.set_connected(false);
         return;
@@ -779,7 +794,7 @@ pub(super) async fn restart_gateway(
 
 /// 轮询直到网关**真的下去了**：health 不可达 **且** 端口不再接受连接。
 ///
-/// 单次探测带超时：在 WSL / 容器里 SYN 可能被静默丢掉（`cmd/start.rs` 的同款注释），
+/// 单次探测带超时：在 WSL / 容器里 SYN 可能被静默丢掉，
 /// 不设上限会把"等 10s"变成"等内核的 TCP 重试窗口"。
 ///
 /// **为什么要看端口**：`start_gateway` 起手会做一次裸 TCP 占用检查，
@@ -813,20 +828,50 @@ async fn wait_until_unreachable(endpoint: &GatewayEndpoint, timeout: Duration) -
 /// 端口上还有人在 listen 吗 —— 与 [`crate::cmd::start::start_gateway`] 的占用检查
 /// 同一条判据（连上 = 有人在；拒绝 / 超时 = 空闲）。
 async fn port_listening(endpoint: &GatewayEndpoint) -> bool {
-    let Some((host, port)) = endpoint
-        .http_base
-        .trim_start_matches("http://")
-        .rsplit_once(':')
-        .and_then(|(host, port)| port.parse::<u16>().ok().map(|port| (host, port)))
-    else {
+    let Ok(url) = url::Url::parse(&endpoint.http_base) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let Some(port) = url.port_or_known_default() else {
         return false;
     };
     matches!(
         tokio::time::timeout(
             RESTART_PROBE_TIMEOUT,
-            tokio::net::TcpStream::connect((host, port)),
+            tokio::net::TcpStream::connect(crate::cmd::common::format_host_port(host, port)),
         )
         .await,
         Ok(Ok(_))
     )
+}
+
+#[cfg(test)]
+mod restart_endpoint_tests {
+    use super::*;
+
+    fn endpoint(http_base: &str) -> GatewayEndpoint {
+        GatewayEndpoint {
+            ws_url: String::new(),
+            http_base: http_base.to_string(),
+            api_key: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn port_listening_parses_the_authority_and_probes_it() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(port_listening(&endpoint(&format!("http://127.0.0.1:{port}"))).await);
+        drop(listener);
+        assert!(!port_listening(&endpoint(&format!("http://127.0.0.1:{port}"))).await);
+    }
+
+    #[tokio::test]
+    async fn port_listening_rejects_invalid_authorities() {
+        for base in ["not a URL", "mailto:user@example.com", "custom://127.0.0.1"] {
+            assert!(!port_listening(&endpoint(base)).await, "{base}");
+        }
+    }
 }

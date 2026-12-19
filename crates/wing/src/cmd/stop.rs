@@ -1,5 +1,6 @@
 //! `wing stop` — stop gateway daemon via HTTP.
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use super::backend_config::read_backend_gateway_config;
@@ -12,19 +13,18 @@ use super::backend_config::read_backend_gateway_config;
 /// **same** endpoint it will start, so both halves act on one gateway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopOutcome {
-    /// The gateway was running and is now gone.
+    /// The gateway listener was running and is no longer accepting connections.
     Stopped,
     /// Nothing was listening on the configured endpoint (already stopped).
     NotRunning,
-    /// Shutdown was accepted but the process was still reachable after the
-    /// poll window (a restart may therefore race the old process).
+    /// Shutdown was accepted but listener closure was not confirmed.
     ShutdownInitiated,
 }
 
 /// Stop the gateway daemon gracefully via HTTP shutdown endpoint.
 ///
-/// Sends POST /api/shutdown, then polls /api/health until the gateway
-/// is no longer reachable (up to 5 seconds).
+/// Sends POST /api/shutdown, then confirms the response peer stopped
+/// accepting connections (up to 5 seconds).
 pub async fn stop_gateway() -> anyhow::Result<()> {
     super::common::ignore_terminal_hangup();
     let config = read_backend_gateway_config();
@@ -34,7 +34,7 @@ pub async fn stop_gateway() -> anyhow::Result<()> {
             super::common::println_or_ignore(format_args!("Gateway is not running"))
         }
         StopOutcome::ShutdownInitiated => super::common::println_or_ignore(format_args!(
-            "Gateway shutdown initiated (still reachable after 5s)"
+            "Gateway shutdown initiated (could not confirm listener stopped)"
         )),
     }
     Ok(())
@@ -46,7 +46,7 @@ pub async fn stop_gateway() -> anyhow::Result<()> {
 /// The endpoint is a parameter because `wing restart --host/--port` must stop
 /// the gateway it is about to start, not the one the config points at.
 pub async fn stop_gateway_quiet(host: &str, port: u16) -> anyhow::Result<StopOutcome> {
-    let http_base = format!("http://{host}:{port}");
+    let http_base = format!("http://{}", super::common::format_host_port(host, port));
 
     // Read API key from TUI config for authenticated shutdown.
     let api_key = crate::config::AppConfig::load()
@@ -57,28 +57,73 @@ pub async fn stop_gateway_quiet(host: &str, port: u16) -> anyhow::Result<StopOut
         .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))?;
 
     // Send shutdown request.
-    match client.shutdown().await {
-        Ok(()) => {}
+    let peer = match client.shutdown_with_peer().await {
+        Ok(peer) => peer,
         Err(wing_api_client::ApiClientError::Transport(e)) if e.is_connect() => {
-            // Connection refused — gateway is not running.
             return Ok(StopOutcome::NotRunning);
         }
         Err(e) => {
             anyhow::bail!("Failed to stop gateway: {e}");
         }
+    };
+    if let Some(outcome) = stop_outcome_without_peer(peer) {
+        return Ok(outcome);
     }
+    let peer = peer.expect("a missing peer has already returned a stop outcome");
+    // A refused connection is the only positive closure signal. Other errors
+    // remain unconfirmed because SYN drops do not prove the listener is gone.
+    let confirmed = confirm_listener_closed(peer, Duration::from_secs(5)).await;
 
-    // Poll health endpoint until gateway is down (max 5 seconds).
-    let poll_interval = Duration::from_millis(100);
-    let timeout = Duration::from_secs(5);
-    let deadline = std::time::Instant::now() + timeout;
+    if confirmed {
+        Ok(StopOutcome::Stopped)
+    } else {
+        Ok(StopOutcome::ShutdownInitiated)
+    }
+}
 
-    while std::time::Instant::now() < deadline {
-        tokio::time::sleep(poll_interval).await;
-        if client.health().await.is_err() {
-            return Ok(StopOutcome::Stopped);
+fn stop_outcome_without_peer(peer: Option<SocketAddr>) -> Option<StopOutcome> {
+    peer.is_none().then_some(StopOutcome::ShutdownInitiated)
+}
+
+async fn confirm_listener_closed(peer: SocketAddr, timeout: Duration) -> bool {
+    tokio::time::timeout(timeout, async {
+        loop {
+            match tokio::net::TcpStream::connect(peer).await {
+                Ok(stream) => drop(stream),
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    return true;
+                }
+                Err(_) => {}
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    })
+    .await
+    .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_shutdown_peer_cannot_confirm_stop() {
+        assert_eq!(
+            stop_outcome_without_peer(None),
+            Some(StopOutcome::ShutdownInitiated)
+        );
+        assert_eq!(
+            stop_outcome_without_peer(Some("127.0.0.1:1".parse().unwrap())),
+            None
+        );
     }
 
-    Ok(StopOutcome::ShutdownInitiated)
+    #[tokio::test]
+    async fn listener_confirmation_requires_connection_refused() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+        assert!(!confirm_listener_closed(peer, Duration::from_millis(20)).await);
+        drop(listener);
+        assert!(confirm_listener_closed(peer, Duration::from_secs(1)).await);
+    }
 }

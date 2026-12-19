@@ -2,42 +2,59 @@
 
 use std::fs::OpenOptions;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
 use super::backend_config::core_logs_dir;
 use super::discover::find_gateway_executable;
 
-/// Start the gateway daemon.
-///
-/// First checks if a gateway is already running via HTTP health check.
-/// If not, spawns a new gateway process and polls health until ready.
-pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
-    let http_base = format!("http://{host}:{port}");
+/// Result of the launch and readiness probe.
+#[derive(Debug)]
+pub enum StartOutcome {
+    AlreadyRunning,
+    SpawnedUnconfirmed { pid: u32, log_path: PathBuf },
+    Ready,
+}
 
-    // Check if gateway is already running via health check.
+/// Start the gateway daemon while preserving the standalone start contract.
+pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
+    start_gateway_outcome_with_mode(host, port, false)
+        .await
+        .map(|_| ())
+}
+
+/// Start the gateway and let restart enforce strict readiness.
+pub async fn start_gateway_outcome(host: &str, port: u16) -> anyhow::Result<StartOutcome> {
+    start_gateway_outcome_with_mode(host, port, true).await
+}
+
+async fn start_gateway_outcome_with_mode(
+    host: &str,
+    port: u16,
+    strict_ready: bool,
+) -> anyhow::Result<StartOutcome> {
+    let http_base = format!("http://{}", super::common::format_host_port(host, port));
+    let gateway_host = super::common::unbracket_host(host);
+
     if let Ok(client) = wing_api_client::GatewayClient::new(&http_base, None)
         && let Ok(health) = client.health().await
         && health.service == "wing-gateway"
     {
-        // 走 stderr：headless 前端（`wing acp` / `wing -p`）的 stdout 只承载协议帧
-        // （ACP 的 JSON-RPC / NDJSON），拉起过程的消息插进去就是首行 parse error。
         let _ = writeln!(
             io::stderr(),
-            "Gateway already running (ws://{host}:{port}/ws, v{}, commit {})",
+            "Gateway already running ({}, v{}, commit {})",
+            super::common::gateway_ws_url(host, port),
             health.version,
             health.commit.as_deref().unwrap_or("unknown"),
         );
-        return Ok(());
+        return Ok(StartOutcome::AlreadyRunning);
     }
 
-    // Port might be in use by a non-gateway service. Use a short timeout: on WSL2/container environments,
-    // SYN to a closed port may be silently dropped (no RST), causing connect to block for the kernel's
-    // full TCP retry window (~63s).
     let port_in_use = matches!(
         tokio::time::timeout(
             Duration::from_secs(2),
-            tokio::net::TcpStream::connect(format!("{host}:{port}")),
+            tokio::net::TcpStream::connect(super::common::format_host_port(host, port)),
         )
         .await,
         Ok(Ok(_))
@@ -49,12 +66,7 @@ pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
         );
     }
 
-    // Find gateway executable.
     let gateway_bin = find_gateway_executable()?;
-
-    // Prepare the daemon log file — append mode, under the backend's log
-    // directory. Crash output from previous gateway runs must survive a
-    // restart (`wing start` may be called while old logs are still needed).
     let log_dir = core_logs_dir();
     std::fs::create_dir_all(&log_dir)?;
     let log_path = log_dir.join("gateway.log");
@@ -67,7 +79,7 @@ pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
     #[cfg(unix)]
     let mut child = {
         let mut cmd = std::process::Command::new(&gateway_bin);
-        cmd.args(["-H", host, "-p", &port.to_string()])
+        cmd.args(["-H", gateway_host, "-p", &port.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_out))
             .stderr(Stdio::from(log_err));
@@ -76,69 +88,73 @@ pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
 
     #[cfg(not(unix))]
     let mut child = std::process::Command::new(&gateway_bin)
-        .args(["-H", host, "-p", &port.to_string()])
+        .args(["-H", gateway_host, "-p", &port.to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_out))
         .stderr(Stdio::from(log_err))
         .spawn()
         .map_err(|e| anyhow::anyhow!("Failed to spawn gateway: {e}"))?;
 
-    // Child is intentionally not awaited — it keeps running in the background.
-    // `Child::drop` does not kill the process.
     let pid = child.id();
-
-    // Poll health endpoint until gateway is ready (up to 5 seconds).
-    let poll_interval = Duration::from_millis(100);
-    let timeout = Duration::from_secs(5);
-    let deadline = std::time::Instant::now() + timeout;
-
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let client = wing_api_client::GatewayClient::new(&http_base, None)
         .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))?;
 
-    let mut ready = false;
     loop {
-        if std::time::Instant::now() >= deadline {
+        let now = std::time::Instant::now();
+        if now >= deadline {
             break;
         }
-
-        // Check if health endpoint is responding.
-        if let Ok(health) = client.health().await
+        let remaining = deadline.saturating_duration_since(now);
+        let healthy = tokio::time::timeout(remaining, client.health()).await;
+        if let Ok(Ok(health)) = healthy
             && health.service == "wing-gateway"
         {
-            ready = true;
-            break;
+            if strict_ready {
+                child_exit_error(&mut child, &log_path)?;
+            }
+            let _ = writeln!(
+                io::stderr(),
+                "Gateway started (PID {pid}, {})",
+                super::common::gateway_ws_url(host, port)
+            );
+            let _ = writeln!(io::stderr(), "Log: {}", log_path.display());
+            return Ok(StartOutcome::Ready);
         }
 
-        // Check if the child process exited.
-        if let Ok(Some(status)) = child.try_wait() {
-            let log_content = std::fs::read_to_string(&log_path).unwrap_or_default();
-            let last_lines: String = log_content
-                .lines()
-                .rev()
-                .take(5)
-                .collect::<Vec<_>>()
-                .join("\n");
-            anyhow::bail!("Gateway exited immediately ({status}):\n{last_lines}");
-        }
-
-        tokio::time::sleep(poll_interval).await;
+        child_exit_error(&mut child, &log_path)?;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        tokio::time::sleep(Duration::from_millis(100).min(remaining)).await;
     }
 
-    // The caller’s PTY may hang up while restart polls health.
-    if ready {
-        let _ = writeln!(
-            io::stderr(),
-            "Gateway started (PID {pid}, ws://{host}:{port}/ws)"
-        );
-    } else {
-        let _ = writeln!(
-            io::stderr(),
-            "⚠ Gateway process spawned (PID {pid}) but not yet reachable after 5s. \
-             Check logs: {}",
-            log_path.display()
-        );
-    }
+    let _ = writeln!(
+        io::stderr(),
+        "⚠ Gateway process spawned (PID {pid}) but not yet reachable after 5s. \
+         Check logs: {}",
+        log_path.display()
+    );
     let _ = writeln!(io::stderr(), "Log: {}", log_path.display());
+    Ok(StartOutcome::SpawnedUnconfirmed { pid, log_path })
+}
+
+fn recent_log_lines(log_path: &std::path::Path) -> String {
+    std::fs::read_to_string(log_path)
+        .unwrap_or_default()
+        .lines()
+        .rev()
+        .take(5)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn child_exit_error(
+    child: &mut std::process::Child,
+    log_path: &std::path::Path,
+) -> anyhow::Result<()> {
+    if let Some(status) = child.try_wait()? {
+        let last_lines = recent_log_lines(log_path);
+        anyhow::bail!("Gateway exited immediately ({status}):\n{last_lines}");
+    }
     Ok(())
 }
 
