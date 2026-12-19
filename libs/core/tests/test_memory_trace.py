@@ -1,0 +1,570 @@
+"""Trace indexing with real file histories and a strict idempotent kernel."""
+
+import asyncio
+import gzip
+import json
+import sqlite3
+import threading
+from contextlib import closing
+
+import pytest
+
+from wing.background.memory_trace import trace_job
+from wing.memory import trace
+from wing.memory.service import MemoryService
+from wing.memory.trace import TraceIndexer
+from wing.memory.types import Lookup, MemoryConflict, MemoryNotFound, MemoryUnavailable
+from wing.schema import Message, TextBlock, ThinkingBlock, ToolUseBlock
+from wing.store import history
+from wing.store.base import HistoryWriteUncertain
+from wing.store.file import FileMessageLog, FileSessionStore
+from wing.store.models import SessionMetadata
+
+
+class _Kernel:
+    def __init__(self):
+        self.docs = {}
+        self.attempts = []
+        self.fail = set()
+
+    async def save(self, doc):
+        self.attempts.append(doc)
+        if doc.message_uuid in self.fail:
+            raise MemoryUnavailable("test save error")
+        if self.docs.setdefault(doc.id, doc) != doc:
+            raise MemoryConflict("test immutable record conflict")
+
+    async def query(self, request):
+        if isinstance(request, Lookup):
+            doc = self.docs.get(request.id)
+            return doc if doc and doc.source in request.sources else None
+        return []
+
+
+@pytest.fixture
+def rig(tmp_path):
+    return FileSessionStore(tmp_path / "sessions"), _Kernel(), tmp_path / "memory.db"
+
+
+def _index(rig):
+    store, kernel, path = rig
+    memory = MemoryService(kernel, index_history=True)
+    return TraceIndexer(store, memory, path), memory
+
+
+async def _step(index):
+    trace_job(index).callback()
+    assert index._task is not None
+    await index._task
+
+
+async def _steps(index, ticks=64):
+    for _ in range(ticks):
+        await _step(index)
+        if not index._active and index._scan is None and not index._pending_scan:
+            return
+    pytest.fail("trace failed to finish its discovery pass")
+
+
+def _user(uuid, body, **raw):
+    return {**Message(role="user", uuid=uuid, content=body).dump_for_history(), **raw}
+
+
+def _assistant(uuid, *blocks, **raw):
+    return {
+        **Message(
+            role="assistant", uuid=uuid, content_blocks=list(blocks)
+        ).dump_for_history(),
+        **raw,
+    }
+
+
+def _call(id, name="Bash", **args):
+    return ToolUseBlock(id=id, name=name, input=args)
+
+
+def _tool(uuid, call_id, body, success=None):
+    return Message(
+        role="tool", uuid=uuid, tool_call_id=call_id, content=body, tool_success=success
+    ).dump_for_history()
+
+
+def _history(store, sid):
+    return store.open_log(sid).path / "history.jsonl"
+
+
+def _jsonl(rec):
+    return (json.dumps(rec, ensure_ascii=False) + "\n").encode()
+
+
+def _cursor(path, sid):
+    with closing(sqlite3.connect(path)) as db:
+        return db.execute(
+            "SELECT offset, paused, bad, unmatched, model_known, model_total, workspace_known, workspace_total FROM trace_cursors WHERE session_id = ?",
+            (sid,),
+        ).fetchone()
+
+
+@pytest.mark.asyncio
+async def test_projection_attribution_privacy_and_mixed_history(rig):
+    store, kernel, path = rig
+    store.save_metadata(
+        "one", SessionMetadata(model_name="latest-model", workspace="/latest")
+    )
+    calls = [
+        _call("bash", command="echo visible", timeout=99),
+        _call("edit", "Edit", path="target.py", new_string="replacement-secret"),
+        _call("grep", "Grep", path="src", pattern="needle"),
+        _call("unknown", "Other", payload="unknown-private"),
+        _call("internal", "MemoryQuery", text="memory-private"),
+        _call("internal-save", "MemorySave", content="memory-save-private"),
+    ]
+    store.open_log("one").append(
+        [
+            _user(
+                "user",
+                "  human message\n",
+                workspace="/user",
+                ts="2026-06-01T01:02:03",
+                model_name="not-human",
+            ),
+            *[
+                _user(sender, "excluded", sender=sender)
+                for sender in ("wake", "system", "mixed", "agent", "compaction")
+            ],
+            _user("legacy-agent", "excluded", origin_session_id="elsewhere"),
+            _user("legacy-compact", "excluded", unzip_last_uuid="past"),
+            _user("media", "", media=[{"name": "media-secret"}]),
+            {"type": "notice", "content": "event-secret"},
+            {"role": "system", "uuid": "rewind", "content": "[rewind_to_root]"},
+            _assistant(
+                "assistant",
+                TextBlock(text="visible answer"),
+                ThinkingBlock(thinking="thought-secret", signature="signature-secret"),
+                *calls,
+                ts="2026-06-01T01:03:00",
+                usage={"model": "actual-model"},
+                model_name="fallback-unused",
+                workspace="/first",
+            ),
+            _tool("grep-result", "grep", "matched", True),
+            _tool("bash-result", "bash", "failed output", False)
+            | {"ts": "2026-06-01T01:03:01"},
+            _tool("edit-result", "edit", "edited"),
+            _tool("unknown-result", "unknown", "ordinary result"),
+            _tool("memory-result", "internal", "retrieved secret", True),
+            _tool("memory-save-result", "internal-save", "stored secret", True),
+            _assistant(
+                "fallback",
+                TextBlock(text="later"),
+                _call("bash", command="pwd"),
+                usage={"model": ""},
+                model_name="fallback-model",
+                workspace="/second",
+            ),
+            _tool("fallback-result", "bash", "working dir", True),
+            _assistant("old", TextBlock(text="legacy text"))
+            | {"content": "raw-assistant-secret"},
+        ]
+    )
+    index, memory = _index(rig)
+    assert "尚未追平" in (await memory.query(text="miss")).warnings[0]
+    try:
+        await _steps(index)
+        docs = {doc.message_uuid: doc for doc in kernel.docs.values()}
+        assert set(docs) == {
+            "user",
+            "assistant",
+            "grep-result",
+            "bash-result",
+            "edit-result",
+            "unknown-result",
+            "fallback",
+            "fallback-result",
+            "old",
+        }
+        assert docs["user"].content == "User\n  human message\n"
+        assert docs["user"].model_name is None
+        assert docs["user"].workspace == "/user"
+        assert docs["assistant"].content == "Assistant\nvisible answer"
+        assert docs["old"].content == "Assistant\nlegacy text"
+        assert docs["old"].workspace is docs["old"].model_name is docs["old"].ts is None
+        assert (
+            docs["bash-result"].content == "Bash · 失败\n$ echo visible\nfailed output"
+        )
+        assert docs["bash-result"].ts == "2026-06-01T01:03:01"
+        assert (
+            docs["grep-result"].content
+            == "Grep · 成功\npattern: needle\npath: src\nmatched"
+        )
+        assert docs["edit-result"].content == "Edit · 未知\npath: target.py\nedited"
+        assert docs["unknown-result"].content == "Other · 未知\nordinary result"
+        for uuid in (
+            "assistant",
+            "grep-result",
+            "bash-result",
+            "edit-result",
+            "unknown-result",
+        ):
+            assert (docs[uuid].model_name, docs[uuid].workspace) == (
+                "actual-model",
+                "/first",
+            )
+        assert (
+            docs["fallback-result"].model_name,
+            docs["fallback-result"].workspace,
+        ) == ("fallback-model", "/second")
+        public = (await memory.query(id=docs["bash-result"].id)).model_dump(
+            exclude_none=True
+        )
+        assert public == {
+            "items": [
+                {
+                    "id": docs["bash-result"].id,
+                    "ts": "2026-06-01T01:03:01",
+                    "source": "trace",
+                    "session_id": "one",
+                    "message_uuid": "bash-result",
+                    "content": docs["bash-result"].content,
+                }
+            ]
+        }
+        with pytest.raises(MemoryNotFound):
+            await MemoryService(kernel).query(id=docs["bash-result"].id)
+        assert _cursor(path, "one")[2:] == (0, 0, 7, 8, 8, 9)
+    finally:
+        await index.close()
+
+
+@pytest.mark.asyncio
+async def test_tool_boundaries_partial_line_and_ambiguous_matches(rig, monkeypatch):
+    store, kernel, path = rig
+    monkeypatch.setattr(trace, "_READ_LINES", 1)
+    log = store.open_log("one")
+    log.append([_user("u", "ready")])
+    fp = _history(store, "one")
+    durable = fp.stat().st_size
+    tool = _jsonl(_tool("b", "reuse", "complete it", True))
+    with fp.open("ab") as f:
+        f.write(
+            _jsonl(
+                _assistant(
+                    "a", TextBlock(text="visible"), _call("reuse", command="first")
+                )
+            )
+        )
+        f.write(tool[:-2])
+    index, memory = _index(rig)
+    try:
+        await _steps(index)
+        assert _cursor(path, "one")[0] == durable
+        assert [doc.message_uuid for doc in kernel.docs.values()] == ["u"]
+        with fp.open("ab") as f:
+            f.write(tool[-2:])
+        log.append(
+            [
+                _assistant(
+                    "a2",
+                    TextBlock(text="second"),
+                    _call("reuse", command="second"),
+                    _call("lost"),
+                    _call("amb"),
+                    _call("amb"),
+                ),
+                _tool("duplicate1", "reuse", "ambiguous"),
+                _tool("duplicate2", "reuse", "ambiguous"),
+                _tool("duplicate-call", "amb", "ambiguous"),
+                {"type": "notice"},
+                _tool("orphan", "lost", "cannot cross an event"),
+                _assistant("a3", _call("lost", command="third")),
+                _tool("ok", "lost", "paired", True),
+            ]
+        )
+        await _steps(index)
+        docs = {doc.message_uuid: doc.content for doc in kernel.docs.values()}
+        assert set(docs) == {"u", "a", "b", "a2", "ok"}
+        assert "$ first\ncomplete it" in docs["b"]
+        assert "$ third\npaired" in docs["ok"]
+        assert _cursor(path, "one")[0] == fp.stat().st_size
+        assert _cursor(path, "one")[3] > 0
+        assert any("未配对" in warning for warning in memory.trace_warnings)
+    finally:
+        await index.close()
+
+
+@pytest.mark.asyncio
+async def test_reader_does_not_index_an_uncertain_append(rig, monkeypatch):
+    store, kernel, path = rig
+    log = store.open_log("one")
+    log.append([_user("confirmed", "durable")])
+    durable = _history(store, "one").stat().st_size
+
+    def fail(*args):
+        raise OSError("injected fsync/rollback failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("wing.store.file.os.fsync", fail)
+        patch.setattr(FileMessageLog, "_restore_tail", staticmethod(fail))
+        with pytest.raises(HistoryWriteUncertain):
+            log.append([_user("uncertain", "unconfirmed")])
+    assert _history(store, "one").stat().st_size > durable
+    index, _ = _index(rig)
+    try:
+        await _steps(index)
+        assert _cursor(path, "one")[0] == durable
+        assert [doc.message_uuid for doc in kernel.docs.values()] == ["confirmed"]
+        log.append([_user("next", "accepted after recovery")])
+        await _steps(index)
+        assert [doc.message_uuid for doc in kernel.docs.values()] == [
+            "confirmed",
+            "next",
+        ]
+    finally:
+        await index.close()
+
+
+@pytest.mark.asyncio
+async def test_long_documents_and_oversized_or_malformed_lines(rig, monkeypatch):
+    store, kernel, path = rig
+    monkeypatch.setattr(history, "_MAX_LINE_BYTES", 40_000)
+    monkeypatch.setattr(trace, "_READ_BYTES", 4096)
+    log = store.open_log("one")
+    command = "first line\n" + "字" * 9000
+    log.append(
+        [
+            _assistant("a", _call("id", command=command)),
+            _tool("result", "id", "end", True),
+            {"type": "notice"},
+        ]
+    )
+    with _history(store, "one").open("ab") as f:
+        f.write(b"x" * 45_000 + b"\n{broken}\n[]\n")
+    log.append([_user("next", "still readable")])
+    index, memory = _index(rig)
+    try:
+        await _steps(index)
+        docs = [doc for doc in kernel.docs.values() if doc.message_uuid == "result"]
+        assert len(docs) == 3
+        assert all(len(doc.content) <= 8192 for doc in docs)
+        assert [doc.content.split("\n", 1)[0] for doc in docs] == [
+            f"Bash · 成功 · 第 {i} 段" for i in range(1, 4)
+        ]
+        assert (
+            "".join(doc.content.split("\n", 1)[1] for doc in docs)
+            == f"$ {command}\nend"
+        )
+        assert any(doc.message_uuid == "next" for doc in kernel.docs.values())
+        assert _cursor(path, "one")[2] == 3
+        assert any("3 条异常" in warning for warning in memory.trace_warnings)
+    finally:
+        await index.close()
+
+
+@pytest.mark.asyncio
+async def test_failures_before_and_after_last_save_leave_replayable_cursor(
+    rig, monkeypatch
+):
+    store, kernel, path = rig
+    store.open_log("one").append(
+        [
+            _assistant(
+                "a", _call("id1", command="first"), _call("id2", command="second")
+            ),
+            _tool("one", "id1", "one"),
+            _tool("two", "id2", "two"),
+        ]
+    )
+    store.open_log("other").append([_user("other", "still indexed")])
+    kernel.fail.add("two")
+    index, memory = _index(rig)
+    try:
+        await _steps(index)
+        assert any("暂时不可用" in warning for warning in memory.trace_warnings)
+        assert _cursor(path, "one") is None
+        assert {doc.message_uuid for doc in kernel.docs.values()} == {"one", "other"}
+        kernel.fail.clear()
+        with monkeypatch.context() as patch:
+
+            def fail_checkpoint(*args):
+                raise sqlite3.OperationalError("injected cursor failure")
+
+            patch.setattr(index._cursors, "save", fail_checkpoint)
+            await _steps(index)
+            assert {doc.message_uuid for doc in kernel.docs.values()} == {
+                "one",
+                "two",
+                "other",
+            }
+            assert _cursor(path, "one") is None
+    finally:
+        await index.close()
+    restarted, memory = _index(rig)
+    try:
+        await _steps(restarted)
+        assert len(kernel.docs) == 3
+        assert len([doc for doc in kernel.attempts if doc.message_uuid == "one"]) == 3
+        assert _cursor(path, "one")[0] == _history(store, "one").stat().st_size
+        assert memory.trace_warnings == []
+    finally:
+        await restarted.close()
+
+
+@pytest.mark.asyncio
+async def test_live_archive_gzip_restart_crc_and_restore(rig, monkeypatch):
+    store, kernel, path = rig
+    log = store.open_log("one")
+    log.append([_user(f"row-{i}", "evidence " + "a" * 1000) for i in range(12)])
+    monkeypatch.setattr(trace, "_READ_BYTES", 1300)
+    index, _ = _index(rig)
+    try:
+        await _step(index)
+        assert 0 < _cursor(path, "one")[0] < _history(store, "one").stat().st_size
+        store.archive("one")
+        assert store.compress_archived() == 1
+        archived = store.root / ".archive" / "one" / "history.jsonl.gz"
+        original = archived.read_bytes()
+        data = bytearray(original)
+        data[-8] ^= 1
+        archived.write_bytes(data)
+    finally:
+        await index.close()
+    restarted, memory = _index(rig)
+    try:
+        await _steps(restarted)
+        assert any("暂时不可用" in warning for warning in memory.trace_warnings)
+        archived.write_bytes(original)
+        opens = 0
+        gzip_open = gzip.GzipFile
+
+        def count_open(*args, **kwargs):
+            nonlocal opens
+            opens += 1
+            return gzip_open(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(gzip, "GzipFile", count_open)
+            await _steps(restarted)
+            assert opens == 1
+            await _step(restarted)
+            assert opens == 1
+        assert len(kernel.docs) == 12
+        assert not memory.trace_warnings
+        store.unarchive("one")
+        log.append([_user("after", "restored")])
+        await _steps(restarted)
+        assert len(kernel.docs) == 13
+        assert _cursor(path, "one")[0] == _history(store, "one").stat().st_size
+    finally:
+        await restarted.close()
+
+
+@pytest.mark.asyncio
+async def test_pauses_conflict_and_shrink_and_keeps_other_sources_moving(rig):
+    store, kernel, path = rig
+    store.open_log("shrink").append([_user("s", "confirmed")])
+    index, memory = _index(rig)
+    try:
+        await _steps(index)
+        _history(store, "shrink").write_bytes(b"")
+        store.open_log("one").append([_user("uuid", "first"), _user("uuid", "changed")])
+        store.open_log("other").append([_user("test", "should proceed")])
+        await _steps(index)
+        assert _cursor(path, "shrink")[1] == 1
+        assert _cursor(path, "one")[:2] == (0, 1)
+        assert any("已暂停 2" in warning for warning in memory.trace_warnings)
+        assert {doc.message_uuid for doc in kernel.docs.values()} == {
+            "s",
+            "uuid",
+            "test",
+        }
+    finally:
+        await index.close()
+    restarted, memory = _index(rig)
+    try:
+        before = len(kernel.attempts)
+        await _steps(restarted)
+        assert before == len(kernel.attempts)
+        assert any("已暂停 2" in warning for warning in memory.trace_warnings)
+    finally:
+        await restarted.close()
+
+
+@pytest.mark.asyncio
+async def test_job_is_nonblocking_nonreentrant_and_close_waits(rig, monkeypatch):
+    store, kernel, path = rig
+    store.open_log("one").append([_user("u", "record")])
+    started, resume = asyncio.Event(), asyncio.Event()
+    save = kernel.save
+    main_thread = threading.get_ident()
+    reader = store.open_history_reader
+
+    def open_history(sid):
+        assert threading.get_ident() != main_thread
+        return reader(sid)
+
+    async def slow_save(doc):
+        started.set()
+        await resume.wait()
+        await save(doc)
+
+    monkeypatch.setattr(store, "open_history_reader", open_history)
+    monkeypatch.setattr(kernel, "save", slow_save)
+    index, _ = _index(rig)
+    job = trace_job(index)
+    assert (job.name, job.interval_seconds, job.initial_delay_seconds) == (
+        "memory-trace",
+        5.0,
+        0,
+    )
+    try:
+        job.callback()
+        await asyncio.wait_for(started.wait(), 5)
+        task = index._task
+        job.callback()
+        assert index._task is task
+        closing_task = asyncio.create_task(index.close())
+        await asyncio.sleep(0)
+        assert not closing_task.done()
+        resume.set()
+        await asyncio.wait_for(closing_task, 5)
+        job.callback()
+        assert index._task is task and task.done()
+        assert not index._active
+        assert _cursor(path, "one")[0] == _history(store, "one").stat().st_size
+    finally:
+        resume.set()
+        await index.close()
+
+
+@pytest.mark.asyncio
+async def test_discovery_plain_preferred_and_same_uuid_distinct_sources(
+    rig, monkeypatch
+):
+    store, kernel, path = rig
+    monkeypatch.setattr(trace, "_DISCOVERY_LIMIT", 1)
+    store.open_log("archived").append([_user("same", "plain")])
+    store.archive("archived")
+    archived = store.root / ".archive" / "archived"
+    (archived / "history.jsonl.gz").write_bytes(
+        gzip.compress(_jsonl(_user("other", "ignored gzip")))
+    )
+    (archived / "history.jsonl.tmp").write_bytes(_jsonl(_user("temp", "ignored temp")))
+    store.open_log("fork").append([_user("same", "live")])
+    index, _ = _index(rig)
+    try:
+        await _steps(index)
+        assert len(kernel.docs) == 2
+        assert {doc.content for doc in kernel.docs.values()} == {
+            "User\nplain",
+            "User\nlive",
+        }
+    finally:
+        await index.close()
+    foreign = FileSessionStore(store.root.parent / "foreign")
+    foreign.open_log("fork").append([_user("same", "other root")])
+    second, _ = _index((foreign, kernel, path))
+    try:
+        await _steps(second)
+        assert len(kernel.docs) == 3
+    finally:
+        await second.close()
