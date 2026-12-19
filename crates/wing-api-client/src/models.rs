@@ -1729,6 +1729,25 @@ impl SettingNode {
         matches!(self.kind, SettingKind::Object | SettingKind::List)
     }
 
+    /// Resolve the public scalar default, including a declared JSON null.
+    pub fn display_default(&self) -> Option<&serde_json::Value> {
+        if !self.has_default || self.secret {
+            return None;
+        }
+        self.default.as_ref().or_else(|| {
+            (self.nullable
+                && matches!(
+                    self.kind,
+                    SettingKind::Bool
+                        | SettingKind::Int
+                        | SettingKind::Float
+                        | SettingKind::Str
+                        | SettingKind::Enum
+                ))
+            .then_some(&serde_json::Value::Null)
+        })
+    }
+
     /// 展示标签：`title` 非空白时用它，否则回落 `key`（空 title 不该渲染成空白行）。
     pub fn display_label(&self) -> &str {
         if self.title.trim().is_empty() {
