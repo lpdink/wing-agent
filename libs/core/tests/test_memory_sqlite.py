@@ -610,8 +610,15 @@ async def test_paused_source_visibility_and_rebuild_are_scoped_to_root_and_sessi
     first = kernel.trace_cursors(tmp_path / "work" / ".." / "history")
     other = kernel.trace_cursors(tmp_path / "other")
     assert await kernel.trace_state() == TraceState(False, False)
-    with pytest.raises(MemoryUnavailable, match="Initialize"):
-        await first.reset("s1")
+    for operation in (
+        first.load("s1"),
+        first.session_ids("", 2),
+        first.save("s1", TraceCursor(paused=True)),
+        first.reset("s1"),
+    ):
+        with pytest.raises(MemoryUnavailable, match="Initialize"):
+            await operation
+    assert await kernel.trace_state() == TraceState(False, False)
     root, paused, counts = await first.initialize()
     assert root == str(tmp_path / "history")
     assert paused == set()
@@ -1008,8 +1015,9 @@ async def test_fts_rebuild_keeps_documents_sequence_and_cursors(
     original = await kernel.create(note("newwords"))
     entry = await kernel.index_trace(trace("newwords", root=root))
     await kernel.close()
+    previous_fingerprint = storage._INDEX_VERSION ^ 0x10000
     with closing(sqlite3.connect(path, autocommit=True)) as conn:
-        conn.execute("PRAGMA user_version = 0")
+        conn.execute(f"PRAGMA user_version = {previous_fingerprint}")
         conn.execute("INSERT INTO memory_fts(memory_fts) VALUES ('delete-all')")
         for id in (original.id, entry.id):
             conn.execute(
@@ -1031,7 +1039,9 @@ async def test_fts_rebuild_keeps_documents_sequence_and_cursors(
             with pytest.raises(MemoryUnavailable):
                 await db.browse(Browse())
         with closing(sqlite3.connect(path)) as conn:
-            assert conn.execute("PRAGMA user_version").fetchone() == (0,)
+            assert conn.execute("PRAGMA user_version").fetchone() == (
+                previous_fingerprint,
+            )
             assert conn.execute(
                 "SELECT rowid FROM memory_fts WHERE memory_fts MATCH 'aoldwords' ORDER BY rowid"
             ).fetchall() == [(original.id,), (entry.id,)]
@@ -1041,10 +1051,44 @@ async def test_fts_rebuild_keeps_documents_sequence_and_cursors(
         cursors = db.trace_cursors(tmp_path / "history")
         await cursors.initialize()
         assert await cursors.load("s1") == TraceCursor(offset=10)
+        updated = await db.update(original.id, Patch(content="updatedword"))
+        assert updated is not None and updated.content == "updatedword"
+        assert await page_ids(db, "updatedword") == ([original.id], False)
+        assert await db.delete(original.id)
+        await cursors.reset("s1")
+        assert await cursors.load("s1") == TraceCursor()
+        assert await page_ids(db, "newwords") == ([], False)
+        assert await page_ids(db, "updatedword") == ([], False)
         assert (await db.create(note())).id == entry.id + 1
         with closing(sqlite3.connect(path)) as conn:
             assert conn.execute("PRAGMA user_version").fetchone() == (
                 storage._INDEX_VERSION,
             )
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_managed_table_trigger_makes_schema_incompatible(kernel, tmp_path):
+    path = tmp_path / "memory.db"
+    original = await kernel.create(note("original"))
+    await kernel.close()
+    with closing(sqlite3.connect(path, autocommit=True)) as conn:
+        conn.execute("""
+            CREATE TRIGGER custom_normalizer AFTER UPDATE ON MEMORY_DOCUMENTS BEGIN
+                UPDATE memory_documents SET content = 'normalized' WHERE id = NEW.id;
+            END
+            """)
+    db = SQLiteKernel(path)
+    try:
+        with pytest.raises(MemorySchemaError):
+            await db.update(original.id, Patch(content="replacement"))
+        with closing(sqlite3.connect(path)) as conn:
+            assert conn.execute("SELECT content FROM memory_documents").fetchall() == [
+                ("original",)
+            ]
+            assert conn.execute(
+                "SELECT rowid FROM memory_fts WHERE memory_fts MATCH 'aoriginal'"
+            ).fetchall() == [(original.id,)]
     finally:
         await db.close()

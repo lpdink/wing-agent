@@ -14,6 +14,7 @@ from functools import partial
 from pathlib import Path
 from time import monotonic, sleep
 from typing import TypeVar
+from unicodedata import unidata_version
 
 from .analyzer import MatchStage, index_text, search_stages, trace_excerpt
 from .trace_cursor import TraceCounts, TraceCursor, TraceCursors
@@ -42,8 +43,13 @@ _T = TypeVar("_T")
 _BUSY_SECONDS = 5.0
 _CREATE_FILE_LOCK = threading.Lock()
 _ALL_SOURCES = frozenset(SOURCES)
-# Bump when index_text changes so contentless FTS postings can be replaced safely.
-_INDEX_VERSION = 1
+# Bump the rules revision on index_text changes. Python's Unicode tables also affect its tokens.
+_ANALYZER_REVISION = 1
+_REVISION_SHIFT = 24
+_UNICODE_VERSION = bytes(int(part) for part in unidata_version.split("."))
+_INDEX_VERSION = (_ANALYZER_REVISION << _REVISION_SHIFT) | int.from_bytes(
+    _UNICODE_VERSION, "big"
+)
 _SCHEMA_ERROR = "Memory storage schema is incompatible."
 _RECEIPT_FIELDS = (
     "id, source, ts, updated_at, session_id, workspace, model_name, message_uuid"
@@ -76,7 +82,7 @@ _TABLES = {
 )""",
     "memory_fts": "CREATE VIRTUAL TABLE memory_fts USING fts5(exact, words, content='')",
     "trace_cursors": """CREATE TABLE trace_cursors (
-    root TEXT NOT NULL, session_id TEXT NOT NULL,
+    root TEXT NOT NULL CHECK (root <> ''), session_id TEXT NOT NULL,
     offset INTEGER NOT NULL, prefix BLOB, version TEXT, lineage TEXT,
     settled INTEGER NOT NULL, paused INTEGER NOT NULL, rejected_version TEXT,
     bad INTEGER NOT NULL, unmatched INTEGER NOT NULL,
@@ -86,6 +92,8 @@ _TABLES = {
 ) WITHOUT ROWID""",
 }
 _INDEXES = {
+    "trace_cursor_paused": """CREATE INDEX trace_cursor_paused
+ON trace_cursors (root, session_id) WHERE paused = 1""",
     "memory_trace_origin": """CREATE UNIQUE INDEX memory_trace_origin
 ON memory_documents (history_root, session_id, message_uuid, segment) WHERE source = 'trace'""",
     "memory_document_time": "CREATE INDEX memory_document_time ON memory_documents (ts_us DESC, id DESC)",
@@ -190,16 +198,21 @@ def _enable_wal(conn: sqlite3.Connection) -> None:
 
 
 def _index_version(conn: sqlite3.Connection) -> int | None:
-    schema = {
-        name: (kind, sql)
-        for name, kind, sql in conn.execute("SELECT name, type, sql FROM sqlite_schema")
-    }
+    schema = {}
+    for name, kind, sql, table in conn.execute(
+        "SELECT name, type, sql, tbl_name FROM sqlite_schema"
+    ):
+        if kind == "trigger" and (
+            table.lower() in _TABLES or table.lower().startswith("memory_fts_")
+        ):
+            raise MemorySchemaError(_SCHEMA_ERROR)
+        schema[name] = (kind, sql)
     if not schema:
         return None
     if any(schema.get(name) != definition for name, definition in _SCHEMA.items()):
         raise MemorySchemaError(_SCHEMA_ERROR)
     (version,) = conn.execute("PRAGMA user_version").fetchone()
-    if not 0 <= version <= _INDEX_VERSION:
+    if version < 0 or version >> _REVISION_SHIFT > _ANALYZER_REVISION:
         raise MemorySchemaError(_SCHEMA_ERROR)
     return version
 
@@ -600,7 +613,12 @@ class _SQLiteTraceCursors:
     def __init__(self, kernel: SQLiteKernel, root: Path) -> None:
         self._kernel = kernel
         self._root_path = root
-        self._root = ""
+        self._root: str | None = None
+
+    def _initialized_root(self) -> str:
+        if self._root is None:
+            raise MemoryUnavailable("Initialize the trace cursor store before use.")
+        return self._root
 
     async def initialize(self) -> tuple[str, set[str], TraceCounts]:
         return await self._kernel._write(self._initialize)
@@ -631,7 +649,7 @@ class _SQLiteTraceCursors:
         def run(db: sqlite3.Connection) -> TraceCursor:
             row = db.execute(
                 f"SELECT {_TRACE_FIELDS}, {_TRACE_COUNTS} FROM trace_cursors WHERE root = ? AND session_id = ?",
-                (self._root, session_id),
+                (self._initialized_root(), session_id),
             ).fetchone()
             if row is None:
                 return TraceCursor()
@@ -668,7 +686,7 @@ class _SQLiteTraceCursors:
                     WHERE root = ? AND session_id > ? AND (offset > 0 OR paused = 1)
                     ORDER BY session_id LIMIT ?
                     """,
-                    (self._root, after, limit),
+                    (self._initialized_root(), after, limit),
                 )
             ]
 
@@ -677,7 +695,7 @@ class _SQLiteTraceCursors:
     async def save(self, session_id: str, cursor: TraceCursor) -> None:
         def run(db: sqlite3.Connection) -> None:
             values = (
-                self._root,
+                self._initialized_root(),
                 session_id,
                 cursor.offset,
                 cursor.prefix,
@@ -699,11 +717,7 @@ class _SQLiteTraceCursors:
 
     async def reset(self, session_id: str) -> None:
         def run(db: sqlite3.Connection) -> None:
-            if not self._root:
-                raise MemoryUnavailable(
-                    "Initialize the trace cursor store before resetting a source."
-                )
-            origin = (self._root, session_id)
+            origin = (self._initialized_root(), session_id)
             scope = "source = 'trace' AND history_root = ? AND session_id = ?"
             with _write_transaction(db):
                 for id, summary, content in db.execute(

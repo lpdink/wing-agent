@@ -27,6 +27,8 @@ class TraceCursor:
 
 
 class TraceCursors(Protocol):
+    """A history-root cursor store. Initialize it before reading or changing cursors."""
+
     async def initialize(self) -> tuple[str, set[str], TraceCounts]: ...
 
     async def load(self, session_id: str) -> TraceCursor: ...
