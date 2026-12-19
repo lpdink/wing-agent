@@ -1055,6 +1055,17 @@ class ContextManager:
             raise ToolExecutionHistoryError(
                 "unreadable lifecycle records: " + "; ".join(lifecycle_errors)
             )
+        for event in events:
+            if isinstance(event, ToolExecutionStartedEvent) and (
+                not event.tool_call_id or not event.tool_name
+            ):
+                raise ToolExecutionHistoryError(
+                    "lifecycle start requires non-empty call id and name"
+                )
+            if isinstance(event, ToolExecutionFinishedEvent) and not event.tool_call_id:
+                raise ToolExecutionHistoryError(
+                    "lifecycle finish requires non-empty call id"
+                )
         existing: dict[tuple[str, str], tuple[object, ...]] = {}
         started_ids: set[str] = set()
         for node in self._messages.all_items():

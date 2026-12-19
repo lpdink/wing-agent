@@ -325,6 +325,8 @@ class AgentEventSink:
 
     def tool_execution_started(self, tool_calls: Sequence[ToolCall]) -> None:
         """Durably admit every call before any tool task is scheduled."""
+        if any(not tc.id or not tc.name for tc in tool_calls):
+            raise ValueError("tool lifecycle requires non-empty call id and name")
         self._append_lifecycle_batch(
             [
                 ToolExecutionStartedEvent(
