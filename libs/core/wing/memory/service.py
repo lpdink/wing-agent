@@ -492,28 +492,36 @@ class MemoryService:
         return detail
 
     async def _warnings(self, deadline: float, *, has_trace: bool) -> list[str] | None:
-        if self._index_history:
-            return self.trace_warnings or None
-        warnings = [_TRACE_DISABLED] if has_trace else []
-        if deadline <= asyncio.get_running_loop().time():
-            return [*warnings, _TRACE_STATUS_UNAVAILABLE]
-        try:
-            state = await self._call_kernel(
-                "trace_state", self._kernel.trace_state(), deadline=deadline
-            )
-        except (MemoryUnavailable, TimeoutError):
-            return [*warnings, _TRACE_STATUS_UNAVAILABLE]
+        state = None
+        if asyncio.get_running_loop().time() < deadline:
+            try:
+                state = await self._call_kernel(
+                    "trace_state", self._kernel.trace_state(), deadline=deadline
+                )
+            except (MemoryUnavailable, TimeoutError):
+                pass
         if (
             not isinstance(state, TraceState)
             or type(state.has_trace) is not bool
             or type(state.has_paused_sources) is not bool
         ):
-            return [*warnings, _TRACE_STATUS_UNAVAILABLE]
-        if not has_trace and (state.has_trace or state.has_paused_sources):
-            warnings.append(_TRACE_DISABLED)
-        if state.has_paused_sources:
-            warnings.append(_TRACE_PAUSED)
-        return warnings or None
+            state = None
+
+        warnings = dict.fromkeys(self._trace_warnings if self._index_history else ())
+        if not self._index_history and (
+            has_trace
+            or state is not None
+            and (state.has_trace or state.has_paused_sources)
+        ):
+            warnings[_TRACE_DISABLED] = None
+        if state is None:
+            warnings[_TRACE_STATUS_UNAVAILABLE] = None
+        elif state.has_paused_sources and not any(
+            warning.startswith("轨迹索引已暂停 ") for warning in warnings
+        ):
+            # Keep the indexer's source-specific pause notice when it is already present.
+            warnings[_TRACE_PAUSED] = None
+        return list(warnings) or None
 
     async def write(
         self, *, action: str, **options: Unpack[WriteOptions]
