@@ -173,7 +173,7 @@ read_nonnegative_integer() {
     return
   fi
   value=$(cat "$path")
-  if [[ "$value" =~ ^[0-9]+$ ]] && printf '%s\n' "$value" | cmp -s - "$path"; then
+  if [[ "$value" =~ ^(0|[1-9][0-9]*)$ ]] && printf '%s\n' "$value" | cmp -s - "$path"; then
     echo "$value"
   else
     echo 0

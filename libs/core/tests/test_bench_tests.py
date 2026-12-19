@@ -27,18 +27,21 @@ def _checkout(tmp_path: Path, progress: str) -> Path:
     return checkout
 
 
-def _json_checkout(tmp_path: Path, report: dict[str, object]) -> Path:
+def _report_checkout(tmp_path: Path, payload: str) -> Path:
     checkout = tmp_path / "checkout"
     scripts = checkout / "scripts"
     scripts.mkdir(parents=True)
     collector = scripts / "collect_output.sh"
-    payload = shlex.quote(json.dumps(report, ensure_ascii=False))
     collector.write_text(
-        f"#!/bin/bash\nprintf '%s' {payload} > \"$WING_TEST_REPORT\"\nexit 0\n",
+        f"#!/bin/bash\nprintf '%s' {shlex.quote(payload)} > \"$WING_TEST_REPORT\"\nexit 0\n",
         encoding="utf-8",
     )
     collector.chmod(0o755)
     return checkout
+
+
+def _json_checkout(tmp_path: Path, report: dict[str, object]) -> Path:
+    return _report_checkout(tmp_path, json.dumps(report, ensure_ascii=False))
 
 
 def _run(checkout: Path, *extra: str) -> subprocess.CompletedProcess[str]:
@@ -149,6 +152,59 @@ def test_nonzero_process_without_identified_failure_aborts(
             },
             "缺少字段",
         ),
+        ({"groups": "invalid"}, "groups 必须是列表"),
+        ({"groups": [1]}, "组条目必须是对象"),
+        (
+            {
+                "groups": [
+                    {"label": 1, "code": 0, "ms": 1, "stat": ""},
+                    {"label": "probe", "code": 0, "ms": 1, "stat": ""},
+                    {"label": "rust", "code": 0, "ms": 1, "stat": ""},
+                ]
+            },
+            "组条目字段类型无效",
+        ),
+        (
+            {
+                "groups": [
+                    {"label": "python", "code": True, "ms": 1, "stat": ""},
+                    {"label": "probe", "code": 0, "ms": 1, "stat": ""},
+                    {"label": "rust", "code": 0, "ms": 1, "stat": ""},
+                ]
+            },
+            "组条目字段类型无效",
+        ),
+        (
+            {
+                "groups": [
+                    {"label": "python", "code": 0, "ms": -1, "stat": ""},
+                    {"label": "probe", "code": 0, "ms": 1, "stat": ""},
+                    {"label": "rust", "code": 0, "ms": 1, "stat": ""},
+                ]
+            },
+            "组条目数值无效",
+        ),
+        (
+            {
+                "groups": [
+                    {"label": "python", "code": 300, "ms": 1, "stat": ""},
+                    {"label": "probe", "code": 0, "ms": 1, "stat": ""},
+                    {"label": "rust", "code": 0, "ms": 1, "stat": ""},
+                ]
+            },
+            "组条目数值无效",
+        ),
+        (
+            {
+                "groups": [
+                    {"label": "python", "code": 0, "ms": 1, "stat": ""},
+                    {"label": "probe", "code": 0, "ms": 1, "stat": ""},
+                    {"label": "rust", "code": 0, "ms": 1, "stat": ""},
+                    {"label": "other", "code": 0, "ms": 1, "stat": ""},
+                ]
+            },
+            "多余组",
+        ),
     ],
 )
 def test_invalid_machine_report_aborts(
@@ -161,3 +217,28 @@ def test_invalid_machine_report_aborts(
     assert run.returncode != 0
     assert "机器报告无效" in run.stderr
     assert message in run.stderr
+
+
+def test_invalid_json_report_does_not_use_text_fallback(tmp_path: Path) -> None:
+    checkout = _report_checkout(tmp_path, "{")
+
+    run = _run(checkout, "--allow-red")
+
+    assert run.returncode != 0
+    assert "机器报告不可解析" in run.stderr
+
+
+def test_check_mode_validates_its_group_set(tmp_path: Path) -> None:
+    checkout = _json_checkout(
+        tmp_path,
+        {
+            "groups": [
+                {"label": "python", "code": 0, "ms": 1, "stat": ""},
+                {"label": "rust", "code": 0, "ms": 1, "stat": ""},
+            ]
+        },
+    )
+
+    run = _run(checkout, "--mode", "check")
+
+    assert run.returncode == 0, run.stdout + run.stderr

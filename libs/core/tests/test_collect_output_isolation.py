@@ -92,13 +92,13 @@ test-python check-python:
 \t@exit 1
 
 test-probe:
-\t@run_dir=$$(ls -1dt $${{TMPDIR}}/wing-test-logs-*/*/ | head -1); printf '%b' {quoted} > "$$run_dir/python.code"; printf '%s' bad > "$$run_dir/python.dur"; printf '%s' bad > "$$run_dir/python.ms"
+\t@run_dir=$$(ls -1dt $${{TMPDIR}}/wing-test-logs-*/*/ | head -1); printf '%b' {quoted} > "$$run_dir/python.code"; printf '%s' 00123 > "$$run_dir/python.dur"; printf '%s' 00123 > "$$run_dir/python.ms"
 
 test-rust:
 \t@exit 0
 
 check-rust:
-\t@run_dir=$$(ls -1dt $${{TMPDIR}}/wing-check-logs-*/*/ | head -1); printf '%b' {quoted} > "$$run_dir/python.code"; printf '%s' bad > "$$run_dir/python.dur"; printf '%s' bad > "$$run_dir/python.ms"
+\t@run_dir=$$(ls -1dt $${{TMPDIR}}/wing-check-logs-*/*/ | head -1); printf '%b' {quoted} > "$$run_dir/python.code"; printf '%s' 00123 > "$$run_dir/python.dur"; printf '%s' 00123 > "$$run_dir/python.ms"
 """
 
 

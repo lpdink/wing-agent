@@ -97,9 +97,15 @@ def run_once(tree: Path, mode: str) -> Round:
     )
     wall_ms = int((time.perf_counter() - started) * 1000)
     try:
-        raw = json.loads(report_path.read_text())
-    except (OSError, json.JSONDecodeError):
+        report_text = report_path.read_text()
+    except OSError:
         raw = None
+    else:
+        try:
+            raw = json.loads(report_text)
+        except json.JSONDecodeError as exc:
+            print(proc.stdout, file=sys.stderr)
+            raise SystemExit(f"机器报告不可解析：{exc}（{tree}）") from exc
     finally:
         report_path.unlink(missing_ok=True)
 
