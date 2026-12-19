@@ -13,6 +13,8 @@ from wing_probe import Probe, Session, ToolCall, Turn
 
 
 READ_SPILL_MODEL = "probe/result-spill"
+TRUNCATE_MAX = 100_000
+KEEP_CHARS = 200
 MARKER_RE = re.compile(
     r"\.\.\. \[truncated, original length: (?P<length>\d+) chars, "
     r"(?P<note>[^\]]+)\]"
@@ -36,8 +38,8 @@ def _result(session: Session) -> str:
 @pytest.mark.asyncio
 async def test_read_result_spill_preserves_bytes_and_receipt(probe: Probe) -> None:
     pseudo_marker = "... [truncated, original length: fake chars, fake]"
-    rows = ["测🙂" * 50 for _ in range(1_999)]
-    rows.append("prefix " + pseudo_marker + " " + "测🙂" * 50)
+    rows = ["测🙂" * 350 for _ in range(299)]
+    rows.append("测🙂" * 300 + " " + pseudo_marker)
     payload = "\n".join(rows)
     path = probe.workspace / "long-read.txt"
     path.write_text(payload, encoding="utf-8")
@@ -53,19 +55,24 @@ async def test_read_result_spill_preserves_bytes_and_receipt(probe: Probe) -> No
     http: Any = probe.driver_required.http
     current = await http.request("GET", "/api/settings/get")
     document = current["values"]
-    document["tool_result_truncate"] = {"max_length": 100_000, "keep_chars": 200}
+    document["tool_result_truncate"] = {
+        "max_length": TRUNCATE_MAX,
+        "keep_chars": KEEP_CHARS,
+    }
     receipt = await http.request(
         "POST",
         "/api/settings/set",
         body={"base": current["fingerprint"], "document": document},
     )
     assert receipt["ok"] is True, receipt
+    assert receipt["restart_required"] == [], receipt
     response = await session.chat("read the long file")
 
     assert response.data["subtype"] == "success", response.data
     truncated = _result(session)
     match = MARKER_RE.search(truncated)
     assert match is not None, truncated
+    assert int(match.group("length")) > TRUNCATE_MAX
     assert truncated.count(f"original length: {match.group('length')} chars") == 1, (
         truncated
     )
@@ -82,7 +89,8 @@ async def test_read_result_spill_preserves_bytes_and_receipt(probe: Probe) -> No
     stored = saved_path.read_text(encoding="utf-8")
     header, stored_body = stored.split("\n", 1)
     assert header.startswith("[file: ")
+    assert "[... " not in stored
     assert stored_body == payload
     assert int(match.group("length")) == len(stored)
-    assert truncated.startswith(stored[:200])
-    assert truncated.endswith(stored[-200:])
+    assert truncated.startswith(stored[:KEEP_CHARS])
+    assert truncated.endswith(stored[-KEEP_CHARS:])

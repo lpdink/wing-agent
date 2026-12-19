@@ -15,12 +15,17 @@
 
 from __future__ import annotations
 
+import random
 import stat
 from pathlib import Path
 from typing import IO, cast
 
 from wing.common.logger import RETENTION_DAYS as LOG_RETENTION_DAYS
-from wing.common.truncate import MARKER_PREFIX, already_truncated
+from wing.common.truncate import (
+    MARKER_PREFIX,
+    _ENVELOPE_CHARS,
+    already_truncated,
+)
 from wing.spill import (
     SPILL_CAP_BYTES,
     SPILL_PREFIX,
@@ -53,10 +58,10 @@ def _write(tmp_path: Path, text: str, **kwargs: int) -> SpillWriter:
     return spill
 
 
-def test_already_truncated_scans_marker_positions_without_splitting() -> None:
+def test_already_truncated_matches_line_start_semantics() -> None:
     marker = f"{MARKER_PREFIX}10 chars, saved]"
     keep_chars = 20
-    exact_budget = len(marker) + 2 * keep_chars + 64 + 64
+    exact_budget = len(marker) + 2 * keep_chars + _ENVELOPE_CHARS * 2
 
     assert already_truncated(marker, keep_chars=keep_chars)
     assert already_truncated(marker + "\r\n", keep_chars=keep_chars)
@@ -71,6 +76,38 @@ def test_already_truncated_scans_marker_positions_without_splitting() -> None:
     assert not already_truncated(
         "the text " + MARKER_PREFIX + "10 chars, saved]", keep_chars=keep_chars
     )
+
+
+def _already_truncated_reference(result: str, keep_chars: int) -> bool:
+    lines = [line for line in result.split("\n") if line.startswith(MARKER_PREFIX)]
+    if not lines:
+        return False
+    budget = sum(len(line) + 2 * keep_chars + _ENVELOPE_CHARS for line in lines)
+    return len(result) <= budget + _ENVELOPE_CHARS
+
+
+def test_already_truncated_matches_reference_on_random_inputs() -> None:
+    randomizer = random.Random(103)
+    fragments = (
+        "",
+        "text",
+        "\n",
+        "\r",
+        "\r\n",
+        MARKER_PREFIX,
+        "10 chars, saved]",
+        "prefix",
+    )
+    keep_values = (0, 1, 20, 100, 200)
+
+    for _ in range(4_000):
+        result = "".join(
+            randomizer.choice(fragments) for _ in range(randomizer.randrange(10))
+        )
+        keep_chars = randomizer.choice(keep_values)
+        assert already_truncated(result, keep_chars=keep_chars) == (
+            _already_truncated_reference(result, keep_chars)
+        )
 
 
 def test_spill_writer_stops_at_utf8_boundary_across_chunks(tmp_path: Path) -> None:
