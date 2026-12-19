@@ -116,6 +116,7 @@ pub struct GatewayState {
     snapshots: Mutex<HashMap<String, Value>>,
     states: Mutex<HashMap<String, SessionState>>,
     infos: Mutex<HashMap<String, SessionInfoState>>,
+    agent_failure: AtomicUsize,
     models: Mutex<Value>,
     commands: Mutex<Value>,
 }
@@ -133,6 +134,7 @@ impl GatewayState {
             snapshots: Mutex::new(HashMap::new()),
             states: Mutex::new(HashMap::new()),
             infos: Mutex::new(HashMap::new()),
+            agent_failure: AtomicUsize::new(0),
             models: Mutex::new(json!({"providers": []})),
             commands: Mutex::new(json!({"commands": []})),
         }
@@ -282,6 +284,11 @@ impl FakeGateway {
         );
     }
 
+    /// 让下一次 `/api/session/agent` 请求返回给定状态码，999 表示断开连接。
+    pub fn fail_agent(&self, status: usize) {
+        self.state.agent_failure.store(status, Ordering::SeqCst);
+    }
+
     /// 预置 `/api/session/info`（标题 / 用量）。
     pub fn set_session_info(
         &self,
@@ -428,7 +435,7 @@ async fn ws_loop(ws: WebSocketStream<TcpStream>, state: Arc<GatewayState>) {
 async fn handle_http(
     request: Request<Incoming>,
     state: Arc<GatewayState>,
-) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+) -> Result<Response<Full<Bytes>>, std::io::Error> {
     let method = request.method().to_string();
     let path = request.uri().path().to_string();
     let query = request.uri().query().unwrap_or_default().to_string();
@@ -453,7 +460,19 @@ async fn handle_http(
         body: body.clone(),
     });
 
-    let (status, payload) = route(&method, &path, &query, body.as_ref(), &state);
+    let failure = if path == "/api/session/agent" {
+        state.agent_failure.swap(0, Ordering::SeqCst)
+    } else {
+        0
+    };
+    if failure == 999 {
+        return Err(std::io::Error::other("test disconnect"));
+    }
+    let (status, payload) = if failure > 0 {
+        (failure as u16, json!({"detail": "agent read failure"}))
+    } else {
+        route(&method, &path, &query, body.as_ref(), &state)
+    };
     let response = Response::builder()
         .status(status)
         .header("content-type", "application/json")
@@ -503,6 +522,10 @@ fn route(
         },
         ("GET", "/api/session/info") => match query_param(query, "session_id") {
             Some(session_id) => (200, session_info_frame(state, &session_id)),
+            None => not_found("missing session_id"),
+        },
+        ("GET", "/api/session/agent") => match query_param(query, "session_id") {
+            Some(session_id) => (200, session_get_frame(state, &session_id)["agent"].clone()),
             None => not_found("missing session_id"),
         },
         ("POST", "/api/session/create") => {

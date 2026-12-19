@@ -18,9 +18,8 @@
 //!
 //! # 当前状态的数据源
 //!
-//! `GET /api/session/get` 的 `agent: AgentInfo`——`model_id` / `provider_name` /
-//! `model_display_name` 都在这里（info 端点有 `model_id` + `provider_name`，但 agent 才是本模块一直
-//! 对账的那一份）。
+//! `GET /api/session/agent` 的 `AgentInfo`——它与 `/api/session/get` 中的 `agent` 使用同一份
+//! Python 投影，包含本模块需要的 `model_id` / `provider_name` / `model_display_name`。
 //!
 //! # 中继
 //!
@@ -357,17 +356,16 @@ async fn fetch_catalog(hub: &SessionHub) -> Result<ModelsResponse, Error> {
     })
 }
 
-/// `GET /api/session/get` → 会话当前的模型身份。
+/// `GET /api/session/agent` → 会话当前的模型身份。
 async fn fetch_state(hub: &SessionHub, session_id: &str) -> Result<SessionModel, Error> {
-    let state = hub.http.get_session(session_id).await.map_err(|err| {
-        tracing::warn!(session_id, error = %err, "acp: /api/session/get failed");
-        state_error(session_id, err)
-    })?;
-    let Some(agent) = state.agent else {
-        return Err(
-            Error::internal_error().data(format!("session {session_id} carries no agent info"))
-        );
-    };
+    let agent = hub
+        .http
+        .get_session_agent(session_id)
+        .await
+        .map_err(|err| {
+            tracing::warn!(session_id, error = %err, "acp: /api/session/agent failed");
+            state_error(session_id, err)
+        })?;
     Ok(SessionModel {
         model_id: agent.model_id,
         model: agent.model_name,
