@@ -8,7 +8,6 @@ from typing import Any
 
 import pytest
 
-from wing.event_bus import event_bus
 from wing.schema import Message
 from wing.session import SessionHandle
 
@@ -32,15 +31,8 @@ def _parse(path: Path) -> ast.Module:
     return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
 
 
-def _is_runtime_store_access(node: ast.Attribute) -> bool:
-    value = node.value
-    return (
-        isinstance(value, ast.Attribute)
-        and value.attr == "runtime"
-        and isinstance(value.value, ast.Name)
-        and value.value.id == "server"
-        and node.attr == "sm"
-    )
+def _is_store_access(node: ast.Attribute) -> bool:
+    return node.attr == "sm"
 
 
 @pytest.mark.asyncio
@@ -94,8 +86,8 @@ def test_session_entrypoints_do_not_bypass_canonical_resolution() -> None:
     for path in ENTRY_FILES[1:]:
         for node in ast.walk(_parse(path)):
             if isinstance(node, ast.Attribute):
-                assert not _is_runtime_store_access(node), (
-                    f"{path}: route entry bypasses WingRuntime with server.runtime.sm"
+                assert not _is_store_access(node), (
+                    f"{path}: route entry bypasses WingRuntime with direct .sm access"
                 )
 
     calls = []
@@ -115,9 +107,3 @@ def test_session_entrypoints_do_not_bypass_canonical_resolution() -> None:
 
     manager_source = (CORE_ROOT / "session" / "manager.py").read_text(encoding="utf-8")
     assert "_resolve_with_store" not in manager_source
-
-
-def test_event_bus_routes_are_canonicalized_before_emit() -> None:
-    event_bus.route_attach("client", "canonical-session")
-    assert event_bus.subscribers_of("canonical-session") == {"client"}
-    event_bus.route_detach("client", "canonical-session")

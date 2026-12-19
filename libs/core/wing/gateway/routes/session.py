@@ -325,7 +325,9 @@ async def upload_session_media(
 
     data = await request.body()
     try:
-        media = server.runtime.upload_media(session_id, data, name=name)
+        media = await asyncio.to_thread(
+            server.runtime.upload_media, session_id, data, name=name
+        )
     except LookupError:
         # 预检之后的解析只会在这里再失败于竞态（会话在两步之间消失）——保留映射。
         raise HTTPException(status_code=404, detail="session not found")

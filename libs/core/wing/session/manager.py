@@ -539,13 +539,11 @@ class SessionManager:
 
     # ── resolve ───────────────────────────────
 
-    def resolve_session(
-        self, session_id: str, *, include_archived: bool = False
-    ) -> SessionHandle | None:
-        """把请求 ID解析成一次可传递的会话句柄，不水合也不改变状态。
+    def resolve_session(self, session_id: str) -> SessionHandle | None:
+        """按一次解析取得 canonical handle，不水合也不改变状态。
 
-        解析先检查已加载对象，再按存储注册顺序寻找 live 会话。返回值携带存储真名、
-        位置和已加载对象，调用方不需要重新拿请求 ID猜测这些事实。
+        请求 ID先过格式闸门，非法值不触达任何 store。解析先检查已加载对象，再按
+        store 注册顺序寻找 live 会话，返回值携带存储真名、位置和已加载对象。
         """
         if not is_valid_session_id(session_id):
             return None
@@ -570,8 +568,6 @@ class SessionManager:
                 location="live",
                 loaded=self._sessions.get(canonical),
             )
-        if include_archived:
-            return self.resolve_archived_session(session_id)
         return None
 
     def resolve_archived_session(self, session_id: str) -> SessionHandle | None:

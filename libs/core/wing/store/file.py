@@ -542,11 +542,12 @@ class FileSessionStore(SessionStore):
         self._deferred_index: list[tuple[str, str, ArchivedSession | None]] | None = (
             None
         )
-        # 两把锁，锁序 `_file_lock` → `_archive_lock`。前者 = 会话目录写者互斥：
-        # worker 的 write_file vs loop 的 archive/unarchive（#338 的 live+`.archive` 双存在），仅同进程同实例。
-        # 后者 = 归档区 history 形态互斥（压缩 install / `_heal_dual_form` / 解压+rename）；压缩 tmp 写与校验在锁外。
+        # 目录锁序为 `_archive_index_lock` → `_file_lock` → `_archive_lock`。
+        # `_file_lock` 互斥 live 目录写者与归档移动，`_archive_lock` 保护 history 形态。
+        # `_archive_index_lock` 把目录移动与索引更新串成一次生命周期操作，但不包住 file lock 的重 I/O。
         self._file_lock = threading.Lock()
         self._archive_lock = threading.Lock()
+        self._archive_index_lock = threading.Lock()
         # metadata 解析缓存（见 _load_metadata_at）：`会话目录 → (mtime_ns, size, ino, dict)`。专用锁只护 dict 操作
         # （锁内不做 I/O、不与 _file_lock 嵌套）——list_summaries 跑进 asyncio.to_thread 的 worker，
         # 而 save_metadata 的失效仍在事件循环线程。
@@ -775,6 +776,14 @@ class FileSessionStore(SessionStore):
                 output.write(data)
                 output.flush()
                 os.fsync(output.fileno())
+        except FileNotFoundError as exc:
+            _discard(temp)
+            if (
+                not session_dir.is_dir()
+                or (self._archive_root() / session_dir.name).exists()
+            ):
+                raise SessionDirMissing(f"session not found: {session_id!r}") from exc
+            raise
         except BaseException:
             _discard(temp)
             raise
@@ -1201,24 +1210,24 @@ class FileSessionStore(SessionStore):
         safe_id = validate_session_id(session_id)
         live = self._root / safe_id
         target = self._archive_root() / safe_id
-        with self._file_lock:
-            if self.open_log(safe_id).requires_recovery():
-                record_error("store", "write_uncertain")
-                raise HistoryWriteUncertain(
-                    "history requires tail recovery before archive"
+        with self._archive_index_lock:
+            with self._file_lock:
+                if self.open_log(safe_id).requires_recovery():
+                    record_error("store", "write_uncertain")
+                    raise HistoryWriteUncertain(
+                        "history requires tail recovery before archive"
+                    )
+                if not live.is_dir():
+                    raise FileNotFoundError(f"session dir not found: {live}")
+                if target.exists():
+                    raise RuntimeError(
+                        f"session '{safe_id}' exists in both live and archive dirs"
+                    )
+                entry = self._archive_entry_at(
+                    safe_id, live, archived_at=datetime.now().isoformat()
                 )
-            # 检查、rename 和索引更新在同一生命周期锁内完成，避免恢复读到旧索引。
-            if not live.is_dir():
-                raise FileNotFoundError(f"session dir not found: {live}")
-            if target.exists():
-                raise RuntimeError(
-                    f"session '{safe_id}' exists in both live and archive dirs"
-                )
-            entry = self._archive_entry_at(
-                safe_id, live, archived_at=datetime.now().isoformat()
-            )
-            target.parent.mkdir(parents=True, exist_ok=True)
-            os.rename(live, target)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.rename(live, target)
             self._upsert_archive_index(entry)
 
     def unarchive(self, session_id: str) -> None:
@@ -1231,19 +1240,18 @@ class FileSessionStore(SessionStore):
         safe_id = validate_session_id(session_id)
         source = self._archive_root() / safe_id
         target = self._root / safe_id
-        with self._file_lock, self._archive_lock:
-            # 两把锁一起拿（锁序见 __init__）：_file_lock 挡 write_file / archive
-            # 穿过检查与 rename，_archive_lock 挡压缩在「解压 → rename」窗口里插手。
-            if not source.is_dir():
-                raise FileNotFoundError(f"archived session dir not found: {source}")
-            if target.exists():
-                raise RuntimeError(
-                    f"session '{safe_id}' exists in both live and archive dirs"
-                )
-            self._decompress_history(source)
-            os.rename(source, target)
-            # 压缩的 tmp 写在它那侧锁外：目录被搬走时 tmp 会跟着进 live 区，顺手清掉。
-            _discard(target / FileMessageLog._HISTORY_TMP)
+        with self._archive_index_lock:
+            with self._file_lock, self._archive_lock:
+                if not source.is_dir():
+                    raise FileNotFoundError(f"archived session dir not found: {source}")
+                if target.exists():
+                    raise RuntimeError(
+                        f"session '{safe_id}' exists in both live and archive dirs"
+                    )
+                self._decompress_history(source)
+                os.rename(source, target)
+                # 压缩的 tmp 写在它那侧锁外：目录被搬走时 tmp 会跟着进 live 区，顺手清掉。
+                _discard(target / FileMessageLog._HISTORY_TMP)
             self._remove_from_archive_index(safe_id)
 
     def compress_archived(self, limit: int = ARCHIVE_COMPRESS_LIMIT) -> int:

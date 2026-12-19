@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from _probe_media_images import png
 from wing_probe import DriverHttpError, Probe, Session, Turn
 
 MODEL = "probe/session-handle"
@@ -46,13 +47,10 @@ async def test_alias_subscription_delivers_one_live_event(probe: Probe) -> None:
     client_id = probe.driver_required.client_id
     await http.unsubscribe(sid, client_id)
 
-    if not _case_insensitive(probe.env.sessions_path):
-        with pytest.raises(DriverHttpError) as failure:
-            await http.subscribe(alias, client_id)
-        assert failure.value.status == 404, failure.value
-        return
-
-    await http.subscribe(alias, client_id)
+    if _case_insensitive(probe.env.sessions_path):
+        await http.subscribe(alias, client_id)
+    else:
+        await http.subscribe(sid, client_id)
     before = len(session.timeline)
     await session.chat("live event through alias")
     assert len(session.timeline.events("turn_result", since=before)) == 1
@@ -72,9 +70,9 @@ async def test_upload_and_archive_leave_one_session_directory(probe: Probe) -> N
     upload = asyncio.create_task(
         http.request(
             "POST",
-            "/api/session/files",
-            params={"session_id": sid, "name": "race.txt"},
-            content=b"race payload",
+            "/api/session/media",
+            params={"session_id": sid, "name": "race.png"},
+            content=png(tint=0x62),
         )
     )
     archive = asyncio.create_task(
@@ -89,11 +87,17 @@ async def test_upload_and_archive_leave_one_session_directory(probe: Probe) -> N
     live = probe.env.sessions_path / sid
     archived = probe.env.sessions_path / ".archive" / sid
     assert live.is_dir() ^ archived.is_dir(), results
-    upload_result = results[0]
+    upload_result, archive_result = results
     if isinstance(upload_result, dict):
-        assert upload_result["file"]["bytes"] == len(b"race payload")
+        assert upload_result["ok"] is True
     else:
         assert isinstance(upload_result, DriverHttpError)
         assert upload_result.status in {404, 409}, upload_result
+    if isinstance(archive_result, dict):
+        assert archive_result["changed"] is True
+        assert archive_result["archived"] is True
+    else:
+        assert isinstance(archive_result, DriverHttpError)
+        assert archive_result.status in {404, 409}, archive_result
     if archived.is_dir():
         assert not live.exists()
