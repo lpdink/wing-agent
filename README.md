@@ -100,6 +100,8 @@ wing         # start fresh
 Backend config: `~/.wing/core/config.yaml` — generated on first run from the declaration layer, fully annotated.
 Frontend config: `~/.wing/tui/config.yaml`
 
+Wing memory lets people and agents save decisions and search across sessions. See the [memory guide (中文)](docs/memory.md) for commands, background indexing, and data boundaries.
+
 ### Fleet gateways
 
 At startup, Fleet discovers explicit aliases in `~/.ssh/config` and its included
