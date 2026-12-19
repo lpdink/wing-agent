@@ -65,6 +65,10 @@ class Round:
 
 
 KIND_CHOICES = ("test", "check")
+EXPECTED_GROUPS = {
+    "test": ("python", "probe", "rust"),
+    "check": ("python", "rust"),
+}
 
 
 def load_average() -> tuple[float, float, float]:
@@ -93,21 +97,40 @@ def run_once(tree: Path, mode: str) -> Round:
     )
     wall_ms = int((time.perf_counter() - started) * 1000)
     try:
-        raw = json.loads(report_path.read_text())
-    except (OSError, json.JSONDecodeError):
+        report_text = report_path.read_text()
+    except OSError:
         raw = None
+    else:
+        try:
+            raw = json.loads(report_text)
+        except json.JSONDecodeError as exc:
+            print(proc.stdout, file=sys.stderr)
+            raise SystemExit(f"机器报告不可解析：{exc}（{tree}）") from exc
     finally:
         report_path.unlink(missing_ok=True)
 
     if raw is None:
         # 老 checkout 的 `collect_output.sh` 还不认识 WING_TEST_REPORT（基线侧常常如此）。
-        # 退回解析终端里那几行 `└ <组> 完成，用时 <n>s`：精度只有整秒，但墙钟由这里
-        # 自己测（毫秒），逐组那一列够用来对照。拿不到任何组就说明脚本早退了。
+        # 退回解析终端里的完成 / 失败进展行，失败缺码按 1 记。拿不到任何组就说明脚本早退了。
         groups_s, codes_s = parse_human_output(proc.stdout)
         if not groups_s:
             print(proc.stdout, file=sys.stderr)
+            if proc.returncode != 0:
+                raise SystemExit(
+                    f"collect_output.sh 返回 {proc.returncode}，但文本回退没有识别失败组（{tree}）"
+                )
             raise SystemExit(
                 f"collect_output.sh 没有写出报告、也没有可解析的组耗时（{tree}）"
+            )
+        try:
+            _validate_labels(groups_s, EXPECTED_GROUPS[mode])
+        except ValueError as exc:
+            print(proc.stdout, file=sys.stderr)
+            raise SystemExit(f"文本回退报告无效：{exc}（{tree}）") from exc
+        if proc.returncode != 0 and not any(code != 0 for code in codes_s.values()):
+            print(proc.stdout, file=sys.stderr)
+            raise SystemExit(
+                f"collect_output.sh 返回 {proc.returncode}，但文本回退没有识别失败组（{tree}）"
             )
         return Round(
             wall_ms=wall_ms,
@@ -117,7 +140,16 @@ def run_once(tree: Path, mode: str) -> Round:
             load=load_average(),
         )
 
-    groups, codes, stats = parse_report(raw)
+    try:
+        groups, codes, stats = parse_report(raw, EXPECTED_GROUPS[mode])
+    except (TypeError, ValueError, KeyError) as exc:
+        print(proc.stdout, file=sys.stderr)
+        raise SystemExit(f"机器报告无效：{exc}（{tree}）") from exc
+    if proc.returncode != 0 and not any(code != 0 for code in codes.values()):
+        print(proc.stdout, file=sys.stderr)
+        raise SystemExit(
+            f"collect_output.sh 返回 {proc.returncode}，但报告没有识别失败组（{tree}）"
+        )
     return Round(
         wall_ms=wall_ms,
         groups=groups,
@@ -127,27 +159,59 @@ def run_once(tree: Path, mode: str) -> Round:
     )
 
 
-def parse_report(
-    raw: dict[str, Any],
-) -> tuple[dict[str, int], dict[str, int], dict[str, str]]:
-    """`collect_output.sh` 的报告 → (逐组毫秒, 逐组退出码, 逐组统计行)。
+def _validate_labels(groups: dict[str, int], expected: tuple[str, ...]) -> None:
+    actual = set(groups)
+    wanted = set(expected)
+    missing = sorted(wanted - actual)
+    extra = sorted(actual - wanted)
+    if missing or extra:
+        raise ValueError(f"缺少组 {missing}，多余组 {extra}")
 
-    形状就是 `{"groups": [{label, code, ms, stat}]}`——写方与读方之间只有这一处契约，
-    `--selftest` 用固定样本钉住它（`scripts/test_rust_parallel.py --selftest` 的同一个惯例）。
-    """
+
+def parse_report(
+    raw: dict[str, Any], expected: tuple[str, ...]
+) -> tuple[dict[str, int], dict[str, int], dict[str, str]]:
+    """校验 `collect_output.sh` 报告并返回逐组耗时、退出码和统计行。"""
+    if not isinstance(raw, dict) or not isinstance(raw.get("groups"), list):
+        raise TypeError("groups 必须是列表")
+
     groups: dict[str, int] = {}
     codes: dict[str, int] = {}
     stats: dict[str, str] = {}
     for entry in raw["groups"]:
-        groups[entry["label"]] = int(entry["ms"])
-        codes[entry["label"]] = int(entry["code"])
-        stats[entry["label"]] = entry["stat"]
+        if not isinstance(entry, dict):
+            raise TypeError("组条目必须是对象")
+        if not {"label", "code", "ms", "stat"} <= entry.keys():
+            raise ValueError("组条目缺少字段")
+        label = entry["label"]
+        code = entry["code"]
+        ms = entry["ms"]
+        stat = entry["stat"]
+        if (
+            not isinstance(label, str)
+            or not isinstance(code, int)
+            or isinstance(code, bool)
+            or not isinstance(ms, int)
+            or isinstance(ms, bool)
+            or not isinstance(stat, str)
+        ):
+            raise TypeError("组条目字段类型无效")
+        if label in groups:
+            raise ValueError(f"组重复：{label}")
+        if not 0 <= code <= 255 or ms < 0:
+            raise ValueError(f"组条目数值无效：{label}")
+        groups[label] = ms
+        codes[label] = code
+        stats[label] = stat
+    _validate_labels(groups, expected)
     return groups, codes, stats
 
 
-#: `└ python 完成，用时 16s` / `└ probe  失败（exit=1），用时 33s`——逐组耗时行。
+#: 进展行只接受完成或失败状态，失败原因由 shell 展示，机器只取 exit 数字。
 _HUMAN_PROGRESS = re.compile(
-    r"└\s+(?P<label>\S+)\s+(?P<failed>失败（exit=(?P<code>\d+)）)?.*?用时\s+(?P<secs>\d+)s"
+    r"^\s*└\s+(?P<label>\S+)\s+"
+    r"(?:(?P<passed>完成)|失败（(?P<failure>[^）]*)）)，用时\s+(?P<secs>\d+)s",
+    re.MULTILINE,
 )
 
 
@@ -158,7 +222,13 @@ def parse_human_output(output: str) -> tuple[dict[str, int], dict[str, int]]:
     for match in _HUMAN_PROGRESS.finditer(output):
         label = match.group("label")
         groups[label] = int(match.group("secs")) * 1000
-        codes[label] = int(match.group("code") or 0)
+        if match.group("passed"):
+            codes[label] = 0
+            continue
+        failure = match.group("failure") or ""
+        exit_match = re.fullmatch(r"exit=(\d+)", failure)
+        code = int(exit_match.group(1)) if exit_match else 1
+        codes[label] = code if 1 <= code <= 255 else 1
     return groups, codes
 
 
@@ -239,7 +309,7 @@ def selftest() -> int:
             {"label": "probe", "code": 1, "ms": 17000, "stat": "1 failed"},
         ]
     }
-    groups, codes, stats = parse_report(raw)
+    groups, codes, stats = parse_report(raw, ("python", "probe"))
     check("report groups", groups, {"python": 4800, "probe": 17000})
     check("report codes", codes, {"python": 0, "probe": 1})
     check("report stats", stats["probe"], "1 failed")
@@ -247,12 +317,17 @@ def selftest() -> int:
     human = (
         "▶ python make test-python（日志：/tmp/x.log）\n"
         "  └ python 完成，用时 5s\n"
-        "  └ probe  失败（exit=1），用时 17s\n"
+        "  └ probe  失败（exit=7），用时 17s\n"
+        "  └ rust   失败（本轮未写出 .code），用时 0s\n"
+        "  └ check  失败（本轮 .code 无效），用时 0s\n"
     )
     check(
         "human output",
         parse_human_output(human),
-        ({"python": 5000, "probe": 17000}, {"python": 0, "probe": 1}),
+        (
+            {"python": 5000, "probe": 17000, "rust": 0, "check": 0},
+            {"python": 0, "probe": 7, "rust": 1, "check": 1},
+        ),
     )
     check("human output (走神文本)", parse_human_output("no progress lines"), ({}, {}))
 

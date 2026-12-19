@@ -166,28 +166,50 @@ if [ "$SERIAL" != "1" ]; then
 fi
 WALL=$((SECONDS - START))
 
+read_nonnegative_integer() {
+  local path="$1" maximum="$2" value
+  if [ ! -f "$path" ]; then
+    echo 0
+    return
+  fi
+  value=$(cat "$path")
+  if [[ "$value" =~ ^(0|[1-9][0-9]*)$ ]] && [ "${#value}" -le "${#maximum}" ] && \
+    { [ "${#value}" -lt "${#maximum}" ] || [[ "$value" < "$maximum" || "$value" = "$maximum" ]]; } && \
+    printf '%s\n' "$value" | cmp -s - "$path"; then
+    echo "$value"
+  else
+    echo 0
+  fi
+}
+
 CODES=()
 DURS=()
-NOCODES=()
+CODE_REASONS=()
 for i in "${!LABELS[@]}"; do
   label="${LABELS[$i]}"
-  if [ -f "$LOG_DIR/${label}.code" ]; then
-    code=$(cat "$LOG_DIR/${label}.code")
-    nocode=0
-  else
+  code_path="$LOG_DIR/${label}.code"
+  if [ ! -f "$code_path" ]; then
     # 本轮没写出 .code：极端并发下被别的轮次清掉，或本轮没跑完（被超时杀掉）。
     # 按失败记（fail-closed）：宁可假红，不能假绿。与「跑完但失败」区分开报。
     code=1
-    nocode=1
+    reason="本轮未写出 .code"
+  else
+    code=$(cat "$code_path")
+    reason=""
+    if ! [[ "$code" =~ ^(0|[1-9][0-9]{0,2})$ ]] || [ "$code" -gt 255 ] || \
+      ! printf '%s\n' "$code" | cmp -s - "$code_path"; then
+      code=1
+      reason="本轮 .code 无效"
+    fi
   fi
-  dur=$(cat "$LOG_DIR/${label}.dur" 2>/dev/null || echo 0)
+  dur=$(read_nonnegative_integer "$LOG_DIR/${label}.dur" 86400)
   CODES+=("$code")
   DURS+=("$dur")
-  NOCODES+=("$nocode")
-  if [ "$code" -eq 0 ]; then
+  CODE_REASONS+=("$reason")
+  if [ -z "$reason" ] && [ "$code" -eq 0 ]; then
     printf '  └ %-6s 完成，用时 %ss\n' "$label" "$dur"
-  elif [ "$nocode" = "1" ]; then
-    printf '  └ %-6s 失败（本轮未写出 .code），用时 %ss\n' "$label" "$dur"
+  elif [ -n "$reason" ]; then
+    printf '  └ %-6s 失败（%s），用时 %ss\n' "$label" "$reason" "$dur"
   else
     printf '  └ %-6s 失败（exit=%s），用时 %ss\n' "$label" "$code" "$dur"
   fi
@@ -239,8 +261,8 @@ for i in "${!LABELS[@]}"; do
   [ "${CODES[$i]}" -eq 0 ] && continue
   log="$LOG_DIR/${label}.log"
   echo ""
-  if [ "${NOCODES[$i]}" = "1" ]; then
-    echo "───── ${label} 失败详情（本轮未写出 .code，按失败记）完整日志：$log ─────"
+  if [ -n "${CODE_REASONS[$i]}" ]; then
+    echo "───── ${label} 失败详情（${CODE_REASONS[$i]}，按失败记）完整日志：$log ─────"
   else
     echo "───── ${label} 失败详情（exit=${CODES[$i]}）完整日志：$log ─────"
   fi
@@ -277,12 +299,12 @@ fi
 for i in "${!LABELS[@]}"; do
   label="${LABELS[$i]}"
   stat=$(stats_of "$LOG_DIR/${label}.log")
-  if [ "${CODES[$i]}" -eq 0 ]; then
+  if [ -z "${CODE_REASONS[$i]}" ] && [ "${CODES[$i]}" -eq 0 ]; then
     icon="✅"
     note=""
-  elif [ "${NOCODES[$i]}" = "1" ]; then
+  elif [ -n "${CODE_REASONS[$i]}" ]; then
     icon="❌"
-    note="  ← 本轮未写出 .code：可能被并发运行清掉 / 本轮没跑完"
+    note="  ← ${CODE_REASONS[$i]}：可能被并发运行清掉 / 本轮没跑完"
   else
     icon="❌"
     note="  ← 详情见上方"
@@ -300,7 +322,7 @@ write_report() {
     printf '{\n  "groups": [\n'
     for i in "${!LABELS[@]}"; do
       label="${LABELS[$i]}"
-      ms=$(cat "$LOG_DIR/${label}.ms" 2>/dev/null || echo 0)
+      ms=$(read_nonnegative_integer "$LOG_DIR/${label}.ms" 86400000)
       stat=$(stats_of "$LOG_DIR/${label}.log" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
       printf '    {"label": "%s", "code": %s, "ms": %s, "stat": "%s"}%s\n' \
         "$label" "${CODES[$i]}" "$ms" "$stat" \

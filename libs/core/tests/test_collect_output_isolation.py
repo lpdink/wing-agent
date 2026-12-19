@@ -25,8 +25,10 @@ worktree 的那一半；**同一个 checkout 内**的两轮曾经共用同一批
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -46,13 +48,16 @@ WAIT_FOR ?=
 test:
 \t@bash scripts/collect_output.sh test
 
-test-python:
+check:
+\t@bash scripts/collect_output.sh check
+
+test-python check-python:
 \t@sleep $(PY_SLEEP); exit $(PY_CODE)
 
 test-probe:
 \t@while [ -n "$(WAIT_FOR)" ] && [ ! -f "$(WAIT_FOR)" ]; do sleep 0.05; done; exit 0
 
-test-rust:
+test-rust check-rust:
 \t@sleep 0.05; exit 0
 """
 
@@ -70,6 +75,30 @@ test-probe:
 
 test-rust:
 \t@sleep 0.05; exit 0
+"""
+
+
+def makefile_overwriting_code(content: str) -> str:
+    """串行的后续组改写前一组的 `.code`，稳定复现写入后的损坏。"""
+    quoted = shlex.quote(content)
+    return f"""\\
+test:
+\t@bash scripts/collect_output.sh test
+
+check:
+\t@bash scripts/collect_output.sh check
+
+test-python check-python:
+\t@exit 1
+
+test-probe:
+\t@run_dir=$$(ls -1dt $${{TMPDIR}}/wing-test-logs-*/*/ | head -1); printf '%b' {quoted} > "$$run_dir/python.code"; printf '%s' 00123 > "$$run_dir/python.dur"; printf '%s' 00123 > "$$run_dir/python.ms"
+
+test-rust:
+\t@exit 0
+
+check-rust:
+\t@run_dir=$$(ls -1dt $${{TMPDIR}}/wing-check-logs-*/*/ | head -1); printf '%b' {quoted} > "$$run_dir/python.code"; printf '%s' 00123 > "$$run_dir/python.dur"; printf '%s' 00123 > "$$run_dir/python.ms"
 """
 
 
@@ -97,10 +126,14 @@ def _env(tmp_path: Path, tmp_base: Path, **extra: str) -> dict[str, str]:
 
 
 def _run_round(
-    checkout: Path, tmp_path: Path, tmp_base: Path, **extra: str
+    checkout: Path,
+    tmp_path: Path,
+    tmp_base: Path,
+    mode: str = "test",
+    **extra: str,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["make", "test"],
+        ["make", mode],
         cwd=checkout,
         capture_output=True,
         text=True,
@@ -189,6 +222,82 @@ def test_concurrent_runs_do_not_share_exit_codes(tmp_path: Path) -> None:
     # 两轮的退出码各归各的：A 的 python 组失败（make 的退出码是 2），B 的是 0。
     assert (a_dir / "python.code").read_text().strip() != "0"
     assert (b_dir / "python.code").read_text().strip() == "0"
+
+
+@pytest.mark.parametrize("mode", ["test", "check"])
+def test_parallel_failure_is_reported_for_each_make_entrypoint(
+    tmp_path: Path, mode: str
+) -> None:
+    checkout = _checkout(tmp_path)
+    tmp_base = tmp_path / "tmp"
+    tmp_base.mkdir()
+
+    run = _run_round(checkout, tmp_path, tmp_base, mode=mode, PY_CODE="1")
+
+    assert run.returncode != 0
+    assert f"❌ make {mode} 失败" in run.stdout
+    assert "未通过（python" in run.stdout
+    assert "✅ make " + mode + " 全部通过" not in run.stdout
+
+
+@pytest.mark.parametrize(
+    ("content", "expected_reason"),
+    [
+        ("", "本轮 .code 无效"),
+        ("oops", "本轮 .code 无效"),
+        (r"0\n2\n", "本轮 .code 无效"),
+        (r"256\n", "本轮 .code 无效"),
+        (r"00\n", "本轮 .code 无效"),
+    ],
+)
+def test_invalid_code_file_fails_closed_and_report_is_parseable(
+    tmp_path: Path, content: str, expected_reason: str
+) -> None:
+    checkout = _checkout(tmp_path, makefile=makefile_overwriting_code(content))
+    tmp_base = tmp_path / "tmp"
+    tmp_base.mkdir()
+    report = tmp_path / "report.json"
+
+    run = _run_round(
+        checkout,
+        tmp_path,
+        tmp_base,
+        WING_TEST_SERIAL="1",
+        WING_TEST_REPORT=str(report),
+    )
+
+    assert run.returncode != 0
+    assert "✅ make test 全部通过" not in run.stdout
+    assert expected_reason in run.stdout
+    assert "integer expression expected" not in run.stdout
+    data = json.loads(report.read_text(encoding="utf-8"))
+    python_entry = next(entry for entry in data["groups"] if entry["label"] == "python")
+    assert python_entry["code"] == 1
+    assert python_entry["ms"] == 0
+
+
+@pytest.mark.parametrize(("content", "expected_code"), [(r"7\n", 7), (r"255\n", 255)])
+def test_valid_nonzero_code_is_preserved(
+    tmp_path: Path, content: str, expected_code: int
+) -> None:
+    checkout = _checkout(tmp_path, makefile=makefile_overwriting_code(content))
+    tmp_base = tmp_path / "tmp"
+    tmp_base.mkdir()
+    report = tmp_path / "report.json"
+
+    run = _run_round(
+        checkout,
+        tmp_path,
+        tmp_base,
+        WING_TEST_SERIAL="1",
+        WING_TEST_REPORT=str(report),
+    )
+
+    assert run.returncode != 0
+    assert f"失败（exit={expected_code}）" in run.stdout
+    data = json.loads(report.read_text(encoding="utf-8"))
+    codes = {entry["label"]: entry["code"] for entry in data["groups"]}
+    assert codes["python"] == expected_code
 
 
 def test_retention_prunes_finished_runs_but_spares_the_running_one(
