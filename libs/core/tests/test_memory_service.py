@@ -472,8 +472,13 @@ async def test_trace_collection_state_and_warning_scope(kernel):
     kernel.get.side_effect = {DREAM.id: DREAM, TRACE.id: TRACE}.get
     enabled = MemoryService(kernel, index_history=True)
     assert (await enabled.browse()).warnings == ["轨迹索引尚未追平"]
+    kernel.trace_state.assert_awaited_once()
+    kernel.trace_state.reset_mock()
     assert (await enabled.get(DREAM.id)).warnings is None
     assert (await enabled.browse(sources=["explicit", "dream"])).warnings is None
+    assert (await enabled.browse(text="recovery", sources=["dream"])).warnings is None
+    kernel.trace_state.assert_not_awaited()
+    kernel.trace_state.return_value = TraceState(True, True)
     published = ["轨迹索引暂时不可用"]
     enabled.trace_warnings = published
     published.clear()
@@ -482,15 +487,16 @@ async def test_trace_collection_state_and_warning_scope(kernel):
         **TRACE.receipt().model_dump(exclude_none=True),
         "content": TRACE.content,
         "segment": 1,
-        "warnings": ["轨迹索引暂时不可用"],
+        "warnings": ["轨迹索引暂时不可用", memory_module._TRACE_PAUSED],
     }
     enabled.trace_warnings.clear()
     assert (await enabled.browse(sources=["trace"])).warnings == snapshot.warnings
     enabled.trace_warnings = []
+    kernel.trace_state.return_value = TraceState(True, False)
     assert (await enabled.get(TRACE.id)).warnings is None
-    kernel.trace_state.assert_not_awaited()
 
     disabled = MemoryService(kernel)
+    kernel.trace_state.return_value = TraceState(False, False)
     assert (await disabled.browse()).warnings is None
     kernel.trace_state.return_value = TraceState(True, False)
     warnings = (await disabled.get(TRACE.id)).warnings
@@ -510,12 +516,38 @@ async def test_trace_collection_state_and_warning_scope(kernel):
         await disabled.get(400)
 
 
+@pytest.mark.parametrize("options", [{}, {"text": "recovery", "sources": ["trace"]}])
+@pytest.mark.asyncio
+async def test_paused_trace_warning_survives_changing_history_roots(kernel, options):
+    kernel.trace_state.return_value = TraceState(
+        has_trace=True, has_paused_sources=True
+    )
+    root_a = MemoryService(kernel, index_history=True)
+    source_warning = (
+        "轨迹索引已暂停 1 个历史来源（root-a-session），请恢复原日志前缀或重建轨迹索引"
+    )
+    root_a.trace_warnings = [source_warning]
+    page = await root_a.browse(**options)
+    assert page.items == []
+    assert page.warnings == [source_warning]
+
+    root_b = MemoryService(kernel, index_history=True)
+    root_b.trace_warnings = []
+    page = await root_b.browse(**options)
+    assert page.items == []
+    assert page.warnings == [memory_module._TRACE_PAUSED]
+    assert kernel.trace_state.await_count == 2
+
+
+@pytest.mark.parametrize("index_history", [True, False])
 @pytest.mark.parametrize(
     "diagnostic",
     [MemorySchemaError("private"), TimeoutError(), "false"],
 )
 @pytest.mark.asyncio
-async def test_trace_diagnostic_failure_preserves_results_and_warns(kernel, diagnostic):
+async def test_trace_diagnostic_failure_preserves_results_and_warns(
+    kernel, diagnostic, index_history
+):
     kernel.browse.return_value = ([HIT], False)
     kernel.get.return_value = TRACE
     if isinstance(diagnostic, Exception):
@@ -523,25 +555,31 @@ async def test_trace_diagnostic_failure_preserves_results_and_warns(kernel, diag
     else:
         invalid_flags: Any = (diagnostic, diagnostic)
         kernel.trace_state.return_value = TraceState(*invalid_flags)
-    service = MemoryService(kernel)
+    service = MemoryService(kernel, index_history=index_history)
+    published = service.trace_warnings
     page = await service.browse()
     assert page.items == [HIT]
-    assert page.warnings == ["轨迹索引状态暂不可用。"]
+    assert page.warnings == [*published, "轨迹索引状态暂不可用。"]
     detail = await service.get(TRACE.id)
     assert detail.content == TRACE.content
-    assert detail.warnings and "已关闭" in detail.warnings[0]
-    assert detail.warnings[1:] == page.warnings
+    if index_history:
+        assert detail.warnings == page.warnings
+    else:
+        assert detail.warnings and "已关闭" in detail.warnings[0]
+        assert detail.warnings[1:] == page.warnings
 
 
+@pytest.mark.parametrize("index_history", [True, False])
 @pytest.mark.asyncio
 async def test_trace_diagnostic_skips_when_read_budget_is_exhausted(
-    kernel, monkeypatch
+    kernel, monkeypatch, index_history
 ):
     monkeypatch.setattr(memory_module, "_READ_TIMEOUT", 0)
     kernel.browse.return_value = ([HIT], False)
-    page = await MemoryService(kernel).browse()
+    service = MemoryService(kernel, index_history=index_history)
+    page = await service.browse()
     assert page.items == [HIT]
-    assert page.warnings == ["轨迹索引状态暂不可用。"]
+    assert page.warnings == [*service.trace_warnings, "轨迹索引状态暂不可用。"]
     kernel.trace_state.assert_not_awaited()
 
 
