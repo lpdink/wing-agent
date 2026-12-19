@@ -175,7 +175,7 @@ def _sessions_live() -> Iterable[tuple[tuple[str, ...], int]] | None:
     if server is None or server.in_setup_mode:
         return None
     counts = {"idle": 0, "working": 0, "waiting": 0}
-    for session in server.runtime.sm.iter_sessions():
+    for session in server.runtime.iter_sessions():
         status = session.status
         if status in counts:
             counts[status] += 1
@@ -188,7 +188,7 @@ def _asks_open() -> int | None:
         return None
     return sum(
         len(session.agent.pending_ask_ids())
-        for session in server.runtime.sm.iter_sessions()
+        for session in server.runtime.iter_sessions()
     )
 
 

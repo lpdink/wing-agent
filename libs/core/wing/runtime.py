@@ -79,6 +79,7 @@ from wing.schema import MediaRef, MessageSender
 from wing.session import (
     Session,
     SessionArchiver,
+    SessionHandle,
     SessionManager,
     SessionReaper,
     TagMutation,
@@ -444,12 +445,12 @@ class WingRuntime:
         """
         return self.sm.resume_session(session_id, agent_override=agent_override)
 
-    def ensure_loaded(self, session_id: str) -> Session:
-        """取会话；不在内存（被逐出 / 未加载）时从磁盘水合。
+    def resolve_session(self, session_id: str) -> SessionHandle | None:
+        """解析会话身份与生命周期位置，不水合。"""
+        return self.sm.resolve_session(session_id)
 
-        Raises:
-            LookupError: 内存与磁盘都没有该会话
-        """
+    def ensure_loaded(self, session_id: str | SessionHandle) -> Session:
+        """按解析句柄水合会话，字符串入口保留给现有调用方。"""
         return self.sm.ensure_loaded(session_id)
 
     def fork_session(
@@ -493,7 +494,7 @@ class WingRuntime:
 
         上传端点的收包前预检：``request.body()`` 没有大小上限，幽灵会话不该先把
         整个 body 吞进内存再吃 404。判据与 :meth:`upload_media` 完全一致（同一个
-        ``_resolve_with_store``）。
+        ``resolve_session``）。
         """
         return self.sm.session_exists(session_id)
 
@@ -723,15 +724,21 @@ class WingRuntime:
                 会话之前就拒掉——坏请求不该把会话换进内存）
             LookupError: session 不存在
         """
-        # 先验白名单再水合：非法 kinds 是 400 的输入问题，不该顺带触发一次加载。
+        # 先验白名单再解析：非法 kinds 是 400 的输入问题，不该顺带触发一次加载。
         route_kinds = normalize_event_kinds(kinds)
-        session = self.sm.ensure_loaded(session_id)
-        event_bus.route_attach(client_id, session_id, kinds=route_kinds)
+        handle = self.sm.resolve_session(session_id)
+        if handle is None:
+            raise self.sm.missing_session_error(session_id)
+        session = self.sm.ensure_loaded(handle)
+        event_bus.route_attach(client_id, handle.canonical_id, kinds=route_kinds)
         self._push_sync(client_id, session, replay=replay)
 
     def unsubscribe(self, client_id: str, session_id: str) -> None:
-        """取消订阅 session 事件。"""
-        event_bus.route_detach(client_id, session_id)
+        """按 canonical ID 取消订阅，未知 ID 保持原有幂等 no-op。"""
+        handle = self.sm.resolve_session(session_id)
+        event_bus.route_detach(
+            client_id, handle.canonical_id if handle is not None else session_id
+        )
 
     # ============================================================
     # 查询
@@ -765,9 +772,14 @@ class WingRuntime:
     def read_list_session(self, session_id: str) -> SessionInfo | None:
         return self.sm.read_list_session(session_id)
 
+    def read_session_workspace(self, session_id: str) -> str | None:
+        """读取会话 workspace 元数据，不水合会话。"""
+        return self.sm.read_session_workspace(session_id)
+
     def get_session_state(self, session_id: str) -> dict | None:
         """获取 session 完整状态。返回 dict 或 None。"""
-        session = self.sm.get_session(session_id)
+        handle = self.sm.resolve_session(session_id)
+        session = handle.loaded if handle is not None else None
         if session is None:
             return None
 
@@ -782,8 +794,13 @@ class WingRuntime:
         }
 
     def get_session(self, session_id: str) -> Session | None:
-        """获取 session 实例。"""
-        return self.sm.get_session(session_id)
+        """按 canonical ID 获取已加载的 session 实例。"""
+        handle = self.sm.resolve_session(session_id)
+        return handle.loaded if handle is not None else None
+
+    def iter_sessions(self) -> list[Session]:
+        """返回已加载会话快照。"""
+        return self.sm.iter_sessions()
 
     # ============================================================
     # Session 操作（协调：委托给 Session/CM，自己只管事件）
@@ -1183,7 +1200,8 @@ class WingRuntime:
     def _require_session(self, session_id: str) -> Session:
         """获取 session（必须在内存）；不在内存则 raise——归档区命中时是
         SessionArchivedError（可行动提示），否则 LookupError。"""
-        session = self.sm.get_session(session_id)
+        handle = self.sm.resolve_session(session_id)
+        session = handle.loaded if handle is not None else None
         if session is None:
             raise self.sm.missing_session_error(session_id)
         return session

@@ -217,6 +217,37 @@ class TestSubscription:
         )
 
     @pytest.mark.asyncio
+    async def test_alias_subscribe_and_unsubscribe_use_canonical_route(
+        self, runtime: Any, monkeypatch: pytest.MonkeyPatch
+    ):
+        """存储别名只产生一条 canonical 路由，退订也能命中它。"""
+        session = runtime.create_session()
+        sid = session.session_id
+        store = runtime.sm._stores["file"]
+        resolve_stored_id = store.resolve_stored_id
+
+        def resolve_alias(session_id: str) -> str | None:
+            return (
+                sid if session_id == "session-alias" else resolve_stored_id(session_id)
+            )
+
+        monkeypatch.setattr(store, "resolve_stored_id", resolve_alias)
+        received: list = []
+        event_bus.subscribe(received.append)
+
+        runtime.subscribe("client-1", "session-alias", replay=False)
+        assert event_bus.routing_table == {"client-1": {sid}}
+        received.clear()
+
+        event_bus.emit(
+            TurnResultEvent(session_id=sid, target=EventTarget(scope="session"))
+        )
+        assert received[-1].target.client_ids == ["client-1"]
+
+        runtime.unsubscribe("client-1", "session-alias")
+        assert event_bus.subscribers_of(sid) == set()
+
+    @pytest.mark.asyncio
     async def test_create_session_no_routing(self, runtime: Any):
         """create_session 不涉及路由。"""
         runtime.create_session()
