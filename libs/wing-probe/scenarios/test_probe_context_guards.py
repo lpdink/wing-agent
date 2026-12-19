@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _compact_metrics import assert_compaction_delta
 from _metrics_helpers import scrape_metrics
 
 from wing_probe import (
@@ -259,6 +260,7 @@ async def test_compaction_failing_at_the_provider_is_counted_and_keeps_the_chain
     assert first.data["subtype"] == "success", first.data
 
     before_uuids = [record["uuid"] for record in probe.history(session).active_chain()]
+    metrics_before = await scrape_metrics(http)
     with pytest.raises(DriverHttpError) as failure:
         await session.compact()
     assert failure.value.call.status == 500, failure.value.call.render()
@@ -270,6 +272,14 @@ async def test_compaction_failing_at_the_provider_is_counted_and_keeps_the_chain
         probe, "wing_compactions_total", mode="manual", outcome="failed"
     )
     assert failed == 1, failed
+    assert_compaction_delta(
+        metrics_before,
+        await scrape_metrics(http),
+        mode="manual",
+        started=1,
+        generation="provider_error",
+        disposition="failed",
+    )
 
     after = probe.history(session)
     assert [record["uuid"] for record in after.active_chain()] == before_uuids

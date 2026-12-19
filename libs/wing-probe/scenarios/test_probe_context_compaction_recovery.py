@@ -23,6 +23,11 @@ import json
 import time
 
 import pytest
+from _compact_metrics import (
+    assert_compaction_delta,
+    compaction_metrics,
+    register_compaction_script,
+)
 
 from wing_probe import (
     DriverHttpError,
@@ -127,18 +132,6 @@ async def _scrape(probe: Probe) -> MetricsText:
     return parse(body.decode("utf-8"))
 
 
-async def _metric_or_zero(probe: Probe, name: str, **labels: str) -> float:
-    """单次读计数；序列还没出现在暴露面上（KeyError）按 0 算。
-
-    只服务「某个计数**不该**出现」的断言：调用点在收口之后，那之后没有新的写入路径，
-    因此不需要观察窗（不带被测语义的固定延迟一律砍掉）。
-    """
-    try:
-        return (await _scrape(probe)).value(name, **labels)
-    except KeyError:
-        return 0.0
-
-
 def _chain_uuid_sequence(probe: Probe, session: Session) -> list[str]:
     """活跃链的 uuid 序列（"链零变更"的指纹）。"""
     return [record["uuid"] for record in probe.history(session).active_chain()]
@@ -192,6 +185,7 @@ async def test_failed_background_compact_leaves_no_pending_and_retries(
     second = await session.chat("beta")
     assert second.data["subtype"] == "success", second.data
 
+    metrics_before = await compaction_metrics(probe)
     third = await session.chat("gamma")
     assert third.data["subtype"] == "success", third.data
     before_trigger = probe.history(session)
@@ -203,6 +197,16 @@ async def test_failed_background_compact_leaves_no_pending_and_retries(
         probe, "wing_compactions_total", mode="auto", outcome="failed"
     )
     assert failed == 1, failed
+    metrics_failed = await compaction_metrics(probe)
+    assert_compaction_delta(
+        metrics_before,
+        metrics_failed,
+        mode="auto",
+        started=1,
+        generation="missing_tags",
+        output_format="missing_tags",
+        disposition="failed",
+    )
 
     # ② 失败不落待生效状态：aux 无 pending，活跃链零变更。
     assert probe.history(session).aux("pending_compact") is None
@@ -217,6 +221,15 @@ async def test_failed_background_compact_leaves_no_pending_and_retries(
     pending = await wait_pending(probe, session)
     assert pending["compact_content"].startswith(COMPACT_PREFIX), pending
     await _wait_non_stream_requests(probe, FAILURE_MODEL, count=2)
+    metrics_pending = await compaction_metrics(probe)
+    assert_compaction_delta(
+        metrics_failed,
+        metrics_pending,
+        mode="auto",
+        started=1,
+        generation="generated",
+        output_format="valid",
+    )
 
     # ④ 换入：红线过渡断言（压缩节点取代被摘要区间、tail 重链接、aux 清空）。
     before_apply = probe.history(session)
@@ -236,6 +249,12 @@ async def test_failed_background_compact_leaves_no_pending_and_retries(
         probe, "wing_compactions_total", mode="auto", outcome="applied"
     )
     assert applied == 1, applied
+    assert_compaction_delta(
+        metrics_pending,
+        await compaction_metrics(probe),
+        mode="auto",
+        disposition="applied",
+    )
     session.watch.assert_never("error")
 
 
@@ -248,27 +267,27 @@ async def test_failed_background_compact_leaves_no_pending_and_retries(
 @pytest.mark.asyncio
 async def test_manual_compact_discards_a_running_background_compact(
     probe: Probe,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """手动压缩抢占在飞的后台压缩：后台 task 被取消、结果永不换入。
 
-    WHEN 第 3 轮触发的后台压缩还挂在 Provider 上（首帧延迟 1s）时下发手动压缩
+    WHEN 第 3 轮触发的后台压缩还挂在 Provider 上（首帧延迟）时下发手动压缩
     THEN ① 尚未产出摘要的后台任务被取消；② 手动压缩自己成功
     （`mode="manual", outcome="applied"`），链上出现它写入的压缩节点；③ 之后再跑
     一轮：后台压缩的摘要**没有**换入（aux 始终为空），请求前缀就是手动压缩的节点。
     """
-    slow_summary = Turn.of(text=SUMMARY_TURN_TEXT, usage=_usage(1500), first_delay=1.0)
-    probe.register(
+    register_compaction_script(
+        probe,
+        monkeypatch,
         PREEMPT_MODEL,
-        Turn.of(text="reply one", usage=_usage(300)),
-        Turn.of(text="reply two", usage=_usage(900)),
-        # ③ 主调用（与后台压缩并发）：正文无害。
-        Turn.of(text="reply three", usage=_usage(1200)),
-        # ④ 后台压缩：慢响应（压缩在飞窗口 = 1s）。
-        slow_summary,
-        # ⑤ 手动压缩的响应（快）。
+        [
+            Turn.of(text="reply one", usage=_usage(300)),
+            Turn.of(text="reply two", usage=_usage(900)),
+            Turn.of(text="reply three", usage=_usage(1200)),
+            Turn.of(text="reply after manual", usage=_usage(1500)),
+        ],
+        Turn.of(text=SUMMARY_TURN_TEXT, usage=_usage(1500), first_delay=10.0),
         Turn.of(text=SUMMARY_TURN_TEXT, usage=_usage(1200)),
-        # ⑥ 抢占之后的一轮。
-        Turn.of(text="reply after manual", usage=_usage(1500)),
     )
     session = await probe.session(model=PREEMPT_MODEL)
 
@@ -276,6 +295,7 @@ async def test_manual_compact_discards_a_running_background_compact(
     assert first.data["subtype"] == "success", first.data
     second = await session.chat("beta")
     assert second.data["subtype"] == "success", second.data
+    metrics_before = await compaction_metrics(probe)
     third = await session.chat("gamma")
     assert third.data["subtype"] == "success", third.data
 
@@ -289,19 +309,24 @@ async def test_manual_compact_discards_a_running_background_compact(
     assert receipt["original_tokens"] > 0, receipt
     assert receipt["compressed_tokens"] > 0, receipt
 
-    # ① 手动压缩记 applied；后台那一轮不该留下任何压缩计数（它被取消了）。被取消的
-    #    task 收口后不会再补记，所以单次读即可——这里不需要观察窗。
-    manual_applied = await _metric(
-        probe, "wing_compactions_total", mode="manual", outcome="applied"
+    metrics_after = await compaction_metrics(probe)
+    assert_compaction_delta(
+        metrics_before,
+        metrics_after,
+        mode="manual",
+        started=1,
+        generation="generated",
+        output_format="valid",
+        disposition="applied",
     )
-    assert manual_applied == 1, manual_applied
-    for outcome in ("applied", "discarded", "failed"):
-        assert (
-            await _metric_or_zero(
-                probe, "wing_compactions_total", mode="auto", outcome=outcome
-            )
-            == 0
-        ), f"取消一条在飞 task 不该产生 auto/{outcome} 计数"
+    assert_compaction_delta(
+        metrics_before,
+        metrics_after,
+        mode="auto",
+        started=1,
+        generation="cancelled",
+        disposition="cancelled",
+    )
 
     after_manual = probe.history(session)
     material = assert_compact_transition(before_manual, after_manual)
@@ -365,6 +390,7 @@ async def test_tool_switch_during_manual_compact_aborts_the_compaction(
 
     before = probe.history(session)
     http = probe.driver_required.http
+    metrics_before = await compaction_metrics(probe)
     compact_call = asyncio.create_task(
         http.request(
             "POST", "/api/session/compact", body={"session_id": session.session_id}
@@ -389,6 +415,15 @@ async def test_tool_switch_during_manual_compact_aborts_the_compaction(
         failure.value.call.response, ensure_ascii=False
     ), failure.value.call.render()
 
+    assert_compaction_delta(
+        metrics_before,
+        await compaction_metrics(probe),
+        mode="manual",
+        started=1,
+        generation="generated",
+        output_format="valid",
+        disposition="discarded",
+    )
     after = probe.history(session)
     # 链上只多了一条 System Reminder（工具变更），没有压缩节点。
     new_records = [

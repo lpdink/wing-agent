@@ -34,6 +34,8 @@ from collections.abc import Callable
 
 import pytest
 
+from _compact_metrics import assert_compaction_delta, compaction_metrics
+
 from wing_probe import (
     PENDING_KEY,
     HistoryView,
@@ -96,7 +98,31 @@ async def test_manual_compact_chain_shape(probe: Probe) -> None:
     before = probe.history(session)
     last_message_uuid = before.messages()[-1]["uuid"]
 
+    metrics_before = await compaction_metrics(probe)
+    for mode in ("auto", "manual"):
+        for output_format in (
+            "valid",
+            "missing_tags",
+            "empty_summary",
+            "tool_attempted",
+            "noncanonical",
+        ):
+            assert (
+                metrics_before.value(
+                    "wing_compaction_output_total", mode=mode, format=output_format
+                )
+                == 0
+            )
     response = await session.compact()
+    assert_compaction_delta(
+        metrics_before,
+        await compaction_metrics(probe),
+        mode="manual",
+        started=1,
+        generation="generated",
+        output_format="valid",
+        disposition="applied",
+    )
     await session.watch.expect("compact_done", within=15)
     after = probe.history(session)
 
@@ -287,7 +313,10 @@ async def test_compact_failure_leaves_no_trace(probe: Probe) -> None:
     probe.register(
         FAILURE_MODEL,
         Turn.of(text="reply one"),
-        Turn.of(text="I forgot the summary tags entirely"),
+        Turn.of(
+            text="I forgot the summary tags entirely",
+            usage=Usage(prompt_tokens=45, completion_tokens=7),
+        ),
         Turn.of(text=f"<summary>{SUMMARY_TEXT}</summary>"),
     )
     session = await probe.session(model=FAILURE_MODEL)
@@ -295,11 +324,29 @@ async def test_compact_failure_leaves_no_trace(probe: Probe) -> None:
 
     before = probe.history(session)
 
+    metrics_before = await compaction_metrics(probe)
     with pytest.raises(DriverHttpError) as failure:
         await session.compact()
 
     status = failure.value.status
-    assert 400 <= status < 600, failure.value
+    assert status == 400, failure.value
+    metrics_after = await compaction_metrics(probe)
+    assert_compaction_delta(
+        metrics_before,
+        metrics_after,
+        mode="manual",
+        started=1,
+        generation="missing_tags",
+        output_format="missing_tags",
+        disposition="failed",
+    )
+    for kind, tokens in (("prompt", 45), ("completion", 7)):
+        assert (
+            metrics_after.value(
+                "wing_compaction_tokens_total", mode="manual", kind=kind
+            )
+            == tokens
+        )
     assert "summary" in json.dumps(failure.value.call.response).lower(), failure.value
 
     after = probe.history(session)
@@ -391,10 +438,14 @@ async def test_manual_compact_refused_while_working(probe: Probe) -> None:
     await session.send("alpha")
     await session.watch.expect("turn_started", within=15)
 
+    metrics_before = await compaction_metrics(probe)
     with pytest.raises(DriverHttpError) as refused:
         await session.compact()
     assert refused.value.status == 409, refused.value
     assert "idle" in str(refused.value), refused.value
+    assert_compaction_delta(
+        metrics_before, await compaction_metrics(probe), mode="manual"
+    )
 
     # 这一轮照常收口；压缩既没发生也没留下痕迹。
     await session.watch.expect("turn_result", within=20)
@@ -428,19 +479,39 @@ async def test_manual_compact_discards_pending_auto_compact(probe: Probe) -> Non
         DROPS_PENDING_MODEL,
         Turn.of(text="reply one", usage=Usage(prompt_tokens=usage[0])),
         Turn.of(text="reply two", usage=Usage(prompt_tokens=usage[1])),
-        Turn.of(text=AUTO_SUMMARY_LOOKING, usage=Usage(prompt_tokens=usage[2])),
-        Turn.of(text=AUTO_SUMMARY_LOOKING, usage=Usage(prompt_tokens=usage[2])),
+        Turn.of(
+            text="Preamble " + AUTO_SUMMARY_LOOKING, usage=Usage(prompt_tokens=usage[2])
+        ),
+        Turn.of(
+            text="Preamble " + AUTO_SUMMARY_LOOKING, usage=Usage(prompt_tokens=usage[2])
+        ),
         Turn.of(text=f"<summary>{MANUAL_SUMMARY}</summary>"),
         Turn.of(text="post manual reply", usage=Usage(prompt_tokens=1500)),
     )
     session = await probe.session(model=DROPS_PENDING_MODEL)
     await session.chat("alpha")
     await session.chat("beta")
+    metrics_before = await compaction_metrics(probe)
     await session.chat("gamma")
     pending = await wait_pending(probe, session)
     assert pending["compact_content"].startswith("[Compact] Task:"), pending
 
+    metrics_pending = await compaction_metrics(probe)
+    assert_compaction_delta(
+        metrics_before,
+        metrics_pending,
+        mode="auto",
+        started=1,
+        generation="generated",
+        output_format="noncanonical",
+    )
     response = await session.compact()
+    assert_compaction_delta(
+        metrics_pending,
+        await compaction_metrics(probe),
+        mode="auto",
+        disposition="discarded",
+    )
     assert response["ok"] is True, response
     await session.watch.expect("compact_done", within=15)
 
@@ -557,6 +628,7 @@ async def test_interrupt_cancels_manual_compact(probe: Probe) -> None:
     await session.chat("alpha")
     before = probe.history(session)
 
+    metrics_before = await compaction_metrics(probe)
     compacting = asyncio.create_task(session.compact())
     await _poll(lambda: bool(_compact_calls(probe, CANCELLED_MODEL)))
     await session.interrupt()
@@ -565,6 +637,14 @@ async def test_interrupt_cancels_manual_compact(probe: Probe) -> None:
         await compacting
     assert cancelled.value.status == 409, cancelled.value
     assert "interrupt" in str(cancelled.value).lower(), cancelled.value
+    assert_compaction_delta(
+        metrics_before,
+        await compaction_metrics(probe),
+        mode="manual",
+        started=1,
+        generation="cancelled",
+        disposition="cancelled",
+    )
 
     session.watch.assert_never("compact_done")
     after = probe.history(session)
@@ -578,3 +658,39 @@ async def test_interrupt_cancels_manual_compact(probe: Probe) -> None:
     context = probe.context(CANCELLED_MODEL, 2)
     assert context.messages[0].content == "alpha", context.describe()
     assert MANUAL_SUMMARY not in json.dumps(context.body, ensure_ascii=False)
+
+
+@pytest.mark.probe_env(models=[SHAPE_MODEL])
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw", "output_format", "summary"),
+    [
+        ("prefix <summary>usable</summary> suffix", "noncanonical", "usable"),
+        ("<summary>first</summary><summary>second</summary>", "noncanonical", "first"),
+        ("<summary>  </summary>", "empty_summary", ""),
+        ("<summary><read-files></read-files></summary>", "empty_summary", ""),
+    ],
+)
+async def test_manual_compact_accepts_noncanonical_output(
+    probe: Probe, raw: str, output_format: str, summary: str
+) -> None:
+    probe.register(SHAPE_MODEL, Turn.of(text="reply"), Turn.of(text=raw))
+    session = await probe.session(model=SHAPE_MODEL)
+    await session.chat("alpha")
+    before = await compaction_metrics(probe)
+
+    assert (await session.compact())["ok"]
+
+    after = await compaction_metrics(probe)
+    assert_compaction_delta(
+        before,
+        after,
+        mode="manual",
+        started=1,
+        generation="generated",
+        output_format=output_format,
+        disposition="applied",
+    )
+    (node,) = probe.history(session).messages()
+    assert node["sender"] == "compaction"
+    assert node["content"] == compact_node_text(summary, last_user="alpha")

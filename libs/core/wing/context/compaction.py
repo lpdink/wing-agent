@@ -10,8 +10,9 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
+from enum import StrEnum
 from sys import getsizeof
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from wing.common.logger import log
 from wing.provider.base import ModelProvider
@@ -67,6 +68,20 @@ class CompactionAborted(RuntimeError):
     这次摘要作废、链未被触碰，调用方可以**原样重试**。网关因此把它映射成 409
     （"等它过去再试"这类可行动结论），而不是 400（参数 / 状态错误）。
     """
+
+
+class CompactionGenerationError(RuntimeError):
+    def __init__(self, outcome: Literal["no_response", "missing_tags"]) -> None:
+        super().__init__("can't extract summary")
+        self.outcome = outcome
+
+
+class CompactOutputFormat(StrEnum):
+    MISSING_TAGS = "missing_tags"
+    EMPTY_SUMMARY = "empty_summary"
+    TOOL_ATTEMPTED = "tool_attempted"
+    NONCANONICAL = "noncanonical"
+    VALID = "valid"
 
 
 COMPACT_IMAGE_MARKER = "[image message]"
@@ -457,11 +472,24 @@ class Compactor:
 
     # ── 压缩执行 ────────────────────────────────
 
-    def _extract_compact_result(self, text: str) -> str:
+    def _extract_compact_result(
+        self, response: LLMResponse
+    ) -> tuple[str, CompactOutputFormat]:
+        text = (response.content or "").strip()
         pattern = rf"<{_COMPACT_SUMMARY_TAG}>(.*?)</{_COMPACT_SUMMARY_TAG}>"
-        if match := re.search(pattern, text, re.DOTALL):
-            return match.group(1).strip()
-        raise RuntimeError("can't extract summary")
+        match = re.search(pattern, text, re.DOTALL)
+        if match is None:
+            return "", CompactOutputFormat.MISSING_TAGS
+
+        body = match.group(1).strip()
+        summary = strip_compact_tags(body).strip()
+        if not summary:
+            return summary, CompactOutputFormat.EMPTY_SUMMARY
+        if response.tool_attempted or response.tool_calls or response.tool_call_deltas:
+            return summary, CompactOutputFormat.TOOL_ATTEMPTED
+        if match.span() != (0, len(text)) or body != summary:
+            return summary, CompactOutputFormat.NONCANONICAL
+        return summary, CompactOutputFormat.VALID
 
     async def do_compact(
         self,
@@ -473,6 +501,8 @@ class Compactor:
         options: "RequestOptions | None" = None,
         *,
         on_usage: Callable[[LLMUsage], None] | None = None,
+        on_output: Callable[[CompactOutputFormat], None] | None = None,
+        on_provider_error: Callable[[], None] | None = None,
     ) -> LLMResponse:
         """执行压缩。
 
@@ -524,22 +554,30 @@ class Compactor:
         # 生成器要到 finalizer 才收尾，provider 的在途计数（退场「排空即关」
         # 的依据）会白挂一程。
         response = None
-        async for item in model_provider.generate(
-            messages, model, tools=tools, stream=False, options=options
-        ):
-            response = item
+        try:
+            async for item in model_provider.generate(
+                messages, model, tools=tools, stream=False, options=options
+            ):
+                response = item
+        except Exception:
+            if on_provider_error is not None:
+                on_provider_error()
+            raise
+        finally:
+            if response is not None:
+                if on_usage is not None:
+                    try:
+                        on_usage(response.usage)
+                    except Exception:
+                        log.exception("Compaction usage callback failed")
+                summary, output_format = self._extract_compact_result(response)
+                if on_output is not None:
+                    on_output(output_format)
 
         if response is None:
-            response = LLMResponse(content="")
-        elif on_usage is not None:
-            try:
-                on_usage(response.usage)
-            except Exception:
-                log.exception("Compaction usage callback failed")
-
-        summary = strip_compact_tags(
-            self._extract_compact_result(response.content or "")
-        ).strip()
+            raise CompactionGenerationError("no_response")
+        if output_format == CompactOutputFormat.MISSING_TAGS:
+            raise CompactionGenerationError("missing_tags")
         interval = [m for m in full_messages if m.role != "system"]
 
         return LLMResponse(
