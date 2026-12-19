@@ -106,7 +106,8 @@ Wing shares memories across sessions and workspaces in one data directory. Expli
 and Dream notes can be edited or deleted. Trace entries are a read-only projection
 of committed file-session history, including archived sessions and records from
 before a rewind or context compaction. Deleting a note leaves its source history
-and backups intact.
+and backups intact. Any client that can reach a gateway with authentication disabled
+can read memories and edit or delete notes.
 
 ```sh
 wing memory create --summary 'Archive recovery' --content 'Read the plain log first.'
@@ -137,9 +138,9 @@ Both background features are off by default. Set `memory.dream_idle_seconds` to 
 positive number (for example, `270`) for idle Dream processing, or set
 `memory.index_history: true` to collect file-session history. Restart the Gateway
 after changing either setting. Disabling Dream preserves existing notes. Turning
-collection off preserves queries against the indexed snapshot. Confirmed invalid
-history sources are hidden with a warning until their original prefix is restored
-or their projection is rebuilt. Re-enabling collection resumes from saved progress.
+collection off preserves queries against the indexed snapshot. An ID from a paused
+history source returns 404. Use a trace list or search to see warnings and recovery
+guidance. Re-enabling collection resumes from saved progress.
 
 The database is `$WING_HOME/core/memory/memory.db` (default `~/.wing/core/memory/memory.db`).
 If the Gateway reports `memory_schema_error`, stop it, back up the entire `core/memory`

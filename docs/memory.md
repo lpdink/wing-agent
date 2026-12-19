@@ -53,7 +53,7 @@ MemoryWrite(action="delete", id=418)
 
 搜索使用全文检索，依次尝试精确代码词、拆分词全匹配和放宽匹配。同一条记录只在最早命中的阶段出现。阶段内按 BM25、来源优先级 `explicit` → `dream` → `trace`、原始时间降序及 ID 升序排列。BM25 词频以全库为准。`--json`、`C++` 等单个带标点的代码词走精确匹配。中文请使用至少两个相邻汉字，搜索词可用精确符号、短关键词或报错原文。
 
-使用同样的筛选条件和返回的 `next_offset` 取下一页。字段省略表示没有下一页，偏移超出结果集返回空页。一次请求读取同一个数据库快照。跨请求的列表是实时视图，并发改动可能导致翻页重复或漏项。热词和大偏移可能明显增加耗时。
+使用同样的筛选条件和返回的 `next_offset` 取下一页。字段省略表示没有下一页，偏移超出结果集返回空页。一次请求的结果和分页来自同一个数据库快照，随后取得的轨迹警告可能反映更新的状态。跨请求的列表是实时视图，并发改动可能导致翻页重复或漏项。热词和大偏移可能明显增加耗时。
 
 ## HTTP
 
@@ -72,7 +72,7 @@ CLI 使用以下路由，内置工具调用同一套记忆服务。发送 JSON �
 
 错误响应包含 `error` 和 `detail`。业务参数错误为 `400`，传输结构错误为 `422`，不存在或不可见的记录为 `404`，编辑或删除轨迹为 `409 memory_trace_read_only`。`503 memory_busy` 表示本次写入未提交，稍后可重试。`503 memory_write_unconfirmed` 或写请求超时 `504` 表示应先查询确认结果。其他存储故障也可返回 `503`，旧库返回 `503 memory_schema_error`。
 
-人直接走 HTTP 时可省略 `origin`。要声明来源可传 `"origin":{"session_id":"s17","model_name":"model-a","workspace":"/work/project"}`，会话 ID 与模型调用名必填，目录未知时省略。Agent 调用内置工具或通过 Bash 运行 `wing memory create` 时，来源取当前工具批次的会话、实际调用模型及已知的会话目录。随后切换会话设置或在 Bash 执行 `cd` 均不改变该批次的来源。Gateway 通用 API key 和角色限制照常生效，`tool_runtime` 无权访问记忆路由。
+人直接走 HTTP 时可省略 `origin`。要声明来源可传 `"origin":{"session_id":"s17","model_name":"model-a","workspace":"/work/project"}`，会话 ID 与模型调用名必填，目录未知时省略。Agent 调用内置工具或通过 Bash 运行 `wing memory create` 时，来源取当前工具批次的会话、实际调用模型及已知的会话目录。随后切换会话设置或在 Bash 执行 `cd` 均不改变该批次的来源。Gateway 采用通用访问规则。开启鉴权时，`tool_runtime` 角色无权访问记忆路由。未开启鉴权时，能访问网关的客户端都可以读取同库记忆并维护笔记。
 
 ## 后台开关与完整历史
 
@@ -89,7 +89,7 @@ memory:
 
 已提交的完整 ReAct 历史包含已归档、回退前和压缩前的记录。投影保留真实用户发言、助手可见正文及配对的工具动作与可见结果。思考、内部事件、压缩节点、孤立工具结果和内置记忆工具回显被跳过。通过 Bash 执行 `wing memory get` 的可见输出沿用普通 Bash 投影规则，可能形成另一份轨迹。长证据按段保存，详情返回投影正文及定位信息。列表取开头，搜索取命中附近片段。查看完整原文时用来源会话和消息 UUID 回查文件历史。
 
-采集优先读取 `history.jsonl`，缺失时再读 `history.jsonl.gz`。活跃日志尚未写完的尾部和工具组会等待完整提交。崩溃重放沿用已有 ID。短暂读不到来源时保留进度并重试。确认历史缩短、前缀改变或来源坐标冲突后，该来源暂停，列表、搜索和详情隐藏其轨迹，并显示警告。恢复原前缀后可以续采。归档、回退或一次读不到文件不会自动清除轨迹。
+采集优先读取 `history.jsonl`，缺失时再读 `history.jsonl.gz`。活跃日志尚未写完的尾部和工具组会等待完整提交。崩溃重放沿用已有 ID。短暂读不到来源时保留进度并重试。确认历史缩短、前缀改变或来源坐标冲突后，该来源暂停，列表和搜索隐藏其轨迹并显示状态警告。按 ID 查询被隐藏的轨迹会返回普通 `404`。用 `wing memory list --source trace --session-id <会话ID>` 或相同过滤条件的 HTTP 列表查看警告，空页也可能带警告。恢复原前缀后可以续采。归档、回退或一次读不到文件不会自动清除轨迹。
 
 `WING_SESSIONS_PATH` 指定历史根，默认 `$WING_HOME/core/sessions`。换历史根不会撤回同一库已保存的内容。该库可跨目录查询，工作目录过滤用于检索。同一可信使用者可以共享一套数据目录，需要隔离时用独立的 `WING_HOME` 和历史根。轨迹可能含私有路径、凭据和过期信息，采集没有通用脱敏。
 
@@ -99,25 +99,54 @@ memory:
 
 对当前格式的数据库，分词指纹变化会在下一次开库时从主表重建全文索引，保留正文、ID 和轨迹游标。大库的首次索引重建可能超出请求等待时间。
 
-历史前缀可以恢复时，优先恢复原文件并让采集继续。只有确认某个会话历史已永久替换或移除时，才对该历史根与会话做定向重建。先停 Gateway，等待采集和在途写入结束，备份整个记忆目录。用当前版 `wing-gateway` 的 Python 环境，传入实际的数据库路径、原历史根的规范绝对路径和准确的会话 ID，执行以下离线操作。
+历史前缀可以恢复时，优先恢复原文件并让采集继续。只有确认某个会话历史已永久替换或移除时，才对该历史根与会话做定向重建。先停 Gateway，等待采集和在途写入结束，备份整个记忆目录。可以用 SQLite 的只读模式打开数据库并核对来源坐标。历史文件被移除后，仍可在库中找到原来的路径和会话。
+
+```sql
+SELECT history_root, session_id FROM memory_documents WHERE source = 'trace'
+UNION
+SELECT root, session_id FROM trace_cursors;
+```
+
+用当前版 `wing-gateway` 的 Python 环境，传入实际的数据库路径以及已核对的原历史根和会话 ID，执行以下离线操作。
 
 ```sh
 python - /path/to/core/memory/memory.db /original/history/root session-id <<'PY'
 import asyncio
+import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 from wing.memory.sqlite import SQLiteKernel
 
 
+def source_state(db_path: Path, root: str, session_id: str) -> tuple[int, int]:
+    with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as db:
+        docs, cursors = db.execute(
+            """SELECT (SELECT count(*) FROM memory_documents
+                       WHERE source = 'trace' AND history_root = ? AND session_id = ?),
+                      (SELECT count(*) FROM trace_cursors WHERE root = ? AND session_id = ?)""",
+            (root, session_id, root, session_id),
+        ).fetchone()
+    return docs, cursors
+
+
 async def reset_trace(db_path: str, history_root: str, session_id: str) -> None:
-    kernel = SQLiteKernel(Path(db_path).resolve(strict=True))
+    path = Path(db_path).resolve(strict=True)
+    root = str(Path(history_root).resolve())
+    docs, cursors = source_state(path, root, session_id)
+    if not (docs or cursors):
+        raise SystemExit(f"No trace rows or cursor for {root!r}, session {session_id!r}. Check the recorded coordinates.")
+    kernel = SQLiteKernel(path)
     try:
-        cursors = kernel.trace_cursors(Path(history_root))
-        await cursors.initialize()
-        await cursors.reset(session_id)
+        store = kernel.trace_cursors(Path(root))
+        await store.initialize()
+        await store.reset(session_id)
     finally:
         await kernel.close()
+    if source_state(path, root, session_id) != (0, 0):
+        raise SystemExit("Trace reset verification failed.")
+    print(f"Removed {docs} trace rows and {cursors} cursor rows for {root!r}, session {session_id!r}.")
 
 
 asyncio.run(reset_trace(*sys.argv[1:]))
@@ -132,7 +161,7 @@ PY
 
 | 指标 | 计数口径 |
 |---|---|
-| `wing_memory_hits_total{source}` | HTTP 和内置工具的列表及搜索中，每条交付摘要加一。翻页探测多取的一条及内部查找不计 |
+| `wing_memory_hits_total{source}` | HTTP 和内置工具的列表及搜索中，服务返回的每条入页摘要加一，计数发生在工具输出截断之前。翻页探测多取的一条及内部查找不计 |
 | `wing_memory_reads_total{source}` | HTTP 和内置工具每次成功按 ID 展开加一。重复展开重复计数 |
 | `wing_aside_started_total{purpose}`、`wing_aside_finished_total{purpose,outcome}` | 实际发起旁路及其生成终局。`purpose` 为 `btw`、`dream` 或 `other`，终局为 `success`、`error` 或 `cancelled` |
 | `wing_dream_started_total`、`wing_dream_finished_total{outcome}` | 获准进入整理的批次及其最终处置。`saved` 是非空整批确认提交，`empty` 是合法空批次。其他终局有 `timeout`、`cancelled`、`generation_error`、`invalid`、`unconfirmed`、`partial` 和 `write_error` |
@@ -140,9 +169,9 @@ PY
 | `wing_compaction_started_total{mode}`、`wing_compaction_generation_total{mode,outcome}` | 手动或自动上下文压缩的实际生成次数及终局。`generated` 表示续作摘要已生成，另外有 `missing_tags`、`no_response`、`provider_error`、`cancelled`、`internal_error` |
 | `wing_compaction_output_total{mode,format}` | 每个收到的最终响应分类一次。按优先级区分 `missing_tags`、`empty_summary`、`tool_attempted`、`noncanonical`、`valid`。Provider 没有返回响应时无格式样本 |
 | `wing_compactions_total{mode,outcome}` | 上下文处置为 `applied`、`discarded`、`failed` 或 `cancelled`。`applied` 表示已写入且切换消息链。自动摘要可跨多个回合等待换入 |
-| `wing_compaction_duration_seconds`、`wing_compaction_tokens_total{mode,kind}` | 压缩生成耗时及已报告的 prompt、completion 用量 |
+| `wing_compaction_duration_seconds{mode}`、`wing_compaction_tokens_total{mode,kind}` | 压缩生成耗时及已报告的 prompt、completion 用量 |
 
-旁路 `success` 或 `aside_done` 只表明生成结束，Dream 仍可能返回空批次、验证失败或写入未确认。迟到提交不会重记已结算的计数。记忆命中数和展开数衡量读取，无法反映模型最终是否采用内容。压缩格式 `valid` 只衡量单个非空摘要块且无工具尝试，无法判断事实或续作质量。现有提取与换入规则仍可采用格式有偏差的摘要。压缩指上下文摘要，与归档文件 gzip、旁路及主调用的计数各自独立。
+旁路 `success` 或 `aside_done` 只表明生成结束，Dream 仍可能返回空批次、验证失败或写入未确认。迟到提交不会重记已结算的计数。记忆命中数和展开数衡量读取，无法反映模型最终是否采用内容。压缩格式 `valid` 要求去掉首尾空白后的可见响应恰为一个非空摘要块，且没有内嵌模板标签或工具尝试。格式指标无法判断事实或续作质量。现有提取与换入规则仍可采用格式有偏差的摘要。压缩指上下文摘要，与归档文件 gzip、旁路及主调用的计数各自独立。
 
 ```promql
 sum by (source) (increase(wing_memory_hits_total[1h]))
@@ -168,4 +197,4 @@ uv run --no-sync python scripts/perf/bench_memory.py --out /tmp/wing-memory-full
 uv run --no-sync python scripts/perf/bench_memory.py --long-zh --out /tmp/wing-memory-long-zh.json
 ```
 
-完整档用 10 万条短记录测量列表、关键词搜索、详情和后台追赶。首轮单路分页包含稀有词、热词、5/10/100 条页、深页、时间及工作目录过滤。混合负载在 1 路与 8 路交替查询摘要和详情，并分别测量静止库和回填。JSON 保存逐请求耗时、p50/p95/p99、网关峰值 RSS、库文件大小、索引进度和加载情况。另有 60 道合成标注题在三种来源组合下评估前五条的命中。快速档用 500 条记录走同一路径。`--long-zh` 使用 500 条底库记录，测量 8192 汉字分词和 48 条高密度轨迹的并发回填。复测时在相同机器和 Python、SQLite 版本上运行，尽量避开其他高负载任务。
+完整档用 10 万条短记录测量列表、关键词搜索、详情和后台追赶。首轮单路分页包含稀有词、热词、5/10/100 条页、深页、时间及工作目录过滤。混合负载在 1 路与 8 路交替查询摘要和三种来源的详情，并分别测量静止库和回填。JSON 保存逐请求耗时、p50/p95/p99、网关峰值 RSS、库文件大小、索引进度和加载情况。另有 60 道合成标注题在三种来源组合下评估前五条的命中。快速档用 500 条记录走同一路径。`--long-zh` 使用 500 条底库记录，测量 8192 汉字分词和 48 条高密度轨迹的并发回填。复测时在相同机器和 Python、SQLite 版本上运行，尽量避开其他高负载任务。

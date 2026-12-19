@@ -45,6 +45,7 @@ MODEL = "probe/default"
 TS = "2026-06-01T12:00:00Z"
 DB = "core/memory/memory.db"
 WORKSPACE = "/synthetic/benchmark"
+TRACE_BACKLOG = "轨迹索引尚未追平"
 TIME_WINDOW = {"since": "2026-06-08T00:00:00Z", "until": "2026-06-15T00:00:00Z"}
 SOURCES: tuple[Source, ...] = ("explicit", "dream", "trace")
 TERMS = {
@@ -189,6 +190,7 @@ async def seed(
         sources=Counter(row.source for row in rows),
         raw_bytes=raw_bytes,
         db_bytes=path.stat().st_size,
+        history_root_bytes=len(os.fsencode(history_root)),
         seconds=elapsed,
         records_per_second=len(rows) / elapsed,
     )
@@ -230,13 +232,28 @@ async def get(http: httpx.AsyncClient, id: int) -> dict[str, Any]:
     return response.raise_for_status().json()
 
 
+def check_warnings(response: dict[str, Any], *, backfill: bool) -> list[str]:
+    warnings = response.get("warnings", [])
+    expected = [TRACE_BACKLOG] if backfill else []
+    assert all(warning in expected for warning in warnings), warnings
+    return warnings
+
+
+async def wait_trace_ready(http: httpx.AsyncClient) -> None:
+    async with asyncio.timeout(30):
+        while check_warnings(await page(http, limit=1), backfill=True):
+            await asyncio.sleep(0.2)
+
+
 async def quality(
     http: httpx.AsyncClient, questions: list[Question], ids: dict[str, int]
 ) -> dict[str, Any]:
     evidence = []
     scores: defaultdict[str, float] = defaultdict(float)
     for question in questions:
-        hits = (await page(http, text=question.text))["items"]
+        response = await page(http, text=question.text)
+        check_warnings(response, backfill=True)
+        hits = response["items"]
         relevant_ids = {ids[key] for key in question.relevant if key in ids}
         evidence.append(
             {
@@ -350,8 +367,51 @@ def distribution(values: list[float]) -> dict[str, Any]:
     }
 
 
-async def measure_pages(http: httpx.AsyncClient, settings: Settings) -> dict[str, Any]:
+def page_ids(response: dict[str, Any]) -> list[int]:
+    check_warnings(response, backfill=False)
+    ids = [item["id"] for item in response["items"]]
+    assert all(type(id) is int and id > 0 for id in ids), ids
+    assert len(set(ids)) == len(ids), ids
+    return ids
+
+
+async def check_pagination(
+    http: httpx.AsyncClient, deep: int, time_order: list[int]
+) -> None:
+    for selector in ({}, {"text": "fixture"}):
+        first = page_ids(await page(http, **selector))
+        for offset in (len(first), deep):
+            preceding = page_ids(await page(http, offset=offset - 1, **selector))
+            following = page_ids(await page(http, offset=offset, **selector))
+            assert preceding[1:] == following[:-1], (
+                selector,
+                offset,
+                preceding,
+                following,
+            )
+            assert set(first).isdisjoint(following), (
+                selector,
+                offset,
+                first,
+                following,
+            )
+            if not selector:
+                assert following == time_order[offset : offset + len(first)], (
+                    offset,
+                    following,
+                )
+    for selector, offset in (({}, len(time_order) - 1), ({"text": "--dry-run"}, 3)):
+        final = await page(http, offset=offset, **selector)
+        assert len(page_ids(final)) == 1 and "next_offset" not in final, final
+        empty = await page(http, offset=offset + 1, **selector)
+        assert not page_ids(empty) and "next_offset" not in empty, empty
+
+
+async def measure_pages(
+    http: httpx.AsyncClient, settings: Settings, time_order: list[int]
+) -> dict[str, Any]:
     deep = settings.records * (4 if settings.records >= 100_000 else 3) // 5
+    await check_pagination(http, deep, time_order)
     workspace = {"workspace": f"{WORKSPACE}/1"}
     cases = {
         "search_rare_first": {"text": "--dry-run"},
@@ -372,6 +432,7 @@ async def measure_pages(http: httpx.AsyncClient, settings: Settings) -> dict[str
     for name, selector in cases.items():
         for _ in range(3):
             warmed = await page(http, **selector)
+        ids = page_ids(warmed)
         items = warmed["items"]
         if name == "search_rare_first":
             assert len(items) == 4 and "next_offset" not in warmed, (name, warmed)
@@ -399,10 +460,14 @@ async def measure_pages(http: httpx.AsyncClient, settings: Settings) -> dict[str
             started = monotonic()
             result = await page(http, **selector)
             raw.append((monotonic() - started) * 1000)
-            assert result["items"] == items, name
+            assert result["items"] == items and result.get("next_offset") == warmed.get(
+                "next_offset"
+            ), name
+            check_warnings(result, backfill=False)
         results[name] = {
             "selector": selector,
             "items": len(items),
+            "ids": ids,
             "next_offset": warmed.get("next_offset"),
             "latency": distribution(raw),
             "samples_ms": raw,
@@ -513,21 +578,23 @@ async def measure(
             start = monotonic() - origin
             if kind == "lookup":
                 identifier = int(selector["id"])
-                detail = await get(http, identifier)
+                result = await get(http, identifier)
                 end = monotonic() - origin
-                assert detail["id"] == identifier and detail["content"], detail
-                item_count = 1
+                assert result["id"] == identifier and result["content"], result
+                fields = {"items": 1, "source": result["source"]}
             else:
                 result = await page(http, **selector)
                 end = monotonic() - origin
-                item_count = len(result["items"])
+                fields = {"items": len(result["items"])}
+            warnings = check_warnings(result, backfill=catchup)
             samples[kind].append(
                 {
                     "reader": offset,
                     "selector": selector,
                     "start_s": start,
                     "end_s": end,
-                    "items": item_count,
+                    "warnings": warnings,
+                    **fields,
                 }
             )
             iteration += 1
@@ -574,9 +641,9 @@ async def measure(
             await wait_progress(path, sessions, settings.records, settings.backlog)
             == settings.backlog
         )
-        final = (await page(http, text=f"--benchmark-{label}-{settings.backlog - 1}"))[
-            "items"
-        ]
+        result = await page(http, text=f"--benchmark-{label}-{settings.backlog - 1}")
+        check_warnings(result, backfill=True)
+        final = result["items"]
         assert len(final) == 1 and final[0]["session_id"] in sessions, final
         result["catchup_seconds"] = monotonic() - started
         result["catchup_records_per_second"] = (
@@ -585,6 +652,15 @@ async def measure(
     if streaming is not None:
         result["stream"] = streaming.result()
     return result
+
+
+def lookup_keys(rows: list[Record]) -> list[str]:
+    rng = Random(441)
+    by_source = [
+        rng.sample([row.key for row in rows if row.source == source], 34)
+        for source in SOURCES
+    ]
+    return [key for group in zip(*by_source, strict=True) for key in group]
 
 
 async def run(root: Path, settings: Settings) -> dict[str, Any]:
@@ -608,7 +684,8 @@ async def run(root: Path, settings: Settings) -> dict[str, Any]:
                     *(Turn.of(text="z" * 2400, chunk=4, delay=0.01) for _ in range(2)),
                 )
                 texts = [question.text for question in questions if question.relevant]
-                sample_ids = list(ids.values())[:: max(1, len(ids) // 101)]
+                sample_ids = [ids[key] for key in lookup_keys(rows)]
+                await wait_trace_ready(http)
                 workloads = (
                     ((False, False, 8), (True, False, 8))
                     if settings.long_zh
@@ -617,9 +694,16 @@ async def run(root: Path, settings: Settings) -> dict[str, Any]:
                 if dense_analyzer is not None:
                     reports[name]["analyzer_8192_han"] = dense_analyzer
                 else:
-                    reports[name]["pages"] = await measure_pages(http, settings)
-                reports[name]["windows"] = [
-                    await measure(
+                    time_order = sorted(
+                        rows, key=lambda row: (row.ts, ids[row.key]), reverse=True
+                    )
+                    reports[name]["pages"] = await measure_pages(
+                        http, settings, [ids[row.key] for row in time_order]
+                    )
+                windows = []
+                for catchup, frequent, width in workloads:
+                    await wait_trace_ready(http)
+                    window = await measure(
                         http,
                         probe,
                         settings,
@@ -629,8 +713,8 @@ async def run(root: Path, settings: Settings) -> dict[str, Any]:
                         frequent=frequent,
                         catchup=catchup,
                     )
-                    for catchup, frequent, width in workloads
-                ]
+                    windows.append(window)
+                reports[name]["windows"] = windows
                 assert not probe.check_invariants()
         storage["final_db_bytes"] = (env.wing_home / DB).stat().st_size
     return reports
