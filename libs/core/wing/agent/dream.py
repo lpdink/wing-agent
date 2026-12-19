@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from collections.abc import Generator
-from contextlib import contextmanager
-from dataclasses import dataclass
+from collections.abc import AsyncGenerator, Callable, Generator
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -17,21 +17,57 @@ from wing.event import NoticeEvent
 from wing.memory.service import MemoryService, validate_note
 from wing.memory.types import Document, InvalidMemory
 from wing.request_context import reset_request_context, set_request_context
+from wing.schema.llm import TEXT_STOP_REASONS
 
 if TYPE_CHECKING:
+    from .aside import AsideChannel
     from .core import WingAgent
     from .react_loop import ReActLoop
 
 _MIN_CALLS = 6
 _MAX_NOTES = 3
 _GENERATION_TIMEOUT_SECONDS = 120
-_COMPLETE_STOPS = {"stop", "end_turn", "stop_sequence"}
+
+
+class DreamSlot:
+    """A gateway-wide slot that stays closed until a cancelled transport has exited."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._draining: asyncio.Task[AsideResult] | None = None
+        self._waiters: set[Callable[[bool], None]] = set()
+
+    @asynccontextmanager
+    async def acquire(self, notify: Callable[[bool], None]) -> AsyncGenerator[None]:
+        self._waiters.add(notify)
+        try:
+            if self._draining is not None:
+                notify(True)
+            async with self._lock:
+                if self._draining is not None:
+                    await asyncio.wait((self._draining,))
+                self._waiters.discard(notify)
+                yield
+        finally:
+            self._waiters.discard(notify)
+
+    def drain(self, task: asyncio.Task[AsideResult]) -> None:
+        self._draining = task
+        task.add_done_callback(self._resume)
+        for notify in self._waiters:
+            notify(True)
+
+    def _resume(self, task: asyncio.Task[AsideResult]) -> None:
+        if self._draining is task:
+            self._draining = None
+            for notify in self._waiters:
+                notify(False)
 
 
 @dataclass(frozen=True)
 class DreamSettings:
     idle_seconds: float
-    slot: asyncio.Lock
+    slot: DreamSlot = field(default_factory=DreamSlot)
 
 
 def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -45,7 +81,7 @@ def _notes(result: AsideResult) -> list[tuple[str, str]]:
     if (
         result.tool_attempted
         or result.tools_ignored
-        or result.stop_reason not in _COMPLETE_STOPS
+        or result.stop_reason not in TEXT_STOP_REASONS
     ):
         raise InvalidMemory("Dream output did not finish as plain text.")
     data = json.loads(result.content, object_pairs_hook=_unique_fields)
@@ -66,11 +102,13 @@ class Dreaming:
         self,
         agent: WingAgent,
         main_loop: ReActLoop,
+        aside: AsideChannel,
         memory: MemoryService,
         settings: DreamSettings,
     ) -> None:
         self._agent = agent
         self._main_loop = main_loop
+        self._aside = aside
         self._memory = memory
         self._settings = settings
         self._attempted_through = 0
@@ -171,7 +209,7 @@ class Dreaming:
         loop = asyncio.get_running_loop()
         while (delay := deadline - loop.time()) > 0:
             await asyncio.sleep(delay)
-        async with self._settings.slot:
+        async with self._settings.slot.acquire(self._queue_notice):
             if not self._eligible():
                 return
             through = self._main_loop.successful_main_calls
@@ -193,10 +231,25 @@ class Dreaming:
             workspace = str(agent.cwd) if agent.cwd is not None else None
             message_uuid = agent.context_manager.last_context_message_uuid()
             ts = datetime.now().isoformat()
-            async with asyncio.timeout(_GENERATION_TIMEOUT_SECONDS) as deadline:
-                result = await agent.aside(dream_spec(count), request_id=request_id)
-            if deadline.expired():
-                raise TimeoutError
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + _GENERATION_TIMEOUT_SECONDS
+            generation = self._aside.start(dream_spec(count), request_id)
+            try:
+                _, pending = await asyncio.wait(
+                    (generation,), timeout=deadline - loop.time()
+                )
+            except asyncio.CancelledError:
+                self._drain(generation)
+                raise
+            if pending or loop.time() >= deadline:
+                self._active_id = None
+                self._notice("warning", "记忆整理超时，未保存记录。")
+                log.warning(
+                    f"Dream generation timed out: session={agent.session_id} request={request_id}"
+                )
+                self._drain(generation)
+                return
+            result = generation.result()
             if self._active_id != request_id:
                 return
             log.info(
@@ -267,6 +320,23 @@ class Dreaming:
             self._reviewed_through = through
             if written:
                 self._notice("info", f"记忆整理已保存 {written} 条。")
+
+    def _drain(self, generation: asyncio.Task[AsideResult]) -> None:
+        if not generation.done():
+            self._settings.slot.drain(generation)
+            self._aside.cancel_in_background(generation)
+
+    def _queue_notice(self, paused: bool) -> None:
+        if not self._eligible():
+            return
+        token = set_request_context(session_id=self._agent.session_id)
+        try:
+            if paused:
+                self._notice("warning", "记忆整理队列已暂停，正在等待前一批旁路退出。")
+            else:
+                self._notice("info", "前一批旁路已退出，记忆整理队列已恢复。")
+        finally:
+            reset_request_context(token)
 
     def _notice(self, level: Literal["info", "warning"], message: str) -> None:
         with self._agent.sink.best_effort():

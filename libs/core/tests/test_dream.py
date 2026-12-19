@@ -14,6 +14,7 @@ import httpx
 import pytest
 import pytest_asyncio
 
+from wing.agent import aside as aside_module
 from wing.agent import dream as dream_module
 from wing.agent.dream import _notes
 from wing.aside import AsideResult
@@ -400,7 +401,8 @@ async def test_valid_retry_and_parallel_tools_count_once_each(harness: Harness) 
                 content_blocks=[
                     ToolUseBlock(id="one", name="Unknown"),
                     ToolUseBlock(id="two", name="Unknown"),
-                ]
+                ],
+                usage=LLMUsage(stop_reason="tool_calls"),
             ),
         )
     )
@@ -448,7 +450,10 @@ async def test_failed_turn_cannot_arm_the_timer(harness: Harness) -> None:
     await run.chat(session, 5)
     session.agent.set_max_turns(1)
     run.provider.main_replies.append(
-        LLMResponse(content_blocks=[ToolUseBlock(id="last", name="Unknown")])
+        LLMResponse(
+            content_blocks=[ToolUseBlock(id="last", name="Unknown")],
+            usage=LLMUsage(stop_reason="tool_calls"),
+        )
     )
     await run.chat(session)
     assert any(
@@ -527,7 +532,8 @@ async def test_queued_failed_turn_cannot_reuse_an_idle_timestamp(
             await finish.wait()
         elif messages[-1].content == "queued failure":
             yield LLMResponse(
-                content_blocks=[ToolUseBlock(id="failing", name="Unknown")]
+                content_blocks=[ToolUseBlock(id="failing", name="Unknown")],
+                usage=LLMUsage(stop_reason="tool_calls"),
             )
             return
         async for chunk in original(messages, *args, **kwargs):
@@ -580,7 +586,8 @@ async def test_main_turn_that_absorbs_interrupt_cannot_arm_dream(
             except asyncio.CancelledError:
                 absorbed.set()
             yield LLMResponse(
-                content_blocks=[TextBlock(text="finished despite cancellation")]
+                content_blocks=[TextBlock(text="finished despite cancellation")],
+                usage=LLMUsage(stop_reason="stop"),
             )
             return
         async for chunk in original(messages, *args, **kwargs):
@@ -831,3 +838,151 @@ async def test_keepalive_only_provider_times_out_and_releases_queue(
         assert warning.message == "记忆整理超时，未保存记录。"
     finally:
         await provider.aclose()
+
+
+@pytest.mark.parametrize("finish", [None, "length", "unknown"])
+async def test_unconfirmed_main_responses_keep_the_text_without_earning_dream(
+    harness: Harness, install_provider, finish: str | None
+) -> None:
+    run = harness
+    session = run.manager.create_session()
+    streams = deque(
+        [
+            *(_sse(_openai_text("partial answer", finish)) for _ in range(6)),
+            *(_sse(_openai_text("complete answer", "stop")) for _ in range(6)),
+            _sse(_openai_text(notes("earned by completed calls"), "stop")),
+        ]
+    )
+    config = get_config().get_provider("default")
+    provider = OpenAICompatProvider(config)
+    await provider._client.aclose()
+    provider._client = httpx.AsyncClient(
+        base_url=config.base_url,
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, text=streams.popleft())
+        ),
+    )
+    install_provider(provider)
+    try:
+        await run.chat(session, 6)
+        results = [event for event in run.events if isinstance(event, TurnResultEvent)]
+        assert [event.subtype for event in results] == ["success"] * 6
+        assert [event.result for event in results] == ["partial answer"] * 6
+        await run.advance(271)
+        assert len(streams) == 7
+        assert not run.kernel.attempts
+        await run.chat(session, 5)
+        await run.advance(271)
+        assert len(streams) == 2
+        await run.chat(session)
+        await run.advance(271)
+        await run.until(lambda: bool(run.kernel.documents))
+        assert [doc.summary for doc in run.kernel.attempts] == [
+            "earned by completed calls"
+        ]
+    finally:
+        await provider.aclose()
+
+
+async def test_timeout_warns_while_cancellation_resistant_provider_holds_the_slot(
+    harness: Harness, monkeypatch
+) -> None:
+    monkeypatch.setattr(dream_module, "_GENERATION_TIMEOUT_SECONDS", 5)
+    monkeypatch.setattr(aside_module, "_CANCEL_WAIT_SECONDS", 1)
+    run = harness
+    first, queued, late = (run.manager.create_session() for _ in range(3))
+    await run.chat(first, 6)
+    await run.advance(1)
+    await run.chat(queued, 6)
+    gate = asyncio.Event()
+    started: list[str | None] = []
+    cancellations = 0
+    original = run.provider._generate
+
+    async def generate(messages, model, tools, stream, accumulator, options):
+        nonlocal cancellations
+        if (messages[-1].content or "").startswith("请整理这段会话"):
+            assert options is not None
+            started.append(options.session_id)
+            if options.session_id == first.session_id:
+                while not gate.is_set():
+                    try:
+                        await gate.wait()
+                    except asyncio.CancelledError:
+                        cancellations += 1
+                yield LLMResponse(
+                    content_blocks=[TextBlock(text=notes("late invalid result"))],
+                    usage=LLMUsage(stop_reason="stop"),
+                )
+                return
+        async for chunk in original(
+            messages, model, tools, stream, accumulator, options
+        ):
+            yield chunk
+
+    def has_notice(session: Session, fragment: str) -> bool:
+        return any(
+            isinstance(event, NoticeEvent)
+            and event.session_id == session.session_id
+            and fragment in event.message
+            for event in run.events
+        )
+
+    monkeypatch.setattr(run.provider, "_generate", generate)
+    run.provider.replies.extend((notes("queued result"), notes("late entrant result")))
+    try:
+        await run.advance(269.25)
+        await run.until(lambda: bool(started))
+        await run.advance(1)
+        assert started == [first.session_id]
+        await run.advance(5)
+        await run.until(lambda: cancellations == 1)
+        assert not gate.is_set()
+        assert has_notice(first, "记忆整理超时")
+        assert has_notice(queued, "队列已暂停")
+
+        await run.chat(late, 6)
+        for _ in range(3):
+            await run.advance(1.25)
+        await run.advance(271)
+        await run.until(lambda: has_notice(late, "队列已暂停"))
+        assert cancellations == 3
+        assert started == [first.session_id]
+        assert not run.kernel.attempts
+
+        gate.set()
+        await run.until(lambda: len(run.kernel.documents) == 2)
+        assert started == [first.session_id, queued.session_id, late.session_id]
+        assert has_notice(queued, "队列已恢复")
+        assert has_notice(late, "队列已恢复")
+        assert [doc.summary for doc in run.kernel.attempts] == [
+            "queued result",
+            "late entrant result",
+        ]
+    finally:
+        gate.set()
+
+
+async def test_completed_generation_seen_after_deadline_cannot_save(
+    harness: Harness, monkeypatch
+) -> None:
+    monkeypatch.setattr(dream_module, "_GENERATION_TIMEOUT_SECONDS", 5)
+    run = harness
+    session = run.manager.create_session()
+    await run.chat(session, 6)
+    original = run.provider._generate
+
+    async def generate(*args):
+        run.clock_offset += 6
+        async for chunk in original(*args):
+            yield chunk
+
+    monkeypatch.setattr(run.provider, "_generate", generate)
+    run.provider.replies.append(notes("expired before storage"))
+    await run.advance(271)
+    await run.completed(1)
+    assert any(
+        isinstance(event, NoticeEvent) and "记忆整理超时" in event.message
+        for event in run.events
+    )
+    assert not run.kernel.attempts
