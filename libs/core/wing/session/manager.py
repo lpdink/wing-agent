@@ -249,7 +249,7 @@ class SessionManager:
         config = config if config is not None else get_config()
         idle_seconds = config.memory.dream_idle_seconds
         self._dream_settings = (
-            DreamSettings(idle_seconds, asyncio.Lock())
+            DreamSettings(idle_seconds)
             if idle_seconds is not None and memory is not None
             else None
         )

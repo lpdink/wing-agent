@@ -33,8 +33,8 @@ async def test_dreams_append_with_the_frozen_prefix_and_visible_outcomes(
     await probe.restart_gateway()
     probe.register(
         MODEL,
-        _answer("main 1"),
-        *(_answer(f"main {i}") for i in range(2, 7)),
+        Turn.of(text="partial main reply", truncated=True),
+        *(_answer(f"main {i}") for i in range(1, 7)),
         _answer(json.dumps([_record("zeolite policy"), _record("opal setup")])),
         *(_answer(f"main {i}") for i in range(7, 13)),
         _answer(json.dumps([_record("basalt verification")])),
@@ -43,10 +43,13 @@ async def test_dreams_append_with_the_frozen_prefix_and_visible_outcomes(
     )
     session = await probe.session(model=MODEL)
     http = probe.driver_required.http
+    partial = await session.chat("truncated main")
+    assert partial.data["subtype"] == "success"
+    assert partial.data["result"] == "partial main reply"
     for index in range(1, 6):
         await session.chat(f"task {index}")
     await session.watch.expect_none("aside_started", where=DREAM, within=1.2)
-    assert len(probe.requests_for(MODEL)) == 5
+    assert len(probe.requests_for(MODEL)) == 6
 
     await session.chat("task 6")
     await session.watch.expect("done")
@@ -58,7 +61,7 @@ async def test_dreams_append_with_the_frozen_prefix_and_visible_outcomes(
     await session.watch.expect("notice", where={"message": "记忆整理已保存 2 条。"})
     assert probe.history(session).records == before.records
 
-    main, dream = (probe.context(MODEL, index) for index in (5, 6))
+    main, dream = (probe.context(MODEL, index) for index in (6, 7))
     assert {k: v for k, v in main.body.items() if k != "messages"} == {
         k: v for k, v in dream.body.items() if k != "messages"
     }
@@ -116,7 +119,7 @@ async def test_dreams_append_with_the_frozen_prefix_and_visible_outcomes(
         "notice", where={"level": "warning", "message": "记忆整理失败，未保存记录。"}
     )
     await session.watch.expect_none("aside_started", where=DREAM, within=1.2)
-    assert len(probe.requests_for(MODEL)) == 21
+    assert len(probe.requests_for(MODEL)) == 22
     missing = await http.request(
         "POST", "/api/memory/query", body={"text": "forbidden halite"}
     )

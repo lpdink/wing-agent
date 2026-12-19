@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -97,6 +97,7 @@ class AsideChannel:
         self._stream = stream
         self._closing = closing
         self._tasks: dict[str, asyncio.Task[AsideResult]] = {}
+        self._cancellations: set[asyncio.Task[None]] = set()
 
     @property
     def running(self) -> bool:
@@ -115,11 +116,25 @@ class AsideChannel:
             SessionBusyError: 会话正在拆解。
             InvalidInputError: ``request_id`` 与另一条在飞旁路相同（身份冲突 → 400）。
         """
+        aside_id = request_id or uuid.uuid4().hex
+        task = self.start(spec, aside_id)
+        try:
+            return await task
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is None or current.cancelling() == 0:
+                # 子任务被外部取消（interrupt / shutdown），本协程自身没被取消。
+                raise AsideInterrupted(_INTERRUPTED_MESSAGE) from None
+            # 调用方自己被取消（客户端断连）：连带收掉子任务再走。
+            await self._cancel(aside_id)
+            raise
+
+    def start(self, spec: AsideSpec, aside_id: str) -> asyncio.Task[AsideResult]:
+        """Freeze and register a generation synchronously for callers that own its deadline."""
         if self._closing():
             from wing.agent.core import SessionBusyError
 
             raise SessionBusyError("session is shutting down")
-        aside_id = request_id or uuid.uuid4().hex
         if aside_id in self._tasks:
             # 同一个 id 不能代表两条在飞请求：覆盖登记会让前一条脱离取消面
             # （`cancel_all` / 逐出海枯），它的答案也没人认领。
@@ -143,16 +158,12 @@ class AsideChannel:
         )
         self._tasks[aside_id] = task
         task.add_done_callback(lambda done: self._forget(aside_id, done))
-        try:
-            return await task
-        except asyncio.CancelledError:
-            current = asyncio.current_task()
-            if current is None or current.cancelling() == 0:
-                # 子任务被外部取消（interrupt / shutdown），本协程自身没被取消。
-                raise AsideInterrupted(_INTERRUPTED_MESSAGE) from None
-            # 调用方自己被取消（客户端断连）：连带收掉子任务再走。
-            await self._cancel(aside_id)
-            raise
+        return task
+
+    def cancel_in_background(self, task: asyncio.Task[AsideResult]) -> None:
+        cleanup = asyncio.create_task(self._cancel_with_retries((task,)))
+        self._cancellations.add(cleanup)
+        cleanup.add_done_callback(self._cancellations.discard)
 
     async def cancel_all(self) -> None:
         """取消全部在飞旁路（interrupt / shutdown 的收口点）。
@@ -167,9 +178,14 @@ class AsideChannel:
         warning 级 `notice`（会话作用域）。此时 `running` 仍为 True——那是诚实状态
         （真的还有一次模型调用在飞），逐出因此继续被钉住，由用户可见的信号解释原因。
         """
+        await self._cancel_with_retries(self._tasks.values())
+
+    async def _cancel_with_retries(
+        self, candidates: Iterable[asyncio.Task[AsideResult]]
+    ) -> None:
         pending: set[asyncio.Task[AsideResult]] = set()
         for attempt in range(1, _CANCEL_ATTEMPTS + 1):
-            tasks = [task for task in self._tasks.values() if not task.done()]
+            tasks = [task for task in candidates if not task.done()]
             if not tasks:
                 return
             for task in tasks:

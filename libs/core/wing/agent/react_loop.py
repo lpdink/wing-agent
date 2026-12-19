@@ -27,6 +27,7 @@ from wing.hooks import hooks
 from wing.request_context import reset_request_context, set_request_context
 from wing.schema import ContentBlock, LLMRetryStage, LLMUsage, Message, usage_wire
 from wing.schema.cache import PURPOSE_MAIN
+from wing.schema.llm import TEXT_STOP_REASONS
 from wing.store import HistoryWriteUncertain
 
 from .event_sink import AgentEventSink
@@ -133,6 +134,7 @@ class ReActLoop:
         self._current_cwd = current_cwd
         self._stream = stream
         self.successful_main_calls = 0
+        self._dream_call_confirmed = False
         self._set_working = set_working
         # 运行时可变配置（由 WingAgent 在构造与 provider 切换时同步）
         self.max_turns: int | None = None
@@ -391,8 +393,14 @@ class ReActLoop:
             interrupted_exc = e
 
         self._cm.add_messages([assistant_msg, *tc_results])
-        if interrupted_exc is None:
-            self.successful_main_calls += 1
+        if interrupted_exc is None and self._dream_call_confirmed:
+            call_ids = [call.id for call in pending_tool_calls]
+            if (
+                all(call_ids)
+                and len(set(call_ids)) == len(call_ids)
+                and call_ids == [result.tool_call_id for result in tc_results]
+            ):
+                self.successful_main_calls += 1
 
         # 轮边界：本轮内容已提交进链（assistant Message + tool 结果），
         # 当前 accumulator 置空——未提交投影失效，避免中途订阅者把已提交
@@ -486,6 +494,8 @@ class ReActLoop:
         )
 
         if assistant_msg.tool_calls:
+            if self._dream_call_confirmed and self._has_unfinished_tool_calls(provider):
+                self._dream_call_confirmed = False
             return assistant_msg
 
         if not (assistant_msg.content or "").strip():
@@ -553,6 +563,8 @@ class ReActLoop:
         final_stop_reason: str | None = None
         final_attempt: int | None = None
         usage_attempt: int | None = None
+        tool_attempts: set[int | None] = set()
+        self._dream_call_confirmed = False
         # 缓存账本本次调用只记一次账（上游多帧报 usage 时按第一帧）。
         observed = False
         cwd = self._current_cwd()
@@ -578,6 +590,11 @@ class ReActLoop:
 
                 if chunk.content:
                     self._sink.llm_text(chunk.content)
+
+                if chunk.tool_attempted or chunk.tool_calls or chunk.tool_call_deltas:
+                    tool_attempts.add(
+                        accumulator.attempt if accumulator is not None else None
+                    )
 
                 if chunk.content_blocks is not None:
                     # provider 产出的权威块数组（最终 chunk 携带）
@@ -686,7 +703,7 @@ class ReActLoop:
             and final_attempt == usage_attempt == current_attempt
         ):
             self._sink.llm_call_finished(final_stop_reason)
-        return Message(
+        message = Message(
             role="assistant",
             content_blocks=content_blocks,
             usage=last_usage,
@@ -694,3 +711,16 @@ class ReActLoop:
             model_name=model if not (last_usage and last_usage.model) else None,
             workspace=workspace,
         )
+        # Dream admission uses the final attempt's confirmation. The main turn keeps its existing tolerance.
+        if final_attempt == current_attempt:
+            if message.tool_calls:
+                self._dream_call_confirmed = final_stop_reason in {
+                    "tool_calls",
+                    "tool_use",
+                }
+            else:
+                self._dream_call_confirmed = (
+                    final_stop_reason in TEXT_STOP_REASONS
+                    and current_attempt not in tool_attempts
+                )
+        return message

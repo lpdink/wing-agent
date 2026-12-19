@@ -8,6 +8,9 @@ from typing import overload
 from pydantic import BaseModel
 
 
+TEXT_STOP_REASONS = frozenset({"stop", "end_turn", "stop_sequence"})
+
+
 class LLMRetryStage(StrEnum):
     """Model call boundaries that own retry observations."""
 

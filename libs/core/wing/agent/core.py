@@ -193,7 +193,7 @@ class WingAgent:
             closing=lambda: self.closing,
         )
         self._dream = (
-            Dreaming(self, self._loop, memory, dream_settings)
+            Dreaming(self, self._loop, self._aside, memory, dream_settings)
             if memory is not None and dream_settings is not None
             else None
         )
