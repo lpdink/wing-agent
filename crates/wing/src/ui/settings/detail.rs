@@ -75,9 +75,7 @@ pub(crate) fn detail_lines(
     }
 
     buf.blank();
-    if node.has_default
-        && let Some(default) = &node.default
-    {
+    if let Some(default) = node.display_default() {
         buf.push(Line::from(vec![
             Span::styled("默认  ".to_string(), dim),
             Span::styled(json_text(default), text),
@@ -280,6 +278,28 @@ mod tests {
         assert!(
             joined.contains("providers[0].timeout_first_chunk"),
             "{joined}"
+        );
+    }
+
+    #[test]
+    fn memory_settings_detail_displays_the_declared_null_default() {
+        let memory: SettingNode = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/memory_settings_wire.json"
+        ))
+        .expect("Python settings projection");
+        let dream = &memory.children[0];
+        assert_eq!(dream.key, "dream_idle_seconds");
+        let lines = detail_lines(
+            Some(dream),
+            &row(&dream.path, &dream.key),
+            &palette(),
+            80,
+            20,
+        );
+        assert!(
+            texts(&lines)
+                .iter()
+                .any(|line| line.contains("默认  (null)"))
         );
     }
 

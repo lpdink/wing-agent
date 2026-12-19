@@ -11,7 +11,7 @@ CONTENT_LIMIT = 8192
 
 
 class InvalidMemory(ValueError):
-    """The caller can correct the input using a public, content-free hint."""
+    """The operation rejected input that the caller can correct."""
 
 
 class MemoryNotFound(LookupError):
@@ -92,10 +92,16 @@ class Lookup:
 
 
 class MemoryKernel(Protocol):
-    async def save(self, document: Document) -> None: ...
+    async def save(self, document: Document) -> None:
+        """Return after durable, queryable commit. Identical replays succeed; other reuse raises MemoryConflict."""
+        ...
 
     @overload
-    async def query(self, request: Search) -> list[Hit]: ...
+    async def query(self, request: Search) -> list[Hit]:
+        """Return ordered hits within the requested limit and sources, or raise InvalidMemory for unusable terms."""
+        ...
 
     @overload
-    async def query(self, request: Lookup) -> Document | None: ...
+    async def query(self, request: Lookup) -> Document | None:
+        """Return the matching visible document, or None when missing or hidden."""
+        ...

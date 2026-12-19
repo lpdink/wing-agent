@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import traceback
 from dataclasses import replace
 from datetime import datetime
 from typing import overload
@@ -143,7 +144,6 @@ async def test_save_rejects_invalid_note_fields(field, value):
     ("origin", "field"),
     [
         (Origin(session_id="", model_name="model"), "session_id"),
-        (Origin(session_id=" ", model_name="model"), "session_id"),
         (Origin(session_id="../session", model_name="model"), "session_id"),
         (Origin(session_id="s", model_name="\n"), "model_name"),
         (Origin(session_id="s", model_name="m\x00"), "model_name"),
@@ -169,9 +169,19 @@ async def test_save_rejects_invalid_explicit_origins(origin, field):
             "session_id",
         ),
         (replace(DREAM, model_name=None), "model_name"),
+        (replace(DREAM, message_uuid=None), "message_uuid"),
+        (replace(DREAM, ts=None), "ts"),
+        (replace(DREAM, ts="not a time"), "ts"),
+        (replace(TRACE, ts="2026-06-01"), "ts"),
+        (replace(TRACE, session_id=None), "session_id"),
         (
             Document(
-                id="e", source="explicit", content="note", summary="s", workspace="/w"
+                id="e",
+                source="explicit",
+                ts=DREAM.ts,
+                content="note",
+                summary="s",
+                workspace="/w",
             ),
             "session_id",
         ),
@@ -208,7 +218,13 @@ async def test_internal_replay_and_trace_visibility_across_service_instances():
         ],
         "warnings": ["轨迹索引尚未追平"],
     }
-    enabled.trace_warnings.clear()
+    assert (await enabled.query(id=DREAM.id)).warnings is None
+    assert (await enabled.query(id=TRACE.id)).warnings == search.warnings
+    reported = ["轨迹索引暂时不可用"]
+    enabled.trace_warnings = reported
+    reported.clear()
+    assert (await enabled.query(text="recovery")).warnings == ["轨迹索引暂时不可用"]
+    enabled.trace_warnings = []
     assert search.warnings == ["轨迹索引尚未追平"]
     detail = await enabled.query(id=TRACE.id, limit=10)
     assert kernel.requests[-1] == Lookup(
@@ -284,7 +300,7 @@ async def test_query_accepts_maximum_code_points_and_opaque_ids():
     assert (await service.query(id=opaque_id)).items[0].id == opaque_id
 
 
-HIT = Hit(id="shown", source="explicit", summary="excerpt")
+HIT = Hit(id="shown", source="explicit", summary="excerpt", ts=DREAM.ts)
 
 
 @pytest.mark.parametrize(
@@ -292,7 +308,8 @@ HIT = Hit(id="shown", source="explicit", summary="excerpt")
     [
         None,
         [DREAM],
-        [Hit(id="private", source="trace", summary="hidden")],
+        [Hit(id="private", source="trace", session_id="s", summary="hidden")],
+        [HIT.model_copy(update={"ts": "not a time"})],
         [Hit(id="malformed", source="explicit", session_id="../s", summary="text")],
         [Hit(id="malformed", source="explicit", summary="\ud800")],
         [Hit(id="malformed", source="explicit", summary="x" * 241)],
@@ -310,18 +327,37 @@ async def test_malformed_search_results_fail_instead_of_returning_partial_hits(r
 
 
 @pytest.mark.asyncio
+async def test_trace_hits_require_a_session_even_when_history_is_enabled():
+    kernel = AsyncMock(spec=InMemoryKernel)
+    kernel.query.return_value = [
+        Hit(id="unattributed", source="trace", summary="excerpt")
+    ]
+    with pytest.raises(MemoryUnavailable, match="search result"):
+        await MemoryService(kernel, index_history=True).query(text="query")
+
+
+@pytest.mark.asyncio
 async def test_search_results_must_respect_requested_limit():
     kernel = AsyncMock(spec=InMemoryKernel)
     kernel.query.return_value = [
         HIT,
-        Hit(id="extra", source="explicit", summary="extra"),
+        Hit(id="extra", source="explicit", summary="extra", ts=DREAM.ts),
     ]
     with pytest.raises(MemoryUnavailable, match="search result"):
         await MemoryService(kernel).query(text="query", limit=1)
 
 
 @pytest.mark.parametrize(
-    "result", [HIT, replace(DREAM, id="wrong-id"), replace(DREAM, content="x\x00")]
+    "result",
+    [
+        HIT,
+        replace(DREAM, id="wrong-id"),
+        replace(TRACE, id="wrong-trace-id"),
+        replace(DREAM, content="x\x00"),
+        replace(DREAM, ts="not a time"),
+        replace(DREAM, model_name=None),
+        replace(DREAM, message_uuid=None),
+    ],
 )
 @pytest.mark.asyncio
 async def test_malformed_lookup_results_are_unavailable(result):
@@ -343,7 +379,7 @@ async def test_lookup_does_not_expose_trace_from_nonconforming_kernel():
 async def test_save_rejects_bad_kernel_commit_signal():
     kernel = AsyncMock(spec=InMemoryKernel)
     kernel.save.return_value = False
-    with pytest.raises(MemoryUnavailable, match="storage is unavailable"):
+    with pytest.raises(MemoryUnavailable, match="save result"):
         await MemoryService(kernel).save(DREAM)
 
 
@@ -353,14 +389,19 @@ async def test_kernel_failures_hide_private_details(error, caplog):
     kernel = AsyncMock(spec=InMemoryKernel)
     kernel.save.side_effect = kernel.query.side_effect = error("private-sample-text")
     service = MemoryService(kernel)
-    expected = MemoryConflict if error is MemoryConflict else MemoryUnavailable
-    for call in (
-        lambda: service.save(DREAM),
-        lambda: service.query(text="query"),
-        lambda: service.query(id=DREAM.id),
+    for operation, call in (
+        ("save", lambda: service.save(DREAM)),
+        ("search", lambda: service.query(text="query")),
+        ("lookup", lambda: service.query(id=DREAM.id)),
     ):
-        with pytest.raises(expected) as exc:
+        with pytest.raises(MemoryUnavailable) as exc:
             await call()
+        expected = (
+            MemoryConflict
+            if error is MemoryConflict and operation == "save"
+            else MemoryUnavailable
+        )
+        assert type(exc.value) is expected
         assert "private-sample-text" not in str(exc.value)
         assert exc.value.__suppress_context__
     assert "private-sample-text" not in caplog.text
@@ -368,11 +409,16 @@ async def test_kernel_failures_hide_private_details(error, caplog):
 
 
 @pytest.mark.asyncio
-async def test_kernel_search_can_report_unusable_terms():
+async def test_kernel_search_reports_unusable_terms_without_diagnostics(caplog):
+    async def reject(_request):
+        raise InvalidMemory("private adapter error") from ValueError("private cause")
+
     kernel = AsyncMock(spec=InMemoryKernel)
-    kernel.query.side_effect = InvalidMemory("Add another search term.")
-    with pytest.raises(InvalidMemory, match="Add another search term"):
+    kernel.query.side_effect = reject
+    with pytest.raises(InvalidMemory, match="specific search term") as exc:
         await MemoryService(kernel).query(text="查")
+    assert "private" not in "".join(traceback.format_exception(exc.value))
+    assert "private" not in caplog.text
 
 
 @pytest.mark.parametrize("operation", ["save", "text", "id"])
@@ -399,7 +445,46 @@ async def test_kernel_deadlines_cancel_pending_calls(operation, monkeypatch):
             await service.query(text="request")
         else:
             await service.query(id="request")
-    assert cancelled.is_set()
+    await asyncio.wait_for(cancelled.wait(), timeout=1)
+
+
+@pytest.mark.parametrize("saving", [True, False])
+@pytest.mark.parametrize("fail_after_cancel", [True, False])
+@pytest.mark.asyncio
+async def test_deadline_does_not_wait_for_cancellation_cleanup(
+    saving, fail_after_cancel, monkeypatch
+):
+    monkeypatch.setattr(memory_module, "_SAVE_TIMEOUT", 0)
+    monkeypatch.setattr(memory_module, "_QUERY_TIMEOUT", 0)
+    cleanup_started = asyncio.Event()
+    cleanup_allowed = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def slow(_request):
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cleanup_started.set()
+            await cleanup_allowed.wait()
+            cleaned.set()
+            if fail_after_cancel:
+                raise OSError("late adapter failure")
+            return None if saving else []
+
+    kernel = AsyncMock(spec=InMemoryKernel)
+    kernel.save.side_effect = kernel.query.side_effect = slow
+    service = MemoryService(kernel)
+    try:
+        call = service.save(DREAM) if saving else service.query(text="query")
+        with pytest.raises(TimeoutError, match="timed out"):
+            await asyncio.wait_for(call, timeout=1)
+        await asyncio.wait_for(cleanup_started.wait(), timeout=1)
+        assert not cleaned.is_set()
+    finally:
+        cleanup_allowed.set()
+    await asyncio.wait_for(cleaned.wait(), timeout=1)
+    await asyncio.sleep(0)
+    assert not service._kernel_tasks
 
 
 @pytest.mark.asyncio
@@ -424,8 +509,17 @@ async def test_session_lifecycle_keeps_same_injected_memory_service(tmp_path):
     store = FileSessionStore(tmp_path / "sessions")
     memory = MemoryService(InMemoryKernel())
     manager = SessionManager({"file": store}, memory=memory)
-    session = manager.create_session()
+    session = manager.create_session(session_id="　")
     assert session.agent.memory is memory
+    receipt = await memory.save_explicit(
+        summary="note",
+        content="details",
+        origin=Origin(session_id=session.session_id, model_name="synthetic"),
+    )
+    assert receipt.session_id == "　"
+    assert (await memory.query(text="details")).items[
+        0
+    ].session_id == session.session_id
 
     old_agent = session.agent
     await session.switch_template(

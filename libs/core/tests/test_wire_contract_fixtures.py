@@ -167,6 +167,9 @@ CREATE_FIXTURE = (
     REPO_ROOT / "crates/wing-api-client/tests/fixtures/session_create_wire.json"
 )
 EVENTS_FIXTURE = REPO_ROOT / "crates/wing/tests/fixtures/wire_events.jsonl"
+MEMORY_SETTINGS_FIXTURE = (
+    REPO_ROOT / "crates/wing/tests/fixtures/memory_settings_wire.json"
+)
 
 #: 创建即带名用的标题。ASCII：本文件的值全 ASCII（规避 ensure_ascii 差异），
 #: 但**非 null**——镜像的 `title` 带 `#[serde(default)]`，全 null 样本挡不住改名。
@@ -1071,6 +1074,14 @@ def create_response_payload() -> dict[str, str]:
     return {"create_response": created.content.decode()}
 
 
+def memory_settings_node_payload() -> str:
+    from wing.config import build_catalog
+    from wing.gateway.projection import build_settings_node
+
+    memory = next(node for node in build_catalog().children if node.key == "memory")
+    return build_settings_node(memory).model_dump_json(indent=2) + "\n"
+
+
 def _render(value: object) -> str:
     return json.dumps(value, indent=2, ensure_ascii=True) + "\n"
 
@@ -1095,6 +1106,7 @@ def test_fixtures_match_real_serialization() -> None:
         STATUS_FIXTURE: _render(session_status_payload()),
         CREATE_FIXTURE: _render(create_response_payload()),
         EVENTS_FIXTURE: _render_jsonl(event_frames()),
+        MEMORY_SETTINGS_FIXTURE: memory_settings_node_payload(),
     }
     for path, content in expected.items():
         assert path.read_text() == content, (
@@ -1372,3 +1384,5 @@ if __name__ == "__main__":
     print(f"wrote {STATUS_FIXTURE}")
     print(f"wrote {CREATE_FIXTURE}")
     print(f"wrote {EVENTS_FIXTURE}")
+    MEMORY_SETTINGS_FIXTURE.write_text(memory_settings_node_payload(), encoding="utf-8")
+    print(f"wrote {MEMORY_SETTINGS_FIXTURE}")
