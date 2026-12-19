@@ -248,8 +248,9 @@ def test_runtime_uses_startup_config_and_closes_memory(
 
 
 def test_trace_is_scheduled_and_closes_before_the_kernel(
-    kernel: Mock, _isolate_config: Config, monkeypatch: pytest.MonkeyPatch
+    kernel_factory: Mock, _isolate_config: Config, monkeypatch: pytest.MonkeyPatch
 ):
+    kernel = kernel_factory.return_value
     _isolate_config.memory.index_history = True
     trace = Mock(close=AsyncMock(), tick=Mock(return_value=None))
     trace_factory = Mock(return_value=trace)
@@ -257,10 +258,14 @@ def test_trace_is_scheduled_and_closes_before_the_kernel(
     server = GatewayServer()
     assert server.runtime.trace is trace
     assert "memory-trace" in server._background.jobs
-    file_store, service, path = trace_factory.call_args.args
+    file_store, service, cursors = trace_factory.call_args.args
     assert file_store.root == _isolate_config.sessions.resolved_path()
     assert service is server.runtime.memory
-    assert path == get_config_path().parent / "memory" / "memory.db"
+    kernel_factory.assert_called_once_with(
+        get_config_path().parent / "memory" / "memory.db"
+    )
+    kernel.trace_cursors.assert_called_once_with(file_store.root)
+    assert cursors is kernel.trace_cursors.return_value
     kernel.close.side_effect = trace.close.assert_awaited_once
     monkeypatch.setattr(
         server._terminals,

@@ -9,6 +9,7 @@ from contextlib import closing
 from stat import S_IMODE
 
 import pytest
+import pytest_asyncio
 
 from wing.background.memory_trace import trace_job
 from wing.memory import trace
@@ -43,15 +44,20 @@ class _Kernel:
         return []
 
 
-@pytest.fixture
-def rig(tmp_path):
-    return FileSessionStore(tmp_path / "sessions"), _Kernel(), tmp_path / "memory.db"
+@pytest_asyncio.fixture
+async def rig(tmp_path):
+    path = tmp_path / "memory.db"
+    cursor_kernel = SQLiteKernel(path)
+    try:
+        yield FileSessionStore(tmp_path / "sessions"), _Kernel(), path, cursor_kernel
+    finally:
+        await cursor_kernel.close()
 
 
 def _index(rig):
-    store, kernel, path = rig
+    store, kernel, _, cursor_kernel = rig
     memory = MemoryService(kernel, index_history=True)
-    return TraceIndexer(store, memory, path), memory
+    return TraceIndexer(store, memory, cursor_kernel.trace_cursors(store.root)), memory
 
 
 async def _step(index):
@@ -109,7 +115,7 @@ def _cursor(path, sid):
 
 @pytest.mark.asyncio
 async def test_projection_attribution_privacy_and_mixed_history(rig):
-    store, kernel, path = rig
+    store, kernel, path, _ = rig
     store.save_metadata(
         "one", SessionMetadata(model_name="latest-model", workspace="/latest")
     )
@@ -240,7 +246,7 @@ async def test_projection_attribution_privacy_and_mixed_history(rig):
 
 @pytest.mark.asyncio
 async def test_tool_boundaries_partial_line_and_ambiguous_matches(rig, monkeypatch):
-    store, kernel, path = rig
+    store, kernel, path, _ = rig
     monkeypatch.setattr(trace, "_READ_LINES", 1)
     log = store.open_log("one")
     log.append([_user("u", "ready")])
@@ -296,7 +302,7 @@ async def test_tool_boundaries_partial_line_and_ambiguous_matches(rig, monkeypat
 
 @pytest.mark.asyncio
 async def test_reader_does_not_index_an_uncertain_append(rig, monkeypatch):
-    store, kernel, path = rig
+    store, kernel, path, _ = rig
     log = store.open_log("one")
     log.append([_user("confirmed", "durable")])
     durable = _history(store, "one").stat().st_size
@@ -327,7 +333,7 @@ async def test_reader_does_not_index_an_uncertain_append(rig, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_long_documents_and_oversized_or_malformed_lines(rig, monkeypatch):
-    store, kernel, path = rig
+    store, kernel, path, _ = rig
     monkeypatch.setattr(history, "_MAX_LINE_BYTES", 40_000)
     monkeypatch.setattr(trace, "_READ_BYTES", 4096)
     log = store.open_log("one")
@@ -366,7 +372,7 @@ async def test_long_documents_and_oversized_or_malformed_lines(rig, monkeypatch)
 async def test_failures_before_and_after_last_save_leave_replayable_cursor(
     rig, monkeypatch
 ):
-    store, kernel, path = rig
+    store, kernel, path, _ = rig
     store.open_log("one").append(
         [
             _assistant(
@@ -413,7 +419,7 @@ async def test_failures_before_and_after_last_save_leave_replayable_cursor(
 
 @pytest.mark.asyncio
 async def test_live_archive_gzip_restart_crc_and_restore(rig, monkeypatch):
-    store, kernel, path = rig
+    store, kernel, path, _ = rig
     log = store.open_log("one")
     log.append([_user(f"row-{i}", "evidence " + "a" * 1000) for i in range(12)])
     monkeypatch.setattr(trace, "_READ_BYTES", 1300)
@@ -447,6 +453,11 @@ async def test_live_archive_gzip_restart_crc_and_restore(rig, monkeypatch):
 
         with monkeypatch.context() as patch:
             patch.setattr(gzip, "GzipFile", count_open)
+
+            def forbid_staging(*args, **kwargs):
+                pytest.fail("gzip trace wrote an unbounded temporary copy")
+
+            patch.setattr(history, "TemporaryFile", forbid_staging, raising=False)
             await _steps(restarted)
             assert opens == 1
             await _step(restarted)
@@ -465,7 +476,7 @@ async def test_live_archive_gzip_restart_crc_and_restore(rig, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_pauses_conflict_and_shrink_and_keeps_other_sources_moving(rig):
-    store, kernel, path = rig
+    store, kernel, path, _ = rig
     store.open_log("shrink").append([_user("s", "confirmed")])
     index, memory = _index(rig)
     try:
@@ -496,7 +507,7 @@ async def test_pauses_conflict_and_shrink_and_keeps_other_sources_moving(rig):
 
 @pytest.mark.asyncio
 async def test_job_is_nonblocking_nonreentrant_and_close_waits(rig, monkeypatch):
-    store, kernel, path = rig
+    store, kernel, path, _ = rig
     monkeypatch.setattr(trace, "_SAVE_LIMIT", 1)
     store.open_log("one").append(
         [
@@ -552,7 +563,7 @@ async def test_job_is_nonblocking_nonreentrant_and_close_waits(rig, monkeypatch)
 async def test_discovery_plain_preferred_and_same_uuid_distinct_sources(
     rig, monkeypatch
 ):
-    store, kernel, path = rig
+    store, kernel, path, _ = rig
     monkeypatch.setattr(trace, "_DISCOVERY_LIMIT", 1)
     store.open_log("archived").append([_user("same", "plain")])
     store.archive("archived")
@@ -574,7 +585,7 @@ async def test_discovery_plain_preferred_and_same_uuid_distinct_sources(
         await index.close()
     foreign = FileSessionStore(store.root.parent / "foreign")
     foreign.open_log("fork").append([_user("same", "other root")])
-    second, _ = _index((foreign, kernel, path))
+    second, _ = _index((foreign, kernel, path, rig[3]))
     try:
         await _steps(second)
         assert len(kernel.docs) == 3
@@ -584,7 +595,7 @@ async def test_discovery_plain_preferred_and_same_uuid_distinct_sources(
 
 @pytest.mark.asyncio
 async def test_partial_tail_does_not_hide_complete_assistant_text(rig):
-    store, kernel, path = rig
+    store, kernel, path, _ = rig
     store.open_log("one").append([_assistant("a", TextBlock(text="standalone"))])
     fp = _history(store, "one")
     complete_offset = fp.stat().st_size
@@ -609,7 +620,7 @@ async def test_partial_tail_does_not_hide_complete_assistant_text(rig):
 
 @pytest.mark.asyncio
 async def test_whitespace_between_tool_rows_preserves_pairing(rig, monkeypatch):
-    store, kernel, path = rig
+    store, kernel, path, _ = rig
     monkeypatch.setattr(trace, "_READ_LINES", 1)
     log = store.open_log("one")
     log.append([_assistant("a", _call("t", command="run"))])
@@ -630,7 +641,7 @@ async def test_whitespace_between_tool_rows_preserves_pairing(rig, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_large_legal_records_and_groups_are_segmented(rig):
-    store, kernel, path = rig
+    store, kernel, path, _ = rig
     log = store.open_log("one")
     big_user = "字" * 2_800_000
     result = "x" * 2_900_000
@@ -665,7 +676,7 @@ async def test_large_legal_records_and_groups_are_segmented(rig):
 async def test_resource_limit_keeps_cursor_and_retries_changed_history(
     rig, monkeypatch, limit
 ):
-    store, kernel, path = rig
+    store, kernel, path, _ = rig
     if limit == "row":
         monkeypatch.setattr(history, "_MAX_LINE_BYTES", 350)
     else:
@@ -700,7 +711,7 @@ async def test_resource_limit_keeps_cursor_and_retries_changed_history(
 async def test_live_discovery_fault_stays_visible_and_archive_progresses(
     rig, monkeypatch
 ):
-    store, kernel, _ = rig
+    store, kernel, _, _ = rig
     monkeypatch.setattr(trace, "_DISCOVERY_LIMIT", 2)
     for i in range(4):
         store.open_log(f"live-{i}").append([_user(f"live-{i}", "still readable")])
@@ -738,7 +749,7 @@ async def test_live_discovery_fault_stays_visible_and_archive_progresses(
 
 @pytest.mark.asyncio
 async def test_busy_sources_do_not_starve_a_later_discovery_page(rig, monkeypatch):
-    store, kernel, path = rig
+    store, kernel, path, _ = rig
     ids = [f"hot-{i:02}" for i in range(16)] + ["cold"]
 
     def scan(*, archived):
@@ -766,7 +777,7 @@ async def test_busy_sources_do_not_starve_a_later_discovery_page(rig, monkeypatc
 
 @pytest.mark.asyncio
 async def test_reconcile_detects_a_missing_directory_but_not_archive_move(rig):
-    store, _, path = rig
+    store, _, path, _ = rig
     for sid in ("gone", "moved"):
         store.open_log(sid).append([_user(sid, "indexed evidence")])
     index, memory = _index(rig)
@@ -784,7 +795,7 @@ async def test_reconcile_detects_a_missing_directory_but_not_archive_move(rig):
 
 @pytest.mark.asyncio
 async def test_empty_gzip_member_is_valid_but_empty_file_and_truncation_retry(rig):
-    store, _, path = rig
+    store, _, path, _ = rig
     for sid, data in (
         ("valid", gzip.compress(b"")),
         ("empty", b""),
@@ -813,7 +824,7 @@ async def test_empty_gzip_member_is_valid_but_empty_file_and_truncation_retry(ri
 
 @pytest.mark.asyncio
 async def test_close_drains_a_batch_parked_between_ticks(rig, monkeypatch):
-    store, kernel, path = rig
+    store, kernel, path, _ = rig
     monkeypatch.setattr(trace, "_SAVE_LIMIT", 1)
     store.open_log("one").append(
         [
@@ -834,7 +845,7 @@ async def test_close_drains_a_batch_parked_between_ticks(rig, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_trace_omits_invalid_legacy_times_and_confirms_the_batch(rig):
-    store, kernel, path = rig
+    store, kernel, path, _ = rig
     stamp = "2026-06-01T10:20:00"
     history_path = _history(store, "one")
     history_path.parent.mkdir(parents=True)
@@ -867,24 +878,32 @@ async def test_trace_and_kernel_keep_a_shared_database_private(tmp_path):
     path = tmp_path / "memory" / "memory.db"
     kernel = SQLiteKernel(path)
     memory = MemoryService(kernel, index_history=True)
-    index = TraceIndexer(FileSessionStore(tmp_path / "sessions"), memory, path)
+    store = FileSessionStore(tmp_path / "sessions")
+    index = TraceIndexer(store, memory, kernel.trace_cursors(store.root))
     try:
         await _step(index)
         assert S_IMODE(path.parent.stat().st_mode) & 0o077 == 0
         assert S_IMODE(path.stat().st_mode) & 0o077 == 0
-        path.chmod(0o644)
-        await memory.save_explicit(summary="A private note", content="Private details")
-        for suffix in ("", "-wal", "-shm"):
-            file = path.with_name(path.name + suffix)
-            assert S_IMODE(file.stat().st_mode) & 0o077 == 0
     finally:
         await index.close()
         await kernel.close()
 
+    path.chmod(0o644)
+    restarted = SQLiteKernel(path)
+    try:
+        await MemoryService(restarted).save_explicit(
+            summary="A private note", content="Private details"
+        )
+        for suffix in ("", "-wal", "-shm"):
+            file = path.with_name(path.name + suffix)
+            assert S_IMODE(file.stat().st_mode) & 0o077 == 0
+    finally:
+        await restarted.close()
+
 
 @pytest.mark.asyncio
 async def test_trace_storage_fault_warns_then_retries_from_the_same_history(rig):
-    store, kernel, path = rig
+    store, kernel, path, _ = rig
     store.open_log("one").append([_user("first", "Still available after recovery")])
     path.mkdir()
     index, memory = _index(rig)
@@ -906,7 +925,7 @@ async def test_trace_storage_fault_warns_then_retries_from_the_same_history(rig)
 async def test_close_during_trace_read_leaves_unsaved_batch_for_restart(
     rig, monkeypatch
 ):
-    store, kernel, path = rig
+    store, kernel, path, _ = rig
     store.open_log("one").append([_user("first", "Read but not submitted")])
     index, _ = _index(rig)
     loop = asyncio.get_running_loop()
@@ -942,3 +961,251 @@ async def test_close_during_trace_read_leaves_unsaved_batch_for_restart(
         assert _cursor(path, "one")[0] == _history(store, "one").stat().st_size
     finally:
         await restarted.close()
+
+
+def _replace_bytes(path, data):
+    staged = path.with_suffix(".replacement")
+    staged.write_bytes(data)
+    staged.replace(path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "replacement", ["same", "larger", "in-place", "gzip", "gzip-larger"]
+)
+async def test_changed_prefix_pauses_across_restart_and_original_prefix_recovers(
+    tmp_path, replacement
+):
+    path = tmp_path / "memory.db"
+    store = FileSessionStore(tmp_path / "sessions")
+    kernel = SQLiteKernel(path)
+    memory = MemoryService(kernel, index_history=True)
+    sid = "replaced-history"
+    log = store.open_log(sid)
+    log.append([_user("original", "--original-zircon")])
+    original_file = _history(store, sid)
+    original = original_file.read_bytes()
+    index = TraceIndexer(store, memory, kernel.trace_cursors(store.root))
+    try:
+        await _steps(index)
+        (old,) = (await memory.query(text="--original-zircon")).items
+    finally:
+        await index.close()
+        await kernel.close()
+
+    different = _jsonl(_user("replaced", "--modified-zircon"))
+    assert len(different) == len(original)
+    suffix = _jsonl(_user("suffix", "--new-tail-zircon"))
+    candidate = different + suffix if replacement.endswith("larger") else different
+    target = original_file
+    if replacement.startswith("gzip"):
+        store.archive(sid)
+        target = store.root / ".archive" / sid / "history.jsonl.gz"
+        target.write_bytes(gzip.compress(candidate))
+        target.with_suffix("").unlink()
+    elif replacement == "in-place":
+        target.write_bytes(candidate)
+        log.append([_user("suffix", "--new-tail-zircon")])
+    else:
+        _replace_bytes(target, candidate)
+
+    store = FileSessionStore(store.root)
+    kernel = SQLiteKernel(path)
+    memory = MemoryService(kernel, index_history=True)
+    index = TraceIndexer(store, memory, kernel.trace_cursors(store.root))
+    try:
+        await _steps(index)
+        assert _cursor(path, sid)[:2] == (len(original), 1)
+        response = await memory.query(text="--modified-zircon")
+        assert not response.items and any(
+            sid in warning for warning in response.warnings
+        )
+        assert (await memory.query(text="--new-tail-zircon")).items == []
+        assert (await memory.query(id=old.id)).items[0].id == old.id
+        await _step(index)
+        assert any(sid in warning for warning in memory.trace_warnings)
+
+        restored = original + suffix
+        _replace_bytes(
+            target,
+            gzip.compress(restored) if replacement.startswith("gzip") else restored,
+        )
+        await _steps(index)
+        assert _cursor(path, sid)[:2] == (len(restored), 0)
+        assert (await memory.query(text="--new-tail-zircon")).items[
+            0
+        ].message_uuid == "suffix"
+        assert memory.trace_warnings == []
+    finally:
+        await index.close()
+        await kernel.close()
+
+
+@pytest.mark.asyncio
+async def test_trusted_append_reads_only_a_bounded_prefix_suffix(rig, monkeypatch):
+    store, kernel, path, _ = rig
+    log = store.open_log("one")
+    log.append(
+        [_user(f"u-{i}", "many ordinary log bytes " + "x" * 1000) for i in range(450)]
+    )
+    index, memory = _index(rig)
+    try:
+        await _steps(index)
+        original = _cursor(path, "one")[0]
+        assert original > 6 * history._PREFIX_BLOCK
+        reads = []
+        resume_plain = history.HistoryReader._resume_plain
+
+        def measure(reader, max_bytes):
+            ready, count = resume_plain(reader, max_bytes)
+            reads.append(count)
+            return ready, count
+
+        monkeypatch.setattr(history.HistoryReader, "_resume_plain", measure)
+        for i in range(3):
+            log.append([_user(f"more-{i}", "new evidence")])
+            await _steps(index)
+        assert len(reads) == 3
+        assert max(reads) < history._PREFIX_BLOCK
+        assert _cursor(path, "one")[0] == _history(store, "one").stat().st_size
+        assert len(kernel.docs) == 453
+        assert memory.trace_warnings == []
+
+        # An edit outside the suffix invalidates the append lineage even with later appends.
+        with _history(store, "one").open("r+b") as f:
+            f.seek(history._PREFIX_BLOCK + 255)
+            assert f.read(1) == b"x"
+            f.seek(-1, 1)
+            f.write(b"y")
+        log.append([_user("must-wait", "unverified prefix")])
+        await _steps(index)
+        assert _cursor(path, "one")[1] == 1
+        assert all(doc.message_uuid != "must-wait" for doc in kernel.docs.values())
+    finally:
+        await index.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize("malformed", [False, True])
+async def test_archived_final_row_distinguishes_missing_newline_from_damage(
+    rig, compressed, malformed
+):
+    store, kernel, path, _ = rig
+    log = store.open_log("one")
+    log.append(
+        [
+            _assistant("a", _call("id", command="run")),
+        ]
+    )
+    result = _jsonl(_tool("tool", "id", "complete evidence", True))
+    fp = _history(store, "one")
+    with fp.open("ab") as f:
+        f.write(result if malformed else result[:-1])
+        if malformed:
+            f.write(b'{"role":"tool",')
+    index, memory = _index(rig)
+    try:
+        if not malformed:
+            await _steps(index)
+            assert not kernel.docs
+            assert any("尚未追平" in warning for warning in memory.trace_warnings)
+        store.archive("one")
+        archived = store.root / ".archive" / "one" / fp.name
+        data = archived.read_bytes()
+        if compressed:
+            archived.with_suffix(".jsonl.gz").write_bytes(gzip.compress(data))
+            archived.unlink()
+        await _steps(index)
+        assert [doc.message_uuid for doc in kernel.docs.values()] == ["tool"]
+        confirmed = len(data) - len(b'{"role":"tool",') if malformed else len(data)
+        assert _cursor(path, "one")[:4] == (confirmed, 0, 0, 0)
+        assert len(memory.trace_warnings) == int(malformed)
+        if malformed:
+            assert "末条记录损坏" in memory.trace_warnings[0]
+            repaired = data[:confirmed] + _jsonl(
+                _user("repaired", "repaired final row")
+            )
+            target = archived.with_suffix(".jsonl.gz") if compressed else archived
+            _replace_bytes(target, gzip.compress(repaired) if compressed else repaired)
+            await _steps(index)
+            assert _cursor(path, "one")[0] == len(repaired)
+            assert {doc.message_uuid for doc in kernel.docs.values()} == {
+                "tool",
+                "repaired",
+            }
+            assert memory.trace_warnings == []
+    finally:
+        await index.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["partial", "oversized", "read-error"])
+async def test_removed_source_without_checkpoint_clears_transient_warning(
+    rig, monkeypatch, failure
+):
+    store, kernel, path, _ = rig
+    store.open_log("gone").append([_user("gone", "transient" * 60)])
+    target = _history(store, "gone")
+    if failure == "partial":
+        target.write_bytes(target.read_bytes()[:-1])
+    elif failure == "oversized":
+        monkeypatch.setattr(history, "_MAX_LINE_BYTES", 128)
+    else:
+        read_history = store.open_history_reader
+
+        def unreadable(sid):
+            if sid == "gone" and target.exists():
+                raise OSError("fixture I/O failure")
+            return read_history(sid)
+
+        monkeypatch.setattr(store, "open_history_reader", unreadable)
+    index, memory = _index(rig)
+    try:
+        await _steps(index)
+        assert memory.trace_warnings and _cursor(path, "gone") is None
+        target.parent.rename(store.root.parent / "removed-history")
+        store.open_log("live").append([_user("live", "healthy")])
+        await _steps(index)
+        assert [doc.message_uuid for doc in kernel.docs.values()] == ["live"]
+        assert memory.trace_warnings == []
+    finally:
+        await index.close()
+
+
+@pytest.mark.asyncio
+async def test_repairing_truncated_archive_result_finishes_incomplete_group(rig):
+    store, kernel, path, _ = rig
+    log = store.open_log("one")
+    log.append([_user("previous", "confirmed")])
+    previous = _history(store, "one").stat().st_size
+    log.append(
+        [
+            _assistant("a", _call("first"), _call("last")),
+            _tool("first-result", "first", "first tool output"),
+        ]
+    )
+    fp = _history(store, "one")
+    last = _jsonl(_tool("last-result", "last", "last tool output"))
+    with fp.open("ab") as f:
+        f.write(last[:30])
+    store.archive("one")
+    archived = store.root / ".archive" / "one" / fp.name
+    index, memory = _index(rig)
+    try:
+        await _steps(index)
+        assert _cursor(path, "one")[0] == previous
+        assert [doc.message_uuid for doc in kernel.docs.values()] == ["previous"]
+        assert any("末条记录损坏" in warning for warning in memory.trace_warnings)
+        with archived.open("ab") as f:
+            f.write(last[30:])
+        await _steps(index)
+        assert _cursor(path, "one")[0] == archived.stat().st_size
+        assert {doc.message_uuid for doc in kernel.docs.values()} == {
+            "previous",
+            "first-result",
+            "last-result",
+        }
+        assert memory.trace_warnings == []
+    finally:
+        await index.close()

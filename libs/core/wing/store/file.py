@@ -33,12 +33,14 @@ import shutil
 import stat
 import threading
 import zlib
+from collections import OrderedDict
+from collections.abc import Collection, Iterable, Set
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from contextlib import contextmanager
-from collections.abc import Callable, Collection, Iterable, Set
 from time import perf_counter
 from typing import Any, BinaryIO, Generator, Iterator
+from uuid import uuid4
 
 from wing.common.fs import atomic_write_bytes, atomic_write_json
 from wing.common.logger import log
@@ -239,6 +241,38 @@ class _HistoryTails:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.offsets: dict[Path, int] = {}
+        # Only this store's successful appends can extend an observed file version.
+        self.versions: OrderedDict[Path, tuple[str, str]] = OrderedDict()
+
+    def observe(self, path: Path, key: str) -> str:
+        known = self.versions.get(path)
+        lineage = known[1] if known is not None and known[0] == key else uuid4().hex
+        self.versions[path] = (key, lineage)
+        self.versions.move_to_end(path)
+        if len(self.versions) > 4096:
+            self.versions.popitem(last=False)
+        return lineage
+
+    def append_lineage(self, path: Path, file: BinaryIO) -> str | None:
+        known = self.versions.get(path)
+        if known is not None:
+            try:
+                if known[0] == history_file_key(os.fstat(file.fileno())):
+                    return known[1]
+            except OSError:
+                pass
+            self.versions.pop(path, None)
+        return None
+
+    def appended(self, path: Path, file: BinaryIO, lineage: str | None) -> None:
+        if lineage is not None:
+            try:
+                self.versions[path] = (
+                    history_file_key(os.fstat(file.fileno())),
+                    lineage,
+                )
+            except OSError:
+                self.versions.pop(path, None)
 
 
 class FileMessageLog(MessageLog):
@@ -289,18 +323,18 @@ class FileMessageLog(MessageLog):
         if snapshot is None:
             yield from self._iter_compressed()
             return
-        f, upper = snapshot
+        f, upper, _, _ = snapshot
         with f:
             yield from _iter_records(_iter_prefix(f, upper))
 
     def _open_plain(
-        self, opener: Callable[[Path], BinaryIO] | None = None
-    ) -> tuple[BinaryIO, int] | None:
+        self, *, incremental: bool = False, archived: bool = False
+    ) -> tuple[BinaryIO, int, str, str | None] | None:
         hist = self._path / self._HISTORY
         with self._tails.lock:
             offset = self._tails.offsets.get(self._path)
             try:
-                f = opener(hist) if opener is not None else open(hist, "rb")
+                f = _open_regular_history(hist) if incremental else open(hist, "rb")
             except FileNotFoundError as exc:
                 if offset is not None:
                     record_error("store", "write_uncertain")
@@ -309,32 +343,39 @@ class FileMessageLog(MessageLog):
                     ) from exc
                 return None
             try:
-                size = os.fstat(f.fileno()).st_size
+                info = os.fstat(f.fileno())
+                size = info.st_size
                 if offset is not None and size < offset:
                     record_error("store", "write_uncertain")
                     raise HistoryWriteUncertain(
                         "history ends before its recovery offset"
                     )
-                return f, size if offset is None else offset
+                key = history_file_key(info) if incremental else ""
+                lineage = (
+                    self._tails.observe(self._path, key)
+                    if incremental and not archived and offset is None
+                    else None
+                )
+                return f, size if offset is None else offset, key, lineage
             except BaseException:
                 f.close()
                 raise
 
-    def _open_history_reader(self) -> HistoryReader | None:
+    def _open_history_reader(self, *, archived: bool) -> HistoryReader | None:
         """Open a confirmed plain snapshot or a forward-only compressed reader."""
-        snapshot = self._open_plain(_open_regular_history)
-        if snapshot is None:
-            try:
-                f = _open_regular_history(self._path / self._HISTORY_GZ)
-            except FileNotFoundError:
-                return None
-            upper = None
-        else:
-            f, upper = snapshot
+        snapshot = self._open_plain(incremental=True, archived=archived)
+        if snapshot is not None:
+            f, upper, key, lineage = snapshot
+            return HistoryReader(f, key, upper=upper, frozen=archived, lineage=lineage)
         try:
-            if upper is None and os.fstat(f.fileno()).st_size == 0:
+            f = _open_regular_history(self._path / self._HISTORY_GZ)
+        except FileNotFoundError:
+            return None
+        try:
+            info = os.fstat(f.fileno())
+            if not info.st_size:
                 raise gzip.BadGzipFile("empty compressed history")
-            return HistoryReader(f, history_file_key(f), upper=upper)
+            return HistoryReader(f, history_file_key(info), upper=None, frozen=True)
         except BaseException:
             f.close()
             raise
@@ -389,6 +430,7 @@ class FileMessageLog(MessageLog):
                 previous = self._tails.offsets.get(self._path)
                 start = f.tell() if previous is None else previous
                 self._tails.offsets[self._path] = start
+                lineage = self._tails.append_lineage(self._path, f)
             if previous is not None:
                 try:
                     self._restore_tail(f, previous)
@@ -417,6 +459,7 @@ class FileMessageLog(MessageLog):
                     self._tails.offsets.pop(self._path)
                 raise
             with self._tails.lock:
+                self._tails.appended(self._path, f, lineage)
                 self._tails.offsets.pop(self._path)
         _store_append.observe(perf_counter() - started)
         _store_written_bytes.inc(sum(len(blob) + 1 for blob in blobs))
@@ -672,7 +715,7 @@ class FileSessionStore(SessionStore):
                 if stat.S_ISDIR(mode):
                     return FileMessageLog(
                         path, self._history_tails
-                    )._open_history_reader()
+                    )._open_history_reader(archived=path == archived)
         return None
 
     # ── 媒体字节（内容寻址，session 私有）─────────
