@@ -1907,7 +1907,7 @@ mod gateway_lifecycle {
         assert!(text.contains("no new gateway was started"), "{text}");
         assert_eq!(stop_code, 0);
         assert!(
-            stop.contains("could not confirm listener stopped within 5s"),
+            stop.contains("could not confirm listener stopped"),
             "{stop}"
         );
         assert_eq!(stub.path_hits("/api/shutdown").len(), 3);

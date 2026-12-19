@@ -13,7 +13,7 @@ use super::backend_config::read_backend_gateway_config;
 /// **same** endpoint it will start, so both halves act on one gateway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopOutcome {
-    /// The gateway was running and is now gone.
+    /// The gateway listener was running and is no longer accepting connections.
     Stopped,
     /// Nothing was listening on the configured endpoint (already stopped).
     NotRunning,
@@ -34,7 +34,7 @@ pub async fn stop_gateway() -> anyhow::Result<()> {
             super::common::println_or_ignore(format_args!("Gateway is not running"))
         }
         StopOutcome::ShutdownInitiated => super::common::println_or_ignore(format_args!(
-            "Gateway shutdown initiated (could not confirm listener stopped within 5s)"
+            "Gateway shutdown initiated (could not confirm listener stopped)"
         )),
     }
     Ok(())
@@ -70,6 +70,8 @@ pub async fn stop_gateway_quiet(host: &str, port: u16) -> anyhow::Result<StopOut
         return Ok(outcome);
     }
     let peer = peer.expect("a missing peer has already returned a stop outcome");
+    // A refused connection is the only positive closure signal. Other errors
+    // remain unconfirmed because SYN drops do not prove the listener is gone.
     let confirmed = confirm_listener_closed(peer, Duration::from_secs(5)).await;
 
     if confirmed {

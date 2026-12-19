@@ -1534,6 +1534,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_with_peer_rejects_a_redirected_response_url() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target = MockGateway::start(vec![("/api/shutdown", 200, "{}")]).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let redirect_url = format!("{}/api/shutdown", target.url);
+        let redirect = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {redirect_url}\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let client = GatewayClient::new(format!("http://127.0.0.1:{port}"), None).unwrap();
+
+        assert!(client.shutdown_with_peer().await.unwrap().is_none());
+        redirect.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn response_status_and_body_are_handled_by_endpoint_contract() {
         let server = MockGateway::start(vec![
             ("/api/session/subscribe", 204, ""),

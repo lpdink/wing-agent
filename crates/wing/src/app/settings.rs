@@ -721,13 +721,25 @@ pub(super) async fn restart_gateway(
     };
 
     // 4. 重新拉起（复用 `wing start` 的守护进程启动）。
-    if let Err(e) = crate::cmd::start::start_gateway(&backend.host, backend.port).await {
-        tracing::warn!("gateway restart failed: {e:#}");
+    let start_outcome =
+        match crate::cmd::start::start_gateway_outcome(&backend.host, backend.port).await {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                tracing::warn!("gateway restart failed: {e:#}");
+                app.show_toast(Toast::warning(
+                    format!("网关重启失败：{e}"),
+                    Duration::from_secs(5),
+                ));
+                *transport = None;
+                app.set_connected(false);
+                return;
+            }
+        };
+    if let crate::cmd::start::StartOutcome::SpawnedUnconfirmed { .. } = start_outcome {
         app.show_toast(Toast::warning(
-            format!("网关重启失败：{e}"),
+            "网关进程已拉起，但 5 秒内未确认就绪",
             Duration::from_secs(5),
         ));
-        // 交给既有重连退避（目标 = 刚写回的新端点）。
         *transport = None;
         app.set_connected(false);
         return;
@@ -782,7 +794,7 @@ pub(super) async fn restart_gateway(
 
 /// 轮询直到网关**真的下去了**：health 不可达 **且** 端口不再接受连接。
 ///
-/// 单次探测带超时：在 WSL / 容器里 SYN 可能被静默丢掉（`cmd/start.rs` 的同款注释），
+/// 单次探测带超时：在 WSL / 容器里 SYN 可能被静默丢掉，
 /// 不设上限会把"等 10s"变成"等内核的 TCP 重试窗口"。
 ///
 /// **为什么要看端口**：`start_gateway` 起手会做一次裸 TCP 占用检查，

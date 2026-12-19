@@ -5,15 +5,10 @@
 //! is simply started, and one that is running is shut down first (confirming
 //! its response peer stops accepting connections) before replacement probing.
 //!
-//! **A stop that does not finish is a failed restart, not a warning.** When
-//! listener closure is not confirmed after the stop window, starting anyway
-//! is worse than useless: `wing start` probes the endpoint, sees the dying
-//! process answering, concludes "already running" and skips the spawn — and
-//! once that process finishes exiting a few seconds later there is no gateway
-//! at all, while the command has already reported success. So that case stops
-//! here: nothing is started, the receipt says `ok: false` with
-//! `stop: "shutdown_initiated"`, and the exit code is non-zero. A retry once
-//! the old process is gone (or a `wing start`) is a plain second command.
+//! A restart fails when listener closure is unconfirmed or the replacement
+//! is not ready. The receipt keeps the stop half's actual outcome, and the
+//! command exits non-zero without claiming that a replacement is ready.
+//! A retry after the old process and its instance lock are gone is explicit.
 //!
 //! `--json` reports the endpoint and the stop outcome; the spawn messages
 //! from `wing start` go to stderr, so stdout stays machine-readable.
@@ -29,15 +24,13 @@ use super::{common, start, stop};
 /// Output of `wing restart` (also used with `--json`).
 #[derive(Serialize)]
 struct RestartOutput {
-    /// True only when a reachable gateway is serving the endpoint at return
-    /// time. `false` means the restart did **not** happen (the old process
-    /// would not go away), not merely that it went slowly.
+    /// True only when the replacement is ready and still alive at return time.
+    /// False covers an unconfirmed stop and every replacement failure.
     ok: bool,
     host: String,
     port: u16,
     /// What the stop half found — `"stopped"` / `"not_running"` /
-    /// `"shutdown_initiated"` (`false`-`ok` case: the old process was still
-    /// reachable after the stop window, so nothing was started).
+    /// `"shutdown_initiated"`, independent of the replacement result.
     stop: &'static str,
 }
 
@@ -125,8 +118,8 @@ fn report_unreplaced(host: String, port: u16, json: bool) -> ExitCode {
     }
     let _ = writeln!(
         std::io::stderr(),
-        "wing restart error: could not confirm the previous gateway listener at {} stopped \
-         within 5s, so no new gateway was started; check `wing status` and retry once it is gone",
+        "wing restart error: could not confirm the previous gateway listener at {}, \
+         so no new gateway was started; check `wing status` and retry once it is gone",
         common::gateway_ws_url(&output.host, output.port)
     );
     ExitCode::FAILURE
@@ -147,6 +140,12 @@ fn report_start_failure(
     };
     if json {
         output.print_json();
+    } else {
+        common::println_or_ignore(format_args!(
+            "restart: FAILED — no ready replacement at {} (stop: {})",
+            common::gateway_ws_url(&output.host, output.port),
+            output.stop
+        ));
     }
     let _ = writeln!(
         std::io::stderr(),
