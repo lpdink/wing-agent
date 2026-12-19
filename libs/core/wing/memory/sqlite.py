@@ -8,53 +8,104 @@ import threading
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
-from dataclasses import astuple
+from dataclasses import astuple, replace
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from time import monotonic, sleep
-from typing import TypeVar, get_args, overload
+from typing import TypeVar
 
-from wing.common.logger import log
-
-from .analyzer import index_text, search_stages, trace_excerpt
+from .analyzer import MatchStage, index_text, search_stages, trace_excerpt
 from .trace_cursor import TraceCounts, TraceCursor, TraceCursors
 from .types import (
+    SOURCES,
+    SUMMARY_LIMIT,
+    Browse,
     Document,
+    DreamNote,
+    ExplicitNote,
+    Filters,
     Hit,
-    InvalidMemory,
-    Lookup,
     MemoryBusy,
     MemoryConflict,
+    MemorySchemaError,
+    MemoryTraceReadOnly,
     MemoryUnavailable,
-    Search,
-    Source,
+    Patch,
+    TraceIndexResult,
+    TraceSegment,
+    TraceState,
+    timestamp_us,
 )
 
 _T = TypeVar("_T")
 _BUSY_SECONDS = 5.0
 _CREATE_FILE_LOCK = threading.Lock()
-_ALL_SOURCES = frozenset(get_args(Source))
-_FIELDS = (
-    "id, source, content, summary, ts, session_id, message_uuid, model_name, workspace"
+_ALL_SOURCES = frozenset(SOURCES)
+# Bump when index_text changes so contentless FTS postings can be replaced safely.
+_INDEX_VERSION = 1
+_SCHEMA_ERROR = "Memory storage schema is incompatible."
+_RECEIPT_FIELDS = (
+    "id, source, ts, updated_at, session_id, workspace, model_name, message_uuid"
 )
-_CREATE_DOCUMENTS = """
-CREATE TABLE memory_documents (
-    rowid INTEGER PRIMARY KEY,
-    id TEXT NOT NULL UNIQUE,
+_FIELDS = f"{_RECEIPT_FIELDS}, summary, content, history_root, segment"
+_TRACE_COUNTS = (
+    "bad, unmatched, model_known, model_total, workspace_known, workspace_total"
+)
+_TRACE_FIELDS = "offset, prefix, version, lineage, settled, paused, rejected_version"
+_TABLES = {
+    "memory_documents": """CREATE TABLE memory_documents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (id > 0),
     source TEXT NOT NULL CHECK (source IN ('explicit', 'dream', 'trace')),
     content TEXT NOT NULL,
     summary TEXT CHECK ((source = 'trace') = (summary IS NULL)),
     ts TEXT,
+    ts_us INTEGER,
+    updated_at TEXT,
     session_id TEXT,
-    message_uuid TEXT,
+    workspace TEXT,
     model_name TEXT,
-    workspace TEXT
-)
-"""
-_CREATE_FTS = "CREATE VIRTUAL TABLE memory_fts USING fts5(exact, words, content='')"
-_CREATE_RANK_INDEX = (
-    "CREATE INDEX memory_document_rank ON memory_documents (rowid, source, ts, id)"
-)
+    message_uuid TEXT,
+    history_root TEXT,
+    segment INTEGER,
+    CHECK (CASE WHEN source = 'trace' THEN
+        history_root IS NOT NULL AND session_id IS NOT NULL AND message_uuid IS NOT NULL
+        AND typeof(segment) = 'integer' AND segment > 0 AND updated_at IS NULL
+        ELSE history_root IS NULL AND segment IS NULL AND ts IS NOT NULL AND ts_us IS NOT NULL
+    END)
+)""",
+    "memory_fts": "CREATE VIRTUAL TABLE memory_fts USING fts5(exact, words, content='')",
+    "trace_cursors": """CREATE TABLE trace_cursors (
+    root TEXT NOT NULL, session_id TEXT NOT NULL,
+    offset INTEGER NOT NULL, prefix BLOB, version TEXT, lineage TEXT,
+    settled INTEGER NOT NULL, paused INTEGER NOT NULL, rejected_version TEXT,
+    bad INTEGER NOT NULL, unmatched INTEGER NOT NULL,
+    model_known INTEGER NOT NULL, model_total INTEGER NOT NULL,
+    workspace_known INTEGER NOT NULL, workspace_total INTEGER NOT NULL,
+    PRIMARY KEY (root, session_id)
+) WITHOUT ROWID""",
+}
+_INDEXES = {
+    "memory_trace_origin": """CREATE UNIQUE INDEX memory_trace_origin
+ON memory_documents (history_root, session_id, message_uuid, segment) WHERE source = 'trace'""",
+    "memory_document_time": "CREATE INDEX memory_document_time ON memory_documents (ts_us DESC, id DESC)",
+    "memory_document_session": """CREATE INDEX memory_document_session
+ON memory_documents (session_id, ts_us DESC, id DESC)""",
+    "memory_document_workspace": """CREATE INDEX memory_document_workspace
+ON memory_documents (workspace, ts_us DESC, id DESC)""",
+    "memory_document_source": """CREATE INDEX memory_document_source
+ON memory_documents (source, ts_us DESC, id DESC)""",
+    "memory_document_rank": """CREATE INDEX memory_document_rank
+ON memory_documents (id, source, ts_us, session_id, workspace, model_name, message_uuid, history_root)""",
+}
+_SCHEMA = {
+    **{name: ("table", sql) for name, sql in _TABLES.items()},
+    **{name: ("index", sql) for name, sql in _INDEXES.items()},
+}
+_VISIBLE_TRACE = """(d.source <> 'trace' OR NOT EXISTS (
+    SELECT 1 FROM trace_cursors AS c
+    WHERE c.root = d.history_root AND c.session_id = d.session_id AND c.paused = 1
+))"""
 
 
 def prepare_memory_database(path: Path) -> None:
@@ -138,94 +189,221 @@ def _enable_wal(conn: sqlite3.Connection) -> None:
             sleep(min(0.01, remaining))
 
 
-def _has_schema(conn: sqlite3.Connection) -> bool:
+def _index_version(conn: sqlite3.Connection) -> int | None:
     schema = {
         name: (kind, sql)
-        for name, kind, sql in conn.execute(
-            """
-            SELECT name, type, sql FROM sqlite_schema
-            WHERE name IN ('memory_documents', 'memory_fts', 'memory_document_rank')
-            """
-        )
+        for name, kind, sql in conn.execute("SELECT name, type, sql FROM sqlite_schema")
     }
     if not schema:
-        return False
-    if len(schema) != 3:
-        raise MemoryUnavailable("Memory storage schema is incomplete.")
-    # A same-named ordinary index table could accept inserts but cannot answer MATCH.
-    if schema != {
-        "memory_documents": ("table", _CREATE_DOCUMENTS.strip()),
-        "memory_fts": ("table", _CREATE_FTS),
-        "memory_document_rank": ("index", _CREATE_RANK_INDEX),
-    }:
-        raise MemoryUnavailable("Memory storage schema is incompatible.")
-    return True
-
-
-def _lookup(conn: sqlite3.Connection, request: Lookup) -> Document | None:
-    sources = sorted(request.sources)
-    if not sources:
         return None
+    if any(schema.get(name) != definition for name, definition in _SCHEMA.items()):
+        raise MemorySchemaError(_SCHEMA_ERROR)
+    (version,) = conn.execute("PRAGMA user_version").fetchone()
+    if not 0 <= version <= _INDEX_VERSION:
+        raise MemorySchemaError(_SCHEMA_ERROR)
+    return version
+
+
+def _insert_terms(
+    conn: sqlite3.Connection, id: int, summary: str | None, content: str
+) -> None:
+    conn.execute(
+        "INSERT INTO memory_fts(rowid, exact, words) VALUES (?, ?, ?)",
+        (id, *index_text(summary, content)),
+    )
+
+
+def _delete_terms(
+    conn: sqlite3.Connection, id: int, summary: str | None, content: str
+) -> None:
+    conn.execute(
+        "INSERT INTO memory_fts(memory_fts, rowid, exact, words) VALUES ('delete', ?, ?, ?)",
+        (id, *index_text(summary, content)),
+    )
+
+
+def _prepare_schema(conn: sqlite3.Connection, version: int | None) -> None:
+    if version == _INDEX_VERSION:
+        return
+    with _write_transaction(conn):
+        version = _index_version(conn)
+        if version is None:
+            for _, sql in _SCHEMA.values():
+                conn.execute(sql)
+        elif version != _INDEX_VERSION:
+            conn.execute("INSERT INTO memory_fts(memory_fts) VALUES ('delete-all')")
+            for id, summary, content in conn.execute(
+                "SELECT id, summary, content FROM memory_documents ORDER BY id"
+            ):
+                _insert_terms(conn, id, summary, content)
+        conn.execute(f"PRAGMA user_version = {_INDEX_VERSION}")
+
+
+def _insert_document(
+    conn: sqlite3.Connection, entry: ExplicitNote | DreamNote | TraceSegment
+) -> Document:
+    trace = isinstance(entry, TraceSegment)
+    values = (
+        entry.source,
+        entry.ts,
+        entry.session_id,
+        entry.workspace,
+        entry.model_name,
+        entry.message_uuid,
+        entry.summary,
+        entry.content,
+        entry.history_root if trace else None,
+        entry.segment if trace else None,
+        timestamp_us(entry.ts, historical=trace),
+    )
     row = conn.execute(
-        f"SELECT {_FIELDS} FROM memory_documents WHERE id = ? AND source IN ({_marks(len(sources))})",
-        (request.id, *sources),
+        f"""
+        INSERT INTO memory_documents (
+            source, ts, session_id, workspace, model_name, message_uuid,
+            summary, content, history_root, segment, ts_us
+        ) VALUES ({_marks(len(values))}) RETURNING {_FIELDS}
+        """,
+        values,
+    ).fetchone()
+    _insert_terms(conn, row["id"], entry.summary, entry.content)
+    return Document(**dict(row))
+
+
+def _editable_note(conn: sqlite3.Connection, id: int) -> Document | None:
+    row = conn.execute(
+        f"SELECT {_FIELDS} FROM memory_documents WHERE id = ?", (id,)
+    ).fetchone()
+    if row is None:
+        return None
+    if row["source"] == "trace":
+        raise MemoryTraceReadOnly("Trace documents are read-only.")
+    return Document(**dict(row))
+
+
+def _get(conn: sqlite3.Connection, id: int) -> Document | None:
+    row = conn.execute(
+        f"SELECT {_FIELDS} FROM memory_documents AS d WHERE d.id = ? AND {_VISIBLE_TRACE}",
+        (id,),
     ).fetchone()
     return Document(**dict(row)) if row is not None else None
 
 
-def _search(conn: sqlite3.Connection, request: Search) -> list[Hit]:
-    if not 1 <= request.limit <= 10:
-        raise InvalidMemory("Memory search limit must be between 1 and 10.")
-    stages = search_stages(request.text)
-    sources = sorted(request.sources)
-    if not sources:
-        return []
+def _trace_state(conn: sqlite3.Connection) -> TraceState:
+    has_trace, paused = conn.execute("""
+        SELECT EXISTS (SELECT 1 FROM memory_documents WHERE source = 'trace'),
+               EXISTS (SELECT 1 FROM trace_cursors WHERE paused = 1)
+        """).fetchone()
+    return TraceState(bool(has_trace), bool(paused))
 
-    hits: list[Hit] = []
-    seen: list[int] = []
-    scoped = () if request.sources == _ALL_SOURCES else tuple(sources)
-    visibility = f"AND d.source IN ({_marks(len(scoped))})" if scoped else ""
-    # Rank candidates from the covering index before fetching the winning documents.
+
+def _filters(filters: Filters) -> tuple[str, tuple[str | int, ...]]:
+    clauses = []
+    values: list[str | int] = []
+    if filters.sources != _ALL_SOURCES:
+        sources = sorted(filters.sources)
+        clauses.append(f"AND d.source IN ({_marks(len(sources))})")
+        values.extend(sources)
+    for clause, value in (
+        ("d.session_id = ?", filters.session_id),
+        ("d.workspace = ?", filters.workspace),
+        ("d.model_name = ?", filters.model_name),
+        ("d.message_uuid = ?", filters.message_uuid),
+        ("d.ts_us >= ?", filters.since_us),
+        ("d.ts_us < ?", filters.until_us),
+    ):
+        if value is not None:
+            clauses.append(f"AND {clause}")
+            values.append(value)
+    if "trace" in filters.sources:
+        clauses.append(f"AND {_VISIBLE_TRACE}")
+    return " ".join(clauses), tuple(values)
+
+
+def _search_ids(
+    conn: sqlite3.Connection,
+    stages: tuple[MatchStage, ...],
+    filters: str,
+    values: tuple[str | int, ...],
+    take: int,
+    skip: int,
+) -> list[tuple[int, MatchStage | None]]:
+    matches: list[tuple[int, MatchStage | None]] = []
+    earlier: list[str] = []
     for stage in stages:
-        exclude = f"AND d.rowid NOT IN ({_marks(len(seen))})" if seen else ""
+        exclude = ""
+        params = (stage.expression, *values)
+        if earlier:
+            exclude = "AND d.id NOT IN (SELECT rowid FROM memory_fts WHERE memory_fts MATCH ?)"
+            params = (*params, " OR ".join(earlier))
+        # The covering join ranks candidates without loading document bodies.
+        candidates = f"""
+            FROM memory_fts JOIN memory_documents AS d INDEXED BY memory_document_rank
+                ON d.id = memory_fts.rowid
+            WHERE memory_fts MATCH ? {filters} {exclude}
+        """
         rows = conn.execute(
             f"""
-            SELECT d.rowid
-            FROM memory_fts JOIN memory_documents AS d INDEXED BY memory_document_rank
-                ON d.rowid = memory_fts.rowid
-            WHERE memory_fts MATCH ? {visibility} {exclude}
+            SELECT d.id {candidates}
             ORDER BY bm25(memory_fts),
                 CASE d.source WHEN 'explicit' THEN 0 WHEN 'dream' THEN 1 ELSE 2 END,
-                d.ts DESC, d.id
-            LIMIT ?
+                d.ts_us DESC, d.id
+            LIMIT ? OFFSET ?
             """,
-            (stage.expression, *scoped, *seen, request.limit - len(hits)),
+            (*params, take - len(matches), skip),
         ).fetchall()
-        for (rowid,) in rows:
-            row = conn.execute(
-                """
-                SELECT id, source, ts, session_id, message_uuid, summary,
-                    CASE WHEN source = 'trace' THEN content END AS trace_content
-                FROM memory_documents WHERE rowid = ?
-                """,
-                (rowid,),
-            ).fetchone()
-            hits.append(
-                Hit(
-                    id=row["id"],
-                    source=row["source"],
-                    ts=row["ts"],
-                    session_id=row["session_id"],
-                    message_uuid=row["message_uuid"],
-                    summary=row["summary"]
-                    if row["trace_content"] is None
-                    else trace_excerpt(row["trace_content"], stage),
-                )
-            )
-            seen.append(rowid)
-        if len(hits) == request.limit:
+        matches.extend((id, stage) for (id,) in rows)
+        if len(matches) == take or stage is stages[-1]:
             break
-    return hits
+        if not rows and skip:
+            (count,) = conn.execute(f"SELECT count(*) {candidates}", params).fetchone()
+            skip -= count
+        else:
+            skip = 0
+        earlier.append(f"({stage.expression})")
+    return matches
+
+
+def _browse(conn: sqlite3.Connection, request: Browse) -> tuple[list[Hit], bool]:
+    filters, values = _filters(request.filters)
+    limit, skip = request.page.limit, request.page.offset
+    if request.text is None:
+        rows = conn.execute(
+            f"""
+            SELECT d.id FROM memory_documents AS d WHERE 1 {filters}
+            ORDER BY d.ts_us DESC, d.id DESC LIMIT ? OFFSET ?
+            """,
+            (*values, limit + 1, skip),
+        )
+        matches: list[tuple[int, MatchStage | None]] = [(id, None) for (id,) in rows]
+    else:
+        matches = _search_ids(
+            conn, search_stages(request.text), filters, values, limit + 1, skip
+        )
+    page = matches[:limit]
+    if not page:
+        return [], False
+    rows = {
+        row["id"]: dict(row)
+        for row in conn.execute(
+            f"""
+            SELECT {_RECEIPT_FIELDS}, summary, CASE WHEN source = 'trace' THEN content END AS trace_content
+            FROM memory_documents WHERE id IN ({_marks(len(page))})
+            """,
+            tuple(id for id, _ in page),
+        )
+    }
+    hits = []
+    for id, stage in page:
+        fields = rows[id]
+        content = fields.pop("trace_content")
+        if content is not None:
+            fields["summary"] = (
+                content.lstrip()[:SUMMARY_LIMIT].rstrip()
+                if stage is None
+                else trace_excerpt(content, stage)
+            )
+        hits.append(Hit(**fields))
+    return hits, len(matches) > limit
 
 
 class SQLiteKernel:
@@ -243,26 +421,110 @@ class SQLiteKernel:
     def trace_cursors(self, root: Path) -> TraceCursors:
         return _SQLiteTraceCursors(self, root)
 
-    async def _trace_cursor_operation(
-        self, operation: Callable[[sqlite3.Connection], _T]
-    ) -> _T:
+    async def _write(self, operation: Callable[[sqlite3.Connection], _T]) -> _T:
         def run() -> _T:
             assert self._connection is not None
             return operation(self._connection)
 
         return await self._submit(run, write=True)
 
-    async def save(self, document: Document) -> None:
-        await self._submit(partial(self._save, document), write=True)
+    async def create(self, note: ExplicitNote | DreamNote) -> Document:
+        def run(conn: sqlite3.Connection) -> Document:
+            with _write_transaction(conn):
+                return _insert_document(conn, note)
 
-    @overload
-    async def query(self, request: Search) -> list[Hit]: ...
+        return await self._write(run)
 
-    @overload
-    async def query(self, request: Lookup) -> Document | None: ...
+    async def index_trace(self, segment: TraceSegment) -> TraceIndexResult:
+        def run(conn: sqlite3.Connection) -> TraceIndexResult:
+            with _write_transaction(conn):
+                row = conn.execute(
+                    """
+                    SELECT id, content, ts, workspace, model_name FROM memory_documents
+                    WHERE source = 'trace' AND history_root = ? AND session_id = ?
+                        AND message_uuid = ? AND segment = ?
+                    """,
+                    (
+                        segment.history_root,
+                        segment.session_id,
+                        segment.message_uuid,
+                        segment.segment,
+                    ),
+                ).fetchone()
+                if row is None:
+                    return TraceIndexResult(_insert_document(conn, segment).id, True)
+                id, *original = row
+                if original != [
+                    segment.content,
+                    segment.ts,
+                    segment.workspace,
+                    segment.model_name,
+                ]:
+                    raise MemoryConflict(
+                        "Trace coordinates conflict with an existing segment."
+                    )
+                return TraceIndexResult(id, False)
 
-    async def query(self, request: Search | Lookup) -> list[Hit] | Document | None:
-        return await self._submit(partial(self._query, request))
+        return await self._write(run)
+
+    async def update(self, id: int, patch: Patch) -> Document | None:
+        def run(conn: sqlite3.Connection) -> Document | None:
+            with _write_transaction(conn):
+                old = _editable_note(conn, id)
+                if old is None:
+                    return None
+                summary = old.summary if patch.summary is None else patch.summary
+                content = old.content if patch.content is None else patch.content
+                if (summary, content) == (old.summary, old.content):
+                    return old
+                updated = replace(
+                    old,
+                    summary=summary,
+                    content=content,
+                    updated_at=datetime.now(UTC).isoformat(),
+                )
+                _delete_terms(conn, id, old.summary, old.content)
+                conn.execute(
+                    "UPDATE memory_documents SET summary = ?, content = ?, updated_at = ? WHERE id = ?",
+                    (summary, content, updated.updated_at, id),
+                )
+                _insert_terms(conn, id, summary, content)
+                return updated
+
+        return await self._write(run)
+
+    async def delete(self, id: int) -> bool:
+        def run(conn: sqlite3.Connection) -> bool:
+            with _write_transaction(conn):
+                old = _editable_note(conn, id)
+                if old is None:
+                    return False
+                _delete_terms(conn, id, old.summary, old.content)
+                conn.execute("DELETE FROM memory_documents WHERE id = ?", (id,))
+                return True
+
+        return await self._write(run)
+
+    async def browse(self, request: Browse) -> tuple[list[Hit], bool]:
+        return await self._submit(
+            partial(self._read, partial(_browse, request=request))
+        )
+
+    async def get(self, id: int) -> Document | None:
+        return await self._submit(partial(self._read, partial(_get, id=id)))
+
+    async def trace_state(self) -> TraceState:
+        return await self._submit(partial(self._read, _trace_state))
+
+    def _read(self, operation: Callable[[sqlite3.Connection], _T]) -> _T:
+        uri = self._read_uri
+        assert uri is not None
+        with closing(
+            sqlite3.connect(uri, uri=True, timeout=_BUSY_SECONDS, autocommit=True)
+        ) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            return operation(conn)
 
     async def close(self) -> None:
         if self._closing is None:
@@ -306,69 +568,17 @@ class SQLiteKernel:
         prepare_memory_database(path)
         conn = sqlite3.connect(path, timeout=0, autocommit=True)
         try:
-            _enable_wal(conn)
             conn.execute(f"PRAGMA busy_timeout = {round(_BUSY_SECONDS * 1000)}")
+            version = _index_version(conn)
+            _enable_wal(conn)
             conn.execute("PRAGMA synchronous = FULL")
-            if not _has_schema(conn):
-                with _write_transaction(conn):
-                    if not _has_schema(conn):
-                        conn.execute(_CREATE_DOCUMENTS)
-                        conn.execute(_CREATE_FTS)
-                        conn.execute(_CREATE_RANK_INDEX)
+            _prepare_schema(conn, version)
+            conn.row_factory = sqlite3.Row
         except BaseException:
             conn.close()
             raise
         self._connection = conn
         self._read_uri = f"{path.as_uri()}?mode=ro"
-
-    def _save(self, document: Document) -> None:
-        conn = self._connection
-        assert conn is not None
-        index = index_text(document.summary, document.content)
-        values = (
-            document.id,
-            document.source,
-            document.content,
-            document.summary,
-            document.ts,
-            document.session_id,
-            document.message_uuid,
-            document.model_name,
-            document.workspace,
-        )
-        with _write_transaction(conn):
-            row = conn.execute(
-                f"""
-                INSERT INTO memory_documents ({_FIELDS}) VALUES ({_marks(len(values))})
-                ON CONFLICT(id) DO NOTHING RETURNING rowid
-                """,
-                values,
-            ).fetchone()
-            if row is not None:
-                conn.execute(
-                    "INSERT INTO memory_fts(rowid, exact, words) VALUES (?, ?, ?)",
-                    (row[0], *index),
-                )
-            else:
-                existing = conn.execute(
-                    f"SELECT {_FIELDS} FROM memory_documents WHERE id = ?",
-                    (document.id,),
-                ).fetchone()
-                if existing != values:
-                    log.warning("Immutable memory document conflict.")
-                    raise MemoryConflict("Memory document ID is already in use.")
-
-    def _query(self, request: Search | Lookup) -> list[Hit] | Document | None:
-        uri = self._read_uri
-        assert uri is not None
-        with closing(
-            sqlite3.connect(uri, uri=True, timeout=_BUSY_SECONDS, autocommit=True)
-        ) as conn:
-            conn.row_factory = sqlite3.Row
-            if isinstance(request, Lookup):
-                return _lookup(conn, request)
-            conn.execute("BEGIN")
-            return _search(conn, request)
 
     async def _close(self) -> None:
         await asyncio.gather(*self._pending, return_exceptions=True)
@@ -386,12 +596,6 @@ class SQLiteKernel:
             self._connection = None
 
 
-_TRACE_COUNTS = (
-    "bad, unmatched, model_known, model_total, workspace_known, workspace_total"
-)
-_TRACE_FIELDS = "offset, prefix, version, lineage, settled, paused, rejected_version"
-
-
 class _SQLiteTraceCursors:
     def __init__(self, kernel: SQLiteKernel, root: Path) -> None:
         self._kernel = kernel
@@ -399,98 +603,118 @@ class _SQLiteTraceCursors:
         self._root = ""
 
     async def initialize(self) -> tuple[str, set[str], TraceCounts]:
-        return await self._kernel._trace_cursor_operation(self._initialize)
+        return await self._kernel._write(self._initialize)
 
     def _initialize(self, db: sqlite3.Connection) -> tuple[str, set[str], TraceCounts]:
-        self._root = str(self._root_path.resolve())
-        db.execute("""CREATE TABLE IF NOT EXISTS trace_cursors (
-            root TEXT NOT NULL, session_id TEXT NOT NULL,
-            offset INTEGER NOT NULL, prefix BLOB, version TEXT, lineage TEXT,
-            settled INTEGER NOT NULL, paused INTEGER NOT NULL, rejected_version TEXT,
-            bad INTEGER NOT NULL, unmatched INTEGER NOT NULL,
-            model_known INTEGER NOT NULL, model_total INTEGER NOT NULL,
-            workspace_known INTEGER NOT NULL, workspace_total INTEGER NOT NULL,
-            PRIMARY KEY (root, session_id)
-        ) WITHOUT ROWID""")
-        paused = {
-            row[0]
-            for row in db.execute(
-                "SELECT session_id FROM trace_cursors WHERE root = ? AND paused = 1",
-                (self._root,),
-            )
-        }
+        root = str(self._root_path.resolve())
         sums = ", ".join(
             f"coalesce(sum({field}), 0)" for field in _TRACE_COUNTS.split(", ")
         )
-        counts = db.execute(
-            f"SELECT {sums} FROM trace_cursors WHERE root = ?", (self._root,)
-        ).fetchone()
-        return self._root, paused, TraceCounts(*counts)
+        db.execute("BEGIN")
+        try:
+            paused = {
+                row[0]
+                for row in db.execute(
+                    "SELECT session_id FROM trace_cursors WHERE root = ? AND paused = 1",
+                    (root,),
+                )
+            }
+            counts = db.execute(
+                f"SELECT {sums} FROM trace_cursors WHERE root = ?", (root,)
+            ).fetchone()
+        finally:
+            db.execute("ROLLBACK")
+        self._root = root
+        return root, paused, TraceCounts(*counts)
 
     async def load(self, session_id: str) -> TraceCursor:
-        return await self._kernel._trace_cursor_operation(
-            partial(self._load, session_id)
-        )
+        def run(db: sqlite3.Connection) -> TraceCursor:
+            row = db.execute(
+                f"SELECT {_TRACE_FIELDS}, {_TRACE_COUNTS} FROM trace_cursors WHERE root = ? AND session_id = ?",
+                (self._root, session_id),
+            ).fetchone()
+            if row is None:
+                return TraceCursor()
+            (
+                offset,
+                prefix,
+                version,
+                lineage,
+                settled,
+                paused,
+                rejected_version,
+                *counts,
+            ) = row
+            return TraceCursor(
+                offset,
+                prefix,
+                version,
+                lineage,
+                bool(settled),
+                bool(paused),
+                rejected_version,
+                TraceCounts(*counts),
+            )
 
-    def _load(self, session_id: str, db: sqlite3.Connection) -> TraceCursor:
-        row = db.execute(
-            f"SELECT {_TRACE_FIELDS}, {_TRACE_COUNTS} FROM trace_cursors WHERE root = ? AND session_id = ?",
-            (self._root, session_id),
-        ).fetchone()
-        if row is None:
-            return TraceCursor()
-        offset, prefix, version, lineage, settled, paused, rejected_version, *counts = (
-            row
-        )
-        return TraceCursor(
-            offset,
-            prefix,
-            version,
-            lineage,
-            bool(settled),
-            bool(paused),
-            rejected_version,
-            TraceCounts(*counts),
-        )
+        return await self._kernel._write(run)
 
     async def session_ids(self, after: str, limit: int) -> list[str]:
-        return await self._kernel._trace_cursor_operation(
-            partial(self._session_ids, after, limit)
-        )
+        def run(db: sqlite3.Connection) -> list[str]:
+            return [
+                row[0]
+                for row in db.execute(
+                    """
+                    SELECT session_id FROM trace_cursors
+                    WHERE root = ? AND session_id > ? AND (offset > 0 OR paused = 1)
+                    ORDER BY session_id LIMIT ?
+                    """,
+                    (self._root, after, limit),
+                )
+            ]
 
-    def _session_ids(self, after: str, limit: int, db: sqlite3.Connection) -> list[str]:
-        return [
-            row[0]
-            for row in db.execute(
-                """SELECT session_id FROM trace_cursors
-            WHERE root = ? AND session_id > ? AND (offset > 0 OR paused = 1)
-            ORDER BY session_id LIMIT ?""",
-                (self._root, after, limit),
-            )
-        ]
+        return await self._kernel._write(run)
 
     async def save(self, session_id: str, cursor: TraceCursor) -> None:
-        await self._kernel._trace_cursor_operation(
-            partial(self._save, session_id, cursor)
-        )
+        def run(db: sqlite3.Connection) -> None:
+            values = (
+                self._root,
+                session_id,
+                cursor.offset,
+                cursor.prefix,
+                cursor.version,
+                cursor.lineage,
+                cursor.settled,
+                cursor.paused,
+                cursor.rejected_version,
+                *astuple(cursor.counts),
+            )
+            with _write_transaction(db):
+                db.execute(
+                    f"""INSERT OR REPLACE INTO trace_cursors (root, session_id, {_TRACE_FIELDS}, {_TRACE_COUNTS})
+                    VALUES ({_marks(len(values))})""",
+                    values,
+                )
 
-    def _save(
-        self, session_id: str, cursor: TraceCursor, db: sqlite3.Connection
-    ) -> None:
-        values = (
-            self._root,
-            session_id,
-            cursor.offset,
-            cursor.prefix,
-            cursor.version,
-            cursor.lineage,
-            cursor.settled,
-            cursor.paused,
-            cursor.rejected_version,
-            *astuple(cursor.counts),
-        )
-        db.execute(
-            f"""INSERT OR REPLACE INTO trace_cursors (root, session_id, {_TRACE_FIELDS}, {_TRACE_COUNTS})
-            VALUES ({_marks(len(values))})""",
-            values,
-        )
+        await self._kernel._write(run)
+
+    async def reset(self, session_id: str) -> None:
+        def run(db: sqlite3.Connection) -> None:
+            if not self._root:
+                raise MemoryUnavailable(
+                    "Initialize the trace cursor store before resetting a source."
+                )
+            origin = (self._root, session_id)
+            scope = "source = 'trace' AND history_root = ? AND session_id = ?"
+            with _write_transaction(db):
+                for id, summary, content in db.execute(
+                    f"SELECT id, summary, content FROM memory_documents WHERE {scope}",
+                    origin,
+                ):
+                    _delete_terms(db, id, summary, content)
+                db.execute(f"DELETE FROM memory_documents WHERE {scope}", origin)
+                db.execute(
+                    "DELETE FROM trace_cursors WHERE root = ? AND session_id = ?",
+                    origin,
+                )
+
+        await self._kernel._write(run)

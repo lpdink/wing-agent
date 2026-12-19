@@ -288,19 +288,6 @@ class WriteOptions(PatchOptions, total=False):
     origin: Origin
 
 
-@dataclass(frozen=True)
-class Search:
-    text: str
-    limit: int
-    sources: frozenset[Source]
-
-
-@dataclass(frozen=True)
-class Lookup:
-    id: str
-    sources: frozenset[Source]
-
-
 class MemoryKernel(Protocol):
     async def create(self, note: ExplicitNote | DreamNote) -> Document:
         """Always allocate a new ID and return only after commit."""
