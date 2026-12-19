@@ -477,6 +477,8 @@ impl GatewayClient {
     }
 
     /// 获取 session 当前的 Agent 配置。
+    ///
+    /// 会话不存在与归档会话沿用其他只读查询的 404 语义。
     pub async fn get_session_agent(&self, session_id: &str) -> Result<AgentInfo, ApiClientError> {
         let request = self
             .http
