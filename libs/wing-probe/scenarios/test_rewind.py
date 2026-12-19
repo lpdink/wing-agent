@@ -120,13 +120,13 @@ async def test_middle_rewind_chain_shape_and_draft(probe: Probe) -> None:
     assert "usage" in source and source["usage"]["prompt_tokens"] == 1234, source
     assert "usage" not in copy, copy
     assert "stop_reason" not in copy, copy
-    # 唯一允许复制行新增的键是 usage 边界（链拓扑，不是上下文事实）——
-    # 回退行是新链的 tip，必须边界"此后 usage 度量在当前窗口上"（issue #247）。
+    # 新链继承原调用的模型归因；usage 边界记录链拓扑。
+    assert copy["model_name"] == source["usage"]["model"], copy
     assert copy.get("usage_boundary_uuid") == copy["uuid"], copy
     # 两个方向都钉住：复制行不许凭空多键，源行**也不许有键被漏抄**——
     # 只允许"不复制"provider 审计字段与时间戳（回退行是此刻新写的行）。
     # 单向子集曾是盲区：给 Message 加字段却忘了这里的清单，断言照样通过。
-    assert set(copy) - {"usage_boundary_uuid"} <= set(source), sorted(
+    assert set(copy) - {"usage_boundary_uuid", "model_name"} <= set(source), sorted(
         set(copy) - set(source)
     )
     assert set(source) - set(copy) <= {

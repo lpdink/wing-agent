@@ -41,6 +41,8 @@ assert names == [
     "Edit",
     "Glob",
     "Grep",
+    "MemoryQuery",
+    "MemorySave",
     "Read",
     "ReadImage",
     "TodoWrite",
@@ -57,7 +59,7 @@ print("ok")
 """
 
 # 组合根安装契约（S1）：全新进程走真实入口链（临时 WING_HOME → 写一份合法配置 → load_config →
-# WingRuntime()），断言构造后成立：① 配置声明的工具（9 个）能被解析（工具注册先于 SessionManager/
+# WingRuntime()），断言构造后成立：① 配置声明的工具能被解析（工具注册先于 SessionManager/
 # AgentTemplateManager 构造）；② 审计、遥测、会话记账与唤醒各订阅一次。配置文本显式写下，不用首启模板。
 _RUNTIME_PROBE = """
 import os
@@ -82,7 +84,7 @@ with tempfile.TemporaryDirectory(prefix="wing-runtime-probe-") as tmp:
         "  - name: default\\n"
         "    model: probe-model\\n"
         "    tools: [Bash, Read, ReadImage, Write, Edit, Glob, Grep,"
-        " AskUserQuestion, TodoWrite]\\n",
+        " AskUserQuestion, TodoWrite, MemoryQuery, MemorySave]\\n",
         encoding="utf-8",
     )
     load_config()
@@ -99,7 +101,8 @@ with tempfile.TemporaryDirectory(prefix="wing-runtime-probe-") as tmp:
     runtime = WingRuntime()
 
     tools = runtime.template_manager.default.resolved_tools
-    assert len(tools) == 9, sorted(t.name for t in tools)
+    names = {tool.name for tool in tools}
+    assert len(names) == 11 and {"MemoryQuery", "MemorySave"} <= names, names
     assert event_bus.subscriber_count == 4, event_bus.subscriber_count
 
 print("ok")

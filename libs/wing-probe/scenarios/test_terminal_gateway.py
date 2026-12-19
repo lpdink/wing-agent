@@ -59,6 +59,13 @@ async def test_terminal_cleanup_of_background_job_groups(
                 assert isinstance(replay, bytes) and replay.startswith(
                     b"\x1b[0m\x1b[2J\x1b[H"
                 )
+                # The interactive shell can restore the startup size before its first prompt.
+                await ws.send(b"printf '\\n%s\\n' terminal-ready\r")
+                ready = bytearray()
+                while b"\r\nterminal-ready\r\n" not in ready:
+                    frame = await ws.recv()
+                    assert isinstance(frame, bytes)
+                    ready.extend(frame)
                 await ws.send(json.dumps({"type": "resize", "cols": 98, "rows": 33}))
                 await ws.send(
                     b"trap '' HUP TERM; nohup sh -c 'echo \"$$\" > background.pid; "

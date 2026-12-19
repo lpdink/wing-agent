@@ -880,3 +880,65 @@ async def test_trace_and_kernel_keep_a_shared_database_private(tmp_path):
     finally:
         await index.close()
         await kernel.close()
+
+
+@pytest.mark.asyncio
+async def test_trace_storage_fault_warns_then_retries_from_the_same_history(rig):
+    store, kernel, path = rig
+    store.open_log("one").append([_user("first", "Still available after recovery")])
+    path.mkdir()
+    index, memory = _index(rig)
+    try:
+        await _step(index)
+        assert any("暂时无法扫描历史" in warning for warning in memory.trace_warnings)
+        assert not kernel.attempts
+
+        path.rmdir()
+        await _steps(index)
+        assert memory.trace_warnings == []
+        assert [doc.message_uuid for doc in kernel.attempts] == ["first"]
+        assert _cursor(path, "one")[0] == _history(store, "one").stat().st_size
+    finally:
+        await index.close()
+
+
+@pytest.mark.asyncio
+async def test_close_during_trace_read_leaves_unsaved_batch_for_restart(
+    rig, monkeypatch
+):
+    store, kernel, path = rig
+    store.open_log("one").append([_user("first", "Read but not submitted")])
+    index, _ = _index(rig)
+    loop = asyncio.get_running_loop()
+    reading = asyncio.Event()
+    resume = threading.Event()
+    original_read = trace._Work.read
+
+    def held_read(work, root, session_id):
+        loop.call_soon_threadsafe(reading.set)
+        assert resume.wait(5)
+        return original_read(work, root, session_id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(trace._Work, "read", held_read)
+        try:
+            index.tick()
+            await asyncio.wait_for(reading.wait(), 5)
+            shutdown = asyncio.create_task(index.close())
+            await asyncio.sleep(0)
+            assert not shutdown.done()
+            resume.set()
+            await asyncio.wait_for(shutdown, 5)
+        finally:
+            resume.set()
+            await index.close()
+    assert not kernel.attempts
+    assert _cursor(path, "one") is None
+
+    restarted, _ = _index(rig)
+    try:
+        await _steps(restarted)
+        assert [doc.message_uuid for doc in kernel.attempts] == ["first"]
+        assert _cursor(path, "one")[0] == _history(store, "one").stat().st_size
+    finally:
+        await restarted.close()
