@@ -28,6 +28,7 @@ _ACTIVE_PER_FORMAT = 4
 _READ_BYTES = 512 * 1024
 _READ_LINES = 32
 _SAVE_LIMIT = 32
+_SAVE_BYTES = 256 * 1024
 _BACKFILL = "轨迹索引尚未追平"
 
 _coverage = registry.gauge(
@@ -44,6 +45,18 @@ def _add_counts(total: TraceCounts, delta: TraceCounts) -> TraceCounts:
             for left, right in zip(astuple(total), astuple(delta), strict=True)
         )
     )
+
+
+@dataclass
+class _SaveBudget:
+    remaining: int
+
+    def take(self, document: Document) -> bool:
+        size = len(document.content.encode("utf-8"))
+        if size > self.remaining:
+            return False
+        self.remaining -= size
+        return True
 
 
 @dataclass
@@ -98,6 +111,12 @@ class _Work:
 _Discovery = Generator[str | None, None, None]
 
 
+@dataclass
+class _Scan:
+    entries: _Discovery
+    version: str | None
+
+
 def _discover_page(scan: _Discovery) -> tuple[list[str], bool, OSError | None]:
     ids = []
     for _ in range(_DISCOVERY_LIMIT):
@@ -122,7 +141,8 @@ class TraceIndexer:
         self._memory = memory
         self._cursors = cursors
         self._root = ""
-        self._scans: dict[bool, _Discovery] = {}
+        self._scans: dict[bool, _Scan] = {}
+        self._covered: dict[bool, str | None] = {}
         self._scan_faults: set[bool] = set()
         self._pending_scan = {False, True}
         self._cursor_after = ""
@@ -163,7 +183,7 @@ class TraceIndexer:
     def _close_readers(self) -> None:
         with ExitStack() as resources:
             for scan in self._scans.values():
-                resources.callback(scan.close)
+                resources.callback(scan.entries.close)
             for work in self._active.values():
                 resources.callback(work.reader.close)
             self._scans.clear()
@@ -178,11 +198,15 @@ class TraceIndexer:
                     self._counts,
                 ) = await self._cursors.initialize()
                 self._ready = True
+            budget = _SaveBudget(_SAVE_BYTES)
             visited = set(self._active)
             for session_id in self._active.copy():
                 if self._closing is not None:
                     return
-                await self._visit(session_id)
+                before = budget.remaining
+                await self._visit(session_id, budget)
+                if budget.remaining < before and session_id in self._active:
+                    self._active[session_id] = self._active.pop(session_id)
             if self._closing is not None:
                 return
             for archived in (False, True):
@@ -201,7 +225,7 @@ class TraceIndexer:
                 if session_id in visited:
                     continue
                 self._waiting.pop(session_id)
-                if not await self._visit(session_id):
+                if not await self._visit(session_id, budget):
                     self._waiting[session_id] = None
             self._fault = None
         except Exception as exc:
@@ -219,12 +243,26 @@ class TraceIndexer:
 
     async def _discover(self, archived: bool) -> list[str]:
         scan = self._scans.get(archived)
-        if scan is None:
-            scan = self._store.iter_history_session_ids(archived=archived)
-            self._scans[archived] = scan
-        ids, done, failure = await asyncio.to_thread(_discover_page, scan)
-        if done or failure is not None:
-            await asyncio.to_thread(self._scans.pop(archived).close)
+        version = None
+        ids: list[str] = []
+        done = False
+        try:
+            version = await asyncio.to_thread(
+                self._store.history_directory_version, archived=archived
+            )
+            if archived not in self._covered or self._covered[archived] != version:
+                self._pending_scan.add(archived)
+            if scan is None:
+                scan = _Scan(
+                    self._store.iter_history_session_ids(archived=archived), version
+                )
+                self._scans[archived] = scan
+            ids, done, failure = await asyncio.to_thread(_discover_page, scan.entries)
+        except OSError as error:
+            failure = error
+        if scan is not None and (done or failure is not None):
+            self._scans.pop(archived)
+            await asyncio.to_thread(scan.entries.close)
         if failure is not None:
             if archived not in self._scan_faults:
                 log.warning(
@@ -232,12 +270,14 @@ class TraceIndexer:
                 )
             self._scan_faults.add(archived)
             self._publish()
-        elif done:
+        elif done and scan is not None:
             self._scan_faults.discard(archived)
-            self._pending_scan.discard(archived)
+            self._covered[archived] = scan.version
+            if scan.version == version:
+                self._pending_scan.discard(archived)
         return ids
 
-    async def _visit(self, session_id: str) -> bool:
+    async def _visit(self, session_id: str, budget: _SaveBudget | None = None) -> bool:
         work = self._active.get(session_id)
         cursor = work.cursor if work is not None else None
         rejected = self._reject_version(work.reader) if work is not None else ""
@@ -287,7 +327,7 @@ class TraceIndexer:
                     reader, cursor, TraceProjection(cursor.offset, cursor.prefix)
                 )
                 self._active[session_id] = work
-            await self._advance(session_id, work)
+            await self._advance(session_id, work, budget)
         except (HistoryChanged, HistoryShrank, MemoryConflict) as exc:
             assert cursor is not None
             try:
@@ -318,7 +358,9 @@ class TraceIndexer:
     def _reject_version(reader: HistoryReader) -> str:
         return reader.lineage or reader.key
 
-    async def _advance(self, session_id: str, work: _Work) -> None:
+    async def _advance(
+        self, session_id: str, work: _Work, budget: _SaveBudget | None
+    ) -> None:
         if work.batch is None:
             work.batch = await asyncio.to_thread(work.read, self._root, session_id)
         batch = work.batch
@@ -326,9 +368,12 @@ class TraceIndexer:
             return
         stop = min(len(batch.docs), batch.saved + _SAVE_LIMIT)
         while batch.saved < len(batch.docs):
-            if batch.saved >= stop and self._closing is None:
+            document = batch.docs[batch.saved]
+            if self._closing is None and (
+                batch.saved >= stop or budget is not None and not budget.take(document)
+            ):
                 return
-            await self._memory.save(batch.docs[batch.saved])
+            await self._memory.save(document)
             batch.saved += 1
         advanced = batch.offset != work.cursor.offset
         if advanced or batch.eof:
