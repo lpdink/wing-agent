@@ -17,7 +17,12 @@ from typing import TypeVar
 from unicodedata import unidata_version
 
 from .analyzer import MatchStage, index_text, search_stages, trace_excerpt
-from .trace_cursor import TraceCounts, TraceCursor, TraceCursors
+from .trace_cursor import (
+    TRACE_PROJECTION_VERSION,
+    TraceCounts,
+    TraceCursor,
+    TraceCursors,
+)
 from .types import (
     SOURCES,
     SUMMARY_LIMIT,
@@ -32,6 +37,7 @@ from .types import (
     MemorySchemaError,
     MemoryTraceReadOnly,
     MemoryUnavailable,
+    MemoryWriteUnconfirmed,
     Patch,
     TraceIndexResult,
     TraceSegment,
@@ -81,6 +87,10 @@ _TABLES = {
     END)
 )""",
     "memory_fts": "CREATE VIRTUAL TABLE memory_fts USING fts5(exact, words, content='')",
+    "memory_metadata": """CREATE TABLE memory_metadata (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    trace_projection INTEGER NOT NULL CHECK (typeof(trace_projection) = 'integer' AND trace_projection > 0)
+)""",
     "trace_cursors": """CREATE TABLE trace_cursors (
     root TEXT NOT NULL CHECK (root <> ''), session_id TEXT NOT NULL,
     offset INTEGER NOT NULL, prefix BLOB, version TEXT, lineage TEXT,
@@ -177,15 +187,32 @@ def _checked(operation: Callable[[], _T], *, before_write: bool = False) -> _T:
         raise MemoryUnavailable("Memory storage is unavailable.") from None
 
 
+def _rollback(conn: sqlite3.Connection) -> bool:
+    if not conn.in_transaction:
+        return False
+    try:
+        conn.execute("ROLLBACK")
+    except (sqlite3.Error, OSError):
+        return False
+    return True
+
+
 @contextmanager
 def _write_transaction(conn: sqlite3.Connection) -> Generator[None]:
     _checked(lambda: conn.execute("BEGIN IMMEDIATE"), before_write=True)
+    committing = False
     try:
         yield
+        committing = True
         conn.execute("COMMIT")
-    except BaseException:
-        if conn.in_transaction:
-            conn.execute("ROLLBACK")
+    except BaseException as exc:
+        rolled_back = _rollback(conn)
+        if committing and not rolled_back and isinstance(exc, Exception):
+            raise MemoryWriteUnconfirmed(
+                "Memory commit could not be confirmed."
+            ) from None
+        if isinstance(exc, (sqlite3.Error, OSError, UnicodeError)):
+            raise MemoryUnavailable("Memory storage is unavailable.") from None
         raise
 
 
@@ -212,7 +239,21 @@ def _enable_wal(conn: sqlite3.Connection) -> None:
             sleep(min(0.01, remaining))
 
 
-def _index_version(conn: sqlite3.Connection) -> int | None:
+def _index_version(conn: sqlite3.Connection) -> int:
+    (version,) = conn.execute("PRAGMA user_version").fetchone()
+    return version
+
+
+def _projection_version(conn: sqlite3.Connection) -> int:
+    row = conn.execute(
+        "SELECT trace_projection FROM memory_metadata WHERE id = 1"
+    ).fetchone()
+    if row is None:
+        raise MemorySchemaError(_SCHEMA_ERROR)
+    return row[0]
+
+
+def _database_versions(conn: sqlite3.Connection) -> tuple[int, int] | None:
     schema = {}
     for name, kind, sql, table in conn.execute(
         "SELECT name, type, sql, tbl_name FROM sqlite_schema"
@@ -226,39 +267,83 @@ def _index_version(conn: sqlite3.Connection) -> int | None:
         return None
     if any(schema.get(name) != definition for name, definition in _SCHEMA.items()):
         raise MemorySchemaError(_SCHEMA_ERROR)
-    (version,) = conn.execute("PRAGMA user_version").fetchone()
-    if version < 0 or version >> _REVISION_SHIFT > _ANALYZER_REVISION:
+    index = _index_version(conn)
+    if index < 0 or index >> _REVISION_SHIFT > _ANALYZER_REVISION:
         raise MemorySchemaError(_SCHEMA_ERROR)
-    return version
+    projection = _projection_version(conn)
+    if projection > TRACE_PROJECTION_VERSION:
+        raise MemoryUnavailable("Memory storage uses a newer trace projection version.")
+    return index, projection
+
+
+def _require_index_version(conn: sqlite3.Connection, expected: int) -> None:
+    if _index_version(conn) != expected:
+        raise MemoryUnavailable("Memory index rules changed after opening storage.")
+
+
+def _require_projection_version(conn: sqlite3.Connection, expected: int) -> None:
+    if _projection_version(conn) != expected:
+        raise MemoryUnavailable(
+            "Memory trace projection rules changed after opening storage."
+        )
 
 
 def _insert_terms(
-    conn: sqlite3.Connection, id: int, summary: str | None, content: str
+    conn: sqlite3.Connection,
+    id: int,
+    summary: str | None,
+    content: str,
+    *,
+    analyzer: Callable[[str | None, str], tuple[str, str]] | None = None,
 ) -> None:
+    if analyzer is None:
+        analyzer = index_text
     conn.execute(
         "INSERT INTO memory_fts(rowid, exact, words) VALUES (?, ?, ?)",
-        (id, *index_text(summary, content)),
+        (id, *analyzer(summary, content)),
     )
 
 
 def _delete_terms(
-    conn: sqlite3.Connection, id: int, summary: str | None, content: str
+    conn: sqlite3.Connection,
+    id: int,
+    summary: str | None,
+    content: str,
+    *,
+    analyzer: Callable[[str | None, str], tuple[str, str]] | None = None,
 ) -> None:
+    if analyzer is None:
+        analyzer = index_text
     conn.execute(
         "INSERT INTO memory_fts(memory_fts, rowid, exact, words) VALUES ('delete', ?, ?, ?)",
-        (id, *index_text(summary, content)),
+        (id, *analyzer(summary, content)),
     )
 
 
-def _prepare_schema(conn: sqlite3.Connection, version: int | None) -> None:
-    if version == _INDEX_VERSION:
+def _prepare_schema(conn: sqlite3.Connection, versions: tuple[int, int] | None) -> None:
+    current = (_INDEX_VERSION, TRACE_PROJECTION_VERSION)
+    if versions == current:
         return
     with _write_transaction(conn):
-        version = _index_version(conn)
-        if version is None:
+        versions = _database_versions(conn)
+        if versions == current:
+            return
+        if versions is None:
             for _, sql in _SCHEMA.values():
                 conn.execute(sql)
-        elif version != _INDEX_VERSION:
+            conn.execute(
+                "INSERT INTO memory_metadata (id, trace_projection) VALUES (1, ?)",
+                (TRACE_PROJECTION_VERSION,),
+            )
+        else:
+            # Projection changes invalidate both trace documents and every history checkpoint.
+            if versions[1] != TRACE_PROJECTION_VERSION:
+                conn.execute("DELETE FROM memory_documents WHERE source = 'trace'")
+                conn.execute("DELETE FROM trace_cursors")
+                conn.execute(
+                    "UPDATE memory_metadata SET trace_projection = ? WHERE id = 1",
+                    (TRACE_PROJECTION_VERSION,),
+                )
             conn.execute("INSERT INTO memory_fts(memory_fts) VALUES ('delete-all')")
             for id, summary, content in conn.execute(
                 "SELECT id, summary, content FROM memory_documents ORDER BY id"
@@ -268,9 +353,14 @@ def _prepare_schema(conn: sqlite3.Connection, version: int | None) -> None:
 
 
 def _insert_document(
-    conn: sqlite3.Connection, entry: ExplicitNote | DreamNote | TraceSegment
+    conn: sqlite3.Connection,
+    entry: ExplicitNote | DreamNote | TraceSegment,
+    *,
+    analyzer: Callable[[str | None, str], tuple[str, str]] | None = None,
 ) -> Document:
     trace = isinstance(entry, TraceSegment)
+    if analyzer is None:
+        analyzer = index_text
     values = (
         entry.source,
         entry.ts,
@@ -293,7 +383,7 @@ def _insert_document(
         """,
         values,
     ).fetchone()
-    _insert_terms(conn, row["id"], entry.summary, entry.content)
+    _insert_terms(conn, row["id"], entry.summary, entry.content, analyzer=analyzer)
     return Document(**dict(row))
 
 
@@ -460,7 +550,10 @@ def _browse(conn: sqlite3.Connection, request: Browse) -> tuple[list[Hit], bool]
 
 class SQLiteKernel:
     def __init__(self, path: Path) -> None:
-        self._path = path
+        self._path = path.absolute()
+        self._expected_index_version = _INDEX_VERSION
+        self._expected_projection_version = TRACE_PROJECTION_VERSION
+        self._analyzer = lambda summary, content: index_text(summary, content)
         self._writer = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="wing-memory-writer"
         )
@@ -473,100 +566,128 @@ class SQLiteKernel:
     def trace_cursors(self, root: Path) -> TraceCursors:
         return _SQLiteTraceCursors(self, root)
 
-    async def _write(self, operation: Callable[[sqlite3.Connection], _T]) -> _T:
+    async def _write(
+        self, operation: Callable[[sqlite3.Connection], _T], *, trace: bool = False
+    ) -> _T:
         def run() -> _T:
-            assert self._connection is not None
-            return operation(self._connection)
+            if self._connection is None:
+                self._connection = self._connect_writer()
+            conn = self._connection
+            try:
+                with _write_transaction(conn):
+                    _require_index_version(conn, self._expected_index_version)
+                    if trace:
+                        _require_projection_version(
+                            conn, self._expected_projection_version
+                        )
+                    return operation(conn)
+            finally:
+                if conn.in_transaction:
+                    self._close_connection()
 
         return await self._submit(run, write=True)
 
     async def create(self, note: ExplicitNote | DreamNote) -> Document:
         def run(conn: sqlite3.Connection) -> Document:
-            with _write_transaction(conn):
-                return _insert_document(conn, note)
+            return _insert_document(conn, note, analyzer=self._analyzer)
 
         return await self._write(run)
 
     async def index_trace(self, segment: TraceSegment) -> TraceIndexResult:
         def run(conn: sqlite3.Connection) -> TraceIndexResult:
-            with _write_transaction(conn):
-                row = conn.execute(
-                    """
-                    SELECT id, content, ts, workspace, model_name FROM memory_documents
-                    WHERE source = 'trace' AND history_root = ? AND session_id = ?
-                        AND message_uuid = ? AND segment = ?
-                    """,
-                    (
-                        segment.history_root,
-                        segment.session_id,
-                        segment.message_uuid,
-                        segment.segment,
-                    ),
-                ).fetchone()
-                if row is None:
-                    return TraceIndexResult(_insert_document(conn, segment).id, True)
-                id, *original = row
-                if original != [
-                    segment.content,
-                    segment.ts,
-                    segment.workspace,
-                    segment.model_name,
-                ]:
-                    raise MemoryConflict(
-                        "Trace coordinates conflict with an existing segment."
-                    )
-                return TraceIndexResult(id, False)
+            row = conn.execute(
+                """
+                SELECT id, content, ts, workspace, model_name FROM memory_documents
+                WHERE source = 'trace' AND history_root = ? AND session_id = ?
+                    AND message_uuid = ? AND segment = ?
+                """,
+                (
+                    segment.history_root,
+                    segment.session_id,
+                    segment.message_uuid,
+                    segment.segment,
+                ),
+            ).fetchone()
+            if row is None:
+                return TraceIndexResult(
+                    _insert_document(conn, segment, analyzer=self._analyzer).id, True
+                )
+            id, *original = row
+            if original != [
+                segment.content,
+                segment.ts,
+                segment.workspace,
+                segment.model_name,
+            ]:
+                raise MemoryConflict(
+                    "Trace coordinates conflict with an existing segment."
+                )
+            return TraceIndexResult(id, False)
 
-        return await self._write(run)
+        return await self._write(run, trace=True)
 
     async def update(self, id: int, patch: Patch) -> Document | None:
         def run(conn: sqlite3.Connection) -> Document | None:
-            with _write_transaction(conn):
-                old = _editable_note(conn, id)
-                if old is None:
-                    return None
-                summary = old.summary if patch.summary is None else patch.summary
-                content = old.content if patch.content is None else patch.content
-                if (summary, content) == (old.summary, old.content):
-                    return old
-                updated = replace(
-                    old,
-                    summary=summary,
-                    content=content,
-                    updated_at=datetime.now(UTC).isoformat(),
-                )
-                _delete_terms(conn, id, old.summary, old.content)
-                conn.execute(
-                    "UPDATE memory_documents SET summary = ?, content = ?, updated_at = ? WHERE id = ?",
-                    (summary, content, updated.updated_at, id),
-                )
-                _insert_terms(conn, id, summary, content)
-                return updated
+            old = _editable_note(conn, id)
+            if old is None:
+                return None
+            summary = old.summary if patch.summary is None else patch.summary
+            content = old.content if patch.content is None else patch.content
+            if (summary, content) == (old.summary, old.content):
+                return old
+            updated = replace(
+                old,
+                summary=summary,
+                content=content,
+                updated_at=datetime.now(UTC).isoformat(),
+            )
+            _delete_terms(conn, id, old.summary, old.content, analyzer=self._analyzer)
+            conn.execute(
+                "UPDATE memory_documents SET summary = ?, content = ?, updated_at = ? WHERE id = ?",
+                (summary, content, updated.updated_at, id),
+            )
+            _insert_terms(conn, id, summary, content, analyzer=self._analyzer)
+            return updated
 
         return await self._write(run)
 
     async def delete(self, id: int) -> bool:
         def run(conn: sqlite3.Connection) -> bool:
-            with _write_transaction(conn):
-                old = _editable_note(conn, id)
-                if old is None:
-                    return False
-                _delete_terms(conn, id, old.summary, old.content)
-                conn.execute("DELETE FROM memory_documents WHERE id = ?", (id,))
-                return True
+            old = _editable_note(conn, id)
+            if old is None:
+                return False
+            _delete_terms(conn, id, old.summary, old.content, analyzer=self._analyzer)
+            conn.execute("DELETE FROM memory_documents WHERE id = ?", (id,))
+            return True
 
         return await self._write(run)
 
     async def browse(self, request: Browse) -> tuple[list[Hit], bool]:
         return await self._submit(
-            partial(self._read, partial(_browse, request=request))
+            partial(self._read_memory, partial(_browse, request=request))
         )
 
     async def get(self, id: int) -> Document | None:
-        return await self._submit(partial(self._read, partial(_get, id=id)))
+        return await self._submit(partial(self._read_memory, partial(_get, id=id)))
 
     async def trace_state(self) -> TraceState:
-        return await self._submit(partial(self._read, _trace_state))
+        return await self._submit(partial(self._read_memory, _trace_state))
+
+    def _read_memory(self, operation: Callable[[sqlite3.Connection], _T]) -> _T:
+        def run(conn: sqlite3.Connection) -> _T:
+            _require_index_version(conn, self._expected_index_version)
+            _require_projection_version(conn, self._expected_projection_version)
+            return operation(conn)
+
+        return self._read(run)
+
+    async def _read_cursor(self, operation: Callable[[sqlite3.Connection], _T]) -> _T:
+        def run(conn: sqlite3.Connection) -> _T:
+            _require_index_version(conn, self._expected_index_version)
+            _require_projection_version(conn, self._expected_projection_version)
+            return operation(conn)
+
+        return await self._submit(partial(self._read, run))
 
     def _read(self, operation: Callable[[sqlite3.Connection], _T]) -> _T:
         uri = self._read_uri
@@ -613,19 +734,38 @@ class SQLiteKernel:
             self._writer if write else None, _checked, operation
         )
 
+    def _connect_writer(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(
+            f"{self._path.as_uri()}?mode=rw",
+            uri=True,
+            timeout=_BUSY_SECONDS,
+            autocommit=True,
+        )
+        try:
+            conn.execute("PRAGMA synchronous = FULL")
+            conn.row_factory = sqlite3.Row
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
     def _open(self) -> None:
-        path = self._path.absolute()
+        path = self._path
         if "\0" in str(path):
             raise MemoryUnavailable("Memory storage path is invalid.")
         prepare_memory_database(path)
-        conn = sqlite3.connect(path, timeout=0, autocommit=True)
+        conn = self._connect_writer()
         try:
-            conn.execute(f"PRAGMA busy_timeout = {round(_BUSY_SECONDS * 1000)}")
-            version = _index_version(conn)
+            conn.execute("BEGIN")
+            versions = _database_versions(conn)
+            conn.execute("ROLLBACK")
             _enable_wal(conn)
-            conn.execute("PRAGMA synchronous = FULL")
-            _prepare_schema(conn, version)
-            conn.row_factory = sqlite3.Row
+            _prepare_schema(conn, versions)
+        except MemoryWriteUnconfirmed:
+            conn.close()
+            raise MemoryUnavailable(
+                "Memory storage initialization could not be confirmed."
+            ) from None
         except BaseException:
             conn.close()
             raise
@@ -644,8 +784,9 @@ class SQLiteKernel:
 
     def _close_connection(self) -> None:
         if self._connection is not None:
-            self._connection.close()
+            conn = self._connection
             self._connection = None
+            conn.close()
 
 
 class _SQLiteTraceCursors:
@@ -660,27 +801,23 @@ class _SQLiteTraceCursors:
         return self._root
 
     async def initialize(self) -> tuple[str, set[str], TraceCounts]:
-        return await self._kernel._write(self._initialize)
+        return await self._kernel._read_cursor(self._initialize)
 
     def _initialize(self, db: sqlite3.Connection) -> tuple[str, set[str], TraceCounts]:
         root = str(self._root_path.resolve())
         sums = ", ".join(
             f"coalesce(sum({field}), 0)" for field in _TRACE_COUNTS.split(", ")
         )
-        db.execute("BEGIN")
-        try:
-            paused = {
-                row[0]
-                for row in db.execute(
-                    "SELECT session_id FROM trace_cursors WHERE root = ? AND paused = 1",
-                    (root,),
-                )
-            }
-            counts = db.execute(
-                f"SELECT {sums} FROM trace_cursors WHERE root = ?", (root,)
-            ).fetchone()
-        finally:
-            db.execute("ROLLBACK")
+        paused = {
+            row[0]
+            for row in db.execute(
+                "SELECT session_id FROM trace_cursors WHERE root = ? AND paused = 1",
+                (root,),
+            )
+        }
+        counts = db.execute(
+            f"SELECT {sums} FROM trace_cursors WHERE root = ?", (root,)
+        ).fetchone()
         self._root = root
         return root, paused, TraceCounts(*counts)
 
@@ -717,7 +854,7 @@ class _SQLiteTraceCursors:
                 pending_prefix=pending_prefix,
             )
 
-        return await self._kernel._write(run)
+        return await self._kernel._read_cursor(run)
 
     async def session_ids(self, after: str, limit: int) -> list[str]:
         def run(db: sqlite3.Connection) -> list[str]:
@@ -733,7 +870,7 @@ class _SQLiteTraceCursors:
                 )
             ]
 
-        return await self._kernel._write(run)
+        return await self._kernel._read_cursor(run)
 
     async def save(self, session_id: str, cursor: TraceCursor) -> None:
         def run(db: sqlite3.Connection) -> None:
@@ -751,29 +888,27 @@ class _SQLiteTraceCursors:
                 cursor.pending_prefix,
                 *astuple(cursor.counts),
             )
-            with _write_transaction(db):
-                db.execute(
-                    f"""INSERT OR REPLACE INTO trace_cursors (root, session_id, {_TRACE_FIELDS}, {_TRACE_COUNTS})
-                    VALUES ({_marks(len(values))})""",
-                    values,
-                )
+            db.execute(
+                f"""INSERT OR REPLACE INTO trace_cursors (root, session_id, {_TRACE_FIELDS}, {_TRACE_COUNTS})
+                VALUES ({_marks(len(values))})""",
+                values,
+            )
 
-        await self._kernel._write(run)
+        await self._kernel._write(run, trace=True)
 
     async def reset(self, session_id: str) -> None:
         def run(db: sqlite3.Connection) -> None:
             origin = (self._initialized_root(), session_id)
             scope = "source = 'trace' AND history_root = ? AND session_id = ?"
-            with _write_transaction(db):
-                for id, summary, content in db.execute(
-                    f"SELECT id, summary, content FROM memory_documents WHERE {scope}",
-                    origin,
-                ):
-                    _delete_terms(db, id, summary, content)
-                db.execute(f"DELETE FROM memory_documents WHERE {scope}", origin)
-                db.execute(
-                    "DELETE FROM trace_cursors WHERE root = ? AND session_id = ?",
-                    origin,
-                )
+            for id, summary, content in db.execute(
+                f"SELECT id, summary, content FROM memory_documents WHERE {scope}",
+                origin,
+            ):
+                _delete_terms(db, id, summary, content, analyzer=self._kernel._analyzer)
+            db.execute(f"DELETE FROM memory_documents WHERE {scope}", origin)
+            db.execute(
+                "DELETE FROM trace_cursors WHERE root = ? AND session_id = ?",
+                origin,
+            )
 
-        await self._kernel._write(run)
+        await self._kernel._write(run, trace=True)
