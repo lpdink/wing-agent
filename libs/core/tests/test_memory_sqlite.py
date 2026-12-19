@@ -432,9 +432,11 @@ async def test_local_history_time_uses_first_overlap_and_keeps_raw_text(
     ) == ([entry.id], False)
 
 
-@pytest.mark.parametrize("paused", [False, True])
+@pytest.mark.parametrize(("paused", "count"), [(False, 136), (True, 136), (True, 420)])
 @pytest.mark.asyncio
-async def test_search_stages_match_full_ranked_reference(kernel, tmp_path, paused):
+async def test_search_stages_match_full_ranked_reference(
+    kernel, tmp_path, paused, count
+):
     rng = random.Random(441)
     phrases = (
         "gzip gzip gzip",
@@ -447,7 +449,7 @@ async def test_search_stages_match_full_ranked_reference(kernel, tmp_path, pause
     cursors = kernel.trace_cursors(tmp_path / "paused")
     paused_root, _, _ = await cursors.initialize()
     expected_text = dict()
-    for n in range(136):
+    for n in range(count):
         content = rng.choice(phrases)
         workspace = rng.choice(("/A", "/B", None))
         ts = rng.choice(
@@ -872,6 +874,94 @@ async def test_search_stages_and_page_projection_share_a_snapshot(
     ]
 
 
+@pytest.mark.parametrize("text", [None, "archive"])
+@pytest.mark.asyncio
+async def test_pause_probe_and_first_page_share_a_snapshot(
+    kernel, tmp_path, monkeypatch, text
+):
+    cursors = kernel.trace_cursors(tmp_path / "history")
+    root, _, _ = await cursors.initialize()
+    original = trace(root=root, ts=TS)
+    latest = await kernel.index_trace(original)
+    await kernel.index_trace(replace(original, segment=2, ts=None))
+    gate = threading.Event()
+    release = threading.Event()
+
+    class GateConnection(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            cursor = super().execute(sql, parameters)
+            if sql == storage._PAUSED_TRACE_IDS:
+                assert cursor.fetchone() is None
+                gate.set()
+                assert release.wait(5)
+            return cursor
+
+    with monkeypatch.context() as patch:
+        patch_connections(patch, GateConnection)
+        read = asyncio.create_task(page_ids(kernel, text, limit=1))
+        try:
+            assert await asyncio.to_thread(gate.wait, 5)
+            await kernel.index_trace(
+                replace(original, segment=3, ts="2026-07-01T00:00:00Z")
+            )
+            await cursors.save("s1", TraceCursor(paused=True))
+        finally:
+            release.set()
+        assert await read == ([latest.id], True)
+    assert await page_ids(kernel, text, limit=1) == ([], False)
+
+
+@pytest.mark.asyncio
+async def test_browse_uses_covering_indexes_with_small_pauses(
+    kernel, tmp_path, monkeypatch
+):
+    cursors = kernel.trace_cursors(tmp_path / "unrelated")
+    paused_root, _, _ = await cursors.initialize()
+    await cursors.save("s1", TraceCursor(paused=True))
+    entry = replace(trace(ts=TS), workspace="/work")
+    visible = await kernel.index_trace(entry)
+    statements = []
+
+    class TracedConnection(sqlite3.Connection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.set_trace_callback(statements.append)
+
+    with closing(sqlite3.connect(tmp_path / "memory.db")) as db:
+        patch_connections(monkeypatch, TracedConnection)
+
+        def plan_for(prefix):
+            (sql,) = [stmt for stmt in statements if stmt.lstrip().startswith(prefix)]
+            return [detail for *_, detail in db.execute(f"EXPLAIN QUERY PLAN {sql}")]
+
+        for filters, index in (
+            (Filters(), "time"),
+            (Filters(session_id="s1"), "session"),
+            (Filters(workspace="/work"), "workspace"),
+            (Filters(sources=frozenset({"trace"})), "source"),
+        ):
+            statements.clear()
+            assert await page_ids(kernel, filters=filters) == ([visible.id], False)
+            plan = plan_for("SELECT d.id")
+            assert any(f"COVERING INDEX memory_document_{index}" in row for row in plan)
+            assert all("TEMP B-TREE" not in row for row in plan)
+            pause_plan = plan_for("SELECT paused.id")
+            assert any(
+                "COVERING INDEX trace_cursor_paused" in row for row in pause_plan
+            )
+            assert any(
+                "COVERING INDEX memory_trace_origin" in row for row in pause_plan
+            )
+
+        await kernel.index_trace(replace(entry, history_root=paused_root))
+        statements.clear()
+        assert await page_ids(kernel, "archive") == ([visible.id], False)
+        assert any(
+            "COVERING INDEX memory_document_rank" in row
+            for row in plan_for("SELECT d.id")
+        )
+
+
 @pytest.mark.asyncio
 async def test_cancelled_update_drains_and_uncommitted_terms_remain_invisible(
     kernel, tmp_path, monkeypatch
@@ -1017,20 +1107,28 @@ async def test_invalid_path_is_reported_as_storage_failure(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "replacement",
+    ("drop", "replacement"),
     [
-        None,
-        "CREATE TABLE memory_fts (exact, words)",
-        "CREATE VIRTUAL TABLE memory_fts USING fts5(exact, words)",
+        ("DROP TABLE memory_fts", None),
+        ("DROP TABLE memory_fts", "CREATE TABLE memory_fts (exact, words)"),
+        (
+            "DROP TABLE memory_fts",
+            "CREATE VIRTUAL TABLE memory_fts USING fts5(exact, words)",
+        ),
+        (
+            "DROP INDEX memory_document_rank",
+            "CREATE INDEX memory_document_rank ON memory_documents "
+            "(id, source, ts_us, session_id, workspace, model_name, message_uuid, history_root)",
+        ),
     ],
 )
 @pytest.mark.asyncio
-async def test_incompatible_schema_keeps_originals(kernel, tmp_path, replacement):
+async def test_incompatible_schema_keeps_originals(kernel, tmp_path, drop, replacement):
     path = tmp_path / "memory.db"
     original = await kernel.create(note("recoverable raw content"))
     await kernel.close()
     with closing(sqlite3.connect(path)) as conn:
-        conn.execute("DROP TABLE memory_fts")
+        conn.execute(drop)
         if replacement is not None:
             conn.execute(replacement)
     reopened = SQLiteKernel(path)

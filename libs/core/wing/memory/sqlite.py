@@ -116,6 +116,15 @@ _SCHEMA = {
     **{name: ("index", sql) for name, sql in _INDEXES.items()},
 }
 _HAS_PAUSED_TRACE = "SELECT 1 FROM trace_cursors WHERE paused = 1"
+_PAUSED_ID_LIMIT = 64
+# Start at paused cursors so the trace-origin index can find their documents directly.
+_PAUSED_TRACE_IDS = """
+    SELECT paused.id FROM trace_cursors AS c
+    CROSS JOIN memory_documents AS paused
+        ON paused.history_root = c.root AND paused.session_id = c.session_id
+    WHERE c.paused = 1 AND paused.source = 'trace'
+    LIMIT ?
+"""
 _VISIBLE_TRACE = """(d.source <> 'trace' OR NOT EXISTS (
     SELECT 1 FROM trace_cursors AS c
     WHERE c.root = d.history_root AND c.session_id = d.session_id AND c.paused = 1
@@ -384,13 +393,18 @@ def _search_ids(
 
 def _browse(conn: sqlite3.Connection, request: Browse) -> tuple[list[Hit], bool]:
     filters, values = _filters(request.filters)
-    # With no paused cursors in this snapshot, lists can stay on their sort indexes.
-    filter_paused = (
-        "trace" in request.filters.sources
-        and conn.execute(_HAS_PAUSED_TRACE).fetchone() is not None
+    paused_ids = (
+        conn.execute(_PAUSED_TRACE_IDS, (_PAUSED_ID_LIMIT + 1,)).fetchall()
+        if "trace" in request.filters.sources
+        else []
     )
-    if filter_paused:
+    # Keep small exclusions covering and large ones bounded to per-candidate source checks.
+    check_paused_by_source = len(paused_ids) > _PAUSED_ID_LIMIT
+    if check_paused_by_source:
         filters += f" AND {_VISIBLE_TRACE}"
+    elif paused_ids:
+        filters += f" AND d.id NOT IN ({_marks(len(paused_ids))})"
+        values += tuple(id for (id,) in paused_ids)
     limit, skip = request.page.limit, request.page.offset
     if request.text is None:
         rows = conn.execute(
@@ -404,7 +418,7 @@ def _browse(conn: sqlite3.Connection, request: Browse) -> tuple[list[Hit], bool]
     else:
         # These filters need metadata outside the covering rank index.
         covering = (
-            not filter_paused
+            not check_paused_by_source
             and request.filters.model_name is None
             and request.filters.message_uuid is None
         )
