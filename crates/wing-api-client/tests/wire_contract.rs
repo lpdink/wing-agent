@@ -26,8 +26,9 @@
 //! reported a constant `success` for error sessions).
 
 use wing_api_client::models::{
-    AsideRequest, AsideResponse, CreateSessionRequest, CreateSessionResponse, SessionInfoResponse,
-    SessionListResponse, SessionListSnapshot, SessionStatusResponse,
+    AsideRequest, AsideResponse, CreateSessionRequest, CreateSessionResponse, ErrorResponse,
+    MemoryItem, MemoryQueryRequest, MemoryQueryResult, MemoryReceipt, MemorySaveRequest,
+    SessionInfoResponse, SessionListResponse, SessionListSnapshot, SessionStatusResponse,
 };
 
 const WIRE: &str = include_str!("fixtures/session_list_wire.json");
@@ -337,4 +338,62 @@ fn create_session_request_omits_or_carries_the_title() {
     };
     let json = wire(&titled);
     assert_eq!(json["title"], "p-46 proposal title");
+}
+
+#[test]
+fn memory_models_round_trip_python_wire() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/memory_wire.json")).unwrap();
+
+    fn check<T: serde::Serialize + serde::de::DeserializeOwned>(
+        fixture: &serde_json::Value,
+        keys: &[&str],
+    ) {
+        for key in keys {
+            let original = &fixture[key];
+            let decoded: T = serde_json::from_value(original.clone())
+                .unwrap_or_else(|error| panic!("{key}: {error}"));
+            assert_eq!(&wire(&decoded), original, "{key}");
+        }
+    }
+
+    check::<MemorySaveRequest>(
+        &fixture,
+        &["save_human", "save_agent", "save_agent_without_workspace"],
+    );
+    check::<MemoryQueryRequest>(
+        &fixture,
+        &["query_text", "query_text_with_limit", "query_id"],
+    );
+    check::<MemoryReceipt>(&fixture, &["saved_human", "saved_agent"]);
+    check::<MemoryQueryResult>(
+        &fixture,
+        &[
+            "search_results",
+            "explicit_detail",
+            "trace_detail",
+            "empty_results",
+        ],
+    );
+    let hits: MemoryQueryResult =
+        serde_json::from_value(fixture["search_results"].clone()).unwrap();
+    assert!(
+        hits.items
+            .iter()
+            .all(|item| matches!(item, MemoryItem::Hit { .. }))
+    );
+    let trace: MemoryQueryResult = serde_json::from_value(fixture["trace_detail"].clone()).unwrap();
+    assert!(matches!(
+        trace.items.as_slice(),
+        [MemoryItem::Detail { summary: None, .. }]
+    ));
+    for content in [serde_json::Value::Null, serde_json::json!(123)] {
+        let mut detail = fixture["explicit_detail"].clone();
+        detail["items"][0]["content"] = content;
+        assert!(serde_json::from_value::<MemoryQueryResult>(detail).is_err());
+    }
+
+    let not_found: ErrorResponse = serde_json::from_value(fixture["not_found"].clone()).unwrap();
+    assert_eq!(not_found.error, "not_found");
+    assert_eq!(not_found.detail.as_deref(), Some("Memory not found"));
 }

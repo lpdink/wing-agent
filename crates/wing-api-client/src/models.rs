@@ -1231,6 +1231,127 @@ pub struct AgentsResponse {
     pub default_agent: String,
 }
 
+/// Caller-declared provenance for an explicit save.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryOrigin {
+    pub session_id: String,
+    pub model_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+}
+
+/// `POST /api/memory/save` request body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemorySaveRequest {
+    pub summary: String,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<MemoryOrigin>,
+}
+
+/// `POST /api/memory/query` request body. Supply exactly one of `text` and `id`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryQueryRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemorySource {
+    Explicit,
+    Dream,
+    Trace,
+}
+
+impl std::fmt::Display for MemorySource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Explicit => "explicit",
+            Self::Dream => "dream",
+            Self::Trace => "trace",
+        })
+    }
+}
+
+/// Public metadata shared by the save receipt and query results.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryReceipt {
+    pub id: String,
+    pub source: MemorySource,
+    /// The gateway's naive local ISO timestamp, if known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ts: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_uuid: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum MemoryItem {
+    Detail {
+        #[serde(flatten)]
+        receipt: MemoryReceipt,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        content: String,
+    },
+    Hit {
+        #[serde(flatten)]
+        receipt: MemoryReceipt,
+        summary: String,
+    },
+}
+
+impl<'de> Deserialize<'de> for MemoryItem {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct WireItem {
+            #[serde(flatten)]
+            receipt: MemoryReceipt,
+            summary: Option<String>,
+            #[serde(default, deserialize_with = "read_content")]
+            content: Option<String>,
+        }
+
+        fn read_content<'de, D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<String>, D::Error> {
+            String::deserialize(deserializer).map(Some)
+        }
+
+        let WireItem {
+            receipt,
+            summary,
+            content,
+        } = WireItem::deserialize(deserializer)?;
+        match content {
+            Some(content) => Ok(Self::Detail {
+                receipt,
+                summary,
+                content,
+            }),
+            None => Ok(Self::Hit {
+                receipt,
+                summary: summary.ok_or_else(|| serde::de::Error::missing_field("summary"))?,
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryQueryResult {
+    pub items: Vec<MemoryItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warnings: Option<Vec<String>>,
+}
+
 /// 服务端返回的错误详情（HTTP 4xx/5xx 时反序列化）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ErrorResponse {

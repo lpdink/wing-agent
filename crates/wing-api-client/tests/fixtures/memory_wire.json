@@ -1,0 +1,107 @@
+{
+  "save_human": {
+    "summary": "\u5f52\u6863\u4f18\u5148\u8bfb history.jsonl",
+    "content": "Read the plain history first.\n    Preserve indentation.\n"
+  },
+  "save_agent": {
+    "summary": "\u5f52\u6863\u4f18\u5148\u8bfb history.jsonl",
+    "content": "Read the plain history first.\n    Preserve indentation.\n",
+    "origin": {
+      "session_id": "20260102-030405-a1b2c3d4",
+      "model_name": "model-a",
+      "workspace": "/tmp/fixture"
+    }
+  },
+  "save_agent_without_workspace": {
+    "summary": "\u5f52\u6863\u4f18\u5148\u8bfb history.jsonl",
+    "content": "Read the plain history first.\n    Preserve indentation.\n",
+    "origin": {
+      "session_id": "20260102-030405-a1b2c3d4",
+      "model_name": "model-a"
+    }
+  },
+  "query_text": {
+    "text": "\u5f52\u6863"
+  },
+  "query_text_with_limit": {
+    "text": "\u5f52\u6863",
+    "limit": 3
+  },
+  "query_id": {
+    "id": "m_trace"
+  },
+  "saved_human": {
+    "id": "m_example",
+    "source": "explicit",
+    "ts": "2026-01-02T03:04:05.123456"
+  },
+  "saved_agent": {
+    "id": "m_example",
+    "source": "explicit",
+    "ts": "2026-01-02T03:04:05.123456",
+    "session_id": "20260102-030405-a1b2c3d4"
+  },
+  "search_results": {
+    "items": [
+      {
+        "id": "m_example",
+        "source": "explicit",
+        "ts": "2026-01-02T03:04:05.123456",
+        "summary": "\u5f52\u6863\u4f18\u5148\u8bfb history.jsonl"
+      },
+      {
+        "id": "m_dream",
+        "source": "dream",
+        "summary": "Check the gzip archive"
+      },
+      {
+        "id": "m_trace",
+        "source": "trace",
+        "ts": "2026-01-02T04:05:06.789012",
+        "session_id": "20260101-000000-00000000",
+        "message_uuid": "c0de0000000000000000000000000029",
+        "summary": "Bash \u00b7 failed \u00b7 gzip"
+      }
+    ]
+  },
+  "explicit_detail": {
+    "items": [
+      {
+        "id": "m_example",
+        "source": "explicit",
+        "summary": "\u5f52\u6863\u4f18\u5148\u8bfb history.jsonl",
+        "content": "Read the plain history first.\n    Preserve indentation.\n"
+      }
+    ]
+  },
+  "trace_detail": {
+    "items": [
+      {
+        "id": "m_trace",
+        "source": "trace",
+        "ts": "2026-01-02T04:05:06.789012",
+        "session_id": "20260101-000000-00000000",
+        "message_uuid": "c0de0000000000000000000000000029",
+        "content": "Bash \u00b7 failed\n$ gzip -t history.jsonl.gz"
+      }
+    ],
+    "warnings": [
+      "History indexing is still catching up."
+    ]
+  },
+  "empty_results": {
+    "items": []
+  },
+  "not_found": {
+    "error": "not_found",
+    "detail": "Memory not found"
+  },
+  "timed_out": {
+    "error": "gateway_timeout",
+    "detail": "Memory save timed out"
+  },
+  "unavailable": {
+    "error": "service_unavailable",
+    "detail": "Upstream closed before the save receipt"
+  }
+}

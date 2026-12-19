@@ -27,6 +27,7 @@ pub mod control;
 mod discover;
 mod exit_summary;
 pub mod lifecycle;
+mod memory;
 pub mod messages;
 pub mod ps;
 pub mod query;
@@ -231,6 +232,12 @@ pub enum Command {
 
     /// Show gateway daemon status.
     Status,
+
+    /// Save and find preferences, project knowledge, and past actions across sessions.
+    Memory {
+        #[command(subcommand)]
+        command: memory::MemoryCommand,
+    },
 
     /// Launch a task in the background (non-blocking).
     ///
@@ -850,6 +857,7 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
                 status::show_status().await;
                 ExitCode::SUCCESS
             }
+            Command::Memory { command } => memory::run(command, cli.json).await,
             Command::Run(args) => crate::cmd::run::run(args, cli.json).await,
             Command::Wait {
                 session_ids,

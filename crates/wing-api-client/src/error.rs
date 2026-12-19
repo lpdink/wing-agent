@@ -56,6 +56,19 @@ impl ApiClientError {
         )
     }
 
+    /// Whether a failed memory save may have committed before the error became visible.
+    pub fn memory_save_may_have_committed(&self) -> bool {
+        match self {
+            Self::Transport(error) => error.is_timeout() || !error.is_connect(),
+            Self::Api {
+                status: 300..=399 | 408 | 500..=599,
+                ..
+            } => !self.is_setup_mode(),
+            Self::Deserialize(_) => true,
+            _ => false,
+        }
+    }
+
     /// 网关处于 **setup mode**（配置缺失 / 非法时的降级启动，只服务 settings 端点）。
     pub fn is_setup_mode(&self) -> bool {
         self.api_error_is(503, "setup_mode")
