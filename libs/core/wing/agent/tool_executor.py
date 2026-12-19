@@ -28,7 +28,11 @@ from wing.spill import truncate_with_spill
 from wing.telemetry.errors import record_error
 
 from .event_sink import AgentEventSink
-from .tool_context import _tool_execution_measurement
+from .tool_context import (
+    ToolExecutionOrigin,
+    _tool_execution_measurement,
+    _tool_execution_origin,
+)
 
 # 当前正在执行的工具调用 id。execute() 为每个工具任务设置（gather 各 task
 # 的 context 相互隔离），ask_feedback() 据此把 AskEvent 与 feedback waiter 关联。
@@ -149,15 +153,18 @@ class ToolExecutor:
         self._tools = tools
 
     async def execute(
-        self, pending_tool_calls: list[ToolCall], model: str
+        self,
+        pending_tool_calls: list[ToolCall],
+        model: str,
+        *,
+        workspace: str | None = None,
     ) -> list[Message]:
         """并发执行所有 tool calls，返回对应的 tool 消息列表。
 
-        model 由调用点传入（ReActLoop 从唯一存储取值）——ToolExecutor 不持有
-        model，仅用于 tool_finished 事件上报。中断时抛 InterruptedToolResults
-        （携带真实/合成结果）。
+        model 和 workspace 取自发起调用的轮次。中断时抛 InterruptedToolResults。
         """
         log.info(f"exec_tool_calls: executing {len(pending_tool_calls)} tool calls")
+        origin = ToolExecutionOrigin(model_name=model, workspace=workspace)
 
         # Batch-local ownership keeps late cancellation cleanup off the next batch's map.
         clocks: dict[str, _ToolExecutionClock] = {}
@@ -167,6 +174,7 @@ class ToolExecutor:
             call_id = tc.id
             log.info(f"exec_tool_calls: executing tool '{tc.name}' with id={call_id}")
             token = _current_tool_call_id.set(call_id)
+            origin_token = _tool_execution_origin.set(origin)
             try:
                 outcome = await self._execute_one(tc, model, clocks)
                 # 截断只作用文本信封——media 是引用元数据（字节在存储层），
@@ -179,6 +187,7 @@ class ToolExecutor:
                 )
             finally:
                 clocks.pop(call_id, None)
+                _tool_execution_origin.reset(origin_token)
                 _current_tool_call_id.reset(token)
             # media 为空时置 None：无媒体消息的落盘记录与引入 media 之前完全一致。
             return Message(

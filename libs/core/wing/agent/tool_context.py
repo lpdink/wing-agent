@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
@@ -17,6 +18,17 @@ if TYPE_CHECKING:
     from wing.config import ModelCapabilities
     from wing.event import AskEvent, WingEvent
     from wing.media import MediaAccess
+    from wing.memory.types import Origin, QueryResult, Receipt
+
+
+class MemoryAccess(Protocol):
+    async def save_explicit(
+        self, *, summary: str, content: str, origin: Origin | None = None
+    ) -> Receipt: ...
+
+    async def query(
+        self, *, text: str | None = None, id: str | None = None, limit: int = 5
+    ) -> QueryResult: ...
 
 
 @runtime_checkable
@@ -25,6 +37,9 @@ class ToolContext(Protocol):
 
     @property
     def session_id(self) -> str: ...
+
+    @property
+    def memory(self) -> MemoryAccess | None: ...
 
     @property
     def media(self) -> MediaAccess | None:
@@ -66,6 +81,21 @@ class ToolContext(Protocol):
     def register_interrupt_hook(self, hook: Callable[[], None]) -> str: ...
 
     def unregister_interrupt_hook(self, hook_id: str) -> None: ...
+
+
+@dataclass(frozen=True)
+class ToolExecutionOrigin:
+    model_name: str
+    workspace: str | None
+
+
+_tool_execution_origin: ContextVar[ToolExecutionOrigin | None] = ContextVar(
+    "tool_execution_origin", default=None
+)
+
+
+def tool_execution_origin() -> ToolExecutionOrigin | None:
+    return _tool_execution_origin.get()
 
 
 _tool_execution_measurement: ContextVar[

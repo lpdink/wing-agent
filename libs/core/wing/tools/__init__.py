@@ -16,6 +16,8 @@ Tools:
     - Edit: Precise text replacement
     - Glob: File pattern matching
     - Grep: File content search
+    - MemorySave: Save a durable note across sessions
+    - MemoryQuery: Retrieve cross-session memory
 """
 
 from wing.tools.builtin.ask_user import ask_user
@@ -23,6 +25,7 @@ from wing.tools.builtin.bash import execute_shell
 from wing.tools.builtin.edit import edit_file
 from wing.tools.builtin.glob import glob_files
 from wing.tools.builtin.grep import grep_files
+from wing.tools.builtin.memory import memory_query, memory_save
 from wing.tools.builtin.read import read_file
 from wing.tools.builtin.read_image import read_image
 from wing.tools.builtin.todo import todo_write
@@ -37,5 +40,7 @@ __all__ = [
     "edit_file",
     "glob_files",
     "grep_files",
+    "memory_query",
+    "memory_save",
     "todo_write",
 ]

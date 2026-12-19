@@ -146,6 +146,7 @@ class WingAgent:
             current_provider=lambda: self.model_provider,
             current_tools=lambda: self.tools,
             current_options=self.request_options,
+            current_cwd=lambda: self.cwd,
             stream=stream,
             set_working=self._set_working,
         )
