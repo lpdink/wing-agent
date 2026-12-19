@@ -387,6 +387,12 @@ fn memory_models_round_trip_python_wire() {
         trace.items.as_slice(),
         [MemoryItem::Detail { summary: None, .. }]
     ));
+    for content in [serde_json::Value::Null, serde_json::json!(123)] {
+        let mut detail = fixture["explicit_detail"].clone();
+        detail["items"][0]["content"] = content;
+        assert!(serde_json::from_value::<MemoryQueryResult>(detail).is_err());
+    }
+
     let not_found: ErrorResponse = serde_json::from_value(fixture["not_found"].clone()).unwrap();
     assert_eq!(not_found.error, "not_found");
     assert_eq!(not_found.detail.as_deref(), Some("Memory not found"));

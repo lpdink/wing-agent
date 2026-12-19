@@ -1,6 +1,6 @@
 //! Save and recall cross-session memories through the gateway.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -76,12 +76,26 @@ async fn save(summary: String, content: String, json: bool) -> Result<()> {
         })
         .await
         .map_err(save_error)?;
-    if json {
-        common::print_json_compact(&receipt);
-    } else {
-        print!("Saved ");
-        print_receipt(&receipt);
+    if let Err(error) = write_save_receipt(&receipt, json) {
+        let id = common::single_line(&receipt.id);
+        let _ = writeln!(
+            io::stderr(),
+            "Saved [{id}], but could not write the receipt: {error}"
+        );
     }
+    Ok(())
+}
+
+fn write_save_receipt(receipt: &MemoryReceipt, json: bool) -> Result<()> {
+    crate::util::sigpipe::ignore();
+    let mut stdout = io::stdout().lock();
+    if json {
+        serde_json::to_writer(&mut stdout, receipt)?;
+        writeln!(stdout)?;
+    } else {
+        writeln!(stdout, "Saved {}", format_receipt(receipt))?;
+    }
+    stdout.flush()?;
     Ok(())
 }
 
@@ -125,16 +139,7 @@ fn origin_from_env() -> Result<Option<MemoryOrigin>> {
 }
 
 fn save_error(error: ApiClientError) -> anyhow::Error {
-    let may_have_saved = match &error {
-        ApiClientError::Transport(error) => error.is_timeout() || !error.is_connect(),
-        ApiClientError::Api {
-            status: 500 | 502 | 504,
-            ..
-        }
-        | ApiClientError::Deserialize(_) => true,
-        _ => false,
-    };
-    if may_have_saved {
+    if error.memory_save_may_have_committed() {
         anyhow!("{error}. The save may have completed. Search by keyword before retrying.")
     } else {
         error.into()
@@ -161,7 +166,7 @@ async fn query(request: MemoryQueryRequest, json: bool) -> Result<()> {
     for item in result.items {
         match item {
             MemoryItem::Hit { receipt, summary } => {
-                print_receipt(&receipt);
+                println!("{}", format_receipt(&receipt));
                 println!("{}", common::single_line(&summary));
             }
             MemoryItem::Detail {
@@ -169,7 +174,7 @@ async fn query(request: MemoryQueryRequest, json: bool) -> Result<()> {
                 summary,
                 content,
             } => {
-                print_receipt(&receipt);
+                println!("{}", format_receipt(&receipt));
                 if let Some(summary) = summary {
                     println!("{}", common::single_line(&summary));
                 }
@@ -187,13 +192,14 @@ async fn query(request: MemoryQueryRequest, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn print_receipt(receipt: &MemoryReceipt) {
-    print!("[{}] {}", common::single_line(&receipt.id), receipt.source);
+fn format_receipt(receipt: &MemoryReceipt) -> String {
+    let mut header = format!("[{}] {}", common::single_line(&receipt.id), receipt.source);
     for value in [&receipt.ts, &receipt.session_id, &receipt.message_uuid]
         .into_iter()
         .flatten()
     {
-        print!(" · {}", common::single_line(value));
+        header.push_str(" · ");
+        header.push_str(&common::single_line(value));
     }
-    println!();
+    header
 }

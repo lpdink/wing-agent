@@ -1,10 +1,11 @@
 //! [`GatewayClient`] — Wing Gateway 的 HTTP API 客户端。
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, HeaderMap};
-use reqwest::redirect::Policy;
-use reqwest::{Client, RequestBuilder, Response};
+use reqwest::{Client, ClientBuilder, RequestBuilder, Response};
+use tokio::sync::OnceCell;
 
 use crate::error::{ApiClientError, extract_api_error};
 use crate::models::*;
@@ -101,6 +102,8 @@ impl UsageQuery {
 pub struct GatewayClient {
     http: Client,
     base_url: String,
+    auth_headers: HeaderMap,
+    memory_writer: Arc<OnceCell<Client>>,
 }
 
 impl GatewayClient {
@@ -110,25 +113,13 @@ impl GatewayClient {
     /// `api_key` 为 `Some` 且非空时，所有请求自动携带
     /// `Authorization: Bearer <key>` header。
     pub fn new(base_url: impl Into<String>, api_key: Option<&str>) -> Result<Self, ApiClientError> {
-        let http = Client::builder()
-            .timeout(DEFAULT_TIMEOUT)
-            .default_headers(build_auth_headers(api_key)?)
-            .redirect(Policy::custom(|attempt| {
-                // A 307 or 308 would replay the append with its original body.
-                if attempt
-                    .previous()
-                    .first()
-                    .is_some_and(|url| url.path().ends_with(MEMORY_SAVE_PATH))
-                {
-                    attempt.stop()
-                } else {
-                    Policy::default().redirect(attempt)
-                }
-            }))
-            .build()?;
+        let auth_headers = build_auth_headers(api_key)?;
+        let http = gateway_http_builder(auth_headers.clone()).build()?;
         Ok(Self {
             http,
             base_url: base_url.into(),
+            auth_headers,
+            memory_writer: Arc::new(OnceCell::new()),
         })
     }
 
@@ -841,7 +832,14 @@ impl GatewayClient {
         &self,
         req: &MemorySaveRequest,
     ) -> Result<MemoryReceipt, ApiClientError> {
-        self.post_json(MEMORY_SAVE_PATH, req).await
+        let http = self
+            .memory_writer
+            .get_or_try_init(|| async { memory_writer_builder(self.auth_headers.clone()).build() })
+            .await?;
+        let request = http
+            .post(format!("{}{MEMORY_SAVE_PATH}", self.base_url))
+            .json(req);
+        Self::send_json(request).await
     }
 
     /// Search summaries or read one memory by ID.
@@ -849,7 +847,25 @@ impl GatewayClient {
         &self,
         req: &MemoryQueryRequest,
     ) -> Result<MemoryQueryResult, ApiClientError> {
-        self.post_json("/api/memory/query", req).await
+        let result: MemoryQueryResult = self.post_json("/api/memory/query", req).await?;
+        let error = match &req.id {
+            Some(id) => match result.items.as_slice() {
+                [MemoryItem::Detail { receipt, .. }] if receipt.id == *id => None,
+                _ => Some("memory lookup must return one detail with the requested ID"),
+            },
+            None if result
+                .items
+                .iter()
+                .any(|item| matches!(item, MemoryItem::Detail { .. })) =>
+            {
+                Some("memory search must return summaries without content")
+            }
+            None => None,
+        };
+        if let Some(message) = error {
+            return Err(<serde_json::Error as serde::de::Error>::custom(message).into());
+        }
+        Ok(result)
     }
 
     // ============================================================
@@ -922,6 +938,18 @@ impl GatewayClient {
     }
 }
 
+fn gateway_http_builder(headers: HeaderMap) -> ClientBuilder {
+    Client::builder()
+        .timeout(DEFAULT_TIMEOUT)
+        .default_headers(headers)
+}
+
+fn memory_writer_builder(headers: HeaderMap) -> ClientBuilder {
+    gateway_http_builder(headers)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+}
+
 /// Build default headers with optional API key authentication.
 ///
 /// Returns a `HeaderMap` containing `Authorization: Bearer <key>`
@@ -931,7 +959,8 @@ fn build_auth_headers(api_key: Option<&str>) -> Result<HeaderMap, ApiClientError
     if let Some(key) = api_key
         && !key.is_empty()
     {
-        let value = format!("Bearer {key}").parse()?;
+        let mut value: reqwest::header::HeaderValue = format!("Bearer {key}").parse()?;
+        value.set_sensitive(true);
         headers.insert(AUTHORIZATION, value);
     }
     Ok(headers)
@@ -1012,6 +1041,13 @@ mod tests {
 
     impl MockGateway {
         async fn start(routes: Vec<(&'static str, u16, &'static str)>) -> Self {
+            Self::start_with_delay(routes, Duration::ZERO).await
+        }
+
+        async fn start_with_delay(
+            routes: Vec<(&'static str, u16, &'static str)>,
+            delay: Duration,
+        ) -> Self {
             use tokio::io::AsyncReadExt;
             use tokio::io::AsyncWriteExt;
 
@@ -1090,6 +1126,9 @@ mod tests {
                             status_text(status),
                             body.len()
                         );
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
                         let _ = stream.write_all(response.as_bytes()).await;
                         let _ = stream.flush().await;
                         let _ = stream.shutdown().await;
@@ -1103,6 +1142,39 @@ mod tests {
         fn recorded(&self) -> Vec<Recorded> {
             self.recorded.lock().unwrap().clone()
         }
+    }
+
+    #[tokio::test]
+    async fn memory_save_times_out_without_replaying_the_post() {
+        let stub = MockGateway::start_with_delay(
+            vec![(MEMORY_SAVE_PATH, 200, "")],
+            Duration::from_secs(5),
+        )
+        .await;
+        let client = GatewayClient::new(&stub.url, Some("fixture-key")).unwrap();
+        let writer = memory_writer_builder(client.auth_headers.clone())
+            .timeout(Duration::from_millis(400))
+            .build()
+            .unwrap();
+        client.memory_writer.set(writer).unwrap();
+        let request = MemorySaveRequest {
+            summary: "fixture summary".into(),
+            content: "fixture content".into(),
+            origin: None,
+        };
+
+        let error = client.memory_save(&request).await.unwrap_err();
+        assert!(matches!(&error, ApiClientError::Transport(error) if error.is_timeout()));
+        assert!(error.memory_save_may_have_committed());
+        let recorded = stub.recorded();
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        assert_eq!(recorded[0].method, "POST");
+        assert_eq!(recorded[0].path, MEMORY_SAVE_PATH);
+        assert_eq!(
+            recorded[0].authorization.as_deref(),
+            Some("Bearer fixture-key")
+        );
+        assert_eq!(recorded[0].body, serde_json::to_string(&request).unwrap());
     }
 
     #[tokio::test]

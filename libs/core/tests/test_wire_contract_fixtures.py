@@ -48,12 +48,12 @@ Rust 镜像声明 ``DateTime<Utc>``（要求时区偏移）→ 整个列表响�
 消费方：``crates/wing-api-client/tests/wire_contract.rs``（HTTP 列表面 + 旁路响应 +
 ``/api/session/info`` + 状态响应 + 创建响应）与 ``crates/wing/tests/wire_contract.rs``
 （WS 事件面，TUI 真实解码路径）。
-重新生成：``uv run python libs/core/tests/test_wire_contract_fixtures.py``。
+重新生成全部 fixture：在 ``WING_HOME`` 指定的隔离目录中准备合成 ``core/config.yaml``，
+再运行 ``uv run python libs/core/tests/test_wire_contract_fixtures.py``。
 
 确定性：时间 / uuid / request_id 全用固定字面量；宿主时区钉 UTC——
 ``session_sort_time`` 对 naive 串按宿主本地时区折算 epoch，不钉则跨机器字节漂移。
-值全 ASCII，规避 ensure_ascii 差异。事件 fixture 用 jsonl（一帧一行原始 wire JSON），
-重新生成的 diff 一眼可读。
+记忆样本含 Unicode，``_render`` 使用 ``ensure_ascii=True``。事件 fixture 用 jsonl（一帧一行）。
 """
 
 from __future__ import annotations
@@ -1148,6 +1148,9 @@ def memory_payloads() -> dict[str, object]:
         "timed_out": json.loads(
             bytes(error_response(504, "Memory save timed out").body)
         ),
+        "unavailable": json.loads(
+            bytes(error_response(503, "Upstream closed before the save receipt").body)
+        ),
     }
 
 
@@ -1201,6 +1204,24 @@ def test_memory_origin_is_strict(origin: dict[str, object]) -> None:
         MemorySaveRequest.model_validate(
             {"summary": "note", "content": "text", "origin": origin}
         )
+
+
+def test_memory_schema_describes_omission_without_null() -> None:
+    save_schema = MemorySaveRequest.model_json_schema()
+    assert set(save_schema["required"]) == {"summary", "content"}
+    origin = save_schema["properties"]["origin"]
+    assert set(origin) == {"$ref"}
+    origin_schema = save_schema["$defs"][origin["$ref"].rsplit("/", 1)[-1]]
+    assert set(origin_schema["required"]) == {"session_id", "model_name"}
+    workspace = origin_schema["properties"]["workspace"]
+    assert workspace["type"] == "string" and "default" not in workspace
+
+    query_schema = MemoryQueryRequest.model_json_schema()
+    assert not query_schema.get("required")
+    for key in ("text", "id"):
+        prop = query_schema["properties"][key]
+        assert prop["type"] == "string" and "default" not in prop
+    assert query_schema["properties"]["limit"]["default"] == 5
 
 
 def test_memory_business_validation_belongs_to_service() -> None:

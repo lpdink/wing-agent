@@ -74,17 +74,33 @@ async fn handle(mut stream: TcpStream, requests: Arc<Mutex<Vec<Request>>>) {
     let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
     let (status, key) = match line.split_whitespace().nth(1) {
         Some("/api/memory/save") => match body["summary"].as_str() {
-            Some("timeout") => ("504 Gateway Timeout", "timed_out"),
+            Some("gateway_timeout") => ("504 Gateway Timeout", "timed_out"),
+            Some("committed-then-503") => ("503 Service Unavailable", "unavailable"),
             Some("disconnect") => ("", ""),
-            Some("redirect") => ("307 Temporary Redirect", "not_found"),
+            Some("redirect-303") => ("303 See Other", "not_found"),
+            Some("redirect-307") => ("307 Temporary Redirect", "not_found"),
             _ if body.get("origin").is_some() => ("200 OK", "saved_agent"),
             _ => ("200 OK", "saved_human"),
         },
         Some("/api/memory/query") => match (body["id"].as_str(), body["text"].as_str()) {
             (Some("m_trace"), _) => ("200 OK", "trace_detail"),
             (Some("m_example"), _) => ("200 OK", "explicit_detail"),
+            (Some("bad_content"), _) => ("200 OK", "bad_content"),
+            (Some("summary_only"), _) => ("200 OK", "search_results"),
+            (Some("empty_lookup"), _) => ("200 OK", "empty_results"),
+            (Some("wrong_id"), _) => ("200 OK", "explicit_detail"),
             (Some(_), _) => ("404 Not Found", "not_found"),
             (_, Some("归档")) => ("200 OK", "search_results"),
+            (_, Some("text_with_content")) => ("200 OK", "explicit_detail"),
+            (_, Some("committed-then-503"))
+                if requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|request| request.body["summary"] == "committed-then-503") =>
+            {
+                ("200 OK", "committed-then-503")
+            }
             _ => ("200 OK", "empty_results"),
         },
         _ => ("404 Not Found", "not_found"),
@@ -97,8 +113,21 @@ async fn handle(mut stream: TcpStream, requests: Arc<Mutex<Vec<Request>>>) {
     if status.is_empty() {
         return;
     }
-    let response = WIRE[key].to_string();
-    let location = if status.starts_with("307") {
+    let mut response = match key {
+        "bad_content" => WIRE["explicit_detail"].clone(),
+        "committed-then-503" => WIRE["search_results"].clone(),
+        _ => WIRE[key].clone(),
+    };
+    if key == "bad_content" {
+        response["items"][0]["id"] = "bad_content".into();
+        response["items"][0]["content"] = Value::Null;
+    }
+    if key == "committed-then-503" {
+        response["items"].as_array_mut().unwrap().truncate(1);
+        response["items"][0]["summary"] = key.into();
+    }
+    let response = response.to_string();
+    let location = if status.starts_with('3') {
         "Location: /replay\r\n"
     } else {
         ""
@@ -321,7 +350,15 @@ async fn rejected_queries_and_ambiguous_saves_fail_without_replay() {
     assert!(stdout.is_empty());
     assert!(stderr.contains("API error (404): Memory not found"));
 
-    for summary in ["timeout", "disconnect", "redirect"] {
+    let cases = [
+        ("gateway_timeout", "API error (504)"),
+        ("committed-then-503", "API error (503)"),
+        ("disconnect", "HTTP request failed"),
+        ("redirect-303", "API error (303)"),
+        ("redirect-307", "API error (307)"),
+    ];
+    let mut sent = vec![("query", serde_json::json!({"id": "missing"}))];
+    for (summary, diagnostic) in cases {
         let (code, stdout, stderr) = run_wing(
             &[
                 "memory",
@@ -337,28 +374,95 @@ async fn rejected_queries_and_ambiguous_saves_fail_without_replay() {
         .await;
         assert_eq!(code, 1, "{summary}: {stderr}");
         assert!(stdout.is_empty());
-        if summary == "redirect" {
-            assert!(stderr.contains("API error (307)"), "{stderr}");
-        } else {
-            assert!(
-                stderr.contains("Search by keyword before retrying"),
-                "{stderr}"
-            );
-        }
+        assert!(stderr.contains(diagnostic), "{stderr}");
+        assert!(
+            stderr.contains("Search by keyword before retrying"),
+            "{stderr}"
+        );
+        sent.push((
+            "save",
+            serde_json::json!({"summary": summary, "content": "text"}),
+        ));
     }
-    stub.assert_requests(&[
-        ("query", &serde_json::json!({"id": "missing"})),
+    let (code, stdout, stderr) = run_wing(
+        &["memory", "query", "committed-then-503", "--json"],
+        &stub.home,
+    )
+    .await;
+    assert_eq!(code, 0, "{stderr}");
+    let hits: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(hits["items"][0]["summary"], "committed-then-503");
+    sent.push(("query", serde_json::json!({"text": "committed-then-503"})));
+    stub.assert_requests(
+        &sent
+            .iter()
+            .map(|(route, body)| (*route, body))
+            .collect::<Vec<_>>(),
+    );
+}
+
+#[tokio::test]
+async fn query_rejects_invalid_and_mismatched_response_modes() {
+    let stub = Stub::start("invalid-response").await;
+    for (selector, message) in [
+        (&["--id", "bad_content"][..], "error decoding response body"),
         (
-            "save",
-            &serde_json::json!({"summary": "timeout", "content": "text"}),
+            &["--id", "summary_only"],
+            "must return one detail with the requested ID",
         ),
         (
-            "save",
-            &serde_json::json!({"summary": "disconnect", "content": "text"}),
+            &["--id", "empty_lookup"],
+            "must return one detail with the requested ID",
         ),
         (
-            "save",
-            &serde_json::json!({"summary": "redirect", "content": "text"}),
+            &["--id", "wrong_id"],
+            "must return one detail with the requested ID",
         ),
-    ]);
+        (
+            &["text_with_content"],
+            "must return summaries without content",
+        ),
+    ] {
+        let mut args = vec!["memory", "query", "--json"];
+        args.extend_from_slice(selector);
+        let (code, stdout, stderr) = run_wing(&args, &stub.home).await;
+        assert_eq!(code, 1, "{selector:?}: {stderr}");
+        assert!(stdout.is_empty());
+        assert!(stderr.contains(message), "{stderr}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn confirmed_save_reports_receipt_write_failure_without_failing_the_save() {
+    let stub = Stub::start("closed-stdout").await;
+    let input = &WIRE["save_human"];
+    let mut args = vec![
+        "memory",
+        "save",
+        "--summary",
+        input["summary"].as_str().unwrap(),
+        "--content",
+        input["content"].as_str().unwrap(),
+    ];
+    for json in [false, true] {
+        if json {
+            args.push("--json");
+        }
+        let child = wing_command(&args, &stub.home)
+            .stdout(common::e2e::closed_stdout())
+            .spawn()
+            .unwrap();
+        let output = tokio::time::timeout(RUN_TIMEOUT, child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(
+            stderr.contains("Saved [m_example], but could not write the receipt"),
+            "{stderr}"
+        );
+    }
+    stub.assert_requests(&[("save", input), ("save", input)]);
 }

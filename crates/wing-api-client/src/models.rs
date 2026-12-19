@@ -1292,7 +1292,7 @@ pub struct MemoryReceipt {
     pub message_uuid: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum MemoryItem {
     Detail {
@@ -1307,6 +1307,42 @@ pub enum MemoryItem {
         receipt: MemoryReceipt,
         summary: String,
     },
+}
+
+impl<'de> Deserialize<'de> for MemoryItem {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct WireItem {
+            #[serde(flatten)]
+            receipt: MemoryReceipt,
+            summary: Option<String>,
+            #[serde(default, deserialize_with = "read_content")]
+            content: Option<String>,
+        }
+
+        fn read_content<'de, D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<String>, D::Error> {
+            String::deserialize(deserializer).map(Some)
+        }
+
+        let WireItem {
+            receipt,
+            summary,
+            content,
+        } = WireItem::deserialize(deserializer)?;
+        match content {
+            Some(content) => Ok(Self::Detail {
+                receipt,
+                summary,
+                content,
+            }),
+            None => Ok(Self::Hit {
+                receipt,
+                summary: summary.ok_or_else(|| serde::de::Error::missing_field("summary"))?,
+            }),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
