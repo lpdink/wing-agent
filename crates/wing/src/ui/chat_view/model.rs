@@ -972,6 +972,21 @@ mod tests {
     }
 
     #[test]
+    fn invalidate_cells_covers_history_and_pending_messages() {
+        let mut view = ChatView::new();
+        view.push(ChatCell::AssistantMessage("history".into()));
+        view.append_to_last_assistant(" active");
+        view.push_pending("request".into(), Submission::text("pending"));
+        let history_generation = view.cells[0].generation();
+        let pending_generation = view.pending[0].cell.generation();
+
+        view.invalidate_cells();
+
+        assert_eq!(view.cells[0].generation(), history_generation + 1);
+        assert_eq!(view.pending[0].cell.generation(), pending_generation + 1);
+    }
+
+    #[test]
     fn test_chat_view_new() {
         let view = ChatView::new();
         assert!(view.is_empty());

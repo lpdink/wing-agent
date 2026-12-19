@@ -810,9 +810,7 @@ impl CachedCell {
             .is_some_and(|c| c.generation == self.generation && c.width == width);
 
         if !cached_valid {
-            if let ChatCell::ToolCall(block) = &mut self.cell {
-                block.refresh_stream_syntax(ctx.palette.syntax);
-            }
+            self.cell.refresh_palette(ctx.palette);
             let composed = self.cell.render_lines(width, ctx);
             // `width` is the cell's box; a user message renders its text in an inset area
             // (2 left, 1 right), so the row walk and the "does every line fit" test below
