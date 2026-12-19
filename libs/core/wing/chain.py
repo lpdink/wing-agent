@@ -45,6 +45,7 @@ class TrackedList(Generic[T]):
         self._all_items: dict[str, T] = {}  # uuid -> item
         self._all_parent_uuids: set[str] = set()
         self._lines_order: list[str] = []
+        self._load_errors: list[str] = []
 
     # ── 属性 ──────────────────────────────────
 
@@ -57,6 +58,15 @@ class TrackedList(Generic[T]):
     def last_uuid(self) -> str | None:
         """活跃链末尾消息的 uuid。"""
         return self._last_uuid
+
+    @property
+    def load_errors(self) -> tuple[str, ...]:
+        """冷读时跳过的不可读记录摘要，供严格诊断面 fail closed。"""
+        return tuple(self._load_errors)
+
+    def all_items(self) -> list[T]:
+        """返回全部已加载记录，包含当前活跃链之外的分支节点。"""
+        return [self._all_items[uuid] for uuid in self._lines_order]
 
     # ── 内部：类型与序列化 ────────────────────
 
@@ -204,11 +214,12 @@ class TrackedList(Generic[T]):
                     if record.get("role") == "event"
                     else ""
                 )
-                logger.warning(
-                    f"history record skipped (unreadable):"
-                    f" role={record.get('role')!r} uuid={record.get('uuid')!r}{kind}:"
-                    f" {str(e).splitlines()[0]}"
+                message = (
+                    f"role={record.get('role')!r} uuid={record.get('uuid')!r}{kind}: "
+                    f"{str(e).splitlines()[0]}"
                 )
+                tl._load_errors.append(message)
+                logger.warning(f"history record skipped (unreadable): {message}")
                 continue
             # 恢复路径把事件与消息混排进同一条链（T 在此退化为 ChainNode）
             tl._update_memory(item)  # ty: ignore[invalid-argument-type]

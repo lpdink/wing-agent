@@ -84,6 +84,8 @@ _PERSISTED_NOT_REPLAYED: dict[str, str] = {
     "turn_started": "轮开始信号（一次性）",
     "user_message_accepted": "对某条入站消息的消费确认（ack）",
     "turn_result": "轮级结果（duration / usage / errors 是审计字段）",
+    "tool_execution_started": "内部生命周期事实，不进入公开重放",
+    "tool_execution_finished": "内部生命周期提交标记，不进入公开重放",
 }
 
 

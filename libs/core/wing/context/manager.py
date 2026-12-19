@@ -57,6 +57,7 @@ from .resources import (
 from .snapshot import RequestSnapshot
 
 if TYPE_CHECKING:
+    from wing.context.tool_execution import ToolExecutionRecovery
     from wing.event import WingEvent
     from wing.provider.base import RequestOptions
 
@@ -1035,6 +1036,109 @@ class ContextManager:
         广播、不落盘、不缓冲。
         """
         self._messages.append(event)
+
+    def append_events(self, events: list["WingEvent"]) -> None:
+        """将一批事件作为一个 history 写入批次追加。"""
+        from wing.context.tool_execution import (
+            ToolExecutionHistoryError,
+            lifecycle_key,
+            lifecycle_payload,
+        )
+        from wing.event import ToolExecutionFinishedEvent, ToolExecutionStartedEvent
+
+        lifecycle_errors = tuple(
+            error
+            for error in self._messages.load_errors
+            if "tool_execution_started" in error or "tool_execution_finished" in error
+        )
+        if lifecycle_errors:
+            raise ToolExecutionHistoryError(
+                "unreadable lifecycle records: " + "; ".join(lifecycle_errors)
+            )
+        for event in events:
+            if isinstance(event, ToolExecutionStartedEvent) and (
+                not event.tool_call_id or not event.tool_name
+            ):
+                raise ToolExecutionHistoryError(
+                    "lifecycle start requires non-empty call id and name"
+                )
+            if isinstance(event, ToolExecutionFinishedEvent) and not event.tool_call_id:
+                raise ToolExecutionHistoryError(
+                    "lifecycle finish requires non-empty call id"
+                )
+        existing: dict[tuple[str, str], tuple[object, ...]] = {}
+        started_ids: set[str] = set()
+        for node in self._messages.all_items():
+            if not isinstance(
+                node, (ToolExecutionStartedEvent, ToolExecutionFinishedEvent)
+            ):
+                continue
+            key = lifecycle_key(node)
+            if isinstance(node, ToolExecutionStartedEvent):
+                started_ids.add(node.tool_call_id)
+            if key in existing:
+                raise ToolExecutionHistoryError(f"duplicate lifecycle key: {key!r}")
+            existing[key] = lifecycle_payload(node)
+
+        batch_keys: set[tuple[str, str]] = set()
+        batch_started = {
+            event.tool_call_id
+            for event in events
+            if isinstance(event, ToolExecutionStartedEvent)
+        }
+        missing = {
+            event.tool_call_id
+            for event in events
+            if isinstance(event, ToolExecutionFinishedEvent)
+            and event.tool_call_id not in started_ids | batch_started
+        }
+        if missing:
+            raise ToolExecutionHistoryError(
+                f"finished fact has no started fact: {', '.join(sorted(missing))}"
+            )
+
+        new_events: list[ChainNode] = []
+        for event in events:
+            if not isinstance(
+                event, (ToolExecutionStartedEvent, ToolExecutionFinishedEvent)
+            ):
+                new_events.append(event)
+                continue
+            key = lifecycle_key(event)
+            payload = lifecycle_payload(event)
+            if key in batch_keys:
+                raise ToolExecutionHistoryError(f"duplicate lifecycle key: {key!r}")
+            batch_keys.add(key)
+            previous = existing.get(key)
+            if previous is not None:
+                if previous != payload:
+                    raise ToolExecutionHistoryError(
+                        f"conflicting lifecycle payload: {key!r}"
+                    )
+                continue
+            new_events.append(event)
+            existing[key] = payload
+        self._messages.extend(new_events)
+        self.tool_execution_recovery()
+
+    def tool_execution_recovery(self) -> list["ToolExecutionRecovery"]:
+        """读取全部历史中的工具生命周期事实并返回内部恢复分类。"""
+        from wing.context.tool_execution import (
+            ToolExecutionHistoryError,
+            classify_tool_execution,
+        )
+
+        lifecycle_errors = tuple(
+            error
+            for error in self._messages.load_errors
+            if "tool_execution_started" in error or "tool_execution_finished" in error
+        )
+        if lifecycle_errors:
+            raise ToolExecutionHistoryError(
+                "unreadable lifecycle records: " + "; ".join(lifecycle_errors)
+            )
+        active_chain = self._messages.active_chain
+        return classify_tool_execution(active_chain, tool_message_nodes=active_chain)
 
     def _last_prompt_tokens(self) -> int | None:
         """服务端回传的真实 context 大小（信任区间里最后一条 assistant 的 usage）。

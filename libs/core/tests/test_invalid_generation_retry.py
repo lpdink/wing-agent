@@ -81,8 +81,16 @@ class _FakeExecutor:
     """最小工具执行器桩：不执行、无结果。"""
 
     async def execute(
-        self, calls: list, model: str, *, workspace: str | None = None
+        self,
+        calls: list,
+        model: str,
+        *,
+        workspace: str | None = None,
+        durable_lifecycle: bool = False,
     ) -> list:
+        return []
+
+    def take_finished_facts(self) -> list:
         return []
 
 

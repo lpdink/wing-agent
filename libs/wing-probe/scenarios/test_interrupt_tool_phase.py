@@ -93,7 +93,7 @@ async def test_interrupt_during_tool_execution_synthesizes_result(
 
     WHEN 剧本发起一次长跑的 ``Bash``（``sleep`` + 迟到写文件）、工具已在执行
     THEN HTTP interrupt 后：落盘链是 ``user / assistant(tool_calls) / tool(合成结果)``、
-    配对完整；``interrupted`` 事件节点在补提交**之后**（parent 指向 tool 消息）；
+    配对完整；``interrupted`` 事件节点在补提交**之后**，中间允许有生命周期提交标记；
     事件时间线 ``tool_call → tool_call_result(合成结果, success=False) → interrupted``；
     会话回 idle 且能继续下一轮；被杀的子进程不留迟到副作用。
     """
@@ -169,7 +169,11 @@ async def test_interrupt_during_tool_execution_synthesizes_result(
     assert interrupted_line is not None, view.describe()
     assert tool_line < interrupted_line, (view.describe(),)
     parent = view.parent_of(interrupted_uuid)
-    assert parent is not None and parent["uuid"] == tool_uuid, (view.describe(),)
+    assert parent is not None, (view.describe(),)
+    if parent.get("type") == "tool_execution_finished":
+        assert parent.get("parent_uuid") == tool_uuid, (view.describe(),)
+    else:
+        assert parent["uuid"] == tool_uuid, (view.describe(),)
 
     # ── 广播：前端能关卡片（tool_call → 合成结果 → interrupted） ──
     session.watch.assert_ordered(

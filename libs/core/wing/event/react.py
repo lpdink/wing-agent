@@ -68,6 +68,33 @@ class ToolExecutionTimingEvent(WingEvent):
     timing: ToolExecutionTiming
 
 
+class ToolExecutionStartedEvent(WingEvent):
+    """Durable admission fact for a tool call.
+
+    This internal event deliberately carries no arguments or workspace data. It is
+    a history fact, not an LLM or client-facing representation of the call.
+    """
+
+    type: Literal["tool_execution_started"] = "tool_execution_started"
+    persist: ClassVar[bool] = True
+    model_config = ConfigDict(extra="forbid")
+    ts: str | None = Field(default=None, exclude=True)
+    tool_call_id: str
+    tool_name: str
+
+
+class ToolExecutionFinishedEvent(WingEvent):
+    """Durable commit fact written after the assistant/tool message batch."""
+
+    type: Literal["tool_execution_finished"] = "tool_execution_finished"
+    persist: ClassVar[bool] = True
+    model_config = ConfigDict(extra="forbid")
+    ts: str | None = Field(default=None, exclude=True)
+    tool_call_id: str
+    outcome: Literal["success", "error", "interrupted", "not_executed"]
+    duration_ms: int | None = None
+
+
 class ToolCallStreamEvent(WingEvent):
     """Streaming tool call args fragment — emitted during LLM generation.
 

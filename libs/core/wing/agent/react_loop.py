@@ -36,6 +36,7 @@ from .tool_executor import (
     INTERRUPTED_RESULT,
     InterruptedToolResults,
     ToolExecutor,
+    _execution_barrier,
 )
 
 if TYPE_CHECKING:
@@ -385,7 +386,10 @@ class ReActLoop:
         pending_tool_calls = assistant_msg.tool_calls or []
         try:
             tc_results = await self._executor.execute(
-                pending_tool_calls, model, workspace=assistant_msg.workspace
+                pending_tool_calls,
+                model,
+                workspace=assistant_msg.workspace,
+                durable_lifecycle=True,
             )
             interrupted_exc: InterruptedToolResults | None = None
         except InterruptedToolResults as e:
@@ -393,6 +397,9 @@ class ReActLoop:
             interrupted_exc = e
 
         self._cm.add_messages([assistant_msg, *tc_results])
+        _execution_barrier("after_tool_messages_fsync")
+        self._sink.tool_execution_finished(self._executor.take_finished_facts())
+        _execution_barrier("after_finished_fsync")
         if interrupted_exc is None and self._dream_call_confirmed:
             call_ids = [call.id for call in pending_tool_calls]
             if (
