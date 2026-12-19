@@ -5,7 +5,7 @@
 //! - 端口 `127.0.0.1:0` 临时分配，测试把 `host:port` 写进临时 `WING_HOME` 的
 //!   `core/config.yaml`；`wing acp` 的 `cmd::common::ensure_gateway` 健康检查打到这里
 //!   （`service == "wing-gateway"`），**不会**尝试拉起真网关；
-//! - HTTP 侧用 hyper（reqwest 的传递依赖，零新 crate）：13 个端点全是固定 JSON，
+//! - HTTP 侧用 hyper（reqwest 的传递依赖，零新 crate）：16 个端点全是固定 JSON，
 //!   keep-alive / Content-Length 分帧等正确性交给 hyper；
 //! - WS 侧用 tokio-tungstenite：`TcpStream::peek` 看请求首行分流（`GET /ws` 交给
 //!   `accept_async` 自己做握手），首帧发 `ConnectResponse`，之后收集上行 `ClientRequest`
@@ -58,7 +58,7 @@ pub struct RecordedRequest {
     pub body: Option<Value>,
 }
 
-/// 会话的「当前模型」状态（`GET /api/session/get` 的 agent 字段 + `POST update` 写入）。
+/// 会话的「当前模型」状态（`GET /api/session/get` 与 `/api/session/agent` 共用）。
 ///
 /// 四元组与真网关同构：`model_id` 是引用词，`model` 是调用名，`provider` 是运行期事实，
 /// `display_name` 是展示名。
