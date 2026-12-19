@@ -541,6 +541,8 @@ class GatewayServer:
         await self._background.stop()
         if not self._in_setup_mode:
             self.runtime.reaper.detach()
+        if event_bus.stream_registry is self._event_stream:
+            event_bus.set_stream_registry(None)
 
     def _start_wake(self) -> None:
         """启动唤醒调度循环（幂等；生命周期与 ``BackgroundScheduler`` 同层）。

@@ -60,6 +60,7 @@ def test_event_count_and_byte_eviction_falls_back_explicitly() -> None:
     for event in events:
         stream.observe(event)
 
+    assert len(stream._global) <= 2
     first = events[0].cursor
     assert first is not None
     result = stream.recovery(

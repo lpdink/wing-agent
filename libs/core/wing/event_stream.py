@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+import heapq
 import json
 import uuid
 
@@ -83,6 +84,7 @@ class SessionStream:
 class Recovery:
     events: tuple[ReplayEntry, ...] = ()
     fallback_reason: str | None = None
+    completion_cursor: StreamCursor | None = None
 
 
 class EventStreamRegistry:
@@ -100,7 +102,8 @@ class EventStreamRegistry:
         self.session_byte_limit = session_byte_limit
         self.total_byte_limit = total_byte_limit
         self._streams: dict[str, SessionStream] = {}
-        self._global: deque[tuple[str, int, int]] = deque()
+        self._global: list[tuple[int, str, int, int]] = []
+        self._live_entries: set[tuple[str, int]] = set()
         self._total_bytes = 0
         self._order = 0
 
@@ -148,7 +151,10 @@ class EventStreamRegistry:
         self._order += 1
         stream.entries.append(entry)
         stream.bytes += entry.size
-        self._global.append((session_id, entry.order, entry.size))
+        heapq.heappush(
+            self._global, (entry.order, session_id, entry.size, entry.cursor.seq)
+        )
+        self._live_entries.add((session_id, entry.order))
         self._total_bytes += entry.size
         self._trim(session_id, stream)
 
@@ -167,7 +173,7 @@ class EventStreamRegistry:
             return self._fallback("invalid")
         if after.seq == high_water:
             _replay_events.inc(outcome="replayed")
-            return Recovery()
+            return Recovery(completion_cursor=self.current_cursor(session_id))
         expected = after.seq + 1
         entries = tuple(stream.entries)
         if not entries or entries[0].cursor.seq > expected:
@@ -182,7 +188,7 @@ class EventStreamRegistry:
             return self._fallback("evicted")
         _replay_events.inc(outcome="replayed")
         _replay_bytes.inc(sum(entry.size for entry in selected), kind="events")
-        return Recovery(selected)
+        return Recovery(selected, completion_cursor=self.current_cursor(session_id))
 
     def _fallback(self, reason: str) -> Recovery:
         _replay_gaps.inc(reason=reason)
@@ -190,9 +196,18 @@ class EventStreamRegistry:
 
     def _clear_stream(self, session_id: str, stream: SessionStream) -> None:
         self._total_bytes -= stream.bytes
+        for entry in stream.entries:
+            self._live_entries.discard((session_id, entry.order))
         stream.entries.clear()
         stream.bytes = 0
-        self._global = deque(item for item in self._global if item[0] != session_id)
+        self._discard_stale_global()
+
+    def _discard_stale_global(self) -> None:
+        while (
+            self._global
+            and (self._global[0][1], self._global[0][0]) not in self._live_entries
+        ):
+            heapq.heappop(self._global)
 
     def _trim(self, session_id: str, stream: SessionStream) -> None:
         while (
@@ -202,16 +217,21 @@ class EventStreamRegistry:
             entry = stream.entries.popleft()
             stream.bytes -= entry.size
             self._total_bytes -= entry.size
+            self._live_entries.discard((session_id, entry.order))
+        self._discard_stale_global()
         while self._total_bytes > self.total_byte_limit and self._global:
-            old_session, old_order, old_size = self._global.popleft()
-            old_stream = self._streams.get(old_session)
-            if old_stream is None or not old_stream.entries:
+            order, old_session, old_size, _ = heapq.heappop(self._global)
+            if (old_session, order) not in self._live_entries:
                 continue
-            if old_stream.entries[0].order != old_order:
+            old_stream = self._streams[old_session]
+            if not old_stream.entries or old_stream.entries[0].order != order:
+                self._live_entries.discard((old_session, order))
                 continue
             old_stream.entries.popleft()
             old_stream.bytes -= old_size
             self._total_bytes -= old_size
+            self._live_entries.discard((old_session, order))
+        self._discard_stale_global()
 
 
 __all__ = [

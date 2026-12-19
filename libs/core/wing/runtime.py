@@ -76,7 +76,7 @@ from wing.request_context import (
     reset_request_context,
     set_request_context,
 )
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 from wing.schema import MediaRef, MessageSender
 from wing.session import (
@@ -290,7 +290,7 @@ class WingRuntime:
     ) -> None:
         self._on_config_reload = on_config_reload
         self._event_stream: EventStreamRegistry | None = None
-        self._enqueue_recovery: Any = None
+        self._enqueue_recovery: Callable[[str, str, str], bool] | None = None
         # 显式安装内置能力（顶层 wing/__init__ 不再有 import 副作用）：
         #   - import wing.tools：装饰器注册内置工具（第一次 tool_registry.resolve
         #     之前必须完成，否则 AgentTemplate.from_config 解析不到任何工具）
@@ -707,7 +707,9 @@ class WingRuntime:
     # ============================================================
 
     def configure_event_stream(
-        self, stream: EventStreamRegistry, enqueue_recovery: Any
+        self,
+        stream: EventStreamRegistry,
+        enqueue_recovery: Callable[[str, str, str], bool],
     ) -> None:
         self._event_stream = stream
         self._enqueue_recovery = enqueue_recovery
@@ -719,7 +721,7 @@ class WingRuntime:
         *,
         replay: bool = True,
         kinds: Collection[str] | None = None,
-        after: object | None = None,
+        after: StreamCursor | dict[str, object] | None = None,
     ) -> None:
         """订阅 session 事件。
 
@@ -753,12 +755,35 @@ class WingRuntime:
             except Exception as error:
                 log.error(f"session event recovery failed: {error}")
                 recovery = None
+            enqueue_recovery = self._enqueue_recovery
             if recovery is not None and recovery.fallback_reason is None:
+                if enqueue_recovery is None:
+                    self._push_sync(
+                        client_id, session, replay=True, fallback_reason="internal"
+                    )
+                    return
                 for entry in recovery.events:
-                    if not self._enqueue_recovery(
-                        client_id, entry.payload, entry.of_type
-                    ):
+                    if route_kinds is not None and entry.of_type not in route_kinds:
+                        continue
+                    if not enqueue_recovery(client_id, entry.payload, entry.of_type):
                         raise RuntimeError("event recovery sender is unavailable")
+                if recovery.completion_cursor is not None:
+                    client_target = EventTarget(scope="client", client_ids=[client_id])
+                    agent = session.agent
+                    event_bus.emit(
+                        SessionInitEvent(
+                            session_id=session.session_id,
+                            tools=[t.effective_llm_name for t in agent.tools],
+                            model=agent.model,
+                            permission_mode=(
+                                "bypassPermissions" if agent.yolo else "default"
+                            ),
+                            cwd=str(agent.cwd) if agent.cwd else "",
+                            baseline_cursor=recovery.completion_cursor,
+                            recovery_complete=True,
+                            target=client_target,
+                        )
+                    )
                 return
             self._push_sync(
                 client_id,

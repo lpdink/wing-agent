@@ -821,6 +821,8 @@ pub enum WingEvent {
         permission_mode: String,
         #[serde(default)]
         cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recovery_complete: Option<bool>,
         #[serde(flatten)]
         meta: EventMeta,
     },
@@ -913,6 +915,17 @@ impl WingEvent {
             Self::SessionListReset { .. } => "session_list_reset",
             Self::Unknown => "unknown",
         }
+    }
+
+    /// Whether this session-init frame closes a cursor recovery batch.
+    pub fn recovery_complete(&self) -> bool {
+        matches!(
+            self,
+            Self::SessionInit {
+                recovery_complete: Some(true),
+                ..
+            }
+        )
     }
 
     /// Returns a reference to the event metadata, if this is a known variant.

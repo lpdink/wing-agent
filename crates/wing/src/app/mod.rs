@@ -739,6 +739,17 @@ impl App {
         });
     }
 
+    fn complete_session_recovery(&mut self, session_id: &str) {
+        if self
+            .pending_session_snapshot
+            .as_ref()
+            .is_some_and(|pending| pending.session_id == session_id)
+        {
+            self.pending_session_snapshot = None;
+            self.history_incomplete = false;
+        }
+    }
+
     pub fn session_id(&self) -> Option<&str> {
         self.view.session_id()
     }
@@ -1411,6 +1422,7 @@ pub async fn run_app(
     mut endpoint: GatewayEndpoint,
 ) -> Result<TuiExit> {
     let entered = std::time::Instant::now();
+    app.stream_cursors = transport.cursor_store();
     // Terminal graphics: probe **once**, before `spawn_event_stream` — the query writes to stdout and
     // reads stdin, so starting the event reader first would let the two race for the same file
     // descriptors. `off` skips the probe entirely (no query, no tmux side effects, no startup delay).
@@ -1630,8 +1642,15 @@ pub async fn run_app(
                 match event {
                     Some(e) => {
                         app.handle_event(e.clone());
-                        if let Some(transport) = transport.as_ref() {
-                            transport.subscriptions.ack_event(&e);
+                        if let Some(session_id) = e.session_id()
+                            && app.subscription_target() == Some(session_id)
+                        {
+                            if e.recovery_complete() {
+                                app.complete_session_recovery(session_id);
+                            }
+                            if let Some(transport) = transport.as_ref() {
+                                transport.subscriptions.ack_event(&e);
+                            }
                         }
                         // Any gateway event may have mutated chat state;
                         // coalesced by the frame gate.

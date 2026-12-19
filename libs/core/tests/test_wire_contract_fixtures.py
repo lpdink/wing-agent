@@ -569,6 +569,17 @@ def recovery_frames() -> list[str]:
         created_at=_CREATED,
         request_id=_REQUEST,
     )
+    completion = SessionInitEvent(
+        uuid=_node_uuid(0x31),
+        session_id=_SESSION,
+        tools=["Bash"],
+        model="qwen4-max",
+        cwd="/tmp/contract-ws",
+        baseline_cursor=baseline,
+        recovery_complete=True,
+        created_at=_CREATED,
+        request_id=_REQUEST,
+    )
     stats = ContextStatsEvent(
         session_id=_SESSION,
         message_count=7,
@@ -602,6 +613,7 @@ def recovery_frames() -> list[str]:
         ),
         json.dumps({"kind": "event", "payload": wire_dump(sync)}),
         json.dumps({"kind": "event", "payload": wire_dump(init)}),
+        json.dumps({"kind": "event", "payload": wire_dump(completion)}),
         json.dumps({"kind": "event", "payload": wire_dump(stats)}),
         json.dumps(
             {

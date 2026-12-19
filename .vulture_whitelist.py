@@ -27,6 +27,7 @@ default_agent
 session_list_watch
 session_list_token
 event_epoch
+recovery_complete
 archive_changed
 sort_time
 

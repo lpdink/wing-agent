@@ -111,6 +111,10 @@ class EventBus:
     def set_stream_registry(self, registry: EventStreamRegistry | None) -> None:
         self._stream_registry = registry
 
+    @property
+    def stream_registry(self) -> EventStreamRegistry | None:
+        return self._stream_registry
+
     def emit(self, event: "WingEvent") -> None:
         """投递事件：根据 scope 查路由表，计算 EventTarget，注入到 event.target。
 

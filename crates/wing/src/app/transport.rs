@@ -43,6 +43,70 @@ struct BootstrapProgress {
     seen: u8,
 }
 
+impl CursorStore {
+    fn ack_event(&self, event: &WingEvent) {
+        let Some(meta) = event.meta() else { return };
+        let Some(session_id) = event.session_id() else {
+            return;
+        };
+        let mut cursors = self.0.lock().unwrap();
+        let state = cursors.entry(session_id.to_owned()).or_default();
+        if event.recovery_complete() {
+            if let Some(cursor) = &meta.baseline_cursor {
+                state.confirmed = Some(cursor.clone());
+                state.bootstrap = None;
+            }
+            return;
+        }
+        if let (Some(id), Some(cursor)) = (&meta.bootstrap_id, &meta.baseline_cursor) {
+            if event.event_type() == "session_history_refreshed" {
+                state.confirmed = Some(cursor.clone());
+                state.bootstrap = None;
+                return;
+            }
+            let bit = match event.event_type() {
+                "sync_session" => 1,
+                "session_init" => 2,
+                "context_stats" => 4,
+                _ => 0,
+            };
+            if bit != 0 {
+                let progress = state.bootstrap.get_or_insert_with(|| BootstrapProgress {
+                    id: id.clone(),
+                    cursor: cursor.clone(),
+                    seen: 0,
+                });
+                if progress.id == *id {
+                    progress.seen |= bit;
+                    if progress.seen == 7 {
+                        state.confirmed = Some(progress.cursor.clone());
+                        state.bootstrap = None;
+                    }
+                }
+                return;
+            }
+        }
+        let Some(cursor) = &meta.cursor else { return };
+        if state.confirmed.as_ref().is_none_or(|old| {
+            old.epoch == cursor.epoch
+                && old.session_id == cursor.session_id
+                && cursor.generation == old.generation
+                && cursor.seq == old.seq + 1
+        }) {
+            state.confirmed = Some(cursor.clone());
+        }
+    }
+
+    #[cfg(test)]
+    fn confirmed(&self, session_id: &str) -> Option<StreamCursor> {
+        self.0
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .and_then(|state| state.confirmed.clone())
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct SessionSubscriptions {
     http: GatewayApiClient,
@@ -106,49 +170,7 @@ impl SessionSubscriptions {
     }
 
     pub fn ack_event(&self, event: &WingEvent) {
-        let Some(meta) = event.meta() else { return };
-        let Some(session_id) = event.session_id() else {
-            return;
-        };
-        let mut cursors = self.cursors.0.lock().unwrap();
-        let state = cursors.entry(session_id.to_owned()).or_default();
-        if let (Some(id), Some(cursor)) = (&meta.bootstrap_id, &meta.baseline_cursor) {
-            if event.event_type() == "session_history_refreshed" {
-                state.confirmed = Some(cursor.clone());
-                state.bootstrap = None;
-                return;
-            }
-            let bit = match event.event_type() {
-                "sync_session" => 1,
-                "session_init" => 2,
-                "context_stats" => 4,
-                _ => 0,
-            };
-            if bit != 0 {
-                let progress = state.bootstrap.get_or_insert_with(|| BootstrapProgress {
-                    id: id.clone(),
-                    cursor: cursor.clone(),
-                    seen: 0,
-                });
-                if progress.id == *id {
-                    progress.seen |= bit;
-                    if progress.seen == 7 {
-                        state.confirmed = Some(progress.cursor.clone());
-                        state.bootstrap = None;
-                    }
-                }
-                return;
-            }
-        }
-        let Some(cursor) = &meta.cursor else { return };
-        if state.confirmed.as_ref().is_none_or(|old| {
-            old.epoch == cursor.epoch
-                && old.session_id == cursor.session_id
-                && cursor.generation == old.generation
-                && cursor.seq == old.seq + 1
-        }) {
-            state.confirmed = Some(cursor.clone());
-        }
+        self.cursors.ack_event(event);
     }
 
     pub fn is_confirmed(&self, id: &str) -> bool {
@@ -222,6 +244,10 @@ impl Recovery {
 }
 
 impl Transport {
+    pub(super) fn cursor_store(&self) -> CursorStore {
+        self.subscriptions.cursors.clone()
+    }
+
     pub(crate) fn new(ws: GatewayClient, http: GatewayApiClient) -> Self {
         Self::new_with_cursors(ws, http, CursorStore::default())
     }
@@ -314,6 +340,56 @@ pub(super) async fn connect_transport_with_cursors(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cursor_event(seq: u64) -> WingEvent {
+        serde_json::from_value(serde_json::json!({
+            "type": "text",
+            "created_at": "2026-01-01T00:00:00",
+            "session_id": "s1",
+            "request_id": "r1",
+            "cursor": {
+                "epoch": "e1",
+                "session_id": "s1",
+                "generation": 0,
+                "seq": seq
+            },
+            "content": "text"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn cursor_store_only_advances_contiguous_events() {
+        let store = CursorStore::default();
+        store.ack_event(&cursor_event(1));
+        assert_eq!(store.confirmed("s1").unwrap().seq, 1);
+        store.ack_event(&cursor_event(3));
+        assert_eq!(store.confirmed("s1").unwrap().seq, 1);
+        store.ack_event(&cursor_event(2));
+        assert_eq!(store.confirmed("s1").unwrap().seq, 2);
+    }
+
+    #[test]
+    fn recovery_complete_commits_high_water_cursor() {
+        let store = CursorStore::default();
+        let event: WingEvent = serde_json::from_value(serde_json::json!({
+            "type": "session_init",
+            "created_at": "2026-01-01T00:00:00",
+            "session_id": "s1",
+            "request_id": "r1",
+            "recovery_complete": true,
+            "baseline_cursor": {
+                "epoch": "e1",
+                "session_id": "s1",
+                "generation": 2,
+                "seq": 7
+            }
+        }))
+        .unwrap();
+        store.ack_event(&event);
+        assert_eq!(store.confirmed("s1").unwrap().seq, 7);
+        assert_eq!(store.confirmed("s1").unwrap().generation, 2);
+    }
 
     #[test]
     fn recovery_notice_explains_the_transition_to_draft() {

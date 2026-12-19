@@ -5,6 +5,42 @@ import pytest
 from wing_probe import Driver, Probe, Turn
 
 
+@pytest.mark.probe_env(models=["probe/session-event-recovery-valid"])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_valid_cursor_replays_gap_and_closes_recovery_batch(probe: Probe) -> None:
+    """A covered cursor receives only the gap and an explicit completion frame."""
+    model = "probe/session-event-recovery-valid"
+    probe.register(model, Turn.of(text="first"), Turn.of(text="second"))
+    session = await probe.session(model=model)
+    await session.chat("seed")
+    baseline = session.watch.events("sync_session")[0].data["baseline_cursor"]
+
+    old = await Driver.connect(probe.env)
+    await old.close()
+    await session.chat("during disconnect")
+
+    resumed = await Driver.connect(probe.env)
+    try:
+        joined = await resumed.attach(session.session_id, subscribe=False)
+        await resumed.http.request(
+            "POST",
+            "/api/session/subscribe",
+            body={
+                "session_id": session.session_id,
+                "replay": False,
+                "after": baseline,
+            },
+            headers={"X-Client-Id": resumed.client_id},
+        )
+        assert joined.watch.events("sync_session") == []
+        completion = await joined.watch.expect("session_init")
+        assert completion.data["recovery_complete"] is True
+        assert joined.watch.events("turn_result")
+    finally:
+        await resumed.close()
+
+
 @pytest.mark.probe_env(models=["probe/session-event-recovery"])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio

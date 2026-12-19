@@ -13,7 +13,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from wing.event import AgentInfo, SessionInfo
+from wing.event import AgentInfo, SessionInfo, StreamCursor
 from wing.event.query_response import BranchTargetInfo
 from wing.schema import HistoryMessage, MediaRef
 from wing.session.override import AgentOverride, REASONING_EFFORT_VALUES
@@ -131,7 +131,7 @@ class SubscribeRequest(BaseModel):
             "会话照旧算「被订阅」（钉住不逐出）。"
         ),
     )
-    after: object | None = Field(
+    after: StreamCursor | dict[str, object] | None = Field(
         default=None,
         description="已完成应用投影的 session 游标。无效时显式回退快照",
     )
