@@ -35,6 +35,7 @@ class DreamSlot:
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
         self._draining: asyncio.Task[AsideResult] | None = None
+        self._cancellations: set[asyncio.Task[None]] = set()
         self._waiters: set[Callable[[bool], None]] = set()
 
     @asynccontextmanager
@@ -51,11 +52,28 @@ class DreamSlot:
         finally:
             self._waiters.discard(notify)
 
-    def drain(self, task: asyncio.Task[AsideResult]) -> None:
+    def drain(
+        self, task: asyncio.Task[AsideResult], cleanup: asyncio.Task[None]
+    ) -> None:
+        self._cancellations.add(cleanup)
+        cleanup.add_done_callback(self._cancellations.discard)
         self._draining = task
         task.add_done_callback(self._resume)
         for notify in self._waiters:
             notify(True)
+
+    async def finish_cancellations(self, timeout: float) -> None:
+        """Let retry workers finish within the gateway's remaining shutdown budget."""
+        if self._cancellations:
+            _, pending = await asyncio.wait(tuple(self._cancellations), timeout=timeout)
+            if pending:
+                for cleanup in pending:
+                    cleanup.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+        if self._draining is not None and not self._draining.done():
+            log.warning(
+                "Dream shutdown: provider still running after the cancellation budget"
+            )
 
     def _resume(self, task: asyncio.Task[AsideResult]) -> None:
         if self._draining is task:
@@ -323,8 +341,8 @@ class Dreaming:
 
     def _drain(self, generation: asyncio.Task[AsideResult]) -> None:
         if not generation.done():
-            self._settings.slot.drain(generation)
-            self._aside.cancel_in_background(generation)
+            cleanup = self._aside.cancel_in_background(generation)
+            self._settings.slot.drain(generation, cleanup)
 
     def _queue_notice(self, paused: bool) -> None:
         if not self._eligible():

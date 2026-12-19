@@ -117,6 +117,59 @@ class TestStart:
         assert "🚀 Gateway 启动于" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("failure", [None, "startup", "dream"])
+async def test_lifespan_drains_dream_before_closing_dependencies(
+    tmp_path, monkeypatch, failure
+):
+    from contextlib import nullcontext
+
+    from wing import db
+    from wing.provider import pool
+
+    server = _server(tmp_path, monkeypatch, MINIMAL_YAML)
+    runtime = server.runtime
+    order: list[str] = []
+    stop_dreaming = runtime.sm.stop_dreaming
+    close_memory = runtime.close_memory
+    close_providers = pool.close_providers
+    close_database = db.close_database
+
+    async def dream():
+        order.append("dream")
+        await stop_dreaming()
+        if failure == "dream":
+            raise RuntimeError("dream cleanup failed")
+
+    async def memory():
+        order.append("memory")
+        await close_memory()
+
+    async def providers():
+        order.append("providers")
+        await close_providers()
+
+    def database():
+        order.append("database")
+        close_database()
+
+    async def start_fleet():
+        if failure == "startup":
+            raise RuntimeError("startup failed")
+
+    monkeypatch.setattr(server, "start_fleet", start_fleet)
+    monkeypatch.setattr(runtime.sm, "stop_dreaming", dream)
+    monkeypatch.setattr(runtime, "close_memory", memory)
+    monkeypatch.setattr(pool, "close_providers", providers)
+    monkeypatch.setattr(db, "close_database", database)
+
+    expected = pytest.raises(RuntimeError, match=failure) if failure else nullcontext()
+    with expected:
+        async with server._app.router.lifespan_context(server._app):
+            assert failure != "startup"
+            assert not order
+    assert order == ["dream", "memory", "providers", "database"]
+
+
 # ── auth ──────────────────────────────────────────────────────
 
 
