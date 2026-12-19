@@ -107,9 +107,9 @@ class TestBasicMessageManagement:
         cm._rules_prompt = "RULES"
         cm._skills_prompt = "SKILLS"
 
-        cm.append_to_system_prompt("  first  ")
-        cm.append_to_system_prompt("")  # 空串忽略（None 语义的字符串形态）
-        cm.append_to_system_prompt("second")
+        cm.set_system_prompt_fragment("test", "first", "  first  ")
+        cm.set_system_prompt_fragment("test", "empty", "")
+        cm.set_system_prompt_fragment("test", "second", "second")
 
         assert cm.append_system_prompt == "first\nsecond"
         assert cm.system_prompt.content == "BASE\n\nfirst\nsecond\n\nRULES\n\nSKILLS"

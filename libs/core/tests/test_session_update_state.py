@@ -219,26 +219,20 @@ class TestNonUtf8UpdateState:
         assert metadata is None or metadata.model_name is None
 
 
-class TestBestEffortStatePersistence:
-    """纵深：`_record_state` / `_persist_model` 的 best-effort 口径也覆盖"编不了"。
-
-    闸门之后仍有一条可达持久化的未编码路径：**hook 注入的文本**——
-    `before_session_start` hook 调 `cm.append_to_system_prompt(...)`，create 末尾的
-    `sync_append_system_prompt` 把它快照进 metadata（hook 是用户代码，读文件时用
-    `surrogateescape` 就可能带出代理字符）。这时"写不进去"与 disk full 同价：
-    报错只会让 create 在**已经注册会话之后**炸成 500；按 best-effort 记一条
-    warning、live 状态继续生效，才是这两个方法既有的口径。
-    """
+class TestPromptFragmentValidation:
+    """片段写入口在内存修改前拒绝不可编码内容。"""
 
     @pytest.mark.asyncio
-    async def test_hook_injected_surrogate_does_not_raise(
+    async def test_hook_injected_surrogate_is_rejected(
         self, wing_warnings: list[str], tmp_path: Path
     ):
         sm = SessionManager({"file": FileSessionStore(tmp_path / "sessions")})
         session = sm.create_session(session_id="H-1")
 
-        session.context_manager.append_to_system_prompt("\ud800")  # hook 干的事
-        session.sync_append_system_prompt()  # 不抛
+        with pytest.raises(ValueError, match="UTF-8"):
+            session.context_manager.set_system_prompt_fragment(
+                "test", "invalid", "\ud800"
+            )
 
-        assert session.context_manager.append_system_prompt == "\ud800"  # live 生效
-        assert any("state not persisted" in m for m in wing_warnings), wing_warnings
+        assert session.context_manager.system_prompt_fragments == []
+        assert not wing_warnings

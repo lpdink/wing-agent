@@ -23,6 +23,10 @@ from collections.abc import Callable
 from typing import Any
 
 from wing.common.logger import log
+from wing.common.prompt_fragments import (
+    HookApiMigrationError,
+    SystemPromptFragmentError,
+)
 
 
 class HookRegistry:
@@ -100,6 +104,8 @@ class HookRegistry:
                 result = fn(value, **context)
                 if result is not None:
                     value = result
+            except (HookApiMigrationError, SystemPromptFragmentError):
+                raise
             except Exception as e:
                 log.warning(
                     f"Hook handler {getattr(fn, '__name__', repr(fn))} "
@@ -118,6 +124,8 @@ class HookRegistry:
                     result = fn(value, **context)
                 if result is not None:
                     value = result
+            except (HookApiMigrationError, SystemPromptFragmentError):
+                raise
             except Exception as e:
                 log.warning(
                     f"Hook handler {getattr(fn, '__name__', repr(fn))} "

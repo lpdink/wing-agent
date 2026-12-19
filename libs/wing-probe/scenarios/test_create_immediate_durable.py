@@ -42,7 +42,7 @@ async def test_empty_session_persists_creation_and_hook_across_restart(
         "from wing.hooks import hooks\n"
         '@hooks.on("before_session_start")\n'
         "def inject(session, **context):\n"
-        '    session.context_manager.append_to_system_prompt("From creation hook.")\n'
+        '    session.context_manager.set_system_prompt_fragment("create_hook", "message", "From creation hook.")\n'
         '    with Path("create-hook").open("a", encoding="utf-8") as marker:\n'
         '        marker.write(f"{session.session_id}\\n")\n',
         encoding="utf-8",
@@ -68,8 +68,11 @@ async def test_empty_session_persists_creation_and_hook_across_restart(
     assert metadata["workspace"] == str(probe.workspace)
     assert metadata["model_id"] == info["model_id"] == MODEL
     assert metadata["thinking"] is info["thinking"] is True
-    assert metadata["append_system_prompt"] == "From override.\nFrom creation hook."
-    assert metadata["append_system_prompt"] in info["system_prompt"]
+    assert metadata["system_prompt_fragments"] == [
+        {"source": "agent_override", "key": "explicit", "content": "From override."},
+        {"source": "create_hook", "key": "message", "content": "From creation hook."},
+    ]
+    assert "From override.\nFrom creation hook." in info["system_prompt"]
     assert "session_name" not in metadata and "last_interaction" not in metadata
     session_dir = probe.env.session_dir(sid)
     assert not (session_dir / _HISTORY).exists()
@@ -150,9 +153,9 @@ async def test_failed_hook_metadata_commit_does_not_leave_an_adoptable_session(
         '    with Path("create-attempts").open("a", encoding="utf-8") as marker:\n'
         '        marker.write(f"{session.parent_session_id}\\n")\n'
         '    if session.parent_session_id == "failed-parent":\n'
-        "        session.context_manager.append_to_system_prompt(chr(0xD800))\n"
+        '        session.context_manager.append_to_system_prompt("legacy hook")\n'
         "    else:\n"
-        '        session.context_manager.append_to_system_prompt("Retry hook")\n',
+        '        session.context_manager.set_system_prompt_fragment("retry", "message", "Retry hook")\n',
         encoding="utf-8",
     )
     http = probe.driver_required.http
@@ -165,7 +168,8 @@ async def test_failed_hook_metadata_commit_does_not_leave_an_adoptable_session(
             body={"session_id": sid, "parent_session_id": "failed-parent"},
         )
     assert failure.value.status == 400
-    assert "surrogates not allowed" in failure.value.call.response["detail"]
+    assert failure.value.call.response["error"] == "hook_api_migration"
+    assert "set_system_prompt_fragment" in failure.value.call.response["detail"]
     assert probe.history(sid).metadata() is None
     assert _catalog_rows(probe) == []
     with pytest.raises(DriverHttpError) as missing:
@@ -188,7 +192,9 @@ async def test_failed_hook_metadata_commit_does_not_leave_an_adoptable_session(
     assert metadata is not None
     assert metadata["session_name"] == "Hook title"
     assert metadata["system_prompt"] == "Retry system prompt"
-    assert metadata["append_system_prompt"] == "Retry hook"
+    assert metadata["system_prompt_fragments"] == [
+        {"source": "retry", "key": "message", "content": "Retry hook"}
+    ]
     assert metadata["thinking"] is False
     assert (root / "create-attempts").read_text(encoding="utf-8").splitlines() == [
         "failed-parent",

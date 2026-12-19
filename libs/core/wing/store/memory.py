@@ -65,6 +65,7 @@ class MemorySessionStore(SessionStore):
         self._files: dict[str, dict[str, bytes]] = {}
         """用户文件：per-session 键空间（``dict[session_id][落盘名]``），语义同媒体
         （含同名异字节的 ``-N`` 后缀），只是没有本地路径（``FileRef.path`` 恒 None）。"""
+        self._uncreated_claims: set[str] = set()
         # 与 file 后端同款：路由在线程池里调用 write_file，"扫描 + 写"必须互斥
         # （dict 的 check-then-set 不是原子的，两个同名上传会互相覆盖）。
         self._file_lock = threading.Lock()
@@ -76,6 +77,16 @@ class MemorySessionStore(SessionStore):
         meta = self._metadata.get(session_id)
         return meta.model_copy() if meta is not None else None
 
+    def discard_uncreated_session(self, session_id: str) -> None:
+        validate_session_id(session_id)
+        if session_id not in self._uncreated_claims:
+            return
+        self._uncreated_claims.discard(session_id)
+        self._metadata.pop(session_id, None)
+        self._logs.pop(session_id, None)
+        self._media.pop(session_id, None)
+        self._files.pop(session_id, None)
+
     def save_metadata(self, session_id: str, metadata: SessionMetadata) -> None:
         validate_session_id(session_id)
         # 空数据 + 无现存记录 = 不创造空记录（与 file 后端"首次写入前不存在"
@@ -86,6 +97,7 @@ class MemorySessionStore(SessionStore):
         ):
             return
         self._metadata[session_id] = metadata.model_copy()
+        self._uncreated_claims.discard(session_id)
 
     # ── log ───────────────────────────────────
 
@@ -186,7 +198,10 @@ class MemorySessionStore(SessionStore):
 
     def claim_session_id(self, session_id: str) -> str:
         """认领键 = 请求值本身（内存字典没有别名，不存在"两个名字一个键"）。"""
-        return validate_session_id(session_id)
+        safe_id = validate_session_id(session_id)
+        if self.resolve_stored_id(safe_id) is None:
+            self._uncreated_claims.add(safe_id)
+        return safe_id
 
     def iter_session_ids(self) -> Iterator[str]:
         for session_id in self._metadata.keys() | self._logs.keys():

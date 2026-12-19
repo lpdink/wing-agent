@@ -34,6 +34,7 @@ Documentation = "https://github.com/lpdink/wing-agent/blob/develop/libs/core/REA
 
 [project.scripts]
 wing-gateway = "wing.gateway.cli:main"
+wing-migrate-session-metadata = "wing.store.prompt_migration:main"
 
 [build-system]
 requires = ["hatchling", "hatch-vcs"]

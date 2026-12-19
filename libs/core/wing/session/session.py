@@ -305,12 +305,13 @@ class Session:
         workspace: str | None = None,
         *,
         dream_settings: DreamSettings | None = None,
+        metadata: SessionMetadata | None = None,
     ) -> None:
         """底层构造器——由 from_template 调用，不建议直接使用。"""
         # 摘除标志（见 `detach`）：封住摘除后的 metadata / 账本落盘。构造期就要
         # 存在——_restore_persisted_model 会在 __init__ 里就写一次 metadata。
         self._detached = False
-        self._initializing_metadata = False
+        self._initializing_metadata = metadata is not None
         self._session_id = session_id
         self._messages = messages
         self._store = store
@@ -324,7 +325,7 @@ class Session:
         # 记录时在下方按 live agent 反查兜底。
         self._model_id: str | None = None
 
-        metadata = store.load_metadata(session_id) or SessionMetadata()
+        metadata = metadata or store.load_metadata(session_id) or SessionMetadata()
         if workspace is not None:
             metadata.workspace = workspace
         self._metadata = metadata
@@ -344,6 +345,7 @@ class Session:
         # 持久状态还原：模型绑定 / 系统提示词 / 工具集 / 动态开关——构造时统一应用，覆盖 resume（重启 / 逐出后水合）
         # 与 fork 子会话构造两条路径。记录存在时优先于模板默认。
         self._restore_persisted_state()
+        self._initializing_metadata = False
 
         # model id 兜底（无记录 / 记录不可用回落模板默认时）：由 live agent 的
         # (provider, name) 反查补全——新会话因此从第一帧起就有引用词，/info 与
@@ -373,6 +375,7 @@ class Session:
         *,
         memory: MemoryService | None = None,
         dream_settings: DreamSettings | None = None,
+        metadata: SessionMetadata | None = None,
     ) -> "Session":
         """从模板构建全新 Session。
 
@@ -401,6 +404,7 @@ class Session:
             store=store,
             workspace=workspace,
             dream_settings=dream_settings,
+            metadata=metadata,
         )
         session._template_name = template.name
         session._metadata.template_name = template.name
@@ -490,11 +494,10 @@ class Session:
         old_agent.on_status_change = None
         self._agent.on_status_change = self._list_changed
         self._context_manager.on_history_refresh = self._publish_history_refresh
-        # 追加系统提示词是会话级内容（hook 注入的环境信息 + 追加指令），
-        # 与模板无关：新 CM 上重新挂载持久化值（否则重启/切换后丢失）。
-        if self._metadata.append_system_prompt:
-            self._context_manager.append_system_prompt = (
-                self._metadata.append_system_prompt
+        # 片段是会话级内容，与模板无关。切换模板后重新挂载持久化集合。
+        if self._metadata.system_prompt_fragments:
+            self._context_manager.restore_system_prompt_fragments(
+                self._metadata.system_prompt_fragments
             )
 
         cwd = (
@@ -591,8 +594,10 @@ class Session:
             self._record_state(system_prompt=override.system_prompt)
 
         if override.append_system_prompt is not None:
-            cm.append_to_system_prompt(override.append_system_prompt)
-            self._record_state(append_system_prompt=cm.append_system_prompt or None)
+            cm.set_system_prompt_fragment(
+                "agent_override", "explicit", override.append_system_prompt
+            )
+            self.sync_system_prompt_fragments()
 
         if override.tools is not None:
             agent.set_tools(override.tools)
@@ -991,6 +996,11 @@ class Session:
         """记录在案的推理力度（None = 无记录，跟随 provider 配置）。"""
         return self._metadata.reasoning_effort
 
+    @property
+    def prompt_fragments_legacy_frozen(self) -> bool:
+        """历史字符串迁移后的冻结标记。"""
+        return bool(self._metadata.prompt_fragments_legacy_frozen)
+
     # ── metadata 管理 ──────────────────────────────
 
     def initialize_creation(
@@ -1023,7 +1033,7 @@ class Session:
             if thinking is not None:
                 self.set_thinking(thinking)
             hooks.invoke("before_session_start", self)
-            self.sync_append_system_prompt()
+            self.sync_system_prompt_fragments()
         finally:
             self._initializing_metadata = False
 
@@ -1216,17 +1226,12 @@ class Session:
         """
         self._record_state(tools=tool_refs(self._agent.tools))
 
-    def sync_append_system_prompt(self) -> None:
-        """把 CM 当前 append_system_prompt 快照进 metadata 并落盘。
-
-        创建及 fork 在 before_session_start hook 跑完后调用，以便之后重建 CM
-        时复现同一系统提示词。
-        与记录相同（含同为 None）时跳过，不产生写噪声。
-        """
-        value = self._context_manager.append_system_prompt or None
-        if value == self._metadata.append_system_prompt:
+    def sync_system_prompt_fragments(self) -> None:
+        """把 CM 当前片段快照进 metadata 并落盘。"""
+        value = self._context_manager.system_prompt_fragments or None
+        if value == self._metadata.system_prompt_fragments:
             return
-        self._record_state(append_system_prompt=value)
+        self._record_state(system_prompt_fragments=value)
 
     def _apply_model(self, model_id: str) -> None:
         """按引用词切换模型（含 provider 随映射而来的切换）。
@@ -1295,12 +1300,12 @@ class Session:
         self._restore_persisted_agent_options()
 
     def _restore_persisted_prompt(self) -> None:
-        """还原基础系统提示词替换与追加系统提示词。"""
+        """还原基础系统提示词替换与结构化片段。"""
         cm = self._context_manager
         if self._metadata.system_prompt is not None:
             cm.setin_system_prompt = self._metadata.system_prompt
-        if self._metadata.append_system_prompt:
-            cm.append_system_prompt = self._metadata.append_system_prompt
+        if self._metadata.system_prompt_fragments:
+            cm.restore_system_prompt_fragments(self._metadata.system_prompt_fragments)
 
     def _restore_persisted_tools(self) -> None:
         """按记录还原可执行工具集（尽力而为）。

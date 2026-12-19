@@ -66,11 +66,12 @@ EXPECTED_PROBLEMS = {
     ("agents[0].model", "unknown_reference"),
 }
 
-#: 「进入正常模式」六步的明细名字序（与 reload_system 的六项不是同一份）。
+#: 「进入正常模式」七步的明细名字序（与 reload_system 的六项不是同一份）。
 SETUP_RELOAD_ITEMS = [
     "config.yaml",
     "log level",
     "prompt commands",
+    "session metadata migration",
     "runtime",
     "background jobs",
     "auth",
@@ -183,7 +184,7 @@ async def test_broken_config_repairs_in_place(probe: Probe) -> None:
         assert [
             item["name"] for item in receipt["reload"]["results"]
         ] == SETUP_RELOAD_ITEMS, receipt["reload"]
-        assert [item["ok"] for item in receipt["reload"]["results"]] == [True] * 6, (
+        assert [item["ok"] for item in receipt["reload"]["results"]] == [True] * 7, (
             receipt["reload"]
         )
         # 坏文件被备份（⑤ 步：存在才备份）。

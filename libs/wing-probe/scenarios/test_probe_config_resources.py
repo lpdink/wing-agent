@@ -276,7 +276,7 @@ def mark_tool_result(content, **context):
 
 def inject_and_return(value, **context):
     """before_session_start：既有副作用也返回非 None（返回值被调用方丢弃）。"""
-    value.context_manager.append_to_system_prompt("<probe-hook>created</probe-hook>")
+    value.context_manager.set_system_prompt_fragment("probe", "sync", "<probe-hook>created</probe-hook>")
     return "ignored replacement"
 
 
@@ -286,7 +286,7 @@ def raising_before_session_start(value, **context):
 
 async def async_before_session_start(value, **context):
     """同步调用点上的 async handler：被跳过（不 await），副作用不该发生。"""
-    value.context_manager.append_to_system_prompt("<async-hook>must-not-appear</async-hook>")
+    value.context_manager.set_system_prompt_fragment("probe", "async", "<async-hook>must-not-appear</async-hook>")
 
 
 hooks.on("before_user_message")(rewrite_user_message)

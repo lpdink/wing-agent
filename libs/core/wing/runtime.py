@@ -199,7 +199,7 @@ class WriteEffectResult:
 
     - 正常模式 = 热重载六项（``reload_system``：config.yaml / hooks / prompt commands /
       provider / skills & rules / log level）；
-    - setup mode = 转入正常模式的六步（``GatewayServer._enter_operational``：
+    - setup mode = 转入正常模式的七步（``GatewayServer._enter_operational``：
       config.yaml / log level / prompt commands / runtime / background jobs / auth）。
 
     两条路径永不混用（前者是「已经在跑，换一份配置」，后者是「从无到有」），

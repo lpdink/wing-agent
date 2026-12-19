@@ -274,7 +274,7 @@ class TestAdoptAppliesResumeSubset:
         metadata = adopted.store.load_metadata(CUSTOM_ID)
         assert metadata is None or (
             metadata.system_prompt is None
-            and metadata.append_system_prompt is None
+            and metadata.system_prompt_fragments is None
             and metadata.max_turns is None
             and metadata.yolo is None
         )

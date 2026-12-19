@@ -3,15 +3,14 @@
 **前缀身份**（缓存命中的前提）不只有消息：``system`` 段、``tools`` 声明与
 影响服务端处理的 body 开关（``enable_thinking`` / ``preserve_thinking`` /
 ``reasoning_effort``）都参与"前缀"。会话重建（fork 子会话构造、逐出后按需
-水合 resume）时它们必须逐字节复现。hook 注入的追加系统提示词只存在于内存，
-fork / resume 重建 CM 即丢失——system 段会从第 0 个 token 起与重建前不同，
-整个上下文无法命中缓存。
+水合 resume）时它们必须逐字节复现。keyed Hook 片段在 fork / resume 重建 CM 后
+必须保持来源、键和渲染字节稳定，重复执行不能增加第二份片段。
 
 覆盖：
 
 - ``test_hook_injected_append_survives_fork_and_rehydrate``：``before_session_start``
-  hook（经 ``POST /api/system/reload`` 加载，模拟 ~/.wing/hooks）注入的内容
-  在 fork 与逐出水合后仍在 system 段里，且请求前缀逐字节一致；
+  hook（经 ``POST /api/system/reload`` 加载，模拟 ~/.wing/hooks）注入的 keyed 片段
+  在 fork 与逐出水合后只保留一份，且请求前缀逐字节一致；
 - ``test_dynamic_state_and_overrides_survive_rehydrate``：创建 override
   （system_prompt / append_system_prompt / tools / max_turns / effort / yolo）
   与运行时开关（thinking）在水合后依旧生效，请求 body 逐字段一致。
@@ -48,8 +47,8 @@ from wing.hooks import hooks
 
 @hooks.on("before_session_start")
 def inject_env_marker(session, **ctx):
-    session.context_manager.append_to_system_prompt(
-        "<probe-env>injected-at-create</probe-env>"
+    session.context_manager.set_system_prompt_fragment(
+        "probe_env", "marker", "<probe-env>injected-at-create</probe-env>"
     )
 '''
 
@@ -175,9 +174,8 @@ async def test_hook_injected_append_survives_fork_and_rehydrate(probe: Probe) ->
     first = probe.context(HOOK_MODEL, 0)
     assert HOOK_MARKER in (first.system or ""), first.describe()
 
-    # fork = 创建新 session（session id 变化）→ before_session_start 在子会话上
-    # 重新生效：system 段 = 继承的源内容 + 本次注入（hook 不自幂等时会叠一层，
-    # 属可接受——钩子系统重做时收口）。消息层前缀 / tools / 开关不受影响。
+    # fork = 创建新 session（session id 变化）→ keyed Hook 在子会话上
+    # 重新生效并替换同键片段。消息层前缀 / tools / 开关不受影响。
     child = await session.fork("current")
     child_view = probe.history(child)
     assert_fork_of(probe.history(session), child_view, "current")
@@ -189,7 +187,11 @@ async def test_hook_injected_append_survives_fork_and_rehydrate(probe: Probe) ->
     source_system = source_req.body["messages"][0]["content"]
     child_system = child_req.body["messages"][0]["content"]
     assert child_system.startswith(source_system), (source_system, child_system)
-    assert HOOK_MARKER in child_system, child_system
+    assert child_system.count(HOOK_MARKER) == 1, child_system
+    child_metadata = child_view.metadata() or {}
+    assert child_metadata["system_prompt_fragments"] == [
+        {"source": "probe_env", "key": "marker", "content": HOOK_MARKER}
+    ]
 
     # 逐出水合（resume 重建 agent）：同一会话的下一轮请求仍同前缀
     await evict(probe, child.session_id)
@@ -202,7 +204,12 @@ async def test_hook_injected_append_survives_fork_and_rehydrate(probe: Probe) ->
     _assert_prefix_identity(
         child_req, hydrated_req, shared=len(child_req.context().messages)
     )
-    assert HOOK_MARKER in hydrated_req.body["messages"][0]["content"]
+    assert hydrated_req.body["messages"][0]["content"].count(HOOK_MARKER) == 1
+    hydrated_metadata = probe.history(hydrated).metadata() or {}
+    assert (
+        hydrated_metadata["system_prompt_fragments"]
+        == child_metadata["system_prompt_fragments"]
+    )
 
 
 @pytest.mark.probe_env(models=[STATE_MODEL])

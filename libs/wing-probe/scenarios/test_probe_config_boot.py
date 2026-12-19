@@ -16,7 +16,7 @@
    CLI 参数优先于配置，因此 ``boot._endpoint_of`` 的回落值在本装置里**不可观测**——
    这里钉的是"坏 ``gateway`` 段不导致起不来"，回落本身归单测（``test_config_boot_edges``）。
 
-「热重载六项」与「进入正常模式六步」的**唯一权威钉点**是
+「热重载六项」与「进入正常模式七步」的**唯一权威钉点**是
 ``test_system_reload.py`` / ``test_settings_setup_mode.py``；本文件引用它们是为了表达
 "失败之后还跑了哪些项"，不是第二份契约。
 """
@@ -47,11 +47,12 @@ RELOAD_ITEMS = [
     "log level",
 ]
 
-#: 「进入正常模式」的六步（与热重载**不是**同一份列表）。
+#: 「进入正常模式」的七步（与热重载**不是**同一份列表）。
 SETUP_ITEMS = [
     "config.yaml",
     "log level",
     "prompt commands",
+    "session metadata migration",
     "runtime",
     "background jobs",
     "auth",
@@ -177,7 +178,7 @@ async def test_assembly_failure_degrades_with_a_named_problem(probe: Probe) -> N
         assert receipt["ok"] is True, receipt
         assert receipt["setup_mode_exited"] is True, receipt
         steps = {item["name"]: item for item in receipt["reload"]["results"]}
-        # 六步名字序的权威钉点是 test_settings_setup_mode.py；这里用它表达"打完六步"。
+        # 七步名字序的权威钉点是 test_settings_setup_mode.py；这里用它表达"打完七步"。
         assert [item["name"] for item in receipt["reload"]["results"]] == SETUP_ITEMS
         assert (
             steps["auth"]["detail"] and "keys list is empty" in steps["auth"]["detail"]
@@ -378,7 +379,7 @@ async def test_setup_exit_stops_at_the_first_failing_step(probe: Probe) -> None:
         still = await http.request("GET", "/api/settings/status")
         assert still["setup_mode"] is True
 
-        # 再修好 prompt 命令 ⇒ 打完六步、就地进入正常模式。
+        # 再修好 prompt 命令 ⇒ 打完七步、就地进入正常模式。
         fixed = _document(probe, hooks=[], commands={"paths": []})
         receipt = await http.request(
             "POST",
@@ -386,7 +387,7 @@ async def test_setup_exit_stops_at_the_first_failing_step(probe: Probe) -> None:
             body={"base": still["fingerprint"], "document": fixed},
         )
         assert receipt["setup_mode_exited"] is True, receipt
-        # 六步名字序的权威钉点是 test_settings_setup_mode.py；这里用它表达"打完六步"。
+        # 七步名字序的权威钉点是 test_settings_setup_mode.py；这里用它表达"打完七步"。
         assert [item["name"] for item in receipt["reload"]["results"]] == SETUP_ITEMS
         assert (await http.request("GET", "/api/settings/status"))["valid"] is True
     finally:

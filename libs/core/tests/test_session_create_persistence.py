@@ -113,7 +113,9 @@ class TestCreation:
         def hook_inject(session: Session, **_: object) -> None:
             sid = session.session_id
             visibility.append((sm.get_session(sid), sm.session_exists(sid)))
-            session.context_manager.append_to_system_prompt("<os>probe</os>")
+            session.context_manager.set_system_prompt_fragment(
+                "test_hook", "os", "<os>probe</os>"
+            )
 
         hooks.on("before_session_start")(hook_inject)
         try:
@@ -121,7 +123,9 @@ class TestCreation:
             sid = session.session_id
             assert visibility == [(None, False)]
             assert sm.get_session(sid) is session and sm.session_exists(sid)
-            assert _raw(root, sid)["append_system_prompt"] == "<os>probe</os>"
+            assert _raw(root, sid)["system_prompt_fragments"] == [
+                {"source": "test_hook", "key": "os", "content": "<os>probe</os>"}
+            ]
         finally:
             assert hooks.off("before_session_start", hook_inject)
 

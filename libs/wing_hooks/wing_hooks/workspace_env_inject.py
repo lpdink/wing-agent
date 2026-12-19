@@ -1,12 +1,7 @@
-"""workspace_env_inject hook — 在 session 启动时注入 workspace 和环境信息。
-
-读取 session.session_workspace（fallback 到 os.getcwd()）和操作系统信息，
-经 context_manager.append_to_system_prompt() 追加进系统提示词；追加内容随
-会话持久化（metadata.append_system_prompt），resume / fork 后系统提示词
-逐字节不变——KV cache 前缀在重建 agent 后仍然命中。
-"""
+"""在 session 启动时注入 workspace 和运行环境信息。"""
 
 from __future__ import annotations
+
 import os
 import platform
 from typing import TYPE_CHECKING
@@ -19,17 +14,23 @@ if TYPE_CHECKING:
 
 @hooks.on("before_session_start")
 def inject_workspace_env(session: "Session", **ctx) -> None:
-    """注入 workspace 和环境信息到 system prompt。"""
+    """以稳定键写入 workspace 和运行环境片段。"""
     workspace = session.session_workspace or None
     os_info = f"{platform.system()} {platform.release()}"
 
+    shell = os.environ.get("SHELL", "/bin/sh")
+    shell = shell.encode("utf-8", "replace").decode("utf-8")
     cm = session.context_manager
     if isinstance(workspace, str):
-        cm.append_to_system_prompt(
-            f"<current_directory>{workspace}</current_directory>"
+        cm.set_system_prompt_fragment(
+            "workspace_env_inject",
+            "current_directory",
+            f"<current_directory>{workspace}</current_directory>",
         )
-    cm.append_to_system_prompt(
-        f"<os>{os_info}</os>\n<shell>{os.environ.get('SHELL', '/bin/sh')}</shell>"
+    cm.set_system_prompt_fragment(
+        "workspace_env_inject",
+        "runtime",
+        f"<os>{os_info}</os>\n<shell>{shell}</shell>",
     )
 
 

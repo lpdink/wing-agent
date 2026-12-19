@@ -110,8 +110,8 @@ FORK_METADATA_FIELDS: tuple[str, ...] = (
 )
 
 #: 与源 session 的**当前** metadata 交叉对账的快照字段（`forked_from` 恒校验）。收录口径：fork 写入子记录时**必然**
-#: 等于源侧记录的字段。刻意不收 `append_system_prompt`（子记录 = 继承的源 append + 本次 hook 注入）与 `tools` /
-#: `yolo`（子记录取 **live 有效值**，而源侧存在不落记录的 live 变更路径，live 与记录合法漂移）。
+#: 等于源侧记录的字段。刻意不收 `system_prompt_fragments`（fork 会继承片段并允许
+#: Hook 按稳定键替换）与 `tools` / `yolo`（子记录取 **live 有效值**，而源侧存在不落记录的 live 变更路径）。
 FORK_SNAPSHOT_FIELDS: tuple[str, ...] = (
     "workspace",
     "template_name",

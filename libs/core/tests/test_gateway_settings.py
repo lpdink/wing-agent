@@ -1068,6 +1068,7 @@ class TestReloadSystemContract:
                 "config.yaml",
                 "log level",
                 "prompt commands",
+                "session metadata migration",
                 "runtime",
                 "background jobs",
                 "auth",
