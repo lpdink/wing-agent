@@ -269,7 +269,7 @@ def test_tool_terminal_outcome_and_duration(metrics):
     registry, recorder = metrics
     for name, success, duration in (
         ("Bash", True, 0),
-        ("MemorySave", False, 250),
+        ("MemoryWrite", False, 250),
         ("MemoryQuery", True, 10),
         ("Grep", False, 125),
         ("Grep", False, None),
@@ -290,7 +290,7 @@ def test_tool_terminal_outcome_and_duration(metrics):
     text = registry.render()
     for tool, outcome in (
         ("Bash", "ok"),
-        ("MemorySave", "error"),
+        ("MemoryWrite", "error"),
         ("MemoryQuery", "ok"),
         ("Grep", "error"),
         ("Grep", "not_executed"),
@@ -299,7 +299,7 @@ def test_tool_terminal_outcome_and_duration(metrics):
     ):
         assert f'wing_tool_calls_total{{tool="{tool}",outcome="{outcome}"}} 1\n' in text
     assert 'wing_tool_duration_seconds_count{tool="Bash"} 1\n' in text
-    assert 'wing_tool_duration_seconds_sum{tool="MemorySave"} 0.25\n' in text
+    assert 'wing_tool_duration_seconds_sum{tool="MemoryWrite"} 0.25\n' in text
     assert 'wing_tool_duration_seconds_sum{tool="MemoryQuery"} 0.01\n' in text
     assert 'wing_tool_duration_seconds_count{tool="Grep"} 1\n' in text
     assert 'wing_tool_duration_seconds_sum{tool="Grep"} 0.125\n' in text

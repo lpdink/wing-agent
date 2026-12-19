@@ -1,5 +1,6 @@
 # wing/schema/tool.py
 from dataclasses import dataclass, field
+from inspect import Parameter
 from typing import Any, Callable, Dict, List, Literal, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -51,6 +52,7 @@ class ToolParam(BaseModel):
     type: Literal["string", "integer", "number", "boolean", "array", "object"]
     description: str = ""
     default: Any = None
+    """None marks a required parameter. Parameter.empty omits a schema default for an optional parameter."""
     enum: Union[List[str], None] = None
     items: (
         dict
@@ -104,7 +106,7 @@ class Tool(BaseModel):
                 prop["description"] = p.description
             if p.enum:
                 prop["enum"] = list(p.enum)
-            if p.default is not None:
+            if p.default is not None and p.default is not Parameter.empty:
                 prop["default"] = p.default
             if p.type == "array" and p.items:
                 prop["items"] = (

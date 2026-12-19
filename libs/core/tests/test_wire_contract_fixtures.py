@@ -1209,7 +1209,7 @@ def memory_payloads() -> dict[str, object]:
             session_id=_OTHER_SESSION,
             model_name="model-a",
             message_uuid=trace.message_uuid,
-            since=f"{_CREATED_ISO}Z",
+            since=f"{_CREATED_ISO}+08:00",
             until=f"{_INTERACTED_ISO}+08:00",
             limit=2,
             offset=0,

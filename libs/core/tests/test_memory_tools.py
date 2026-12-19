@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
-from typing import overload
 
 import httpx
 import pytest
@@ -17,12 +17,22 @@ from wing.event_bus import event_bus
 from wing.hooks import hooks
 from wing.memory.service import MemoryService
 from wing.memory.types import (
+    DEFAULT_LIMIT,
+    DEFAULT_OFFSET,
+    Browse,
     Document,
+    DreamNote,
+    ExplicitNote,
     Hit,
-    Lookup,
     MemoryBusy,
+    MemorySchemaError,
+    MemoryTraceReadOnly,
     MemoryUnavailable,
-    Search,
+    MemoryWriteUnconfirmed,
+    Patch,
+    TraceSegment,
+    TraceState,
+    SOURCES,
 )
 from wing.provider.openai.provider import OpenAICompatProvider
 from wing.schema import (
@@ -42,45 +52,101 @@ pytestmark = pytest.mark.usefixtures("cleanup_event_bus")
 
 class _Kernel:
     def __init__(self) -> None:
-        self.documents: dict[str, Document] = {}
+        self.documents: dict[int, Document] = {}
         self.error: Exception | None = None
+        self.next_id = 1
 
-    async def save(self, document: Document) -> None:
+    def _check_error(self) -> None:
         if self.error is not None:
             raise self.error
+
+    async def create(self, note: ExplicitNote | DreamNote) -> Document:
+        self._check_error()
+        document = Document(id=self.next_id, source=note.source, **vars(note))
         self.documents[document.id] = document
+        self.next_id += 1
+        return document
 
-    @overload
-    async def query(self, request: Search) -> list[Hit]: ...
-
-    @overload
-    async def query(self, request: Lookup) -> Document | None: ...
-
-    async def query(self, request: Search | Lookup) -> list[Hit] | Document | None:
-        if self.error is not None:
-            raise self.error
-        if isinstance(request, Lookup):
-            item = self.documents.get(request.id)
-            return item if item is not None and item.source in request.sources else None
-        return [
+    async def browse(self, request: Browse) -> tuple[list[Hit], bool]:
+        self._check_error()
+        hits = [
             Hit(**item.receipt().model_dump(), summary=item.summary or "trace excerpt")
-            for item in self.documents.values()
-            if item.source in request.sources
-            and request.text in (item.content + (item.summary or ""))
-        ][: request.limit]
+            for item in reversed(self.documents.values())
+            if item.source in request.filters.sources
+            and (
+                request.text is None
+                or request.text in item.content + (item.summary or "")
+            )
+        ]
+        start = request.page.offset
+        end = start + request.page.limit
+        return hits[start:end], len(hits) > end
+
+    async def get(self, id: int) -> Document | None:
+        self._check_error()
+        return self.documents.get(id)
+
+    async def update(self, id: int, patch: Patch) -> Document | None:
+        if (document := await self.get(id)) is None:
+            return None
+        if document.source == "trace":
+            raise MemoryTraceReadOnly
+        changes = {
+            key: value for key, value in vars(patch).items() if value is not None
+        }
+        edited = replace(document, updated_at="2026-06-01T10:21:00Z", **changes)
+        self.documents[id] = edited
+        return edited
+
+    async def delete(self, id: int) -> bool:
+        if (document := await self.get(id)) is None:
+            return False
+        if document.source == "trace":
+            raise MemoryTraceReadOnly
+        del self.documents[id]
+        return True
+
+    async def trace_state(self) -> TraceState:
+        return TraceState(
+            any(doc.source == "trace" for doc in self.documents.values()), False
+        )
+
+    async def index_trace(self, segment: TraceSegment):
+        raise AssertionError("unexpected index_trace")
 
 
 def test_memory_tool_schema() -> None:
-    save = tool_registry.require("MemorySave").to_openai()["function"]["parameters"]
-    assert save["required"] == ["summary", "content"]
-    assert set(save["properties"]) == {"summary", "content"}
+    write = tool_registry.require("MemoryWrite").to_openai()["function"]["parameters"]
+    assert write["required"] == ["action"]
+    assert set(write["properties"]) == {"action", "id", "summary", "content"}
+    assert write["properties"]["action"]["enum"] == ["create", "update", "delete"]
+    assert write["properties"]["id"]["type"] == "integer"
+    assert all("default" not in prop for prop in write["properties"].values())
     query = tool_registry.require("MemoryQuery").to_openai()["function"]["parameters"]
     assert query["required"] == []
-    assert {name: prop["default"] for name, prop in query["properties"].items()} == {
-        "text": "",
-        "id": "",
-        "limit": 5,
+    props = query["properties"]
+    assert set(props) == {
+        "text",
+        "id",
+        "sources",
+        "session_id",
+        "workspace",
+        "model_name",
+        "message_uuid",
+        "since",
+        "until",
+        "limit",
+        "offset",
     }
+    assert props["id"]["type"] == "integer"
+    assert props["sources"]["items"]["enum"] == list(SOURCES)
+    assert {
+        name: prop["default"] for name, prop in props.items() if "default" in prop
+    } == {
+        "limit": DEFAULT_LIMIT,
+        "offset": DEFAULT_OFFSET,
+    }
+    assert "MemorySave" not in {tool.name for tool in tool_registry.tools}
 
 
 @pytest.mark.asyncio
@@ -94,7 +160,7 @@ async def test_parallel_tool_origin_and_file_history(
     for name in ("WING_SESSION_ID", "WING_MODEL_NAME", "WING_WORKSPACE"):
         monkeypatch.setenv(name, "stale")
 
-    _isolate_config.agents[0].tools = ["Bash", "MemorySave", "Read"]
+    _isolate_config.agents[0].tools = ["Bash", "MemoryWrite", "Read"]
     (workspace / "version.txt").write_text("original contents")
     (current / "version.txt").write_text("other contents")
     store = FileSessionStore(tmp_path / "sessions")
@@ -110,7 +176,7 @@ async def test_parallel_tool_origin_and_file_history(
     agent = writer.agent
     provider = agent.model_provider
     assert isinstance(provider, OpenAICompatProvider)
-    assert {tool.name for tool in agent.tools} == {"MemorySave", "Bash", "Read"}
+    assert {tool.name for tool in agent.tools} == {"MemoryWrite", "Bash", "Read"}
     assert {tool.name for tool in reader.agent.tools} == {"MemoryQuery", "Bash"}
 
     body = "Steps\n    keep this indentation\n"
@@ -124,8 +190,12 @@ async def test_parallel_tool_origin_and_file_history(
                 content_blocks=[
                     ToolUseBlock(
                         id="a",
-                        name="MemorySave",
-                        input={"summary": "Archive rule", "content": body},
+                        name="MemoryWrite",
+                        input={
+                            "action": "create",
+                            "summary": "Archive rule",
+                            "content": body,
+                        },
                     ),
                     ToolUseBlock(id="b", name="Bash", input={"command": shell}),
                     ToolUseBlock(id="c", name="Read", input={"path": "version.txt"}),
@@ -193,7 +263,7 @@ async def test_parallel_tool_origin_and_file_history(
     assert "model_name" not in user
     assert calling["role"] == "assistant" and calling["model_name"] == original_model
     assert calling["workspace"] == str(workspace) and "usage" not in calling
-    assert saved_row["content"].startswith(f"Saved {saved.id} · explicit")
+    assert saved_row["content"] == f"Created {saved.id}"
     assert all(
         row["tool_success"] and "workspace" not in row and "model_name" not in row
         for row in (saved_row, bash_row, read_row)
@@ -221,7 +291,7 @@ async def test_parallel_tool_origin_and_file_history(
 
     calls = [
         ToolCall(id="search", name="MemoryQuery", arguments={"text": "indentation"}),
-        ToolCall(id="open", name="MemoryQuery", arguments={"id": saved.id, "limit": 2}),
+        ToolCall(id="open", name="MemoryQuery", arguments={"id": saved.id}),
         ToolCall(
             id="env",
             name="Bash",
@@ -241,14 +311,22 @@ async def test_parallel_tool_origin_and_file_history(
         env.content is not None
         and f"{reader.session_id}:{reader.agent.model}:unset" in env.content
     )
-    assert search.content is not None and detail.content is not None
-    assert search.content.startswith("Warning · 轨迹索引尚未追平\n1 result")
-    assert f'MemoryQuery(id="{saved.id}")' in search.content
-    assert writer.session_id in search.content and "Archive rule" in search.content
-    assert body not in search.content
+    assert (
+        search.content is not None
+        and detail.content is not None
+        and saved.ts is not None
+    )
+    assert search.content.splitlines() == [
+        "Warning · 轨迹索引尚未追平 · 1 条",
+        f"[{saved.id}] explicit {saved.ts[:10]}  Archive rule",
+    ]
     assert detail.content.endswith(body)
-    for output in (search.content, detail.content):
-        assert original_model not in output and str(workspace) not in output
+    for metadata in (
+        f"session_id={writer.session_id}",
+        f"model_name={original_model}",
+        f"workspace={workspace}",
+    ):
+        assert metadata in detail.content
 
 
 @pytest.mark.asyncio
@@ -256,7 +334,7 @@ async def test_memory_tool_errors_are_visible(tmp_path: Path):
     kernel = _Kernel()
     store = FileSessionStore(tmp_path / "sessions")
     manager = SessionManager({"file": store}, memory=MemoryService(kernel))
-    tools = AgentOverride(tools=["MemoryQuery", "MemorySave"])
+    tools = AgentOverride(tools=["MemoryQuery", "MemoryWrite"])
     agent = manager.create_session(agent_override=tools).agent
 
     async def run(name, **arguments) -> Message:
@@ -266,47 +344,75 @@ async def test_memory_tool_errors_are_visible(tmp_path: Path):
         return result
 
     try:
-        empty = await run("MemoryQuery", text="nothing here")
-        assert empty.tool_success and "No results" in (empty.content or "")
+        empty = await run("MemoryQuery")
+        assert empty.tool_success and empty.content == "0 条"
         for arguments, expected in [
-            ({}, "Supply either text or id"),
-            ({"text": "what", "id": "m_example"}, "Supply either text or id"),
+            ({"id": 1, "limit": DEFAULT_LIMIT}, "without any other arguments"),
+            ({"id": 1, "workspace": None}, "without any other arguments"),
             ({"text": " "}, "nonblank UTF-8"),
-            ({"text": "what", "id": None}, "Use a string"),
-            ({"text": "what", "limit": True}, "integer from 1 to 10"),
-            ({"id": "m_missing"}, "Memory not found"),
+            ({"text": None}, "Omit text"),
+            ({"id": None}, "positive integer"),
+            ({"limit": True}, "integer from 1 to 100"),
+            ({"limit": 101}, "integer from 1 to 100"),
+            ({"id": 999}, "Memory not found"),
         ]:
             result = await run("MemoryQuery", **arguments)
             assert result.tool_success is False and expected in (result.content or "")
-        result = await run("MemorySave", summary="x" * 241, content="body")
-        assert result.tool_success is False and "240 characters" in (
-            result.content or ""
-        )
+        for arguments, expected in [
+            ({}, 'Use action="create"'),
+            ({"action": "create", "content": "body"}, 'MemoryWrite(action="create"'),
+            (
+                {"action": "create", "summary": "x" * 241, "content": "body"},
+                "240 characters",
+            ),
+            ({"action": "update", "id": 1}, "Supply summary or content"),
+            ({"action": "update", "id": 1, "content": None}, "nonblank UTF-8"),
+            (
+                {"action": "delete", "id": 1, "content": None},
+                'MemoryWrite(action="delete"',
+            ),
+        ]:
+            result = await run("MemoryWrite", **arguments)
+            assert result.tool_success is False and expected in (result.content or "")
         assert not kernel.documents
-        kernel.error = MemoryUnavailable("internal detail")
-        result = await run("MemoryQuery", text="archive")
-        assert (
-            result.tool_success is False
-            and result.content == "Memory storage is unavailable."
-        )
-        kernel.error = MemoryBusy("internal detail")
-        result = await run("MemoryQuery", text="archive")
-        assert result.tool_success is False
-        assert result.content == "Memory storage is busy. Retry shortly."
-        result = await run("MemorySave", summary="summary", content="body")
-        assert result.tool_success is False
-        assert (
-            result.content
-            == "Memory storage is busy. This save did not commit. Retry shortly."
-        )
-        kernel.error = TimeoutError("internal detail")
-        result = await run("MemoryQuery", text="archive")
-        assert (
-            result.tool_success is False and result.content == "Memory query timed out."
-        )
-        result = await run("MemorySave", summary="summary", content="body")
-        assert result.tool_success is False
-        assert "Search keywords before retrying." in (result.content or "")[:49]
+
+        for error, read_hint, write_hint in [
+            (
+                MemoryUnavailable,
+                "Memory storage is unavailable.",
+                "Memory storage is unavailable.",
+            ),
+            (
+                MemorySchemaError,
+                "move the old database and its sidecars",
+                "move the old database and its sidecars",
+            ),
+            (
+                MemoryBusy,
+                "Memory storage is busy. Retry shortly.",
+                "This write did not commit.",
+            ),
+            (
+                MemoryWriteUnconfirmed,
+                "Memory storage is unavailable.",
+                "Check by ID or search before retrying.",
+            ),
+            (
+                TimeoutError,
+                "Memory operation timed out.",
+                "Check by ID or search before retrying.",
+            ),
+        ]:
+            kernel.error = error("internal detail")
+            read = await run("MemoryQuery", text="archive")
+            write = await run(
+                "MemoryWrite", action="create", summary="note", content="body"
+            )
+            assert read.tool_success is False and write.tool_success is False
+            assert read_hint in (read.content or "") and write_hint in (
+                write.content or ""
+            )
+            assert "internal detail" not in (read.content or "") + (write.content or "")
     finally:
         await agent.shutdown()
 
@@ -374,14 +480,14 @@ async def test_interrupted_generation_keeps_its_original_attribution(
 
 
 @pytest.mark.asyncio
-async def test_invalid_utf8_call_keeps_valid_save_and_both_results(
+async def test_invalid_utf8_call_keeps_valid_create_and_both_results(
     tmp_path, monkeypatch
 ):
     kernel = _Kernel()
     store = FileSessionStore(tmp_path / "sessions")
     session = SessionManager(
         {"file": store}, memory=MemoryService(kernel)
-    ).create_session(agent_override=AgentOverride(tools=["MemorySave"]))
+    ).create_session(agent_override=AgentOverride(tools=["MemoryWrite"]))
     agent = session.agent
     provider = agent.model_provider
     assert isinstance(provider, OpenAICompatProvider)
@@ -393,11 +499,14 @@ async def test_invalid_utf8_call_keeps_valid_save_and_both_results(
             {
                 "id": call_id,
                 "type": "function",
-                "function": {"name": "MemorySave", "arguments": args},
+                "function": {"name": "MemoryWrite", "arguments": args},
             }
             for call_id, args in (
-                ("invalid", r'{"summary":"\ud800","content":"body"}'),
-                ("valid", '{"summary":"valid note","content":"body"}'),
+                ("invalid", r'{"action":"create","summary":"\ud800","content":"body"}'),
+                (
+                    "valid",
+                    '{"action":"create","summary":"valid note","content":"body"}',
+                ),
             )
         ]
         first = len(requests) == 1
@@ -440,7 +549,7 @@ async def test_invalid_utf8_call_keeps_valid_save_and_both_results(
         ("valid", True),
     ]
     assert "valid UTF-8" in results[0]["content"]
-    assert document.id in results[1]["content"]
+    assert results[1]["content"] == f"Created {document.id}"
     echoed = [m for m in requests[1]["messages"] if m["role"] == "tool"]
     assert len(echoed) == len(results)
     for sent, saved in zip(echoed, results, strict=True):
@@ -452,28 +561,29 @@ async def test_invalid_utf8_call_keeps_valid_save_and_both_results(
 
 
 @pytest.mark.asyncio
-async def test_cancelling_after_commit_reports_uncertain_save(tmp_path):
+async def test_cancelling_after_commit_reports_uncertain_create(tmp_path):
     committed = asyncio.Event()
     await_receipt = asyncio.Event()
 
     class DelayedReceiptKernel(_Kernel):
-        async def save(self, document: Document) -> None:
-            await super().save(document)
+        async def create(self, note: ExplicitNote | DreamNote) -> Document:
+            document = await super().create(note)
             committed.set()
             await await_receipt.wait()
+            return document
 
     store = FileSessionStore(tmp_path / "sessions")
     memory = MemoryService(DelayedReceiptKernel())
     manager = SessionManager({"file": store}, memory=memory)
     agent = manager.create_session(
-        agent_override=AgentOverride(tools=["MemorySave"])
+        agent_override=AgentOverride(tools=["MemoryWrite"])
     ).agent
     events = []
     event_bus.subscribe(events.append)
     call = ToolCall(
         id="save",
-        name="MemorySave",
-        arguments={"summary": "Archive rule", "content": "body"},
+        name="MemoryWrite",
+        arguments={"action": "create", "summary": "Archive rule", "content": "body"},
     )
     batch = asyncio.create_task(agent._executor.execute([call], agent.model))
     try:
@@ -489,11 +599,13 @@ async def test_cancelling_after_commit_reports_uncertain_save(tmp_path):
 
     (result,) = interruption.value.results
     assert result.tool_success is False and result.content is not None
-    assert "Search keywords before retrying." in result.content[:49]
+    assert result.content.startswith(
+        "The memory write may have committed. Check by ID or search before retrying."
+    )
     assert result.content.endswith("Tool call interrupted by user.")
     (event,) = [event for event in events if isinstance(event, ToolCallResultEvent)]
     assert event.duration_ms is not None and event.tool_result == result.content
     (settled,) = [event for event in events if isinstance(event, ToolResultTurnEvent)]
     assert settled.content == result.content
     assert wire_dump(settled)["interrupted"] is True
-    assert len((await memory.query(text="Archive rule")).items) == 1
+    assert len((await memory.browse(text="Archive rule")).items) == 1

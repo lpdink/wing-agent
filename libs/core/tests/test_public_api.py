@@ -42,7 +42,7 @@ assert names == [
     "Glob",
     "Grep",
     "MemoryQuery",
-    "MemorySave",
+    "MemoryWrite",
     "Read",
     "ReadImage",
     "TodoWrite",
@@ -84,7 +84,7 @@ with tempfile.TemporaryDirectory(prefix="wing-runtime-probe-") as tmp:
         "  - name: default\\n"
         "    model: probe-model\\n"
         "    tools: [Bash, Read, ReadImage, Write, Edit, Glob, Grep,"
-        " AskUserQuestion, TodoWrite, MemoryQuery, MemorySave]\\n",
+        " AskUserQuestion, TodoWrite, MemoryQuery, MemoryWrite]\\n",
         encoding="utf-8",
     )
     load_config()
@@ -102,7 +102,7 @@ with tempfile.TemporaryDirectory(prefix="wing-runtime-probe-") as tmp:
 
     tools = runtime.template_manager.default.resolved_tools
     names = {tool.name for tool in tools}
-    assert len(names) == 11 and {"MemoryQuery", "MemorySave"} <= names, names
+    assert len(names) == 11 and {"MemoryQuery", "MemoryWrite"} <= names, names
     assert event_bus.subscriber_count == 4, event_bus.subscriber_count
 
 print("ok")

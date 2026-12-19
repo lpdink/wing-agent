@@ -1,5 +1,6 @@
 """Memory HTTP registration, public response shapes, and gateway lifecycle."""
 
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -9,31 +10,46 @@ from fastapi.testclient import TestClient
 from wing.config import ApiKeyEntry, AuthConfig, Config, get_config, get_config_path
 from wing.gateway.server import GatewayServer
 from wing.memory.types import (
+    Browse,
     Document,
+    Filters,
     Hit,
-    Lookup,
     MemoryBusy,
+    MemorySchemaError,
+    MemoryTraceReadOnly,
     MemoryUnavailable,
-    Search,
-    Source,
+    MemoryWriteUnconfirmed,
+    PageWindow,
+    Patch,
+    TraceState,
+    timestamp_us,
 )
 
 pytestmark = pytest.mark.usefixtures("cleanup_event_bus")
 
-SAVE = "/api/memory/save"
-QUERY = "/api/memory/query"
-STAMP = "2026-06-01T10:20:00"
+MEMORY = "/api/memory"
+LIST = f"{MEMORY}/list"
+SEARCH = f"{MEMORY}/search"
+STAMP = "2026-06-01T10:20:00Z"
 NOTE = {"summary": "Use the example config", "content": "  exact body\n"}
-SOURCES: frozenset[Source] = frozenset({"explicit", "dream"})
+ORIGIN = {"session_id": "s17", "model_name": "private-model", "workspace": "/private"}
 
 
 @pytest.fixture
 def kernel_factory(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Mock:
     monkeypatch.setenv("WING_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("WING_SESSIONS_PATH", str(tmp_path / "sessions"))
+
+    async def create(note):
+        return Document(id=1, source=note.source, **vars(note))
+
     kernel = Mock(
-        save=AsyncMock(return_value=None),
-        query=AsyncMock(return_value=[]),
+        create=AsyncMock(side_effect=create),
+        browse=AsyncMock(return_value=([], False)),
+        get=AsyncMock(return_value=None),
+        update=AsyncMock(return_value=None),
+        delete=AsyncMock(return_value=False),
+        trace_state=AsyncMock(return_value=TraceState(False, False)),
         close=AsyncMock(),
     )
     factory = Mock(return_value=kernel)
@@ -48,119 +64,208 @@ def kernel(kernel_factory: Mock) -> Mock:
 
 @pytest.fixture
 def client(kernel: Mock) -> TestClient:
-    return TestClient(GatewayServer()._app)
+    return TestClient(GatewayServer()._app, follow_redirects=False)
 
 
 @pytest.mark.parametrize("attributed", [False, True])
-def test_save_uses_public_receipt(client: TestClient, kernel: Mock, attributed: bool):
-    origin = {
-        "session_id": "s17",
-        "model_name": "private-model",
-        "workspace": "/private",
-    }
-    body = {**NOTE, "origin": origin} if attributed else NOTE
-    response = client.post(SAVE, json=body)
-    assert response.status_code == 200
-    kernel.save.assert_awaited_once()
-    doc = kernel.save.call_args.args[0]
+def test_create_uses_public_receipt(client: TestClient, kernel: Mock, attributed: bool):
+    body = {**NOTE, "origin": ORIGIN} if attributed else NOTE
+    response = client.post(MEMORY, json=body)
+    assert response.status_code == 201
+    kernel.create.assert_awaited_once()
+    doc = kernel.create.call_args.args[0]
     assert (doc.summary, doc.content) == (NOTE["summary"], NOTE["content"])
-    assert doc.model_name == (origin["model_name"] if attributed else None)
-    assert doc.workspace == (origin["workspace"] if attributed else None)
-    expected = {"id": doc.id, "source": "explicit", "ts": doc.ts}
-    if attributed:
-        expected["session_id"] = origin["session_id"]
-    assert response.json() == expected
-
-
-def test_query_projects_summary_then_detail(client: TestClient, kernel: Mock):
-    kernel.query.return_value = [
-        Hit(id="m_1", source="explicit", ts=STAMP, summary=NOTE["summary"])
-    ]
-    response = client.post(QUERY, json={"text": "config"})
-    assert response.status_code == 200
-    kernel.query.assert_awaited_once_with(Search("config", 5, SOURCES))
-    hit = {"id": "m_1", "source": "explicit", "ts": STAMP, "summary": NOTE["summary"]}
-    assert response.json() == {"items": [hit]}
-
-    kernel.query.return_value = Document(
-        id="m_1",
-        source="explicit",
-        ts=STAMP,
-        summary=NOTE["summary"],
-        content=NOTE["content"],
-        session_id="s17",
-        model_name="private-model",
-        workspace="/private",
-    )
-    response = client.post(QUERY, json={"id": "m_1"})
-    assert response.status_code == 200
-    assert kernel.query.await_args.args == (Lookup("m_1", SOURCES),)
-    assert response.json() == {
-        "items": [{**hit, "session_id": "s17", "content": NOTE["content"]}]
-    }
-
-
-def test_query_missing_and_invisible_return_same_error(
-    client: TestClient, kernel: Mock
-):
-    hidden = Document(id="m_1", source="trace", content="private trace")
-    for result in (None, hidden):
-        kernel.query.return_value = result
-        response = client.post(QUERY, json={"id": "m_1"})
-        assert response.status_code == 404
-        assert response.json() == {"error": "not_found", "detail": "Memory not found."}
+    expected = {"id": 1, "source": "explicit", "ts": doc.ts}
+    assert response.json() == (expected | ORIGIN if attributed else expected)
 
 
 @pytest.mark.parametrize(
-    ("path", "body", "status", "error"),
+    ("path", "selector"), [(LIST, {}), (SEARCH, {"text": "config"})]
+)
+def test_browse_forwards_filters_and_projects_page(
+    client: TestClient, kernel: Mock, path, selector
+):
+    fields = {**ORIGIN, "message_uuid": "m17"}
+    kernel.browse.return_value = (
+        [Hit(id=1, source="dream", ts=STAMP, summary=NOTE["summary"], **fields)],
+        True,
+    )
+    body = {
+        **selector,
+        **fields,
+        "sources": ["dream", "explicit"],
+        "since": "2026-06-01T00:00:00+01:00",
+        "until": "2026-06-01T20:00:00Z",
+        "limit": 1,
+        "offset": 9,
+    }
+    response = client.post(path, json=body)
+    assert response.status_code == 200
+    kernel.browse.assert_awaited_once_with(
+        Browse(
+            text=selector.get("text"),
+            filters=Filters(
+                sources=frozenset({"dream", "explicit"}),
+                **fields,
+                since_us=timestamp_us(body["since"]),
+                until_us=timestamp_us(body["until"]),
+            ),
+            page=PageWindow(limit=1, offset=9),
+        )
+    )
+    assert response.json() == {
+        "items": [
+            {
+                "id": 1,
+                "source": "dream",
+                "ts": STAMP,
+                "summary": NOTE["summary"],
+                **fields,
+            }
+        ],
+        "next_offset": 10,
+    }
+
+
+def test_detail_update_and_delete_use_independent_responses(
+    client: TestClient, kernel: Mock
+):
+    document = Document(
+        id=1,
+        source="dream",
+        ts=STAMP,
+        message_uuid="m17",
+        summary=NOTE["summary"],
+        content=NOTE["content"],
+        session_id=ORIGIN["session_id"],
+        model_name=ORIGIN["model_name"],
+        workspace=ORIGIN["workspace"],
+    )
+    kernel.get.return_value = document
+    new_content = "corrected body"
+    edited = replace(document, content=new_content, updated_at="2026-06-01T11:20:00Z")
+    kernel.update.return_value = edited
+    kernel.delete.return_value = True
+    path = f"{MEMORY}/1"
+    detail = client.get(path)
+    assert detail.status_code == 200
+    assert detail.json() == {**document.receipt().model_dump(exclude_none=True), **NOTE}
+    kernel.get.assert_awaited_once_with(1)
+    update = client.patch(path, json={"content": new_content})
+    assert update.status_code == 200
+    assert update.json() == edited.receipt().model_dump(exclude_none=True)
+    kernel.update.assert_awaited_once_with(1, Patch(content=new_content))
+    delete = client.delete(path)
+    assert delete.status_code == 200
+    assert delete.json() == {"id": 1}
+    kernel.delete.assert_awaited_once_with(1)
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body", "status", "error"),
     [
-        (SAVE, {**NOTE, "source": "trace"}, 422, "validation_error"),
-        (SAVE, {**NOTE, "summary": " "}, 400, "bad_request"),
-        (QUERY, {"text": None}, 422, "validation_error"),
-        (QUERY, {"text": "config", "limit": "5"}, 422, "validation_error"),
-        (QUERY, {"text": "config", "id": "m_1"}, 400, "bad_request"),
-        (QUERY, {"text": "config", "limit": 0}, 400, "bad_request"),
+        ("POST", MEMORY, {**NOTE, "source": "trace"}, 422, "validation_error"),
+        ("POST", MEMORY, {**NOTE, "summary": " "}, 400, "bad_request"),
+        ("POST", SEARCH, {}, 422, "validation_error"),
+        ("POST", SEARCH, {"text": None}, 422, "validation_error"),
+        ("POST", SEARCH, {"text": " "}, 400, "bad_request"),
+        ("POST", LIST, {"limit": "5"}, 422, "validation_error"),
+        ("POST", LIST, {"limit": True}, 422, "validation_error"),
+        ("POST", LIST, {"limit": 0}, 400, "bad_request"),
+        ("POST", LIST, {"limit": 101}, 400, "bad_request"),
+        ("POST", LIST, {"offset": -1}, 400, "bad_request"),
+        ("POST", LIST, {"sources": []}, 400, "bad_request"),
+        ("POST", LIST, {"since": STAMP, "until": STAMP}, 400, "bad_request"),
+        ("GET", f"{MEMORY}/0", None, 400, "bad_request"),
+        ("GET", f"{MEMORY}/-1", None, 400, "bad_request"),
+        ("GET", f"{MEMORY}/9223372036854775808", None, 400, "bad_request"),
+        ("GET", f"{MEMORY}/m_old", None, 422, "validation_error"),
+        ("GET", f"{MEMORY}/1.0", None, 422, "validation_error"),
+        ("PATCH", f"{MEMORY}/1", {}, 400, "bad_request"),
+        ("PATCH", f"{MEMORY}/1", {"content": None}, 422, "validation_error"),
+        ("PATCH", f"{MEMORY}/1", {"origin": ORIGIN}, 422, "validation_error"),
     ],
 )
-def test_bad_input(client: TestClient, kernel: Mock, path, body, status, error):
-    response = client.post(path, json=body)
+def test_bad_input(client: TestClient, kernel: Mock, method, path, body, status, error):
+    response = client.request(
+        method, path, **({"json": body} if body is not None else {})
+    )
     assert response.status_code == status
     assert response.json()["error"] == error
     assert response.json()["detail"]
-    kernel.save.assert_not_awaited()
-    kernel.query.assert_not_awaited()
+    kernel.create.assert_not_awaited()
+    kernel.browse.assert_not_awaited()
+    kernel.get.assert_not_awaited()
+    kernel.update.assert_not_awaited()
 
 
-@pytest.mark.parametrize(("path", "body"), [(SAVE, NOTE), (QUERY, {"text": "config"})])
+@pytest.mark.parametrize(
+    ("method", "body"), [("GET", None), ("PATCH", {"summary": "new"}), ("DELETE", None)]
+)
+def test_missing_id_returns_404(client: TestClient, method, body):
+    response = client.request(method, f"{MEMORY}/1", **({"json": body} if body else {}))
+    assert response.status_code == 404
+    assert response.json() == {"error": "not_found", "detail": "Memory not found."}
+
+
+@pytest.mark.parametrize(
+    ("method", "body", "operation"),
+    [("PATCH", {"summary": "new"}, "update"), ("DELETE", None, "delete")],
+)
+def test_trace_cannot_be_mutated(
+    client: TestClient, kernel: Mock, method, body, operation
+):
+    getattr(kernel, operation).side_effect = MemoryTraceReadOnly("private detail")
+    response = client.request(method, f"{MEMORY}/1", **({"json": body} if body else {}))
+    assert response.status_code == 409
+    assert response.json()["error"] == "memory_trace_read_only"
+    assert "Create a note" in response.json()["detail"]
+    assert "private" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "operation"),
+    [(MEMORY, NOTE, "create"), (SEARCH, {"text": "config"}, "browse")],
+)
 @pytest.mark.parametrize(
     ("failure", "status", "error"),
     [
         (MemoryBusy, 503, "memory_busy"),
         (MemoryUnavailable, 503, "service_unavailable"),
+        (MemorySchemaError, 503, "service_unavailable"),
+        (MemoryWriteUnconfirmed, 503, "service_unavailable"),
         (TimeoutError, 504, "gateway_timeout"),
     ],
 )
 def test_storage_failure(
-    client: TestClient, kernel: Mock, path, body, failure, status, error
+    client: TestClient, kernel: Mock, path, body, operation, failure, status, error
 ):
-    operation = kernel.save if path == SAVE else kernel.query
-    operation.side_effect = failure("private path and document")
+    method = getattr(kernel, operation)
+    method.side_effect = failure("private path and document")
     response = client.post(path, json=body)
     assert response.status_code == status
     assert response.json()["error"] == error
     assert "private" not in response.text
+    detail = response.json()["detail"]
+    if failure is MemorySchemaError:
+        assert (
+            "Stop the gateway, back up the entire memory database directory" in detail
+        )
+        assert "move the old database and its sidecars" in detail
     if failure is MemoryBusy:
-        detail = "Memory storage is busy."
-        if path == SAVE:
-            detail += " This save did not commit."
-        assert response.json()["detail"] == f"{detail} Retry shortly."
-    if path == SAVE and status == 504:
-        assert "Search by keyword before retrying" in response.json()["detail"]
-    operation.assert_awaited_once()
+        assert ("This write did not commit." in detail) == (path == MEMORY)
+    if failure in (MemoryWriteUnconfirmed, TimeoutError):
+        assert ("Check by ID or search before retrying." in detail) == (path == MEMORY)
+    method.assert_awaited_once()
 
 
-@pytest.mark.parametrize(("path", "body"), [(SAVE, NOTE), (QUERY, {"text": "config"})])
-def test_auth_requires_admin_header(kernel: Mock, _isolate_config: Config, path, body):
+@pytest.mark.parametrize(
+    ("path", "body", "ok"),
+    [(MEMORY, NOTE, 201), (LIST, {}, 200), (SEARCH, {"text": "config"}, 200)],
+)
+def test_auth_requires_admin_header(
+    kernel: Mock, _isolate_config: Config, path, body, ok
+):
     _isolate_config.gateway.auth = AuthConfig(
         enabled=True,
         keys=[ApiKeyEntry(key="admin"), ApiKeyEntry(key="tool", role="tool_runtime")],
@@ -174,21 +279,20 @@ def test_auth_requires_admin_header(kernel: Mock, _isolate_config: Config, path,
         response = client.post(path, json=body, headers=headers, params=params)
         assert response.status_code == status
         assert response.json()["error"] == error
-    kernel.save.assert_not_awaited()
-    kernel.query.assert_not_awaited()
+    kernel.create.assert_not_awaited()
+    kernel.browse.assert_not_awaited()
     assert (
-        client.post(path, json=body, headers={"X-API-Key": "admin"}).status_code == 200
+        client.post(path, json=body, headers={"X-API-Key": "admin"}).status_code == ok
     )
 
 
-def test_query_surfaces_index_warning(kernel: Mock, _isolate_config: Config):
+def test_list_surfaces_index_warning(kernel: Mock, _isolate_config: Config):
     _isolate_config.memory.index_history = True
     client = TestClient(GatewayServer()._app)
-    response = client.post(QUERY, json={"text": "config"})
+    response = client.post(LIST, json={})
     assert response.status_code == 200
     assert response.json() == {"items": [], "warnings": ["轨迹索引尚未追平"]}
-    sources: frozenset[Source] = frozenset({"explicit", "dream", "trace"})
-    kernel.query.assert_awaited_once_with(Search("config", 5, sources))
+    kernel.browse.assert_awaited_once_with(Browse())
 
 
 def test_setup_mode_does_not_open_memory(kernel_factory: Mock):
@@ -198,7 +302,7 @@ def test_setup_mode_does_not_open_memory(kernel_factory: Mock):
     server = GatewayServer()
     assert server.in_setup_mode
     with TestClient(server._app, client=("127.0.0.1", 12345)) as client:
-        for path, body in ((SAVE, NOTE), (QUERY, {"text": "config"})):
+        for path, body in ((MEMORY, NOTE), (SEARCH, {"text": "config"})):
             response = client.post(path, json=body)
             assert response.status_code == 503
             assert response.json()["error"] == "setup_mode"
@@ -252,10 +356,10 @@ def test_runtime_uses_startup_config_and_closes_memory(
         assert get_config().memory.index_history is True
         assert runtime.trace is None
         assert "memory-trace" not in server._background.jobs
-        response = client.post(QUERY, json={"text": "config"})
+        response = client.post(SEARCH, json={"text": "config"})
         assert response.status_code == 200
         assert response.json() == {"items": []}
-        kernel.query.assert_awaited_once_with(Search("config", 5, SOURCES))
+        kernel.browse.assert_awaited_once_with(Browse(text="config"))
         kernel.close.assert_not_awaited()
 
     kernel.close.assert_awaited_once()
