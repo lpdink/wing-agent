@@ -40,23 +40,10 @@ fn git_path(arg: &str) -> Option<PathBuf> {
 /// 这类拼接路径在那里不存在。路径先规范化，`--git-dir` 的相对拼法与
 /// `--git-common-dir` 的绝对拼法指向同一个目录时只挂一次。
 fn watch_git_state() {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    for arg in ["--absolute-git-dir", "--git-common-dir"] {
-        if let Some(dir) = git_path(arg).map(|dir| dir.canonicalize().unwrap_or(dir))
-            && !dirs.contains(&dir)
-        {
-            dirs.push(dir);
-        }
-    }
-    // HEAD 是「当前在哪个提交」的唯一来源；refs / packed-refs（后者在 common dir，
-    // worktree 自己的 git dir 只放 stash 一类的 per-worktree ref）跟着分支更新走。
-    for dir in &dirs {
-        for name in ["HEAD", "refs", "packed-refs"] {
-            let path = dir.join(name);
-            if path.exists() {
-                println!("cargo:rerun-if-changed={}", path.display());
-            }
-        }
+    let git_dir = git_path("--absolute-git-dir").map(|dir| dir.canonicalize().unwrap_or(dir));
+    let common_dir = git_path("--git-common-dir").map(|dir| dir.canonicalize().unwrap_or(dir));
+    for path in build_meta::git_watch_paths(git_dir.as_deref(), common_dir.as_deref()) {
+        println!("cargo:rerun-if-changed={}", path.display());
     }
 }
 
