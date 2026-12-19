@@ -134,6 +134,10 @@ selected gateway. When a remote gateway uses its own key, set
 | `AskUserQuestion` | Ask the user a question |
 | `TodoWrite` | Track task progress |
 
+Memory tools are opt-in. Add `MemoryQuery` to an agent's `tools` list to find
+preferences, project knowledge, and past operations across sessions. Add `MemorySave`
+to let the agent save durable notes.
+
 Custom tools: register them through the tool registry (`libs/core/wing/tool_registry.py`), or host them remotely with the SDK (`libs/wing-sdk`).
 
 A terminal UI that renders what the model actually produces, not a log of it: streaming

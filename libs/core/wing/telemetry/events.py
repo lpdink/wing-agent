@@ -56,6 +56,8 @@ _BUILTIN_TOOLS = frozenset(
         "ReadImage",
         "AskUserQuestion",
         "TodoWrite",
+        "MemorySave",
+        "MemoryQuery",
     }
 )
 _STOP_REASONS = frozenset(

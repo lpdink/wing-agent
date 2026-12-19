@@ -218,6 +218,37 @@ class TestCompact:
 
 
 class TestRewind:
+    @pytest.mark.parametrize(
+        ("role", "usage", "model_name", "expected_model"),
+        [
+            ("user", None, None, None),
+            ("assistant", None, "original-model", "original-model"),
+            ("assistant", LLMUsage(model="usage-model"), None, "usage-model"),
+            ("assistant", None, None, None),
+        ],
+    )
+    def test_rewind_preserves_memory_origin(
+        self, tmp_dir, role, usage, model_name, expected_model
+    ):
+        cm = _make_cm(tmp_dir)
+        parent = Message(
+            role=role,
+            content="input" if role == "user" else None,
+            content_blocks=[TextBlock(text="reply")] if role == "assistant" else None,
+            workspace="/original",
+            usage=usage,
+            model_name=model_name,
+        )
+        target = Message(role="user", content="draft")
+        cm.add_messages([parent, target])
+        assert target.uuid is not None
+        assert cm.rewind(target.uuid) == "draft"
+        copy = _read_history(tmp_dir / "test-session")[-1]
+        assert copy["workspace"] == "/original"
+        assert copy.get("model_name") == expected_model
+        assert "usage" not in copy
+        assert copy["usage_boundary_uuid"] == copy["uuid"]
+
     def test_rewind_appends_line_and_returns_draft(self, tmp_dir):
         """rewind 追加回退行到 JSONL，返回 craft content 作为 draft。"""
         cm = _make_cm(tmp_dir)

@@ -38,6 +38,8 @@ from .tool_executor import (
 )
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from wing.context import ContextManager
     from wing.event import PendingUserMessage
     from wing.provider.base import ModelProvider, RequestOptions, StreamAccumulator
@@ -117,6 +119,7 @@ class ReActLoop:
         current_options: Callable[[], "RequestOptions"],
         stream: bool = True,
         set_working: Callable[[bool], None] | None = None,
+        current_cwd: Callable[[], Path | None] = lambda: None,
     ) -> None:
         self._executor = tool_executor
         self._sink = sink
@@ -127,6 +130,7 @@ class ReActLoop:
         self._current_provider = current_provider
         self._current_tools = current_tools
         self._current_options = current_options
+        self._current_cwd = current_cwd
         self._stream = stream
         self._set_working = set_working
         # 运行时可变配置（由 WingAgent 在构造与 provider 切换时同步）
@@ -214,12 +218,14 @@ class ReActLoop:
             if modified is not None:
                 content = modified
             require_utf8(content, field="message content")
+            cwd = self._current_cwd()
             message = Message(
                 role="user",
                 content=content,
                 media=media or None,
                 origin_session_id=origin,
                 sender=sender,
+                workspace=str(cwd) if cwd is not None else None,
             )
             can_call = self._can_call_llm(next_turn_index)
             if steer and not can_call:
@@ -373,7 +379,9 @@ class ReActLoop:
 
         pending_tool_calls = assistant_msg.tool_calls or []
         try:
-            tc_results = await self._executor.execute(pending_tool_calls, model)
+            tc_results = await self._executor.execute(
+                pending_tool_calls, model, workspace=assistant_msg.workspace
+            )
             interrupted_exc: InterruptedToolResults | None = None
         except InterruptedToolResults as e:
             tc_results = e.results
@@ -542,6 +550,8 @@ class ReActLoop:
         usage_attempt: int | None = None
         # 缓存账本本次调用只记一次账（上游多帧报 usage 时按第一帧）。
         observed = False
+        cwd = self._current_cwd()
+        workspace = str(cwd) if cwd is not None else None
         # 本次调用从发起到 usage 帧的时长（会话用量账本的 llm_time_ms 来源）。
         started = time.monotonic()
         # accumulator 上提为 turn 级持有（self._current_acc）——未提交投影
@@ -577,7 +587,7 @@ class ReActLoop:
                         self._sink.llm_tool_call_delta(
                             tool_call_id=delta.id,
                             tool_name=delta.name,
-                            args_fragment=delta.args_fragment,
+                            args_fragment=utf8_safe(delta.args_fragment),
                             is_final=delta.is_final,
                         )
 
@@ -633,6 +643,8 @@ class ReActLoop:
                     content_blocks=partial_blocks,
                     usage=last_usage,
                     stop_reason="interrupted",
+                    model_name=model if not (last_usage and last_usage.model) else None,
+                    workspace=workspace,
                 )
                 # 已终结未执行的 tool_use → 合成打断结果补配对（先落链，
                 # 再广播关卡片事件——日志是事实源，广播是投影）。
@@ -674,4 +686,6 @@ class ReActLoop:
             content_blocks=content_blocks,
             usage=last_usage,
             stop_reason=stop_reason,
+            model_name=model if not (last_usage and last_usage.model) else None,
+            workspace=workspace,
         )

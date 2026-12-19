@@ -34,6 +34,7 @@ from wing.provider.base import (
     StreamAccumulator,
     configured_thinking,
     pending_views,
+    tool_args_utf8_error,
 )
 from wing.provider.transport import (
     STREAM_IDLE_TIMEOUT,
@@ -362,11 +363,24 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                 tool_id = block.get("id") or ""
                 tool_name = block.get("name") or ""
                 tool_input = block.get("input") or {}
+                args_error = tool_args_utf8_error(tool_input)
+                if args_error is not None:
+                    tool_input = {}
                 tool_calls.append(
-                    ToolCall(id=tool_id, name=tool_name, arguments=tool_input)
+                    ToolCall(
+                        id=tool_id,
+                        name=tool_name,
+                        arguments=tool_input,
+                        arguments_error=args_error,
+                    )
                 )
                 blocks.append(
-                    ToolUseBlock(id=tool_id, name=tool_name, input=tool_input)
+                    ToolUseBlock(
+                        id=tool_id,
+                        name=tool_name,
+                        input=tool_input,
+                        input_error=args_error,
+                    )
                 )
 
         # 零信息块剔除（与流式路径 / OpenAI 路径对齐）

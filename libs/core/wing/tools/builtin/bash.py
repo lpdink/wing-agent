@@ -17,7 +17,11 @@ import time
 from pathlib import Path
 
 from wing.agent import ToolContext
-from wing.agent.tool_context import measure_tool_execution
+from wing.agent.tool_context import (
+    measure_tool_execution,
+    tool_cwd,
+    tool_execution_origin,
+)
 from wing.common.logger import log, utf8_safe
 from wing.common.process import kill_process_group
 from wing.common.truncate import head_tail_marker_parts
@@ -42,7 +46,8 @@ async def execute_shell(
 ) -> str:
     """Execute a shell command.
 
-    Executed commands see env var `WING_SESSION_ID` = this session's id.
+    Executed commands see `WING_SESSION_ID` and, when available, the batch's
+    `WING_MODEL_NAME` and `WING_WORKSPACE`.
 
     Args:
         command: The command to execute.
@@ -349,7 +354,17 @@ async def _join(
 
 async def _execute_command(command: str, ctx: ToolContext, timeout: int) -> str:
     """Execute a shell command with interrupt hook for process cleanup."""
-    cwd = ctx.cwd
+    cwd = tool_cwd(ctx)
+    origin = tool_execution_origin()
+    env = {**os.environ, "WING_SESSION_ID": ctx.session_id}
+    for key, value in (
+        ("WING_MODEL_NAME", origin.model_name if origin else None),
+        ("WING_WORKSPACE", origin.workspace if origin else None),
+    ):
+        if value:
+            env[key] = value
+        else:
+            env.pop(key, None)
     # 收集边界在起进程之前就定好：配置读不出来时不该留下一个没人管的子进程。
     max_chars, keep_chars = _capture_limits()
 
@@ -361,10 +376,7 @@ async def _execute_command(command: str, ctx: ToolContext, timeout: int) -> str:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=str(cwd) if cwd else None,
-            # Explicit override (never rely on inheritance — the gateway process
-            # env may carry a stale value): every executed shell learns the id
-            # of the session that owns this tool call.
-            env={**os.environ, "WING_SESSION_ID": ctx.session_id},
+            env=env,
             start_new_session=True,
         )
 
