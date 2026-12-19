@@ -15,8 +15,7 @@ from wing.memory.types import CONTENT_LIMIT, TraceSegment
 from wing.schema import Message, ToolCall
 from wing.store.history import HistoryLine, HistoryTooLarge
 
-# Old names are still present in archived history.
-_MEMORY_TOOLS = frozenset({"MemoryQuery", "MemorySave", "MemoryWrite"})
+_MEMORY_TOOLS = frozenset({"MemoryQuery", "MemoryWrite"})
 _FILE_TOOLS = frozenset({"Read", "ReadImage", "Write", "Edit"})
 _MAX_TOOL_ROWS = 4096
 _MAX_TOOL_CHARS = 32 * 1024 * 1024
@@ -96,7 +95,7 @@ def _tool_title(name: str, success: Any) -> str:
 
 
 def _is_rewind(record: dict[str, Any]) -> bool:
-    # A standalone rewind row carries a self-referencing usage boundary.
+    # Rewind copies self-reference their usage boundary, unlike ordinary messages.
     uuid = record.get("uuid")
     return uuid is not None and record.get("usage_boundary_uuid") == uuid
 

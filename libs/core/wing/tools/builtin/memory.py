@@ -263,6 +263,8 @@ async def memory_write(
         WriteOptions,
         {key: value for key, value in values.items() if value is not MISSING},
     )
+    if action is MISSING:
+        raise ToolError('Use action="create", "update" or "delete".')
     memory = _memory(ctx)
     if action == "create":
         execution = tool_execution_origin()
@@ -275,7 +277,7 @@ async def memory_write(
         )
     set_tool_interruption_hint(_WRITE_UNCERTAIN)
     try:
-        receipt = await memory.write(action=cast(str, action), **options)
+        receipt = await memory.write(action=action, **options)
     except (
         MemoryTraceReadOnly,
         MemoryBusy,

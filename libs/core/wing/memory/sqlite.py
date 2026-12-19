@@ -211,6 +211,8 @@ def _write_transaction(conn: sqlite3.Connection) -> Generator[None]:
             raise MemoryWriteUnconfirmed(
                 "Memory commit could not be confirmed."
             ) from None
+        if rolled_back and isinstance(exc, sqlite3.Error) and _is_busy(exc):
+            raise MemoryBusy("Memory storage is busy.") from None
         if isinstance(exc, (sqlite3.Error, OSError, UnicodeError)):
             raise MemoryUnavailable("Memory storage is unavailable.") from None
         raise

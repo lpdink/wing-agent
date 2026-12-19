@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal, Unpack
 
 from wing.common.utils import is_utf8_encodable, is_valid_session_id
+from wing.memory.trace_cursor import TRACE_LAGGING_WARNING
 from wing.memory.types import (
     CONTENT_LIMIT,
     DEFAULT_LIMIT,
@@ -54,7 +55,6 @@ logger = logging.getLogger(__name__)
 _WRITE_TIMEOUT = 30
 _READ_TIMEOUT = 10
 _WRITE_OPERATIONS = frozenset({"create", "update", "delete", "index_trace"})
-_TRACE_LAGGING = "轨迹索引尚未追平"
 _TRACE_DISABLED = "轨迹采集已关闭，查询使用上次索引快照。"
 _TRACE_PAUSED = (
     "记忆库中部分轨迹来源已失效并暂停，恢复历史来源或重建轨迹索引后可重新查询。"
@@ -252,7 +252,7 @@ class MemoryService:
         self._kernel = kernel
         self._kernel_tasks: set[asyncio.Task[object]] = set()
         self._index_history = index_history
-        self._trace_warnings = (_TRACE_LAGGING,) if index_history else ()
+        self._trace_warnings = (TRACE_LAGGING_WARNING,) if index_history else ()
 
     @property
     def trace_warnings(self) -> list[str]:
@@ -498,7 +498,8 @@ class MemoryService:
 
     async def _warnings(self, deadline: float, *, has_trace: bool) -> list[str] | None:
         state = None
-        if asyncio.get_running_loop().time() < deadline:
+        diagnostic_attempted = asyncio.get_running_loop().time() < deadline
+        if diagnostic_attempted:
             try:
                 state = await self._call_kernel(
                     "trace_state", self._kernel.trace_state(), deadline=deadline
@@ -519,9 +520,9 @@ class MemoryService:
             and (state.has_trace or state.has_paused_sources)
         ):
             warnings[_TRACE_DISABLED] = None
-        if state is None:
+        if state is None and diagnostic_attempted:
             warnings[_TRACE_STATUS_UNAVAILABLE] = None
-        elif state.has_paused_sources:
+        elif state is not None and state.has_paused_sources:
             warnings[_TRACE_PAUSED] = None
         return list(warnings) or None
 

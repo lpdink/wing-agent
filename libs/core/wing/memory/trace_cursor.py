@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from typing import Protocol
 
-# Bump when trace_projection.py changes which segments or source metadata history produces.
+TRACE_LAGGING_WARNING = "轨迹索引尚未追平"
 TRACE_PROJECTION_VERSION = 1
 
 

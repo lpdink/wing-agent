@@ -10,7 +10,12 @@ from itertools import islice
 
 from wing.common.logger import log
 from wing.memory.service import MemoryService
-from wing.memory.trace_cursor import TraceCounts, TraceCursor, TraceCursors
+from wing.memory.trace_cursor import (
+    TRACE_LAGGING_WARNING,
+    TraceCounts,
+    TraceCursor,
+    TraceCursors,
+)
 from wing.memory.trace_projection import TraceProjection
 from wing.memory.types import MemoryConflict, MemoryUnavailable, TraceSegment
 from wing.store.base import UNREADABLE_HISTORY_ERRORS
@@ -29,8 +34,6 @@ _READ_BYTES = 512 * 1024
 _READ_LINES = 32
 _SAVE_LIMIT = 32
 _SAVE_BYTES = 256 * 1024
-_BACKFILL = "轨迹索引尚未追平"
-
 _coverage = registry.gauge(
     "wing_memory_trace_attribution_ratio",
     "Fraction of trace actions with recorded attribution",
@@ -502,7 +505,7 @@ class TraceIndexer:
             or self._active
             or len(self._tails) > damaged
         ):
-            warnings.append(_BACKFILL)
+            warnings.append(TRACE_LAGGING_WARNING)
         if damaged:
             warnings.append(
                 f"轨迹索引有 {damaged} 个归档的末条记录损坏，归档变更后会重试"

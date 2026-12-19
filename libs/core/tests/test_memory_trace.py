@@ -20,6 +20,7 @@ from wing.context import ContextManager
 from wing.memory import trace
 from wing.memory.service import MemoryService
 from wing.memory.sqlite import SQLiteKernel
+from wing.memory.trace_cursor import TRACE_LAGGING_WARNING
 from wing.memory.trace import TraceIndexer
 from wing.memory.types import (
     Document,
@@ -155,7 +156,6 @@ async def test_projection_attribution_privacy_and_mixed_history(rig):
         _call("unknown", "Other", payload="unknown-private"),
         _call("internal", "MemoryQuery", text="memory-private"),
         _call("internal-write", "MemoryWrite", content="memory-write-private"),
-        _call("internal-save", "MemorySave", content="memory-save-private"),
     ]
     store.open_log("one").append(
         [
@@ -192,7 +192,6 @@ async def test_projection_attribution_privacy_and_mixed_history(rig):
             _tool("unknown-result", "unknown", "ordinary result"),
             _tool("memory-result", "internal", "retrieved secret", True),
             _tool("memory-write-result", "internal-write", "new receipt", True),
-            _tool("memory-save-result", "internal-save", "old receipt", True),
             _assistant(
                 "fallback",
                 TextBlock(text="later"),
@@ -1362,7 +1361,9 @@ async def test_later_discovery_warns_until_a_changed_directory_is_covered(
         ids.append("later")
         for _ in range(2):
             await _step(index)
-            assert trace._BACKFILL in (await memory.browse(text="source")).warnings
+            assert (
+                TRACE_LAGGING_WARNING in (await memory.browse(text="source")).warnings
+            )
             assert all(doc.message_uuid != "later" for doc in kernel.docs.values())
 
         await _steps(index)
@@ -1394,7 +1395,7 @@ async def test_dense_documents_share_the_tick_budget_and_rotate_across_sources(r
             if tick == 0:
                 assert len(added) == 10
                 assert (await index._cursors.load(added[0].session_id)).offset == 0
-                assert trace._BACKFILL in memory.trace_warnings
+                assert TRACE_LAGGING_WARNING in memory.trace_warnings
             if tick == 2:
                 assert {doc.session_id for doc in kernel.attempts} == set(sessions)
         assert len(kernel.docs) == 42
@@ -1424,7 +1425,7 @@ async def test_live_tool_group_ends_only_after_all_results_are_present(rig):
         await _steps(index)
         assert _cursor(path, "one")[0] == prior_offset
         assert {doc.message_uuid for doc in kernel.docs.values()} == {"u"}
-        assert memory.trace_warnings == [trace._BACKFILL]
+        assert memory.trace_warnings == [TRACE_LAGGING_WARNING]
         log.append([_tool("memory", "m", "private recall")])
         await _steps(index)
         assert {doc.message_uuid for doc in kernel.docs.values()} == {"u", "a", "tool"}
@@ -1586,7 +1587,7 @@ async def test_ambiguous_tool_ids_at_live_eof_still_release_valid_evidence(rig):
     try:
         await _steps(index)
         assert not kernel.docs and _cursor(path, "one") is None
-        assert memory.trace_warnings == [trace._BACKFILL]
+        assert memory.trace_warnings == [TRACE_LAGGING_WARNING]
         log.append(
             [
                 _tool("x-first", "x", "ambiguous result"),

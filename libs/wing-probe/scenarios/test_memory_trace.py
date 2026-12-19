@@ -172,29 +172,29 @@ async def test_trace_backfills_archived_history_and_keeps_the_snapshot_when_disa
     archived_user = probe.history(archive).messages()[0]
     assert not probe.check_invariants()
     archived = await _archive(probe, archive)
-    legacy_result_uuid = str(uuid4())
+    write_result_uuid = str(uuid4())
     history = archived / "history.jsonl"
     parent = json.loads(history.read_text(encoding="utf-8").splitlines()[-1])["uuid"]
-    legacy_call_uuid = str(uuid4())
+    write_call_uuid = str(uuid4())
     old_rows = (
         {
             "role": "assistant",
-            "uuid": legacy_call_uuid,
+            "uuid": write_call_uuid,
             "parent_uuid": parent,
             "content_blocks": [
                 {
                     "type": "tool_use",
-                    "id": "old-save",
-                    "name": "MemorySave",
+                    "id": "old-write",
+                    "name": "MemoryWrite",
                     "input": {},
                 }
             ],
         },
         {
             "role": "tool",
-            "uuid": legacy_result_uuid,
-            "parent_uuid": legacy_call_uuid,
-            "tool_call_id": "old-save",
+            "uuid": write_result_uuid,
+            "parent_uuid": write_call_uuid,
+            "tool_call_id": "old-write",
             "tool_success": True,
             "content": "Saved oldreceiptberyl",
         },
@@ -334,7 +334,7 @@ async def test_trace_backfills_archived_history_and_keeps_the_snapshot_when_disa
     assert await _list(
         probe,
         session_id=archive.session_id,
-        message_uuid=legacy_result_uuid,
+        message_uuid=write_result_uuid,
         sources=["trace"],
     ) == {"items": []}
     assert await _search(probe, "oldreceiptberyl", sources=["trace"]) == {"items": []}

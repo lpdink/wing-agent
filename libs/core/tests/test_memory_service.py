@@ -575,10 +575,14 @@ async def test_trace_diagnostic_skips_when_read_budget_is_exhausted(
 ):
     monkeypatch.setattr(memory_module, "_READ_TIMEOUT", 0)
     kernel.browse.return_value = ([HIT], False)
+    kernel.get.return_value = TRACE
     service = MemoryService(kernel, index_history=index_history)
     page = await service.browse()
     assert page.items == [HIT]
-    assert page.warnings == [*service.trace_warnings, "轨迹索引状态暂不可用。"]
+    assert page.warnings == (service.trace_warnings or None)
+    detail = await service.get(TRACE.id)
+    assert detail.warnings is not None
+    assert memory_module._TRACE_STATUS_UNAVAILABLE not in detail.warnings
     kernel.trace_state.assert_not_awaited()
 
 

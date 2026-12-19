@@ -149,7 +149,6 @@ def test_memory_tool_schema() -> None:
         "limit": DEFAULT_LIMIT,
         "offset": DEFAULT_OFFSET,
     }
-    assert "MemorySave" not in {tool.name for tool in tool_registry.tools}
     for name in ("MemoryQuery", "MemoryWrite"):
         for param in tool_registry.require(name).params:
             payload = json.loads(param.model_dump_json())

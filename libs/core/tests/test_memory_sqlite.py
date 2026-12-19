@@ -806,11 +806,13 @@ async def test_update_fault_rolls_back_at_every_write_boundary(
     patch_connections(monkeypatch, FaultConnection)
     original = await kernel.create(note("oldcontent"))
     fail = True
-    with pytest.raises(
-        MemoryUnavailable, match=r"^Memory storage is unavailable\.$"
-    ) as raised:
+    expected = MemoryBusy if fault == "COMMIT" else MemoryUnavailable
+    with pytest.raises(expected) as raised:
         await kernel.update(original.id, Patch(content="newcontent"))
-    assert type(raised.value) is MemoryUnavailable
+    if fault == "COMMIT":
+        assert str(raised.value) == "Memory storage is busy."
+    else:
+        assert type(raised.value) is MemoryUnavailable
     assert await kernel.get(original.id) == original
     assert await page_ids(kernel, "oldcontent") == ([original.id], False)
     assert await page_ids(kernel, "newcontent") == ([], False)
