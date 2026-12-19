@@ -430,6 +430,36 @@ mod tests {
     use agent_client_protocol::schema::v1::ErrorCode;
     use agent_client_protocol::schema::v1::SessionConfigKind;
     use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use wing_api_client::GatewayClient as GatewayApiClient;
+
+    #[tokio::test]
+    async fn fetch_state_decodes_the_agent_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = include_str!("../../../wing-api-client/tests/fixtures/session_agent_wire.json");
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let http = GatewayApiClient::new(format!("http://{addr}"), None).unwrap();
+        let hub = SessionHub::new_for_test(http, "client-test".into());
+        let state = fetch_state(&hub, "fixture-session").await.unwrap();
+
+        assert_eq!(state.model_id.as_deref(), Some("qmodel_latest"));
+        assert_eq!(state.model, "qwen4-max");
+        assert_eq!(state.provider.as_deref(), Some("qoder"));
+        assert_eq!(state.display_name.as_deref(), Some("Qwen4-Max"));
+    }
 
     /// 目录 fixture（走 JSON，与 `/api/models` 同一形状：对象数组 + id）。
     fn catalog() -> ModelsResponse {

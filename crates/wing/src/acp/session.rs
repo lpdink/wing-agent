@@ -448,6 +448,11 @@ impl SessionHub {
         (hub, outbound_rx)
     }
 
+    #[cfg(test)]
+    pub(super) fn new_for_test(http: GatewayApiClient, client_id: String) -> Arc<Self> {
+        Self::new_unstarted(http, client_id).0
+    }
+
     /// 记录 `initialize` 的客户端能力与身份（据此决定 elicitation 走不走）。
     pub fn register_client(&self, capabilities: ClientCapabilities, info: Option<Implementation>) {
         let mut state = self.state.lock().expect("hub mutex poisoned");

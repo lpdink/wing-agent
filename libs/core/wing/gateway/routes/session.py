@@ -675,6 +675,7 @@ async def session_agent(
     request: Request,
     session_id: str = Query(..., description="目标 session ID"),
 ) -> AgentInfo:
+    """返回完整的同源投影，确保客户端沿用 `/api/session/get.agent` 的契约。"""
     return require_session(get_server(request), session_id).to_agent_info()
 
 

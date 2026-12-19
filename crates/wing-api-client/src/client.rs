@@ -1120,6 +1120,32 @@ mod tests {
         assert_eq!(client.unwrap().base_url, "http://127.0.0.1:32523");
     }
 
+    #[tokio::test]
+    async fn get_session_agent_decodes_the_real_agent_info_response() {
+        let stub = MockGateway::start(vec![(
+            "/api/session/agent",
+            200,
+            include_str!("../tests/fixtures/session_agent_wire.json"),
+        )])
+        .await;
+        let client = GatewayClient::new(&stub.url, Some("fixture-key")).unwrap();
+
+        let agent = client.get_session_agent("fixture-session").await.unwrap();
+
+        assert_eq!(agent.model_name, "qwen4-max");
+        let requests = stub.recorded();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0]
+                .path
+                .starts_with("/api/session/agent?session_id=fixture-session")
+        );
+        assert_eq!(
+            requests[0].authorization.as_deref(),
+            Some("Bearer fixture-key")
+        );
+    }
+
     // Settings 端点 — 进程内假网关（手写 HTTP/1.1 应答，零新依赖）：L1 的真网关此刻还没
     // 实现这些端点，这是离线条件下唯一能验证 4 个端点路径 / 方法 / 认证头 / 请求体写对了的手段。
 
