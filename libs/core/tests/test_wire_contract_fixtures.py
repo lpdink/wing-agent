@@ -42,8 +42,8 @@ Rust 镜像声明 ``DateTime<Utc>``（要求时区偏移）→ 整个列表响�
 ``wire_events.jsonl``（WS 事件帧：``EVENT_TYPES`` 里的**全部**可广播类型 + 两个列表帧 +
 旁路四型，一类型至少一帧）。
 
-``memory_wire.json`` 直接使用 Python 请求、公开结果与错误响应模型的序列化，覆盖来源、
-搜索摘要、展开、空结果与警告。Rust 契约和 CLI 的 loopback 用例均读取该产物。
+``memory_wire.json`` 的请求由 Python 协议模型序列化。响应取自真实 Memory router，
+覆盖来源、搜索摘要、展开、空页、警告与错误。Rust 契约和 CLI loopback 用例读取该产物。
 
 消费方：``crates/wing-api-client/tests/wire_contract.rs``（HTTP 列表面 + 旁路响应 +
 ``/api/session/info`` + 状态响应 + 创建响应）与 ``crates/wing/tests/wire_contract.rs``
@@ -66,6 +66,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from types import SimpleNamespace
 from typing import TypedDict, cast
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from _support import REPO_ROOT
@@ -122,18 +123,30 @@ from wing.event import (
     UserMessagesDroppedEvent,
     wire_dump,
 )
-from wing.gateway.protocol.errors import error_response
 from wing.gateway.protocol.memory import (
     MemoryCreateRequest,
-    MemoryDeleteResponse,
     MemoryListRequest,
     MemorySearchRequest,
     MemoryUpdateRequest,
 )
 from wing.gateway.protocol.session import AsideResponse, AsideUsage
+from wing.gateway.routes.memory import router as memory_router
 from wing.gateway.routes.session import router as session_router
 from wing.gateway.session_list import SessionListWatch, _list_row
-from wing.memory.types import DEFAULT_LIMIT, Detail, Hit, Page, Receipt
+from wing.memory.service import MemoryService
+from wing.memory.types import (
+    DEFAULT_LIMIT,
+    Detail,
+    Hit,
+    MemoryBusy,
+    MemoryKernel,
+    MemorySchemaError,
+    MemoryTraceReadOnly,
+    MemoryUnavailable,
+    MemoryWriteUnconfirmed,
+    Page,
+    Receipt,
+)
 from wing.schema import (
     HistoryMessage,
     MediaRef,
@@ -1199,7 +1212,7 @@ def memory_payloads() -> dict[str, object]:
         "list_filtered": MemoryListRequest(
             sources=["explicit", "dream"],
             workspace="/tmp/fixture",
-            limit=100,
+            limit=1,
             offset=100,
         ),
         "search_text": MemorySearchRequest(text="归档"),
@@ -1220,67 +1233,95 @@ def memory_payloads() -> dict[str, object]:
     explicit_hit = Hit(**created.model_dump(), summary=summary)
     dream_hit = Hit(**dream.model_dump(), summary="Check the gzip archive")
     trace_hit = Hit(**trace.model_dump(), summary="Bash · failed · gzip")
-    responses = {
-        "created_human": created,
-        "created_agent": Receipt(id=419, source="explicit", ts=created.ts, **origin),
-        "updated_dream": dream,
-        "list_page": Page(items=[dream_hit], next_offset=101),
-        "search_page": Page(
-            items=[explicit_hit, dream_hit, trace_hit], warnings=[warning]
-        ),
-        "empty_page": Page(items=[]),
-        "warned_empty_page": Page(items=[], warnings=[warning]),
-        "explicit_detail": Detail(**explicit_hit.model_dump(), content=content),
-        "trace_detail": Detail(
-            **trace.model_dump(),
-            content="Bash · failed\n$ gzip -t history.jsonl.gz",
-            segment=2,
-            warnings=[warning],
-        ),
-        "deleted": MemoryDeleteResponse(id=created.id),
+    payloads: dict[str, object] = {
+        key: body.model_dump(mode="json", exclude_unset=True)
+        for key, body in requests.items()
     }
-    errors = {
-        "not_found": error_response(404, "Memory not found."),
-        "trace_read_only": error_response(
-            409,
-            "This trace comes from session history and is read-only. "
-            "Create a note to add or correct a conclusion.",
-            error="memory_trace_read_only",
-        ),
-        "busy": error_response(
-            503,
-            "Memory storage is busy. This write did not commit. Retry shortly.",
-            error="memory_busy",
-        ),
-        "schema_error": error_response(
-            503,
-            "Incompatible memory database schema. Stop the gateway, back up the entire "
-            "memory database directory, then move the old database and its sidecars "
-            "out of that directory before starting the gateway again.",
-        ),
-        "write_unconfirmed": error_response(
-            503,
-            "Memory create could not be confirmed. The write may have committed. "
-            "Check by ID or search before retrying.",
-        ),
-        "timed_out": error_response(
-            504,
-            "Memory operation timed out. The write may have committed. "
-            "Check by ID or search before retrying.",
-        ),
-        "unavailable": error_response(503, "Memory storage is unavailable."),
-    }
-    return {
-        **{
-            key: body.model_dump(mode="json", exclude_unset=True)
-            for key, body in requests.items()
-        },
-        **{
-            key: body.model_dump(mode="json", exclude_none=True)
-            for key, body in responses.items()
-        },
-        **{key: json.loads(bytes(response.body)) for key, response in errors.items()},
-    }
+    memory = SimpleNamespace(
+        create=AsyncMock(),
+        browse=AsyncMock(),
+        get=AsyncMock(),
+        update=AsyncMock(),
+        delete=AsyncMock(),
+    )
+    runtime = SimpleNamespace(memory=memory)
+    app = FastAPI()
+    app.state.server = SimpleNamespace(runtime=runtime)
+    app.include_router(memory_router)
+    client = TestClient(app, follow_redirects=False)
+
+    def capture(
+        method: str, path: str, status: int, request: str | None = None
+    ) -> object:
+        response = client.request(
+            method,
+            f"/api/memory{path}",
+            json=payloads[request] if request is not None else None,
+        )
+        assert response.status_code == status, response.text
+        return response.json()
+
+    memory.create.return_value = created
+    payloads["created_human"] = capture("POST", "", 201, "create_human")
+    memory.create.return_value = Receipt(
+        id=419, source="explicit", ts=created.ts, **origin
+    )
+    payloads["created_agent"] = capture("POST", "", 201, "create_agent")
+    memory.create.return_value = memory.create.return_value.model_copy(
+        update={"workspace": None}
+    )
+    capture("POST", "", 201, "create_agent_without_workspace")
+
+    memory.browse.return_value = Page(items=[])
+    payloads["empty_page"] = capture("POST", "/list", 200, "list_default")
+    memory.browse.return_value = Page(items=[], warnings=[warning])
+    payloads["warned_empty_page"] = capture("POST", "/search", 200, "search_filtered")
+    memory.browse.return_value = Page(items=[dream_hit], next_offset=101)
+    payloads["list_page"] = capture("POST", "/list", 200, "list_filtered")
+    memory.browse.return_value = Page(
+        items=[explicit_hit, dream_hit, trace_hit], warnings=[warning]
+    )
+    payloads["search_page"] = capture("POST", "/search", 200, "search_text")
+
+    memory.get.return_value = Detail(**explicit_hit.model_dump(), content=content)
+    payloads["explicit_detail"] = capture("GET", f"/{created.id}", 200)
+    trace_detail = Detail(
+        **trace.model_dump(),
+        content="Bash · failed\n$ gzip -t history.jsonl.gz",
+        segment=2,
+        warnings=[warning],
+    )
+    for key, value in (
+        ("trace_detail", trace.ts),
+        ("trace_local_time_detail", _INTERACTED_ISO),
+        ("trace_unknown_time_detail", None),
+    ):
+        memory.get.return_value = trace_detail.model_copy(update={"ts": value})
+        payloads[key] = capture("GET", f"/{trace.id}", 200)
+    memory.update.return_value = dream
+    capture("PATCH", f"/{dream.id}", 200, "update_summary")
+    payloads["updated_dream"] = capture("PATCH", f"/{dream.id}", 200, "update_content")
+    memory.delete.return_value = created.id
+    payloads["deleted"] = capture("DELETE", f"/{created.id}", 200)
+
+    kernel = Mock(spec=MemoryKernel)
+    runtime.memory = MemoryService(kernel)
+    kernel.get.return_value = None
+    payloads["not_found"] = capture("GET", f"/{created.id}", 404)
+    kernel.update.side_effect = MemoryTraceReadOnly
+    payloads["trace_read_only"] = capture(
+        "PATCH", f"/{trace.id}", 409, "update_content"
+    )
+    for key, error, status in (
+        ("busy", MemoryBusy, 503),
+        ("schema_error", MemorySchemaError, 503),
+        ("write_unconfirmed", MemoryWriteUnconfirmed, 503),
+        ("timed_out", TimeoutError, 504),
+        ("unavailable", MemoryUnavailable, 503),
+    ):
+        kernel.create.side_effect = error
+        payloads[key] = capture("POST", "", status, "create_human")
+    return payloads
 
 
 @pytest.mark.parametrize(
@@ -1306,7 +1347,7 @@ def memory_payloads() -> dict[str, object]:
         (MemoryListRequest, {"limit": 5.0}, "limit"),
         (MemoryListRequest, {"offset": False}, "offset"),
         (MemoryListRequest, {"sources": "trace"}, "sources"),
-        (MemoryListRequest, {"sources": ["unknown"]}, "sources"),
+        (MemoryListRequest, {"sources": [1]}, "sources"),
         (MemoryListRequest, {"workspace": None}, "workspace"),
         (MemorySearchRequest, {}, "text"),
         (MemorySearchRequest, {"text": None}, "text"),
@@ -1348,12 +1389,13 @@ def test_memory_schema_describes_omission_without_null() -> None:
         assert set(schema.get("required", [])) == required
         assert '"type": "null"' not in json.dumps(schema)
         assert '"default"' not in json.dumps(schema)
-    assert memory_payloads()["list_default"] == {}
+    assert MemoryListRequest().model_dump(exclude_unset=True) == {}
 
 
 def test_memory_business_validation_belongs_to_service() -> None:
     assert MemoryCreateRequest(summary="", content="").origin is None
     assert MemoryListRequest(limit=0).limit == 0
+    assert MemoryListRequest(sources=["unknown"]).sources == ["unknown"]
     assert (
         MemorySearchRequest(text="", limit=DEFAULT_LIMIT + 100).limit
         == DEFAULT_LIMIT + 100

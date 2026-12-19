@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 from inspect import Parameter
 from typing import Any, Callable, Dict, List, Literal, Union
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
 
 from .message import MediaRef
 
@@ -62,6 +62,10 @@ class ToolParam(BaseModel):
     """数组元素类型（仅 type=array 时使用）。
     简单类型传字符串如 "string"；嵌套 object 传完整 OpenAI schema dict。"""
 
+    @field_serializer("default", when_used="json")
+    def _json_default(self, value: Any) -> Any:
+        return None if value is Parameter.empty else value
+
 
 class Tool(BaseModel):
     name: str
@@ -74,6 +78,7 @@ class Tool(BaseModel):
     params: list[ToolParam]
     function: Callable
     inject_agent_param: str | None = Field(default=None, exclude=True)
+    strict_args: bool = Field(default=False, exclude=True)
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 

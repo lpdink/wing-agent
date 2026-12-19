@@ -1,11 +1,18 @@
 """Request bodies and the delete response for the gateway's memory endpoints."""
 
-from typing import Annotated
+from typing import Annotated, get_args
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
-from pydantic.json_schema import SkipJsonSchema
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    GetCoreSchemaHandler,
+    GetPydanticSchema,
+)
+from pydantic_core import CoreSchema
 
-from wing.memory.types import Origin, Source
+from wing.memory.types import SOURCES, Origin
 
 
 def _require_value[T](value: T | None) -> T:
@@ -14,7 +21,16 @@ def _require_value[T](value: T | None) -> T:
     return value
 
 
-type _Omittable[T] = Annotated[T | SkipJsonSchema[None], AfterValidator(_require_value)]
+def _provided_schema(value_type: object, handler: GetCoreSchemaHandler) -> CoreSchema:
+    provided, _ = get_args(value_type)
+    return handler.generate_schema(provided)
+
+
+# None is an internal default for absence. Validate a supplied value only against T.
+type _Omittable[T] = Annotated[
+    T | None, GetPydanticSchema(_provided_schema), BeforeValidator(_require_value)
+]
+type _SourceInput = Annotated[str, Field(json_schema_extra={"enum": list(SOURCES)})]
 
 
 class _OriginInput(Origin):
@@ -32,7 +48,7 @@ class MemoryCreateRequest(_MemoryRequest):
 
 
 class MemoryListRequest(_MemoryRequest):
-    sources: _Omittable[list[Source]] = Field(default_factory=lambda: None)
+    sources: _Omittable[list[_SourceInput]] = Field(default_factory=lambda: None)
     session_id: _Omittable[str] = Field(default_factory=lambda: None)
     workspace: _Omittable[str] = Field(default_factory=lambda: None)
     model_name: _Omittable[str] = Field(default_factory=lambda: None)

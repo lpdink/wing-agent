@@ -27,7 +27,7 @@
       "dream"
     ],
     "workspace": "/tmp/fixture",
-    "limit": 100,
+    "limit": 1,
     "offset": 100
   },
   "search_text": {
@@ -65,15 +65,14 @@
     "workspace": "/tmp/fixture",
     "model_name": "model-a"
   },
-  "updated_dream": {
-    "id": 1842,
-    "source": "dream",
-    "ts": "2026-01-02T03:04:05.123456Z",
-    "updated_at": "2026-01-02T04:05:06.789012Z",
-    "session_id": "20260102-030405-a1b2c3d4",
-    "workspace": "/tmp/fixture",
-    "model_name": "model-a",
-    "message_uuid": "c0de0000000000000000000000000028"
+  "empty_page": {
+    "items": []
+  },
+  "warned_empty_page": {
+    "items": [],
+    "warnings": [
+      "History indexing is still catching up."
+    ]
   },
   "list_page": {
     "items": [
@@ -123,15 +122,6 @@
       "History indexing is still catching up."
     ]
   },
-  "empty_page": {
-    "items": []
-  },
-  "warned_empty_page": {
-    "items": [],
-    "warnings": [
-      "History indexing is still catching up."
-    ]
-  },
   "explicit_detail": {
     "id": 418,
     "source": "explicit",
@@ -151,6 +141,39 @@
       "History indexing is still catching up."
     ]
   },
+  "trace_local_time_detail": {
+    "id": 9007199254740993,
+    "source": "trace",
+    "ts": "2026-01-02T04:05:06.789012",
+    "session_id": "20260101-000000-00000000",
+    "message_uuid": "c0de0000000000000000000000000029",
+    "content": "Bash \u00b7 failed\n$ gzip -t history.jsonl.gz",
+    "segment": 2,
+    "warnings": [
+      "History indexing is still catching up."
+    ]
+  },
+  "trace_unknown_time_detail": {
+    "id": 9007199254740993,
+    "source": "trace",
+    "session_id": "20260101-000000-00000000",
+    "message_uuid": "c0de0000000000000000000000000029",
+    "content": "Bash \u00b7 failed\n$ gzip -t history.jsonl.gz",
+    "segment": 2,
+    "warnings": [
+      "History indexing is still catching up."
+    ]
+  },
+  "updated_dream": {
+    "id": 1842,
+    "source": "dream",
+    "ts": "2026-01-02T03:04:05.123456Z",
+    "updated_at": "2026-01-02T04:05:06.789012Z",
+    "session_id": "20260102-030405-a1b2c3d4",
+    "workspace": "/tmp/fixture",
+    "model_name": "model-a",
+    "message_uuid": "c0de0000000000000000000000000028"
+  },
   "deleted": {
     "id": 418
   },
@@ -167,11 +190,11 @@
     "detail": "Memory storage is busy. This write did not commit. Retry shortly."
   },
   "schema_error": {
-    "error": "service_unavailable",
+    "error": "memory_schema_error",
     "detail": "Incompatible memory database schema. Stop the gateway, back up the entire memory database directory, then move the old database and its sidecars out of that directory before starting the gateway again."
   },
   "write_unconfirmed": {
-    "error": "service_unavailable",
+    "error": "memory_write_unconfirmed",
     "detail": "Memory create could not be confirmed. The write may have committed. Check by ID or search before retrying."
   },
   "timed_out": {

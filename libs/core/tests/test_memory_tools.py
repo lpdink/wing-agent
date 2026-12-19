@@ -12,7 +12,7 @@ import pytest
 
 from wing.agent.tool_context import tool_execution_origin
 from wing.agent.tool_executor import InterruptedToolResults
-from wing.event import ToolCallResultEvent, ToolResultTurnEvent, wire_dump
+from wing.event import NoticeEvent, ToolCallResultEvent, ToolResultTurnEvent, wire_dump
 from wing.event_bus import event_bus
 from wing.hooks import hooks
 from wing.memory.service import MemoryService
@@ -147,6 +147,9 @@ def test_memory_tool_schema() -> None:
         "offset": DEFAULT_OFFSET,
     }
     assert "MemorySave" not in {tool.name for tool in tool_registry.tools}
+    for name in ("MemoryQuery", "MemoryWrite"):
+        for param in tool_registry.require(name).params:
+            assert json.loads(param.model_dump_json())["name"] == param.name
 
 
 @pytest.mark.asyncio
@@ -337,6 +340,11 @@ async def test_memory_tool_errors_are_visible(tmp_path: Path):
     tools = AgentOverride(tools=["MemoryQuery", "MemoryWrite"])
     agent = manager.create_session(agent_override=tools).agent
 
+    notices = []
+    event_bus.subscribe(
+        lambda event: notices.append(event) if isinstance(event, NoticeEvent) else None
+    )
+
     async def run(name, **arguments) -> Message:
         (result,) = await agent._executor.execute(
             [ToolCall(id="test", name=name, arguments=arguments)], agent.model
@@ -404,6 +412,7 @@ async def test_memory_tool_errors_are_visible(tmp_path: Path):
             ),
         ]:
             kernel.error = error("internal detail")
+            notices.clear()
             read = await run("MemoryQuery", text="archive")
             write = await run(
                 "MemoryWrite", action="create", summary="note", content="body"
@@ -413,6 +422,18 @@ async def test_memory_tool_errors_are_visible(tmp_path: Path):
                 write.content or ""
             )
             assert "internal detail" not in (read.content or "") + (write.content or "")
+            expected_notices = []
+            if error is MemorySchemaError:
+                expected_notices.append(read.content)
+            if error in (
+                MemorySchemaError,
+                MemoryBusy,
+                MemoryWriteUnconfirmed,
+                TimeoutError,
+            ):
+                expected_notices.append(write.content)
+            assert [notice.message for notice in notices] == expected_notices
+            assert all(notice.level == "warning" for notice in notices)
     finally:
         await agent.shutdown()
 
@@ -603,6 +624,10 @@ async def test_cancelling_after_commit_reports_uncertain_create(tmp_path):
         "The memory write may have committed. Check by ID or search before retrying."
     )
     assert result.content.endswith("Tool call interrupted by user.")
+    (notice,) = [event for event in events if isinstance(event, NoticeEvent)]
+    assert (
+        notice.level == "warning" and notice.message == result.content.splitlines()[0]
+    )
     (event,) = [event for event in events if isinstance(event, ToolCallResultEvent)]
     assert event.duration_ms is not None and event.tool_result == result.content
     (settled,) = [event for event in events if isinstance(event, ToolResultTurnEvent)]

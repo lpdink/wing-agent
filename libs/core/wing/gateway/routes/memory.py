@@ -69,8 +69,10 @@ async def _run[T](call: Awaitable[T]) -> T | JSONResponse:
         return error_response(409, str(exc), error="memory_trace_read_only")
     except MemoryBusy as exc:
         return error_response(503, str(exc), error="memory_busy")
-    except (MemorySchemaError, MemoryWriteUnconfirmed) as exc:
-        return error_response(503, str(exc))
+    except MemorySchemaError as exc:
+        return error_response(503, str(exc), error="memory_schema_error")
+    except MemoryWriteUnconfirmed as exc:
+        return error_response(503, str(exc), error="memory_write_unconfirmed")
     except MemoryUnavailable:
         return error_response(503, "Memory storage is unavailable.")
     except TimeoutError as exc:

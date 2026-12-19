@@ -166,6 +166,32 @@ async def test_memory_http_guards_and_caller_errors(probe: Probe) -> None:
         finally:
             await client.close()
 
+    browser_origin = "http://localhost:5173"
+    with_no_key = DriverHttp(probe.env.gateway_url)
+    try:
+        for method in ("PATCH", "DELETE"):
+            call, _ = await with_no_key.request_raw(
+                "OPTIONS",
+                f"{MEMORY}/1",
+                headers={
+                    "Origin": browser_origin,
+                    "Access-Control-Request-Method": method,
+                    "Access-Control-Request-Headers": "x-api-key, content-type",
+                },
+            )
+            assert call.status == 200
+            assert (
+                call.response_headers["access-control-allow-origin"] == browser_origin
+            )
+            assert method in call.response_headers["access-control-allow-methods"]
+            with pytest.raises(DriverHttpError) as denied:
+                await with_no_key.request(
+                    method, f"{MEMORY}/1", headers={"Origin": browser_origin}
+                )
+            assert denied.value.status == 401
+    finally:
+        await with_no_key.close()
+
     http = probe.driver_required.http
     assert await http.request("POST", SEARCH, body={"text": "--garnet-probe"}) == {
         "items": []
@@ -190,6 +216,9 @@ async def test_memory_http_guards_and_caller_errors(probe: Probe) -> None:
         (LIST, {"limit": True}, 422, "valid integer"),
         (LIST, {"offset": -1}, 400, "offset"),
         (LIST, {"sources": []}, 400, "sources"),
+        (LIST, {"sources": ["unknown"]}, 400, "sources must contain"),
+        (LIST, {"sources": [1]}, 422, "valid string"),
+        (LIST, {"limit": None}, 422, "omit unused fields"),
         (SEARCH, {"text": "garnet", "limit": "5"}, 422, "valid integer"),
     ]
     for path, body, status, detail in cases:
@@ -330,6 +359,24 @@ async def test_filtered_pages_and_cross_session_mutations_count_public_reads(
         MODEL_A,
         Turn.of(
             tool_calls=[
+                ToolCall(
+                    "MemoryQuery", {"workspacee": "/no-match"}, id="unknown-filter"
+                ),
+                ToolCall(
+                    "MemoryQuery",
+                    {"id": first["id"], "workspacee": "/no-match"},
+                    id="unknown-detail",
+                ),
+                ToolCall(
+                    "MemoryWrite",
+                    {"action": "delete", "id": second["id"], "workspace": "/no-match"},
+                    id="unknown-delete",
+                ),
+            ]
+        ),
+        Turn.of(text="parameters rejected"),
+        Turn.of(
+            tool_calls=[
                 ToolCall("MemoryQuery", {**filters, "limit": 1}, id="page"),
                 ToolCall("MemoryQuery", {"id": first["id"]}, id="detail"),
             ]
@@ -350,6 +397,19 @@ async def test_filtered_pages_and_cross_session_mutations_count_public_reads(
     )
     reader = await probe.session(model=MODEL_A, tools=["MemoryQuery", "MemoryWrite"])
     assert reader.session_id != writer.session_id
+    assert (await reader.chat("Try arguments outside the tool schema.")).data[
+        "result"
+    ] == "parameters rejected"
+    for tool_call_id in ("unknown-filter", "unknown-detail", "unknown-delete"):
+        (rejected,) = reader.watch.events(
+            "tool_call_result", where={"tool_call_id": tool_call_id}
+        )
+        assert rejected.data["tool_success"] is False
+        assert "Unknown argument 'workspace" in rejected.data["tool_result"]
+    assert await http.request("GET", f"{MEMORY}/{second['id']}") == {
+        **second,
+        **duplicate,
+    }
     assert (await reader.chat("Find and maintain the archive policy.")).data[
         "result"
     ] == "archived"
@@ -357,7 +417,9 @@ async def test_filtered_pages_and_cross_session_mutations_count_public_reads(
         call.data["tool_call_id"]: call.data
         for call in reader.watch.events("tool_call_result")
     }
-    assert all(call["tool_success"] for call in results.values()), results
+    assert all(
+        results[key]["tool_success"] for key in ("page", "detail", "update", "delete")
+    ), results
     assert results["page"]["tool_result"].splitlines() == [
         "1 条 · next_offset=1",
         f"[{second['id']}] explicit {second['ts'][:10]}  {duplicate['summary']}",
@@ -391,7 +453,7 @@ async def test_filtered_pages_and_cross_session_mutations_count_public_reads(
     (hit,) = new_hits["items"]
     assert hit == {**updated, "summary": new_summary}
     after = await scrape_metrics(http)
-    for source, hits, reads in (("explicit", 5, 2), ("dream", 0, 0), ("trace", 0, 0)):
+    for source, hits, reads in (("explicit", 5, 3), ("dream", 0, 0), ("trace", 0, 0)):
         for name, delta in (
             ("wing_memory_hits_total", hits),
             ("wing_memory_reads_total", reads),
@@ -417,6 +479,7 @@ async def test_old_database_reports_recovery_through_http_and_builtin(
     with pytest.raises(DriverHttpError) as incompatible:
         await http.request("POST", LIST, body={})
     assert incompatible.value.status == 503
+    assert incompatible.value.call.response["error"] == "memory_schema_error"
     detail = incompatible.value.call.response["detail"]
     assert "Stop the gateway, back up the entire memory database directory" in detail
     assert "move the old database and its sidecars" in detail
@@ -433,6 +496,8 @@ async def test_old_database_reports_recovery_through_http_and_builtin(
     (result,) = session.watch.events("tool_call_result")
     assert result.data["tool_success"] is False
     assert result.data["tool_result"] == detail
+    (notice,) = session.watch.events("notice", where={"message": detail})
+    assert notice.data["level"] == "warning"
     with closing(read_only_connect(path)) as db:
         assert [row["id"] for row in db.execute("SELECT id FROM memory_documents")] == [
             "m_old_note"

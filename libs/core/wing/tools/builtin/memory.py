@@ -10,6 +10,7 @@ from wing.agent.tool_context import (
     set_tool_interruption_hint,
     tool_execution_origin,
 )
+from wing.event import NoticeEvent
 from wing.memory.types import (
     CONTENT_LIMIT,
     DEFAULT_LIMIT,
@@ -50,6 +51,12 @@ def _memory(ctx: ToolContext) -> MemoryAccess:
     return memory
 
 
+def _notice_error(ctx: ToolContext, exc: Exception) -> ToolError:
+    detail = str(exc)
+    ctx.emit(NoticeEvent(level="warning", message=detail))
+    return ToolError(detail)
+
+
 def _page_text(page: Page) -> str:
     header = [f"Warning · {warning}" for warning in page.warnings or []]
     header.append(f"{len(page.items)} 条")
@@ -87,6 +94,7 @@ def _detail_text(detail: Detail) -> str:
 
 @tool_registry.register(
     name="MemoryQuery",
+    strict_args=True,
     params=[
         ToolParam(
             name="text",
@@ -196,13 +204,9 @@ async def memory_query(
     call = memory.query(**options) if id is MISSING else memory.query(id=id, **options)
     try:
         result = await call
-    except (
-        InvalidMemory,
-        MemoryNotFound,
-        MemoryBusy,
-        MemorySchemaError,
-        TimeoutError,
-    ) as exc:
+    except MemorySchemaError as exc:
+        raise _notice_error(ctx, exc) from exc
+    except (InvalidMemory, MemoryNotFound, MemoryBusy, TimeoutError) as exc:
         raise ToolError(str(exc)) from exc
     except MemoryUnavailable as exc:
         raise ToolError("Memory storage is unavailable.") from exc
@@ -213,6 +217,7 @@ async def memory_query(
 
 @tool_registry.register(
     name="MemoryWrite",
+    strict_args=True,
     params=[
         ToolParam(
             name="action",
@@ -271,14 +276,14 @@ async def memory_write(
     try:
         receipt = await memory.write(action=cast(str, action), **options)
     except (
-        InvalidMemory,
-        MemoryNotFound,
         MemoryTraceReadOnly,
         MemoryBusy,
         MemorySchemaError,
         MemoryWriteUnconfirmed,
         TimeoutError,
     ) as exc:
+        raise _notice_error(ctx, exc) from exc
+    except (InvalidMemory, MemoryNotFound) as exc:
         raise ToolError(str(exc)) from exc
     except MemoryUnavailable as exc:
         raise ToolError("Memory storage is unavailable.") from exc

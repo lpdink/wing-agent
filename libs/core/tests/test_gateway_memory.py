@@ -200,6 +200,28 @@ def test_bad_input(client: TestClient, kernel: Mock, method, path, body, status,
 
 
 @pytest.mark.parametrize(
+    ("body", "status", "code", "detail"),
+    [
+        (
+            {"sources": ["unknown"]},
+            400,
+            "bad_request",
+            "sources must contain explicit, dream or trace.",
+        ),
+        ({"sources": [1]}, 422, "validation_error", "Input should be a valid string"),
+        ({"limit": "5"}, 422, "validation_error", "Input should be a valid integer"),
+        ({"limit": None}, 422, "validation_error", "Value error, omit unused fields"),
+    ],
+)
+def test_list_distinguishes_invalid_values_from_invalid_types(
+    client: TestClient, body, status, code, detail
+):
+    response = client.post(LIST, json=body)
+    assert response.status_code == status
+    assert response.json() == {"error": code, "detail": detail}
+
+
+@pytest.mark.parametrize(
     ("method", "body"), [("GET", None), ("PATCH", {"summary": "new"}), ("DELETE", None)]
 )
 def test_missing_id_returns_404(client: TestClient, method, body):
@@ -232,7 +254,7 @@ def test_trace_cannot_be_mutated(
     [
         (MemoryBusy, 503, "memory_busy"),
         (MemoryUnavailable, 503, "service_unavailable"),
-        (MemorySchemaError, 503, "service_unavailable"),
+        (MemorySchemaError, 503, "memory_schema_error"),
         (MemoryWriteUnconfirmed, 503, "service_unavailable"),
         (TimeoutError, 504, "gateway_timeout"),
     ],
@@ -244,7 +266,12 @@ def test_storage_failure(
     method.side_effect = failure("private path and document")
     response = client.post(path, json=body)
     assert response.status_code == status
-    assert response.json()["error"] == error
+    expected_error = (
+        "memory_write_unconfirmed"
+        if path == MEMORY and failure is MemoryWriteUnconfirmed
+        else error
+    )
+    assert response.json()["error"] == expected_error
     assert "private" not in response.text
     detail = response.json()["detail"]
     if failure is MemorySchemaError:
