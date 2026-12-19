@@ -54,16 +54,6 @@ def timestamp_us(value: str | None, *, historical: bool = False) -> int | None:
     raise InvalidMemory("Use an ISO timestamp with Z or a UTC offset.")
 
 
-def is_memory_timestamp(value: object) -> bool:
-    if not isinstance(value, str) or len(value) < 19:
-        return False
-    try:
-        _parse_timestamp(value)
-    except ValueError:
-        return False
-    return True
-
-
 class InvalidMemory(ValueError):
     """The operation rejected input that the caller can correct."""
 
