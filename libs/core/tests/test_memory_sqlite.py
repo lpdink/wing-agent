@@ -432,8 +432,9 @@ async def test_local_history_time_uses_first_overlap_and_keeps_raw_text(
     ) == ([entry.id], False)
 
 
+@pytest.mark.parametrize("paused", [False, True])
 @pytest.mark.asyncio
-async def test_search_stages_match_full_ranked_reference(kernel, tmp_path):
+async def test_search_stages_match_full_ranked_reference(kernel, tmp_path, paused):
     rng = random.Random(441)
     phrases = (
         "gzip gzip gzip",
@@ -443,6 +444,8 @@ async def test_search_stages_match_full_ranked_reference(kernel, tmp_path):
         "归档会话 gzip",
         "other",
     )
+    cursors = kernel.trace_cursors(tmp_path / "paused")
+    paused_root, _, _ = await cursors.initialize()
     expected_text = dict()
     for n in range(136):
         content = rng.choice(phrases)
@@ -469,12 +472,18 @@ async def test_search_stages_match_full_ranked_reference(kernel, tmp_path):
         else:
             indexed = await kernel.index_trace(
                 replace(
-                    trace(content, uuid=f"m{n}", ts=rng.choice((ts, "unknown"))),
+                    trace(
+                        content,
+                        uuid=f"m{n}",
+                        ts=rng.choice((ts, "unknown")),
+                        root=paused_root if n % 2 else "/history",
+                    ),
                     workspace=workspace,
                 )
             )
             entry = await kernel.get(indexed.id)
         expected_text[entry.id] = entry
+    await cursors.save("s1", TraceCursor(paused=paused))
     with closing(sqlite3.connect(tmp_path / "memory.db")) as conn:
         for query in (
             "gzip history.jsonl.gz",
@@ -517,6 +526,9 @@ async def test_search_stages_match_full_ranked_reference(kernel, tmp_path):
                         if (
                             id in seen
                             or doc.source not in filters.sources
+                            or paused
+                            and (doc.history_root, doc.session_id)
+                            == (paused_root, "s1")
                             or filters.workspace is not None
                             and filters.workspace != doc.workspace
                             or filters.session_id is not None
@@ -821,9 +833,16 @@ async def test_create_index_failure_keeps_documents_and_terms_empty(
 
 
 @pytest.mark.asyncio
-async def test_search_stages_and_page_projection_share_a_snapshot(kernel, monkeypatch):
+async def test_search_stages_and_page_projection_share_a_snapshot(
+    kernel, tmp_path, monkeypatch
+):
     original = await kernel.create(note("gzip history.jsonl.gz"))
-    old_hit = (await kernel.browse(Browse(text="gzip history.jsonl.gz")))[0][0]
+    cursors = kernel.trace_cursors(tmp_path / "history")
+    root, _, _ = await cursors.initialize()
+    trace_hit = await kernel.index_trace(trace("gzip history jsonl gz", root=root))
+    request = Browse(text="gzip history.jsonl.gz")
+    old_hits, _ = await kernel.browse(request)
+    assert [hit.id for hit in old_hits] == [original.id, trace_hit.id]
     gate = threading.Event()
     release = threading.Event()
     stage = search_stages("gzip history.jsonl.gz")[1]
@@ -836,15 +855,15 @@ async def test_search_stages_and_page_projection_share_a_snapshot(kernel, monkey
             return super().execute(sql, parameters)
 
     patch_connections(monkeypatch, GateConnection)
-    request = Browse(text="gzip history.jsonl.gz")
     search = asyncio.create_task(kernel.browse(request))
     try:
         assert await asyncio.to_thread(gate.wait, 5)
         later = await kernel.create(note("gzip history jsonl gz"))
         await kernel.update(original.id, Patch(summary="Changed"))
+        await cursors.save("s1", TraceCursor(paused=True))
     finally:
         release.set()
-    assert await search == ([old_hit], False)
+    assert await search == (old_hits, False)
     hits, more = await kernel.browse(request)
     assert not more
     assert [(hit.id, hit.summary) for hit in hits] == [
