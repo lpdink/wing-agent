@@ -57,7 +57,7 @@
       {
         "id": "m_trace",
         "source": "trace",
-        "ts": "2026-01-02T04:05:06.789012",
+        "ts": "2026-01-02T04:05:06.789012+08:00",
         "session_id": "20260101-000000-00000000",
         "message_uuid": "c0de0000000000000000000000000029",
         "summary": "Bash \u00b7 failed \u00b7 gzip"
@@ -79,7 +79,7 @@
       {
         "id": "m_trace",
         "source": "trace",
-        "ts": "2026-01-02T04:05:06.789012",
+        "ts": "2026-01-02T04:05:06.789012+08:00",
         "session_id": "20260101-000000-00000000",
         "message_uuid": "c0de0000000000000000000000000029",
         "content": "Bash \u00b7 failed\n$ gzip -t history.jsonl.gz"

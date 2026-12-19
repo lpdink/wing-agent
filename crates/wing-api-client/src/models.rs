@@ -1283,7 +1283,7 @@ impl std::fmt::Display for MemorySource {
 pub struct MemoryReceipt {
     pub id: String,
     pub source: MemorySource,
-    /// The gateway's naive local ISO timestamp, if known.
+    /// ISO timestamp, if known. Historical traces may retain their original time zone offset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ts: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

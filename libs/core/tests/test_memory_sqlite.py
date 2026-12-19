@@ -8,6 +8,7 @@ import pytest
 import pytest_asyncio
 import wing.memory.sqlite as storage
 from wing.memory.analyzer import index_text, search_stages
+from wing.memory.service import MemoryService
 from wing.memory.sqlite import SQLiteKernel
 from wing.memory.types import (
     Document,
@@ -15,6 +16,7 @@ from wing.memory.types import (
     Lookup,
     MemoryConflict,
     MemoryKernel,
+    MemoryNotFound,
     MemoryUnavailable,
     Search,
     Source,
@@ -178,6 +180,39 @@ async def test_shared_database_visibility_and_trace_cursor(kernel, tmp_path):
             )
     finally:
         await alternate.close()
+
+
+@pytest.mark.asyncio
+async def test_hidden_trace_can_change_top_result_without_returning_trace(kernel):
+    memory = MemoryService(kernel, index_history=True)
+    for id_, content in (("a", "alpha alpha beta"), ("b", "alpha beta beta")):
+        await memory.save(
+            Document(
+                id=id_,
+                source="explicit",
+                summary="Note",
+                content=content,
+                ts="2026-06-01T10:20:00",
+            )
+        )
+    before = await MemoryService(kernel).query(text="alpha beta", limit=1)
+    assert [(hit.id, hit.source) for hit in before.items] == [("a", "explicit")]
+
+    for number in range(20):
+        await memory.save(
+            Document(
+                id=f"trace-{number}",
+                source="trace",
+                session_id="history",
+                content="alpha",
+            )
+        )
+    visible = MemoryService(kernel)
+    after = await visible.query(text="alpha beta", limit=1)
+    assert [(hit.id, hit.source) for hit in after.items] == [("b", "explicit")]
+    assert (await memory.query(id="trace-0")).items[0].source == "trace"
+    with pytest.raises(MemoryNotFound):
+        await visible.query(id="trace-0")
 
 
 @pytest.mark.asyncio

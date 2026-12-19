@@ -558,7 +558,10 @@ class MemoryConfig(BaseModel):
     )
     index_history: bool = S(
         doc="后台索引文件会话的历史轨迹",
-        notes="包括存量、归档和已回退的内容。可能含敏感信息，同一 WING_HOME 跨工作目录可查。关闭只隐藏轨迹，不删除磁盘副本。",
+        notes=(
+            "包括存量、归档和已回退的内容。可能含敏感信息，同一 WING_HOME 跨工作目录可查。"
+            "关闭时停采，文本和 ID 查询隐藏轨迹。磁盘保留轨迹，它们仍计入全库 BM25 统计，可能影响返回结果的排序。"
+        ),
         apply=ApplyScope.RESTART,
         default=False,
         strict=True,
@@ -1091,12 +1094,13 @@ class Config(BaseModel):
         apply=ApplyScope.RESTART,
         default_factory=SessionsConfig,
     )
-    # ── Gateway ────────────────────────────────────
+    # ── Memory ─────────────────────────────────────
     memory: MemoryConfig = S(
         doc="跨会话记忆（同一 WING_HOME 共享）",
         apply=ApplyScope.RESTART,
         default_factory=MemoryConfig,
     )
+    # ── Gateway ────────────────────────────────────
     gateway: GatewayConfig = S(
         doc="网关服务配置",
         apply=ApplyScope.RESTART,

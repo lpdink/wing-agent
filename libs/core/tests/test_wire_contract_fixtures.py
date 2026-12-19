@@ -1128,7 +1128,7 @@ def memory_payloads() -> dict[str, object]:
     trace = Receipt(
         id="m_trace",
         source="trace",
-        ts=_INTERACTED_ISO,
+        ts=f"{_INTERACTED_ISO}+08:00",
         session_id=_OTHER_SESSION,
         message_uuid=_node_uuid(0x29),
     )
