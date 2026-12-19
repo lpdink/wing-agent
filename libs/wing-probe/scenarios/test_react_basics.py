@@ -233,8 +233,10 @@ async def test_ask_roundtrip_and_header_prefixed_answer_feedback(probe: Probe) -
     assert [event["type"] for event in view.events()] == [
         "user_message_accepted",
         "turn_started",
+        "tool_execution_started",
         "ask",
         "ask_settled",
+        "tool_execution_finished",
         "turn_result",
         "done",
     ], [(event["type"], event["uuid"]) for event in view.events()]

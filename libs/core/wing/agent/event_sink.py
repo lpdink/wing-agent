@@ -26,10 +26,10 @@ run_turn / worker 循环（见 #187）。窗口把「报告动作不得失败」
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Callable, Generator
-from dataclasses import replace
+from collections.abc import Callable, Generator, Sequence
+from dataclasses import dataclass, replace
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from wing.common.logger import log
 from wing.event import (
@@ -45,6 +45,8 @@ from wing.event import (
     ToolCallEvent,
     ToolCallResultEvent,
     ToolCallStreamEvent,
+    ToolExecutionFinishedEvent,
+    ToolExecutionStartedEvent,
     ToolExecutionTiming,
     ToolExecutionTimingEvent,
     ToolResultTurnEvent,
@@ -62,6 +64,15 @@ from wing.request_context import get_request_context
 if TYPE_CHECKING:
     from wing.event import PendingUserMessage, WingEvent
     from wing.schema import LLMUsage, MediaRef, Message, MessageSender, ToolCall
+
+
+@dataclass(frozen=True)
+class ToolExecutionCompletion:
+    """The small durable outcome assembled by the executor after a tool returns."""
+
+    tool_call_id: str
+    outcome: Literal["success", "error", "interrupted", "not_executed"]
+    duration_ms: int | None
 
 
 def _stamp_turn_duration(event: WingEvent) -> None:
@@ -111,11 +122,14 @@ class AgentEventSink:
         self,
         session_id: str,
         append_event: Callable[[WingEvent], None] | None = None,
+        append_events: Callable[[list[WingEvent]], None] | None = None,
     ) -> None:
         self._session_id = session_id
         # 事件落盘回调（ContextManager.append_event）——None 时纯内存
         # （无持久化语义的场景，如测试）。
         self._append_event = append_event
+        self._append_events = append_events
+        self._lifecycle_payloads: dict[tuple[str, str, str], tuple[object, ...]] = {}
         # 降级发射窗口（见 `best_effort`）：只由错误上报路径进入。
         self._best_effort = False
 
@@ -295,6 +309,69 @@ class AgentEventSink:
         )
 
     # ── Tool events ──
+
+    def _append_lifecycle_batch(self, events: list[WingEvent]) -> None:
+        if self._append_events is None:
+            return
+        prepared: list[WingEvent] = []
+        new_payloads: list[tuple[tuple[str, str, str], tuple[object, ...]]] = []
+        for event in events:
+            if not isinstance(
+                event, (ToolExecutionStartedEvent, ToolExecutionFinishedEvent)
+            ):
+                raise TypeError("lifecycle batch contains an unrelated event")
+            self._prepare(event)
+            phase = (
+                "started"
+                if isinstance(event, ToolExecutionStartedEvent)
+                else "finished"
+            )
+            call_id = event.tool_call_id
+            payload = (
+                (event.tool_call_id, event.tool_name)
+                if isinstance(event, ToolExecutionStartedEvent)
+                else (event.tool_call_id, event.outcome, event.duration_ms)
+            )
+            key = (self._session_id, call_id, phase)
+            previous = self._lifecycle_payloads.get(key)
+            if previous is not None:
+                if previous != payload:
+                    raise ValueError(f"conflicting tool lifecycle payload for {key!r}")
+                continue
+            prepared.append(event)
+            new_payloads.append((key, payload))
+        if prepared:
+            self._append_events(prepared)
+            self._lifecycle_payloads.update(new_payloads)
+
+    def tool_execution_started(self, tool_calls: Sequence[ToolCall]) -> None:
+        """Durably admit every call before any tool task is scheduled."""
+        self._append_lifecycle_batch(
+            [
+                ToolExecutionStartedEvent(
+                    session_id=self._session_id,
+                    tool_call_id=tc.id,
+                    tool_name=tc.name,
+                )
+                for tc in tool_calls
+            ]
+        )
+
+    def tool_execution_finished(
+        self, completions: Sequence[ToolExecutionCompletion]
+    ) -> None:
+        """Write commit markers after the assistant/tool message batch."""
+        self._append_lifecycle_batch(
+            [
+                ToolExecutionFinishedEvent(
+                    session_id=self._session_id,
+                    tool_call_id=completion.tool_call_id,
+                    outcome=completion.outcome,
+                    duration_ms=completion.duration_ms,
+                )
+                for completion in completions
+            ]
+        )
 
     def tool_started(self, tc: ToolCall) -> None:
         self.emit(ToolCallEvent.from_tool_call(tc, self._session_id))

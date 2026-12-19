@@ -12,8 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import os
 import time
+from pathlib import Path
 from collections.abc import Generator
+from typing import Literal
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -27,7 +30,7 @@ from wing.schema import MediaRef, Message, Tool, ToolCall, ToolError, ToolOutput
 from wing.spill import truncate_with_spill
 from wing.telemetry.errors import record_error
 
-from .event_sink import AgentEventSink
+from .event_sink import AgentEventSink, ToolExecutionCompletion
 from .tool_context import (
     ToolExecutionOrigin,
     _tool_execution_measurement,
@@ -62,18 +65,13 @@ class _ToolExecutionClock:
 
 @dataclass(frozen=True)
 class _ToolCallOutcome:
-    """一次工具调用的判定结果：正文 + 成功位 + 媒体引用。
-
-    与 :class:`~wing.schema.ToolOutput` 的分工：那是工具**返回**什么（给工具写
-    成功位等于让它自报成功），本类型是执行器**判定**的终态。``_execute_one`` 的
-    五个 ``finish()`` 终态里，事件与落盘位由同一个值产出；``_exec_one`` 的外壳
-    兜底（第六个终态）不经 ``finish()``：截断炸在终态事件之后时，事件停在成功与
-    未截断正文，落盘改写成失败。
-    """
+    """一次工具调用的判定结果：正文、成功位、执行位和媒体引用。"""
 
     content: str
     success: bool
     media: list[MediaRef] | None = None
+    executed: bool = True
+    duration_ms: int | None = None
 
 
 # 被打断的未完成工具调用写入的统一结果内容。
@@ -81,6 +79,28 @@ INTERRUPTED_RESULT = "Tool call interrupted by user."
 
 # 取消处理路径中等待工具 task 收尸的超时（秒）。
 _INTERRUPT_GATHER_TIMEOUT = 5.0
+
+
+def _execution_barrier(name: str) -> None:
+    """Pause at an opt-in crash barrier used by the real gateway probe."""
+    if os.environ.get("WING_TOOL_EXECUTION_BARRIER") != name:
+        return
+    root = Path(os.environ["WING_TOOL_EXECUTION_BARRIER_DIR"])
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "entered").write_text(name, encoding="utf-8")
+    release = root / "release"
+    while not release.exists():
+        time.sleep(0.01)
+
+
+def _completion_outcome(
+    outcome: _ToolCallOutcome,
+) -> Literal["success", "error", "interrupted", "not_executed"]:
+    if not outcome.executed:
+        return "not_executed"
+    if outcome.success:
+        return "success"
+    return "error"
 
 
 def current_tool_call_id() -> str | None:
@@ -116,6 +136,13 @@ class ToolExecutor:
         self._sink = sink
         self._tools: dict[str, Tool] = {}
         self._tool_clocks: dict[str, _ToolExecutionClock] = {}
+        self._finished_facts: list[ToolExecutionCompletion] = []
+
+    def take_finished_facts(self) -> list[ToolExecutionCompletion]:
+        """Transfer outcomes that become durable after tool messages commit."""
+        facts = self._finished_facts
+        self._finished_facts = []
+        return facts
 
     def tool_execution_timings(self) -> dict[str, ToolExecutionTiming]:
         return {
@@ -159,10 +186,12 @@ class ToolExecutor:
         model: str,
         *,
         workspace: str | None = None,
+        durable_lifecycle: bool = False,
     ) -> list[Message]:
         """并发执行所有 tool calls，返回对应的 tool 消息列表。
 
         model 和 workspace 取自发起调用的轮次。中断时抛 InterruptedToolResults。
+        正常 ReAct 轮次通过 durable_lifecycle 开启持久事实边界。
         """
         log.info(f"exec_tool_calls: executing {len(pending_tool_calls)} tool calls")
         origin = ToolExecutionOrigin(model_name=model, workspace=workspace)
@@ -170,8 +199,22 @@ class ToolExecutor:
         # Batch-local ownership keeps late cancellation cleanup off the next batch's map.
         clocks: dict[str, _ToolExecutionClock] = {}
         self._tool_clocks = clocks
+        self._finished_facts = []
 
         interruption_hints: dict[int, tuple[str, float]] = {}
+
+        if durable_lifecycle:
+            try:
+                _execution_barrier("before_started")
+                self._sink.tool_execution_started(pending_tool_calls)
+            except BaseException:
+                clocks.clear()
+                if self._tool_clocks is clocks:
+                    self._tool_clocks = {}
+                raise
+            _execution_barrier("after_started_fsync")
+        for tc in pending_tool_calls:
+            self._sink.tool_started(tc)
 
         async def _exec_one(index: int, tc: ToolCall) -> Message:
             def register_hint(hint: str) -> None:
@@ -190,13 +233,23 @@ class ToolExecutor:
             except Exception as e:
                 log.error(f"exec_tool_calls: unexpected error in tool '{tc.name}': {e}")
                 outcome = _ToolCallOutcome(
-                    content=f"Error executing tool '{tc.name}': {e}", success=False
+                    content=f"Error executing tool '{tc.name}': {e}",
+                    success=False,
+                    executed=True,
                 )
             finally:
                 clocks.pop(call_id, None)
                 _tool_interruption_hint.reset(hint_token)
                 _tool_execution_origin.reset(origin_token)
                 _current_tool_call_id.reset(token)
+            if durable_lifecycle:
+                self._finished_facts.append(
+                    ToolExecutionCompletion(
+                        tool_call_id=call_id,
+                        outcome=_completion_outcome(outcome),
+                        duration_ms=outcome.duration_ms,
+                    )
+                )
             # media 为空时置 None：无媒体消息的落盘记录与引入 media 之前完全一致。
             return Message(
                 role="tool",
@@ -271,6 +324,14 @@ class ToolExecutor:
                     duration_ms=duration_ms,
                     interrupted=True,
                 )
+                if durable_lifecycle:
+                    self._finished_facts.append(
+                        ToolExecutionCompletion(
+                            tool_call_id=tc.id,
+                            outcome="interrupted",
+                            duration_ms=duration_ms,
+                        )
+                    )
 
             synthesized = sum(1 for item in raw if not isinstance(item, Message))
             log.info(f"exec_tool_calls: interrupted ({synthesized} synthesized)")
@@ -295,7 +356,6 @@ class ToolExecutor:
         结果由 execute() 直接发射、不经这里，同样不会被记成一次执行。
         """
         call_id = tc.id
-        self._sink.tool_started(tc)
         started = time.monotonic()
 
         def finish(
@@ -306,17 +366,22 @@ class ToolExecutor:
             executed: bool = True,
         ) -> _ToolCallOutcome:
             """发射工具终态事件，并把同一判定打包给调用方（落盘用）。"""
+            duration_ms = int((time.monotonic() - started) * 1000) if executed else None
             self._sink.tool_finished(
                 tc,
                 content,
                 success=success,
                 model=model,
                 media=media,
-                duration_ms=(
-                    int((time.monotonic() - started) * 1000) if executed else None
-                ),
+                duration_ms=duration_ms,
             )
-            return _ToolCallOutcome(content=content, success=success, media=media)
+            return _ToolCallOutcome(
+                content=content,
+                success=success,
+                media=media,
+                executed=executed,
+                duration_ms=duration_ms,
+            )
 
         # 参数 JSON 解析失败（provider 已容错并置 arguments_error）：不执行工具，把错误现场作为结果回灌给模型
         # 自纠——与 unknown-tool 同级的正常失败路径，MUST NOT 抛异常（抛了会触发整轮重试，丢弃本轮

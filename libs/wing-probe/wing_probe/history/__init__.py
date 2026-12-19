@@ -26,6 +26,7 @@ from wing_probe.history.invariants import (
     DERIVED_FLAT_FIELDS,
     FORK_METADATA_FIELDS,
     FORK_SNAPSHOT_FIELDS,
+    TOOL_EXECUTION_EVENT_TYPES,
     TRANSIENT_EVENT_TYPES,
     assert_chain_invariants,
     assert_compact_transition,
@@ -35,6 +36,7 @@ from wing_probe.history.invariants import (
     assert_rewind_transition,
     assert_tool_pairing,
     fork_metadata,
+    tool_execution_states,
 )
 from wing_probe.history.view import (
     COMPACT_PREFIX,
@@ -73,6 +75,7 @@ __all__ = [
     "MESSAGE_ROLES",
     "REWIND_TO_ROOT_CONTENT",
     "TOPOLOGY_KEYS",
+    "TOOL_EXECUTION_EVENT_TYPES",
     "TRANSIENT_EVENT_TYPES",
     "HistoryAssertionError",
     "HistoryView",
@@ -95,5 +98,6 @@ __all__ = [
     "read_metadata",
     "record_uuid",
     "semantic_diff",
+    "tool_execution_states",
     "truncate",
 ]

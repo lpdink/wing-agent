@@ -65,6 +65,11 @@ DELTA_EVENT_TYPES: frozenset[str] = frozenset({"text", "reasoning", "tool_call_s
 
 #: 扩展黑名单：产品中 ``persist=False`` 的全部事件类型（只读参考 ``libs/core/wing/event/*.py``）。语义是"只广播、
 #: 不落盘、无 Message 孪生"——出现在 ``history.jsonl`` 里即为持久化语义被破坏（比 spec 的最低要求更严）。
+TOOL_EXECUTION_EVENT_TYPES: frozenset[str] = frozenset(
+    {"tool_execution_started", "tool_execution_finished"}
+)
+
+
 TRANSIENT_EVENT_TYPES: frozenset[str] = DELTA_EVENT_TYPES | frozenset(
     {
         # event/react.py
@@ -98,8 +103,67 @@ TRANSIENT_EVENT_TYPES: frozenset[str] = DELTA_EVENT_TYPES | frozenset(
     }
 )
 
+
 #: fork 的 metadata 快照必需字段：``model_id`` / ``model_name`` / ``provider_name`` 是模型的**身份三元组**
 #: （引用词 + 运行期事实快照）：fork 快照必须一次写全，resume 才不丢身份。
+def tool_execution_states(
+    records: Sequence[Mapping[str, Any]], expected_ids: Sequence[str] = ()
+) -> dict[str, str]:
+    """Classify lifecycle records without importing the product runtime."""
+    started: dict[str, Mapping[str, Any]] = {}
+    finished: dict[str, Mapping[str, Any]] = {}
+    messages: set[str] = set()
+    for record in records:
+        event_type = record.get("type")
+        call_id = record.get("tool_call_id")
+        call_id_value = call_id if isinstance(call_id, str) else ""
+        if event_type in TOOL_EXECUTION_EVENT_TYPES and not call_id_value:
+            raise HistoryAssertionError("lifecycle fact has no non-empty call id")
+        if event_type == "tool_execution_started":
+            if call_id_value in started:
+                raise HistoryAssertionError(
+                    f"duplicate started fact: {call_id_value!r}"
+                )
+            started[call_id_value] = record
+        elif event_type == "tool_execution_finished":
+            if call_id_value in finished:
+                raise HistoryAssertionError(
+                    f"duplicate finished fact: {call_id_value!r}"
+                )
+            finished[call_id_value] = record
+        elif record.get("role") == "tool" and call_id_value:
+            if call_id_value in messages:
+                raise HistoryAssertionError(
+                    f"duplicate tool message: {call_id_value!r}"
+                )
+            messages.add(call_id_value)
+    missing = set(finished) - set(started)
+    if missing:
+        raise HistoryAssertionError(
+            f"finished fact has no started fact: {sorted(missing)}"
+        )
+    call_ids = list(dict.fromkeys([*expected_ids, *started, *finished]))
+    states: dict[str, str] = {}
+    for call_id in call_ids:
+        if call_id not in started:
+            if call_id in messages or call_id in finished:
+                raise HistoryAssertionError(
+                    f"lifecycle evidence is missing started fact: {call_id!r}"
+                )
+            states[call_id] = "not_started"
+        elif call_id not in messages:
+            if call_id in finished:
+                raise HistoryAssertionError(
+                    f"finished fact has no tool message: {call_id!r}"
+                )
+            states[call_id] = "started_unknown"
+        elif call_id not in finished:
+            states[call_id] = "returned_uncommitted"
+        else:
+            states[call_id] = "committed"
+    return states
+
+
 FORK_METADATA_FIELDS: tuple[str, ...] = (
     "forked_from",
     "workspace",

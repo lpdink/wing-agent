@@ -1036,6 +1036,83 @@ class ContextManager:
         """
         self._messages.append(event)
 
+    def append_events(self, events: list["WingEvent"]) -> None:
+        """将一批事件作为一个 history 写入批次追加。"""
+        from wing.context.tool_execution import ToolExecutionHistoryError
+        from wing.event import ToolExecutionFinishedEvent, ToolExecutionStartedEvent
+
+        if self._messages.load_errors:
+            raise ToolExecutionHistoryError(
+                "unreadable history records: " + "; ".join(self._messages.load_errors)
+            )
+        existing: dict[tuple[str, str], tuple[object, ...]] = {}
+        started_ids: set[str] = set()
+        for node in self._messages.walk_full_chain():
+            if isinstance(node, ToolExecutionStartedEvent):
+                key = (node.tool_call_id, "started")
+                payload = (node.tool_call_id, node.tool_name)
+                started_ids.add(node.tool_call_id)
+            elif isinstance(node, ToolExecutionFinishedEvent):
+                key = (node.tool_call_id, "finished")
+                payload = (node.tool_call_id, node.outcome, node.duration_ms)
+            else:
+                continue
+            if key in existing:
+                raise ToolExecutionHistoryError(f"duplicate lifecycle key: {key!r}")
+            existing[key] = payload
+
+        batch_started = {
+            event.tool_call_id
+            for event in events
+            if isinstance(event, ToolExecutionStartedEvent)
+        }
+        missing = {
+            event.tool_call_id
+            for event in events
+            if isinstance(event, ToolExecutionFinishedEvent)
+            and event.tool_call_id not in started_ids | batch_started
+        }
+        if missing:
+            raise ToolExecutionHistoryError(
+                f"finished fact has no started fact: {', '.join(sorted(missing))}"
+            )
+
+        new_events: list[ChainNode] = []
+        for event in events:
+            if isinstance(event, ToolExecutionStartedEvent):
+                key = (event.tool_call_id, "started")
+                payload = (event.tool_call_id, event.tool_name)
+            elif isinstance(event, ToolExecutionFinishedEvent):
+                key = (event.tool_call_id, "finished")
+                payload = (event.tool_call_id, event.outcome, event.duration_ms)
+            else:
+                new_events.append(event)
+                continue
+            previous = existing.get(key)
+            if previous is not None:
+                if previous != payload:
+                    raise ToolExecutionHistoryError(
+                        f"conflicting lifecycle payload: {key!r}"
+                    )
+                continue
+            if any(
+                isinstance(
+                    other, (ToolExecutionStartedEvent, ToolExecutionFinishedEvent)
+                )
+                and (
+                    other.tool_call_id,
+                    "started"
+                    if isinstance(other, ToolExecutionStartedEvent)
+                    else "finished",
+                )
+                == key
+                for other in new_events
+            ):
+                raise ToolExecutionHistoryError(f"duplicate lifecycle key: {key!r}")
+            new_events.append(event)
+            existing[key] = payload
+        self._messages.extend(new_events)
+
     def _last_prompt_tokens(self) -> int | None:
         """服务端回传的真实 context 大小（信任区间里最后一条 assistant 的 usage）。
 

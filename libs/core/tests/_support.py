@@ -252,6 +252,12 @@ class RecordingSink:
     def __init__(self) -> None:
         self.finished: list[dict[str, Any]] = []
 
+    def tool_execution_started(self, tool_calls: list[ToolCall]) -> None:
+        pass
+
+    def tool_execution_finished(self, completions: list[Any]) -> None:
+        pass
+
     def tool_started(self, tc: ToolCall) -> None:
         pass
 

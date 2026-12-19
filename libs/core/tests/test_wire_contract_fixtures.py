@@ -1669,7 +1669,13 @@ def test_event_frames_carry_non_null_naive_created_at() -> None:
 
 #: 网关唯一不下发的事件类型：`gateway/server.py:606` 的 `_on_event` 直接 `return`
 #: （进程内的 stop-reason 信号，随 usage 帧走，永不上线）。
-_NEVER_BROADCAST: frozenset[str] = frozenset({"llm_call_finished"})
+_NEVER_BROADCAST: frozenset[str] = frozenset(
+    {
+        "llm_call_finished",
+        "tool_execution_started",
+        "tool_execution_finished",
+    }
+)
 #: 连接作用域的列表更新：不在 `EVENT_TYPES` 里（无事件元数据、无 session 归属）。
 _LIST_FRAME_TYPES: frozenset[str] = frozenset(
     {"session_list_changed", "session_list_reset"}

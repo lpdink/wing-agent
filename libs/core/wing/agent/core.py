@@ -138,6 +138,7 @@ class WingAgent:
         self._sink = AgentEventSink(
             session_id=self.session_id,
             append_event=context_manager.append_event,
+            append_events=context_manager.append_events,
         )
         self.context_manager.on_background_compaction_failure = (
             self._notice_background_compaction_failure
