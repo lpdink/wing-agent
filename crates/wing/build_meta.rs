@@ -70,7 +70,7 @@ fn unique_dirs(git_dir: Option<&Path>, common_dir: Option<&Path>) -> Vec<PathBuf
 fn directory_watch_paths(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for dir in dirs {
-        for name in ["HEAD", "refs", "packed-refs"] {
+        for name in ["HEAD", "refs", "packed-refs", "reftable"] {
             let path = dir.join(name);
             if path.exists() && !paths.contains(&path) {
                 paths.push(path);
@@ -209,6 +209,13 @@ mod tests {
         let head = dir.join("HEAD");
         std::fs::write(&head, "0123456789abcdef0123456789abcdef01234567\n").unwrap();
 
+        assert_eq!(git_watch_paths(Some(&dir), Some(&dir)), vec![head.clone()]);
+
+        std::fs::write(
+            &head,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+        )
+        .unwrap();
         assert_eq!(git_watch_paths(Some(&dir), Some(&dir)), vec![head]);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -241,7 +248,11 @@ mod tests {
         let packed_refs = common.join("packed-refs");
         std::fs::create_dir_all(reference.parent().unwrap()).unwrap();
         std::fs::write(&head, "ref: refs/heads/feature\n").unwrap();
-        std::fs::write(&packed_refs, "# packed-refs with: peeled\n").unwrap();
+        std::fs::write(
+            &packed_refs,
+            "# packed-refs with: peeled\n0123456789abcdef0123456789abcdef01234567 refs/heads/feature\n",
+        )
+        .unwrap();
 
         assert_eq!(
             git_watch_paths(Some(&worktree), Some(&common)),
@@ -252,6 +263,26 @@ mod tests {
         assert_eq!(
             git_watch_paths(Some(&worktree), Some(&common)),
             vec![head, reference]
+        );
+        std::fs::remove_dir_all(worktree).unwrap();
+        std::fs::remove_dir_all(common).unwrap();
+    }
+
+    #[test]
+    fn reftable_storage_is_kept_in_the_conservative_fallback() {
+        let worktree = test_dir("reftable-worktree");
+        let common = test_dir("reftable-common");
+        let head = worktree.join("HEAD");
+        let refs = common.join("refs");
+        let reftable = common.join("reftable");
+        std::fs::create_dir_all(&refs).unwrap();
+        std::fs::create_dir_all(&reftable).unwrap();
+        std::fs::write(&head, "ref: refs/heads/feature\n").unwrap();
+        std::fs::write(reftable.join("tables.list"), "000000000001-0.ref\n").unwrap();
+
+        assert_eq!(
+            git_watch_paths(Some(&worktree), Some(&common)),
+            vec![head, refs, reftable]
         );
         std::fs::remove_dir_all(worktree).unwrap();
         std::fs::remove_dir_all(common).unwrap();
