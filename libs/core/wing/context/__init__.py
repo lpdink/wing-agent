@@ -25,7 +25,7 @@ from .compaction import (
     pick_cut,
     resolve_context_tokens,
 )
-from .manager import ContextManager, record_manual_compaction_failure
+from .manager import ContextManager
 from .resources import preview_context_prompts
 from .snapshot import RequestSnapshot
 
@@ -41,6 +41,5 @@ __all__ = [
     "pick_cut",
     "preview_context_prompts",
     "resolve_context_tokens",
-    "record_manual_compaction_failure",
     "empty_report",
 ]

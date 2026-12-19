@@ -6,5 +6,5 @@
 由 ``@tool_registry.register(...)`` 装饰器完成注册。
 
 Bash / Read / Write / Edit / Glob / Grep / ReadImage / AskUserQuestion / TodoWrite /
-MemorySave / MemoryQuery
+MemoryWrite / MemoryQuery
 """

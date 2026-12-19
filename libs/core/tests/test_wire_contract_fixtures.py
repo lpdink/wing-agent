@@ -42,8 +42,8 @@ Rust 镜像声明 ``DateTime<Utc>``（要求时区偏移）→ 整个列表响�
 ``wire_events.jsonl``（WS 事件帧：``EVENT_TYPES`` 里的**全部**可广播类型 + 两个列表帧 +
 旁路四型，一类型至少一帧）。
 
-``memory_wire.json`` 直接使用 Python 请求、公开结果与错误响应模型的序列化，覆盖来源、
-搜索摘要、展开、空结果与警告。Rust 契约和 CLI 的 loopback 用例均读取该产物。
+``memory_wire.json`` 的请求由 Python 协议模型序列化。响应取自真实 Memory router，
+覆盖来源、搜索摘要、展开、空页、警告与错误。Rust 契约和 CLI loopback 用例读取该产物。
 
 消费方：``crates/wing-api-client/tests/wire_contract.rs``（HTTP 列表面 + 旁路响应 +
 ``/api/session/info`` + 状态响应 + 创建响应）与 ``crates/wing/tests/wire_contract.rs``
@@ -66,6 +66,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from types import SimpleNamespace
 from typing import TypedDict, cast
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from _support import REPO_ROOT
@@ -122,12 +123,31 @@ from wing.event import (
     UserMessagesDroppedEvent,
     wire_dump,
 )
-from wing.gateway.protocol.errors import error_response
-from wing.gateway.protocol.memory import MemoryQueryRequest, MemorySaveRequest
+from wing.gateway.protocol.memory import (
+    MemoryCreateRequest,
+    MemoryListRequest,
+    MemorySearchRequest,
+    MemoryUpdateRequest,
+)
 from wing.gateway.protocol.session import AsideResponse, AsideUsage
+from wing.gateway.routes.memory import router as memory_router
 from wing.gateway.routes.session import router as session_router
 from wing.gateway.session_list import SessionListWatch, _list_row
-from wing.memory.types import Detail, Hit, Origin, QueryResult, Receipt
+from wing.memory.service import MemoryService
+from wing.memory.types import (
+    DEFAULT_LIMIT,
+    Detail,
+    Hit,
+    MemoryBusy,
+    MemoryKernel,
+    MemorySchemaError,
+    MemoryTraceReadOnly,
+    MemoryUnavailable,
+    MemoryWriteUnconfirmed,
+    Page,
+    Receipt,
+    TraceState,
+)
 from wing.schema import (
     HistoryMessage,
     MediaRef,
@@ -1155,121 +1175,195 @@ def memory_settings_node_payload() -> str:
 def memory_payloads() -> dict[str, object]:
     summary = "归档优先读 history.jsonl"
     content = "Read the plain history first.\n    Preserve indentation.\n"
-    saved = Receipt(id="m_example", source="explicit", ts=_CREATED_ISO)
+    created = Receipt(id=418, source="explicit", ts=f"{_CREATED_ISO}Z")
+    origin = {
+        "session_id": _SESSION,
+        "model_name": "model-a",
+        "workspace": "/tmp/fixture",
+    }
+    dream = Receipt(
+        id=1842,
+        source="dream",
+        ts=f"{_CREATED_ISO}Z",
+        updated_at=f"{_INTERACTED_ISO}Z",
+        message_uuid=_node_uuid(0x28),
+        **origin,
+    )
     trace = Receipt(
-        id="m_trace",
+        id=9_007_199_254_740_993,
         source="trace",
         ts=f"{_INTERACTED_ISO}+08:00",
         session_id=_OTHER_SESSION,
         message_uuid=_node_uuid(0x29),
     )
-    bodies = {
-        "save_human": MemorySaveRequest(summary=summary, content=content),
-        "save_agent": MemorySaveRequest(
-            summary=summary,
-            content=content,
-            origin=Origin(
-                session_id=_SESSION, model_name="model-a", workspace="/tmp/fixture"
-            ),
+    warning = "History indexing is still catching up."
+    requests = {
+        "create_human": MemoryCreateRequest(summary=summary, content=content),
+        "create_agent": MemoryCreateRequest.model_validate(
+            {"summary": summary, "content": content, "origin": origin}
         ),
-        "save_agent_without_workspace": MemorySaveRequest(
-            summary=summary,
-            content=content,
-            origin=Origin(session_id=_SESSION, model_name="model-a"),
+        "create_agent_without_workspace": MemoryCreateRequest.model_validate(
+            {
+                "summary": summary,
+                "content": content,
+                "origin": {"session_id": _SESSION, "model_name": "model-a"},
+            }
         ),
-        "query_text": MemoryQueryRequest(text="归档"),
-        "query_text_with_limit": MemoryQueryRequest(text="归档", limit=3),
-        "query_id": MemoryQueryRequest(id=trace.id),
-        "saved_human": saved,
-        "saved_agent": saved.model_copy(update={"session_id": _SESSION}),
-        "search_results": QueryResult(
-            items=[
-                Hit(id=saved.id, source=saved.source, summary=summary, ts=saved.ts),
-                Hit(id="m_dream", source="dream", summary="Check the gzip archive"),
-                Hit(**trace.model_dump(), summary="Bash · failed · gzip"),
-            ]
+        "list_default": MemoryListRequest(),
+        "list_filtered": MemoryListRequest(
+            sources=["explicit", "dream"],
+            workspace="/tmp/fixture",
+            limit=1,
+            offset=100,
         ),
-        "explicit_detail": QueryResult(
-            items=[
-                Detail(
-                    id=saved.id, source=saved.source, summary=summary, content=content
-                )
-            ]
+        "search_text": MemorySearchRequest(text="归档"),
+        "search_filtered": MemorySearchRequest(
+            text="history.jsonl",
+            sources=["trace"],
+            session_id=_OTHER_SESSION,
+            model_name="model-a",
+            message_uuid=trace.message_uuid,
+            since=f"{_CREATED_ISO}+08:00",
+            until=f"{_INTERACTED_ISO}+08:00",
+            limit=2,
+            offset=0,
         ),
-        "trace_detail": QueryResult(
-            items=[
-                Detail(
-                    **trace.model_dump(),
-                    content="Bash · failed\n$ gzip -t history.jsonl.gz",
-                )
-            ],
-            warnings=["History indexing is still catching up."],
-        ),
-        "empty_results": QueryResult(items=[]),
+        "update_summary": MemoryUpdateRequest(summary=summary),
+        "update_content": MemoryUpdateRequest(content=content),
     }
-    payloads = {
-        key: body.model_dump(
-            mode="json",
-            exclude_none=True,
-            exclude_unset=isinstance(body, MemoryQueryRequest),
+    explicit_hit = Hit(**created.model_dump(), summary=summary)
+    dream_hit = Hit(**dream.model_dump(), summary="Check the gzip archive")
+    trace_hit = Hit(**trace.model_dump(), summary="Bash · failed · gzip")
+    payloads: dict[str, object] = {
+        key: body.model_dump(mode="json", exclude_unset=True)
+        for key, body in requests.items()
+    }
+    memory = SimpleNamespace(
+        create=AsyncMock(),
+        browse=AsyncMock(),
+        get=AsyncMock(),
+        update=AsyncMock(),
+        delete=AsyncMock(),
+    )
+    runtime = SimpleNamespace(memory=memory)
+    app = FastAPI()
+    app.state.server = SimpleNamespace(runtime=runtime)
+    app.include_router(memory_router)
+    client = TestClient(app, follow_redirects=False)
+
+    def capture(
+        method: str, path: str, status: int, request: str | None = None
+    ) -> object:
+        response = client.request(
+            method,
+            f"/api/memory{path}",
+            json=payloads[request] if request is not None else None,
         )
-        for key, body in bodies.items()
-    }
-    return {
-        **payloads,
-        "not_found": json.loads(bytes(error_response(404, "Memory not found").body)),
-        "busy": json.loads(
-            bytes(
-                error_response(
-                    503,
-                    "Memory storage is busy. This save did not commit. Retry shortly.",
-                    error="memory_busy",
-                ).body
-            )
-        ),
-        "timed_out": json.loads(
-            bytes(error_response(504, "Memory save timed out").body)
-        ),
-        "unavailable": json.loads(
-            bytes(error_response(503, "Upstream closed before the save receipt").body)
-        ),
-    }
+        assert response.status_code == status, response.text
+        return response.json()
+
+    memory.create.return_value = created
+    payloads["created_human"] = capture("POST", "", 201, "create_human")
+    memory.create.return_value = Receipt(
+        id=419, source="explicit", ts=created.ts, **origin
+    )
+    payloads["created_agent"] = capture("POST", "", 201, "create_agent")
+    memory.create.return_value = memory.create.return_value.model_copy(
+        update={"workspace": None}
+    )
+    capture("POST", "", 201, "create_agent_without_workspace")
+
+    memory.browse.return_value = Page(items=[])
+    payloads["empty_page"] = capture("POST", "/list", 200, "list_default")
+    memory.browse.return_value = Page(items=[], warnings=[warning])
+    payloads["warned_empty_page"] = capture("POST", "/search", 200, "search_filtered")
+    memory.browse.return_value = Page(items=[dream_hit], next_offset=101)
+    payloads["list_page"] = capture("POST", "/list", 200, "list_filtered")
+    memory.browse.return_value = Page(
+        items=[explicit_hit, dream_hit, trace_hit], warnings=[warning]
+    )
+    payloads["search_page"] = capture("POST", "/search", 200, "search_text")
+
+    memory.get.return_value = Detail(**explicit_hit.model_dump(), content=content)
+    payloads["explicit_detail"] = capture("GET", f"/{created.id}", 200)
+    trace_detail = Detail(
+        **trace.model_dump(),
+        content="Bash · failed\n$ gzip -t history.jsonl.gz",
+        segment=2,
+        warnings=[warning],
+    )
+    for key, value in (
+        ("trace_detail", trace.ts),
+        ("trace_local_time_detail", _INTERACTED_ISO),
+        ("trace_unknown_time_detail", None),
+    ):
+        memory.get.return_value = trace_detail.model_copy(update={"ts": value})
+        payloads[key] = capture("GET", f"/{trace.id}", 200)
+    memory.update.return_value = dream
+    capture("PATCH", f"/{dream.id}", 200, "update_summary")
+    payloads["updated_dream"] = capture("PATCH", f"/{dream.id}", 200, "update_content")
+    memory.delete.return_value = created.id
+    payloads["deleted"] = capture("DELETE", f"/{created.id}", 200)
+
+    kernel = Mock(spec=MemoryKernel)
+    runtime.memory = MemoryService(kernel)
+    kernel.get.return_value = None
+    kernel.trace_state.return_value = TraceState(False, False)
+    payloads["not_found"] = capture("GET", f"/{created.id}", 404)
+    kernel.trace_state.return_value = TraceState(True, True)
+    payloads["not_found_with_paused_trace"] = capture("GET", f"/{trace.id}", 404)
+    kernel.update.side_effect = MemoryTraceReadOnly
+    payloads["trace_read_only"] = capture(
+        "PATCH", f"/{trace.id}", 409, "update_content"
+    )
+    for key, error, status in (
+        ("busy", MemoryBusy, 503),
+        ("schema_error", MemorySchemaError, 503),
+        ("write_unconfirmed", MemoryWriteUnconfirmed, 503),
+        ("timed_out", TimeoutError, 504),
+        ("unavailable", MemoryUnavailable, 503),
+    ):
+        kernel.create.side_effect = error
+        payloads[key] = capture("POST", "", status, "create_human")
+    return payloads
 
 
 @pytest.mark.parametrize(
     "model, body, field",
     [
-        (MemorySaveRequest, {"summary": 1, "content": "text"}, "summary"),
-        (MemorySaveRequest, {"summary": "note", "content": None}, "content"),
+        (MemoryCreateRequest, {"summary": 1, "content": "text"}, "summary"),
+        (MemoryCreateRequest, {"summary": "note", "content": None}, "content"),
         (
-            MemorySaveRequest,
+            MemoryCreateRequest,
             {"summary": "note", "content": "text", "origin": None},
             "origin",
         ),
         (
-            MemorySaveRequest,
+            MemoryCreateRequest,
             {"summary": "note", "content": "text", "source": "trace"},
             "source",
         ),
-        (MemoryQueryRequest, {"text": None}, "text"),
-        (MemoryQueryRequest, {"id": None}, "id"),
-        (MemoryQueryRequest, {"limit": None}, "limit"),
-        (MemoryQueryRequest, {"limit": "5"}, "limit"),
-        (MemoryQueryRequest, {"limit": True}, "limit"),
-        (MemoryQueryRequest, {"limit": 5.0}, "limit"),
-        (MemoryQueryRequest, {"text": []}, "text"),
-        (MemoryQueryRequest, {"id": 3}, "id"),
-        (MemoryQueryRequest, {"sources": ["trace"]}, "sources"),
+        (MemoryListRequest, {"id": 3}, "id"),
+        (MemoryListRequest, {"text": "note"}, "text"),
+        (MemoryListRequest, {"limit": None}, "limit"),
+        (MemoryListRequest, {"limit": "5"}, "limit"),
+        (MemoryListRequest, {"limit": True}, "limit"),
+        (MemoryListRequest, {"limit": 5.0}, "limit"),
+        (MemoryListRequest, {"offset": False}, "offset"),
+        (MemoryListRequest, {"sources": "trace"}, "sources"),
+        (MemoryListRequest, {"sources": [1]}, "sources"),
+        (MemoryListRequest, {"workspace": None}, "workspace"),
+        (MemorySearchRequest, {}, "text"),
+        (MemorySearchRequest, {"text": None}, "text"),
+        (MemorySearchRequest, {"text": []}, "text"),
+        (MemoryUpdateRequest, {"content": None}, "content"),
+        (MemoryUpdateRequest, {"id": 3}, "id"),
     ],
 )
-def test_memory_request_shape_is_strict(
-    model: type[MemorySaveRequest] | type[MemoryQueryRequest],
-    body: dict[str, object],
-    field: str,
-) -> None:
+def test_memory_request_shape_is_strict(model, body, field) -> None:
     with pytest.raises(ValidationError) as exc:
         model.model_validate(body)
-    assert exc.value.errors()[0]["loc"] == (field,)
+    assert exc.value.errors()[0]["loc"][0] == field
 
 
 @pytest.mark.parametrize(
@@ -1283,33 +1377,34 @@ def test_memory_request_shape_is_strict(
 )
 def test_memory_origin_is_strict(origin: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
-        MemorySaveRequest.model_validate(
+        MemoryCreateRequest.model_validate(
             {"summary": "note", "content": "text", "origin": origin}
         )
 
 
 def test_memory_schema_describes_omission_without_null() -> None:
-    save_schema = MemorySaveRequest.model_json_schema()
-    assert set(save_schema["required"]) == {"summary", "content"}
-    origin = save_schema["properties"]["origin"]
-    assert set(origin) == {"$ref"}
-    origin_schema = save_schema["$defs"][origin["$ref"].rsplit("/", 1)[-1]]
-    assert set(origin_schema["required"]) == {"session_id", "model_name"}
-    workspace = origin_schema["properties"]["workspace"]
-    assert workspace["type"] == "string" and "default" not in workspace
-
-    query_schema = MemoryQueryRequest.model_json_schema()
-    assert not query_schema.get("required")
-    for key in ("text", "id"):
-        prop = query_schema["properties"][key]
-        assert prop["type"] == "string" and "default" not in prop
-    assert query_schema["properties"]["limit"]["default"] == 5
+    for model, required in (
+        (MemoryCreateRequest, {"summary", "content"}),
+        (MemoryListRequest, set()),
+        (MemorySearchRequest, {"text"}),
+        (MemoryUpdateRequest, set()),
+    ):
+        schema = model.model_json_schema()
+        assert set(schema.get("required", [])) == required
+        assert '"type": "null"' not in json.dumps(schema)
+        assert '"default"' not in json.dumps(schema)
+    assert MemoryListRequest().model_dump(exclude_unset=True) == {}
 
 
 def test_memory_business_validation_belongs_to_service() -> None:
-    assert MemorySaveRequest(summary="", content="").origin is None
-    assert MemoryQueryRequest().limit == 5
-    assert MemoryQueryRequest(text="", id="", limit=0).limit == 0
+    assert MemoryCreateRequest(summary="", content="").origin is None
+    assert MemoryListRequest(limit=0).limit == 0
+    assert MemoryListRequest(sources=["unknown"]).sources == ["unknown"]
+    assert (
+        MemorySearchRequest(text="", limit=DEFAULT_LIMIT + 100).limit
+        == DEFAULT_LIMIT + 100
+    )
+    assert MemoryUpdateRequest().model_dump(exclude_unset=True) == {}
 
 
 def _render(value: object) -> str:

@@ -136,6 +136,28 @@ class TestPreflight:
         assert "GET" in resp.headers["access-control-allow-methods"]
         assert "authorization" in resp.headers["access-control-allow-headers"].lower()
 
+    @pytest.mark.parametrize("method", ["PATCH", "DELETE"])
+    @pytest.mark.parametrize("origin", [LOOPBACK_ORIGINS[0], CONFIGURED_ORIGIN])
+    def test_memory_mutation_preflights_preserve_request_auth(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, origin: str
+    ) -> None:
+        path = "/api/memory/1"
+        with _gateway(tmp_path, monkeypatch, auth_enabled=True) as tc:
+            resp = tc.options(
+                path,
+                headers={
+                    "Origin": origin,
+                    "Access-Control-Request-Method": method,
+                    "Access-Control-Request-Headers": "x-api-key, content-type",
+                },
+            )
+            assert resp.status_code == 200
+            assert _allow_origin(resp) == origin
+            assert method in resp.headers["access-control-allow-methods"]
+            denied = tc.request(method, path, headers={"Origin": origin})
+            assert denied.status_code == 401
+            assert _allow_origin(denied) == origin
+
     def test_preflight_for_foreign_origin_is_refused(self, client: TestClient) -> None:
         resp = client.options(
             "/api/workspace/list",

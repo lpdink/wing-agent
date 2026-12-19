@@ -132,6 +132,7 @@ class ToolRegistry:
         add_description: bool = False,
         namespace: str = DEFAULT_NAMESPACE,
         llm_name: str | None = None,
+        strict_args: bool = False,
     ) -> Callable[[Callable], Callable]:
         def decorator(fn: Callable) -> Callable:
             sig = inspect.signature(fn)
@@ -186,6 +187,7 @@ class ToolRegistry:
                 params=tool_params,
                 function=fn,
                 inject_agent_param=inject_agent_param,
+                strict_args=strict_args,
             )
             ns_map = self._namespaces.setdefault(namespace, {})
             if tool.name in ns_map:

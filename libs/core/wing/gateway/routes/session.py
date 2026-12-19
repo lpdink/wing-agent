@@ -69,7 +69,7 @@ from wing.gateway.routes._common import (
 from wing.common.utils import InvalidInputError, validate_session_id
 from wing.common.logger import log
 from wing.config import get_config
-from wing.context import CompactionAborted, record_manual_compaction_failure
+from wing.context import CompactionAborted
 from wing.event import SessionStatus
 from wing.media import file_too_large_message, sniff_image_mime, too_large_message
 from wing.agent import SessionBusyError
@@ -850,7 +850,6 @@ async def compact_session(
                 timeout=1200.0,
             )
         except asyncio.TimeoutError:
-            record_manual_compaction_failure()
             raise HTTPException(status_code=504, detail="compact timed out (1200s)")
         except LookupError:
             raise HTTPException(status_code=404, detail="session not found")
@@ -861,7 +860,6 @@ async def compact_session(
         except RuntimeError as e:
             raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:
-            record_manual_compaction_failure()
             log.error(f"compact failed: {e}")
             raise HTTPException(status_code=500, detail=f"compact failed: {e}")
 

@@ -21,7 +21,7 @@ from functools import partial
 
 from wing.common.logger import log
 from wing.config import get_config, get_wing_home
-from wing.event import ToolExecutionTiming
+from wing.event import NoticeEvent, ToolExecutionTiming
 from wing.hooks import hooks
 from wing.schema import MediaRef, Message, Tool, ToolCall, ToolError, ToolOutput
 from wing.spill import truncate_with_spill
@@ -251,6 +251,10 @@ class ToolExecutor:
                     instruction, started_at = hint
                     content = f"{instruction}\n{INTERRUPTED_RESULT}"
                     duration_ms = int((interrupted_at - started_at) * 1000)
+                    with self._sink.best_effort():
+                        self._sink.emit(
+                            NoticeEvent(level="warning", message=instruction)
+                        )
                 results.append(
                     Message(
                         role="tool",
@@ -339,6 +343,17 @@ class ToolExecutor:
             modified_tc = await hooks.invoke_async("before_tool_call", tc)
             if modified_tc is not None:
                 tc = modified_tc
+
+            if tool.strict_args:
+                allowed = {param.name for param in tool.params}
+                if unknown := tc.arguments.keys() - allowed:
+                    record_error("tool", "error")
+                    fields = ", ".join(param.name for param in tool.params)
+                    return finish(
+                        f"Unknown argument {min(unknown)!r} for {tool.effective_llm_name}. Use only {fields}.",
+                        success=False,
+                        executed=False,
+                    )
 
             # 参数过滤：远程工具（VAR_KEYWORD）全量透传
             sig = inspect.signature(tool.function)

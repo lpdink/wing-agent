@@ -5,19 +5,21 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from collections import Counter
 from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 from wing.aside import AsideResult, dream_spec
 from wing.common.logger import log
 from wing.event import NoticeEvent
 from wing.memory.service import MemoryService, validate_note
-from wing.memory.types import Document, InvalidMemory
+from wing.memory.types import DreamNote, InvalidMemory, MemoryWriteUnconfirmed
 from wing.request_context import reset_request_context, set_request_context
 from wing.schema.llm import TEXT_STOP_REASONS
+from wing.telemetry import registry
 
 if TYPE_CHECKING:
     from .aside import AsideChannel
@@ -27,6 +29,31 @@ if TYPE_CHECKING:
 _MIN_CALLS = 6
 _MAX_NOTES = 3
 _GENERATION_TIMEOUT_SECONDS = 120
+
+_DREAM_STARTED = registry.counter("wing_dream_started_total", "Dream batches admitted")
+_DREAM_FINISHED = registry.counter(
+    "wing_dream_finished_total",
+    "Dream batch outcomes (timeout means the Dream generation deadline expired)",
+    ("outcome",),
+)
+_DREAM_NOTES = registry.counter(
+    "wing_dream_notes_total", "Dream candidate note outcomes", ("outcome",)
+)
+_DREAM_STARTED.inc(0)
+for _outcome in (
+    "timeout",
+    "cancelled",
+    "generation_error",
+    "invalid",
+    "empty",
+    "unconfirmed",
+    "partial",
+    "write_error",
+    "saved",
+):
+    _DREAM_FINISHED.inc(0, outcome=_outcome)
+for _outcome in ("inserted", "failed", "unconfirmed", "skipped"):
+    _DREAM_NOTES.inc(0, outcome=_outcome)
 
 
 class DreamSlot:
@@ -232,23 +259,34 @@ class Dreaming:
                 return
             through = self._main_loop.successful_main_calls
             self._attempted_through = through
-            request_id = uuid.uuid4().hex
-            self._active_id = request_id
-            token = set_request_context(
-                request_id=request_id, session_id=self._agent.session_id
-            )
+            _DREAM_STARTED.inc()
+            outcome = "generation_error"
             try:
-                await self._dream(request_id, through)
+                request_id = uuid.uuid4().hex
+                self._active_id = request_id
+                token = set_request_context(
+                    request_id=request_id, session_id=self._agent.session_id
+                )
+                try:
+                    outcome = await self._dream(request_id, through)
+                finally:
+                    reset_request_context(token)
+            except asyncio.CancelledError:
+                outcome = "cancelled"
+                raise
             finally:
-                reset_request_context(token)
+                _DREAM_FINISHED.inc(outcome=outcome)
 
-    async def _dream(self, request_id: str, through: int) -> None:
+    async def _dream(self, request_id: str, through: int) -> str:
         agent = self._agent
         count = through - self._reviewed_through
+        outcome = "generation_error"
         try:
             workspace = str(agent.cwd) if agent.cwd is not None else None
             message_uuid = agent.context_manager.last_context_message_uuid()
-            ts = datetime.now().isoformat()
+            if message_uuid is None:
+                raise InvalidMemory("Dream requires a source message UUID.")
+            ts = datetime.now(UTC).isoformat()
             loop = asyncio.get_running_loop()
             deadline = loop.time() + _GENERATION_TIMEOUT_SECONDS
             generation = self._aside.start(dream_spec(count), request_id)
@@ -266,38 +304,39 @@ class Dreaming:
                     f"Dream generation timed out: session={agent.session_id} request={request_id}"
                 )
                 self._drain(generation)
-                return
+                return "timeout"
             result = generation.result()
             if self._active_id != request_id:
-                return
+                return "cancelled"
             log.info(
                 f"Dream usage: session={agent.session_id} request={request_id} through={through} "
                 f"prompt={result.usage.prompt_tokens} cached={result.usage.cached_tokens} "
                 f"completion={result.usage.completion_tokens}"
             )
+            outcome = "invalid"
             notes = _notes(result)
         except Exception as error:
-            if self._active_id == request_id:
-                log.warning(
-                    f"Dream failed: session={agent.session_id} "
-                    f"request={request_id} kind={type(error).__name__}"
-                )
-                message = (
-                    "记忆整理超时，未保存记录。"
-                    if isinstance(error, TimeoutError)
-                    else "记忆整理失败，未保存记录。"
-                )
-                self._notice("warning", message)
-            return
+            if self._active_id != request_id:
+                return "cancelled"
+            log.warning(
+                f"Dream failed: session={agent.session_id} "
+                f"request={request_id} kind={type(error).__name__}"
+            )
+            message = (
+                "记忆整理生成失败（调用超时），未保存记录。"
+                if isinstance(error, TimeoutError)
+                else "记忆整理失败，未保存记录。"
+            )
+            self._notice("warning", message)
+            return outcome
 
-        attempted = written = failed = 0
-        try:
-            for index, (summary, content) in enumerate(notes):
-                if self._active_id != request_id:
-                    break
-                document = Document(
-                    id=f"m_{request_id}_{index}",
-                    source="dream",
+        if not notes:
+            self._reviewed_through = through
+            return "empty"
+        outcome = await self._store_notes(
+            request_id,
+            [
+                DreamNote(
                     ts=ts,
                     session_id=agent.session_id,
                     message_uuid=message_uuid,
@@ -306,38 +345,62 @@ class Dreaming:
                     summary=summary,
                     content=content,
                 )
-                attempted += 1
+                for summary, content in notes
+            ],
+        )
+        if outcome == "saved":
+            self._reviewed_through = through
+            self._notice("info", f"记忆整理已保存 {len(notes)} 条。")
+        return outcome
+
+    async def _store_notes(self, request_id: str, notes: list[DreamNote]) -> str:
+        outcomes: Counter[str] = Counter()
+        try:
+            for index, note in enumerate(notes, start=1):
+                if self._active_id != request_id:
+                    break
+                outcome = "unconfirmed"
                 try:
-                    await self._memory.save(document)
+                    await self._memory.create_dream(note)
                 except Exception as error:
-                    if not isinstance(error, TimeoutError):
-                        failed += 1
+                    if not isinstance(error, (TimeoutError, MemoryWriteUnconfirmed)):
+                        outcome = "failed"
                     log.warning(
-                        f"Dream save failed: session={agent.session_id} "
-                        f"request={request_id} kind={type(error).__name__}"
+                        f"Dream save failed: session={self._agent.session_id} "
+                        f"request={request_id} candidate={index} kind={type(error).__name__}"
                     )
                 else:
-                    written += 1
+                    outcome = "inserted"
+                finally:
+                    outcomes[outcome] += 1
+                    _DREAM_NOTES.inc(outcome=outcome)
         finally:
-            pending = attempted - written - failed
-            if failed or pending or self._active_id == request_id:
+            skipped = len(notes) - outcomes.total()
+            if skipped:
+                _DREAM_NOTES.inc(skipped, outcome="skipped")
+            written = outcomes["inserted"]
+            failed = outcomes["failed"]
+            unconfirmed = outcomes["unconfirmed"]
+            if failed or unconfirmed or self._active_id == request_id:
                 log.info(
-                    f"Dream storage: session={agent.session_id} request={request_id} "
-                    f"saved={written} failed={failed} unconfirmed={pending}"
+                    f"Dream storage: session={self._agent.session_id} request={request_id} "
+                    f"saved={written} failed={failed} unconfirmed={unconfirmed}"
                 )
-            if failed or pending:
-                skipped = len(notes) - attempted
+            if failed or unconfirmed:
                 message = f"记忆整理已保存 {written} 条，{failed} 条保存失败。"
-                if pending:
-                    message += f"{pending} 条提交结果未确认。"
+                if unconfirmed:
+                    message += f"{unconfirmed} 条提交结果未确认。"
                 if skipped:
                     message += f"{skipped} 条未尝试。"
                 self._notice("warning", message)
 
-        if self._active_id == request_id and not (failed or pending):
-            self._reviewed_through = through
-            if written:
-                self._notice("info", f"记忆整理已保存 {written} 条。")
+        if self._active_id != request_id:
+            return "cancelled"
+        if unconfirmed:
+            return "unconfirmed"
+        if failed:
+            return "partial" if written else "write_error"
+        return "saved"
 
     def _drain(self, generation: asyncio.Task[AsideResult]) -> None:
         if not generation.done():

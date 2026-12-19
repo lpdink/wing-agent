@@ -34,6 +34,12 @@ import json
 
 import pytest
 
+from _compact_metrics import (
+    assert_compaction_delta,
+    compaction_metrics,
+    register_compaction_script,
+)
+
 from wing_probe import (
     PENDING_KEY,
     compact_node_text,
@@ -41,6 +47,7 @@ from wing_probe import (
     LoggedRequest,
     Probe,
     Session,
+    ScriptedHTTPError,
     ToolCall,
     Turn,
     Usage,
@@ -463,7 +470,21 @@ async def test_pending_compact_survives_process_restart(probe: Probe) -> None:
     old_port = probe.env.port
     old_client = probe.driver_required.client_id
 
+    metrics_pending = await compaction_metrics(probe)
+    assert (
+        metrics_pending.value(
+            "wing_compaction_generation_total", mode="auto", outcome="generated"
+        )
+        == 1
+    )
+    assert (
+        metrics_pending.value(
+            "wing_compaction_tokens_total", mode="auto", kind="prompt"
+        )
+        == SERVER_TOKENS[2]
+    )
     await probe.restart_gateway()
+    metrics_restarted = await compaction_metrics(probe)
 
     # 进程换了：端口 / client_id 都变了，盘上的待生效状态一字不动。
     assert probe.env.port != old_port, (old_port, probe.env.port)
@@ -481,6 +502,13 @@ async def test_pending_compact_survives_process_restart(probe: Probe) -> None:
     assert result.data["result"] == "post compact reply", result.data
 
     _assert_applied(probe, resumed, before_apply, model=RESTART_MODEL)
+    metrics_applied = await compaction_metrics(probe)
+    assert_compaction_delta(
+        metrics_restarted, metrics_applied, mode="auto", disposition="applied"
+    )
+    assert not any(
+        name == "wing_compaction_tokens_total" for name, _ in metrics_applied.samples
+    )
 
     # 留档跨重启连续（假 Provider 不重启）：5 次请求 = 首轮 + beta 轮 + gamma 轮 +
     # 压缩 + 重启后的 delta 轮，压缩请求在它之前。
@@ -900,3 +928,119 @@ async def test_cut_stops_where_the_trigger_measurement_stops(probe: Probe) -> No
     ], final.describe()
     final.assert_chain_invariants()
     final.assert_tool_pairing()
+
+
+@pytest.mark.probe_env(
+    models=[EARLY_MODEL],
+    context_window_tokens=CONTEXT_WINDOW,
+    keep_recent_tokens=KEEP_RECENT,
+)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response", "output_format", "summary"),
+    [
+        (
+            Turn.of(text="prefix <summary>usable</summary> suffix"),
+            "noncanonical",
+            "usable",
+        ),
+        (
+            Turn.of(text="<summary>first</summary><summary>second</summary>"),
+            "noncanonical",
+            "first",
+        ),
+        (Turn.of(text="<summary> </summary>"), "empty_summary", ""),
+        (
+            Turn.of(
+                text="<summary>usable</summary>",
+                tool_calls=[ToolCall("Read", {"path": "unused.txt"})],
+            ),
+            "tool_attempted",
+            "usable",
+        ),
+        (
+            Turn.of(http_error=ScriptedHTTPError(400, "provider rejected request")),
+            None,
+            None,
+        ),
+    ],
+    ids=["extra-text", "duplicate", "empty", "tool", "provider-error"],
+)
+async def test_auto_compact_observes_provider_output(
+    probe: Probe,
+    monkeypatch: pytest.MonkeyPatch,
+    response: Turn,
+    output_format: str | None,
+    summary: str | None,
+) -> None:
+    register_compaction_script(
+        probe,
+        monkeypatch,
+        EARLY_MODEL,
+        [
+            Turn.of(text="reply one", usage=_usage(0)),
+            Turn.of(text="reply two", usage=_usage(1)),
+            Turn.of(text="reply three", usage=_usage(2)),
+            Turn.of(text="after compaction", usage=_usage(3)),
+        ],
+        response,
+    )
+    session = await probe.session(model=EARLY_MODEL)
+    await session.chat("alpha")
+    await session.chat("beta")
+    before = await compaction_metrics(probe)
+    assert (await session.chat("gamma")).data["subtype"] == "success"
+
+    if summary is None:
+        async with asyncio.timeout(15):
+            while True:
+                after = await compaction_metrics(probe)
+                if after.samples.get(
+                    (
+                        "wing_compactions_total",
+                        (("mode", "auto"), ("outcome", "failed")),
+                    )
+                ):
+                    break
+                await asyncio.sleep(0.02)
+        assert_compaction_delta(
+            before,
+            after,
+            mode="auto",
+            started=1,
+            generation="provider_error",
+            disposition="failed",
+        )
+        history = probe.history(session)
+        assert history.aux(PENDING_KEY) is None
+        assert [message["content"] for message in history.messages()][:2] == [
+            "alpha",
+            "reply one",
+        ]
+    else:
+        pending = await wait_pending(probe, session)
+        expected = compact_node_text(summary, last_user="beta")
+        assert pending["compact_content"] == expected
+        generated = await compaction_metrics(probe)
+        assert_compaction_delta(
+            before,
+            generated,
+            mode="auto",
+            started=1,
+            generation="generated",
+            output_format=output_format,
+        )
+        assert (await session.chat("delta")).data["result"] == "after compaction"
+        assert_compaction_delta(
+            generated,
+            await compaction_metrics(probe),
+            mode="auto",
+            disposition="applied",
+        )
+        history = probe.history(session)
+        assert history.aux(PENDING_KEY) is None
+        assert history.messages()[0]["content"] == expected
+        assert all(message["role"] != "tool" for message in history.messages())
+
+    assert len(_compact_calls(probe, EARLY_MODEL)) == 1
+    history.assert_chain_invariants()

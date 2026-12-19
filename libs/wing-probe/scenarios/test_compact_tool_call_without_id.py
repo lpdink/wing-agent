@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import pytest
 
+from _compact_metrics import assert_compaction_delta, compaction_metrics
+
 from wing_probe import Probe, Session, ToolCall, Turn, compact_node_text
 
 #: 场景私有 model 名（剧本按 model 名路由，场景之间零共享）。
@@ -37,7 +39,17 @@ async def _assert_compacted_in_one_call(
     probe: Probe, model: str, session: Session
 ) -> None:
     """压缩成功（摘要节点入链）且**只有一个**非流式请求。"""
+    before = await compaction_metrics(probe)
     response = await session.compact()
+    assert_compaction_delta(
+        before,
+        await compaction_metrics(probe),
+        mode="manual",
+        started=1,
+        generation="generated",
+        output_format="tool_attempted",
+        disposition="applied",
+    )
     await session.watch.expect("compact_done", within=15)
 
     assert response == {"ok": True, "original_tokens": 0, "compressed_tokens": 0}, (

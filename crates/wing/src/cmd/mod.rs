@@ -233,7 +233,7 @@ pub enum Command {
     /// Show gateway daemon status.
     Status,
 
-    /// Save and find preferences, project knowledge, and past actions across sessions.
+    /// Maintain notes and find past actions across sessions.
     Memory {
         #[command(subcommand)]
         command: memory::MemoryCommand,

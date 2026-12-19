@@ -27,6 +27,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import pytest
+from _metrics_helpers import scrape_metrics
 
 from wing_probe import HistoryView, Probe, Turn, Usage, read_only_connect
 from wing_probe.driver import DriverHttpError
@@ -428,6 +429,8 @@ async def test_aside_failure_leaves_no_trace(probe: Probe) -> None:
     WHY：旁路从不预写任何东西，所以失败天然零痕迹；这条断言防的是"将来某人给旁路加了
     半截提交"。同时钉住"绝不静默空答案"。
     """
+    http = probe.driver_required.http
+    metrics_before = await scrape_metrics(http)
     probe.register(EXHAUSTED_MODEL, _turn("reply one", 1000))
     probe.register(EMPTY_MODEL, _turn("reply one", 1000), Turn.of(text=""))
 
@@ -456,6 +459,14 @@ async def test_aside_failure_leaves_no_trace(probe: Probe) -> None:
         assert (await session.info())["status"] == status_before
         observed = _types_since(session, cursor)
         assert "aside_started" in observed and "aside_done" not in observed
+
+    metrics_after = await scrape_metrics(http)
+    labels = {"purpose": "btw", "outcome": "error"}
+    assert (
+        metrics_after.value("wing_aside_finished_total", **labels)
+        - metrics_before.value("wing_aside_finished_total", **labels)
+        == 2
+    )
 
 
 # ── 5. 缓存归因（head 不被旁路推进）─────────────────────────────────────
@@ -552,6 +563,8 @@ async def test_concurrent_asides_and_interrupt(probe: Probe) -> None:
     WHY：机制不设并发上限（purpose 会分叉），所以"各自认领自己的帧"必须成立；
     而 Esc 打断主 turn 时不能留下悬空的旁路请求（取消要有界、要留失败信号）。
     """
+    http = probe.driver_required.http
+    metrics_before = await scrape_metrics(http)
     probe.register(
         CONCURRENT_MODEL,
         _turn("reply one", 1000),
@@ -621,6 +634,26 @@ async def test_concurrent_asides_and_interrupt(probe: Probe) -> None:
     ]
     assert (await slow.info())["status"] == status_before
     assert not set(_types_since(slow, cursor)) & set(TURN_TYPES)
+
+    metrics_after = await scrape_metrics(http)
+    assert (
+        metrics_after.value("wing_aside_started_total", purpose="btw")
+        - metrics_before.value("wing_aside_started_total", purpose="btw")
+        == 3
+    )
+    for outcome, count in (("success", 2), ("cancelled", 1), ("error", 0)):
+        assert (
+            metrics_after.value(
+                "wing_aside_finished_total", purpose="btw", outcome=outcome
+            )
+            - metrics_before.value(
+                "wing_aside_finished_total", purpose="btw", outcome=outcome
+            )
+            == count
+        )
+    assert metrics_after.value("wing_dream_started_total") == metrics_before.value(
+        "wing_dream_started_total"
+    )
 
 
 # ── 7. 旁路飞行中逐出被拒 ────────────────────────────────────────────────

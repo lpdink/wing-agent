@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, HeaderMap};
-use reqwest::{Client, ClientBuilder, RequestBuilder, Response};
+use reqwest::{Client, ClientBuilder, Method, RequestBuilder, Response, StatusCode};
 use tokio::sync::OnceCell;
 
 use crate::error::{ApiClientError, extract_api_error};
@@ -12,7 +12,7 @@ use crate::models::*;
 
 /// 常规请求的 client 级超时。
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
-const MEMORY_SAVE_PATH: &str = "/api/memory/save";
+const MEMORY_PATH: &str = "/api/memory";
 
 /// 手动压缩的请求预算：服务端给 1200s（`gateway/routes/session.py`），客户端留 100s
 /// 余量——长压缩在客户端先超时会让前端以为失败，后端却已经把链换成了摘要。
@@ -826,46 +826,125 @@ impl GatewayClient {
         Self::send_json(request).await
     }
 
-    /// Append one explicit memory and return its receipt.
-    /// After an ambiguous failure, query by keyword before retrying.
-    pub async fn memory_save(
+    /// Create an explicit note. An ambiguous failure requires verification before retrying.
+    pub async fn memory_create(
         &self,
-        req: &MemorySaveRequest,
+        req: &MemoryCreateRequest,
     ) -> Result<MemoryReceipt, ApiClientError> {
+        let request = self.memory_mutation(Method::POST, MEMORY_PATH).await?;
+        let receipt: MemoryReceipt =
+            Self::send_memory_write(request.json(req), StatusCode::CREATED).await?;
+        check_memory_id(receipt.id, None)?;
+        if receipt.source != MemorySource::Explicit {
+            return Err(invalid_memory_response(
+                "memory create must return an explicit note",
+            ));
+        }
+        Ok(receipt)
+    }
+
+    /// List a page of memory summaries in time order.
+    pub async fn memory_list(&self, req: &MemoryListRequest) -> Result<MemoryPage, ApiClientError> {
+        self.memory_browse("/api/memory/list", req, req.offset)
+            .await
+    }
+
+    /// Search for a page of memory summaries matching the text and filters.
+    pub async fn memory_search(
+        &self,
+        req: &MemorySearchRequest,
+    ) -> Result<MemoryPage, ApiClientError> {
+        self.memory_browse("/api/memory/search", req, req.browse.offset)
+            .await
+    }
+
+    async fn memory_browse(
+        &self,
+        path: &str,
+        req: &impl serde::Serialize,
+        offset: Option<i64>,
+    ) -> Result<MemoryPage, ApiClientError> {
+        let page: MemoryPage = self.post_json(path, req).await?;
+        for hit in &page.items {
+            check_memory_id(hit.receipt.id, None)?;
+        }
+        if let Some(next) = page.next_offset {
+            let expected = i64::try_from(page.items.len())
+                .ok()
+                .and_then(|count| offset.unwrap_or_default().checked_add(count));
+            if page.items.is_empty() || next <= 0 || Some(next) != expected {
+                return Err(invalid_memory_response(
+                    "invalid memory next_offset: expected the offset plus the item count on a nonempty page",
+                ));
+            }
+        }
+        Ok(page)
+    }
+
+    /// Read the full record for a memory ID.
+    pub async fn memory_get(&self, id: i64) -> Result<MemoryDetail, ApiClientError> {
+        let request = self
+            .http
+            .get(format!("{}{MEMORY_PATH}/{id}", self.base_url));
+        let detail: MemoryDetail = Self::send_json(request).await?;
+        check_memory_id(detail.receipt.id, Some(id))?;
+        Ok(detail)
+    }
+
+    /// Replace the supplied fields of a note. Verify ambiguous failures before retrying.
+    pub async fn memory_update(
+        &self,
+        id: i64,
+        req: &MemoryUpdateRequest,
+    ) -> Result<MemoryReceipt, ApiClientError> {
+        let path = format!("{MEMORY_PATH}/{id}");
+        let request = self.memory_mutation(Method::PATCH, &path).await?;
+        let receipt: MemoryReceipt =
+            Self::send_memory_write(request.json(req), StatusCode::OK).await?;
+        check_memory_id(receipt.id, Some(id))?;
+        if receipt.source == MemorySource::Trace {
+            return Err(invalid_memory_response(
+                "memory update must return an editable note",
+            ));
+        }
+        Ok(receipt)
+    }
+
+    /// Delete one note by ID. Verify ambiguous failures before retrying.
+    pub async fn memory_delete(&self, id: i64) -> Result<MemoryDeleteResponse, ApiClientError> {
+        let path = format!("{MEMORY_PATH}/{id}");
+        let request = self.memory_mutation(Method::DELETE, &path).await?;
+        let deleted: MemoryDeleteResponse =
+            Self::send_memory_write(request, StatusCode::OK).await?;
+        check_memory_id(deleted.id, Some(id))?;
+        Ok(deleted)
+    }
+
+    async fn send_memory_write<T: serde::de::DeserializeOwned>(
+        request: RequestBuilder,
+        expected: StatusCode,
+    ) -> Result<T, ApiClientError> {
+        let response = Self::send_checked(request).await?;
+        let status = response.status();
+        if status != expected {
+            return Err(ApiClientError::UnexpectedStatus {
+                status: status.as_u16(),
+                expected: expected.as_u16(),
+            });
+        }
+        Ok(response.json().await?)
+    }
+
+    async fn memory_mutation(
+        &self,
+        method: Method,
+        path: &str,
+    ) -> Result<RequestBuilder, ApiClientError> {
         let http = self
             .memory_writer
             .get_or_try_init(|| async { memory_writer_builder(self.auth_headers.clone()).build() })
             .await?;
-        let request = http
-            .post(format!("{}{MEMORY_SAVE_PATH}", self.base_url))
-            .json(req);
-        Self::send_json(request).await
-    }
-
-    /// Search summaries or read one memory by ID.
-    pub async fn memory_query(
-        &self,
-        req: &MemoryQueryRequest,
-    ) -> Result<MemoryQueryResult, ApiClientError> {
-        let result: MemoryQueryResult = self.post_json("/api/memory/query", req).await?;
-        let error = match &req.id {
-            Some(id) => match result.items.as_slice() {
-                [MemoryItem::Detail { receipt, .. }] if receipt.id == *id => None,
-                _ => Some("memory lookup must return one detail with the requested ID"),
-            },
-            None if result
-                .items
-                .iter()
-                .any(|item| matches!(item, MemoryItem::Detail { .. })) =>
-            {
-                Some("memory search must return summaries without content")
-            }
-            None => None,
-        };
-        if let Some(message) = error {
-            return Err(<serde_json::Error as serde::de::Error>::custom(message).into());
-        }
-        Ok(result)
+        Ok(http.request(method, format!("{}{path}", self.base_url)))
     }
 
     // ============================================================
@@ -938,6 +1017,19 @@ impl GatewayClient {
     }
 }
 
+fn check_memory_id(actual: i64, expected: Option<i64>) -> Result<(), ApiClientError> {
+    if actual <= 0 || expected.is_some_and(|id| actual != id) {
+        return Err(invalid_memory_response(
+            "unexpected memory ID in the response",
+        ));
+    }
+    Ok(())
+}
+
+fn invalid_memory_response(message: &str) -> ApiClientError {
+    ApiClientError::Deserialize(serde::de::Error::custom(message))
+}
+
 fn gateway_http_builder(headers: HeaderMap) -> ClientBuilder {
     Client::builder()
         .timeout(DEFAULT_TIMEOUT)
@@ -948,6 +1040,8 @@ fn memory_writer_builder(headers: HeaderMap) -> ClientBuilder {
     gateway_http_builder(headers)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
+        // Hyper can retry an unsent request when a pooled connection closes.
+        .pool_max_idle_per_host(0)
 }
 
 /// Build default headers with optional API key authentication.
@@ -1145,31 +1239,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn memory_save_times_out_without_replaying_the_post() {
-        let stub = MockGateway::start_with_delay(
-            vec![(MEMORY_SAVE_PATH, 200, "")],
-            Duration::from_secs(5),
-        )
-        .await;
+    async fn memory_create_times_out_without_replaying_the_post() {
+        let stub =
+            MockGateway::start_with_delay(vec![(MEMORY_PATH, 200, "")], Duration::from_secs(5))
+                .await;
         let client = GatewayClient::new(&stub.url, Some("fixture-key")).unwrap();
         let writer = memory_writer_builder(client.auth_headers.clone())
             .timeout(Duration::from_millis(400))
             .build()
             .unwrap();
         client.memory_writer.set(writer).unwrap();
-        let request = MemorySaveRequest {
+        let request = MemoryCreateRequest {
             summary: "fixture summary".into(),
             content: "fixture content".into(),
             origin: None,
         };
 
-        let error = client.memory_save(&request).await.unwrap_err();
+        let error = client.memory_create(&request).await.unwrap_err();
         assert!(matches!(&error, ApiClientError::Transport(error) if error.is_timeout()));
-        assert!(error.memory_save_may_have_committed());
+        assert!(error.memory_write_may_have_committed());
         let recorded = stub.recorded();
         assert_eq!(recorded.len(), 1, "{recorded:?}");
         assert_eq!(recorded[0].method, "POST");
-        assert_eq!(recorded[0].path, MEMORY_SAVE_PATH);
+        assert_eq!(recorded[0].path, MEMORY_PATH);
         assert_eq!(
             recorded[0].authorization.as_deref(),
             Some("Bearer fixture-key")

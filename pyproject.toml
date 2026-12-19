@@ -107,10 +107,13 @@ ignore_names = ["model_config", "relpath", "side_effect", "pytestmark", "row_fac
 ignore_decorators = [
     "@router.get",
     "@router.post",
+    "@router.patch",
+    "@router.delete",
     "@router.api_route",
     "@router.websocket",
     "@app.exception_handler",
     "@field_validator",
+    "@field_serializer",
     "@model_validator",
     "@model_serializer",
     "@hooks.on",

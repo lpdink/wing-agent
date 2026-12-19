@@ -74,6 +74,7 @@ from wing.schema import (
     ToolUseBlock,
 )
 from wing.store.file import FileMessageLog
+from wing.telemetry import registry
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 构造工具
@@ -795,6 +796,14 @@ def make_channel(
     return channel, cm
 
 
+def _metric_sample(series: str) -> float:
+    return next(
+        float(line.rsplit(" ", 1)[1])
+        for line in registry.render().splitlines()
+        if line.startswith(f"{series} ")
+    )
+
+
 class TestChannel:
     @pytest.mark.asyncio
     async def test_events_are_scoped_to_the_aside_id(self, tmp_path: Path):
@@ -817,6 +826,23 @@ class TestChannel:
             assert cm.get_context_window() == [USER, ASSISTANT], "零痕迹"
         finally:
             reset_event_bus()
+
+    @pytest.mark.asyncio
+    async def test_other_purpose_uses_bounded_metric_labels(self, tmp_path: Path):
+        channel, _ = make_channel(tmp_path, _StubProvider(_answer("42")))
+        spec = AsideSpec(
+            purpose="prediction", tail=Message(role="user", content="Next?")
+        )
+        started = 'wing_aside_started_total{purpose="other"}'
+        finished = 'wing_aside_finished_total{purpose="other",outcome="success"}'
+        before = [_metric_sample(series) for series in (started, finished)]
+        result = await channel.run(spec)
+        assert result.purpose == "prediction"
+        assert [
+            _metric_sample(series) - old
+            for series, old in zip((started, finished), before, strict=True)
+        ] == [1, 1]
+        assert 'purpose="prediction"' not in registry.render()
 
     @pytest.mark.asyncio
     async def test_aside_is_attributed_in_the_ledger_after_a_main_call(
@@ -992,6 +1018,10 @@ class TestChannel:
         provider = _StubProvider(_answer("42"))
         channel, _ = make_channel(tmp_path, provider, session_id="aside-ledger-cancel")
         entered = asyncio.Event()
+        success = 'wing_aside_finished_total{purpose="btw",outcome="success"}'
+        cancelled = 'wing_aside_finished_total{purpose="btw",outcome="cancelled"}'
+        success_before = _metric_sample(success)
+        cancelled_before = _metric_sample(cancelled)
 
         async def _stuck(result: AsideResult, purpose: str, probe: Any):
             entered.set()
@@ -1016,6 +1046,8 @@ class TestChannel:
                 "AsideDoneEvent",
             ], "恰好一条终局事件（且是 done，不是 failed）"
             assert channel.running is False
+            assert _metric_sample(success) == success_before + 1
+            assert _metric_sample(cancelled) == cancelled_before
         finally:
             reset_event_bus()
 

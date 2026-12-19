@@ -21,6 +21,8 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from wing.aside import (
+    PURPOSE_BTW,
+    PURPOSE_DREAM,
     AsideInterrupted,
     AsideResult,
     AsideRunner,
@@ -37,6 +39,7 @@ from wing.event import (
     NoticeEvent,
 )
 from wing.request_context import reset_request_context, set_request_context
+from wing.telemetry import registry
 
 if TYPE_CHECKING:
     from wing.agent.event_sink import AgentEventSink
@@ -55,6 +58,17 @@ again later"）——与 worker 的收口阶梯同一个理由，见 `wing.agent
 """
 
 _INTERRUPTED_MESSAGE = "interrupted"
+
+_ASIDE_STARTED = registry.counter(
+    "wing_aside_started_total", "Aside generations started", ("purpose",)
+)
+_ASIDE_FINISHED = registry.counter(
+    "wing_aside_finished_total", "Aside generation outcomes", ("purpose", "outcome")
+)
+for _purpose in (PURPOSE_BTW, PURPOSE_DREAM, "other"):
+    _ASIDE_STARTED.inc(0, purpose=_purpose)
+    for _outcome in ("success", "error", "cancelled"):
+        _ASIDE_FINISHED.inc(0, purpose=_purpose, outcome=_outcome)
 
 
 class AsideChannel:
@@ -282,6 +296,11 @@ class AsideChannel:
         "实例已关闭"。
         """
         token = set_request_context(request_id=aside_id, session_id=self._session_id)
+        purpose = (
+            spec.purpose if spec.purpose in (PURPOSE_BTW, PURPOSE_DREAM) else "other"
+        )
+        outcome = "error"
+        _ASIDE_STARTED.inc(purpose=purpose)
         try:
             self._emit(AsideStartedEvent(purpose=spec.purpose))
             try:
@@ -298,6 +317,7 @@ class AsideChannel:
                     ),
                 )
             except asyncio.CancelledError:
+                outcome = "cancelled"
                 self._emit(
                     AsideFailedEvent(purpose=spec.purpose, message=_INTERRUPTED_MESSAGE)
                 )
@@ -336,8 +356,10 @@ class AsideChannel:
                     model=result.model,
                 )
             )
+            outcome = "success"
             return result
         finally:
+            _ASIDE_FINISHED.inc(purpose=purpose, outcome=outcome)
             reset_request_context(token)
 
     async def _record_cache_call_safely(
