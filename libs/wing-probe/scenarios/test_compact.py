@@ -527,6 +527,12 @@ async def test_manual_compact_discards_pending_auto_compact(probe: Probe) -> Non
     body = json.dumps(probe.context(DROPS_PENDING_MODEL, 5).body, ensure_ascii=False)
     assert MANUAL_SUMMARY in body, body[:400]
     assert AUTO_SUMMARY not in body, body[:400]
+    assert_compaction_delta(
+        metrics_pending,
+        await compaction_metrics(probe),
+        mode="auto",
+        disposition="discarded",
+    )
 
 
 @pytest.mark.probe_env(models=[QUEUES_INPUT_MODEL])

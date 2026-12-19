@@ -499,15 +499,14 @@ class FileMessageLog(MessageLog):
             return
         atomic_write_json(self._aux_path(key), data)
 
-    def delete_aux(self, key: str) -> None:
+    def delete_aux(self, key: str) -> bool:
         if self._sealed:
-            return
-        path = self._aux_path(key)
-        if path.exists():
-            try:
-                path.unlink()
-            except OSError:
-                pass
+            return False
+        try:
+            self._aux_path(key).unlink(missing_ok=True)
+        except OSError:
+            return False
+        return True
 
 
 class FileSessionStore(SessionStore):

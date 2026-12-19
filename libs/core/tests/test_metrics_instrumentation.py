@@ -655,29 +655,46 @@ def test_restored_compaction_does_not_settle_an_applied_candidate_twice(
     assert _delta(before, 'wing_compactions_total{mode="auto",outcome="failed"}') == 0
 
 
-def test_discard_settles_only_after_pending_aux_is_removed(tmp_path, monkeypatch):
+@pytest.mark.parametrize("recovery", ["restart", "retry", "replace"])
+def test_discard_waits_for_confirmed_pending_cleanup(tmp_path, monkeypatch, recovery):
     cm, pending = _pending_compaction_on_disk(tmp_path)
     log = cm._messages._log
     assert isinstance(log, FileMessageLog)
     before = _samples()
     with monkeypatch.context() as patch:
-        patch.setattr(log, "delete_aux", MagicMock())
+        patch.setattr(Path, "unlink", MagicMock(side_effect=PermissionError))
+        unreadable = MagicMock(return_value=None)
+        patch.setattr(log, "read_aux", unreadable)
         cm._discard_pending_compact()
+        unreadable.assert_not_called()
     assert cm._pending_compact_result is None
     assert cm._load_pending_compact() == pending
-    assert (
-        _delta(before, 'wing_compactions_total{mode="auto",outcome="discarded"}') == 0
-    )
+    discarded = 'wing_compactions_total{mode="auto",outcome="discarded"}'
+    assert _delta(before, discarded) == 0
 
-    restored = ContextManager(
-        cm.id, TrackedList.load(log, Message), "system", Compactor(200, 50)
-    )
-    restored._discard_pending_compact()
-    restored._discard_pending_compact()
-    assert log.read_aux("pending_compact") is None
-    assert (
-        _delta(before, 'wing_compactions_total{mode="auto",outcome="discarded"}') == 1
-    )
+    if recovery == "restart":
+        cm = ContextManager(
+            cm.id, TrackedList.load(log, Message), "system", Compactor(200, 50)
+        )
+    if recovery == "replace":
+        replacement = PendingCompact(
+            "[Compact] next", pending.start_uuid, pending.end_uuid
+        )
+        cm._persist_pending_compact(replacement)
+        cm._pending_compact_result = replacement
+        assert cm._load_pending_compact() == replacement
+        assert cm.append_with_pending_compact(
+            Message(role="user", content="next"), list
+        )
+        assert (
+            _delta(before, 'wing_compactions_total{mode="auto",outcome="applied"}') == 1
+        )
+    else:
+        cm._discard_pending_compact()
+        assert log.read_aux("pending_compact") is None
+    assert _delta(before, discarded) == 1
+    cm._discard_pending_compact()
+    assert _delta(before, discarded) == 1
 
 
 @pytest.mark.asyncio

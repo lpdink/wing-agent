@@ -357,6 +357,7 @@ async def test_memory_tool_errors_are_visible(tmp_path: Path):
         for arguments, expected in [
             ({"id": 1, "limit": DEFAULT_LIMIT}, "without any other arguments"),
             ({"id": 1, "workspace": None}, "without any other arguments"),
+            ({"id": 1, "workpace": "/audit"}, "Unknown argument 'workpace'"),
             ({"text": " "}, "nonblank UTF-8"),
             ({"text": None}, "Omit text"),
             ({"id": None}, "positive integer"),
@@ -422,17 +423,10 @@ async def test_memory_tool_errors_are_visible(tmp_path: Path):
                 write.content or ""
             )
             assert "internal detail" not in (read.content or "") + (write.content or "")
-            expected_notices = []
-            if error is MemorySchemaError:
-                expected_notices.append(read.content)
-            if error in (
-                MemorySchemaError,
-                MemoryBusy,
-                MemoryWriteUnconfirmed,
-                TimeoutError,
-            ):
-                expected_notices.append(write.content)
-            assert [notice.message for notice in notices] == expected_notices
+            assert [notice.message for notice in notices] == [
+                read.content,
+                write.content,
+            ]
             assert all(notice.level == "warning" for notice in notices)
     finally:
         await agent.shutdown()

@@ -435,6 +435,9 @@ async def test_trace_warns_while_one_archive_is_unreadable_and_recovers(
     assert all(
         warning in event.data["tool_result"] for warning in missing["warnings"]
     ), event.data
+    for warning in missing["warnings"]:
+        (notice,) = reader.watch.events("notice", where={"message": warning})
+        assert notice.data["level"] == "warning"
 
     replacement = history_gz.with_suffix(".repair")
     replacement.write_bytes(healthy_bytes)

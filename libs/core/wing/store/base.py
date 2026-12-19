@@ -129,8 +129,8 @@ class MessageLog(ABC):
         """写入辅助数据。"""
 
     @abstractmethod
-    def delete_aux(self, key: str) -> None:
-        """删除辅助数据。不存在为 NOP。"""
+    def delete_aux(self, key: str) -> bool:
+        """Delete auxiliary data and report whether the backend confirmed its absence."""
 
 
 class SessionStore(ABC):

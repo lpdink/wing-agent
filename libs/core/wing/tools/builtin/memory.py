@@ -44,17 +44,16 @@ _WRITE_UNCERTAIN = (
 )
 
 
+def _notice_error(ctx: ToolContext, detail: str) -> ToolError:
+    ctx.emit(NoticeEvent(level="warning", message=detail))
+    return ToolError(detail)
+
+
 def _memory(ctx: ToolContext) -> MemoryAccess:
     memory = ctx.memory
     if memory is None:
-        raise ToolError("Memory storage is unavailable.")
+        raise _notice_error(ctx, "Memory storage is unavailable.")
     return memory
-
-
-def _notice_error(ctx: ToolContext, exc: Exception) -> ToolError:
-    detail = str(exc)
-    ctx.emit(NoticeEvent(level="warning", message=detail))
-    return ToolError(detail)
 
 
 def _page_text(page: Page) -> str:
@@ -204,12 +203,14 @@ async def memory_query(
     call = memory.query(**options) if id is MISSING else memory.query(id=id, **options)
     try:
         result = await call
-    except MemorySchemaError as exc:
-        raise _notice_error(ctx, exc) from exc
-    except (InvalidMemory, MemoryNotFound, MemoryBusy, TimeoutError) as exc:
+    except (MemorySchemaError, MemoryBusy, TimeoutError) as exc:
+        raise _notice_error(ctx, str(exc)) from exc
+    except (InvalidMemory, MemoryNotFound) as exc:
         raise ToolError(str(exc)) from exc
     except MemoryUnavailable as exc:
-        raise ToolError("Memory storage is unavailable.") from exc
+        raise _notice_error(ctx, "Memory storage is unavailable.") from exc
+    for warning in result.warnings or []:
+        ctx.emit(NoticeEvent(level="warning", message=warning))
     if isinstance(result, Detail):
         return _detail_text(result)
     return _page_text(result)
@@ -282,11 +283,11 @@ async def memory_write(
         MemoryWriteUnconfirmed,
         TimeoutError,
     ) as exc:
-        raise _notice_error(ctx, exc) from exc
+        raise _notice_error(ctx, str(exc)) from exc
     except (InvalidMemory, MemoryNotFound) as exc:
         raise ToolError(str(exc)) from exc
     except MemoryUnavailable as exc:
-        raise ToolError("Memory storage is unavailable.") from exc
+        raise _notice_error(ctx, "Memory storage is unavailable.") from exc
     if isinstance(receipt, int):
         return f"Deleted {receipt}"
     verb = "Created" if action == "create" else "Updated"

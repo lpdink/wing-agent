@@ -277,9 +277,22 @@ async def test_memory_store_failure_leaves_chat_available(probe: Probe) -> None:
             await probe.driver_required.http.request("POST", path, body=body)
         assert unavailable.value.status == 503, unavailable.value
         assert unavailable.value.call.response["detail"], unavailable.value
-    probe.register("probe/default", Turn.of(text="chat still works"))
-    session = await probe.session()
-    assert (await session.chat("normal turn")).data["result"] == "chat still works"
+    probe.register(
+        "probe/default",
+        Turn.of(tool_calls=[ToolCall("MemoryQuery", {})]),
+        Turn.of(text="chat still works"),
+    )
+    session = await probe.session(tools=["MemoryQuery"])
+    assert (await session.chat("Try reading memory.")).data[
+        "result"
+    ] == "chat still works"
+    (result,) = session.watch.events("tool_call_result")
+    assert result.data["tool_success"] is False
+    (notice,) = session.watch.events(
+        "notice", where={"message": result.data["tool_result"]}
+    )
+    assert notice.data["level"] == "warning"
+    assert result.data["tool_result"] == "Memory storage is unavailable."
 
 
 async def test_memory_writer_lock_reports_that_write_did_not_commit(

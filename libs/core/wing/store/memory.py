@@ -41,8 +41,9 @@ class MemoryMessageLog(MessageLog):
     def write_aux(self, key: str, data: dict[str, Any]) -> None:
         self._aux[key] = data
 
-    def delete_aux(self, key: str) -> None:
+    def delete_aux(self, key: str) -> bool:
         self._aux.pop(key, None)
+        return True
 
 
 class MemorySessionStore(SessionStore):

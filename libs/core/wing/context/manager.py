@@ -135,8 +135,8 @@ class ContextManager:
 
         # ── 异步 compact 状态 ──────────────────────
         self._pending_compact_task: asyncio.Task[None] | None = None
-        self._pending_compact_result: PendingCompact | None = None
         self._pending_compact_result = self._load_pending_compact()
+        self._unsettled_compact_discards = 0
         self._reported_background_compaction_failure = False
         # 已就「悬空的 usage 边界」告警过的 uuid（同一个边界只报一次日志）。
         self._usage_trust_warned: str | None = None
@@ -833,19 +833,26 @@ class ContextManager:
         self._messages.extend_detached([compact_node, *relink_tail])
         self._messages.set_tip(prev_uuid)
 
-    def _clear_pending_compact(self) -> bool:
+    def _clear_pending_compact(self) -> None:
         self._pending_compact_task = None
         self._pending_compact_result = None
-        return self._delete_pending_compact()
+        if self._delete_pending_compact():
+            self._settle_compact_discards()
 
     def _discard_pending_compact(self) -> None:
         """丢弃过期的 pending 状态，或为手动压缩清理旧的预计算。"""
         if self._pending_compact_task and not self._pending_compact_task.done():
             self._pending_compact_task.cancel()
-        had_pending = self._pending_compact_result is not None
-        cleared = self._clear_pending_compact()
-        if had_pending and cleared:
-            _compactions.inc(mode="auto", outcome="discarded")
+        if self._pending_compact_result is not None:
+            self._unsettled_compact_discards += 1
+        self._clear_pending_compact()
+
+    def _settle_compact_discards(self) -> None:
+        if self._unsettled_compact_discards:
+            _compactions.inc(
+                self._unsettled_compact_discards, mode="auto", outcome="discarded"
+            )
+            self._unsettled_compact_discards = 0
 
     async def do_manual_compact(
         self,
@@ -955,6 +962,11 @@ class ContextManager:
         }
         try:
             self._messages.write_aux(self._PENDING_COMPACT_AUX_KEY, data)
+            if (
+                self._unsettled_compact_discards
+                and self._messages.read_aux(self._PENDING_COMPACT_AUX_KEY) == data
+            ):
+                self._settle_compact_discards()
         except Exception as e:
             log.warning(f"Failed to persist pending compact: {e}")
 
@@ -989,8 +1001,7 @@ class ContextManager:
 
     def _delete_pending_compact(self) -> bool:
         """Report whether cleanup removed the recoverable candidate."""
-        self._messages.delete_aux(self._PENDING_COMPACT_AUX_KEY)
-        if self._messages.read_aux(self._PENDING_COMPACT_AUX_KEY) is None:
+        if self._messages.delete_aux(self._PENDING_COMPACT_AUX_KEY):
             return True
         log.warning("Pending compaction aux remains after cleanup")
         return False
