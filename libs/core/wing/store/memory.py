@@ -38,8 +38,9 @@ class MemoryMessageLog(MessageLog):
     def read_aux(self, key: str) -> dict[str, Any] | None:
         return self._aux.get(key)
 
-    def write_aux(self, key: str, data: dict[str, Any]) -> None:
+    def write_aux(self, key: str, data: dict[str, Any]) -> bool:
         self._aux[key] = data
+        return True
 
     def delete_aux(self, key: str) -> bool:
         self._aux.pop(key, None)

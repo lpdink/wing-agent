@@ -47,6 +47,7 @@ FAILURE_MODEL = "probe/context-compact-failure"
 PREEMPT_MODEL = "probe/context-compact-preempt"
 ABORT_MODEL = "probe/context-compact-abort"
 CORRUPT_MODEL = "probe/context-compact-corrupt"
+DISCARDED_MODEL = "probe/context-compact-discarded"
 ESTIMATE_MODEL = "probe/context-compact-estimate"
 
 #: 压缩双阈值（模型声明）：early = 1000 − 400 = 600，apply = 1000。
@@ -484,6 +485,88 @@ async def test_corrupt_pending_compact_is_dropped_on_resume(probe: Probe) -> Non
     assert probe.requests.count(CORRUPT_MODEL) == 6
     probe.history(resumed).assert_chain_invariants()
     resumed.watch.assert_never("error")
+
+
+@pytest.mark.probe_env(
+    models=[DISCARDED_MODEL],
+    context_window_tokens=CONTEXT_WINDOW,
+    keep_recent_tokens=KEEP_RECENT,
+    hooks=["hooks/*.py"],
+)
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_failed_manual_compact_cannot_revive_discarded_pending(
+    probe: Probe, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hooks = probe.env.root / "hooks"
+    hooks.mkdir()
+    (hooks / "fail_pending_unlink.py").write_text(
+        "from pathlib import Path\n"
+        "unlink = Path.unlink\n"
+        "def fail_pending_unlink(path, *args, **kwargs):\n"
+        '    if path.name == "pending_compact.json":\n'
+        '        raise PermissionError("injected pending cleanup failure")\n'
+        "    return unlink(path, *args, **kwargs)\n"
+        "Path.unlink = fail_pending_unlink\n",
+        encoding="utf-8",
+    )
+    assert (await probe.driver_required.http.reload())["ok"] is True
+    register_compaction_script(
+        probe,
+        monkeypatch,
+        DISCARDED_MODEL,
+        [
+            Turn.of(text=f"reply {index}", usage=_usage(tokens))
+            for index, tokens in enumerate((300, 900, 1200, 1500), 1)
+        ],
+        Turn.of(text=SUMMARY_TURN_TEXT, usage=_usage(1200)),
+        Turn.of(text=BROKEN_SUMMARY_TEXT, usage=_usage(1200)),
+        Turn.of(text="<summary>A fresh compact after restart.</summary>"),
+    )
+    session = await probe.session(model=DISCARDED_MODEL)
+    for message in ("alpha", "beta", "gamma"):
+        assert (await session.chat(message)).data["subtype"] == "success"
+    pending = await wait_pending(probe, session)
+    assert SUMMARY_TEXT in pending["compact_content"]
+    window = _chain_uuid_sequence(probe, session)
+    before_manual = await compaction_metrics(probe)
+
+    with pytest.raises(DriverHttpError) as failure:
+        await session.compact()
+    assert failure.value.status == 400
+    assert "can't extract summary" in str(failure.value)
+    after_manual = await compaction_metrics(probe)
+    assert _chain_uuid_sequence(probe, session) == window
+    assert probe.history(session).aux("pending_compact") is not None
+
+    await probe.env.kill_gateway()
+    await probe.restart_gateway()
+    resumed = await probe.resume(session.session_id)
+    assert _chain_uuid_sequence(probe, resumed) == window
+    before_input = await compaction_metrics(probe)
+    assert (await resumed.chat("delta")).data["result"] == "reply 4"
+    after = probe.history(resumed)
+    assert _chain_uuid_sequence(probe, resumed)[: len(window)] == window
+    assert all(record.get("sender") != "compaction" for record in after.records)
+    context = _streamed(probe, DISCARDED_MODEL)[-1].context()
+    assert context.messages[0].content == "alpha", context.describe()
+    assert_compaction_delta(
+        before_manual, after_manual, mode="auto", disposition="discarded"
+    )
+    assert_compaction_delta(
+        before_manual,
+        after_manual,
+        mode="manual",
+        started=1,
+        generation="missing_tags",
+        output_format="missing_tags",
+        disposition="failed",
+    )
+    after_input = await compaction_metrics(probe)
+    for outcome in ("applied", "discarded", "failed", "cancelled"):
+        series = ("wing_compactions_total", (("mode", "auto"), ("outcome", outcome)))
+        assert after_input.samples.get(series) == before_input.samples.get(series)
+    after.assert_chain_invariants()
 
 
 @pytest.mark.probe_env(

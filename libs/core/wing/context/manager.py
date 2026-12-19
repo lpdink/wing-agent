@@ -136,7 +136,6 @@ class ContextManager:
         # ── 异步 compact 状态 ──────────────────────
         self._pending_compact_task: asyncio.Task[None] | None = None
         self._pending_compact_result = self._load_pending_compact()
-        self._unsettled_compact_discards = 0
         self._reported_background_compaction_failure = False
         # 已就「悬空的 usage 边界」告警过的 uuid（同一个边界只报一次日志）。
         self._usage_trust_warned: str | None = None
@@ -590,7 +589,8 @@ class ContextManager:
         # 不会再换入，而"有 pending 就提前返回"的组装路径会挡住后续的 early 压缩。
         end_idx = self._verify_snapshot_valid(messages)
         if end_idx is None:
-            self._discard_pending_compact()
+            if not self._discard_pending_compact():
+                self._report_background_compaction_failure()
             return False
         prospective = (
             [*messages, next_message] if next_message is not None else messages
@@ -718,15 +718,18 @@ class ContextManager:
                     f"Background compact failed: {type(e).__name__}: {e}",
                     exc_info=True,
                 )
-                if not self._reported_background_compaction_failure:
-                    self._reported_background_compaction_failure = True
-                    if self.on_background_compaction_failure is not None:
-                        self.on_background_compaction_failure()
+                self._report_background_compaction_failure()
             else:
                 self._reported_background_compaction_failure = False
                 log.info(f"Background compact done: {start_uuid[:8]}..{end_uuid[:8]}")
 
         self._pending_compact_task = asyncio.create_task(_run())
+
+    def _report_background_compaction_failure(self) -> None:
+        if not self._reported_background_compaction_failure:
+            self._reported_background_compaction_failure = True
+            if self.on_background_compaction_failure is not None:
+                self.on_background_compaction_failure()
 
     def _verify_snapshot_valid(self, msgs: list[Message]) -> int | None:
         """校验 pending compact 的 start/end UUID 仍在当前消息列表里。
@@ -836,23 +839,35 @@ class ContextManager:
     def _clear_pending_compact(self) -> None:
         self._pending_compact_task = None
         self._pending_compact_result = None
-        if self._delete_pending_compact():
-            self._settle_compact_discards()
+        self._delete_pending_compact()
 
-    def _discard_pending_compact(self) -> None:
-        """丢弃过期的 pending 状态，或为手动压缩清理旧的预计算。"""
-        if self._pending_compact_task and not self._pending_compact_task.done():
-            self._pending_compact_task.cancel()
-        if self._pending_compact_result is not None:
-            self._unsettled_compact_discards += 1
-        self._clear_pending_compact()
+    def _discard_pending_compact(self) -> bool:
+        """Cancel generation and confirm that a ready candidate is no longer recoverable."""
+        task = self._pending_compact_task
+        self._pending_compact_task = None
+        if task is not None and not task.done():
+            task.cancel()
+        pending = self._pending_compact_result
+        if pending is None:
+            return True
 
-    def _settle_compact_discards(self) -> None:
-        if self._unsettled_compact_discards:
-            _compactions.inc(
-                self._unsettled_compact_discards, mode="auto", outcome="discarded"
-            )
-            self._unsettled_compact_discards = 0
+        key = self._PENDING_COMPACT_AUX_KEY
+        if not self._messages.delete_aux(key):
+            # Replace the recoverable payload in the same slot if unlink fails.
+            try:
+                confirmed = self._messages.write_aux(
+                    key, {"discarded": pending.node_uuid}
+                )
+            except Exception as e:
+                log.warning(f"Failed to invalidate pending compaction: {e}")
+                return False
+            if not confirmed:
+                log.warning("Pending compaction invalidation was not confirmed")
+                return False
+
+        self._pending_compact_result = None
+        _compactions.inc(mode="auto", outcome="discarded")
+        return True
 
     async def do_manual_compact(
         self,
@@ -884,7 +899,10 @@ class ContextManager:
             raise RuntimeError("compactor not configured")
 
         # An explicit manual request can generate from the system prompt alone.
-        self._discard_pending_compact()
+        if not self._discard_pending_compact():
+            raise CompactionAborted(
+                "could not confirm pending compaction discard; retry"
+            )
         msgs = self.get_context_window()
         full_context = [self.system_prompt] + msgs
 
@@ -961,12 +979,8 @@ class ContextManager:
             "timestamp": result.timestamp,
         }
         try:
-            self._messages.write_aux(self._PENDING_COMPACT_AUX_KEY, data)
-            if (
-                self._unsettled_compact_discards
-                and self._messages.read_aux(self._PENDING_COMPACT_AUX_KEY) == data
-            ):
-                self._settle_compact_discards()
+            if not self._messages.write_aux(self._PENDING_COMPACT_AUX_KEY, data):
+                log.warning("Pending compaction persistence was not confirmed")
         except Exception as e:
             log.warning(f"Failed to persist pending compact: {e}")
 
@@ -979,6 +993,9 @@ class ContextManager:
         if data is None:
             return None
         try:
+            if data.get("discarded"):
+                self._delete_pending_compact()
+                return None
             usage = None
             if data.get("usage"):
                 usage = LLMUsage(**data["usage"])
@@ -999,12 +1016,9 @@ class ContextManager:
             return None
         return pending
 
-    def _delete_pending_compact(self) -> bool:
-        """Report whether cleanup removed the recoverable candidate."""
-        if self._messages.delete_aux(self._PENDING_COMPACT_AUX_KEY):
-            return True
-        log.warning("Pending compaction aux remains after cleanup")
-        return False
+    def _delete_pending_compact(self) -> None:
+        if not self._messages.delete_aux(self._PENDING_COMPACT_AUX_KEY):
+            log.warning("Pending compaction aux remains after cleanup")
 
     def add_message(self, message: Message) -> None:
         self._messages.append(message)
