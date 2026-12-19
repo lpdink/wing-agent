@@ -7,14 +7,18 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import shutil
 from pathlib import Path
 from typing import cast
 
 import pytest
 
+import wing.store.file as file_module
 from wing.store import (
     FileSessionStore,
     MemorySessionStore,
+    SessionDirMissing,
     SessionMetadata,
     SessionStore,
 )
@@ -295,3 +299,86 @@ class TestMediaSurvivesSessionLifecycle:
         store.save_metadata(_SID, SessionMetadata(session_name="renamed"))
         store.open_log(_SID).append([{"role": "assistant", "content": "yo"}])
         assert store.read_media(_SID, mid) == data
+
+
+class TestFileMediaLifecycle:
+    def _store_with_live_session(self, tmp_path: Path) -> FileSessionStore:
+        store = FileSessionStore(tmp_path / "sessions")
+        data = b"seed"
+        store.write_media(_SID, _mid(data), data)
+        return store
+
+    def test_archive_is_not_resurrected_by_media_write(self, tmp_path: Path) -> None:
+        store = self._store_with_live_session(tmp_path)
+        store.archive(_SID)
+
+        with pytest.raises(SessionDirMissing):
+            store.write_media(_SID, _mid(b"late"), b"late")
+
+    def test_media_directory_file_is_reported_as_not_a_directory(
+        self, tmp_path: Path
+    ) -> None:
+        store = FileSessionStore(tmp_path / "sessions")
+        session_dir = store.root / _SID
+        session_dir.mkdir(parents=True)
+        (session_dir / "media").write_bytes(b"occupied")
+
+        with pytest.raises(NotADirectoryError):
+            store.write_media(_SID, _mid(b"data"), b"data")
+
+    def test_temp_write_failure_cleans_up(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = self._store_with_live_session(tmp_path)
+        real_open = Path.open
+
+        def blocked_open(path: Path, *args, **kwargs):
+            if path.name.startswith(".") and path.name.endswith(".tmp"):
+                raise OSError("blocked")
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", blocked_open)
+        with pytest.raises(OSError, match="blocked"):
+            store.write_media(_SID, _mid(b"blocked"), b"blocked")
+        assert not list((store.root / _SID / "media").glob(".*.tmp"))
+
+    @pytest.mark.parametrize("action", ["archive", "delete"])
+    def test_media_temp_detects_lost_live_directory(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        action: str,
+    ) -> None:
+        store = self._store_with_live_session(tmp_path)
+        target = store.root / _SID / "media" / _mid(b"late")
+        real_fsync = file_module.os.fsync
+
+        def lose_directory(fd: int) -> None:
+            real_fsync(fd)
+            if action == "archive":
+                archive = store.root / ".archive" / _SID
+                archive.parent.mkdir(parents=True)
+                os.rename(store.root / _SID, archive)
+            else:
+                shutil.rmtree(store.root / _SID)
+
+        monkeypatch.setattr(file_module.os, "fsync", lose_directory)
+        with pytest.raises(SessionDirMissing):
+            store.write_media(_SID, _mid(b"late"), b"late")
+        assert not target.exists()
+
+    def test_existing_target_wins_after_temp_write(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = self._store_with_live_session(tmp_path)
+        data = b"existing"
+        target = store.root / _SID / "media" / _mid(data)
+        real_fsync = file_module.os.fsync
+
+        def create_target(fd: int) -> None:
+            real_fsync(fd)
+            target.write_bytes(data)
+
+        monkeypatch.setattr(file_module.os, "fsync", create_target)
+        store.write_media(_SID, target.name, data)
+        assert target.read_bytes() == data

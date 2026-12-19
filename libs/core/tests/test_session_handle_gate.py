@@ -53,6 +53,8 @@ async def test_session_handle_resolves_live_and_archived_facts(
     manager = isolated_runtime.sm
 
     live = manager.resolve_session(sid)
+    assert isolated_runtime.resolve_session(sid) == live
+    assert isolated_runtime.ensure_loaded(live) is session
     assert live == SessionHandle(
         requested_id=sid,
         canonical_id=sid,

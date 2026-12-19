@@ -34,6 +34,8 @@ from wing.config import get_config
 from wing.media import upload_image_ref
 from wing.runtime import WingRuntime
 from wing.schema import MEDIA_NAME_MAX_LENGTH, MediaRef, Message
+from wing.session import SessionArchivedError
+from wing.store import SessionDirMissing
 
 #: 与长边闸门无关的用例共用的长边上限（= 配置默认 8000 px）：``max_edge`` 是必填参数
 #: （没有"不传就不判"的默认值），这些用例要钉的是别的闸门，小图在上限之内即可。
@@ -425,6 +427,27 @@ class TestManagerUpload:
 
         assert (media_dir(sid) / ref.id).read_bytes() == data
         assert not (sessions_root() / "alias-of-session").exists()
+
+    @pytest.mark.asyncio
+    async def test_archive_window_reports_the_archived_session(
+        self, isolated_runtime: WingRuntime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        session = isolated_runtime.create_session()
+        session.context_manager.add_message(Message(role="user", content="hi"))
+        store = isolated_runtime.sm._stores["file"]
+        data = png(2, 2, tint=0x44)
+
+        def archived_write(*_args: object, **_kwargs: object) -> None:
+            raise SessionDirMissing("session moved")
+
+        monkeypatch.setattr(store, "write_media", archived_write)
+        monkeypatch.setattr(
+            isolated_runtime.sm,
+            "missing_session_error",
+            lambda _session_id: SessionArchivedError(session.session_id),
+        )
+        with pytest.raises(SessionArchivedError):
+            isolated_runtime.upload_media(session.session_id, data)
 
     @pytest.mark.asyncio
     async def test_memory_backend_keeps_object_in_session_bucket(
