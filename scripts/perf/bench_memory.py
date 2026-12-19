@@ -641,9 +641,11 @@ async def measure(
             await wait_progress(path, sessions, settings.records, settings.backlog)
             == settings.backlog
         )
-        result = await page(http, text=f"--benchmark-{label}-{settings.backlog - 1}")
-        check_warnings(result, backfill=True)
-        final = result["items"]
+        final_page = await page(
+            http, text=f"--benchmark-{label}-{settings.backlog - 1}"
+        )
+        check_warnings(final_page, backfill=True)
+        final = final_page["items"]
         assert len(final) == 1 and final[0]["session_id"] in sessions, final
         result["catchup_seconds"] = monotonic() - started
         result["catchup_records_per_second"] = (
