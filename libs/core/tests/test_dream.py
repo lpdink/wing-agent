@@ -7,8 +7,9 @@ import json
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import overload
+from unittest.mock import create_autospec
 
 import httpx
 import pytest
@@ -30,7 +31,7 @@ from wing.event import (
 )
 from wing.event_bus import event_bus
 from wing.memory.service import MemoryService
-from wing.memory.types import Document, Hit, Lookup, Search
+from wing.memory.types import Document, DreamNote, MemoryKernel, MemoryWriteUnconfirmed
 from wing.provider.anthropic.provider import AnthropicProvider
 from wing.provider.base import ModelProvider, RequestOptions, StreamAccumulator
 from wing.provider.openai.provider import OpenAICompatProvider
@@ -39,6 +40,7 @@ from wing.schema import CachePart, LLMResponse, LLMUsage, Message, Tool, ToolUse
 from wing.schema.message import TextBlock
 from wing.session import Session, SessionManager
 from wing.store import FileSessionStore, MemorySessionStore
+from wing.telemetry import registry
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("cleanup_event_bus")]
 
@@ -54,29 +56,33 @@ def notes(*summaries: str) -> str:
 
 class FakeKernel:
     def __init__(self) -> None:
-        self.documents: dict[str, Document] = {}
-        self.attempts: list[Document] = []
-        self.fail_summary: str | None = None
+        self.documents: dict[int, Document] = {}
+        self.attempts: list[DreamNote] = []
+        self.errors: dict[str, Exception] = {}
         self.save_gate: asyncio.Event | None = None
 
-    async def save(self, document: Document) -> None:
-        self.attempts.append(document)
-        if document.summary == self.fail_summary:
-            raise RuntimeError("storage error")
+    async def create(self, note: DreamNote) -> Document:
+        self.attempts.append(note)
+        if note.summary in self.errors:
+            raise self.errors[note.summary]
         if self.save_gate is not None:
             try:
                 await self.save_gate.wait()
             except asyncio.CancelledError:
                 await self.save_gate.wait()
-        assert self.documents.setdefault(document.id, document) == document
-
-    @overload
-    async def query(self, request: Search) -> list[Hit]: ...
-    @overload
-    async def query(self, request: Lookup) -> Document | None: ...
-    async def query(self, request: Search | Lookup) -> list[Hit] | Document | None:
-        assert isinstance(request, Lookup)
-        return self.documents.get(request.id)
+        document = Document(
+            id=len(self.documents) + 1,
+            source=note.source,
+            summary=note.summary,
+            content=note.content,
+            ts=note.ts,
+            session_id=note.session_id,
+            workspace=note.workspace,
+            model_name=note.model_name,
+            message_uuid=note.message_uuid,
+        )
+        self.documents[document.id] = document
+        return document
 
 
 class ScriptProvider(ModelProvider):
@@ -134,6 +140,23 @@ class ScriptProvider(ModelProvider):
         )
 
 
+def _samples() -> dict[str, float]:
+    samples = {}
+    for line in registry.render().splitlines():
+        if line.startswith(("wing_dream_", "wing_aside_")):
+            series, value = line.rsplit(" ", 1)
+            samples[series] = float(value)
+    return samples
+
+
+def _delta(before: dict[str, float]) -> dict[str, float]:
+    return {
+        series: value - before.get(series, 0)
+        for series, value in _samples().items()
+        if value != before.get(series, 0)
+    }
+
+
 @dataclass
 class Harness:
     manager: SessionManager
@@ -184,7 +207,10 @@ async def harness(
     config: Config = _isolate_config
     config.memory.dream_idle_seconds = 270
     kernel = FakeKernel()
-    service = MemoryService(kernel)
+    mock_kernel = create_autospec(MemoryKernel, instance=True)
+    mock_kernel.create.side_effect = kernel.create
+    mock_kernel.get.side_effect = kernel.documents.get
+    service = MemoryService(mock_kernel)
     manager = SessionManager(
         {
             "file": FileSessionStore(tmp_path / "sessions"),
@@ -250,12 +276,17 @@ async def test_incremental_windows_and_frozen_origin(
     await run.completed(2)
     assert _frozen_count(run.provider.dreams[1], 6)
     first, second, third = run.kernel.attempts
-    assert len({doc.id for doc in run.kernel.attempts}) == 3
+    assert list(run.kernel.documents) == [1, 2, 3]
+    assert all(
+        datetime.fromisoformat(note.ts).tzinfo is not None
+        for note in (first, second, third)
+    )
     assert [doc.summary for doc in run.kernel.attempts] == ["first", "second", "third"]
     assert all(doc.message_uuid == frozen_uuid for doc in (first, second))
     assert first.workspace == str(tmp_path) and first.model_name == "gpt-4"
     assert third.workspace == str(tmp_path / "new") and third.model_name == "new-model"
-    assert (await run.service.query(id=first.id)).items[0].summary == "first"
+    detail = await run.service.get(1)
+    assert detail.summary == "first" and detail.source == "dream"
     await run.chat(session, 6)
     await run.advance(271)
     await run.completed(3)
@@ -277,25 +308,35 @@ async def test_incremental_windows_and_frozen_origin(
     assert run.kernel.attempts == [first, second, third]
 
 
-async def test_partial_save_and_full_batch_validation(harness: Harness) -> None:
+@pytest.mark.parametrize(
+    "failures,expected_outcome",
+    [(1, "partial"), (3, "write_error")],
+)
+async def test_known_save_failures_and_full_batch_validation(
+    harness: Harness, failures: int, expected_outcome: str
+) -> None:
     run = harness
     session = run.manager.create_session()
-    run.kernel.fail_summary = "error"
+    summaries = ["first", "second", "third"]
+    run.kernel.errors.update(
+        {name: RuntimeError("storage error") for name in summaries[:failures]}
+    )
     run.provider.replies.extend(
         (
-            notes("saved", "error", "also saved"),
+            notes(*summaries),
             '[{"summary":"good","content":"body"},{"summary":"bad","content":null}]',
         )
     )
+    before = _samples()
     await run.chat(session, 6)
     await run.advance(271)
     await run.completed(1)
-    assert [doc.summary for doc in run.kernel.documents.values()] == [
-        "saved",
-        "also saved",
+    assert [doc.summary for doc in run.kernel.documents.values()] == summaries[
+        failures:
     ]
     assert any(
-        isinstance(event, NoticeEvent) and "已保存 2 条，1 条保存失败" in event.message
+        isinstance(event, NoticeEvent)
+        and f"已保存 {3 - failures} 条，{failures} 条保存失败" in event.message
         for event in run.events
     )
     await run.chat(session, 6)
@@ -303,6 +344,19 @@ async def test_partial_save_and_full_batch_validation(harness: Harness) -> None:
     await run.completed(2)
     assert _frozen_count(run.provider.dreams[1], 12)
     assert len(run.kernel.attempts) == 3
+    expected = {
+        'wing_aside_started_total{purpose="dream"}': 2,
+        'wing_aside_finished_total{purpose="dream",outcome="success"}': 2,
+        "wing_dream_started_total": 2,
+        f'wing_dream_finished_total{{outcome="{expected_outcome}"}}': 1,
+        'wing_dream_finished_total{outcome="invalid"}': 1,
+        'wing_dream_notes_total{outcome="failed"}': failures,
+    }
+    if failures < len(summaries):
+        expected['wing_dream_notes_total{outcome="inserted"}'] = (
+            len(summaries) - failures
+        )
+    assert _delta(before) == expected
 
 
 async def test_queued_dreams_do_not_pin_or_survive_release(
@@ -639,9 +693,10 @@ async def test_cancelled_partial_save_reports_the_confirmed_failure(
 ) -> None:
     run = harness
     session = run.manager.create_session()
-    run.kernel.fail_summary = "fails"
+    run.kernel.errors["fails"] = RuntimeError("storage error")
     run.kernel.save_gate = asyncio.Event()
     run.provider.replies.append(notes("fails", "in flight", "unattempted"))
+    before = _samples()
     await run.chat(session, 6)
     await run.advance(271)
     await run.until(lambda: len(run.kernel.attempts) == 2)
@@ -661,32 +716,71 @@ async def test_cancelled_partial_save_reports_the_confirmed_failure(
     )
     await run.until(lambda: bool(run.kernel.documents))
     assert [doc.summary for doc in run.kernel.documents.values()] == ["in flight"]
+    assert _delta(before) == {
+        'wing_aside_started_total{purpose="dream"}': 1,
+        'wing_aside_finished_total{purpose="dream",outcome="success"}': 1,
+        "wing_dream_started_total": 1,
+        'wing_dream_finished_total{outcome="cancelled"}': 1,
+        'wing_dream_notes_total{outcome="failed"}': 1,
+        'wing_dream_notes_total{outcome="unconfirmed"}': 1,
+        'wing_dream_notes_total{outcome="skipped"}': 1,
+    }
 
 
-async def test_save_timeout_leaves_the_dream_revision_unconfirmed(
-    harness: Harness, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("error", [TimeoutError, MemoryWriteUnconfirmed])
+async def test_unknown_commit_takes_precedence_over_partial_save(
+    harness: Harness, error: type[Exception]
 ) -> None:
     run = harness
     session = run.manager.create_session()
-    original_save = run.kernel.save
-
-    async def save(document: Document) -> None:
-        if document.summary == "timed out":
-            raise TimeoutError
-        await original_save(document)
-
-    monkeypatch.setattr(run.kernel, "save", save)
-    run.provider.replies.extend((notes("timed out", "committed"), "[]"))
+    run.kernel.errors.update(unknown=error(), rejected=RuntimeError("storage error"))
+    run.provider.replies.extend((notes("committed", "rejected", "unknown"), "[]"))
+    before = _samples()
     await run.chat(session, 6)
     await run.advance(271)
     await run.completed(1)
     notice = next(event for event in run.events if isinstance(event, NoticeEvent))
-    assert notice.message == "记忆整理已保存 1 条，0 条保存失败。1 条提交结果未确认。"
+    assert notice.message == "记忆整理已保存 1 条，1 条保存失败。1 条提交结果未确认。"
+    assert _delta(before) == {
+        'wing_aside_started_total{purpose="dream"}': 1,
+        'wing_aside_finished_total{purpose="dream",outcome="success"}': 1,
+        "wing_dream_started_total": 1,
+        'wing_dream_finished_total{outcome="unconfirmed"}': 1,
+        'wing_dream_notes_total{outcome="inserted"}': 1,
+        'wing_dream_notes_total{outcome="failed"}': 1,
+        'wing_dream_notes_total{outcome="unconfirmed"}': 1,
+    }
+    assert [note.summary for note in run.kernel.attempts] == [
+        "committed",
+        "rejected",
+        "unknown",
+    ]
 
     await run.chat(session, 6)
     await run.advance(271)
     await run.completed(2)
     assert _frozen_count(run.provider.dreams[1], 12)
+
+
+async def test_snapshot_failure_counts_only_as_dream(
+    harness: Harness, monkeypatch
+) -> None:
+    run = harness
+    session = run.manager.create_session()
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("snapshot failed")
+
+    await run.chat(session, 6)
+    monkeypatch.setattr(session.context_manager, "snapshot", unavailable)
+    before = _samples()
+    await run.advance(271)
+    await run.until(lambda: any(isinstance(e, NoticeEvent) for e in run.events))
+    assert _delta(before) == {
+        "wing_dream_started_total": 1,
+        'wing_dream_finished_total{outcome="generation_error"}': 1,
+    }
+    assert not run.provider.dreams and not run.kernel.attempts
 
 
 async def test_notice_uses_dream_request_id_after_cold_hydration(
@@ -930,6 +1024,7 @@ async def test_timeout_warns_while_cancellation_resistant_provider_holds_the_slo
 
     monkeypatch.setattr(run.provider, "_generate", generate)
     run.provider.replies.extend((notes("queued result"), notes("late entrant result")))
+    before = _samples()
     try:
         await run.advance(269.25)
         await run.until(lambda: bool(started))
@@ -940,6 +1035,11 @@ async def test_timeout_warns_while_cancellation_resistant_provider_holds_the_slo
         assert not gate.is_set()
         assert has_notice(first, "记忆整理超时")
         assert has_notice(queued, "队列已暂停")
+        assert _delta(before) == {
+            'wing_aside_started_total{purpose="dream"}': 1,
+            "wing_dream_started_total": 1,
+            'wing_dream_finished_total{outcome="timeout"}': 1,
+        }
 
         await run.chat(late, 6)
         for _ in range(3):
@@ -959,6 +1059,19 @@ async def test_timeout_warns_while_cancellation_resistant_provider_holds_the_slo
             "queued result",
             "late entrant result",
         ]
+        await run.until(
+            lambda: (
+                _delta(before).get('wing_dream_finished_total{outcome="saved"}') == 2
+            )
+        )
+        assert _delta(before) == {
+            'wing_aside_started_total{purpose="dream"}': 3,
+            'wing_aside_finished_total{purpose="dream",outcome="success"}': 3,
+            "wing_dream_started_total": 3,
+            'wing_dream_finished_total{outcome="timeout"}': 1,
+            'wing_dream_finished_total{outcome="saved"}': 2,
+            'wing_dream_notes_total{outcome="inserted"}': 2,
+        }
     finally:
         gate.set()
 
