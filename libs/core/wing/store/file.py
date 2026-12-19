@@ -425,10 +425,14 @@ class FileMessageLog(MessageLog):
         started = perf_counter()
         blobs = [json.dumps(r, ensure_ascii=False).encode("utf-8") for r in records]
         self._path.mkdir(parents=True, exist_ok=True)
-        with open(self._path / self._HISTORY, "ab") as f:
+        with open(self._path / self._HISTORY, "a+b") as f:
             with self._tails.lock:
                 previous = self._tails.offsets.get(self._path)
                 start = f.tell() if previous is None else previous
+                # A restored archive can end at a confirmed record without a newline.
+                needs_separator = (
+                    start > 0 and os.pread(f.fileno(), 1, start - 1) != b"\n"
+                )
                 self._tails.offsets[self._path] = start
                 lineage = self._tails.append_lineage(self._path, f)
             if previous is not None:
@@ -440,10 +444,12 @@ class FileMessageLog(MessageLog):
                         "history requires tail recovery"
                     ) from exc
             try:
-                # 一批 = 一次 write 系统调用：进程死亡只发生在系统调用边界上。
-                # 尾随一个空 blob 把换行交给 `join` 的分隔符——一次分配（`join + b"\n"`
-                # 会先把整批拷一份、再拷一份），与逐条写 `blob` + `b"\n"` 逐字节等价。
-                f.write(b"\n".join([*blobs, b""]))
+                # Empty endpoints include the separators in the same write and rollback.
+                if needs_separator:
+                    blobs.insert(0, b"")
+                blobs.append(b"")
+                payload = b"\n".join(blobs)
+                f.write(payload)
                 f.flush()
                 os.fsync(f.fileno())
             except OSError:
@@ -462,7 +468,7 @@ class FileMessageLog(MessageLog):
                 self._tails.appended(self._path, f, lineage)
                 self._tails.offsets.pop(self._path)
         _store_append.observe(perf_counter() - started)
-        _store_written_bytes.inc(sum(len(blob) + 1 for blob in blobs))
+        _store_written_bytes.inc(len(payload))
 
     def requires_recovery(self) -> bool:
         """Return whether this store currently holds an in-process tail boundary."""
@@ -492,22 +498,22 @@ class FileMessageLog(MessageLog):
             self.delete_aux(key)
             return None
 
-    def write_aux(self, key: str, data: dict[str, Any]) -> None:
+    def write_aux(self, key: str, data: dict[str, Any]) -> bool:
         if self._sealed:
             record_error("store", "sealed_drop")
             log.warning(f"Message log sealed ('{self._path.name}'), dropping write_aux")
-            return
+            return False
         atomic_write_json(self._aux_path(key), data)
+        return True
 
-    def delete_aux(self, key: str) -> None:
+    def delete_aux(self, key: str) -> bool:
         if self._sealed:
-            return
-        path = self._aux_path(key)
-        if path.exists():
-            try:
-                path.unlink()
-            except OSError:
-                pass
+            return False
+        try:
+            self._aux_path(key).unlink(missing_ok=True)
+        except OSError:
+            return False
+        return True
 
 
 class FileSessionStore(SessionStore):

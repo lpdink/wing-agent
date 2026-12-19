@@ -139,6 +139,9 @@ class WingAgent:
             session_id=self.session_id,
             append_event=context_manager.append_event,
         )
+        self.context_manager.on_background_compaction_failure = (
+            self._notice_background_compaction_failure
+        )
         self._executor = ToolExecutor(self._sink)
         self._loop = ReActLoop(
             tool_executor=self._executor,
@@ -322,6 +325,14 @@ class WingAgent:
         )
         with self._sink.best_effort():
             self.emit(settled)
+
+    def _notice_background_compaction_failure(self) -> None:
+        with self._sink.best_effort():
+            self.emit(
+                NoticeEvent(
+                    level="warning", message="后台上下文压缩失败，当前上下文已保留。"
+                )
+            )
 
     def emit(self, event: WingEvent) -> None:
         """通过 EventBus 广播事件（工具侧 emit 入口）。

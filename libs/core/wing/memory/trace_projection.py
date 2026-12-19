@@ -1,9 +1,7 @@
-"""Project complete history messages and tool groups into trace documents."""
+"""Project complete history messages and tool groups into trace segments."""
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -13,11 +11,11 @@ from pydantic import ValidationError
 
 from wing.common.utils import is_utf8_encodable
 from wing.memory.trace_cursor import TraceCounts
-from wing.memory.types import CONTENT_LIMIT, Document, is_memory_timestamp
+from wing.memory.types import CONTENT_LIMIT, TraceSegment
 from wing.schema import Message, ToolCall
 from wing.store.history import HistoryLine, HistoryTooLarge
 
-_MEMORY_TOOLS = frozenset({"MemoryQuery", "MemorySave"})
+_MEMORY_TOOLS = frozenset({"MemoryQuery", "MemoryWrite"})
 _FILE_TOOLS = frozenset({"Read", "ReadImage", "Write", "Edit"})
 _MAX_TOOL_ROWS = 4096
 _MAX_TOOL_CHARS = 32 * 1024 * 1024
@@ -35,8 +33,8 @@ def _text(value: Any) -> str | None:
 
 
 def _timestamp(record: dict[str, Any]) -> str | None:
-    value = _text(record.get("ts"))
-    return value if is_memory_timestamp(value) else None
+    value = record.get("ts")
+    return value if isinstance(value, str) and is_utf8_encodable(value) else None
 
 
 @dataclass(frozen=True)
@@ -48,7 +46,7 @@ class _Evidence:
     model: str | None
     workspace: str | None
 
-    def documents(self, root: str, session_id: str) -> Iterator[Document]:
+    def segments(self, root: str, session_id: str) -> Iterator[TraceSegment]:
         start, segment = 0, 1
         heading = self.title + "\n"
         split = len(heading) + len(self.body) > CONTENT_LIMIT
@@ -60,10 +58,9 @@ class _Evidence:
                 newline = self.body.rfind("\n", start, end)
                 if newline >= start:
                     end = newline + 1
-            identity = json.dumps((root, session_id, self.uuid, segment))
-            yield Document(
-                id="m_" + hashlib.sha256(identity.encode("ascii")).hexdigest(),
-                source="trace",
+            yield TraceSegment(
+                history_root=root,
+                segment=segment,
                 session_id=session_id,
                 message_uuid=self.uuid,
                 ts=self.ts,
@@ -95,6 +92,12 @@ def _tool_title(name: str, success: Any) -> str:
     name = " ".join(name.split())[:120]
     status = "成功" if success is True else "失败" if success is False else "未知"
     return f"{name} · {status}"
+
+
+def _is_rewind(record: dict[str, Any]) -> bool:
+    # Rewind copies self-reference their usage boundary, unlike ordinary messages.
+    uuid = record.get("uuid")
+    return uuid is not None and record.get("usage_boundary_uuid") == uuid
 
 
 @dataclass
@@ -153,6 +156,7 @@ class _Turn:
             self.unpaired += 1
             return
         if call.name in _MEMORY_TOOLS:
+            self.results[call.id] = None
             return
         if call.id in self.results:
             self.results[call.id] = None
@@ -201,6 +205,14 @@ class TraceProjection:
         self._turn: _Turn | None = None
         self._turn_counts = TraceCounts()
 
+    @property
+    def pending_tools(self) -> bool:
+        turn = self._turn
+        return turn is not None and (
+            turn.unpaired < turn.ambiguous
+            or not turn.calls.keys() <= turn.results.keys()
+        )
+
     def consume(self, line: HistoryLine, counts: TraceCounts) -> Iterator[_Evidence]:
         if line.blank:
             self._last = line.end, line.prefix
@@ -208,7 +220,12 @@ class TraceProjection:
                 self.offset, self.prefix = self._last
             return
         record = line.record
-        role = record.get("role") if record is not None else None
+        # Rewind copies close any preceding tool group without contributing evidence.
+        role = (
+            record.get("role")
+            if record is not None and not _is_rewind(record)
+            else None
+        )
         if role != "tool":
             yield from self.finish(counts, broken=record is None)
         self._last = line.end, line.prefix
@@ -237,9 +254,9 @@ class TraceProjection:
         if self._turn is not None:
             turn = self._turn
             if damaged_tail and (
-                turn.ambiguous
+                self.pending_tools
                 or any(
-                    call.name not in _MEMORY_TOOLS and turn.results.get(call_id) is None
+                    call.name not in _MEMORY_TOOLS and turn.results[call_id] is None
                     for call_id, call in turn.calls.items()
                 )
             ):

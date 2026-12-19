@@ -56,7 +56,7 @@ _BUILTIN_TOOLS = frozenset(
         "ReadImage",
         "AskUserQuestion",
         "TodoWrite",
-        "MemorySave",
+        "MemoryWrite",
         "MemoryQuery",
     }
 )

@@ -118,7 +118,11 @@ MEMORY_MODEL = "probe/registry-memory-opt-in"
 async def test_memory_tools_require_opt_in_and_report_invalid_input(
     probe: Probe,
 ) -> None:
-    assert {"MemorySave", "MemoryQuery"} <= await _registry_names(probe)
+    names = await _registry_names(probe)
+    assert {name for name in names if name.startswith("Memory")} == {
+        "MemoryWrite",
+        "MemoryQuery",
+    }
     probe.register(
         MEMORY_MODEL,
         Turn.of(tool_calls=[ToolCall("MemoryQuery", {"text": "archive"}, id="denied")]),
@@ -140,7 +144,7 @@ async def test_memory_tools_require_opt_in_and_report_invalid_input(
     default = await probe.session(model=MEMORY_MODEL)
     result = await default.chat("check permissions")
     assert result.data["subtype"] == "success"
-    assert not {"MemorySave", "MemoryQuery"} & set(
+    assert not {"MemoryWrite", "MemoryQuery"} & set(
         probe.context(MEMORY_MODEL, 0).tool_names
     )
     (denied,) = default.watch.events(
@@ -163,7 +167,10 @@ async def test_memory_tools_require_opt_in_and_report_invalid_input(
         type="tool_call_result", where={"tool_call_id": "invalid"}
     )
     assert invalid.data["tool_success"] is False
-    assert "Use a string for text or id" in invalid.data["tool_result"]
+    assert (
+        "Use MemoryQuery(id=123) without any other arguments."
+        in invalid.data["tool_result"]
+    )
     (origin,) = opted.watch.events(
         type="tool_call_result", where={"tool_call_id": "origin"}
     )

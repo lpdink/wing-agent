@@ -156,15 +156,13 @@ class TrackedList(Generic[T]):
             return None
         return self._log.read_aux(key)
 
-    def write_aux(self, key: str, data: dict[str, Any]) -> None:
-        """写入辅助数据。log=None 时 NOP。"""
-        if self._log is not None:
-            self._log.write_aux(key, data)
+    def write_aux(self, key: str, data: dict[str, Any]) -> bool:
+        """Write auxiliary data and confirm the update. With no log there is nothing to persist."""
+        return self._log is None or self._log.write_aux(key, data)
 
-    def delete_aux(self, key: str) -> None:
-        """删除辅助数据。log=None 时 NOP。"""
-        if self._log is not None:
-            self._log.delete_aux(key)
+    def delete_aux(self, key: str) -> bool:
+        """Delete auxiliary data and confirm its absence."""
+        return self._log is None or self._log.delete_aux(key)
 
     # ── 静态恢复接口 ──────────────────────────
 

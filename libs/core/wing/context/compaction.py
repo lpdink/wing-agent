@@ -10,8 +10,10 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
+from enum import StrEnum
 from sys import getsizeof
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
+from uuid import NAMESPACE_OID, uuid5
 
 from wing.common.logger import log
 from wing.provider.base import ModelProvider
@@ -60,13 +62,33 @@ class PendingCompact:
     usage: LLMUsage | None = None
     timestamp: str = field(default_factory=lambda: datetime.now().isoformat())
 
+    @property
+    def node_uuid(self) -> str:
+        """Stable across hydration even when the applied candidate's aux survives."""
+        return str(
+            uuid5(
+                NAMESPACE_OID,
+                f"wing.compact/{self.start_uuid}/{self.end_uuid}/{self.timestamp}",
+            )
+        )
+
 
 class CompactionAborted(RuntimeError):
-    """手动压缩在写链前发现窗口已被改动（并发 rewind / 热切工具注入 reminder）。
+    """手动压缩无法继续，消息链未变，调用方可以重试。网关映射为 409。"""
 
-    这次摘要作废、链未被触碰，调用方可以**原样重试**。网关因此把它映射成 409
-    （"等它过去再试"这类可行动结论），而不是 400（参数 / 状态错误）。
-    """
+
+class CompactionGenerationError(RuntimeError):
+    def __init__(self, outcome: Literal["no_response", "missing_tags"]) -> None:
+        super().__init__("can't extract summary")
+        self.outcome = outcome
+
+
+class CompactOutputFormat(StrEnum):
+    MISSING_TAGS = "missing_tags"
+    EMPTY_SUMMARY = "empty_summary"
+    TOOL_ATTEMPTED = "tool_attempted"
+    NONCANONICAL = "noncanonical"
+    VALID = "valid"
 
 
 COMPACT_IMAGE_MARKER = "[image message]"
@@ -121,6 +143,8 @@ _COMPACT_TAGS = (
     _COMPACT_MODIFIED_FILES_TAG,
 )
 """摘要嵌入前剥掉的标签：`<summary>`（输出契约）与本模板的三个块。"""
+
+_COMPACT_TAG_PATTERN = re.compile(rf"</?(?:{'|'.join(_COMPACT_TAGS)})(?:\s[^<>]*)?/?>")
 
 _FILE_OP_TOOLS = frozenset({"Read", "Write", "Edit"})
 """计入文件清单的工具。ReadImage / Glob / Grep / Bash 不算——它们不表示"动过这个文件"。"""
@@ -457,11 +481,24 @@ class Compactor:
 
     # ── 压缩执行 ────────────────────────────────
 
-    def _extract_compact_result(self, text: str) -> str:
+    def _extract_compact_result(
+        self, response: LLMResponse
+    ) -> tuple[str, CompactOutputFormat]:
+        text = (response.content or "").strip()
         pattern = rf"<{_COMPACT_SUMMARY_TAG}>(.*?)</{_COMPACT_SUMMARY_TAG}>"
-        if match := re.search(pattern, text, re.DOTALL):
-            return match.group(1).strip()
-        raise RuntimeError("can't extract summary")
+        match = re.search(pattern, text, re.DOTALL)
+        if match is None:
+            return "", CompactOutputFormat.MISSING_TAGS
+
+        body = match.group(1).strip()
+        summary = strip_compact_tags(body).strip()
+        if not summary:
+            return summary, CompactOutputFormat.EMPTY_SUMMARY
+        if response.tool_attempted or response.tool_calls or response.tool_call_deltas:
+            return summary, CompactOutputFormat.TOOL_ATTEMPTED
+        if match.span() != (0, len(text)) or _COMPACT_TAG_PATTERN.search(body):
+            return summary, CompactOutputFormat.NONCANONICAL
+        return summary, CompactOutputFormat.VALID
 
     async def do_compact(
         self,
@@ -473,6 +510,8 @@ class Compactor:
         options: "RequestOptions | None" = None,
         *,
         on_usage: Callable[[LLMUsage], None] | None = None,
+        on_output: Callable[[CompactOutputFormat], None] | None = None,
+        on_provider_error: Callable[[], None] | None = None,
     ) -> LLMResponse:
         """执行压缩。
 
@@ -492,7 +531,9 @@ class Compactor:
         无状态化后不再有「实例自带会话状态」可言，compact 请求的缓存亲和
         与开关一致性全靠它。
 
-        ``on_usage`` 在取得最终响应后、校验摘要前同步调用一次。没有响应时不调用。
+        ``on_usage`` 和 ``on_output`` 在取得最终响应后各同步调用一次，即使 Provider 收尾时
+        失败或被取消。``on_provider_error`` 仅在消费 Provider 迭代器抛出普通异常时调用。
+        回调抛出普通异常只记日志。
 
         instruction 是用户通过 /compact <侧重> 下发的压缩侧重指令
         （仅手动压缩传入；后台自动压缩不带）。条件渲染：存在则插入
@@ -524,22 +565,36 @@ class Compactor:
         # 生成器要到 finalizer 才收尾，provider 的在途计数（退场「排空即关」
         # 的依据）会白挂一程。
         response = None
-        async for item in model_provider.generate(
-            messages, model, tools=tools, stream=False, options=options
-        ):
-            response = item
+        try:
+            async for item in model_provider.generate(
+                messages, model, tools=tools, stream=False, options=options
+            ):
+                response = item
+        except Exception:
+            if on_provider_error is not None:
+                try:
+                    on_provider_error()
+                except Exception:
+                    log.exception("Compaction provider error callback failed")
+            raise
+        finally:
+            if response is not None:
+                if on_usage is not None:
+                    try:
+                        on_usage(response.usage)
+                    except Exception:
+                        log.exception("Compaction usage callback failed")
+                summary, output_format = self._extract_compact_result(response)
+                if on_output is not None:
+                    try:
+                        on_output(output_format)
+                    except Exception:
+                        log.exception("Compaction output callback failed")
 
         if response is None:
-            response = LLMResponse(content="")
-        elif on_usage is not None:
-            try:
-                on_usage(response.usage)
-            except Exception:
-                log.exception("Compaction usage callback failed")
-
-        summary = strip_compact_tags(
-            self._extract_compact_result(response.content or "")
-        ).strip()
+            raise CompactionGenerationError("no_response")
+        if output_format == CompactOutputFormat.MISSING_TAGS:
+            raise CompactionGenerationError("missing_tags")
         interval = [m for m in full_messages if m.role != "system"]
 
         return LLMResponse(

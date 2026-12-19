@@ -18,6 +18,10 @@ pub enum ApiClientError {
         body: Option<ErrorResponse>,
     },
 
+    /// A successful HTTP status that does not confirm completion of the operation.
+    #[error("unexpected response status {status} (expected {expected})")]
+    UnexpectedStatus { status: u16, expected: u16 },
+
     /// 响应体反序列化失败。
     #[error("failed to deserialize response: {0}")]
     Deserialize(#[from] serde_json::Error),
@@ -56,15 +60,42 @@ impl ApiClientError {
         )
     }
 
-    /// Whether a failed memory save may have committed before the error became visible.
-    pub fn memory_save_may_have_committed(&self) -> bool {
+    /// The memory writer could not acquire the lock before making changes.
+    pub fn is_memory_busy(&self) -> bool {
+        self.api_error_is(503, "memory_busy")
+    }
+
+    /// The memory database needs schema recovery before it can be used.
+    pub fn is_memory_schema_error(&self) -> bool {
+        self.api_error_is(503, "memory_schema_error")
+    }
+
+    /// The gateway could not confirm whether the write committed.
+    pub fn is_memory_write_unconfirmed(&self) -> bool {
+        self.api_error_is(503, "memory_write_unconfirmed")
+    }
+
+    /// The requested mutation targeted a read-only history projection.
+    pub fn is_memory_trace_read_only(&self) -> bool {
+        self.api_error_is(409, "memory_trace_read_only")
+    }
+
+    /// The gateway reports that the operation timed out.
+    pub fn is_gateway_timeout(&self) -> bool {
+        self.api_error_is(504, "gateway_timeout")
+    }
+
+    /// Whether a failed memory write may have committed before the error became visible.
+    pub fn memory_write_may_have_committed(&self) -> bool {
         match self {
-            Self::Transport(error) => error.is_timeout() || !error.is_connect(),
+            Self::Transport(error) => {
+                !error.is_builder() && (error.is_timeout() || !error.is_connect())
+            }
             Self::Api {
                 status: 300..=399 | 408 | 500..=599,
                 ..
-            } => !self.is_setup_mode() && !self.api_error_is(503, "memory_busy"),
-            Self::Deserialize(_) => true,
+            } => !self.is_setup_mode() && !self.is_memory_busy() && !self.is_memory_schema_error(),
+            Self::UnexpectedStatus { .. } | Self::Deserialize(_) => true,
             _ => false,
         }
     }

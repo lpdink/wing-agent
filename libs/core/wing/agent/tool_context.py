@@ -12,23 +12,32 @@ from contextlib import AbstractContextManager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, Unpack, runtime_checkable
+
+from wing.memory.types import MISSING
 
 if TYPE_CHECKING:
     from wing.config import ModelCapabilities
     from wing.event import AskEvent, WingEvent
     from wing.media import MediaAccess
-    from wing.memory.types import Origin, QueryResult, Receipt
+    from wing.memory.types import (
+        BrowseOptions,
+        Detail,
+        Missing,
+        Page,
+        Receipt,
+        WriteOptions,
+    )
 
 
 class MemoryAccess(Protocol):
-    async def save_explicit(
-        self, *, summary: str, content: str, origin: Origin | None = None
-    ) -> Receipt: ...
+    async def write(
+        self, *, action: str, **options: Unpack[WriteOptions]
+    ) -> Receipt | int: ...
 
     async def query(
-        self, *, text: str | None = None, id: str | None = None, limit: int = 5
-    ) -> QueryResult: ...
+        self, *, id: int | Missing = MISSING, **options: Unpack[BrowseOptions]
+    ) -> Page | Detail: ...
 
 
 @runtime_checkable

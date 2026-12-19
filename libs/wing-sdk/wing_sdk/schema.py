@@ -14,6 +14,7 @@ class ToolParam:
     type: str = "string"  # string|integer|number|boolean|array|object
     description: str = ""
     default: Any = None
+    required: bool | None = None
     items: str | None = None  # 数组元素类型
 
     def to_dict(self) -> dict:
@@ -22,6 +23,8 @@ class ToolParam:
             d["description"] = self.description
         if self.default is not None:
             d["default"] = self.default
+        if self.required is not None:
+            d["required"] = self.required
         if self.items:
             d["items"] = self.items
         return d

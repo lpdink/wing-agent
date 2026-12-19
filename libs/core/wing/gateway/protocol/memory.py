@@ -1,43 +1,72 @@
-"""Request bodies for the gateway's memory endpoints."""
+"""Request bodies and the delete response for the gateway's memory endpoints."""
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
-from pydantic.json_schema import SkipJsonSchema
+from typing import Annotated, get_args
 
-from wing.memory.types import Origin
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    GetCoreSchemaHandler,
+    GetPydanticSchema,
+)
+from pydantic_core import CoreSchema
+
+from wing.memory.types import SOURCES, Origin
+
+
+def _require_value[T](value: T | None) -> T:
+    if value is None:
+        raise ValueError("omit unused fields")
+    return value
+
+
+def _provided_schema(value_type: object, handler: GetCoreSchemaHandler) -> CoreSchema:
+    provided, _ = get_args(value_type)
+    return handler.generate_schema(provided)
+
+
+# None is an internal default for absence. Validate a supplied value only against T.
+type _Omittable[T] = Annotated[
+    T | None, GetPydanticSchema(_provided_schema), BeforeValidator(_require_value)
+]
+type _SourceInput = Annotated[str, Field(json_schema_extra={"enum": list(SOURCES)})]
 
 
 class _OriginInput(Origin):
-    """Request schema for the shared origin."""
-
-    workspace: str | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    workspace: _Omittable[str] = Field(default_factory=lambda: None)
 
 
-class MemorySaveRequest(BaseModel):
+class _MemoryRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
+
+class MemoryCreateRequest(_MemoryRequest):
     summary: str
     content: str
-    origin: Origin | None = Field(default_factory=lambda: None)
-
-    @field_validator("origin", mode="before", json_schema_input_type=_OriginInput)
-    @classmethod
-    def validate_origin(cls, value: object) -> Origin:
-        origin = Origin.model_validate(value)
-        if origin.workspace is None and "workspace" in origin.model_fields_set:
-            raise ValueError("omit origin.workspace when it is unknown")
-        return origin
+    origin: _Omittable[_OriginInput] = Field(default_factory=lambda: None)
 
 
-class MemoryQueryRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class MemoryListRequest(_MemoryRequest):
+    sources: _Omittable[list[_SourceInput]] = Field(default_factory=lambda: None)
+    session_id: _Omittable[str] = Field(default_factory=lambda: None)
+    workspace: _Omittable[str] = Field(default_factory=lambda: None)
+    model_name: _Omittable[str] = Field(default_factory=lambda: None)
+    message_uuid: _Omittable[str] = Field(default_factory=lambda: None)
+    since: _Omittable[str] = Field(default_factory=lambda: None)
+    until: _Omittable[str] = Field(default_factory=lambda: None)
+    limit: _Omittable[int] = Field(default_factory=lambda: None)
+    offset: _Omittable[int] = Field(default_factory=lambda: None)
 
-    text: str | None = Field(default_factory=lambda: None)
-    id: str | None = Field(default_factory=lambda: None)
-    limit: int = 5
 
-    @field_validator("text", "id", mode="before", json_schema_input_type=str)
-    @classmethod
-    def reject_null_selector(cls, value: object) -> object:
-        if value is None:
-            raise ValueError("omit unused query fields")
-        return value
+class MemorySearchRequest(MemoryListRequest):
+    text: str
+
+
+class MemoryUpdateRequest(_MemoryRequest):
+    summary: _Omittable[str] = Field(default_factory=lambda: None)
+    content: _Omittable[str] = Field(default_factory=lambda: None)
+
+
+class MemoryDeleteResponse(BaseModel):
+    id: int

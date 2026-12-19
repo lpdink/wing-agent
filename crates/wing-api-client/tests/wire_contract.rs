@@ -27,8 +27,9 @@
 
 use wing_api_client::models::{
     AsideRequest, AsideResponse, CreateSessionRequest, CreateSessionResponse, ErrorResponse,
-    MemoryItem, MemoryQueryRequest, MemoryQueryResult, MemoryReceipt, MemorySaveRequest,
-    SessionInfoResponse, SessionListResponse, SessionListSnapshot, SessionStatusResponse,
+    MemoryCreateRequest, MemoryDeleteResponse, MemoryDetail, MemoryListRequest, MemoryPage,
+    MemoryReceipt, MemorySearchRequest, MemoryUpdateRequest, SessionInfoResponse,
+    SessionListResponse, SessionListSnapshot, SessionStatusResponse,
 };
 
 const WIRE: &str = include_str!("fixtures/session_list_wire.json");
@@ -357,43 +358,80 @@ fn memory_models_round_trip_python_wire() {
         }
     }
 
-    check::<MemorySaveRequest>(
-        &fixture,
-        &["save_human", "save_agent", "save_agent_without_workspace"],
-    );
-    check::<MemoryQueryRequest>(
-        &fixture,
-        &["query_text", "query_text_with_limit", "query_id"],
-    );
-    check::<MemoryReceipt>(&fixture, &["saved_human", "saved_agent"]);
-    check::<MemoryQueryResult>(
+    check::<MemoryCreateRequest>(
         &fixture,
         &[
-            "search_results",
-            "explicit_detail",
-            "trace_detail",
-            "empty_results",
+            "create_human",
+            "create_agent",
+            "create_agent_without_workspace",
         ],
     );
-    let hits: MemoryQueryResult =
-        serde_json::from_value(fixture["search_results"].clone()).unwrap();
-    assert!(
-        hits.items
-            .iter()
-            .all(|item| matches!(item, MemoryItem::Hit { .. }))
+    check::<MemoryListRequest>(&fixture, &["list_default", "list_filtered"]);
+    check::<MemorySearchRequest>(&fixture, &["search_text", "search_filtered"]);
+    check::<MemoryUpdateRequest>(&fixture, &["update_summary", "update_content"]);
+    check::<MemoryReceipt>(
+        &fixture,
+        &["created_human", "created_agent", "updated_dream"],
     );
-    let trace: MemoryQueryResult = serde_json::from_value(fixture["trace_detail"].clone()).unwrap();
-    assert!(matches!(
-        trace.items.as_slice(),
-        [MemoryItem::Detail { summary: None, .. }]
-    ));
+    check::<MemoryPage>(
+        &fixture,
+        &[
+            "list_page",
+            "search_page",
+            "empty_page",
+            "warned_empty_page",
+        ],
+    );
+    check::<MemoryDetail>(
+        &fixture,
+        &[
+            "explicit_detail",
+            "trace_detail",
+            "trace_local_time_detail",
+            "trace_unknown_time_detail",
+        ],
+    );
+    check::<MemoryDeleteResponse>(&fixture, &["deleted"]);
+
+    let trace: MemoryDetail = serde_json::from_value(fixture["trace_detail"].clone()).unwrap();
+    assert_eq!(trace.receipt.id, 9_007_199_254_740_993);
+    assert_eq!(trace.segment, Some(2));
+    assert!(trace.summary.is_none());
     for content in [serde_json::Value::Null, serde_json::json!(123)] {
         let mut detail = fixture["explicit_detail"].clone();
-        detail["items"][0]["content"] = content;
-        assert!(serde_json::from_value::<MemoryQueryResult>(detail).is_err());
+        detail["content"] = content;
+        assert!(serde_json::from_value::<MemoryDetail>(detail).is_err());
     }
 
-    let not_found: ErrorResponse = serde_json::from_value(fixture["not_found"].clone()).unwrap();
-    assert_eq!(not_found.error, "not_found");
-    assert_eq!(not_found.detail.as_deref(), Some("Memory not found"));
+    use wing_api_client::ApiClientError;
+    for (key, status, code, may_have_committed) in [
+        ("not_found", 404, "not_found", false),
+        ("not_found_with_paused_trace", 404, "not_found", false),
+        ("trace_read_only", 409, "memory_trace_read_only", false),
+        ("busy", 503, "memory_busy", false),
+        ("schema_error", 503, "memory_schema_error", false),
+        ("write_unconfirmed", 503, "memory_write_unconfirmed", true),
+        ("timed_out", 504, "gateway_timeout", true),
+        ("unavailable", 503, "service_unavailable", true),
+    ] {
+        let body: ErrorResponse = serde_json::from_value(fixture[key].clone()).unwrap();
+        assert_eq!(body.error, code);
+        let detail = body.detail.clone().unwrap();
+        assert_eq!(detail, fixture[key]["detail"].as_str().unwrap());
+        let error = ApiClientError::Api {
+            status,
+            detail,
+            body: Some(body),
+        };
+        assert_eq!(error.is_not_found(), status == 404);
+        assert_eq!(error.is_gateway_timeout(), key == "timed_out");
+        assert_eq!(error.is_memory_trace_read_only(), key == "trace_read_only");
+        assert_eq!(error.is_memory_busy(), key == "busy");
+        assert_eq!(error.is_memory_schema_error(), key == "schema_error");
+        assert_eq!(
+            error.is_memory_write_unconfirmed(),
+            key == "write_unconfirmed"
+        );
+        assert_eq!(error.memory_write_may_have_committed(), may_have_committed);
+    }
 }

@@ -35,7 +35,7 @@ from wing.gateway.auth import LOOPBACK_HOSTS
 LOOPBACK_ORIGIN_REGEX = r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$"
 
 #: 跨源请求允许的方法 / 请求头（前端最小需求，预检要能应答）。
-CORS_METHODS = ["GET", "POST", "HEAD", "OPTIONS"]
+CORS_METHODS = ["GET", "POST", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 CORS_HEADERS = ["Authorization", "Content-Type", "X-API-Key", "X-Client-Id"]
 
 #: 跨源前端能读到的响应头：Fetch safelist 只有 Cache-Control / Content-Language / Content-Length /
