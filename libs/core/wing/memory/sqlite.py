@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from functools import partial
 from pathlib import Path
+from time import monotonic, sleep
 from typing import TypeVar, get_args, overload
 
 from wing.common.logger import log
@@ -46,14 +47,18 @@ CREATE TABLE memory_documents (
 _CREATE_FTS = "CREATE VIRTUAL TABLE memory_fts USING fts5(exact, words, content='')"
 
 
+def _is_busy(exc: sqlite3.Error) -> bool:
+    return getattr(exc, "sqlite_errorcode", 0) & 0xFF in (
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+    )
+
+
 def _checked(operation: Callable[[], _T]) -> _T:
     try:
         return operation()
     except sqlite3.Error as exc:
-        if getattr(exc, "sqlite_errorcode", 0) & 0xFF in (
-            sqlite3.SQLITE_BUSY,
-            sqlite3.SQLITE_LOCKED,
-        ):
+        if _is_busy(exc):
             raise TimeoutError("Memory storage is busy.") from None
         raise MemoryUnavailable("Memory storage is unavailable.") from None
     except (OSError, UnicodeError):
@@ -76,8 +81,43 @@ def _marks(size: int) -> str:
     return ", ".join("?" for _ in range(size))
 
 
-def _document(row: sqlite3.Row) -> Document:
-    return Document(**dict(row))
+def _enable_wal(conn: sqlite3.Connection) -> None:
+    # SQLite can reject a journal-mode lock upgrade without calling its busy handler.
+    deadline = monotonic() + _BUSY_SECONDS
+    while True:
+        try:
+            mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+            if (
+                mode != "wal"
+                and conn.execute("PRAGMA journal_mode = WAL").fetchone()[0] != "wal"
+            ):
+                raise MemoryUnavailable("Memory storage requires WAL mode.")
+            return
+        except sqlite3.Error as exc:
+            remaining = deadline - monotonic()
+            if not _is_busy(exc) or remaining <= 0:
+                raise
+            sleep(min(0.01, remaining))
+
+
+def _has_schema(conn: sqlite3.Connection) -> bool:
+    schema = {
+        name: (kind, sql)
+        for name, kind, sql in conn.execute(
+            "SELECT name, type, sql FROM sqlite_schema WHERE name IN ('memory_documents', 'memory_fts')"
+        )
+    }
+    if not schema:
+        return False
+    if len(schema) != 2:
+        raise MemoryUnavailable("Memory storage schema is incomplete.")
+    # A same-named ordinary index table could accept inserts but cannot answer MATCH.
+    if schema != {
+        "memory_documents": ("table", _CREATE_DOCUMENTS.strip()),
+        "memory_fts": ("table", _CREATE_FTS),
+    }:
+        raise MemoryUnavailable("Memory storage schema is incompatible.")
+    return True
 
 
 def _lookup(conn: sqlite3.Connection, request: Lookup) -> Document | None:
@@ -88,7 +128,7 @@ def _lookup(conn: sqlite3.Connection, request: Lookup) -> Document | None:
         f"SELECT {_FIELDS} FROM memory_documents WHERE id = ? AND source IN ({_marks(len(sources))})",
         (request.id, *sources),
     ).fetchone()
-    return _document(row) if row is not None else None
+    return Document(**dict(row)) if row is not None else None
 
 
 def _search(conn: sqlite3.Connection, request: Search) -> list[Hit]:
@@ -203,22 +243,19 @@ class SQLiteKernel:
 
     def _open(self) -> None:
         path = self._path.absolute()
+        if "\0" in str(path):
+            raise MemoryUnavailable("Memory storage path is invalid.")
         path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(path, timeout=_BUSY_SECONDS, autocommit=True)
+        conn = sqlite3.connect(path, timeout=0, autocommit=True)
         try:
-            if conn.execute("PRAGMA journal_mode = WAL").fetchone()[0] != "wal":
-                raise MemoryUnavailable("Memory storage requires WAL mode.")
+            _enable_wal(conn)
+            conn.execute(f"PRAGMA busy_timeout = {round(_BUSY_SECONDS * 1000)}")
             conn.execute("PRAGMA synchronous = FULL")
-            with _write_transaction(conn):
-                tables = conn.execute(
-                    "SELECT name FROM sqlite_schema WHERE name IN ('memory_documents', 'memory_fts')"
-                ).fetchall()
-                if not tables:
-                    conn.execute(_CREATE_DOCUMENTS)
-                    conn.execute(_CREATE_FTS)
-                elif len(tables) != 2:
-                    raise MemoryUnavailable("Memory storage schema is incomplete.")
-
+            if not _has_schema(conn):
+                with _write_transaction(conn):
+                    if not _has_schema(conn):
+                        conn.execute(_CREATE_DOCUMENTS)
+                        conn.execute(_CREATE_FTS)
         except BaseException:
             conn.close()
             raise

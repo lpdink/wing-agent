@@ -64,7 +64,7 @@ def test_analyzer_splits_the_same_words_for_writes_and_queries():
     ]
     assert (
         search_stages("http server 2")[0].expression
-        == 'words:"a2" AND words:"ahttp" AND words:"aserver"'
+        == '{exact words}:"a2" AND {exact words}:"ahttp" AND {exact words}:"aserver"'
     )
     assert search_stages("Straße")[0].words == frozenset({"astrasse"})
 
@@ -258,6 +258,9 @@ async def test_tiebreakers_and_literal_fts_input(kernel):
         ("--session-id", "--session-ids session_id session id"),
         ("C++", "C C#"),
         ("foo.py", "foo_test.py foo py foo.py.bak"),
+        (".gitignore", "gitignore ./gitignore .gitignore.bak"),
+        ("./.gitignore", "gitignore .gitignore ./gitignore"),
+        ("/repo/.gitignore", "/repo/gitignore .gitignore /repo/.gitignore.bak"),
         ("wing::store", "wing store wing::stores"),
         ("/api/session/aside", "api session aside /api/session/asides"),
     ],
@@ -438,7 +441,15 @@ async def test_search_stages_share_one_snapshot(kernel, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_incomplete_schema_fails_instead_of_creating_empty_index(tmp_path):
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        None,
+        "CREATE TABLE memory_fts (exact, words)",
+        "CREATE VIRTUAL TABLE memory_fts USING fts5(exact, words)",
+    ],
+)
+async def test_incompatible_schema_keeps_originals(tmp_path, replacement):
     path = tmp_path / "memory.db"
     db = SQLiteKernel(path)
     doc = Document(id="original", source="trace", content="recoverable raw content")
@@ -446,14 +457,118 @@ async def test_incomplete_schema_fails_instead_of_creating_empty_index(tmp_path)
     await db.close()
     with closing(sqlite3.connect(path)) as conn:
         conn.execute("DROP TABLE memory_fts")
+        if replacement is not None:
+            conn.execute(replacement)
 
     reopened = SQLiteKernel(path)
     try:
-        with pytest.raises(MemoryUnavailable, match="schema is incomplete"):
+        with pytest.raises(MemoryUnavailable, match="schema is"):
+            await reopened.save(replace(doc, id="second"))
+        with pytest.raises(MemoryUnavailable, match="schema is"):
             await reopened.query(Search("recoverable", 5, ALL))
         with closing(sqlite3.connect(path)) as conn:
-            assert conn.execute("SELECT content FROM memory_documents").fetchone() == (
-                doc.content,
-            )
+            assert conn.execute("SELECT content FROM memory_documents").fetchall() == [
+                (doc.content,)
+            ]
     finally:
         await reopened.close()
+
+
+@pytest.mark.parametrize(
+    ("content", "query"),
+    [
+        ("FileMessageLog", "filemessagelog"),
+        ("backgroundscheduler", "BackgroundScheduler"),
+        ("HTTPÜberGröße2", "größe 2"),
+        ("HTTPÜberGröße2", "httpübergröße2"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_folded_originals_and_unicode_splits(kernel, content, query):
+    await kernel.save(
+        Document(
+            id="same", source="trace", content="before " * 60 + content + " after" * 60
+        )
+    )
+    await kernel.save(
+        Document(
+            id="partial",
+            source="trace",
+            content="file message log background scheduler größe",
+        )
+    )
+    [hit] = await kernel.query(Search(query, 1, ALL))
+    assert hit.id == "same"
+    assert content in hit.summary
+
+
+@pytest.mark.parametrize("lookup_first", [True, False])
+@pytest.mark.asyncio
+async def test_cold_wal_reader_does_not_need_an_external_writer_lock(
+    kernel, tmp_path, monkeypatch, lookup_first
+):
+    monkeypatch.setattr(storage, "_BUSY_SECONDS", 0.05)
+    path = tmp_path / "memory.db"
+    original = Document(id="original", source="trace", content="searchable original")
+    await kernel.save(original)
+    db = SQLiteKernel(path)
+    try:
+        with closing(sqlite3.connect(path)) as writer:
+            writer.execute("CREATE TABLE trace_cursors (id TEXT PRIMARY KEY)")
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("INSERT INTO trace_cursors VALUES ('uncommitted')")
+            if lookup_first:
+                assert await db.query(Lookup(original.id, ALL)) == original
+            else:
+                assert [
+                    hit.id for hit in await db.query(Search("searchable", 5, ALL))
+                ] == [original.id]
+    finally:
+        await db.close()
+
+
+@pytest.mark.parametrize("keep_busy", [True, False])
+@pytest.mark.asyncio
+async def test_wal_upgrade_retries_busy_until_its_deadline(
+    kernel, monkeypatch, keep_busy
+):
+    monkeypatch.setattr(storage, "_BUSY_SECONDS", 0.05)
+    connect = sqlite3.connect
+    attempts = 0
+
+    class BusyConnection(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            nonlocal attempts
+            if sql == "PRAGMA journal_mode = WAL":
+                attempts += 1
+                if keep_busy or attempts == 1:
+                    error = sqlite3.OperationalError("private lock details")
+                    error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                    raise error
+            return super().execute(sql, parameters)
+
+    monkeypatch.setattr(
+        sqlite3,
+        "connect",
+        lambda *args, **kwargs: connect(*args, **kwargs, factory=BusyConnection),
+    )
+    document = Document(id="one", source="trace", content="durable content")
+    if keep_busy:
+        with pytest.raises(TimeoutError, match=r"^Memory storage is busy\.$"):
+            await kernel.save(document)
+    else:
+        await kernel.save(document)
+        assert await kernel.query(Lookup(document.id, ALL)) == document
+    assert attempts >= 2
+
+
+@pytest.mark.asyncio
+async def test_invalid_path_is_reported_as_storage_failure(tmp_path):
+    db = SQLiteKernel(tmp_path / "private\0file")
+    try:
+        with pytest.raises(
+            MemoryUnavailable, match=r"^Memory storage path is invalid\.$"
+        ):
+            await db.query(Lookup("one", ALL))
+    finally:
+        await db.close()
