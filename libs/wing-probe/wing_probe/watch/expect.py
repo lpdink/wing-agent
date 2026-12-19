@@ -107,6 +107,7 @@ class Watcher:
             within=limit,
             where=describe_where(where),
         )
+        # 无 where 时判定只依赖冻结的事件类型和本次调用固定的 types。
         match = await self.timeline.wait_for(
             lambda event: event.matches(types, where),
             within=limit,
@@ -139,6 +140,7 @@ class Watcher:
             within=limit,
             where=describe_where(where),
         )
+        # 无 where 时判定只依赖冻结的事件类型和本次调用固定的 target。
         unexpected = await self.timeline.wait_for(
             lambda event: event.matches(target, where),
             within=limit,

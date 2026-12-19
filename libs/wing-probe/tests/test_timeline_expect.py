@@ -1,8 +1,8 @@
 """断言原语语义单测——构造时间线，不起网关。
 
-覆盖：游标推进与不重复匹配、``where`` 过滤（映射 / 谓词）、``expect`` 超时报告、
-``expect_none`` 的负向路径与快速失败、``assert_never`` 含已消费事件、``assert_ordered``
-的顺序分叉、``events`` 查询不推进游标、``within`` 的有限性校验、等待唤醒路径。
+覆盖：游标推进与不重复匹配、稳定类型等待的新增范围扫描、``where`` 过滤（映射 / 谓词）、
+``expect`` 超时报告、``expect_none`` 的负向路径与快速失败、``assert_never`` 含已消费事件、
+``assert_ordered`` 的顺序分叉、``events`` 查询不推进游标、``within`` 的有限性校验、等待唤醒路径。
 
 另含 ``driver/ws.py`` 的分片重组（``_chunk`` 信封）状态机测试：它与游标原语同类
 ——都是"构造输入 → 断言输出"的纯状态机，且是"时间线里只出现完整事件"这一前提的
@@ -233,6 +233,37 @@ async def test_type_wait_scans_each_event_once(
         assert watcher.cursor == 7
 
     assert checked == list(range(7))
+
+
+@pytest.mark.asyncio
+async def test_type_wait_scans_a_batch_only_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    timeline = Timeline("test", started_at=0.0)
+    timeline.append("text")
+    watcher = Watcher(timeline, default_within=1.0)
+    original_matches = Event.matches
+    first_check = asyncio.Event()
+    checked: list[int] = []
+
+    def counted_matches(
+        event: Event, types: tuple[str, ...] | None, where: Any = None
+    ) -> bool:
+        checked.append(event.index)
+        first_check.set()
+        return original_matches(event, types, where)
+
+    monkeypatch.setattr(Event, "matches", counted_matches)
+    task = asyncio.create_task(watcher.expect("result"))
+    await first_check.wait()
+
+    timeline.append("text")
+    timeline.append("text")
+    timeline.append("result")
+    match = await task
+
+    assert match.index == 3
+    assert checked == [0, 1, 2, 3]
 
 
 @pytest.mark.asyncio

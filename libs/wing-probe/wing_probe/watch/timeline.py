@@ -199,7 +199,7 @@ class Timeline:
 
     写入方只有一个：WS 读任务（单事件循环、单任务顺序调用），因此 ``append``
     是同步的；等待方通过"版本化事件"被唤醒（append 时换一个新的 ``asyncio.Event``，
-    所有挂起的等待者一起醒来重查谓词）。
+    所有挂起的等待者一起醒来检查当前可见范围）。
     """
 
     def __init__(
@@ -329,6 +329,7 @@ class Timeline:
 
         不推进游标（那是断言原语的职责）；``within=0`` 退化为"只看当下已有"。
         ``stable_predicate`` 为真时，本次等待内已排除的事件不再重复检查。
+        调用方必须保证同一事件的判定在等待期间不变；游标回退会重新检查被跳过的范围。
         永远不会有无限等待——调用方无法传 None。
         """
         if within < 0:
@@ -338,6 +339,7 @@ class Timeline:
         while True:
             start = self._cursor if from_cursor else 0
             stop = len(self._events)
+            # 事件只追加，游标回退时重新开放被跳过的范围。
             first = (
                 max(start, scanned) if stable_predicate and start >= previous else start
             )
