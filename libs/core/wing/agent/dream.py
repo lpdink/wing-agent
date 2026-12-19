@@ -32,7 +32,9 @@ _GENERATION_TIMEOUT_SECONDS = 120
 
 _DREAM_STARTED = registry.counter("wing_dream_started_total", "Dream batches admitted")
 _DREAM_FINISHED = registry.counter(
-    "wing_dream_finished_total", "Dream batch outcomes", ("outcome",)
+    "wing_dream_finished_total",
+    "Dream batch outcomes (timeout means the Dream generation deadline expired)",
+    ("outcome",),
 )
 _DREAM_NOTES = registry.counter(
     "wing_dream_notes_total", "Dream candidate note outcomes", ("outcome",)
@@ -321,7 +323,7 @@ class Dreaming:
                 f"request={request_id} kind={type(error).__name__}"
             )
             message = (
-                "记忆整理超时，未保存记录。"
+                "记忆整理生成失败（调用超时），未保存记录。"
                 if isinstance(error, TimeoutError)
                 else "记忆整理失败，未保存记录。"
             )

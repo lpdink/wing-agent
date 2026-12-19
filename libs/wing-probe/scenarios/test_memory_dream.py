@@ -10,7 +10,7 @@ import pytest
 import yaml
 from _metrics_helpers import scrape_metrics
 
-from wing_probe import Probe, Turn, Usage, read_only_connect
+from wing_probe import DriverHttp, Probe, Turn, Usage, read_only_connect
 from wing_probe.driver import DriverHttpError
 from wing_probe.metrics_text import MetricsText, Series
 
@@ -26,17 +26,15 @@ def _dream_metrics(metrics: MetricsText) -> dict[Series, float]:
     }
 
 
-def _assert_dream_metrics(
+async def _expect_dream_metrics(
+    http: DriverHttp,
     before: MetricsText,
-    after: MetricsText,
     *,
     aside: dict[str, int],
     batches: dict[str, int],
     inserted: int = 0,
 ) -> None:
     old = _dream_metrics(before)
-    new = _dream_metrics(after)
-    assert new.keys() == old.keys()
     attempts = sum(batches.values())
     expected = {
         ("wing_aside_started_total", (("purpose", "dream"),)): attempts,
@@ -55,9 +53,17 @@ def _assert_dream_metrics(
     }
     if inserted:
         expected["wing_dream_notes_total", (("outcome", "inserted"),)] = inserted
-    assert {
-        key: value - old[key] for key, value in new.items() if value != old[key]
-    } == expected
+    async with asyncio.timeout(5):
+        while True:
+            new = _dream_metrics(await scrape_metrics(http))
+            assert new.keys() == old.keys()
+            actual = {
+                key: value - old[key] for key, value in new.items() if value != old[key]
+            }
+            if all(actual.get(key, 0) >= count for key, count in expected.items()):
+                break
+            await asyncio.sleep(0.01)
+    assert actual == expected
 
 
 def _answer(text: str) -> Turn:
@@ -124,6 +130,10 @@ async def test_dreams_append_with_the_frozen_prefix_and_visible_outcomes(
     assert dream.all_messages[-2].content == "main 6"
     assert dream.all_messages[-1].role == "user"
     assert "最后约 6 次助手回复" in dream.all_messages[-1].content
+    assert (
+        "已经显式保存为记忆的内容（例如 MemoryWrite 成功创建的笔记）"
+        in dream.all_messages[-1].content
+    )
 
     report = await http.request(
         "GET",
@@ -192,9 +202,9 @@ async def test_dreams_append_with_the_frozen_prefix_and_visible_outcomes(
         "POST", "/api/memory/search", body={"text": "forbidden halite"}
     )
     assert missing["items"] == []
-    _assert_dream_metrics(
+    await _expect_dream_metrics(
+        http,
         metrics_before,
-        await scrape_metrics(http),
         aside={"success": 3},
         batches={"saved": 2, "invalid": 1},
         inserted=3,
@@ -202,13 +212,29 @@ async def test_dreams_append_with_the_frozen_prefix_and_visible_outcomes(
 
 
 @pytest.mark.asyncio
-@pytest.mark.probe_env(models=[MODEL])
+@pytest.mark.probe_env(
+    models=[MODEL], provider_extra={"timeout_first_chunk": 2, "max_retries": 0}
+)
 @pytest.mark.parametrize(
-    "body,aside_outcome,dream_outcome",
-    [("[]", "success", "empty"), ("", "error", "generation_error")],
+    "reply,dream_outcome,warning",
+    [
+        pytest.param(Turn.of(text="[]"), "empty", None, id="empty-array"),
+        pytest.param(
+            Turn.of(text=""),
+            "generation_error",
+            "记忆整理失败，未保存记录。",
+            id="empty-stream",
+        ),
+        pytest.param(
+            Turn.of(text="[]", header_delay=4),
+            "generation_error",
+            "记忆整理生成失败（调用超时），未保存记录。",
+            id="upstream-deadline",
+        ),
+    ],
 )
 async def test_dream_terminal_metrics_without_notes(
-    probe: Probe, body: str, aside_outcome: str, dream_outcome: str
+    probe: Probe, reply: Turn, dream_outcome: str, warning: str | None
 ) -> None:
     await _enable_dream(probe)
     http = probe.driver_required.http
@@ -237,17 +263,26 @@ async def test_dream_terminal_metrics_without_notes(
                 )
                 == 0
             )
-    probe.register(MODEL, *(_answer(f"main {i}") for i in range(6)), _answer(body))
+    probe.register(MODEL, *(_answer(f"main {i}") for i in range(6)), reply)
     session = await probe.session(model=MODEL)
     for i in range(6):
         await session.chat(f"task {i}")
-    await session.watch.expect(
-        "aside_done" if aside_outcome == "success" else "aside_failed", where=DREAM
+    terminal = await session.watch.expect(
+        "aside_done" if warning is None else "aside_failed", where=DREAM
     )
-    _assert_dream_metrics(
+    if warning is not None:
+        await session.watch.expect(
+            "notice",
+            where={
+                "level": "warning",
+                "message": warning,
+                "request_id": terminal.get("request_id"),
+            },
+        )
+    await _expect_dream_metrics(
+        http,
         before,
-        await scrape_metrics(http),
-        aside={aside_outcome: 1},
+        aside={"success" if warning is None else "error": 1},
         batches={dream_outcome: 1},
     )
 
@@ -282,12 +317,12 @@ async def test_delayed_dream_reply_is_discarded(probe: Probe, outcome: str) -> N
     await session.watch.expect(
         "aside_failed", where={**DREAM, "message": "interrupted"}
     )
-    _assert_dream_metrics(
-        before, await scrape_metrics(http), aside={"cancelled": 1}, batches={outcome: 1}
+    await _expect_dream_metrics(
+        http, before, aside={"cancelled": 1}, batches={outcome: 1}
     )
     await session.watch.expect_none("aside_done", where=DREAM, within=4)
-    _assert_dream_metrics(
-        before, await scrape_metrics(http), aside={"cancelled": 1}, batches={outcome: 1}
+    await _expect_dream_metrics(
+        http, before, aside={"cancelled": 1}, batches={outcome: 1}
     )
 
 
