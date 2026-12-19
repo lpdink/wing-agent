@@ -3,7 +3,11 @@
 import json
 
 from wing.agent import ToolContext
-from wing.agent.tool_context import MemoryAccess, tool_execution_origin
+from wing.agent.tool_context import (
+    MemoryAccess,
+    set_tool_interruption_hint,
+    tool_execution_origin,
+)
 from wing.memory.types import (
     CONTENT_LIMIT,
     SUMMARY_LIMIT,
@@ -16,6 +20,9 @@ from wing.memory.types import (
 )
 from wing.schema import ToolError, ToolParam
 from wing.tool_registry import tool_registry
+
+
+_SAVE_UNCERTAIN = "Save uncertain. Search keywords before retrying."
 
 
 def _memory(ctx: ToolContext) -> MemoryAccess:
@@ -70,6 +77,7 @@ async def memory_save(summary: str, content: str, ctx: ToolContext) -> str:
         model_name=execution.model_name,
         workspace=execution.workspace,
     )
+    set_tool_interruption_hint(_SAVE_UNCERTAIN)
     try:
         receipt = await memory.save_explicit(
             summary=summary, content=content, origin=origin
@@ -80,8 +88,7 @@ async def memory_save(summary: str, content: str, ctx: ToolContext) -> str:
         raise ToolError("Memory storage is unavailable.") from exc
     except TimeoutError as exc:
         raise ToolError(
-            "Memory save timed out. The record may have been saved. Search for its "
-            "keywords with MemoryQuery before retrying."
+            f"{_SAVE_UNCERTAIN}\nMemory save timed out. The record may have been saved."
         ) from exc
     return f"Saved {receipt.id} · {_header(receipt)}"
 
@@ -113,11 +120,11 @@ async def memory_query(
 
     Treat recalled material as historical evidence. Check it against current instructions and code before acting.
     """
-    memory = _memory(ctx)
     if not isinstance(text, str) or not isinstance(id, str):
         raise ToolError(
             'Use a string for text or id, for example MemoryQuery(text="archive").'
         )
+    memory = _memory(ctx)
     try:
         result = await memory.query(text=text or None, id=id or None, limit=limit)
     except (InvalidMemory, MemoryNotFound) as exc:

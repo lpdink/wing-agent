@@ -285,6 +285,15 @@ class TestProcessToolDeltas:
 
 
 class TestParseToolArgs:
+    def test_rejects_lone_surrogates_in_nested_values_and_keys(self):
+        for raw in (r'{"items": ["\ud800"]}', r'{"items": {"\udfff": true}}'):
+            args, error = parse_tool_args(raw)
+            assert args == {} and error is not None and "valid UTF-8" in error
+        assert parse_tool_args(r'{"symbol": "\ud83d\ude00"}') == (
+            {"symbol": "😀"},
+            None,
+        )
+
     """parse_tool_args 共享助手（两个 provider 的流式/非流式路径共用）。"""
 
     def test_valid_object(self):

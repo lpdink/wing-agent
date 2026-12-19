@@ -532,7 +532,11 @@ impl StdioRenderer {
                 // `content` deliberately lands in two protocol fields: `message.content[0]` (the tool_result block) and
                 // `tool_use_result` — the SDK's per-tool metadata slot, filled with wing's own flat shape. Two contract
                 // slots, one rendering: no consumer in this repo reads both. 合成结果 = 中断收口的痕迹。
-                if *is_error && content == INTERRUPTED_TOOL_RESULT {
+                if *is_error
+                    && (content == INTERRUPTED_TOOL_RESULT
+                        || (tool_name == "MemorySave"
+                            && content.lines().last() == Some(INTERRUPTED_TOOL_RESULT)))
+                {
                     self.tool_phase_aborted = true;
                 }
                 self.pending_tools = (self.pending_tools - 1).max(0);
@@ -1032,25 +1036,32 @@ mod tests {
     /// 相位只能靠合成结果识别。
     #[test]
     fn stream_json_marks_aborted_tools_when_results_were_synthesized() {
-        let (mut renderer, buf) = setup(OutputFormat::StreamJson);
+        let uncertain_save =
+            format!("Save uncertain. Search keywords before retrying.\n{INTERRUPTED_TOOL_RESULT}");
+        for (tool_name, content) in [
+            ("Bash", INTERRUPTED_TOOL_RESULT),
+            ("MemorySave", uncertain_save.as_str()),
+        ] {
+            let (mut renderer, buf) = setup(OutputFormat::StreamJson);
 
-        assert!(!renderer.handle_event(&assistant_with_tool_call()));
-        let synthesized = decode(json!({
-            "type": "tool_result_turn",
-            "uuid": "u-4",
-            "tool_use_id": "call_1",
-            "tool_name": "Bash",
-            "content": INTERRUPTED_TOOL_RESULT,
-            "is_error": true,
-            "created_at": "2025-01-01T00:00:00",
-            "request_id": "req-1",
-        }));
-        assert!(!renderer.handle_event(&synthesized));
-        assert!(renderer.handle_event(&interrupted()));
+            assert!(!renderer.handle_event(&assistant_with_tool_call()));
+            let synthesized = decode(json!({
+                "type": "tool_result_turn",
+                "uuid": "u-4",
+                "tool_use_id": "call_1",
+                "tool_name": tool_name,
+                "content": content,
+                "is_error": true,
+                "created_at": "2025-01-01T00:00:00",
+                "request_id": "req-1",
+            }));
+            assert!(!renderer.handle_event(&synthesized));
+            assert!(renderer.handle_event(&interrupted()));
 
-        let parsed: serde_json::Value =
-            serde_json::from_str(buf.text().lines().last().unwrap()).unwrap();
-        assert_eq!(parsed["terminal_reason"], "aborted_tools");
+            let parsed: serde_json::Value =
+                serde_json::from_str(buf.text().lines().last().unwrap()).unwrap();
+            assert_eq!(parsed["terminal_reason"], "aborted_tools");
+        }
     }
 
     /// 合成结果之后又开了新的一轮（assistant）→ 相位标记复位：那之后的打断

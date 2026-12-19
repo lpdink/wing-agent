@@ -1140,6 +1140,9 @@ class ContextManager:
                 media=parent_msg.media,
                 origin_session_id=parent_msg.origin_session_id,
                 sender=parent_msg.sender,
+                workspace=parent_msg.workspace,
+                model_name=(parent_msg.usage.model if parent_msg.usage else None)
+                or parent_msg.model_name,
                 parent_uuid=parent_msg.parent_uuid,
                 unzip_last_uuid=parent_msg.unzip_last_uuid,
             )

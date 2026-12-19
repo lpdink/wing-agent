@@ -98,6 +98,26 @@ def tool_execution_origin() -> ToolExecutionOrigin | None:
     return _tool_execution_origin.get()
 
 
+def tool_cwd(ctx: ToolContext) -> Path | None:
+    """Resolve the batch's default directory, or the session's for direct calls."""
+    origin = tool_execution_origin()
+    if origin is None:
+        return ctx.cwd
+    return Path(origin.workspace) if origin.workspace is not None else None
+
+
+_tool_interruption_hint: ContextVar[Callable[[str], None] | None] = ContextVar(
+    "tool_interruption_hint", default=None
+)
+
+
+def set_tool_interruption_hint(hint: str) -> None:
+    """Give an in-progress tool a recovery hint if its result is interrupted."""
+    register_hint = _tool_interruption_hint.get()
+    if register_hint is not None:
+        register_hint(hint)
+
+
 _tool_execution_measurement: ContextVar[
     Callable[[float], AbstractContextManager[None]]
 ] = ContextVar("tool_execution_measurement", default=lambda _: nullcontext())

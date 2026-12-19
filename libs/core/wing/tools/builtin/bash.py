@@ -17,7 +17,11 @@ import time
 from pathlib import Path
 
 from wing.agent import ToolContext
-from wing.agent.tool_context import measure_tool_execution, tool_execution_origin
+from wing.agent.tool_context import (
+    measure_tool_execution,
+    tool_cwd,
+    tool_execution_origin,
+)
 from wing.common.logger import log, utf8_safe
 from wing.common.process import kill_process_group
 from wing.common.truncate import head_tail_marker_parts
@@ -350,7 +354,7 @@ async def _join(
 
 async def _execute_command(command: str, ctx: ToolContext, timeout: int) -> str:
     """Execute a shell command with interrupt hook for process cleanup."""
-    cwd = ctx.cwd
+    cwd = tool_cwd(ctx)
     origin = tool_execution_origin()
     env = {**os.environ, "WING_SESSION_ID": ctx.session_id}
     for key, value in (

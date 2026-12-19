@@ -587,7 +587,7 @@ class ReActLoop:
                         self._sink.llm_tool_call_delta(
                             tool_call_id=delta.id,
                             tool_name=delta.name,
-                            args_fragment=delta.args_fragment,
+                            args_fragment=utf8_safe(delta.args_fragment),
                             is_final=delta.is_final,
                         )
 

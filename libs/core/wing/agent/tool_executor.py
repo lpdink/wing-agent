@@ -32,6 +32,7 @@ from .tool_context import (
     ToolExecutionOrigin,
     _tool_execution_measurement,
     _tool_execution_origin,
+    _tool_interruption_hint,
 )
 
 # 当前正在执行的工具调用 id。execute() 为每个工具任务设置（gather 各 task
@@ -170,11 +171,17 @@ class ToolExecutor:
         clocks: dict[str, _ToolExecutionClock] = {}
         self._tool_clocks = clocks
 
-        async def _exec_one(tc: ToolCall) -> Message:
+        interruption_hints: dict[int, tuple[str, float]] = {}
+
+        async def _exec_one(index: int, tc: ToolCall) -> Message:
+            def register_hint(hint: str) -> None:
+                interruption_hints[index] = (hint, time.monotonic())
+
             call_id = tc.id
             log.info(f"exec_tool_calls: executing tool '{tc.name}' with id={call_id}")
             token = _current_tool_call_id.set(call_id)
             origin_token = _tool_execution_origin.set(origin)
+            hint_token = _tool_interruption_hint.set(register_hint)
             try:
                 outcome = await self._execute_one(tc, model, clocks)
                 # 截断只作用文本信封——media 是引用元数据（字节在存储层），
@@ -187,6 +194,7 @@ class ToolExecutor:
                 )
             finally:
                 clocks.pop(call_id, None)
+                _tool_interruption_hint.reset(hint_token)
                 _tool_execution_origin.reset(origin_token)
                 _current_tool_call_id.reset(token)
             # media 为空时置 None：无媒体消息的落盘记录与引入 media 之前完全一致。
@@ -198,10 +206,14 @@ class ToolExecutor:
                 tool_success=outcome.success,
             )
 
-        tasks = [asyncio.create_task(_exec_one(tc)) for tc in pending_tool_calls]
+        tasks = [
+            asyncio.create_task(_exec_one(index, tc))
+            for index, tc in enumerate(pending_tool_calls)
+        ]
         try:
             return list(await asyncio.gather(*tasks))
         except asyncio.CancelledError as cancel_err:
+            interrupted_at = time.monotonic()
             for task in tasks:
                 task.cancel()
             try:
@@ -227,20 +239,28 @@ class ToolExecutor:
                         raw.append(None)
 
             results: list[Message] = []
-            for tc, item in zip(pending_tool_calls, raw, strict=True):
+            for index, (tc, item) in enumerate(
+                zip(pending_tool_calls, raw, strict=True)
+            ):
                 if isinstance(item, Message):
                     results.append(item)
                     continue
+                content = INTERRUPTED_RESULT
+                duration_ms = None
+                if (hint := interruption_hints.get(index)) is not None:
+                    instruction, started_at = hint
+                    content = f"{instruction}\n{INTERRUPTED_RESULT}"
+                    duration_ms = int((interrupted_at - started_at) * 1000)
                 results.append(
                     Message(
                         role="tool",
                         tool_call_id=tc.id,
-                        content=INTERRUPTED_RESULT,
+                        content=content,
                         tool_success=False,
                     )
                 )
                 self._sink.tool_finished(
-                    tc, INTERRUPTED_RESULT, success=False, model=model
+                    tc, content, success=False, model=model, duration_ms=duration_ms
                 )
 
             synthesized = sum(1 for item in raw if not isinstance(item, Message))
