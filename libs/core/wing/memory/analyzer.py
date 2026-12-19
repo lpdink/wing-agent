@@ -117,11 +117,8 @@ class MatchStage:
 def _stage(
     exact: frozenset[str], words: frozenset[str], operator: str = "AND"
 ) -> MatchStage:
-    clauses = [
-        f'{column}:"{term}"'
-        for column, terms in (("exact", exact), ("{exact words}", words))
-        for term in sorted(terms)
-    ]
+    clauses = [f'exact:"{term}"' for term in sorted(exact)]
+    clauses.extend(f'"{term}"' for term in sorted(words))
     return MatchStage(f" {operator} ".join(clauses), exact, words)
 
 

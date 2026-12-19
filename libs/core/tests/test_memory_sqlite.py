@@ -63,8 +63,7 @@ def test_analyzer_splits_the_same_words_for_writes_and_queries():
         "aaside",
     ]
     assert (
-        search_stages("http server 2")[0].expression
-        == '{exact words}:"a2" AND {exact words}:"ahttp" AND {exact words}:"aserver"'
+        search_stages("http server 2")[0].expression == '"a2" AND "ahttp" AND "aserver"'
     )
     assert search_stages("Straße")[0].words == frozenset({"astrasse"})
 
@@ -572,3 +571,63 @@ async def test_invalid_path_is_reported_as_storage_failure(tmp_path):
             await db.query(Lookup("one", ALL))
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_rank_index_upgrade_preserves_results_and_read_availability(
+    kernel, tmp_path
+):
+    path = tmp_path / "memory.db"
+    for id_, source, text in (
+        ("note", "explicit", "gzip history.jsonl.gz"),
+        ("trace", "trace", "gzip history.jsonl.gz"),
+        ("split", "trace", "gzip history jsonl gz"),
+        ("relaxed", "explicit", "gzip"),
+    ):
+        await kernel.save(
+            Document(
+                id=id_,
+                source=source,
+                summary="Note" if source == "explicit" else None,
+                content=text,
+            )
+        )
+    requests = [Search("gzip history.jsonl.gz", 5, sources) for sources in (ALL, NOTES)]
+    expected = [await kernel.query(request) for request in requests]
+    assert [[hit.id for hit in hits] for hits in expected] == [
+        ["trace", "note", "split", "relaxed"],
+        ["note", "relaxed"],
+    ]
+    await kernel.close()
+
+    old = SQLiteKernel(path)
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("DROP INDEX memory_document_rank")
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            assert [await old.query(request) for request in requests] == expected
+            assert (
+                writer.execute("PRAGMA index_info(memory_document_rank)").fetchall()
+                == []
+            )
+        finally:
+            await old.close()
+            writer.rollback()
+
+    upgraded = SQLiteKernel(path)
+    try:
+        assert [await upgraded.query(request) for request in requests] == expected
+        with closing(sqlite3.connect(path)) as reader:
+            assert [
+                name
+                for _, _, name in reader.execute(
+                    "PRAGMA index_info(memory_document_rank)"
+                )
+            ] == [
+                "rowid",
+                "source",
+                "ts",
+                "id",
+            ]
+    finally:
+        await upgraded.close()
