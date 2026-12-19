@@ -65,8 +65,7 @@ class _CrashingRaw(io.FileIO):
 def _patch_open(monkeypatch, raw_factory) -> dict[str, Any]:
     """把 ``wing.store.file.open`` 换成返回 ``BufferedWriter(<raw>)`` 的工厂。
 
-    注入点在 raw 层（``BufferedWriter`` 底下），``append`` 里的 ``open(hist, "ab")``
-    走的是模块全局名——与 ENOSPC 那几条测试同一手法。
+    注入点在 raw 层（``BufferedWriter`` 底下），``append`` 通过模块全局名调用 ``open``。
     """
     import wing.store.file as file_module
 
@@ -301,14 +300,23 @@ class TestFileLogStreaming:
         assert (tmp_path / "history.jsonl").read_bytes() == before
         assert [r["content"] for r in log.iter_all()] == ["keep"]
 
-    def test_failed_fsync_rolls_back_whole_append(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize(
+        "terminated", [True, False], ids=["terminated", "unterminated"]
+    )
+    def test_failed_fsync_rolls_back_whole_append(
+        self, tmp_path, monkeypatch, terminated
+    ):
         import os
 
         from wing.store.file import FileMessageLog
 
         log = FileMessageLog(tmp_path)
         log.append([{"role": "user", "content": "keep"}])
-        before = (tmp_path / "history.jsonl").read_bytes()
+        history = tmp_path / "history.jsonl"
+        before = history.read_bytes()
+        if not terminated:
+            before = before.removesuffix(b"\n")
+            history.write_bytes(before)
 
         fsync = os.fsync
 
@@ -397,7 +405,10 @@ class TestFileLogStreaming:
             log.append([{"role": "user", "content": {1}}])
         assert not (tmp_path / "fresh" / "history.jsonl").exists()
 
-    def test_append_commits_a_batch_in_one_write(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("unterminated", [False, True])
+    def test_append_commits_a_batch_in_one_write(
+        self, tmp_path, monkeypatch, unterminated
+    ):
         """一批记录 = 一次 write 系统调用（200 条 / ~210 KB，远超 8 KB 缓冲）。
 
         逐条写时缓冲每满 8 KB 刷一次 → 29 次 raw write；一批一次 write → 1 次。
@@ -406,15 +417,19 @@ class TestFileLogStreaming:
         from wing.store.file import FileMessageLog
 
         records = _chained_records(200)
+        if unterminated:
+            (tmp_path / "history.jsonl").write_bytes(
+                b'{"role":"user","content":"keep"}'
+            )
         captured = _patch_open(monkeypatch, lambda p, m: _CountingRaw(p, m))
 
         log = FileMessageLog(tmp_path)
         log.append(records)
 
         raw = captured.get("raw")
-        assert raw is not None, "append 没走 open(history.jsonl, 'ab') 的写入路径"
+        assert raw is not None, "append 没走 history.jsonl 的追加路径"
         assert raw.writes == 1, f"一批 200 条被拆成 {raw.writes} 次 write"
-        assert sum(1 for _ in log.iter_all()) == 200
+        assert sum(1 for _ in log.iter_all()) == 200 + unterminated
 
     def test_crashed_batch_never_leaves_a_lone_compaction_root(
         self, tmp_path, monkeypatch

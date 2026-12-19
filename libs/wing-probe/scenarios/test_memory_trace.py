@@ -8,6 +8,7 @@ import json
 import os
 import shlex
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -647,3 +648,85 @@ async def test_trace_keeps_rewound_and_compacted_evidence_after_archive_restore(
         )
         == page
     )
+
+
+@pytest.mark.parametrize("compressed", [False, True], ids=["plain", "gzip"])
+async def test_trace_preserves_unterminated_archive_when_chat_resumes(
+    probe: Probe, compressed: bool
+) -> None:
+    before = "unterminatedheliodor"
+    after = "afterrestoreheliodor"
+    probe.register(MODEL, Turn.of(text=before), Turn.of(text="Resumed answer."))
+    config = _config(probe)
+    session = await probe.session()
+    await session.chat("Original question.")
+    archived = await _archive(probe, session)
+    history = archived / "history.jsonl"
+    prefix = history.read_bytes().removesuffix(b"\n")
+    history.write_bytes(prefix)
+    if compressed:
+        _compressed_history(archived)
+
+    await _restart(probe, config, enabled=True)
+    original = await _wait_query(probe, before, warnings=False)
+    (hit,) = original["items"]
+    assert (await _get(probe, hit["id"]))["content"] == f"Assistant\n{before}"
+
+    restored = await probe.driver_required.http.request(
+        "POST",
+        "/api/session/archive",
+        body={"session_id": session.session_id, "archived": False},
+    )
+    assert restored["changed"] and not restored["archived"]
+    live_history = probe.env.session_dir(session.session_id) / history.name
+    assert live_history.read_bytes() == prefix
+    resumed = await probe.resume(session.session_id)
+    await resumed.chat(after)
+    await _wait_query(probe, after, warnings=False)
+    assert await _search(probe, before) == original
+    assert live_history.read_bytes().startswith(prefix + b"\n")
+    assert any(
+        row.get("content") == after for row in probe.history(resumed).message_records()
+    )
+
+
+async def test_trace_excludes_rewind_copies_but_keeps_real_repeated_input(
+    probe: Probe,
+) -> None:
+    user = "repeatedheliodor"
+    assistant = "originalreplyheliodor"
+    next_reply = "replyafterrewindheliodor"
+    probe.register(
+        MODEL,
+        Turn.of(text=assistant),
+        Turn.of(text="Discarded branch answer."),
+        Turn.of(text=next_reply),
+    )
+    config = _config(probe)
+    session = await probe.session()
+    await session.chat(user)
+    await session.chat("Discarded branch question.")
+    _, first_reply, discarded, _ = probe.history(session).messages()
+
+    await _restart(probe, config, enabled=True)
+    original_user = await _wait_query(probe, user, warnings=False)
+    original_reply = await _search(probe, assistant)
+    assert len(original_user["items"]) == len(original_reply["items"]) == 1
+    active = await probe.resume(session.session_id)
+    assert (await active.rewind(discarded["uuid"]))["ok"]
+    assert (await active.rewind(first_reply["uuid"]))["ok"]
+    assistant_copy, user_copy = probe.history(active).message_records()[-2:]
+    assert [assistant_copy["role"], user_copy["role"]] == ["assistant", "user"]
+    since_rewind = datetime.fromisoformat(assistant_copy["ts"]).astimezone().isoformat()
+
+    await active.chat(user)
+    repeated = probe.history(active).messages()[-2]
+    await _wait_query(probe, next_reply, warnings=False)
+    assert await _search(probe, assistant) == original_reply
+    assert await _search(probe, assistant, since=since_rewind) == {"items": []}
+    assert await _search(probe, user, until=since_rewind) == original_user
+    recent = await _search(probe, user, since=since_rewind)
+    (hit,) = recent["items"]
+    assert hit["message_uuid"] == repeated["uuid"] != user_copy["uuid"]
+    assert hit["id"] != original_user["items"][0]["id"]
+    assert "warnings" not in recent

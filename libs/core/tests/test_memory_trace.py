@@ -7,12 +7,16 @@ import sqlite3
 import threading
 from contextlib import closing
 from dataclasses import asdict
+from datetime import datetime
 from stat import S_IMODE
 
 import pytest
 import pytest_asyncio
 
+from _support import default_compactor
 from wing.background.memory_trace import trace_job
+from wing.chain import TrackedList
+from wing.context import ContextManager
 from wing.memory import trace
 from wing.memory.service import MemoryService
 from wing.memory.sqlite import SQLiteKernel
@@ -1187,6 +1191,66 @@ async def test_archived_final_row_distinguishes_missing_newline_from_damage(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("compressed", [False, True], ids=["plain", "gzip"])
+async def test_restore_and_append_after_unterminated_archive_matches_cold_index(
+    tmp_path, compressed
+):
+    store = FileSessionStore(tmp_path / "sessions")
+    sid = "one"
+    prefix = _jsonl(_user("orig", "archive evidence", workspace="/work"))[:-1]
+    fp = _history(store, sid)
+    fp.parent.mkdir(parents=True)
+    fp.write_bytes(prefix)
+    store.archive(sid)
+    if compressed:
+        archived = store.root / ".archive" / sid / fp.name
+        archived.with_suffix(".jsonl.gz").write_bytes(gzip.compress(prefix))
+        archived.unlink()
+
+    kernel = SQLiteKernel(tmp_path / "incremental.db")
+    cold_kernel = SQLiteKernel(tmp_path / "cold.db")
+    memory = MemoryService(kernel, index_history=True)
+    cold_memory = MemoryService(cold_kernel, index_history=True)
+    index = TraceIndexer(store, memory, kernel.trace_cursors(store.root))
+    cold_index = TraceIndexer(store, cold_memory, cold_kernel.trace_cursors(store.root))
+    try:
+        await _steps(index)
+        archived_page = await memory.browse(session_id=sid)
+        (original,) = archived_page.items
+        assert original.message_uuid == "orig" and archived_page.warnings is None
+        assert (await index._cursors.load(sid)).offset == len(prefix)
+
+        store.unarchive(sid)
+        assert fp.read_bytes() == prefix
+        log = store.open_log(sid)
+        chain = TrackedList.load(log, Message)
+        after = Message(role="user", content="restored evidence", workspace="/work")
+        chain.append(after)
+
+        await _steps(index)
+        await _steps(cold_index)
+        incremental = await memory.browse(session_id=sid)
+        cold = await cold_memory.browse(session_id=sid)
+        assert {hit.message_uuid for hit in incremental.items} == {"orig", after.uuid}
+        assert original in incremental.items
+        assert [
+            (await cold_memory.get(hit.id)).model_dump(exclude={"id"})
+            for hit in cold.items
+        ] == [
+            (await memory.get(hit.id)).model_dump(exclude={"id"})
+            for hit in incremental.items
+        ]
+        assert incremental.warnings is None and cold.warnings is None
+        assert fp.read_bytes().startswith(prefix + b"\n")
+        assert [row["uuid"] for row in log.iter_all()] == ["orig", after.uuid]
+    finally:
+        await index.close()
+        await cold_index.close()
+        await kernel.close()
+        await cold_kernel.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["partial", "oversized", "read-error"])
 async def test_removed_source_without_checkpoint_clears_transient_warning(
     rig, monkeypatch, failure
@@ -1368,6 +1432,77 @@ async def test_live_tool_group_ends_only_after_all_results_are_present(rig):
         assert memory.trace_warnings == []
     finally:
         await index.close()
+
+
+@pytest.mark.asyncio
+async def test_rewind_copies_are_not_searchable_as_new_messages(tmp_path):
+    store = FileSessionStore(tmp_path / "sessions")
+    sid = "one"
+    log = store.open_log(sid)
+    user_text = "userheliodor"
+    assistant_text = "assistantheliodor"
+    original_ts = "2026-01-01T00:00:00+00:00"
+    log.append(
+        [
+            _user("user", user_text, ts=original_ts),
+            _assistant(
+                "assistant",
+                TextBlock(text=assistant_text),
+                parent_uuid="user",
+                ts=original_ts,
+            ),
+            _user(
+                "discarded",
+                "discardedheliodor",
+                parent_uuid="assistant",
+                ts=original_ts,
+            ),
+        ]
+    )
+    chain = TrackedList.load(log, Message)
+    context = ContextManager(sid, chain, "", default_compactor())
+    kernel = SQLiteKernel(tmp_path / "memory.db")
+    memory = MemoryService(kernel, index_history=True)
+    index = TraceIndexer(store, memory, kernel.trace_cursors(store.root))
+    try:
+        await _steps(index)
+        originals = {
+            text: await memory.browse(text=text) for text in (user_text, assistant_text)
+        }
+        assert context.rewind("discarded") == "discardedheliodor"
+        assert context.rewind("assistant") == assistant_text
+        assistant_copy, user_copy = list(log.iter_all())[-2:]
+        assert [assistant_copy["role"], user_copy["role"]] == ["assistant", "user"]
+        assert all(
+            row["usage_boundary_uuid"] == row["uuid"]
+            for row in (assistant_copy, user_copy)
+        )
+        since_rewind = (
+            datetime.fromisoformat(assistant_copy["ts"]).astimezone().isoformat()
+        )
+
+        repeat = Message(role="user", content=user_text)
+        context.add_message(repeat)
+        await _steps(index)
+        assert await memory.browse(text=assistant_text) == originals[assistant_text]
+        assert (
+            await memory.browse(text=assistant_text, since=since_rewind)
+        ).items == []
+        assert (
+            await memory.browse(text=user_text, until=since_rewind)
+            == originals[user_text]
+        )
+        recent = await memory.browse(text=user_text, since=since_rewind)
+        (hit,) = recent.items
+        assert hit.message_uuid == repeat.uuid
+        assert hit.id != originals[user_text].items[0].id
+        assert recent.warnings is None
+        assert (await memory.browse(text="discardedheliodor")).items[
+            0
+        ].message_uuid == "discarded"
+    finally:
+        await index.close()
+        await kernel.close()
 
 
 @pytest.mark.asyncio
