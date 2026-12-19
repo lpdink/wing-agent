@@ -133,11 +133,6 @@ class Page(BaseModel):
     warnings: list[str] | None = None
 
 
-class QueryResult(BaseModel):
-    items: list[Hit | Detail]
-    warnings: list[str] | None = None
-
-
 @dataclass(frozen=True, kw_only=True)
 class ExplicitNote:
     source: ClassVar[Literal["explicit"]] = "explicit"
