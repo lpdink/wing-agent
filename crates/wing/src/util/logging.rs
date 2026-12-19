@@ -105,6 +105,7 @@ fn log_file_name(day: NaiveDate) -> String {
 fn parse_log_date(name: &str) -> Option<NaiveDate> {
     let rest = name.strip_prefix("wing_")?.strip_suffix(".log")?;
     let day = NaiveDate::parse_from_str(rest, "%Y-%m-%d").ok()?;
+    // Match Python's date range and keep negative years from matching `{:04}` output.
     ((1..=9999).contains(&day.year()) && log_file_name(day) == name).then_some(day)
 }
 
@@ -215,11 +216,13 @@ mod tests {
             NaiveDate::from_ymd_opt(9999, 12, 31)
         );
 
+        // Parsed dates with non-writer formatting and unrelated names are foreign.
         for name in [
             "wing_26-09-08.log",
             "wing_2026-9-8.log",
             "wing_2026- 9- 8.log",
             "wing_+2026-09-08.log",
+            "wing_+10000-01-01.log",
             "wing_-001-09-08.log",
             "wing_0000-01-01.log",
             "wing_2025-02-29.log",
@@ -245,6 +248,7 @@ mod tests {
             "wing_2026-9-1.log",
             "wing_2026- 9- 1.log",
             "wing_+2026-09-01.log",
+            "wing_+10000-01-01.log",
             "wing_-001-09-01.log",
             "wing_0000-01-01.log",
             "wing_2025-02-29.log",
