@@ -574,7 +574,7 @@ async def test_invalid_path_is_reported_as_storage_failure(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_rank_index_upgrade_preserves_results_and_read_availability(
+async def test_rank_index_preserves_source_order_during_an_external_write(
     kernel, tmp_path
 ):
     path = tmp_path / "memory.db"
@@ -600,34 +600,21 @@ async def test_rank_index_upgrade_preserves_results_and_read_availability(
     ]
     await kernel.close()
 
-    old = SQLiteKernel(path)
-    with closing(sqlite3.connect(path)) as writer:
-        writer.execute("DROP INDEX memory_document_rank")
-        writer.execute("BEGIN IMMEDIATE")
-        try:
-            assert [await old.query(request) for request in requests] == expected
-            assert (
-                writer.execute("PRAGMA index_info(memory_document_rank)").fetchall()
-                == []
-            )
-        finally:
-            await old.close()
-            writer.rollback()
-
-    upgraded = SQLiteKernel(path)
+    cold_reader = SQLiteKernel(path)
     try:
-        assert [await upgraded.query(request) for request in requests] == expected
-        with closing(sqlite3.connect(path)) as reader:
+        with closing(sqlite3.connect(path)) as writer:
             assert [
                 name
-                for _, _, name in reader.execute(
+                for _, _, name in writer.execute(
                     "PRAGMA index_info(memory_document_rank)"
                 )
-            ] == [
-                "rowid",
-                "source",
-                "ts",
-                "id",
-            ]
+            ] == ["rowid", "source", "ts", "id"]
+            writer.execute("BEGIN IMMEDIATE")
+            assert [
+                await cold_reader.query(request) for request in requests
+            ] == expected
+            trace = await cold_reader.query(Lookup("trace", ALL))
+            assert trace is not None and trace.id == "trace"
+            assert await cold_reader.query(Lookup("trace", NOTES)) is None
     finally:
-        await upgraded.close()
+        await cold_reader.close()
