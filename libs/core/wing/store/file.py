@@ -30,12 +30,13 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import threading
 import zlib
 from datetime import datetime
 from pathlib import Path
 from contextlib import contextmanager
-from collections.abc import Collection, Iterable, Set
+from collections.abc import Callable, Collection, Iterable, Set
 from time import perf_counter
 from typing import Any, BinaryIO, Generator, Iterator
 
@@ -50,6 +51,7 @@ from wing.store.base import (
     SessionStore,
     UNREADABLE_HISTORY_ERRORS,
 )
+from wing.store.history import HistoryReader, history_file_key, parse_history_line
 from wing.store.models import (
     ArchivedSession,
     FileRef,
@@ -115,15 +117,20 @@ def _history_file(session_dir: Path) -> Path | None:
 def _iter_records(lines: Iterable[bytes]) -> Iterator[dict[str, Any]]:
     """把 JSONL 字节行流式解析成 dict 记录（坏行 / 非 dict 行跳过）。"""
     for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            record = json.loads(line)
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            continue
-        if isinstance(record, dict):
+        record, _ = parse_history_line(line)
+        if record is not None:
             yield record
+
+
+def _open_regular_history(path: Path) -> BinaryIO:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("history is not a regular file")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _iter_prefix(f: BinaryIO, remaining: int) -> Iterator[bytes]:
@@ -278,33 +285,59 @@ class FileMessageLog(MessageLog):
         （``123`` / ``"abc"``）一律跳过——契约是"记录是 dict"，放行会让
         消费方（fork 切片 / 标题回退）在 ``record.get`` 上炸掉。
         """
+        snapshot = self._open_plain()
+        if snapshot is None:
+            yield from self._iter_compressed()
+            return
+        f, upper = snapshot
+        with f:
+            yield from _iter_records(_iter_prefix(f, upper))
+
+    def _open_plain(
+        self, opener: Callable[[Path], BinaryIO] | None = None
+    ) -> tuple[BinaryIO, int] | None:
         hist = self._path / self._HISTORY
         with self._tails.lock:
             offset = self._tails.offsets.get(self._path)
-            f: BinaryIO | None
             try:
-                f = open(hist, "rb")
+                f = opener(hist) if opener is not None else open(hist, "rb")
             except FileNotFoundError as exc:
                 if offset is not None:
                     record_error("store", "write_uncertain")
                     raise HistoryWriteUncertain(
                         "history is missing during recovery"
                     ) from exc
-                f = None
-            else:
+                return None
+            try:
                 size = os.fstat(f.fileno()).st_size
-        if f is None:
-            # plain 不在：可能是压缩过的归档会话（冻结，无写者）。
-            # 注意：yield 必须在锁外——消费方可能在两条记录之间调 append()。
-            yield from self._iter_compressed()
-            return
-        with f:
-            if offset is not None and size < offset:
-                record_error("store", "write_uncertain")
-                raise HistoryWriteUncertain("history ends before its recovery offset")
-            remaining = size if offset is None else offset
-            # Freeze the readable prefix before iterating without holding the writer lock.
-            yield from _iter_records(_iter_prefix(f, remaining))
+                if offset is not None and size < offset:
+                    record_error("store", "write_uncertain")
+                    raise HistoryWriteUncertain(
+                        "history ends before its recovery offset"
+                    )
+                return f, size if offset is None else offset
+            except BaseException:
+                f.close()
+                raise
+
+    def _open_history_reader(self) -> HistoryReader | None:
+        """Open a confirmed plain snapshot or a forward-only compressed reader."""
+        snapshot = self._open_plain(_open_regular_history)
+        if snapshot is None:
+            try:
+                f = _open_regular_history(self._path / self._HISTORY_GZ)
+            except FileNotFoundError:
+                return None
+            upper = None
+        else:
+            f, upper = snapshot
+        try:
+            if upper is None and os.fstat(f.fileno()).st_size == 0:
+                raise gzip.BadGzipFile("empty compressed history")
+            return HistoryReader(f, history_file_key(f), upper=upper)
+        except BaseException:
+            f.close()
+            raise
 
     def _iter_compressed(self) -> Iterator[dict[str, Any]]:
         """（内部）流式读压缩形态的 history；``.gz`` 也不在 → 空迭代。
@@ -459,7 +492,7 @@ class FileSessionStore(SessionStore):
         self._deferred_index: list[tuple[str, str, ArchivedSession | None]] | None = (
             None
         )
-        # 两把锁，锁序 `_file_lock` → `_archive_lock`（仅 `unarchive` 同持两把，无环）。前者 = 会话目录写者互斥：
+        # 两把锁，锁序 `_file_lock` → `_archive_lock`。前者 = 会话目录写者互斥：
         # worker 的 write_file vs loop 的 archive/unarchive（#338 的 live+`.archive` 双存在），仅同进程同实例。
         # 后者 = 归档区 history 形态互斥（压缩 install / `_heal_dual_form` / 解压+rename）；压缩 tmp 写与校验在锁外。
         self._file_lock = threading.Lock()
@@ -612,6 +645,35 @@ class FileSessionStore(SessionStore):
 
     def open_log(self, session_id: str) -> FileMessageLog:
         return FileMessageLog(self._session_dir(session_id), self._history_tails)
+
+    def iter_history_session_ids(
+        self, *, archived: bool
+    ) -> Generator[str | None, None, None]:
+        """Discover one directory at a time. Resolve file type when opening the log."""
+        root = self._archive_root() if archived else self._root
+        try:
+            entries = os.scandir(root)
+        except FileNotFoundError:
+            return
+        with entries:
+            for entry in entries:
+                yield entry.name if is_valid_session_id(entry.name) else None
+
+    def open_history_reader(self, session_id: str) -> HistoryReader | None:
+        """Freeze a log snapshot against in-process append, archive and restore."""
+        live = self._session_dir(session_id)
+        archived = self._archive_root() / live.name
+        with self._file_lock, self._archive_lock:
+            for path in (live, archived):
+                try:
+                    mode = path.lstat().st_mode
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISDIR(mode):
+                    return FileMessageLog(
+                        path, self._history_tails
+                    )._open_history_reader()
+        return None
 
     # ── 媒体字节（内容寻址，session 私有）─────────
 
