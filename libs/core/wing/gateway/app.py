@@ -123,16 +123,15 @@ def create_app(server: GatewayServer, terminals: TerminalService) -> FastAPI:
             if not server.in_setup_mode:
                 server.runtime.sm.flush_usage()
             await server.stop_background()
-            # provider 池是全进程共享资源，生命周期随进程：lifespan 收尾
-            # （uvicorn 优雅停机，含 /api/shutdown → SIGTERM 路径）是它的
-            # 终结入口——关掉全部 client，释放 keepalive socket。
+            from wing.db import close_database
             from wing.provider.pool import close_providers
 
-            await close_providers()
-            # 进程级 SQLite（审计行 / 唤醒触发器）：连接同样随进程收尾，幂等。
-            from wing.db import close_database
-
-            close_database()
+            try:
+                if not server.in_setup_mode:
+                    await server.runtime.close_memory()
+            finally:
+                await close_providers()
+                close_database()
 
     app = FastAPI(
         title=OPENAPI_METADATA["title"],

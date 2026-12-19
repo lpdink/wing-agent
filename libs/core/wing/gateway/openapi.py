@@ -25,6 +25,10 @@ OPENAPI_TAGS = [
         "description": "系统级查询——命令列表、模型列表、Agent 模板列表",
     },
     {
+        "name": "memory",
+        "description": "跨会话记忆的保存、搜索与展开",
+    },
+    {
         "name": "health",
         "description": "服务健康检查",
     },

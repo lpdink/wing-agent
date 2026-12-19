@@ -56,6 +56,7 @@ def client() -> Iterator[TestClient]:
         runtime = MagicMock()
         # lifespan 的 shutdown 会 await runtime.wake.stop()（无 async 替身会炸 teardown）。
         runtime.wake.stop = AsyncMock()
+        runtime.close_memory = AsyncMock()
         server.runtime = runtime
         with TestClient(server._app) as tc:
             yield tc

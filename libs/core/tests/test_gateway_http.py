@@ -89,6 +89,7 @@ def mock_runtime():
 
     # 唤醒调度循环的收尾（lifespan shutdown 会 await）——MagicMock 不是 awaitable
     runtime.wake.stop = AsyncMock()
+    runtime.close_memory = AsyncMock()
 
     return runtime
 
