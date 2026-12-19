@@ -101,13 +101,21 @@ def run_once(tree: Path, mode: str) -> Round:
 
     if raw is None:
         # 老 checkout 的 `collect_output.sh` 还不认识 WING_TEST_REPORT（基线侧常常如此）。
-        # 退回解析终端里那几行 `└ <组> 完成，用时 <n>s`：精度只有整秒，但墙钟由这里
-        # 自己测（毫秒），逐组那一列够用来对照。拿不到任何组就说明脚本早退了。
+        # 退回解析终端里的完成 / 失败进展行，失败缺码按 1 记。拿不到任何组就说明脚本早退了。
         groups_s, codes_s = parse_human_output(proc.stdout)
         if not groups_s:
             print(proc.stdout, file=sys.stderr)
+            if proc.returncode != 0:
+                raise SystemExit(
+                    f"collect_output.sh 返回 {proc.returncode}，但文本回退没有识别失败组（{tree}）"
+                )
             raise SystemExit(
                 f"collect_output.sh 没有写出报告、也没有可解析的组耗时（{tree}）"
+            )
+        if proc.returncode != 0 and not any(code != 0 for code in codes_s.values()):
+            print(proc.stdout, file=sys.stderr)
+            raise SystemExit(
+                f"collect_output.sh 返回 {proc.returncode}，但文本回退没有识别失败组（{tree}）"
             )
         return Round(
             wall_ms=wall_ms,
@@ -118,6 +126,11 @@ def run_once(tree: Path, mode: str) -> Round:
         )
 
     groups, codes, stats = parse_report(raw)
+    if proc.returncode != 0 and not any(code != 0 for code in codes.values()):
+        print(proc.stdout, file=sys.stderr)
+        raise SystemExit(
+            f"collect_output.sh 返回 {proc.returncode}，但报告没有识别失败组（{tree}）"
+        )
     return Round(
         wall_ms=wall_ms,
         groups=groups,
@@ -145,9 +158,12 @@ def parse_report(
     return groups, codes, stats
 
 
-#: `└ python 完成，用时 16s` / `└ probe  失败（exit=1），用时 33s`——逐组耗时行。
+#: 进展行只接受明确的完成或失败状态，避免未知文本被默认为成功。
 _HUMAN_PROGRESS = re.compile(
-    r"└\s+(?P<label>\S+)\s+(?P<failed>失败（exit=(?P<code>\d+)）)?.*?用时\s+(?P<secs>\d+)s"
+    r"^\s*└\s+(?P<label>\S+)\s+"
+    r"(?:(?P<passed>完成)|失败（(?:exit=(?P<code>\d+)|"
+    r"本轮未写出 \.code|本轮 \.code 无效)）)，用时\s+(?P<secs>\d+)s",
+    re.MULTILINE,
 )
 
 
@@ -158,7 +174,11 @@ def parse_human_output(output: str) -> tuple[dict[str, int], dict[str, int]]:
     for match in _HUMAN_PROGRESS.finditer(output):
         label = match.group("label")
         groups[label] = int(match.group("secs")) * 1000
-        codes[label] = int(match.group("code") or 0)
+        if match.group("passed"):
+            codes[label] = 0
+        else:
+            code = int(match.group("code") or 1)
+            codes[label] = code if code else 1
     return groups, codes
 
 
@@ -247,12 +267,17 @@ def selftest() -> int:
     human = (
         "▶ python make test-python（日志：/tmp/x.log）\n"
         "  └ python 完成，用时 5s\n"
-        "  └ probe  失败（exit=1），用时 17s\n"
+        "  └ probe  失败（exit=7），用时 17s\n"
+        "  └ rust   失败（本轮未写出 .code），用时 0s\n"
+        "  └ check  失败（本轮 .code 无效），用时 0s\n"
     )
     check(
         "human output",
         parse_human_output(human),
-        ({"python": 5000, "probe": 17000}, {"python": 0, "probe": 1}),
+        (
+            {"python": 5000, "probe": 17000, "rust": 0, "check": 0},
+            {"python": 0, "probe": 7, "rust": 1, "check": 1},
+        ),
     )
     check("human output (走神文本)", parse_human_output("no progress lines"), ({}, {}))
 
