@@ -1623,7 +1623,7 @@ async fn restart_acts_on_the_endpoint_it_was_given() {
         })
     );
     assert!(
-        stderr.contains("still reachable") && stderr.contains("no new gateway was started"),
+        stderr.contains("could not confirm") && stderr.contains("no new gateway was started"),
         "{stderr}"
     );
 
@@ -1724,6 +1724,9 @@ mod gateway_lifecycle {
         };
         let pid_file = PathBuf::from(std::env::var_os("WING_HOME").unwrap()).join("gateway.pid");
         std::fs::write(&pid_file, std::process::id().to_string()).unwrap();
+        if pid_file.with_file_name("exit-75").exists() {
+            std::process::exit(75);
+        }
         if pid_file.with_file_name("delay-health").exists() {
             tokio::time::sleep(Duration::from_secs(6)).await;
         }
@@ -1852,6 +1855,43 @@ mod gateway_lifecycle {
     }
 
     #[tokio::test]
+    async fn restart_reports_start_failures_as_json() {
+        let missing = DaemonFixture::new("restart-missing-launcher");
+        std::fs::remove_file(missing.home.join("gateway-fixture")).unwrap();
+        let reply = missing.invoke(&["restart", "--json"], false).await;
+        assert_eq!(reply.status.code(), Some(1), "{reply:?}");
+        let output = json_of(&String::from_utf8(reply.stdout).unwrap());
+        assert_eq!(output["stop"], "not_running");
+        assert!(!output["ok"].as_bool().unwrap());
+        assert!(String::from_utf8_lossy(&reply.stderr).contains("not an executable file"));
+
+        let daemon = DaemonFixture::new("restart-start-failures");
+        std::fs::write(daemon.home.join("exit-75"), []).unwrap();
+        let reply = daemon.invoke(&["restart", "--json"], false).await;
+        assert_eq!(reply.status.code(), Some(1), "{reply:?}");
+        assert_eq!(
+            json_of(&String::from_utf8(reply.stdout).unwrap()),
+            json!({
+                "ok": false,
+                "host": "127.0.0.1",
+                "port": daemon.port.parse::<u16>().unwrap(),
+                "stop": "not_running",
+            })
+        );
+        assert!(String::from_utf8_lossy(&reply.stderr).contains("75"));
+
+        std::fs::remove_file(daemon.home.join("exit-75")).unwrap();
+        std::fs::write(daemon.home.join("delay-health"), []).unwrap();
+        let reply = daemon.invoke(&["restart", "--json"], false).await;
+        assert_eq!(reply.status.code(), Some(1), "{reply:?}");
+        let output = json_of(&String::from_utf8(reply.stdout).unwrap());
+        assert_eq!(output["stop"], "not_running");
+        assert!(!output["ok"].as_bool().unwrap());
+        assert!(String::from_utf8_lossy(&reply.stderr).contains("not yet reachable"));
+        assert!(daemon.invoke(&["stop"], false).await.status.success());
+    }
+
+    #[tokio::test]
     async fn unreplaced_gateway_reports_failure_even_without_stdout() {
         let stub = Stub::start("restart-abandoned").await;
         let mut json = wing_command(&["restart", "--json"], &stub.home);
@@ -1866,7 +1906,10 @@ mod gateway_lifecycle {
         assert_eq!(text_code, 1);
         assert!(text.contains("no new gateway was started"), "{text}");
         assert_eq!(stop_code, 0);
-        assert!(stop.contains("still reachable after 5s"), "{stop}");
+        assert!(
+            stop.contains("could not confirm listener stopped within 5s"),
+            "{stop}"
+        );
         assert_eq!(stub.path_hits("/api/shutdown").len(), 3);
         std::fs::remove_dir_all(&stub.home).unwrap();
     }

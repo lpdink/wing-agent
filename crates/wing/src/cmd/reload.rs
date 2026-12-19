@@ -66,7 +66,7 @@ async fn reload_inner() -> Result<ReloadResponse> {
 /// unlike [`common::ensure_gateway`] it starts nothing).
 async fn gateway_responding() -> bool {
     let gw = super::backend_config::read_backend_gateway_config();
-    let base = format!("http://{}:{}", gw.host, gw.port);
+    let base = format!("http://{}", common::format_host_port(&gw.host, gw.port));
     match wing_api_client::GatewayClient::new(&base, None) {
         Ok(client) => {
             matches!(client.health().await, Ok(health) if health.service == "wing-gateway")

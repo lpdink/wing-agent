@@ -1,5 +1,6 @@
 //! [`GatewayClient`] — Wing Gateway 的 HTTP API 客户端。
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -793,18 +794,25 @@ impl GatewayClient {
         Self::send_json(request).await
     }
 
-    /// 优雅关闭 Gateway。
-    pub async fn shutdown(&self) -> Result<(), ApiClientError> {
-        let resp = self
-            .http
-            .post(format!("{}{}", self.base_url, "/api/shutdown"))
-            .send()
-            .await?;
+    /// 优雅关闭 Gateway，并保留成功响应实际连接到的对端。
+    pub async fn shutdown_with_peer(&self) -> Result<Option<SocketAddr>, ApiClientError> {
+        let request_url = format!("{}{}", self.base_url, "/api/shutdown");
+        let resp = self.http.post(&request_url).send().await?;
 
         if !resp.status().is_success() {
             return Err(extract_api_error(resp).await);
         }
-        Ok(())
+
+        let same_url = resp.url().as_str() == request_url;
+        let expected_port = resp.url().port_or_known_default();
+        Ok(resp
+            .remote_addr()
+            .filter(|peer| same_url && Some(peer.port()) == expected_port))
+    }
+
+    /// 优雅关闭 Gateway。
+    pub async fn shutdown(&self) -> Result<(), ApiClientError> {
+        self.shutdown_with_peer().await.map(|_| ())
     }
 
     // ============================================================
@@ -1505,6 +1513,23 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn shutdown_with_peer_returns_the_actual_response_peer() {
+        let server = MockGateway::start(vec![("/api/shutdown", 200, "{}")]).await;
+        let client = GatewayClient::new(&server.url, None).unwrap();
+
+        let peer = client.shutdown_with_peer().await.unwrap().unwrap();
+        let expected_port = server
+            .url
+            .rsplit_once(':')
+            .unwrap()
+            .1
+            .parse::<u16>()
+            .unwrap();
+        assert_eq!(peer.ip().to_string(), "127.0.0.1");
+        assert_eq!(peer.port(), expected_port);
     }
 
     #[tokio::test]

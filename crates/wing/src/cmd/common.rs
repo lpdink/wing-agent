@@ -111,12 +111,34 @@ pub fn render_table(
     rendered
 }
 
+/// Format a configured host and port for an HTTP or WebSocket authority.
+pub fn format_host_port(host: &str, port: u16) -> String {
+    let host = unbracket_host(host);
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Return the host spelling accepted by the gateway's `-H` argument.
+pub fn unbracket_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+/// Format the gateway WebSocket diagnostic URL.
+pub fn gateway_ws_url(host: &str, port: u16) -> String {
+    format!("ws://{}/ws", format_host_port(host, port))
+}
+
 /// Ensure the gateway is running, returning `(host, port)`.
 ///
 /// Checks the health endpoint first and starts the gateway if needed.
 pub async fn ensure_gateway() -> Result<(String, u16)> {
     let config = super::backend_config::read_backend_gateway_config();
-    let http_base = format!("http://{}:{}", config.host, config.port);
+    let http_base = format!("http://{}", format_host_port(&config.host, config.port));
     let already_running = match GatewayApiClient::new(&http_base, None) {
         Ok(client) => matches!(client.health().await, Ok(h) if h.service == "wing-gateway"),
         Err(_) => false,
@@ -138,7 +160,7 @@ pub(crate) async fn prepare_headless_gateway(
     port: u16,
     http_error: impl FnOnce(ApiClientError) -> anyhow::Error,
 ) -> Result<ControlFlow<ExitCode, HeadlessGateway>> {
-    let http_base = format!("http://{host}:{port}");
+    let http_base = format!("http://{}", format_host_port(host, port));
     let api_key = load_api_key();
     let http = GatewayApiClient::new(&http_base, api_key.as_deref()).map_err(http_error)?;
 
@@ -148,7 +170,7 @@ pub(crate) async fn prepare_headless_gateway(
     }
     Ok(ControlFlow::Continue(HeadlessGateway {
         http,
-        ws_url: format!("ws://{host}:{port}/ws"),
+        ws_url: gateway_ws_url(host, port),
         api_key,
     }))
 }
@@ -165,7 +187,7 @@ pub fn load_api_key() -> Option<String> {
 /// Loads the API key from TUI config and constructs the HTTP client.
 pub fn create_api_client(host: &str, port: u16) -> Result<GatewayApiClient> {
     let api_key = load_api_key();
-    let http_base = format!("http://{host}:{port}");
+    let http_base = format!("http://{}", format_host_port(host, port));
     GatewayApiClient::new(&http_base, api_key.as_deref())
         .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))
 }
@@ -598,6 +620,15 @@ mod tests {
         assert_eq!(single_line("a\tb\rc"), "a b c");
         // 普通文本原样（不折叠已有空格）。
         assert_eq!(single_line("keep  the  spaces"), "keep  the  spaces");
+    }
+
+    #[test]
+    fn host_port_format_keeps_ipv4_and_brackets_ipv6() {
+        assert_eq!(format_host_port("127.0.0.1", 32523), "127.0.0.1:32523");
+        assert_eq!(format_host_port("::1", 32523), "[::1]:32523");
+        assert_eq!(format_host_port("[::1]", 32523), "[::1]:32523");
+        assert_eq!(gateway_ws_url("::1", 32523), "ws://[::1]:32523/ws");
+        assert_eq!(unbracket_host("[::1]"), "::1");
     }
 
     #[test]

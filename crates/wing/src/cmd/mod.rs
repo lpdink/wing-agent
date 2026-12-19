@@ -1104,8 +1104,8 @@ async fn run_tui(host: &str, port: u16) -> Result<()> {
     let api_key_ref = api_key.as_deref();
 
     // Build URLs from host:port — no string replacement needed.
-    let ws_url = format!("ws://{host}:{port}/ws");
-    let http_base = format!("http://{host}:{port}");
+    let ws_url = common::gateway_ws_url(host, port);
+    let http_base = format!("http://{}", common::format_host_port(host, port));
 
     tracing::info!("wing starting, gateway: {ws_url}");
 

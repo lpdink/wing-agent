@@ -2,11 +2,11 @@
 //!
 //! The scripted `wing stop && wing start` pair, with the two idempotent cases
 //! handled the same way they are on their own: a gateway that is not running
-//! is simply started, and one that is running is shut down first (polling
-//! health until it is gone) before the replacement is spawned and probed.
+//! is simply started, and one that is running is shut down first (confirming
+//! its response peer stops accepting connections) before replacement probing.
 //!
 //! **A stop that does not finish is a failed restart, not a warning.** When
-//! the old process is still reachable after the stop window, starting anyway
+//! listener closure is not confirmed after the stop window, starting anyway
 //! is worse than useless: `wing start` probes the endpoint, sees the dying
 //! process answering, concludes "already running" and skips the spawn — and
 //! once that process finishes exiting a few seconds later there is no gateway
@@ -66,8 +66,34 @@ pub async fn run(host: Option<String>, port: Option<u16>, json: bool) -> ExitCod
         stop::StopOutcome::ShutdownInitiated => return report_unreplaced(host, port, json),
     };
 
-    if let Err(e) = start::start_gateway(&host, port).await {
-        return common::fail("restart", e);
+    let start_outcome = match start::start_gateway_outcome(&host, port).await {
+        Ok(outcome) => outcome,
+        Err(e) => return report_start_failure(host, port, json, stop_label, e.to_string()),
+    };
+    match start_outcome {
+        start::StartOutcome::Ready => {}
+        start::StartOutcome::AlreadyRunning => {
+            return report_start_failure(
+                host,
+                port,
+                json,
+                stop_label,
+                "gateway was already running and was not replaced".to_string(),
+            );
+        }
+        start::StartOutcome::SpawnedUnconfirmed { pid, log_path } => {
+            return report_start_failure(
+                host,
+                port,
+                json,
+                stop_label,
+                format!(
+                    "gateway process {pid} was spawned but did not become ready within 5s; \
+                     check logs at {}",
+                    log_path.display()
+                ),
+            );
+        }
     }
 
     let output = RestartOutput {
@@ -80,8 +106,9 @@ pub async fn run(host: Option<String>, port: Option<u16>, json: bool) -> ExitCod
         output.print_json();
     } else {
         common::println_or_ignore(format_args!(
-            "restart: gateway ready at ws://{}:{}/ws (stop: {})",
-            output.host, output.port, output.stop
+            "restart: gateway ready at {} (stop: {})",
+            common::gateway_ws_url(&output.host, output.port),
+            output.stop
         ));
     }
     ExitCode::SUCCESS
@@ -99,18 +126,41 @@ fn report_unreplaced(host: String, port: u16, json: bool) -> ExitCode {
         output.print_json();
     } else {
         common::println_or_ignore(format_args!(
-            "restart: FAILED — the gateway at ws://{}:{}/ws did not exit; \
+            "restart: FAILED — the gateway at {} did not exit; \
              no new gateway was started",
-            output.host, output.port
+            common::gateway_ws_url(&output.host, output.port)
         ));
     }
     let _ = writeln!(
         std::io::stderr(),
-        "wing restart error: the previous gateway process at ws://{}:{}/ws was still reachable \
-         after the stop window and no new gateway was started; check `wing status` \
-         and retry once it is gone",
-        output.host,
-        output.port
+        "wing restart error: could not confirm the previous gateway listener at {} stopped \
+         within 5s, so no new gateway was started; check `wing status` and retry once it is gone",
+        common::gateway_ws_url(&output.host, output.port)
+    );
+    ExitCode::FAILURE
+}
+
+fn report_start_failure(
+    host: String,
+    port: u16,
+    json: bool,
+    stop: &'static str,
+    detail: String,
+) -> ExitCode {
+    let output = RestartOutput {
+        ok: false,
+        host,
+        port,
+        stop,
+    };
+    if json {
+        output.print_json();
+    }
+    let _ = writeln!(
+        std::io::stderr(),
+        "wing restart error: {detail}; no ready replacement was confirmed at {}; \
+         check `wing status` and the gateway log",
+        common::gateway_ws_url(&output.host, output.port)
     );
     ExitCode::FAILURE
 }

@@ -712,8 +712,11 @@ pub(super) async fn restart_gateway(
     let backend = crate::cmd::backend_config::read_backend_gateway_config();
     let api_key = AppConfig::load().api_key.filter(|key| !key.is_empty());
     *endpoint = GatewayEndpoint {
-        ws_url: format!("ws://{}:{}/ws", backend.host, backend.port),
-        http_base: format!("http://{}:{}", backend.host, backend.port),
+        ws_url: crate::cmd::common::gateway_ws_url(&backend.host, backend.port),
+        http_base: format!(
+            "http://{}",
+            crate::cmd::common::format_host_port(&backend.host, backend.port)
+        ),
         api_key,
     };
 
