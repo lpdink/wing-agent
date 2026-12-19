@@ -100,7 +100,62 @@ wing         # start fresh
 Backend config: `~/.wing/core/config.yaml` — generated on first run from the declaration layer, fully annotated.
 Frontend config: `~/.wing/tui/config.yaml`
 
-Wing memory lets people and agents save decisions and search across sessions. See the [memory guide (中文)](docs/memory.md) for commands, background indexing, and data boundaries.
+### Memory
+
+Wing shares memories across sessions and workspaces in one data directory. Explicit
+and Dream notes can be edited or deleted. Trace entries are a read-only projection
+of committed file-session history, including archived sessions and records from
+before a rewind or context compaction. Deleting a note leaves its source history
+and backups intact. Any client that can reach a gateway with authentication disabled
+can read memories and edit or delete notes.
+
+```sh
+wing memory create --summary 'Archive recovery' --content 'Read the plain log first.'
+wing memory list --workspace "$PWD" --source dream --source explicit --limit 10
+wing memory search --source trace -- 'history.jsonl.gz'
+wing memory get 1842 --json
+wing memory update 1842 --content - < correction.md
+wing memory delete 418
+```
+
+Use an ID from your results. All six commands support `--json`. `create` and
+`update` accept `--content -` to read UTF-8 from stdin. An update replaces the
+supplied fields and preserves the original source. If a write times out or its
+result is uncertain, check by ID or search before retrying.
+
+Lists and searches return summaries. Filter by source, session, exact recorded
+workspace, model, message UUID, or a zoned time range (`since` inclusive, `until`
+exclusive). Limits are integers from 1 to 100 and default to 5. The offset defaults
+to 0. Pass `next_offset` with the same filters to read the next page. Concurrent
+changes can shift results between pages.
+
+The matching HTTP routes are `POST /api/memory`, `POST /api/memory/list`,
+`POST /api/memory/search`, and `GET`, `PATCH`, or `DELETE` on `/api/memory/{id}`.
+List accepts `{}` for defaults and search requires `text`. Use JSON request bodies
+for create, list, search, and update. All entry points use the same integer IDs.
+
+Both background features are off by default. Set `memory.dream_idle_seconds` to a
+positive number (for example, `270`) for idle Dream processing, or set
+`memory.index_history: true` to collect file-session history. Restart the Gateway
+after changing either setting. Disabling Dream preserves existing notes. Turning
+collection off preserves queries against the indexed snapshot. An ID from a paused
+history source returns 404. Use a trace list or search to see warnings and recovery
+guidance. Re-enabling collection resumes from saved progress.
+
+The database is `$WING_HOME/core/memory/memory.db` (default `~/.wing/core/memory/memory.db`).
+If the Gateway reports `memory_schema_error`, stop it, back up the entire `core/memory`
+directory, and move the old database and its sidecars out of that directory before
+starting the new version. Extract old notes from the backup as needed. History
+collection can rebuild traces from available logs and will assign new IDs. For a
+permanently replaced or removed history source, use the offline procedure that
+resets its trace projection and cursor by history root and session ID.
+
+With `gateway.metrics.enabled`, `/metrics` exposes per-source summary hits and
+successful detail reads, Aside generation, Dream batch and note outcomes, and
+context compaction generation, output format, and application. The counters reset
+on process restart. A successful Aside can yield no saved notes, and a generated
+compaction may still be pending. Format compliance measures the response structure.
+See the detailed reference and local benchmark instructions in the [memory guide (中文)](docs/memory.md).
 
 ### Fleet gateways
 
@@ -136,9 +191,17 @@ selected gateway. When a remote gateway uses its own key, set
 | `AskUserQuestion` | Ask the user a question |
 | `TodoWrite` | Track task progress |
 
-Memory tools are opt-in. Add `MemoryQuery` to an agent's `tools` list to find
-preferences, project knowledge, and past operations across sessions. Add `MemorySave`
-to let the agent save durable notes.
+Memory tools are opt-in in an agent's `tools` list. `MemoryQuery` lists summaries,
+searches with `text`, or opens a detail with `id` alone. `MemoryWrite` creates,
+updates, and deletes notes.
+
+```python
+MemoryQuery(text="archive recovery", sources=["explicit", "dream"])
+MemoryQuery(id=1842)
+MemoryWrite(action="create", summary="Archive recovery", content="Read the plain log first.")
+MemoryWrite(action="update", id=1842, content="Read gzip when the plain log is missing.")
+MemoryWrite(action="delete", id=418)
+```
 
 Custom tools: register them through the tool registry (`libs/core/wing/tool_registry.py`), or host them remotely with the SDK (`libs/wing-sdk`).
 
