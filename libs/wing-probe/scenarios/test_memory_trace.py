@@ -8,6 +8,7 @@ import json
 from contextlib import closing
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
@@ -23,6 +24,7 @@ ASSISTANT_TOKEN = "--visible-heliodor"
 TOOL_TOKEN = "--failed-heliodor"
 THINKING_TOKEN = "--thinking-heliodor"
 MEMORY_TOKEN = "--recalled-heliodor"
+MEMORY_DB = "core/memory/memory.db"
 
 pytestmark = pytest.mark.asyncio
 
@@ -63,6 +65,27 @@ def _compressed_history(archived: Path) -> Path:
         compressed.write_bytes(gzip.compress(history.read_bytes()))
         history.unlink()
     return compressed
+
+
+def _seed_backfill(probe: Probe, count: int) -> None:
+    root = probe.env.session_dir("memory-backfill-heliodor")
+    root.mkdir()
+    (root / "metadata.json").write_text(
+        '{"session_name":"Trace backlog"}', encoding="utf-8"
+    )
+    parent = None
+    with (root / "history.jsonl").open("w", encoding="utf-8") as history:
+        for index in range(count):
+            identifier = str(uuid4())
+            record = {
+                "role": "user",
+                "sender": "user",
+                "uuid": identifier,
+                "parent_uuid": parent,
+                "content": f"--backfill-heliodor-{index}",
+            }
+            history.write(json.dumps(record) + "\n")
+            parent = identifier
 
 
 def _config(probe: Probe) -> str:
@@ -152,7 +175,12 @@ async def test_trace_backfills_archived_history_catches_up_and_hides_when_disabl
         },
     )
 
+    _seed_backfill(probe, 96)
     await _restart(probe, config, enabled=True)
+    partial = await _wait_query(probe, "--backfill-heliodor-0", warnings=True)
+    assert "轨迹索引尚未追平" in partial["warnings"], partial
+    tail = await _wait_query(probe, "--backfill-heliodor-95", warnings=False)
+    assert "warnings" not in tail, tail
     indexed = {}
     for token, session, message in (
         (ARCHIVED_TOKEN, archive, archived_user),
@@ -183,9 +211,7 @@ async def test_trace_backfills_archived_history_catches_up_and_hides_when_disabl
             ), detail
             assert "parallel-success" not in detail["content"], detail
         indexed[token] = hit["id"]
-    with closing(
-        read_only_connect(probe.env.wing_home / "core/memory/memory.db")
-    ) as db:
+    with closing(read_only_connect(probe.env.wing_home / MEMORY_DB)) as db:
         rows = db.execute(
             "SELECT id, model_name, workspace FROM memory_documents WHERE id IN (?, ?, ?, ?)",
             tuple(indexed.values()),
@@ -218,10 +244,28 @@ async def test_trace_backfills_archived_history_catches_up_and_hides_when_disabl
     active = await probe.resume(live.session_id)
     await active.chat("--paused-heliodor")
     assert await _query(probe, text="--paused-heliodor") == {"items": []}
-    assert not probe.check_invariants([probe.history(active)])
+    paused_history = probe.history(active)
+    assert not probe.check_invariants([paused_history])
+    (paused_user,) = [
+        message
+        for message in paused_history.messages()
+        if message.get("content") == "--paused-heliodor"
+    ]
+    # An enabled indexer would have a five-second scheduling opportunity.
+    await asyncio.sleep(6)
+    with closing(read_only_connect(probe.env.wing_home / MEMORY_DB)) as db:
+        assert (
+            db.execute(
+                "SELECT id FROM memory_documents WHERE source = 'trace' AND message_uuid = ?",
+                (paused_user["uuid"],),
+            ).fetchone()
+            is None
+        )
 
     await _restart(probe, config, enabled=True)
-    await _wait_query(probe, "--paused-heliodor", warnings=False)
+    resumed = await _wait_query(probe, "--paused-heliodor", warnings=False)
+    (resumed_hit,) = resumed["items"]
+    assert resumed_hit["message_uuid"] == paused_user["uuid"], resumed_hit
     for token, memory_id in indexed.items():
         assert [hit["id"] for hit in (await _query(probe, text=token))["items"]] == [
             memory_id
