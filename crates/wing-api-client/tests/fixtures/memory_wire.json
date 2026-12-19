@@ -96,6 +96,10 @@
     "error": "not_found",
     "detail": "Memory not found"
   },
+  "busy": {
+    "error": "memory_busy",
+    "detail": "Memory storage is busy. This save did not commit. Retry shortly."
+  },
   "timed_out": {
     "error": "gateway_timeout",
     "detail": "Memory save timed out"

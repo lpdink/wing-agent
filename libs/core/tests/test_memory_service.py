@@ -17,6 +17,7 @@ from wing.memory.types import (
     Hit,
     InvalidMemory,
     Lookup,
+    MemoryBusy,
     MemoryConflict,
     MemoryNotFound,
     MemoryUnavailable,
@@ -449,10 +450,10 @@ async def test_kernel_deadlines_cancel_pending_calls(operation, monkeypatch):
 
 
 @pytest.mark.parametrize("saving", [True, False])
-@pytest.mark.parametrize("fail_after_cancel", [True, False])
+@pytest.mark.parametrize("failure_after_cancel", [OSError, MemoryBusy, None])
 @pytest.mark.asyncio
 async def test_deadline_does_not_wait_for_cancellation_cleanup(
-    saving, fail_after_cancel, monkeypatch
+    saving, failure_after_cancel, monkeypatch
 ):
     monkeypatch.setattr(memory_module, "_SAVE_TIMEOUT", 0)
     monkeypatch.setattr(memory_module, "_QUERY_TIMEOUT", 0)
@@ -467,8 +468,8 @@ async def test_deadline_does_not_wait_for_cancellation_cleanup(
             cleanup_started.set()
             await cleanup_allowed.wait()
             cleaned.set()
-            if fail_after_cancel:
-                raise OSError("late adapter failure")
+            if failure_after_cancel is not None:
+                raise failure_after_cancel("late adapter failure")
             return None if saving else []
 
     kernel = AsyncMock(spec=InMemoryKernel)

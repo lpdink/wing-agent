@@ -33,6 +33,10 @@ class MemoryUnavailable(RuntimeError):
     """Safe to report to callers without exposing document content."""
 
 
+class MemoryBusy(MemoryUnavailable):
+    """Storage contention blocked the operation before its document write began."""
+
+
 class MemoryConflict(MemoryUnavailable):
     """An immutable document ID was reused with different data."""
 

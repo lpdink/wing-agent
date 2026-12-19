@@ -8,7 +8,15 @@ from fastapi.testclient import TestClient
 
 from wing.config import ApiKeyEntry, AuthConfig, Config, get_config, get_config_path
 from wing.gateway.server import GatewayServer
-from wing.memory.types import Document, Hit, Lookup, MemoryUnavailable, Search, Source
+from wing.memory.types import (
+    Document,
+    Hit,
+    Lookup,
+    MemoryBusy,
+    MemoryUnavailable,
+    Search,
+    Source,
+)
 
 pytestmark = pytest.mark.usefixtures("cleanup_event_bus")
 
@@ -127,6 +135,7 @@ def test_bad_input(client: TestClient, kernel: Mock, path, body, status, error):
 @pytest.mark.parametrize(
     ("failure", "status", "error"),
     [
+        (MemoryBusy, 503, "memory_busy"),
         (MemoryUnavailable, 503, "service_unavailable"),
         (TimeoutError, 504, "gateway_timeout"),
     ],
@@ -140,6 +149,11 @@ def test_storage_failure(
     assert response.status_code == status
     assert response.json()["error"] == error
     assert "private" not in response.text
+    if failure is MemoryBusy:
+        detail = "Memory storage is busy."
+        if path == SAVE:
+            detail += " This save did not commit."
+        assert response.json()["detail"] == f"{detail} Retry shortly."
     if path == SAVE and status == 504:
         assert "Search by keyword before retrying" in response.json()["detail"]
     operation.assert_awaited_once()

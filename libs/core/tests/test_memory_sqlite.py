@@ -14,6 +14,7 @@ from wing.memory.types import (
     Document,
     InvalidMemory,
     Lookup,
+    MemoryBusy,
     MemoryConflict,
     MemoryKernel,
     MemoryNotFound,
@@ -378,7 +379,7 @@ async def test_storage_failure_and_recovery(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_writer_lock_times_out_without_blocking_reads(
+async def test_writer_lock_leaves_no_write_and_does_not_block_reads(
     kernel, tmp_path, monkeypatch
 ):
     path = tmp_path / "memory.db"
@@ -392,10 +393,41 @@ async def test_writer_lock_times_out_without_blocking_reads(
         conn.execute("BEGIN IMMEDIATE")
         write = asyncio.create_task(kernel.save(pending))
         assert await kernel.query(Lookup(original.id, ALL)) == original
-        with pytest.raises(TimeoutError, match="Memory storage is busy"):
+        with pytest.raises(MemoryBusy, match="Memory storage is busy"):
             await write
         conn.rollback()
     assert await kernel.query(Lookup(pending.id, ALL)) is None
+    await kernel.save(pending)
+
+
+@pytest.mark.asyncio
+async def test_busy_after_begin_keeps_the_conservative_timeout_class(
+    kernel, monkeypatch
+):
+    connect = sqlite3.connect
+    block_commit = False
+
+    class BusyCommit(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            if block_commit and sql == "COMMIT":
+                error = sqlite3.OperationalError("private lock details")
+                error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                raise error
+            return super().execute(sql, parameters)
+
+    monkeypatch.setattr(
+        sqlite3,
+        "connect",
+        lambda *args, **kwargs: connect(*args, **kwargs, factory=BusyCommit),
+    )
+    original = Document(id="original", source="trace", content="before")
+    pending = replace(original, id="pending", content="after")
+    await kernel.save(original)
+    block_commit = True
+    with pytest.raises(TimeoutError, match=r"^Memory storage is busy\.$"):
+        await kernel.save(pending)
+    assert await kernel.query(Lookup(pending.id, ALL)) is None
+    block_commit = False
     await kernel.save(pending)
 
 
@@ -588,7 +620,7 @@ async def test_wal_upgrade_retries_busy_until_its_deadline(
     )
     document = Document(id="one", source="trace", content="durable content")
     if keep_busy:
-        with pytest.raises(TimeoutError, match=r"^Memory storage is busy\.$"):
+        with pytest.raises(MemoryBusy, match=r"^Memory storage is busy\.$"):
             await kernel.save(document)
     else:
         await kernel.save(document)

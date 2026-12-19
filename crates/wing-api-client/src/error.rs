@@ -63,7 +63,7 @@ impl ApiClientError {
             Self::Api {
                 status: 300..=399 | 408 | 500..=599,
                 ..
-            } => !self.is_setup_mode(),
+            } => !self.is_setup_mode() && !self.api_error_is(503, "memory_busy"),
             Self::Deserialize(_) => true,
             _ => false,
         }

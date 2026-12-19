@@ -13,6 +13,7 @@ from wing.memory.types import (
     SUMMARY_LIMIT,
     Detail,
     InvalidMemory,
+    MemoryBusy,
     MemoryNotFound,
     MemoryUnavailable,
     Origin,
@@ -82,7 +83,7 @@ async def memory_save(summary: str, content: str, ctx: ToolContext) -> str:
         receipt = await memory.save_explicit(
             summary=summary, content=content, origin=origin
         )
-    except InvalidMemory as exc:
+    except (InvalidMemory, MemoryBusy) as exc:
         raise ToolError(str(exc)) from exc
     except MemoryUnavailable as exc:
         raise ToolError("Memory storage is unavailable.") from exc
@@ -127,7 +128,7 @@ async def memory_query(
     memory = _memory(ctx)
     try:
         result = await memory.query(text=text or None, id=id or None, limit=limit)
-    except (InvalidMemory, MemoryNotFound) as exc:
+    except (InvalidMemory, MemoryNotFound, MemoryBusy) as exc:
         raise ToolError(str(exc)) from exc
     except MemoryUnavailable as exc:
         raise ToolError("Memory storage is unavailable.") from exc

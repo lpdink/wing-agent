@@ -16,7 +16,14 @@ from wing.event import ToolCallResultEvent, ToolResultTurnEvent, wire_dump
 from wing.event_bus import event_bus
 from wing.hooks import hooks
 from wing.memory.service import MemoryService
-from wing.memory.types import Document, Hit, Lookup, MemoryUnavailable, Search
+from wing.memory.types import (
+    Document,
+    Hit,
+    Lookup,
+    MemoryBusy,
+    MemoryUnavailable,
+    Search,
+)
 from wing.provider.openai.provider import OpenAICompatProvider
 from wing.schema import (
     LLMResponse,
@@ -281,6 +288,16 @@ async def test_memory_tool_errors_are_visible(tmp_path: Path):
         assert (
             result.tool_success is False
             and result.content == "Memory storage is unavailable."
+        )
+        kernel.error = MemoryBusy("internal detail")
+        result = await run("MemoryQuery", text="archive")
+        assert result.tool_success is False
+        assert result.content == "Memory storage is busy. Retry shortly."
+        result = await run("MemorySave", summary="summary", content="body")
+        assert result.tool_success is False
+        assert (
+            result.content
+            == "Memory storage is busy. This save did not commit. Retry shortly."
         )
         kernel.error = TimeoutError("internal detail")
         result = await run("MemoryQuery", text="archive")

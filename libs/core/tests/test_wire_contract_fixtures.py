@@ -1218,6 +1218,15 @@ def memory_payloads() -> dict[str, object]:
     return {
         **payloads,
         "not_found": json.loads(bytes(error_response(404, "Memory not found").body)),
+        "busy": json.loads(
+            bytes(
+                error_response(
+                    503,
+                    "Memory storage is busy. This save did not commit. Retry shortly.",
+                    error="memory_busy",
+                ).body
+            )
+        ),
         "timed_out": json.loads(
             bytes(error_response(504, "Memory save timed out").body)
         ),

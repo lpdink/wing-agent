@@ -74,6 +74,7 @@ async fn handle(mut stream: TcpStream, requests: Arc<Mutex<Vec<Request>>>) {
     let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
     let (status, key) = match line.split_whitespace().nth(1) {
         Some("/api/memory/save") => match body["summary"].as_str() {
+            Some("memory_busy") => ("503 Service Unavailable", "busy"),
             Some("gateway_timeout") => ("504 Gateway Timeout", "timed_out"),
             Some("committed-then-503") => ("503 Service Unavailable", "unavailable"),
             Some("disconnect") => ("", ""),
@@ -339,7 +340,7 @@ async fn malformed_stdin_fails_before_http() {
 }
 
 #[tokio::test]
-async fn rejected_queries_and_ambiguous_saves_fail_without_replay() {
+async fn rejected_queries_and_failed_saves_report_outcomes_without_replay() {
     let stub = Stub::start("errors").await;
     let (code, stdout, stderr) = run_wing(
         &["memory", "query", "--id", "missing", "--json"],
@@ -351,14 +352,19 @@ async fn rejected_queries_and_ambiguous_saves_fail_without_replay() {
     assert!(stderr.contains("API error (404): Memory not found"));
 
     let cases = [
-        ("gateway_timeout", "API error (504)"),
-        ("committed-then-503", "API error (503)"),
-        ("disconnect", "HTTP request failed"),
-        ("redirect-303", "API error (303)"),
-        ("redirect-307", "API error (307)"),
+        (
+            "memory_busy",
+            "This save did not commit. Retry shortly.",
+            false,
+        ),
+        ("gateway_timeout", "API error (504)", true),
+        ("committed-then-503", "API error (503)", true),
+        ("disconnect", "HTTP request failed", true),
+        ("redirect-303", "API error (303)", true),
+        ("redirect-307", "API error (307)", true),
     ];
     let mut sent = vec![("query", serde_json::json!({"id": "missing"}))];
-    for (summary, diagnostic) in cases {
+    for (summary, diagnostic, ambiguous) in cases {
         let (code, stdout, stderr) = run_wing(
             &[
                 "memory",
@@ -375,8 +381,9 @@ async fn rejected_queries_and_ambiguous_saves_fail_without_replay() {
         assert_eq!(code, 1, "{summary}: {stderr}");
         assert!(stdout.is_empty());
         assert!(stderr.contains(diagnostic), "{stderr}");
-        assert!(
+        assert_eq!(
             stderr.contains("Search by keyword before retrying"),
+            ambiguous,
             "{stderr}"
         );
         sent.push((

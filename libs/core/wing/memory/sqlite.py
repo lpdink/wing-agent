@@ -23,6 +23,7 @@ from .types import (
     Hit,
     InvalidMemory,
     Lookup,
+    MemoryBusy,
     MemoryConflict,
     MemoryUnavailable,
     Search,
@@ -90,12 +91,13 @@ def _is_busy(exc: sqlite3.Error) -> bool:
     )
 
 
-def _checked(operation: Callable[[], _T]) -> _T:
+def _checked(operation: Callable[[], _T], *, before_write: bool = False) -> _T:
     try:
         return operation()
     except sqlite3.Error as exc:
         if _is_busy(exc):
-            raise TimeoutError("Memory storage is busy.") from None
+            error = MemoryBusy if before_write else TimeoutError
+            raise error("Memory storage is busy.") from None
         raise MemoryUnavailable("Memory storage is unavailable.") from None
     except (OSError, UnicodeError):
         raise MemoryUnavailable("Memory storage is unavailable.") from None
@@ -103,7 +105,7 @@ def _checked(operation: Callable[[], _T]) -> _T:
 
 @contextmanager
 def _write_transaction(conn: sqlite3.Connection) -> Generator[None]:
-    conn.execute("BEGIN IMMEDIATE")
+    _checked(lambda: conn.execute("BEGIN IMMEDIATE"), before_write=True)
     try:
         yield
         conn.execute("COMMIT")
@@ -283,7 +285,9 @@ class SQLiteKernel:
     async def _execute(self, operation: Callable[[], _T], *, write: bool) -> _T:
         loop = asyncio.get_running_loop()
         if self._ready is None:
-            self._ready = loop.run_in_executor(self._writer, _checked, self._open)
+            self._ready = loop.run_in_executor(
+                self._writer, partial(_checked, self._open, before_write=True)
+            )
         ready = self._ready
         try:
             await ready

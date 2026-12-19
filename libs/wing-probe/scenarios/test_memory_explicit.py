@@ -236,30 +236,33 @@ async def test_memory_store_failure_leaves_chat_available(probe: Probe) -> None:
     assert (await session.chat("normal turn")).data["result"] == "chat still works"
 
 
-async def test_memory_write_timeout_reports_unknown_outcome(probe: Probe) -> None:
+async def test_memory_writer_lock_reports_that_save_did_not_commit(
+    probe: Probe,
+) -> None:
     http = probe.driver_required.http
     note = {"summary": "Use --spinel-probe", "content": "Stable evidence."}
     saved = await http.request("POST", SAVE, body=note)
     path = probe.env.wing_home / "core/memory/memory.db"
-    timed_out = {
+    blocked = {
         "summary": "Use --blocked-spinel",
         "content": "Waiting for the writer.",
     }
     with closing(sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True)) as db:
         db.execute("BEGIN IMMEDIATE")
         with pytest.raises(DriverHttpError) as failure:
-            await http.request("POST", SAVE, body=timed_out)
-        assert failure.value.status == 504, failure.value
-        assert "may have been saved" in failure.value.call.response["detail"].lower(), (
-            failure.value
-        )
+            await http.request("POST", SAVE, body=blocked)
+        assert failure.value.status == 503, failure.value
+        assert failure.value.call.response == {
+            "error": "memory_busy",
+            "detail": "Memory storage is busy. This save did not commit. Retry shortly.",
+        }
         assert await http.request("POST", QUERY, body={"id": saved["id"]}) == {
             "items": [{**saved, **note}]
         }
     assert await http.request("POST", QUERY, body={"text": "--blocked-spinel"}) == {
         "items": []
     }
-    retry = await http.request("POST", SAVE, body=timed_out)
+    retry = await http.request("POST", SAVE, body=blocked)
     assert await http.request("POST", QUERY, body={"id": retry["id"]}) == {
-        "items": [{**retry, **timed_out}]
+        "items": [{**retry, **blocked}]
     }

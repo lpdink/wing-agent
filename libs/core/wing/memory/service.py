@@ -18,6 +18,7 @@ from wing.memory.types import (
     Hit,
     InvalidMemory,
     Lookup,
+    MemoryBusy,
     MemoryConflict,
     MemoryKernel,
     MemoryNotFound,
@@ -127,6 +128,11 @@ class MemoryService:
             if not done:
                 raise TimeoutError
             return task.result()
+        except MemoryBusy:
+            detail = "Memory storage is busy."
+            if operation == "save":
+                detail += " This save did not commit."
+            raise MemoryBusy(f"{detail} Retry shortly.") from None
         except TimeoutError:
             detail = "Memory operation timed out."
             if operation == "save":
