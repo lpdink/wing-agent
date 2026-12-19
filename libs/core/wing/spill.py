@@ -44,6 +44,8 @@ SPILL_SUFFIX = ".txt"
 #: 落盘文件的字节上限：越过就停止写盘（调用方继续排空，只计数不写）。
 #: 取值只是「远大于 100k 阈值、又不至于撑爆盘」——64 MiB ≈ 650 倍阈值。
 SPILL_CAP_BYTES = 64 * 1024 * 1024
+#: 写盘分块（字符）：切片与编码的分配上界，不影响落盘结果。
+_WRITE_CHUNK_CHARS = 64 * 1024
 
 
 def spill_dir(wing_home: Path) -> Path:
@@ -58,7 +60,7 @@ def spill_dir(wing_home: Path) -> Path:
 class SpillWriter:
     """把大结果写进 ``<tmp_dir>/wing_truncated_<rand>.txt``，带字节上限。
 
-    ``write`` 收字符、按 UTF-8 落盘并计数；越过 ``cap_bytes`` 之后只计数不写盘
+    ``write`` 收字符、按 UTF-8 落盘并计数；到达 ``cap_bytes`` 后停止写盘
     （调用方照常排空，不会被反压）。写盘失败（磁盘满 / 只读）**只降级不抛**：半截文件
     删掉，``note()`` 改成「存不下来」——调用方在排空管道的中途，不能被磁盘问题打断。
 
@@ -87,6 +89,15 @@ class SpillWriter:
     def write(self, text: str) -> None:
         if self._file is None or self._capped or not text:
             return
+        for start in range(0, len(text), _WRITE_CHUNK_CHARS):
+            if not self._write_chunk(text[start : start + _WRITE_CHUNK_CHARS]):
+                return
+
+    def _write_chunk(self, text: str) -> bool:
+        """Write one chunk and return whether another chunk may be consumed."""
+        handle = self._file
+        if handle is None:
+            return False
         data = text.encode("utf-8", errors="replace")
         room = self._cap - self._written
         if len(data) > room:
@@ -94,12 +105,13 @@ class SpillWriter:
             data = data[:room].decode("utf-8", errors="ignore").encode("utf-8")
             self._capped = True
         try:
-            self._file.write(data)
+            handle.write(data)
         except OSError:
             log.warning("Failed to save truncated tool result to a spill file")
             self._discard()
-            return
+            return False
         self._written += len(data)
+        return not self._capped
 
     def note(self) -> str:
         """标记括号里那段话。"""
