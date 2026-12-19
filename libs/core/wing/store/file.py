@@ -51,7 +51,7 @@ from wing.store.base import (
     SessionStore,
     UNREADABLE_HISTORY_ERRORS,
 )
-from wing.store.history import HistoryReader
+from wing.store.history import HistoryReader, history_file_key, parse_history_line
 from wing.store.models import (
     ArchivedSession,
     FileRef,
@@ -117,14 +117,8 @@ def _history_file(session_dir: Path) -> Path | None:
 def _iter_records(lines: Iterable[bytes]) -> Iterator[dict[str, Any]]:
     """把 JSONL 字节行流式解析成 dict 记录（坏行 / 非 dict 行跳过）。"""
     for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            record = json.loads(line)
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            continue
-        if isinstance(record, dict):
+        record, _ = parse_history_line(line)
+        if record is not None:
             yield record
 
 
@@ -306,7 +300,7 @@ class FileMessageLog(MessageLog):
         with self._tails.lock:
             offset = self._tails.offsets.get(self._path)
             try:
-                f = opener(hist) if opener is not None else hist.open("rb")
+                f = opener(hist) if opener is not None else open(hist, "rb")
             except FileNotFoundError as exc:
                 if offset is not None:
                     record_error("store", "write_uncertain")
@@ -329,17 +323,18 @@ class FileMessageLog(MessageLog):
     def _open_history_reader(self) -> HistoryReader | None:
         """Open a confirmed plain snapshot or a forward-only compressed reader."""
         snapshot = self._open_plain(_open_regular_history)
-        if snapshot is not None:
+        if snapshot is None:
+            try:
+                f = _open_regular_history(self._path / self._HISTORY_GZ)
+            except FileNotFoundError:
+                return None
+            upper = None
+        else:
             f, upper = snapshot
-            return HistoryReader(f, upper=upper)
         try:
-            f = _open_regular_history(self._path / self._HISTORY_GZ)
-        except FileNotFoundError:
-            return None
-        try:
-            info = os.fstat(f.fileno())
-            key = f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
-            return HistoryReader(f, gzip_key=key)
+            if upper is None and os.fstat(f.fileno()).st_size == 0:
+                raise gzip.BadGzipFile("empty compressed history")
+            return HistoryReader(f, history_file_key(f), upper=upper)
         except BaseException:
             f.close()
             raise
@@ -497,7 +492,7 @@ class FileSessionStore(SessionStore):
         self._deferred_index: list[tuple[str, str, ArchivedSession | None]] | None = (
             None
         )
-        # 两把锁，锁序 `_file_lock` → `_archive_lock`（仅 `unarchive` 同持两把，无环）。前者 = 会话目录写者互斥：
+        # 两把锁，锁序 `_file_lock` → `_archive_lock`。前者 = 会话目录写者互斥：
         # worker 的 write_file vs loop 的 archive/unarchive（#338 的 live+`.archive` 双存在），仅同进程同实例。
         # 后者 = 归档区 history 形态互斥（压缩 install / `_heal_dual_form` / 解压+rename）；压缩 tmp 写与校验在锁外。
         self._file_lock = threading.Lock()
@@ -651,19 +646,18 @@ class FileSessionStore(SessionStore):
     def open_log(self, session_id: str) -> FileMessageLog:
         return FileMessageLog(self._session_dir(session_id), self._history_tails)
 
-    def iter_history_session_ids(self) -> Generator[str, None, None]:
-        """Walk live and archived directories without hydrating or reading metadata."""
-        for root in (self._root, self._archive_root()):
-            try:
-                entries = os.scandir(root)
-            except FileNotFoundError:
-                continue
-            with entries:
-                for entry in entries:
-                    if is_valid_session_id(entry.name) and entry.is_dir(
-                        follow_symlinks=False
-                    ):
-                        yield entry.name
+    def iter_history_session_ids(
+        self, *, archived: bool
+    ) -> Generator[str | None, None, None]:
+        """Discover one directory at a time. Resolve file type when opening the log."""
+        root = self._archive_root() if archived else self._root
+        try:
+            entries = os.scandir(root)
+        except FileNotFoundError:
+            return
+        with entries:
+            for entry in entries:
+                yield entry.name if is_valid_session_id(entry.name) else None
 
     def open_history_reader(self, session_id: str) -> HistoryReader | None:
         """Freeze a log snapshot against in-process append, archive and restore."""

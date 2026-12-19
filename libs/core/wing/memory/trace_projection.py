@@ -14,12 +14,12 @@ from pydantic import ValidationError
 from wing.common.utils import is_utf8_encodable
 from wing.memory.types import CONTENT_LIMIT, Document
 from wing.schema import Message, ToolCall
-from wing.store.history import HistoryLine
+from wing.store.history import HistoryLine, HistoryTooLarge
 
 _MEMORY_TOOLS = frozenset({"MemoryQuery", "MemorySave"})
 _FILE_TOOLS = frozenset({"Read", "ReadImage", "Write", "Edit"})
-_MAX_TOOL_ROWS = 1024
-_MAX_TOOL_CHARS = 8 * 1024 * 1024
+_MAX_TOOL_ROWS = 4096
+_MAX_TOOL_CHARS = 32 * 1024 * 1024
 
 
 @dataclass
@@ -111,7 +111,6 @@ class _Turn:
     results: dict[str, _Evidence | None] = field(default_factory=dict)
     rows: int = 0
     chars: int = 0
-    overflow: bool = False
     unpaired: int = 0
 
     @classmethod
@@ -153,10 +152,7 @@ class _Turn:
     def add_result(self, record: dict[str, Any], counts: TraceCounts) -> None:
         self.rows += 1
         if self.rows > _MAX_TOOL_ROWS:
-            self.overflow = True
-            self.results.clear()
-        if self.overflow:
-            return
+            raise HistoryTooLarge("tool group exceeds trace row limit")
         call_id = _text(record.get("tool_call_id"))
         call = self.calls.get(call_id) if call_id is not None else None
         if call is None:
@@ -181,9 +177,7 @@ class _Turn:
         body = "\n".join(part for part in (_argument(call), result) if part)
         self.chars += len(body)
         if self.chars > _MAX_TOOL_CHARS:
-            self.overflow = True
-            self.results.clear()
-            return
+            raise HistoryTooLarge("tool group exceeds trace text limit")
         title = _tool_title(call.name, record.get("tool_success"))
         self.results[call.id] = _Evidence(
             uuid, title, body, _text(record.get("ts")), self.model, self.workspace
@@ -192,14 +186,11 @@ class _Turn:
     def finish(self, counts: TraceCounts, *, broken: bool) -> Iterator[_Evidence]:
         if self.plain is not None:
             yield self.plain
-        if self.overflow:
-            counts.bad += 1
-        unavailable = broken or self.overflow
         counts.unmatched += self.unpaired + self.ambiguous
         for call_id, call in self.calls.items():
             if call.name in _MEMORY_TOOLS:
                 continue
-            result = None if unavailable else self.results.get(call_id)
+            result = None if broken else self.results.get(call_id)
             if result is None:
                 counts.unmatched += 1
             else:
@@ -216,6 +207,11 @@ class TraceProjection:
         self._turn_counts = TraceCounts()
 
     def consume(self, line: HistoryLine, counts: TraceCounts) -> Iterator[_Evidence]:
+        if line.blank:
+            self._last = line.end
+            if self._turn is None:
+                self.offset = line.end
+            return
         record = line.record
         role = record.get("role") if record is not None else None
         if role != "tool":
@@ -228,6 +224,8 @@ class TraceProjection:
             if self._turn is None:
                 counts.bad += self._turn_counts.bad
                 self._turn_counts = TraceCounts()
+            elif not self._turn.calls and not self._turn.ambiguous:
+                yield from self.finish(counts)
         elif role == "tool":
             if self._turn is None:
                 counts.unmatched += 1

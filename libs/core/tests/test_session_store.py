@@ -260,7 +260,7 @@ class TestFileLogStreaming:
         """取第一条只解析第一条——不得预读/物化整份文件。"""
         from types import SimpleNamespace
 
-        import wing.store.file as file_module
+        import wing.store.history as history_module
         from wing.store.file import FileMessageLog
 
         log = FileMessageLog(tmp_path)
@@ -275,7 +275,9 @@ class TestFileLogStreaming:
             return real_loads(line, *args, **kwargs)
 
         # 只替换本模块的 json 引用（全局 json 模块不被动）
-        monkeypatch.setattr(file_module, "json", SimpleNamespace(loads=counting_loads))
+        monkeypatch.setattr(
+            history_module, "json", SimpleNamespace(loads=counting_loads)
+        )
         iterator = log.iter_all()
         assert next(iterator)["content"] == "m0"
         assert parsed == 1

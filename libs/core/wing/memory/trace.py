@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from collections.abc import Generator
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import astuple, dataclass, field
 from itertools import islice
 from pathlib import Path
@@ -16,7 +16,7 @@ from wing.memory.trace_projection import TraceCounts, TraceProjection
 from wing.memory.types import Document, MemoryConflict
 from wing.store.base import UNREADABLE_HISTORY_ERRORS
 from wing.store.file import FileSessionStore
-from wing.store.history import HistoryReader, HistoryShrank
+from wing.store.history import HistoryReader, HistoryShrank, HistoryTooLarge
 from wing.telemetry.registry import registry
 
 _DISCOVERY_LIMIT = 16
@@ -84,6 +84,16 @@ class _Cursors:
         offset, gzip_key, paused, *counts = row
         return _Cursor(offset, gzip_key, bool(paused), TraceCounts(*counts))
 
+    def session_ids(self, after: str) -> list[str]:
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                """SELECT session_id FROM trace_cursors
+                WHERE root = ? AND session_id > ? AND offset > 0 AND paused = 0
+                ORDER BY session_id LIMIT ?""",
+                (self.root, after, _DISCOVERY_LIMIT),
+            )
+            return [row[0] for row in rows]
+
     def save(self, session_id: str, cursor: _Cursor) -> None:
         with closing(self._connect()) as db, db:
             db.execute(
@@ -119,6 +129,7 @@ class _Batch:
     docs: list[Document]
     counts: TraceCounts
     eof: bool
+    partial: bool
     saved: int = 0
 
 
@@ -148,7 +159,24 @@ class _Work:
             counts.workspace_known += item.workspace is not None
             counts.workspace_total += 1
             docs.extend(item.documents(root, session_id))
-        return _Batch(self.projection.offset, docs, counts, result.eof)
+        return _Batch(self.projection.offset, docs, counts, result.eof, result.partial)
+
+
+_Discovery = Generator[str | None, None, None]
+
+
+def _discover_page(scan: _Discovery) -> tuple[list[str], bool, OSError | None]:
+    ids = []
+    for _ in range(_DISCOVERY_LIMIT):
+        try:
+            session_id = next(scan)
+        except StopIteration:
+            return ids, True, None
+        except OSError as error:
+            return ids, False, error
+        if session_id is not None:
+            ids.append(session_id)
+    return ids, False, None
 
 
 class TraceIndexer:
@@ -160,17 +188,21 @@ class TraceIndexer:
         self._store = store
         self._memory = memory
         self._cursors = _Cursors(path)
-        self._scan: Generator[str, None, None] | None = None
+        self._scans: dict[bool, _Discovery] = {}
+        self._scan_faults: set[bool] = set()
+        self._pending_scan = {False, True}
+        self._cursor_after = ""
+        self._waiting: dict[str, None] = {}
         self._task: asyncio.Task[None] | None = None
         self._closing: asyncio.Task[None] | None = None
         self._active: dict[str, _Work] = {}
         self._retrying: dict[str, str] = {}
+        self._partial: dict[str, str] = {}
+        self._oversized: dict[str, str] = {}
         self._fault: str | None = None
         self._counts = TraceCounts()
         self._paused = 0
         self._ready = False
-        self._pending_scan = True
-        self._deferred = False
         self._publish()
 
     def tick(self) -> None:
@@ -184,17 +216,23 @@ class TraceIndexer:
         await asyncio.shield(self._closing)
 
     async def _shutdown(self) -> None:
-        if self._task is not None:
-            await self._task
-        await asyncio.to_thread(self._close_readers)
+        try:
+            if self._task is not None:
+                await self._task
+            for session_id, work in self._active.copy().items():
+                if work.batch is not None and work.batch.saved:
+                    await self._visit(session_id)
+        finally:
+            await asyncio.to_thread(self._close_readers)
 
     def _close_readers(self) -> None:
-        if self._scan is not None:
-            self._scan.close()
-            self._scan = None
-        for work in self._active.values():
-            work.reader.close()
-        self._active.clear()
+        with ExitStack() as resources:
+            for scan in self._scans.values():
+                resources.callback(scan.close)
+            for work in self._active.values():
+                resources.callback(work.reader.close)
+            self._scans.clear()
+            self._active.clear()
 
     async def _step(self) -> None:
         try:
@@ -203,58 +241,83 @@ class TraceIndexer:
                     self._cursors.initialize, self._store.root
                 )
                 self._ready = True
-            active = set(self._active)
+            visited = set(self._active)
             for session_id in self._active.copy():
                 if self._closing is not None:
                     return
                 await self._visit(session_id)
             if self._closing is not None:
                 return
-            if self._scan is None:
-                self._scan = self._store.iter_history_session_ids()
-                self._deferred = False
-            scan = self._scan
-            session_ids = await asyncio.to_thread(
-                lambda: list(islice(scan, _DISCOVERY_LIMIT))
-            )
-            for session_id in dict.fromkeys(session_ids):
+            for archived in (False, True):
+                self._enqueue(await self._discover(archived), visited)
+            ids = await asyncio.to_thread(self._cursors.session_ids, self._cursor_after)
+            self._cursor_after = ids[-1] if len(ids) == _DISCOVERY_LIMIT else ""
+            self._enqueue(ids, visited)
+            for session_id in list(islice(self._waiting, 3 * _DISCOVERY_LIMIT)):
                 if self._closing is not None:
                     return
-                if session_id not in active:
-                    await self._visit(session_id)
-            if len(session_ids) < _DISCOVERY_LIMIT:
-                self._scan = None
-                self._pending_scan = self._deferred
+                if session_id in visited:
+                    continue
+                self._waiting.pop(session_id)
+                if not await self._visit(session_id):
+                    self._waiting[session_id] = None
             self._fault = None
         except Exception as exc:
             reason = type(exc).__name__
             if self._fault != reason:
-                log.warning(f"Trace discovery failed ({reason})")
+                log.warning(f"Trace reconciliation failed ({reason})")
             self._fault = reason
-            self._pending_scan = True
-            if self._scan is not None:
-                await asyncio.to_thread(self._scan.close)
-                self._scan = None
         finally:
             self._publish()
 
-    async def _visit(self, session_id: str) -> None:
+    def _enqueue(self, ids: list[str], visited: set[str]) -> None:
+        for session_id in ids:
+            if session_id not in visited:
+                self._waiting.setdefault(session_id, None)
+
+    async def _discover(self, archived: bool) -> list[str]:
+        scan = self._scans.get(archived)
+        if scan is None:
+            scan = self._store.iter_history_session_ids(archived=archived)
+            self._scans[archived] = scan
+        ids, done, failure = await asyncio.to_thread(_discover_page, scan)
+        if done or failure is not None:
+            await asyncio.to_thread(self._scans.pop(archived).close)
+        if failure is not None:
+            if archived not in self._scan_faults:
+                log.warning(
+                    f"Trace discovery failed ({type(failure).__name__}, archived={archived})"
+                )
+            self._scan_faults.add(archived)
+            self._publish()
+        elif done:
+            self._scan_faults.discard(archived)
+            self._pending_scan.discard(archived)
+        return ids
+
+    async def _visit(self, session_id: str) -> bool:
         cursor = None
+        work = self._active.get(session_id)
         try:
-            work = self._active.get(session_id)
             if work is None:
                 cursor = await asyncio.to_thread(self._cursors.load, session_id)
                 if cursor.paused:
-                    self._retrying.pop(session_id, None)
-                    return
+                    self._healthy(session_id)
+                    return True
                 reader = await asyncio.to_thread(
                     self._store.open_history_reader, session_id
                 )
                 if reader is None:
                     if cursor.offset:
                         raise HistoryShrank
-                    self._retrying.pop(session_id, None)
-                    return
+                    self._healthy(session_id)
+                    return True
+                if reader.key in (
+                    self._partial.get(session_id),
+                    self._oversized.get(session_id),
+                ):
+                    await asyncio.to_thread(reader.close)
+                    return True
                 if (
                     reader.gzip_key is not None
                     and reader.gzip_key == cursor.gzip_key
@@ -262,8 +325,8 @@ class TraceIndexer:
                     and reader.upper == cursor.offset
                 ):
                     await asyncio.to_thread(reader.close)
-                    self._retrying.pop(session_id, None)
-                    return
+                    self._healthy(session_id)
+                    return True
                 compressed = reader.gzip_key is not None
                 if (
                     sum(
@@ -273,8 +336,7 @@ class TraceIndexer:
                     >= _ACTIVE_PER_FORMAT
                 ):
                     await asyncio.to_thread(reader.close)
-                    self._deferred = True
-                    return
+                    return False
                 work = _Work(reader, cursor, TraceProjection(cursor.offset))
                 self._active[session_id] = work
             cursor = work.cursor
@@ -291,13 +353,20 @@ class TraceIndexer:
                 self._retry(session_id, save_error)
             else:
                 self._paused += 1
-                self._retrying.pop(session_id, None)
+                self._healthy(session_id)
                 log.warning(f"Trace source paused ({type(exc).__name__})")
                 self._publish()
+            await self._drop(session_id)
+        except HistoryTooLarge as exc:
+            assert work is not None
+            self._oversized[session_id] = work.reader.key
+            log.warning(str(exc))
+            self._publish()
             await self._drop(session_id)
         except Exception as exc:
             self._retry(session_id, exc)
             await self._drop(session_id)
+        return True
 
     async def _advance(self, session_id: str, work: _Work) -> None:
         if work.batch is None:
@@ -305,15 +374,18 @@ class TraceIndexer:
                 work.read, self._cursors.root, session_id
             )
         batch = work.batch
-        for document in batch.docs[batch.saved : batch.saved + _SAVE_LIMIT]:
-            if self._closing is not None:
-                return
-            await self._memory.save(document)
-            batch.saved += 1
-        if batch.saved != len(batch.docs):
+        if self._closing is not None and batch.docs and not batch.saved:
             return
-        key = work.reader.gzip_key if batch.eof else None
-        if batch.offset != work.cursor.offset or key != work.cursor.gzip_key:
+        stop = min(len(batch.docs), batch.saved + _SAVE_LIMIT)
+        while batch.saved < len(batch.docs):
+            if batch.saved >= stop and self._closing is None:
+                return
+            await self._memory.save(batch.docs[batch.saved])
+            batch.saved += 1
+        key = work.reader.gzip_key if batch.eof and not batch.partial else None
+        if batch.offset != work.cursor.offset or (
+            batch.eof and key != work.cursor.gzip_key
+        ):
             cursor = _Cursor(
                 batch.offset, key, False, _add_counts(work.cursor.counts, batch.counts)
             )
@@ -323,7 +395,17 @@ class TraceIndexer:
         work.batch = None
         if batch.eof:
             await self._drop(session_id)
-            self._retrying.pop(session_id, None)
+            self._healthy(session_id)
+            if batch.partial:
+                self._partial[session_id] = work.reader.key
+        elif work.reader.gzip_key is None and work.reader.at_offset(batch.offset):
+            await self._drop(session_id)
+            self._waiting[session_id] = None
+
+    def _healthy(self, session_id: str) -> None:
+        self._retrying.pop(session_id, None)
+        self._oversized.pop(session_id, None)
+        self._partial.pop(session_id, None)
 
     async def _drop(self, session_id: str) -> None:
         if (work := self._active.pop(session_id, None)) is not None:
@@ -342,13 +424,17 @@ class TraceIndexer:
 
     def _publish(self) -> None:
         warnings = []
-        if self._pending_scan or self._deferred or self._active:
+        if self._pending_scan or self._waiting or self._active or self._partial:
             warnings.append(_BACKFILL)
-        if self._fault is not None:
+        if self._fault is not None or self._scan_faults:
             warnings.append("轨迹索引暂时无法扫描历史，将重试")
         if self._retrying:
             warnings.append(
                 f"轨迹索引有 {len(self._retrying)} 个来源暂时不可用，将重试"
+            )
+        if self._oversized:
+            warnings.append(
+                f"轨迹索引有 {len(self._oversized)} 个来源的单条记录或工具组超出读取容量，日志变更后会重试"
             )
         if self._paused:
             warnings.append(
