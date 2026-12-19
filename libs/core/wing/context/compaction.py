@@ -311,8 +311,10 @@ def resolve_context_tokens(
 ) -> int:
     """当前上下文的 token 数：服务端回传的 prompt_tokens（非零）优先，否则本地估算。
 
-    这是**唯一**口径：压缩阈值与 `context_stats` 的显示数字共用它，否则会出现
-    "面板显示没超、却触发了压缩"。
+    这是**唯一**口径：early 触发（`need_early_trigger`）与 `context_stats` 的显示数字
+    共用它，否则会出现"面板显示没超、却触发了压缩"。换入判定另取
+    `max(服务端口径, 本地估算(prospective))`——服务端口径量不到这一轮新增的输入 /
+    工具结果，见 `ContextManager._try_apply_pending_compact`。
     """
     return _resolve_context_tokens(messages, server_tokens, _estimate_window)
 
@@ -343,6 +345,10 @@ class Compactor:
       - compact_window_tokens = context_window_tokens - keep_recent_tokens
       - Early trigger: tokens >= compact_window_tokens → 后台异步压缩
       - Apply:         tokens >= context_window_tokens → 换入预计算结果
+
+    阈值判断的 `tokens` 走 `context_tokens`（服务端 usage 优先）；Apply 的**决策**在
+    `ContextManager._try_apply_pending_compact` 里另取 `max(服务端口径, 本地估算
+    (prospective))`——服务端口径量不到这一轮新增的输入 / 工具结果。
 
     换入只能替换被摘要过的区间：切点由模块级 `pick_cut` 给出（触发那次测量覆盖的前缀），
     换入时保留区 = 触发之后新增的那段。
@@ -473,7 +479,10 @@ class Compactor:
     ) -> bool:
         """判断是否应将预计算的压缩结果换入消息链。
 
-        当 tokens >= context_window_tokens 时触发。
+        当 tokens >= context_window_tokens 时触发。`tokens` 走 `context_tokens`：
+        服务端口径优先（server-wins）。生产换入判定因此不走这里——服务端口径量不到
+        这一轮新增的输入 / 工具结果，组装期另取 `max(服务端口径, 本地估算
+        (prospective))`（见 `ContextManager._try_apply_pending_compact`）。
         """
         return (
             self.context_tokens(messages, server_tokens) >= self.context_window_tokens
