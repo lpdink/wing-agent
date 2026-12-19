@@ -11,7 +11,7 @@ CONTENT_LIMIT = 8192
 
 
 class InvalidMemory(ValueError):
-    """The caller can correct the input."""
+    """The caller can correct the input using a public, content-free hint."""
 
 
 class MemoryNotFound(LookupError):

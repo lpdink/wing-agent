@@ -202,6 +202,24 @@ class TestSettingsSchema:
         assert models_node["element"]["key"] == "[]"
         assert models_node.get("variants") is None
 
+    def test_memory_settings_schema(self, gateway):
+        client, _, _ = gateway
+        body = client.get("/api/settings/schema").json()
+        memory = _child(body["root"], "memory")
+        group = next(group for group in body["groups"] if group["id"] == "memory")
+        assert group["members"] == ["memory"]
+        assert memory["section"] == group["title"] == "Memory"
+        dream = _child(memory, "dream_idle_seconds")
+        assert dream["kind"] == "float" and dream["nullable"]
+        assert dream["has_default"] and dream["default"] is None
+        assert dream["apply"] == "restart"
+        assert dream["min"] == 0 and dream["exclusive_min"]
+        history = _child(memory, "index_history")
+        assert history["kind"] == "bool" and not history["nullable"]
+        assert history["has_default"] and history["default"] is False
+        assert history["apply"] == "restart"
+        assert "归档" in "\n".join(history["notes"])
+
     def test_apply_scope_and_array_fields_are_lists(self, gateway):
         client, _, _ = gateway
         root = client.get("/api/settings/schema").json()["root"]
@@ -442,6 +460,51 @@ fleet:
         assert body["ok"] is True
         assert body["changed"] == ["gateway.port"]
         assert body["restart_required"] == ["gateway.port"]
+
+    def test_memory_settings_persist_and_report_restart_required(self, gateway):
+        client, config_path, _ = gateway
+        values, fingerprint = _get_doc(client)
+        assert "memory" not in values
+        config = Config.model_validate(yaml.safe_load(config_path.read_text()))
+        assert config.memory.dream_idle_seconds is None
+        assert config.memory.index_history is False
+
+        values["memory"] = {"dream_idle_seconds": 270, "index_history": True}
+        saved = client.post(
+            "/api/settings/set", json={"base": fingerprint, "document": values}
+        ).json()
+        assert saved["ok"] is True
+        paths = ["memory.dream_idle_seconds", "memory.index_history"]
+        assert saved["changed"] == saved["restart_required"] == paths
+        config = Config.model_validate(yaml.safe_load(config_path.read_text()))
+        assert config.memory.dream_idle_seconds == 270
+        assert config.memory.index_history is True
+
+        values, fingerprint = _get_doc(client)
+        values["memory"] = {"dream_idle_seconds": None, "index_history": False}
+        saved = client.post(
+            "/api/settings/set", json={"base": fingerprint, "document": values}
+        ).json()
+        assert saved["ok"] is True
+        assert saved["changed"] == saved["restart_required"] == paths
+        config = Config.model_validate(yaml.safe_load(config_path.read_text()))
+        assert config.memory.dream_idle_seconds is None
+        assert config.memory.index_history is False
+
+    def test_memory_settings_reject_invalid_values_without_writing(self, gateway):
+        client, config_path, _ = gateway
+        before = config_path.read_bytes()
+        values, fingerprint = _get_doc(client)
+        values["memory"] = {"dream_idle_seconds": 0, "index_history": "true"}
+        saved = client.post(
+            "/api/settings/set", json={"base": fingerprint, "document": values}
+        ).json()
+        assert saved["ok"] is False
+        assert {problem["path"] for problem in saved["problems"]} == {
+            "memory.dream_idle_seconds",
+            "memory.index_history",
+        }
+        assert config_path.read_bytes() == before
 
     def test_set_rejects_invalid_document_without_writing(self, gateway):
         """硬验证三：全有或全无——校验失败时一个字节都不写。"""
