@@ -476,6 +476,15 @@ impl GatewayClient {
         Self::send_json(request).await
     }
 
+    /// 获取 session 当前的 Agent 配置。
+    pub async fn get_session_agent(&self, session_id: &str) -> Result<AgentInfo, ApiClientError> {
+        let request = self
+            .http
+            .get(format!("{}{}", self.base_url, "/api/session/agent"))
+            .query(&[("session_id", session_id)]);
+        Self::send_json(request).await
+    }
+
     /// 获取 session 的运行状态（轻量：4 个字段，给 1 Hz 状态轮询用）。
     ///
     /// 与 [`Self::get_session_info`] 同一套存在性语义（不在内存 → 404，归档 →

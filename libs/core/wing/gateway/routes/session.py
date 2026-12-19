@@ -70,7 +70,7 @@ from wing.common.utils import InvalidInputError, validate_session_id
 from wing.common.logger import log
 from wing.config import get_config
 from wing.context import CompactionAborted
-from wing.event import SessionStatus
+from wing.event import AgentInfo, SessionStatus
 from wing.media import file_too_large_message, sniff_image_mime, too_large_message
 from wing.agent import SessionBusyError
 from wing.aside import AsideInterrupted
@@ -664,6 +664,18 @@ async def session_info(
     session_id: str = Query(..., description="目标 session ID"),
 ) -> SessionInfoResponse:
     return build_session_info(require_session(get_server(request), session_id))
+
+
+@router.get(
+    "/api/session/agent",
+    response_model=AgentInfo,
+    summary="获取 session 的 Agent 配置",
+)
+async def session_agent(
+    request: Request,
+    session_id: str = Query(..., description="目标 session ID"),
+) -> AgentInfo:
+    return require_session(get_server(request), session_id).to_agent_info()
 
 
 @router.get(
