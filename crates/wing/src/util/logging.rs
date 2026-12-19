@@ -104,7 +104,8 @@ fn log_file_name(day: NaiveDate) -> String {
 /// untouched by pruning — this build only recognises the shape it writes.
 fn parse_log_date(name: &str) -> Option<NaiveDate> {
     let rest = name.strip_prefix("wing_")?.strip_suffix(".log")?;
-    NaiveDate::parse_from_str(rest, "%Y-%m-%d").ok()
+    let day = NaiveDate::parse_from_str(rest, "%Y-%m-%d").ok()?;
+    ((1..=9999).contains(&day.year()) && log_file_name(day) == name).then_some(day)
 }
 
 /// Delete log files whose embedded date is older than the retention window.
@@ -201,12 +202,35 @@ mod tests {
             parse_log_date("wing_2026-09-08.log"),
             NaiveDate::from_ymd_opt(2026, 9, 8)
         );
-        // Anything else is foreign: not recognised, never pruned.
-        assert_eq!(parse_log_date("wing.log.2026-09-07"), None);
-        assert_eq!(parse_log_date("wing_2026-09-07-23-23-26.log"), None);
-        assert_eq!(parse_log_date("new.log"), None);
-        assert_eq!(parse_log_date("gateway.log"), None);
-        assert_eq!(parse_log_date("wing_not-a-date.log"), None);
+        assert_eq!(
+            parse_log_date("wing_2024-02-29.log"),
+            NaiveDate::from_ymd_opt(2024, 2, 29)
+        );
+        assert_eq!(
+            parse_log_date("wing_0001-01-01.log"),
+            NaiveDate::from_ymd_opt(1, 1, 1)
+        );
+        assert_eq!(
+            parse_log_date("wing_9999-12-31.log"),
+            NaiveDate::from_ymd_opt(9999, 12, 31)
+        );
+
+        for name in [
+            "wing_26-09-08.log",
+            "wing_2026-9-8.log",
+            "wing_2026- 9- 8.log",
+            "wing_+2026-09-08.log",
+            "wing_-001-09-08.log",
+            "wing_0000-01-01.log",
+            "wing_2025-02-29.log",
+            "wing.log.2026-09-07",
+            "wing_2026-09-07-23-23-26.log",
+            "new.log",
+            "gateway.log",
+            "wing_not-a-date.log",
+        ] {
+            assert_eq!(parse_log_date(name), None, "{name} should be foreign");
+        }
     }
 
     #[test]
@@ -214,12 +238,16 @@ mod tests {
         let dir = scratch_dir("prune");
         let today = NaiveDate::from_ymd_opt(2026, 9, 8).unwrap();
 
-        let expired = [
-            "wing_2026-08-30.log", /* this writer's naming, too old */
-        ];
+        let expired = ["wing_2026-09-01.log"];
         let kept = ["wing_2026-09-02.log", "wing_2026-09-08.log"];
-        // Foreign names are never pruned, whatever date they spell.
         let unrelated = [
+            "wing_26-09-01.log",
+            "wing_2026-9-1.log",
+            "wing_2026- 9- 1.log",
+            "wing_+2026-09-01.log",
+            "wing_-001-09-01.log",
+            "wing_0000-01-01.log",
+            "wing_2025-02-29.log",
             "gateway.log",
             "wing.log.2026-08-20",
             "wing_2026-08-31-01-02-03.log",
@@ -228,7 +256,7 @@ mod tests {
         ];
 
         for name in expired.iter().chain(kept.iter()).chain(unrelated.iter()) {
-            std::fs::write(dir.join(name), b"").unwrap();
+            std::fs::write(dir.join(name), name.as_bytes()).unwrap();
         }
 
         prune_old_logs(&dir, today);
@@ -237,7 +265,11 @@ mod tests {
             assert!(!dir.join(name).exists(), "{name} should have been pruned");
         }
         for name in kept.iter().chain(unrelated.iter()) {
-            assert!(dir.join(name).exists(), "{name} should have been kept");
+            assert_eq!(
+                std::fs::read(dir.join(name)).unwrap(),
+                name.as_bytes(),
+                "{name} should have been kept byte-for-byte"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
