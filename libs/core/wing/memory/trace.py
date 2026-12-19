@@ -12,7 +12,7 @@ from wing.common.logger import log
 from wing.memory.service import MemoryService
 from wing.memory.trace_cursor import TraceCounts, TraceCursor, TraceCursors
 from wing.memory.trace_projection import TraceProjection
-from wing.memory.types import Document, MemoryConflict, MemoryUnavailable
+from wing.memory.types import MemoryConflict, MemoryUnavailable, TraceSegment
 from wing.store.base import UNREADABLE_HISTORY_ERRORS
 from wing.store.file import FileSessionStore
 from wing.store.history import (
@@ -51,8 +51,8 @@ def _add_counts(total: TraceCounts, delta: TraceCounts) -> TraceCounts:
 class _SaveBudget:
     remaining: int
 
-    def take(self, document: Document) -> bool:
-        size = len(document.content.encode("utf-8"))
+    def take(self, segment: TraceSegment) -> bool:
+        size = len(segment.content.encode("utf-8"))
         if size > self.remaining:
             return False
         self.remaining -= size
@@ -63,7 +63,7 @@ class _SaveBudget:
 class _Batch:
     offset: int
     prefix: bytes | None
-    docs: list[Document]
+    segments: list[TraceSegment]
     counts: TraceCounts
     eof: bool
     partial: bool
@@ -86,24 +86,27 @@ class _Work:
             for line in result.lines
             for item in self.projection.consume(line, counts)
         ]
-        if result.eof and not result.partial:
+        partial = result.partial or (
+            result.eof and not self.reader.frozen and self.projection.pending_tools
+        )
+        if result.eof and not partial:
             evidence.extend(
                 self.projection.finish(counts, damaged_tail=result.damaged_tail)
             )
-        docs = []
+        segments = []
         for item in evidence:
             counts.model_known += item.model is not None
             counts.model_total += item.title != "User"
             counts.workspace_known += item.workspace is not None
             counts.workspace_total += 1
-            docs.extend(item.documents(root, session_id))
+            segments.extend(item.segments(root, session_id))
         return _Batch(
             self.projection.offset,
             self.projection.prefix,
-            docs,
+            segments,
             counts,
             result.eof,
-            result.partial,
+            partial,
             result.damaged_tail,
         )
 
@@ -151,6 +154,7 @@ class TraceIndexer:
         self._closing: asyncio.Task[None] | None = None
         self._active: dict[str, _Work] = {}
         self._retrying: dict[str, str] = {}
+        self._missing: set[str] = set()
         self._recheck: dict[str, None] = {}
         self._tails: dict[str, tuple[str, bool]] = {}
         self._oversized: dict[str, str] = {}
@@ -289,11 +293,16 @@ class TraceIndexer:
                 )
                 if reader is None:
                     if cursor.offset and not (
-                        cursor.paused and cursor.rejected_version == rejected
+                        cursor.paused and not cursor.rejected_version
                     ):
-                        raise HistoryShrank
-                    self._healthy(session_id)
+                        if session_id in self._missing:
+                            raise HistoryShrank
+                        self._retry(session_id, FileNotFoundError())
+                        self._missing.add(session_id)
+                    else:
+                        self._healthy(session_id)
                     return True
+                self._missing.discard(session_id)
                 rejected = self._reject_version(reader)
                 same_rejection = cursor.paused and cursor.rejected_version == rejected
                 same_checkpoint = (
@@ -350,6 +359,7 @@ class TraceIndexer:
             self._publish()
             await self._drop(session_id)
         except Exception as exc:
+            self._missing.discard(session_id)
             self._retry(session_id, exc)
             await self._drop(session_id)
         return True
@@ -364,16 +374,16 @@ class TraceIndexer:
         if work.batch is None:
             work.batch = await asyncio.to_thread(work.read, self._root, session_id)
         batch = work.batch
-        if self._closing is not None and batch.docs and not batch.saved:
+        if self._closing is not None and batch.segments and not batch.saved:
             return
-        stop = min(len(batch.docs), batch.saved + _SAVE_LIMIT)
-        while batch.saved < len(batch.docs):
-            document = batch.docs[batch.saved]
+        stop = min(len(batch.segments), batch.saved + _SAVE_LIMIT)
+        while batch.saved < len(batch.segments):
+            segment = batch.segments[batch.saved]
             if self._closing is None and (
-                batch.saved >= stop or budget is not None and not budget.take(document)
+                batch.saved >= stop or budget is not None and not budget.take(segment)
             ):
                 return
-            await self._memory.save(document)
+            await self._memory.index_trace(segment)
             batch.saved += 1
         advanced = batch.offset != work.cursor.offset
         if advanced or batch.eof:
@@ -407,6 +417,7 @@ class TraceIndexer:
             self._waiting[session_id] = None
 
     def _healthy(self, session_id: str) -> None:
+        self._missing.discard(session_id)
         self._retrying.pop(session_id, None)
         self._oversized.pop(session_id, None)
         self._tails.pop(session_id, None)

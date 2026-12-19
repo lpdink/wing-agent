@@ -17,7 +17,7 @@ import pytest
 from wing_probe import DriverHttpError, Probe, Session, ToolCall, Turn
 from wing_probe.sqlite import read_only_connect
 
-QUERY = "/api/memory/query"
+MEMORY = "/api/memory"
 MODEL = "probe/default"
 NEXT_MODEL = "probe/trace-next"
 ARCHIVED_TOKEN = "--archived-heliodor"
@@ -31,25 +31,37 @@ MEMORY_DB = "core/memory/memory.db"
 pytestmark = pytest.mark.asyncio
 
 
-async def _query(probe: Probe, **selector: str) -> dict[str, Any]:
-    return await probe.driver_required.http.request("POST", QUERY, body=selector)
+async def _search(probe: Probe, text: str, **filters: Any) -> dict[str, Any]:
+    return await probe.driver_required.http.request(
+        "POST", f"{MEMORY}/search", body={"text": text, **filters}
+    )
+
+
+async def _list(probe: Probe, **filters: Any) -> dict[str, Any]:
+    return await probe.driver_required.http.request(
+        "POST", f"{MEMORY}/list", body=filters
+    )
+
+
+async def _get(probe: Probe, id: int) -> dict[str, Any]:
+    return await probe.driver_required.http.request("GET", f"{MEMORY}/{id}")
 
 
 async def _wait_query(
-    probe: Probe, text: str, *, warnings: bool | str
+    probe: Probe, text: str, *, warnings: bool | str, visible: bool = True
 ) -> dict[str, Any]:
     result: dict[str, Any] = {}
     try:
         async with asyncio.timeout(45):
             while True:
-                result = await _query(probe, text=text)
+                result = await _search(probe, text)
                 shown = result.get("warnings", [])
                 matches = (
                     any(warnings in warning for warning in shown)
                     if isinstance(warnings, str)
                     else bool(shown) == warnings
                 )
-                if result["items"] and matches:
+                if bool(result["items"]) == visible and matches:
                     return result
                 await asyncio.sleep(0.2)
     except TimeoutError:
@@ -110,16 +122,14 @@ async def _restart(probe: Probe, config: str, *, enabled: bool) -> None:
 
 
 @pytest.mark.probe_env(models=[NEXT_MODEL])
-async def test_trace_backfills_archived_history_catches_up_and_hides_when_disabled(
+async def test_trace_backfills_archived_history_and_keeps_the_snapshot_when_disabled(
     probe: Probe,
 ) -> None:
     note = {
         "summary": f"Reuse {MEMORY_TOKEN}",
         "content": "Explicit evidence from a person.",
     }
-    saved = await probe.driver_required.http.request(
-        "POST", "/api/memory/save", body=note
-    )
+    saved = await probe.driver_required.http.request("POST", MEMORY, body=note)
     probe.register(
         MODEL,
         Turn.of(text="Archived evidence recorded."),
@@ -136,6 +146,15 @@ async def test_trace_backfills_archived_history_catches_up_and_hides_when_disabl
                     "Bash", {"command": "printf '%s' parallel-success"}, id="success"
                 ),
                 ToolCall("MemoryQuery", {"text": MEMORY_TOKEN}, id="recalled"),
+                ToolCall(
+                    "MemoryWrite",
+                    {
+                        "action": "create",
+                        "summary": "savedheliodor",
+                        "content": "Fixture note",
+                    },
+                    id="written",
+                ),
             ],
         ),
         Turn.of(text="Finished checking the fixture."),
@@ -153,7 +172,7 @@ async def test_trace_backfills_archived_history_catches_up_and_hides_when_disabl
     assert not probe.check_invariants()
     _compressed_history(await _archive(probe, archive))
 
-    live = await probe.session(tools=["Bash", "MemoryQuery"], yolo=True)
+    live = await probe.session(tools=["Bash", "MemoryQuery", "MemoryWrite"], yolo=True)
     assert (await live.chat(f"Live user input {LIVE_TOKEN}")).data[
         "subtype"
     ] == "success"
@@ -167,11 +186,11 @@ async def test_trace_backfills_archived_history_catches_up_and_hides_when_disabl
     assert THINKING_TOKEN in json.dumps(visible_assistant), visible_assistant
     assert any(
         event.data["tool_call_id"] == "recalled"
-        and saved["id"] in event.data["tool_result"]
+        and f"[{saved['id']}]" in event.data["tool_result"]
         for event in live.watch.events("tool_call_result")
     )
-    assert await _query(probe, text=ARCHIVED_TOKEN) == {"items": []}
-    assert await _query(probe, text=LIVE_TOKEN) == {"items": []}
+    assert await _search(probe, ARCHIVED_TOKEN) == {"items": []}
+    assert await _search(probe, LIVE_TOKEN) == {"items": []}
     assert not probe.check_invariants([view])
     next_workspace = probe.workspace / "later"
     next_workspace.mkdir()
@@ -192,6 +211,7 @@ async def test_trace_backfills_archived_history_catches_up_and_hides_when_disabl
     tail = await _wait_query(probe, "--backfill-heliodor-95", warnings=False)
     assert "warnings" not in tail, tail
     indexed = {}
+    details = {}
     for token, session, message in (
         (ARCHIVED_TOKEN, archive, archived_user),
         (LIVE_TOKEN, live, live_user),
@@ -207,20 +227,51 @@ async def test_trace_backfills_archived_history_catches_up_and_hides_when_disabl
             "message_uuid",
             "ts",
             "summary",
-        }, hit
+            "workspace",
+        } | ({"model_name"} if token in (ASSISTANT_TOKEN, TOOL_TOKEN) else set()), hit
         assert hit["session_id"] == session.session_id and hit["source"] == "trace", hit
         assert hit["message_uuid"] == message["uuid"] and hit["ts"] == message["ts"], (
             hit
         )
-        (detail,) = (await _query(probe, id=hit["id"]))["items"]
-        assert set(detail) == (set(hit) - {"summary"}) | {"content"}, detail
+        detail = await _get(probe, hit["id"])
+        assert set(detail) == (set(hit) - {"summary"}) | {"content", "segment"}, detail
         assert token in detail["content"], detail
         if token == TOOL_TOKEN:
             assert (
                 "Bash · 失败" in detail["content"] and "exit 7" in detail["content"]
             ), detail
             assert "parallel-success" not in detail["content"], detail
+        assert detail["segment"] == 1
+        assert type(hit["id"]) is int and hit["id"] > 0
         indexed[token] = hit["id"]
+        details[token] = detail
+    for method, body in (("PATCH", {"content": "changed"}), ("DELETE", None)):
+        with pytest.raises(DriverHttpError) as rejected:
+            await probe.driver_required.http.request(
+                method, f"{MEMORY}/{indexed[LIVE_TOKEN]}", body=body
+            )
+        assert rejected.value.status == 409
+        assert rejected.value.call.response["error"] == "memory_trace_read_only"
+    assert await _get(probe, indexed[LIVE_TOKEN]) == details[LIVE_TOKEN]
+    assert await _search(probe, "changed", sources=["trace"]) == {"items": []}
+
+    matching = {
+        "sources": ["trace"],
+        "session_id": live.session_id,
+        "workspace": str(probe.workspace),
+        "model_name": MODEL,
+    }
+    full = await _list(probe, **matching, limit=100)
+    assert indexed[ASSISTANT_TOKEN] in {hit["id"] for hit in full["items"]}
+    assert indexed[TOOL_TOKEN] in {hit["id"] for hit in full["items"]}
+    assert indexed[LIVE_TOKEN] not in {hit["id"] for hit in full["items"]}
+    first = await _list(probe, **matching, limit=1)
+    assert first == {"items": full["items"][:1], "next_offset": 1}
+    remainder = await _list(probe, **matching, offset=first["next_offset"])
+    assert remainder == {"items": full["items"][1:]}
+    assert await _list(probe, **(matching | {"workspace": str(next_workspace)})) == {
+        "items": []
+    }
     with closing(read_only_connect(probe.env.wing_home / MEMORY_DB)) as db:
         rows = db.execute(
             "SELECT id, model_name, workspace FROM memory_documents WHERE id IN (?, ?, ?, ?)",
@@ -233,27 +284,47 @@ async def test_trace_backfills_archived_history_catches_up_and_hides_when_disabl
             indexed[TOOL_TOKEN]: (MODEL, str(probe.workspace)),
         }
 
-    assert await _query(probe, text=THINKING_TOKEN) == {"items": []}
-    (remembered,) = (await _query(probe, text=MEMORY_TOKEN))["items"]
+    assert await _search(probe, THINKING_TOKEN) == {"items": []}
+    written = next(
+        event.data
+        for event in live.watch.events("tool_call_result")
+        if event.data["tool_call_id"] == "written"
+    )
+    assert written["tool_success"], written
+    assert await _search(probe, "savedheliodor", sources=["trace"]) == {"items": []}
+    (written_note,) = (await _search(probe, "savedheliodor", sources=["explicit"]))[
+        "items"
+    ]
+    assert written_note["session_id"] == live.session_id
+    (remembered,) = (await _search(probe, MEMORY_TOKEN))["items"]
     assert remembered["id"] == saved["id"] and remembered["source"] == "explicit"
     memory = await probe.session(backend="memory")
     await memory.chat("--process-only-heliodor")
     active = await probe.resume(live.session_id)
     await active.chat("--new-heliodor")
     await _wait_query(probe, "--new-heliodor", warnings=False)
-    assert await _query(probe, text="--process-only-heliodor") == {"items": []}
+    assert await _search(probe, "--process-only-heliodor") == {"items": []}
     assert not probe.check_invariants([probe.history(active)])
 
     await _restart(probe, config, enabled=False)
     for token, memory_id in indexed.items():
-        assert await _query(probe, text=token) == {"items": []}
-        with pytest.raises(DriverHttpError) as hidden:
-            await _query(probe, id=memory_id)
-        assert hidden.value.status == 404, hidden.value
-    assert await _query(probe, id=saved["id"]) == {"items": [{**saved, **note}]}
+        page = await _search(probe, token)
+        assert [item["id"] for item in page["items"]] == [memory_id]
+        assert any("采集已关闭" in warning for warning in page["warnings"])
+        detail = await _get(probe, memory_id)
+        warnings = detail.pop("warnings")
+        assert warnings == page["warnings"]
+        assert detail == details[token]
+    assert await _get(probe, saved["id"]) == {**saved, **note}
+    explicit = await _search(probe, MEMORY_TOKEN, sources=["explicit"])
+    assert "warnings" not in explicit
+    assert [hit["id"] for hit in explicit["items"]] == [saved["id"]]
     active = await probe.resume(live.session_id)
     await active.chat("--paused-heliodor")
-    assert await _query(probe, text="--paused-heliodor") == {"items": []}
+    paused = await _search(probe, "--paused-heliodor")
+    assert not paused["items"] and any(
+        "采集已关闭" in warning for warning in paused["warnings"]
+    )
     paused_history = probe.history(active)
     assert not probe.check_invariants([paused_history])
     (paused_user,) = [
@@ -277,7 +348,7 @@ async def test_trace_backfills_archived_history_catches_up_and_hides_when_disabl
     (resumed_hit,) = resumed["items"]
     assert resumed_hit["message_uuid"] == paused_user["uuid"], resumed_hit
     for token, memory_id in indexed.items():
-        assert [hit["id"] for hit in (await _query(probe, text=token))["items"]] == [
+        assert [hit["id"] for hit in (await _search(probe, token))["items"]] == [
             memory_id
         ]
 
@@ -309,13 +380,13 @@ async def test_trace_warns_while_one_archive_is_unreadable_and_recovers(
         isinstance(warning, str) and warning.strip() for warning in partial["warnings"]
     ), partial
     assert any("将重试" in warning for warning in partial["warnings"]), partial
-    missing = await _query(probe, text="--recoverable-sphene")
+    missing = await _search(probe, "--recoverable-sphene")
     assert missing["items"] == [] and missing["warnings"], missing
     reader = await probe.session(tools=["MemoryQuery"])
     await reader.chat("Read the available evidence.")
     (event,) = reader.watch.events("tool_call_result")
     assert event.data["tool_success"] is True, event.data
-    assert partial["items"][0]["id"] in event.data["tool_result"], event.data
+    assert f"[{partial['items'][0]['id']}]" in event.data["tool_result"], event.data
     assert all(
         warning in event.data["tool_result"] for warning in missing["warnings"]
     ), event.data
@@ -349,15 +420,26 @@ async def test_trace_reports_a_replaced_archive_and_recovers_original_prefix(
     replacement.write_bytes(gzip.compress(changed))
     replacement.replace(archive)
     try:
-        paused = await _wait_query(probe, original, warnings="已暂停")
+        paused = await _wait_query(probe, original, warnings="已暂停", visible=False)
         assert any(
             "已暂停" in warning and session.session_id in warning
             for warning in paused["warnings"]
         ), paused
-        assert (await _query(probe, text=modified))["items"] == []
+        assert (await _search(probe, modified))["items"] == []
+        page = await _list(probe, session_id=session.session_id, limit=1)
+        assert page == paused
+        with pytest.raises(DriverHttpError) as hidden:
+            await _get(probe, hit["id"])
+        assert hidden.value.status == 404
+        await _restart(probe, config, enabled=False)
+        stopped = await _search(probe, original)
+        assert not stopped["items"]
+        assert any("采集已关闭" in warning for warning in stopped["warnings"])
+        assert any("已失效并暂停" in warning for warning in stopped["warnings"])
     finally:
         replacement.write_bytes(healthy)
         replacement.replace(archive)
+        await _restart(probe, config, enabled=True)
     recovered = await _wait_query(probe, original, warnings=False)
     assert recovered["items"] == [hit]
 
@@ -373,10 +455,8 @@ async def test_trace_keeps_bash_memory_cli_output_but_skips_the_memory_tool(
         "summary": "Synthetic recall evidence",
         "content": "Exact body contains --bash-recall-sphene.",
     }
-    receipt = await probe.driver_required.http.request(
-        "POST", "/api/memory/save", body=note
-    )
-    command = shlex.join([str(cli), "memory", "query", "--id", receipt["id"], "--json"])
+    receipt = await probe.driver_required.http.request("POST", MEMORY, body=note)
+    command = shlex.join([str(cli), "memory", "get", str(receipt["id"]), "--json"])
     probe.register(
         MODEL,
         Turn.of(
@@ -398,7 +478,7 @@ async def test_trace_keeps_bash_memory_cli_output_but_skips_the_memory_tool(
     assert set(events) == {"cli-query", "builtin-query"}, events
     assert all(event["tool_success"] is True for event in events.values()), events
     cli_output = events["cli-query"]["tool_result"].split("\n", 1)[1]
-    assert json.loads(cli_output) == {"items": [{**receipt, **note}]}
+    assert json.loads(cli_output) == {**receipt, **note}
     assert note["content"] in events["builtin-query"]["tool_result"]
     view = probe.history(session)
     (bash_row,) = [
@@ -416,7 +496,7 @@ async def test_trace_keeps_bash_memory_cli_output_but_skips_the_memory_tool(
         trace["session_id"] == session.session_id
         and trace["message_uuid"] == bash_row["uuid"]
     ), trace
-    (detail,) = (await _query(probe, id=trace["id"]))["items"]
+    detail = await _get(probe, trace["id"])
     assert command in detail["content"] and note["content"] in detail["content"], detail
 
 
@@ -435,3 +515,59 @@ async def test_trace_warnings_cover_later_directory_growth(probe: Probe) -> None
     await _wait_query(probe, "--known-apatite", warnings="轨迹索引尚未追平")
     (hit,) = (await _wait_query(probe, "--later-apatite", warnings=False))["items"]
     assert hit["session_id"] == later.session_id
+
+
+async def test_trace_keeps_rewound_and_compacted_evidence_after_archive_restore(
+    probe: Probe,
+) -> None:
+    before = "vanishedheliodor"
+    compact = "compactionheliodor"
+    long_body = (before + " " + "x" * 8000 + "\n") * 3
+    probe.register(
+        MODEL,
+        Turn.of(text="Initial answer."),
+        Turn.of(text="Answer from the discarded branch."),
+        Turn.of(text=f"<summary>{compact}</summary>"),
+        Turn.of(text="Restored session answer."),
+    )
+    config = _config(probe)
+    session = await probe.session()
+    await session.chat("Baseline")
+    await session.chat(long_body)
+    target = probe.history(session).messages()[2]
+    assert target["content"] == long_body
+    assert (await session.rewind(target["uuid"]))["ok"]
+    assert (await session.compact())["ok"]
+    assert all(
+        row["uuid"] != target["uuid"] for row in probe.history(session).messages()
+    )
+    _compressed_history(await _archive(probe, session))
+
+    await _restart(probe, config, enabled=True)
+    await _wait_query(probe, before, warnings=False)
+    page = await _search(
+        probe, before, session_id=session.session_id, message_uuid=target["uuid"]
+    )
+    details = [await _get(probe, hit["id"]) for hit in page["items"]]
+    details.sort(key=lambda detail: detail["segment"])
+    assert [detail["segment"] for detail in details] == [1, 2, 3]
+    assert (
+        "".join(detail["content"].partition("\n")[2] for detail in details) == long_body
+    )
+    assert await _search(probe, compact, sources=["trace"]) == {"items": []}
+
+    restored = await probe.driver_required.http.request(
+        "POST",
+        "/api/session/archive",
+        body={"session_id": session.session_id, "archived": False},
+    )
+    assert restored["changed"] and not restored["archived"]
+    active = await probe.resume(session.session_id)
+    await active.chat("restoredheliodor")
+    await _wait_query(probe, "restoredheliodor", warnings=False)
+    assert (
+        await _search(
+            probe, before, session_id=session.session_id, message_uuid=target["uuid"]
+        )
+        == page
+    )

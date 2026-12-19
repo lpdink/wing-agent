@@ -218,7 +218,9 @@ class TestSettingsSchema:
         assert history["kind"] == "bool" and not history["nullable"]
         assert history["has_default"] and history["default"] is False
         assert history["apply"] == "restart"
-        assert "归档" in "\n".join(history["notes"])
+        notes = "\n".join(history["notes"])
+        assert "归档" in notes
+        assert "已入库的轨迹仍可查询" in notes
 
     def test_apply_scope_and_array_fields_are_lists(self, gateway):
         client, _, _ = gateway

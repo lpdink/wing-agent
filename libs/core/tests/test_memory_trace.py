@@ -6,6 +6,7 @@ import json
 import sqlite3
 import threading
 from contextlib import closing
+from dataclasses import asdict
 from stat import S_IMODE
 
 import pytest
@@ -16,7 +17,14 @@ from wing.memory import trace
 from wing.memory.service import MemoryService
 from wing.memory.sqlite import SQLiteKernel
 from wing.memory.trace import TraceIndexer
-from wing.memory.types import Lookup, MemoryConflict, MemoryNotFound, MemoryUnavailable
+from wing.memory.types import (
+    Document,
+    MemoryConflict,
+    MemoryNotFound,
+    MemoryUnavailable,
+    TraceIndexResult,
+    TraceState,
+)
 from wing.schema import Message, TextBlock, ThinkingBlock, ToolUseBlock
 from wing.store import history
 from wing.store.base import HistoryWriteUncertain
@@ -30,18 +38,35 @@ class _Kernel:
         self.attempts = []
         self.fail = set()
 
-    async def save(self, doc):
-        self.attempts.append(doc)
-        if doc.message_uuid in self.fail:
+    async def index_trace(self, segment):
+        self.attempts.append(segment)
+        if segment.message_uuid in self.fail:
             raise MemoryUnavailable("test save error")
-        if self.docs.setdefault(doc.id, doc) != doc:
+        coordinate = (
+            segment.history_root,
+            segment.session_id,
+            segment.message_uuid,
+            segment.segment,
+        )
+        existing = self.docs.get(coordinate)
+        doc = Document(
+            id=existing.id if existing else len(self.docs) + 1,
+            source="trace",
+            **asdict(segment),
+        )
+        if existing is not None and existing != doc:
             raise MemoryConflict("test immutable record conflict")
+        self.docs[coordinate] = doc
+        return TraceIndexResult(doc.id, inserted=existing is None)
 
-    async def query(self, request):
-        if isinstance(request, Lookup):
-            doc = self.docs.get(request.id)
-            return doc if doc and doc.source in request.sources else None
-        return []
+    async def browse(self, request):
+        return [], False
+
+    async def get(self, id):
+        return next((doc for doc in self.docs.values() if doc.id == id), None)
+
+    async def trace_state(self):
+        return TraceState(has_trace=bool(self.docs), has_paused_sources=False)
 
 
 @pytest_asyncio.fixture
@@ -125,7 +150,7 @@ async def test_projection_attribution_privacy_and_mixed_history(rig):
         _call("grep", "Grep", path="src", pattern="needle"),
         _call("unknown", "Other", payload="unknown-private"),
         _call("internal", "MemoryQuery", text="memory-private"),
-        _call("internal-save", "MemorySave", content="memory-save-private"),
+        _call("internal-save", "MemoryWrite", content="memory-save-private"),
     ]
     store.open_log("one").append(
         [
@@ -176,7 +201,7 @@ async def test_projection_attribution_privacy_and_mixed_history(rig):
         ]
     )
     index, memory = _index(rig)
-    assert "尚未追平" in (await memory.query(text="miss")).warnings[0]
+    assert "尚未追平" in (await memory.browse(text="miss")).warnings[0]
     try:
         await _steps(index)
         docs = {doc.message_uuid: doc for doc in kernel.docs.values()}
@@ -222,23 +247,25 @@ async def test_projection_attribution_privacy_and_mixed_history(rig):
             docs["fallback-result"].model_name,
             docs["fallback-result"].workspace,
         ) == ("fallback-model", "/second")
-        public = (await memory.query(id=docs["bash-result"].id)).model_dump(
-            exclude_none=True
-        )
+        doc = docs["bash-result"]
+        public = (await memory.get(doc.id)).model_dump(exclude_none=True)
         assert public == {
-            "items": [
-                {
-                    "id": docs["bash-result"].id,
-                    "ts": "2026-06-01T01:03:01",
-                    "source": "trace",
-                    "session_id": "one",
-                    "message_uuid": "bash-result",
-                    "content": docs["bash-result"].content,
-                }
-            ]
+            "id": doc.id,
+            "ts": "2026-06-01T01:03:01",
+            "source": "trace",
+            "session_id": "one",
+            "message_uuid": "bash-result",
+            "segment": 1,
+            "content": doc.content,
+            "model_name": "actual-model",
+            "workspace": "/first",
         }
-        with pytest.raises(MemoryNotFound):
-            await MemoryService(kernel).query(id=docs["bash-result"].id)
+        assert all(
+            doc.history_root == str(store.root.resolve()) for doc in docs.values()
+        )
+        snapshot = await MemoryService(kernel).get(doc.id)
+        assert snapshot.content == doc.content
+        assert snapshot.warnings and "采集已关闭" in snapshot.warnings[0]
         assert _cursor(path, "one")[2:] == (0, 0, 7, 8, 8, 9)
     finally:
         await index.close()
@@ -352,7 +379,7 @@ async def test_long_documents_and_oversized_or_malformed_lines(rig, monkeypatch)
     try:
         await _steps(index)
         docs = [doc for doc in kernel.docs.values() if doc.message_uuid == "result"]
-        assert len(docs) == 3
+        assert [doc.segment for doc in docs] == [1, 2, 3]
         assert all(len(doc.content) <= 8192 for doc in docs)
         assert [doc.content.split("\n", 1)[0] for doc in docs] == [
             f"Bash · 成功 · 第 {i} 段" for i in range(1, 4)
@@ -390,6 +417,7 @@ async def test_failures_before_and_after_last_save_leave_replayable_cursor(
         assert any("暂时不可用" in warning for warning in memory.trace_warnings)
         assert _cursor(path, "one") is None
         assert {doc.message_uuid for doc in kernel.docs.values()} == {"one", "other"}
+        first_ids = {coordinate: doc.id for coordinate, doc in kernel.docs.items()}
         kernel.fail.clear()
         with monkeypatch.context() as patch:
 
@@ -410,6 +438,9 @@ async def test_failures_before_and_after_last_save_leave_replayable_cursor(
     try:
         await _steps(restarted)
         assert len(kernel.docs) == 3
+        assert {
+            coordinate: kernel.docs[coordinate].id for coordinate in first_ids
+        } == first_ids
         assert len([doc for doc in kernel.attempts if doc.message_uuid == "one"]) == 3
         assert _cursor(path, "one")[0] == _history(store, "one").stat().st_size
         assert memory.trace_warnings == []
@@ -516,7 +547,7 @@ async def test_job_is_nonblocking_nonreentrant_and_close_waits(rig, monkeypatch)
         ]
     )
     started, resume = asyncio.Event(), asyncio.Event()
-    save = kernel.save
+    save = kernel.index_trace
     main_thread = threading.get_ident()
     reader = store.open_history_reader
 
@@ -527,10 +558,10 @@ async def test_job_is_nonblocking_nonreentrant_and_close_waits(rig, monkeypatch)
     async def slow_save(doc):
         started.set()
         await resume.wait()
-        await save(doc)
+        return await save(doc)
 
     monkeypatch.setattr(store, "open_history_reader", open_history)
-    monkeypatch.setattr(kernel, "save", slow_save)
+    monkeypatch.setattr(kernel, "index_trace", slow_save)
     index, _ = _index(rig)
     job = trace_job(index)
     assert (job.name, job.interval_seconds, job.initial_delay_seconds) == (
@@ -785,7 +816,10 @@ async def test_reconcile_detects_a_missing_directory_but_not_archive_move(rig):
         await _steps(index)
         (store.root / "gone").rename(store.root.parent / "removed")
         store.archive("moved")
-        await _steps(index)
+        await _step(index)
+        assert _cursor(path, "gone")[1] == 0
+        assert any("将重试" in warning for warning in memory.trace_warnings)
+        await _step(index)
         assert _cursor(path, "gone")[1] == 1
         assert _cursor(path, "moved")[1] == 0
         assert any("已暂停 1" in warning for warning in memory.trace_warnings)
@@ -844,7 +878,7 @@ async def test_close_drains_a_batch_parked_between_ticks(rig, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_trace_omits_invalid_legacy_times_and_confirms_the_batch(rig):
+async def test_trace_preserves_raw_legacy_times_and_confirms_the_batch(rig):
     store, kernel, path, _ = rig
     stamp = "2026-06-01T10:20:00"
     history_path = _history(store, "one")
@@ -863,9 +897,9 @@ async def test_trace_omits_invalid_legacy_times_and_confirms_the_batch(rig):
         await _steps(index)
         assert _cursor(path, "one")[0] == history_path.stat().st_size
         assert {doc.message_uuid: doc.ts for doc in kernel.docs.values()} == {
-            "legacy-user": None,
+            "legacy-user": "legacy timezone",
             "legacy-assistant": None,
-            "legacy-tool": None,
+            "legacy-tool": "2026-13-01T00:00:00",
             "valid": stamp,
         }
         assert memory.trace_warnings == []
@@ -891,7 +925,7 @@ async def test_trace_and_kernel_keep_a_shared_database_private(tmp_path):
     path.chmod(0o644)
     restarted = SQLiteKernel(path)
     try:
-        await MemoryService(restarted).save_explicit(
+        await MemoryService(restarted).create(
             summary="A private note", content="Private details"
         )
         for suffix in ("", "-wal", "-shm"):
@@ -988,7 +1022,7 @@ async def test_changed_prefix_pauses_across_restart_and_original_prefix_recovers
     index = TraceIndexer(store, memory, kernel.trace_cursors(store.root))
     try:
         await _steps(index)
-        (old,) = (await memory.query(text="--original-zircon")).items
+        (old,) = (await memory.browse(text="--original-zircon")).items
     finally:
         await index.close()
         await kernel.close()
@@ -1016,12 +1050,14 @@ async def test_changed_prefix_pauses_across_restart_and_original_prefix_recovers
     try:
         await _steps(index)
         assert _cursor(path, sid)[:2] == (len(original), 1)
-        response = await memory.query(text="--modified-zircon")
+        response = await memory.browse(text="--modified-zircon")
         assert not response.items
         assert response.warnings is not None
         assert any(sid in warning for warning in response.warnings)
-        assert (await memory.query(text="--new-tail-zircon")).items == []
-        assert (await memory.query(id=old.id)).items[0].id == old.id
+        assert (await memory.browse(text="--new-tail-zircon")).items == []
+        with pytest.raises(MemoryNotFound):
+            await memory.get(old.id)
+        assert (await memory.browse(text="--original-zircon")).items == []
         await _step(index)
         assert any(sid in warning for warning in memory.trace_warnings)
 
@@ -1032,9 +1068,10 @@ async def test_changed_prefix_pauses_across_restart_and_original_prefix_recovers
         )
         await _steps(index)
         assert _cursor(path, sid)[:2] == (len(restored), 0)
-        assert (await memory.query(text="--new-tail-zircon")).items[
+        assert (await memory.browse(text="--new-tail-zircon")).items[
             0
         ].message_uuid == "suffix"
+        assert (await memory.get(old.id)).id == old.id
         assert memory.trace_warnings == []
     finally:
         await index.close()
@@ -1243,14 +1280,14 @@ async def test_later_discovery_warns_until_a_changed_directory_is_covered(
         ids.append("later")
         for _ in range(2):
             await _step(index)
-            assert trace._BACKFILL in (await memory.query(text="source")).warnings
+            assert trace._BACKFILL in (await memory.browse(text="source")).warnings
             assert all(doc.message_uuid != "later" for doc in kernel.docs.values())
 
         await _steps(index)
         assert {doc.message_uuid for doc in kernel.docs.values()} == set(ids)
         for _ in range(5):
             await _step(index)
-            assert (await memory.query(text="source")).warnings is None
+            assert (await memory.browse(text="source")).warnings is None
     finally:
         await index.close()
 
@@ -1284,3 +1321,97 @@ async def test_dense_documents_share_the_tick_budget_and_rotate_across_sources(r
             assert _cursor(path, sid)[0] == _history(store, sid).stat().st_size
     finally:
         await index.close()
+
+
+@pytest.mark.asyncio
+async def test_live_tool_group_ends_only_after_all_results_are_present(rig):
+    store, kernel, path, _ = rig
+    log = store.open_log("one")
+    log.append([_user("u", "prior evidence")])
+    prior_offset = _history(store, "one").stat().st_size
+    log.append(
+        [
+            _assistant(
+                "a", TextBlock(text="answer"), _call("t"), _call("m", "MemoryQuery")
+            ),
+            _tool("tool", "t", "paired evidence"),
+        ]
+    )
+    index, memory = _index(rig)
+    try:
+        await _steps(index)
+        assert _cursor(path, "one")[0] == prior_offset
+        assert {doc.message_uuid for doc in kernel.docs.values()} == {"u"}
+        assert memory.trace_warnings == [trace._BACKFILL]
+        log.append([_tool("memory", "m", "private recall")])
+        await _steps(index)
+        assert {doc.message_uuid for doc in kernel.docs.values()} == {"u", "a", "tool"}
+        assert _cursor(path, "one")[0] == _history(store, "one").stat().st_size
+        assert memory.trace_warnings == []
+    finally:
+        await index.close()
+
+
+@pytest.mark.asyncio
+async def test_incremental_history_matches_cold_projection_after_relink(
+    rig, monkeypatch
+):
+    store, kernel, _, _ = rig
+    monkeypatch.setattr(trace, "_READ_LINES", 1)
+    log = store.open_log("one")
+    initial = [
+        _user("u", "prior evidence " + "x" * 8300, workspace="/work"),
+        _assistant(
+            "a",
+            TextBlock(text="answer"),
+            _call("t"),
+            parent_uuid="u",
+            usage={"model": "m"},
+        ),
+        _tool("tool", "t", "paired evidence", False) | {"parent_uuid": "a"},
+        _user("skipped", "evidence in discarded branch", parent_uuid="tool"),
+    ]
+    log.append(initial)
+    index, memory = _index(rig)
+    try:
+        await _steps(index)
+        ids = {coord: doc.id for coord, doc in kernel.docs.items()}
+        log.append(
+            [
+                initial[2] | {"uuid": "rewind", "usage_boundary_uuid": "rewind"},
+                _user(
+                    "compact",
+                    "synthetic summary",
+                    sender="compaction",
+                    unzip_last_uuid="u",
+                ),
+                initial[1] | {"uuid": "relinked-a", "parent_uuid": "compact"},
+                initial[2] | {"uuid": "relinked-tool", "parent_uuid": "relinked-a"},
+            ]
+        )
+        await _steps(index)
+        assert {coord: kernel.docs[coord].id for coord in ids} == ids
+        assert {doc.message_uuid for doc in kernel.docs.values()} == {
+            "u",
+            "a",
+            "tool",
+            "skipped",
+            "relinked-a",
+            "relinked-tool",
+        }
+        assert memory.trace_warnings == []
+    finally:
+        await index.close()
+
+    cold_kernel = _Kernel()
+    cold_cursor_kernel = SQLiteKernel(store.root.parent / "cold.db")
+    cold_index, _ = _index((store, cold_kernel, None, cold_cursor_kernel))
+    try:
+        await _steps(cold_index)
+        assert cold_kernel.docs.keys() == kernel.docs.keys()
+        for coordinate, doc in kernel.docs.items():
+            cold = cold_kernel.docs[coordinate]
+            assert asdict(cold) | {"id": doc.id} == asdict(doc)
+    finally:
+        await cold_index.close()
+        await cold_cursor_kernel.close()
