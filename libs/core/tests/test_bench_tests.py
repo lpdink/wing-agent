@@ -177,6 +177,26 @@ def test_nonzero_process_without_identified_failure_aborts(
         (
             {
                 "groups": [
+                    {"label": "python", "code": 0, "ms": True, "stat": ""},
+                    {"label": "probe", "code": 0, "ms": 1, "stat": ""},
+                    {"label": "rust", "code": 0, "ms": 1, "stat": ""},
+                ]
+            },
+            "组条目字段类型无效",
+        ),
+        (
+            {
+                "groups": [
+                    {"label": "python", "code": 0, "ms": 1, "stat": 1},
+                    {"label": "probe", "code": 0, "ms": 1, "stat": ""},
+                    {"label": "rust", "code": 0, "ms": 1, "stat": ""},
+                ]
+            },
+            "组条目字段类型无效",
+        ),
+        (
+            {
+                "groups": [
                     {"label": "python", "code": 0, "ms": -1, "stat": ""},
                     {"label": "probe", "code": 0, "ms": 1, "stat": ""},
                     {"label": "rust", "code": 0, "ms": 1, "stat": ""},

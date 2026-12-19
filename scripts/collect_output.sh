@@ -167,13 +167,15 @@ fi
 WALL=$((SECONDS - START))
 
 read_nonnegative_integer() {
-  local path="$1" value
+  local path="$1" maximum="$2" value
   if [ ! -f "$path" ]; then
     echo 0
     return
   fi
   value=$(cat "$path")
-  if [[ "$value" =~ ^(0|[1-9][0-9]*)$ ]] && printf '%s\n' "$value" | cmp -s - "$path"; then
+  if [[ "$value" =~ ^(0|[1-9][0-9]*)$ ]] && [ "${#value}" -le "${#maximum}" ] && \
+    { [ "${#value}" -lt "${#maximum}" ] || [[ "$value" < "$maximum" || "$value" = "$maximum" ]]; } && \
+    printf '%s\n' "$value" | cmp -s - "$path"; then
     echo "$value"
   else
     echo 0
@@ -200,7 +202,7 @@ for i in "${!LABELS[@]}"; do
       reason="本轮 .code 无效"
     fi
   fi
-  dur=$(read_nonnegative_integer "$LOG_DIR/${label}.dur")
+  dur=$(read_nonnegative_integer "$LOG_DIR/${label}.dur" 86400)
   CODES+=("$code")
   DURS+=("$dur")
   CODE_REASONS+=("$reason")
@@ -320,7 +322,7 @@ write_report() {
     printf '{\n  "groups": [\n'
     for i in "${!LABELS[@]}"; do
       label="${LABELS[$i]}"
-      ms=$(read_nonnegative_integer "$LOG_DIR/${label}.ms")
+      ms=$(read_nonnegative_integer "$LOG_DIR/${label}.ms" 86400000)
       stat=$(stats_of "$LOG_DIR/${label}.log" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
       printf '    {"label": "%s", "code": %s, "ms": %s, "stat": "%s"}%s\n' \
         "$label" "${CODES[$i]}" "$ms" "$stat" \
