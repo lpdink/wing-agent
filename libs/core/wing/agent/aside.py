@@ -67,7 +67,8 @@ class AsideChannel:
         context_manager: "ContextManager",
         sink: "AgentEventSink",
         model: Callable[[], str],
-        provider: Callable[[], "ModelProvider"],
+        provider_name: Callable[[], str],
+        provider: Callable[[str], "ModelProvider"],
         options: Callable[[], "RequestOptions"],
         stream: Callable[[], bool],
         closing: Callable[[], bool],
@@ -80,8 +81,8 @@ class AsideChannel:
             sink: 事件出口（旁路事件一律 `persist=False`，走 best-effort 窗口）。
             model / options: 零参 callable——调用**入口**取一次（快照要用它算分段），
                 之后与会话后续变化无关。
-            provider: 零参 callable，在**发起调用前一刻**求值（晚解析纪律：解析 →
-                首次迭代之间不得有 await，reload 换新才不会被误判成"已关闭"）。
+            provider_name: 在同步入口冻结的 provider 名称，与 model 属于同一快照。
+            provider: 按冻结名称在发送前解析共享池实例，兼容 provider reload。
             stream: 主调用是否流式——I1 要求旁路的 stream 与主调用相同，所以它跟着
                 会话走，而不是机制写死。
             closing: 会话是否正在拆解（拆解后受理的旁路无处可去）。
@@ -90,6 +91,7 @@ class AsideChannel:
         self._cm = context_manager
         self._sink = sink
         self._model = model
+        self._provider_name = provider_name
         self._provider = provider
         self._options = options
         self._stream = stream
@@ -104,9 +106,8 @@ class AsideChannel:
     async def run(self, spec: AsideSpec, request_id: str | None = None) -> AsideResult:
         """发起一次旁路调用并等待结果。
 
-        入口同步取 `options / snapshot / model`（无 await）——快照是冻结的：之后主链
-        怎么变都与本次调用无关。provider 与 stream 在子任务里、**紧贴发起调用**求值
-        （晚解析纪律，见 `_run`）。
+        入口同步冻结选项、请求前缀、模型、provider 名称和 stream。
+        子任务在发起调用前解析冻结名称指向的共享实例。
 
         Raises:
             AsideInterrupted: 子任务被外部取消（interrupt / shutdown）。
@@ -126,9 +127,19 @@ class AsideChannel:
         options = self._options()
         snapshot = self._cm.snapshot(options)
         model = self._model()
+        provider_name = self._provider_name()
+        stream = self._stream()
 
         task = asyncio.create_task(
-            self._run(aside_id, snapshot, spec, options=options, model=model)
+            self._run(
+                aside_id,
+                snapshot,
+                spec,
+                options=options,
+                model=model,
+                provider_name=provider_name,
+                stream=stream,
+            )
         )
         self._tasks[aside_id] = task
         task.add_done_callback(lambda done: self._forget(aside_id, done))
@@ -212,28 +223,30 @@ class AsideChannel:
         *,
         options: "RequestOptions",
         model: str,
+        provider_name: str,
+        stream: bool,
     ) -> AsideResult:
         """旁路本体（独立 task：interrupt / shutdown 取消的是它，不是调用方协程）。
 
         事件面恰好一条终局：模型调用没跑完 → `aside_failed`；跑完了 → `aside_done`
         （即使此刻被取消——答案已经在手里，账本写不完不该让它消失）。
 
-        provider / stream 在**紧贴发起调用**处求值：晚解析纪律（与 `react_loop.py`
+        provider 实例在**紧贴发起调用**处解析：晚解析纪律（与 `react_loop.py`
         的同一条约束）——「解析 → 首次迭代」之间没有 await，reload 换新不会被误判成
         "实例已关闭"。
         """
         token = set_request_context(request_id=aside_id, session_id=self._session_id)
         try:
             self._emit(AsideStartedEvent(purpose=spec.purpose))
-            provider = self._provider()
             try:
+                provider = self._provider(provider_name)
                 result = await AsideRunner().run(
                     snapshot,
                     spec,
                     model=model,
                     provider=provider,
                     options=options,
-                    stream=self._stream(),
+                    stream=stream,
                     on_delta=lambda kind, text: self._emit(
                         AsideDeltaEvent(purpose=spec.purpose, kind=kind, content=text)
                     ),

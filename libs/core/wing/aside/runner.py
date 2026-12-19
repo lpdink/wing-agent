@@ -18,7 +18,6 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from wing.provider.base import StreamAccumulator
 from wing.schema import ContentBlock, LLMUsage, Message
 
 from .spec import (
@@ -81,7 +80,9 @@ class AsideRunner:
         content_blocks: list[ContentBlock] | None = None
         last_usage: LLMUsage | None = None
         stop_reason: str | None = None
-        accumulator = StreamAccumulator() if spec.purpose == PURPOSE_DREAM else None
+        accumulator = (
+            provider.create_accumulator() if spec.purpose == PURPOSE_DREAM else None
+        )
         tool_attempted = False
 
         async for chunk in provider.generate(
@@ -98,7 +99,9 @@ class AsideRunner:
                     on_delta(DELTA_REASONING, chunk.reasoning_content)
                 if chunk.content:
                     on_delta(DELTA_TEXT, chunk.content)
-            if accumulator is not None and (chunk.tool_calls or chunk.tool_call_deltas):
+            if spec.purpose == PURPOSE_DREAM and (
+                chunk.tool_attempted or chunk.tool_calls or chunk.tool_call_deltas
+            ):
                 tool_attempted = True
             if chunk.usage.stop_reason is not None:
                 stop_reason = chunk.usage.stop_reason
@@ -122,12 +125,6 @@ class AsideRunner:
         content = message.content or ""
         tool_calls = message.tool_calls or []
         tools_ignored = tuple(call.name for call in tool_calls)
-        if (
-            accumulator is not None
-            and not tools_ignored
-            and (tool_attempted or provider.unfinished_tool_calls(accumulator))
-        ):
-            raise AsideProtocolError("model attempted an unfinished tool call")
         if not content.strip():
             if tools_ignored:
                 raise AsideEmpty(
@@ -147,6 +144,11 @@ class AsideRunner:
             model=model,
             provider=getattr(provider, "name", ""),
             duration_ms=int((time.monotonic() - started) * 1000),
+            tool_attempted=tool_attempted
+            or (
+                accumulator is not None
+                and provider.unfinished_tool_calls(accumulator) > 0
+            ),
         )
 
 

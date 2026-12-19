@@ -10,12 +10,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import overload
 
+import httpx
 import pytest
 import pytest_asyncio
 
+from wing.agent import dream as dream_module
 from wing.agent.dream import _notes
 from wing.aside import AsideResult
-from wing.config import Config
+from wing.config import Config, get_config
 from wing.context.cache_store import CacheStore
 from wing.db import get_database
 from wing.event import (
@@ -28,7 +30,9 @@ from wing.event import (
 from wing.event_bus import event_bus
 from wing.memory.service import MemoryService
 from wing.memory.types import Document, Hit, Lookup, Search
+from wing.provider.anthropic.provider import AnthropicProvider
 from wing.provider.base import ModelProvider, RequestOptions, StreamAccumulator
+from wing.provider.openai.provider import OpenAICompatProvider
 from wing.runtime import WingRuntime
 from wing.schema import CachePart, LLMResponse, LLMUsage, Message, Tool, ToolUseBlock
 from wing.schema.message import TextBlock
@@ -56,13 +60,13 @@ class FakeKernel:
 
     async def save(self, document: Document) -> None:
         self.attempts.append(document)
+        if document.summary == self.fail_summary:
+            raise RuntimeError("storage error")
         if self.save_gate is not None:
             try:
                 await self.save_gate.wait()
             except asyncio.CancelledError:
                 await self.save_gate.wait()
-        if document.summary == self.fail_summary:
-            raise RuntimeError("storage error")
         assert self.documents.setdefault(document.id, document) == document
 
     @overload
@@ -75,9 +79,9 @@ class FakeKernel:
 
 
 class ScriptProvider(ModelProvider):
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, provider_name: str = "default") -> None:
         super().__init__()
-        self._config = config.get_provider("default")
+        self._config = config.get_provider(provider_name)
         self._config.max_retry_delay = 0
         self.calls: list[list[Message]] = []
         self.dreams: list[list[Message]] = []
@@ -123,9 +127,9 @@ class ScriptProvider(ModelProvider):
         yield LLMResponse(
             content=response,
             content_blocks=[TextBlock(text=response)],
-            usage=LLMUsage(prompt_tokens=100, completion_tokens=10)
+            usage=LLMUsage(prompt_tokens=100, completion_tokens=10, stop_reason="stop")
             if self.record_usage
-            else LLMUsage(),
+            else LLMUsage(stop_reason="stop"),
         )
 
 
@@ -213,8 +217,9 @@ def _frozen_count(messages: list[Message], count: int) -> bool:
 
 
 async def test_incremental_windows_and_frozen_origin(
-    harness: Harness, tmp_path: Path
+    harness: Harness, tmp_path: Path, monkeypatch
 ) -> None:
+    monkeypatch.setattr(dream_module, "_GENERATION_TIMEOUT_SECONDS", 600)
     run = harness
     session = run.manager.create_session(workspace=str(tmp_path))
     await run.chat(session, 5)
@@ -480,15 +485,16 @@ async def test_dream_cache_observation_keeps_the_main_head(harness: Harness) -> 
     [
         ("[]", "length", ()),
         ("[]", "max_tokens", ()),
-        ("[]", None, ("Bash",)),
-        ("```json\n[]\n```", None, ()),
-        ('[{"summary":"x","summary":"y","content":"z"}]', None, ()),
-        ('[{"summary":"x","content":"y","extra":0}]', None, ()),
-        (notes("1", "2", "3", "4"), None, ()),
-        (notes(" "), None, ()),
-        (notes("x" * 241), None, ()),
-        (notes("\x00"), None, ()),
-        (notes("\ud800"), None, ()),
+        ("[]", "stop", ("Bash",)),
+        ("[]", None, ()),
+        ("```json\n[]\n```", "stop", ()),
+        ('[{"summary":"x","summary":"y","content":"z"}]', "stop", ()),
+        ('[{"summary":"x","content":"y","extra":0}]', "stop", ()),
+        (notes("1", "2", "3", "4"), "stop", ()),
+        (notes(" "), "stop", ()),
+        (notes("x" * 241), "stop", ()),
+        (notes("\x00"), "stop", ()),
+        (notes("\ud800"), "stop", ()),
     ],
 )
 async def test_rejects_invalid_outputs(
@@ -499,3 +505,298 @@ async def test_rejects_invalid_outputs(
     )
     with pytest.raises(ValueError):
         _notes(result)
+
+
+async def test_queued_failed_turn_cannot_reuse_an_idle_timestamp(
+    harness: Harness, monkeypatch
+) -> None:
+    monkeypatch.setattr(dream_module, "_GENERATION_TIMEOUT_SECONDS", 600)
+    run = harness
+    session = run.manager.create_session()
+    run.provider.gate = asyncio.Event()
+    await run.chat(session, 6)
+    await run.advance(271)
+    await run.until(lambda: len(run.provider.dreams) == 1)
+    await run.chat(session, 5)
+    entered, finish = asyncio.Event(), asyncio.Event()
+    original = run.provider._generate
+
+    async def generate(messages, *args, **kwargs):
+        if messages[-1].content == "successful turn":
+            entered.set()
+            await finish.wait()
+        elif messages[-1].content == "queued failure":
+            yield LLMResponse(
+                content_blocks=[ToolUseBlock(id="failing", name="Unknown")]
+            )
+            return
+        async for chunk in original(messages, *args, **kwargs):
+            yield chunk
+
+    monkeypatch.setattr(run.provider, "_generate", generate)
+    session.agent.set_max_turns(1)
+    await session.agent.post("successful turn")
+    await run.until(entered.is_set)
+    await session.agent.post("queued failure")
+    finish.set()
+    await run.until(
+        lambda: (
+            session.status == "idle"
+            and any(
+                isinstance(event, TurnResultEvent) and event.is_error
+                for event in run.events
+            )
+        )
+    )
+    run.provider.gate.set()
+    await run.completed(1)
+
+    async def compact(**_kwargs):
+        return 2, 1
+
+    monkeypatch.setattr(session.context_manager, "do_manual_compact", compact)
+    await session.agent.compact()
+    await run.advance(271)
+    assert len(run.provider.dreams) == 1
+    await run.chat(session)
+    await run.advance(271)
+    await run.completed(2)
+
+
+async def test_main_turn_that_absorbs_interrupt_cannot_arm_dream(
+    harness: Harness, monkeypatch
+) -> None:
+    run = harness
+    session = run.manager.create_session()
+    await run.chat(session, 5)
+    started, absorbed = asyncio.Event(), asyncio.Event()
+    original = run.provider._generate
+
+    async def generate(messages, *args, **kwargs):
+        if messages[-1].content == "interrupt this turn":
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                absorbed.set()
+            yield LLMResponse(
+                content_blocks=[TextBlock(text="finished despite cancellation")]
+            )
+            return
+        async for chunk in original(messages, *args, **kwargs):
+            yield chunk
+
+    monkeypatch.setattr(run.provider, "_generate", generate)
+    await session.agent.post("interrupt this turn")
+    await run.until(started.is_set)
+    async with asyncio.TaskGroup() as group:
+        group.create_task(session.agent.interrupt())
+        await run.until(absorbed.is_set)
+        await run.advance(7)
+    await run.advance(271)
+    assert not run.provider.dreams
+    await run.chat(session)
+    await run.advance(271)
+    await run.completed(1)
+
+
+async def test_dream_uses_frozen_provider_name_and_model(
+    harness: Harness, monkeypatch, install_provider
+) -> None:
+    run = harness
+    session = run.manager.create_session()
+    alternate = ScriptProvider(get_config(), "alt")
+    install_provider(alternate)
+    run.provider.replies.append(notes("default provider"))
+    await run.chat(session, 6)
+    original = session.context_manager.snapshot
+
+    def snapshot(*args, **kwargs):
+        result = original(*args, **kwargs)
+        asyncio.get_running_loop().call_soon(
+            session.agent.set_model, "qwen3-max", "alt"
+        )
+        return result
+
+    monkeypatch.setattr(session.context_manager, "snapshot", snapshot)
+    await run.advance(271)
+    await run.completed(1)
+    assert session.agent.provider_name == "alt"
+    assert len(run.provider.dreams) == 1 and not alternate.dreams
+    (record,) = run.kernel.attempts
+    assert record.model_name == "gpt-4" and record.summary == "default provider"
+
+
+async def test_cancelled_partial_save_reports_the_confirmed_failure(
+    harness: Harness,
+) -> None:
+    run = harness
+    session = run.manager.create_session()
+    run.kernel.fail_summary = "fails"
+    run.kernel.save_gate = asyncio.Event()
+    run.provider.replies.append(notes("fails", "in flight", "unattempted"))
+    await run.chat(session, 6)
+    await run.advance(271)
+    await run.until(lambda: len(run.kernel.attempts) == 2)
+    await session.agent.interrupt()
+    run.kernel.save_gate.set()
+    await run.until(
+        lambda: any(
+            isinstance(event, NoticeEvent) and event.level == "warning"
+            for event in run.events
+        )
+    )
+    assert [doc.summary for doc in run.kernel.attempts] == ["fails", "in flight"]
+    warning = next(event for event in run.events if isinstance(event, NoticeEvent))
+    assert warning.message == "记忆整理已保存 1 条，1 条保存失败。1 条未尝试。"
+
+
+async def test_notice_uses_dream_request_id_after_cold_hydration(
+    harness: Harness,
+) -> None:
+    run = harness
+    runtime = WingRuntime()
+    runtime.sm = run.manager
+    session = run.manager.create_session()
+    assert run.manager.release_session(session.session_id)[0]
+    await run.manager.wait_teardowns()
+    run.provider.replies.append("not JSON")
+    await runtime.post("hydrate", session_id=session.session_id, request_id="cold-main")
+    await run.until(
+        lambda: any(isinstance(event, TurnResultEvent) for event in run.events)
+    )
+    live = run.manager.get_session(session.session_id)
+    assert live is not None and live is not session
+    await run.chat(live, 5)
+    await run.advance(271)
+    await run.completed(1)
+    done = next(event for event in run.events if isinstance(event, AsideDoneEvent))
+    warning = next(event for event in run.events if isinstance(event, NoticeEvent))
+    assert warning.request_id == done.request_id and warning.request_id != "cold-main"
+
+
+def _sse(*frames: dict) -> str:
+    return "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
+
+
+def _openai_text(text: str, finish: str | None = None) -> dict:
+    return {"choices": [{"delta": {"content": text}, "finish_reason": finish}]}
+
+
+def _anthropic_text_with_tool(text: str, tool_id: str | None) -> str:
+    tool = {"type": "tool_use", "name": "Ignored", "input": {}}
+    if tool_id is not None:
+        tool["id"] = tool_id
+    return _sse(
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text"}},
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": text},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {"type": "content_block_start", "index": 1, "content_block": tool},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+        {"type": "message_stop"},
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "openai_eof",
+        "openai_length",
+        "openai_stop",
+        "anthropic_no_id",
+        "anthropic_pending",
+    ],
+)
+async def test_real_provider_dream_output_validation(
+    harness: Harness, install_provider, case: str
+) -> None:
+    run = harness
+    session = run.manager.create_session()
+    await run.chat(session, 6)
+    config = get_config().get_provider("default")
+    text = notes("protocol result")
+    if case.startswith("openai"):
+        provider = OpenAICompatProvider(config)
+        stop = {"openai_eof": None, "openai_length": "length", "openai_stop": "stop"}[
+            case
+        ]
+        stream = _sse(_openai_text(text, stop))
+    else:
+        provider = AnthropicProvider(config)
+        stream = _anthropic_text_with_tool(
+            text, None if case == "anthropic_no_id" else "tool-1"
+        )
+    await provider._client.aclose()
+    provider._client = httpx.AsyncClient(
+        base_url=config.base_url,
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, text=stream)),
+    )
+    install_provider(provider)
+    try:
+        await run.advance(271)
+        await run.until(
+            lambda: any(isinstance(event, NoticeEvent) for event in run.events)
+        )
+        warning = next(event for event in run.events if isinstance(event, NoticeEvent))
+        if case == "openai_stop":
+            assert warning.level == "info"
+            assert [document.summary for document in run.kernel.attempts] == [
+                "protocol result"
+            ]
+        else:
+            assert warning.level == "warning"
+            assert not run.kernel.attempts
+    finally:
+        await provider.aclose()
+
+
+class _Keepalives(httpx.AsyncByteStream):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        while True:
+            yield b": keepalive\n\n"
+            await asyncio.sleep(0.002)
+
+
+async def test_keepalive_only_provider_times_out_and_releases_queue(
+    harness: Harness, monkeypatch, install_provider
+) -> None:
+    monkeypatch.setattr(dream_module, "_GENERATION_TIMEOUT_SECONDS", 5)
+    run = harness
+    first, queued = (run.manager.create_session() for _ in range(2))
+    await run.chat(first, 6)
+    await run.advance(1)
+    await run.chat(queued, 6)
+    streams = deque(
+        [
+            httpx.Response(200, stream=_Keepalives()),
+            httpx.Response(
+                200, text=_sse(_openai_text(notes("after timeout"), "stop"))
+            ),
+        ]
+    )
+    config = get_config().get_provider("default")
+    provider = OpenAICompatProvider(config)
+    await provider._client.aclose()
+    provider._client = httpx.AsyncClient(
+        base_url=config.base_url,
+        transport=httpx.MockTransport(lambda _: streams.popleft()),
+    )
+    install_provider(provider)
+    try:
+        await run.advance(269.25)
+        await run.until(lambda: len(streams) == 1)
+        await run.advance(1)
+        assert len(streams) == 1
+        await run.advance(5)
+        await run.until(lambda: bool(run.kernel.documents))
+        (document,) = run.kernel.attempts
+        assert document.session_id == queued.session_id
+        warning = next(event for event in run.events if isinstance(event, NoticeEvent))
+        assert warning.session_id == first.session_id
+        assert warning.message == "记忆整理超时，未保存记录。"
+    finally:
+        await provider.aclose()

@@ -13,6 +13,7 @@ import inspect
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -184,7 +185,8 @@ class WingAgent:
             context_manager=context_manager,
             sink=self._sink,
             model=lambda: self.model,
-            provider=lambda: self.model_provider,
+            provider_name=lambda: self.provider_name,
+            provider=get_provider,
             options=self.request_options,
             stream=lambda: self.stream,
             closing=lambda: self.closing,
@@ -733,9 +735,11 @@ class WingAgent:
         直投不带 id，被清但不计数）——打断过程本身必须可 grep。阶梯中间步骤是 WARNING 级、阶梯耗尽
         另有 ERROR + notice。
         """
+        with self._dream.interrupting() if self._dream is not None else nullcontext():
+            return await self._interrupt()
+
+    async def _interrupt(self) -> list[str]:
         started = time.monotonic()
-        if self._dream is not None:
-            self._dream.invalidate()
         self._cancel_feedback_waiters()
         dropped = [
             b.request_id for b in self._inbox.clear() if b.request_id is not None
@@ -985,6 +989,8 @@ class WingAgent:
     # ── 内部 ──
 
     def _set_working(self, value: bool) -> None:
+        if value and self._dream is not None:
+            self._dream.start_turn()
         previous = self.status
         self._turn_started_at = datetime.now(timezone.utc) if value else None
         self._notify_status(previous)

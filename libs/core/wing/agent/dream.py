@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
@@ -14,6 +16,7 @@ from wing.common.logger import log
 from wing.event import NoticeEvent
 from wing.memory.service import MemoryService, validate_note
 from wing.memory.types import Document, InvalidMemory
+from wing.request_context import reset_request_context, set_request_context
 
 if TYPE_CHECKING:
     from .core import WingAgent
@@ -21,7 +24,8 @@ if TYPE_CHECKING:
 
 _MIN_CALLS = 6
 _MAX_NOTES = 3
-_COMPLETE_STOPS = {None, "stop", "end_turn", "stop_sequence"}
+_GENERATION_TIMEOUT_SECONDS = 120
+_COMPLETE_STOPS = {"stop", "end_turn", "stop_sequence"}
 
 
 @dataclass(frozen=True)
@@ -38,7 +42,11 @@ def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _notes(result: AsideResult) -> list[tuple[str, str]]:
-    if result.tools_ignored or result.stop_reason not in _COMPLETE_STOPS:
+    if (
+        result.tool_attempted
+        or result.tools_ignored
+        or result.stop_reason not in _COMPLETE_STOPS
+    ):
         raise InvalidMemory("Dream output did not finish as plain text.")
     data = json.loads(result.content, object_pairs_hook=_unique_fields)
     if not isinstance(data, list) or len(data) > _MAX_NOTES:
@@ -71,10 +79,17 @@ class Dreaming:
         self._task: asyncio.Task[None] | None = None
         self._active_id: str | None = None
         self._stopped = False
+        self._turn_eligible = False
+        self._interrupts = 0
+
+    def start_turn(self) -> None:
+        self.leave_idle()
+        self._turn_eligible = self._interrupts == 0
 
     def enter_idle(self) -> None:
-        self._idle_since = asyncio.get_running_loop().time()
-        self._schedule()
+        if self._turn_eligible and self._is_idle():
+            self._idle_since = asyncio.get_running_loop().time()
+            self._schedule()
 
     def leave_idle(self) -> None:
         self._idle_since = None
@@ -88,33 +103,49 @@ class Dreaming:
         if self._idle_since is not None:
             self.enter_idle()
 
-    def invalidate(self) -> None:
+    @contextmanager
+    def interrupting(self) -> Generator[None]:
+        self._interrupts += 1
+        self._invalidate()
+        try:
+            yield
+        finally:
+            self._interrupts -= 1
+
+    def _invalidate(self) -> None:
+        self._turn_eligible = False
         self._idle_since = None
         self._active_id = None
         if self._task is not None:
             self._task.cancel()
 
     def reset(self) -> None:
-        self.invalidate()
+        self._invalidate()
         self._main_loop.successful_main_calls = 0
         self._attempted_through = self._reviewed_through = 0
 
     def stop(self) -> asyncio.Task[None] | None:
         self._stopped = True
-        self.invalidate()
+        self._invalidate()
         return self._task
 
-    def _eligible(self) -> bool:
+    def _is_idle(self) -> bool:
         agent = self._agent
         return (
             not self._stopped
-            and self._idle_since is not None
-            and self._main_loop.successful_main_calls - self._attempted_through
-            >= _MIN_CALLS
+            and self._interrupts == 0
             and agent.status == "idle"
             and not agent.has_pending_input
             and not agent.compacting
             and not agent.closing
+        )
+
+    def _eligible(self) -> bool:
+        return (
+            self._idle_since is not None
+            and self._main_loop.successful_main_calls - self._attempted_through
+            >= _MIN_CALLS
+            and self._is_idle()
         )
 
     def _schedule(self) -> None:
@@ -147,18 +178,25 @@ class Dreaming:
             self._attempted_through = through
             request_id = uuid.uuid4().hex
             self._active_id = request_id
-            await self._dream(request_id, through)
+            token = set_request_context(
+                request_id=request_id, session_id=self._agent.session_id
+            )
+            try:
+                await self._dream(request_id, through)
+            finally:
+                reset_request_context(token)
 
     async def _dream(self, request_id: str, through: int) -> None:
         agent = self._agent
         count = through - self._reviewed_through
-        written = 0
-        failed = 0
         try:
             workspace = str(agent.cwd) if agent.cwd is not None else None
             message_uuid = agent.context_manager.last_context_message_uuid()
             ts = datetime.now().isoformat()
-            result = await agent.aside(dream_spec(count), request_id=request_id)
+            async with asyncio.timeout(_GENERATION_TIMEOUT_SECONDS) as deadline:
+                result = await agent.aside(dream_spec(count), request_id=request_id)
+            if deadline.expired():
+                raise TimeoutError
             if self._active_id != request_id:
                 return
             log.info(
@@ -167,9 +205,25 @@ class Dreaming:
                 f"completion={result.usage.completion_tokens}"
             )
             notes = _notes(result)
+        except Exception as error:
+            if self._active_id == request_id:
+                log.warning(
+                    f"Dream failed: session={agent.session_id} "
+                    f"request={request_id} kind={type(error).__name__}"
+                )
+                message = (
+                    "记忆整理超时，未保存记录。"
+                    if isinstance(error, TimeoutError)
+                    else "记忆整理失败，未保存记录。"
+                )
+                self._notice("warning", message)
+            return
+
+        attempted = written = failed = 0
+        try:
             for index, (summary, content) in enumerate(notes):
                 if self._active_id != request_id:
-                    return
+                    break
                 document = Document(
                     id=f"m_{request_id}_{index}",
                     source="dream",
@@ -181,6 +235,7 @@ class Dreaming:
                     summary=summary,
                     content=content,
                 )
+                attempted += 1
                 try:
                     await self._memory.save(document)
                 except Exception as error:
@@ -191,34 +246,26 @@ class Dreaming:
                     )
                 else:
                     written += 1
-        except Exception as error:
-            if self._active_id == request_id:
-                log.warning(
-                    f"Dream failed: session={agent.session_id} "
-                    f"request={request_id} kind={type(error).__name__}"
+        finally:
+            if failed or self._active_id == request_id:
+                log.info(
+                    f"Dream storage: session={agent.session_id} request={request_id} saved={written} failed={failed}"
                 )
-                self._notice(request_id, "warning", "记忆整理失败，未保存记录。")
-            return
-        if self._active_id != request_id:
-            return
-        log.info(
-            f"Dream storage: session={agent.session_id} request={request_id} saved={written} failed={failed}"
-        )
-        if failed:
-            self._notice(
-                request_id,
-                "warning",
-                f"记忆整理已保存 {written} 条，{failed} 条保存失败。",
-            )
-        else:
+            if failed:
+                pending = attempted - written - failed
+                skipped = len(notes) - attempted
+                message = f"记忆整理已保存 {written} 条，{failed} 条保存失败。"
+                if pending:
+                    message += f"{pending} 条提交结果未确认。"
+                if skipped:
+                    message += f"{skipped} 条未尝试。"
+                self._notice("warning", message)
+
+        if self._active_id == request_id and not failed:
             self._reviewed_through = through
             if written:
-                self._notice(request_id, "info", f"记忆整理已保存 {written} 条。")
+                self._notice("info", f"记忆整理已保存 {written} 条。")
 
-    def _notice(
-        self, request_id: str, level: Literal["info", "warning"], message: str
-    ) -> None:
+    def _notice(self, level: Literal["info", "warning"], message: str) -> None:
         with self._agent.sink.best_effort():
-            self._agent.emit(
-                NoticeEvent(level=level, message=message, request_id=request_id)
-            )
+            self._agent.emit(NoticeEvent(level=level, message=message))

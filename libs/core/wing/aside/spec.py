@@ -72,6 +72,8 @@ class AsideResult:
     model: str
     provider: str
     duration_ms: int
+    tool_attempted: bool = False
+    """Includes unusable tool blocks observed by the provider during a Dream."""
 
 
 class AsideError(RuntimeError):

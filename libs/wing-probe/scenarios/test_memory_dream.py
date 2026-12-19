@@ -38,7 +38,7 @@ async def test_dreams_append_with_the_frozen_prefix_and_visible_outcomes(
         *(_answer(f"main {i}") for i in range(7, 13)),
         _answer(json.dumps([_record("basalt verification")])),
         *(_answer(f"main {i}") for i in range(13, 19)),
-        _answer("invalid JSON"),
+        Turn.of(text=json.dumps([_record("forbidden halite")]), truncated=True),
     )
     session = await probe.session(model=MODEL)
     http = probe.driver_required.http
@@ -116,3 +116,7 @@ async def test_dreams_append_with_the_frozen_prefix_and_visible_outcomes(
     )
     await session.watch.expect_none("aside_started", where=DREAM, within=1.2)
     assert len(probe.requests_for(MODEL)) == 21
+    missing = await http.request(
+        "POST", "/api/memory/query", body={"text": "forbidden halite"}
+    )
+    assert missing["items"] == []

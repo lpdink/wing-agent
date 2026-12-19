@@ -786,7 +786,8 @@ def make_channel(
         context_manager=cm,
         sink=AgentEventSink(session_id=cm.id, append_event=cm.append_event),
         model=lambda: "m",
-        provider=lambda: provider,
+        provider_name=lambda: provider.name,
+        provider=lambda _name: provider,
         options=lambda: RequestOptions(cache_probe=CacheProbe()),
         stream=lambda: True,
         closing=lambda: False,
@@ -991,11 +992,11 @@ class TestChannel:
 
 class TestAgentWiring:
     @pytest.mark.asyncio
-    async def test_agent_exposes_aside_surface(self, tmp_path: Path):
+    async def test_agent_exposes_aside_surface(self, tmp_path: Path, install_provider):
         """agent 的公共面：`aside()` + `aside_running`（逐出钉住条件读它）。"""
         from wing.agent import WingAgent
 
-        provider = _StubProvider(_answer("42"))
+        install_provider(_StubProvider(_answer("42")))
         cm = make_cm(tmp_path, session_id="aside-agent")
         cm.add_messages([USER, ASSISTANT])
         agent = WingAgent(
@@ -1005,7 +1006,6 @@ class TestAgentWiring:
             stream=True,
         )
         try:
-            agent._aside._provider = lambda: provider  # noqa: SLF001
             assert agent.aside_running is False
             result = await agent.aside(btw_spec("answer?"), "aside-a")
             assert result.content == "42"
