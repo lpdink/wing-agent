@@ -23,6 +23,11 @@ import json
 import time
 
 import pytest
+from _compact_metrics import (
+    assert_compaction_delta,
+    compaction_metrics,
+    register_compaction_script,
+)
 
 from wing_probe import (
     DriverHttpError,
@@ -35,7 +40,7 @@ from wing_probe import (
     wait_pending,
 )
 from wing_probe import COMPACT_PREFIX
-from wing_probe.metrics_text import MetricsText, parse
+from wing_probe.metrics_text import MetricsText
 
 #: 场景私有 model 名（剧本按 model 名路由，场景之间零共享）。
 FAILURE_MODEL = "probe/context-compact-failure"
@@ -102,41 +107,15 @@ async def _wait_non_stream_requests(
         await asyncio.sleep(0.02)
 
 
-async def _metric(
-    probe: Probe, name: str, *, deadline: float = 20.0, **labels: str
-) -> float:
-    """轮询一个指标值（计数为 0 时该序列可能还没出现在暴露面上）。"""
-    expires = time.monotonic() + deadline
-    while True:
-        text = await _scrape(probe)
-        try:
-            return text.value(name, **labels)
-        except KeyError:
-            if time.monotonic() >= expires:
-                raise AssertionError(
-                    f"metric {name}{labels} never appeared; families: "
-                    f"{sorted(text.families())}"
-                )
+async def _wait_for_failed_compactions(probe: Probe, count: int) -> MetricsText:
+    series = ("wing_compactions_total", (("mode", "auto"), ("outcome", "failed")))
+    async with asyncio.timeout(20):
+        while True:
+            metrics = await compaction_metrics(probe)
+            sample = metrics.samples.get(series)
+            if sample is not None and sample.value >= count:
+                return metrics
             await asyncio.sleep(0.05)
-
-
-async def _scrape(probe: Probe) -> MetricsText:
-    """`GET /metrics` 的独立解析结果（Prometheus text 0.0.4）。"""
-    call, body = await probe.driver_required.http.request_raw("GET", "/metrics")
-    assert call.status == 200, call.render()
-    return parse(body.decode("utf-8"))
-
-
-async def _metric_or_zero(probe: Probe, name: str, **labels: str) -> float:
-    """单次读计数；序列还没出现在暴露面上（KeyError）按 0 算。
-
-    只服务「某个计数**不该**出现」的断言：调用点在收口之后，那之后没有新的写入路径，
-    因此不需要观察窗（不带被测语义的固定延迟一律砍掉）。
-    """
-    try:
-        return (await _scrape(probe)).value(name, **labels)
-    except KeyError:
-        return 0.0
 
 
 def _chain_uuid_sequence(probe: Probe, session: Session) -> list[str]:
@@ -153,89 +132,83 @@ def _chain_uuid_sequence(probe: Probe, session: Session) -> list[str]:
 @pytest.mark.asyncio
 async def test_failed_background_compact_leaves_no_pending_and_retries(
     probe: Probe,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """后台压缩失败 → 无 pending、链零变更、计数 +1；下一轮重新触发并成功换入。
-
-    WHEN 第 3 轮组装跨过 early 阈值、后台压缩拿到的响应没有 ``<summary>`` 标签
-    THEN ① 计数 `mode="auto", outcome="failed"` 为 1；② aux 里没有 pending（失败不
-    落待生效状态）、活跃链逐 uuid 未变；③ 下一轮组装**重新**触发压缩（失败不是
-    终态，任务已收尾），这一次成功 → pending 落盘；④ 再下一轮换入 → 链上出现压缩
-    节点（`assert_compact_transition` 过渡断言照旧成立）。
-
-    剧本的第 3、4 轮都写成"无标签正文"、第 5、6 轮都带标签：主调用与压缩请求并发
-    到达，谁先消费哪一轮由事件循环决定，结论因此与到达顺序无关（这是既有自动压缩
-    场景的同一条纪律）。
-
-    剧本长度必须覆盖后台压缩的**每一次**调用：它的失败被 `_run` 的 `except` 吞成一条
-    WARNING（只有计数留痕），少写一轮不会立刻撞红，只会在网关日志里留一条
-    `LLM API error 500`——probe 的「多一次调用就 5xx」纪律在后台路径上失效，只能靠
-    剧本长度自己兜住。
-    """
-    probe.register(
+    """Background failures warn once, leave the active chain intact and can recover."""
+    register_compaction_script(
+        probe,
+        monkeypatch,
         FAILURE_MODEL,
-        # ① 两轮真实对话：第 3 轮组装时 last usage 900 ≥ early(600) → 触发后台压缩。
-        Turn.of(text="reply one", usage=_usage(300)),
-        Turn.of(text="reply two", usage=_usage(900)),
-        # ② 主调用 / 失败压缩共用：两者都不带 <summary> 标签（压缩那一侧因此提取失败）。
+        [
+            Turn.of(text=f"reply {index}", usage=_usage(tokens))
+            for index, tokens in enumerate((300, 900, 1200, 1500, 1800, 2100), 1)
+        ],
         Turn.of(text=BROKEN_SUMMARY_TEXT, usage=_usage(1200)),
         Turn.of(text=BROKEN_SUMMARY_TEXT, usage=_usage(1500)),
-        # ③ 主调用 / 重试压缩共用：两者都带标签，重试成功。
         Turn.of(text=SUMMARY_TURN_TEXT, usage=_usage(1800)),
-        Turn.of(text=SUMMARY_TURN_TEXT, usage=_usage(1800)),
-        # ④ 换入之后的一轮。
-        Turn.of(text="reply five", usage=_usage(2100)),
     )
     session = await probe.session(model=FAILURE_MODEL)
 
-    first = await session.chat("alpha")
-    assert first.data["subtype"] == "success", first.data
-    second = await session.chat("beta")
-    assert second.data["subtype"] == "success", second.data
+    for message in ("alpha", "beta"):
+        assert (await session.chat(message)).data["subtype"] == "success"
 
-    third = await session.chat("gamma")
-    assert third.data["subtype"] == "success", third.data
-    before_trigger = probe.history(session)
-    before_uuids = _chain_uuid_sequence(probe, session)
+    notice = {"level": "warning", "message": "后台上下文压缩失败，当前上下文已保留。"}
+    metrics_before = await compaction_metrics(probe)
+    for count, message in enumerate(("gamma", "delta"), 1):
+        original_uuids = _chain_uuid_sequence(probe, session)
+        assert (await session.chat(message)).data["subtype"] == "success"
+        metrics_failed = await _wait_for_failed_compactions(probe, count)
+        assert_compaction_delta(
+            metrics_before,
+            metrics_failed,
+            mode="auto",
+            started=1,
+            generation="missing_tags",
+            output_format="missing_tags",
+            disposition="failed",
+        )
+        after_failure = probe.history(session)
+        assert after_failure.aux("pending_compact") is None
+        assert (
+            _chain_uuid_sequence(probe, session)[: len(original_uuids)]
+            == original_uuids
+        )
+        after_failure.assert_chain_invariants()
+        metrics_before = metrics_failed
 
-    # ① 失败被计数（这是失败路径唯一的对外痕迹）。
-    await _wait_non_stream_requests(probe, FAILURE_MODEL, count=1)
-    failed = await _metric(
-        probe, "wing_compactions_total", mode="auto", outcome="failed"
-    )
-    assert failed == 1, failed
-
-    # ② 失败不落待生效状态：aux 无 pending，活跃链零变更。
-    assert probe.history(session).aux("pending_compact") is None
-    assert _chain_uuid_sequence(probe, session) == before_uuids
-    after_failure = probe.history(session)
-    assert len(after_failure.messages()) == len(before_trigger.messages())
-    after_failure.assert_chain_invariants()
-
-    # ③ 下一轮重新触发：这一次成功 → pending 落盘。
-    fourth = await session.chat("delta")
-    assert fourth.data["subtype"] == "success", fourth.data
+    assert (await session.chat("epsilon")).data["subtype"] == "success"
     pending = await wait_pending(probe, session)
     assert pending["compact_content"].startswith(COMPACT_PREFIX), pending
-    await _wait_non_stream_requests(probe, FAILURE_MODEL, count=2)
+    assert len(_compact_requests(probe, FAILURE_MODEL)) == 3
+    metrics_pending = await compaction_metrics(probe)
+    assert_compaction_delta(
+        metrics_failed,
+        metrics_pending,
+        mode="auto",
+        started=1,
+        generation="generated",
+        output_format="valid",
+    )
 
-    # ④ 换入：红线过渡断言（压缩节点取代被摘要区间、tail 重链接、aux 清空）。
     before_apply = probe.history(session)
-    fifth = await session.chat("epsilon")
-    assert fifth.data["subtype"] == "success", fifth.data
+    assert (await session.chat("zeta")).data["subtype"] == "success"
     after_apply = probe.history(session)
     material = assert_compact_transition(before_apply, after_apply, allow_trailing=True)
     assert material["compressed_messages"] >= 1, material
-    assert probe.history(session).aux("pending_compact") is None
+    assert after_apply.aux("pending_compact") is None
     after_apply.assert_chain_invariants()
     after_apply.assert_tool_pairing()
 
     context = _streamed(probe, FAILURE_MODEL)[-1].context()
     assert context.messages[0].content == pending["compact_content"], context.describe()
     assert context.messages[0].role == "user", context.describe()
-    applied = await _metric(
-        probe, "wing_compactions_total", mode="auto", outcome="applied"
+    assert_compaction_delta(
+        metrics_pending,
+        await compaction_metrics(probe),
+        mode="auto",
+        disposition="applied",
     )
-    assert applied == 1, applied
+    assert len(session.watch.events("notice", where=notice)) == 1
     session.watch.assert_never("error")
 
 
@@ -248,27 +221,27 @@ async def test_failed_background_compact_leaves_no_pending_and_retries(
 @pytest.mark.asyncio
 async def test_manual_compact_discards_a_running_background_compact(
     probe: Probe,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """手动压缩抢占在飞的后台压缩：后台 task 被取消、结果永不换入。
 
-    WHEN 第 3 轮触发的后台压缩还挂在 Provider 上（首帧延迟 1s）时下发手动压缩
+    WHEN 第 3 轮触发的后台压缩还挂在 Provider 上（首帧延迟）时下发手动压缩
     THEN ① 尚未产出摘要的后台任务被取消；② 手动压缩自己成功
     （`mode="manual", outcome="applied"`），链上出现它写入的压缩节点；③ 之后再跑
     一轮：后台压缩的摘要**没有**换入（aux 始终为空），请求前缀就是手动压缩的节点。
     """
-    slow_summary = Turn.of(text=SUMMARY_TURN_TEXT, usage=_usage(1500), first_delay=1.0)
-    probe.register(
+    register_compaction_script(
+        probe,
+        monkeypatch,
         PREEMPT_MODEL,
-        Turn.of(text="reply one", usage=_usage(300)),
-        Turn.of(text="reply two", usage=_usage(900)),
-        # ③ 主调用（与后台压缩并发）：正文无害。
-        Turn.of(text="reply three", usage=_usage(1200)),
-        # ④ 后台压缩：慢响应（压缩在飞窗口 = 1s）。
-        slow_summary,
-        # ⑤ 手动压缩的响应（快）。
+        [
+            Turn.of(text="reply one", usage=_usage(300)),
+            Turn.of(text="reply two", usage=_usage(900)),
+            Turn.of(text="reply three", usage=_usage(1200)),
+            Turn.of(text="reply after manual", usage=_usage(1500)),
+        ],
+        Turn.of(text=SUMMARY_TURN_TEXT, usage=_usage(1500), first_delay=10.0),
         Turn.of(text=SUMMARY_TURN_TEXT, usage=_usage(1200)),
-        # ⑥ 抢占之后的一轮。
-        Turn.of(text="reply after manual", usage=_usage(1500)),
     )
     session = await probe.session(model=PREEMPT_MODEL)
 
@@ -276,6 +249,7 @@ async def test_manual_compact_discards_a_running_background_compact(
     assert first.data["subtype"] == "success", first.data
     second = await session.chat("beta")
     assert second.data["subtype"] == "success", second.data
+    metrics_before = await compaction_metrics(probe)
     third = await session.chat("gamma")
     assert third.data["subtype"] == "success", third.data
 
@@ -289,19 +263,24 @@ async def test_manual_compact_discards_a_running_background_compact(
     assert receipt["original_tokens"] > 0, receipt
     assert receipt["compressed_tokens"] > 0, receipt
 
-    # ① 手动压缩记 applied；后台那一轮不该留下任何压缩计数（它被取消了）。被取消的
-    #    task 收口后不会再补记，所以单次读即可——这里不需要观察窗。
-    manual_applied = await _metric(
-        probe, "wing_compactions_total", mode="manual", outcome="applied"
+    metrics_after = await compaction_metrics(probe)
+    assert_compaction_delta(
+        metrics_before,
+        metrics_after,
+        mode="manual",
+        started=1,
+        generation="generated",
+        output_format="valid",
+        disposition="applied",
     )
-    assert manual_applied == 1, manual_applied
-    for outcome in ("applied", "discarded", "failed"):
-        assert (
-            await _metric_or_zero(
-                probe, "wing_compactions_total", mode="auto", outcome=outcome
-            )
-            == 0
-        ), f"取消一条在飞 task 不该产生 auto/{outcome} 计数"
+    assert_compaction_delta(
+        metrics_before,
+        metrics_after,
+        mode="auto",
+        started=1,
+        generation="cancelled",
+        disposition="cancelled",
+    )
 
     after_manual = probe.history(session)
     material = assert_compact_transition(before_manual, after_manual)
@@ -365,6 +344,7 @@ async def test_tool_switch_during_manual_compact_aborts_the_compaction(
 
     before = probe.history(session)
     http = probe.driver_required.http
+    metrics_before = await compaction_metrics(probe)
     compact_call = asyncio.create_task(
         http.request(
             "POST", "/api/session/compact", body={"session_id": session.session_id}
@@ -389,6 +369,15 @@ async def test_tool_switch_during_manual_compact_aborts_the_compaction(
         failure.value.call.response, ensure_ascii=False
     ), failure.value.call.render()
 
+    assert_compaction_delta(
+        metrics_before,
+        await compaction_metrics(probe),
+        mode="manual",
+        started=1,
+        generation="generated",
+        output_format="valid",
+        disposition="discarded",
+    )
     after = probe.history(session)
     # 链上只多了一条 System Reminder（工具变更），没有压缩节点。
     new_records = [

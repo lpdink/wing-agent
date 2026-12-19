@@ -35,7 +35,9 @@ from wing.telemetry.usage import record_provider_tokens
 from .cache_ledger import CacheLedger
 from .compaction import (
     SYSTEM_REMINDER_PREFIX,
+    CompactOutputFormat,
     CompactionAborted,
+    CompactionGenerationError,
     Compactor,
     LLMMessagesResult,
     PendingCompact,
@@ -62,16 +64,26 @@ if TYPE_CHECKING:
 _compactions = registry.counter(
     "wing_compactions_total", "Compaction outcomes", ("mode", "outcome")
 )
+_compaction_started = registry.counter(
+    "wing_compaction_started_total", "Compaction generations started", ("mode",)
+)
+_compaction_generation = registry.counter(
+    "wing_compaction_generation_total",
+    "Compaction generation outcomes",
+    ("mode", "outcome"),
+)
+_compaction_output = registry.counter(
+    "wing_compaction_output_total", "Compaction response formats", ("mode", "format")
+)
+for _mode in ("manual", "auto"):
+    for _format in CompactOutputFormat:
+        _compaction_output.inc(0, mode=_mode, format=_format)
 _compaction_duration = registry.histogram(
     "wing_compaction_duration_seconds", "Time spent in compaction calls", ("mode",)
 )
 _compaction_tokens = registry.counter(
     "wing_compaction_tokens_total", "Tokens used by compaction calls", ("mode", "kind")
 )
-
-
-def record_manual_compaction_failure() -> None:
-    _compactions.inc(mode="manual", outcome="failed")
 
 
 def _record_compaction_tokens(mode: str, usage: LLMUsage) -> None:
@@ -110,6 +122,7 @@ class ContextManager:
         self._session_id = session_id
         self._messages = messages
         self.on_history_refresh: Callable[[], None] | None = None
+        self.on_background_compaction_failure: Callable[[], None] | None = None
         self._workspace = resolve_resource_workspace(workspace)
 
         self._skills_patterns = skills_patterns or []
@@ -124,6 +137,7 @@ class ContextManager:
         self._pending_compact_task: asyncio.Task[None] | None = None
         self._pending_compact_result: PendingCompact | None = None
         self._pending_compact_result = self._load_pending_compact()
+        self._reported_background_compaction_failure = False
         # 已就「悬空的 usage 边界」告警过的 uuid（同一个边界只报一次日志）。
         self._usage_trust_warned: str | None = None
 
@@ -610,9 +624,19 @@ class ContextManager:
         compactor = self.compactor
         if compactor is None:
             raise RuntimeError("compactor not configured")
+        outcome = "internal_error"
+
+        def provider_failed() -> None:
+            nonlocal outcome
+            outcome = "provider_error"
+
+        def record_output(output_format: CompactOutputFormat) -> None:
+            _compaction_output.inc(mode=mode, format=output_format)
+
+        _compaction_started.inc(mode=mode)
         started = perf_counter()
         try:
-            return await compactor.do_compact(
+            response = await compactor.do_compact(
                 full_context,
                 model,
                 model_provider,
@@ -620,8 +644,20 @@ class ContextManager:
                 instruction=instruction,
                 options=options,
                 on_usage=partial(_record_compaction_tokens, mode),
+                on_output=record_output,
+                on_provider_error=provider_failed,
             )
+        except CompactionGenerationError as e:
+            outcome = e.outcome
+            raise
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        else:
+            outcome = "generated"
+            return response
         finally:
+            _compaction_generation.inc(mode=mode, outcome=outcome)
             _compaction_duration.observe(perf_counter() - started, mode=mode)
 
     def _start_background_compact(
@@ -661,15 +697,20 @@ class ContextManager:
                     model=model,
                     provider=getattr(model_provider, "name", ""),
                 )
+                if self._pending_compact_task is not asyncio.current_task():
+                    _compactions.inc(mode="auto", outcome="discarded")
+                    return
                 result = PendingCompact(
                     compact_content=response.content or "",
                     start_uuid=start_uuid,
                     end_uuid=end_uuid,
                     usage=response.usage,
                 )
-                self._pending_compact_result = result
                 self._persist_pending_compact(result)
-                log.info(f"Background compact done: {start_uuid[:8]}..{end_uuid[:8]}")
+                self._pending_compact_result = result
+            except asyncio.CancelledError:
+                _compactions.inc(mode="auto", outcome="cancelled")
+                raise
             except Exception as e:
                 _compactions.inc(mode="auto", outcome="failed")
                 # 异常类型 + traceback：`str(KeyError)` 只有一个键名，定位不到行。
@@ -677,6 +718,13 @@ class ContextManager:
                     f"Background compact failed: {type(e).__name__}: {e}",
                     exc_info=True,
                 )
+                if not self._reported_background_compaction_failure:
+                    self._reported_background_compaction_failure = True
+                    if self.on_background_compaction_failure is not None:
+                        self.on_background_compaction_failure()
+            else:
+                self._reported_background_compaction_failure = False
+                log.info(f"Background compact done: {start_uuid[:8]}..{end_uuid[:8]}")
 
         self._pending_compact_task = asyncio.create_task(_run())
 
@@ -721,14 +769,32 @@ class ContextManager:
         if pc is None:
             raise RuntimeError("apply called without pending compact result")
 
+        try:
+            self._write_pending_compact(pc, msgs, end_idx, next_message)
+        except Exception:
+            # A failed append leaves no node in memory. Keep the candidate for the next attempt.
+            if self._messages.find(pc.node_uuid) is not None:
+                _compactions.inc(mode="auto", outcome="failed")
+                self._clear_pending_compact()
+            raise
+        _compactions.inc(mode="auto", outcome="applied")
+        self._clear_pending_compact()
+
+    def _write_pending_compact(
+        self,
+        pc: PendingCompact,
+        msgs: list[Message],
+        end_idx: int,
+        next_message: Message | None,
+    ) -> None:
         compact_node = Message(
             role="user",
             sender="compaction",
             content=pc.compact_content,
             parent_uuid=None,
             unzip_last_uuid=pc.end_uuid,
+            uuid=pc.node_uuid,
         )
-        compact_node.uuid = str(uuid.uuid4())
 
         tail = msgs[end_idx + 1 :]
         relink_tail: list[Message] = []
@@ -766,21 +832,20 @@ class ContextManager:
 
         self._messages.extend_detached([compact_node, *relink_tail])
         self._messages.set_tip(prev_uuid)
-        _compactions.inc(mode="auto", outcome="applied")
 
+    def _clear_pending_compact(self) -> bool:
         self._pending_compact_task = None
         self._pending_compact_result = None
-        self._delete_pending_compact()
+        return self._delete_pending_compact()
 
     def _discard_pending_compact(self) -> None:
         """丢弃过期的 pending 状态，或为手动压缩清理旧的预计算。"""
         if self._pending_compact_task and not self._pending_compact_task.done():
             self._pending_compact_task.cancel()
-        self._pending_compact_task = None
-        if self._pending_compact_result is not None:
+        had_pending = self._pending_compact_result is not None
+        cleared = self._clear_pending_compact()
+        if had_pending and cleared:
             _compactions.inc(mode="auto", outcome="discarded")
-        self._pending_compact_result = None
-        self._delete_pending_compact()
 
     async def do_manual_compact(
         self,
@@ -811,52 +876,66 @@ class ContextManager:
         if not self.compactor:
             raise RuntimeError("compactor not configured")
 
+        # An explicit manual request can generate from the system prompt alone.
         self._discard_pending_compact()
         msgs = self.get_context_window()
         full_context = [self.system_prompt] + msgs
 
         compact_options = self.compact_options(options)
-        compacted = await self._run_compaction(
-            "manual",
-            full_context,
-            model,
-            model_provider,
-            list(self._declared_tools),
-            compact_options,
-            instruction=instruction,
-        )
-        await self._record_compact_call(
-            compact_options,
-            compacted.usage,
-            model=model,
-            provider=getattr(model_provider, "name", ""),
-        )
+        try:
+            compacted = await self._run_compaction(
+                "manual",
+                full_context,
+                model,
+                model_provider,
+                list(self._declared_tools),
+                compact_options,
+                instruction=instruction,
+            )
+            await self._record_compact_call(
+                compact_options,
+                compacted.usage,
+                model=model,
+                provider=getattr(model_provider, "name", ""),
+            )
 
-        # 快照 ⇄ 现在的窗口必须一致：压缩期间任何改链动作（rewind / 未来的新入口）
-        # 都会被下面这个 `set_tip` 静默覆盖。不一致就整次放弃——绝不落半份摘要。
-        if [m.uuid for m in self.get_context_window()] != [m.uuid for m in msgs]:
-            raise CompactionAborted("session chain changed during compaction; retry")
+            # 快照 ⇄ 现在的窗口必须一致：压缩期间任何改链动作（rewind / 未来的新入口）
+            # 都会被下面这个 `set_tip` 静默覆盖。不一致就整次放弃——绝不落半份摘要。
+            if [m.uuid for m in self.get_context_window()] != [m.uuid for m in msgs]:
+                raise CompactionAborted(
+                    "session chain changed during compaction; retry"
+                )
 
-        last_compressed_uuid = msgs[-1].uuid if msgs else None
-        compact_node = Message(
-            role="user",
-            sender="compaction",
-            content=compacted.content or "",
-            parent_uuid=None,
-            unzip_last_uuid=last_compressed_uuid,
-        )
-        compact_node.uuid = uuid.uuid4().hex
-        # 与自动压缩 apply / rewind 同一条规则：窗口重置到哪个节点，边界就写在哪个
-        # 节点上（读侧因此不必为每条写入路径特判）。
-        compact_node.usage_boundary_uuid = compact_node.uuid
+            last_compressed_uuid = msgs[-1].uuid if msgs else None
+            compact_node = Message(
+                role="user",
+                sender="compaction",
+                content=compacted.content or "",
+                parent_uuid=None,
+                unzip_last_uuid=last_compressed_uuid,
+            )
+            compact_node.uuid = uuid.uuid4().hex
+            # 与自动压缩 apply / rewind 同一条规则：窗口重置到哪个节点，边界就写在哪个
+            # 节点上（读侧因此不必为每条写入路径特判）。
+            compact_node.usage_boundary_uuid = compact_node.uuid
 
-        self._messages.append_detached(compact_node)
-        self._messages.set_tip(compact_node.uuid)
+            self._messages.append_detached(compact_node)
+            self._messages.set_tip(compact_node.uuid)
+        except CompactionAborted:
+            _compactions.inc(mode="manual", outcome="discarded")
+            raise
+        except asyncio.CancelledError:
+            _compactions.inc(mode="manual", outcome="cancelled")
+            raise
+        except Exception:
+            _compactions.inc(mode="manual", outcome="failed")
+            raise
+        else:
+            _compactions.inc(mode="manual", outcome="applied")
 
         # Compact 打破 prefix cache——同步声明集（await 后求值）
         self._sync_declared_tools(current_tools())
 
-        _compactions.inc(mode="manual", outcome="applied")
         return compacted.usage.prompt_tokens, compacted.usage.completion_tokens
 
     # ── Pending compact 持久化 ────────────────────
@@ -891,7 +970,7 @@ class ContextManager:
             usage = None
             if data.get("usage"):
                 usage = LLMUsage(**data["usage"])
-            return PendingCompact(
+            pending = PendingCompact(
                 compact_content=data["compact_content"],
                 start_uuid=data["start_uuid"],
                 end_uuid=data["end_uuid"],
@@ -902,10 +981,19 @@ class ContextManager:
             log.warning(f"Failed to load pending compact, deleting: {e}")
             self._delete_pending_compact()
             return None
+        # The append is durable before aux cleanup. A matching node already owns the result.
+        if self._messages.find(pending.node_uuid) is not None:
+            self._delete_pending_compact()
+            return None
+        return pending
 
-    def _delete_pending_compact(self) -> None:
-        """删除 pending compact aux 数据。"""
+    def _delete_pending_compact(self) -> bool:
+        """Report whether cleanup removed the recoverable candidate."""
         self._messages.delete_aux(self._PENDING_COMPACT_AUX_KEY)
+        if self._messages.read_aux(self._PENDING_COMPACT_AUX_KEY) is None:
+            return True
+        log.warning("Pending compaction aux remains after cleanup")
+        return False
 
     def add_message(self, message: Message) -> None:
         self._messages.append(message)

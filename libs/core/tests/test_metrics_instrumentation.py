@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -23,7 +24,8 @@ from _support import (
     wait_until_async,
 )
 from wing.background import BackgroundScheduler, PeriodicJob
-from wing.context import CompactionAborted, Compactor
+from wing.chain import TrackedList
+from wing.context import CompactionAborted, Compactor, ContextManager, PendingCompact
 from wing.db import Database
 from wing.event import EventTarget, NoticeEvent, TurnResultEvent, WingEvent
 from wing.event_bus import event_bus
@@ -31,9 +33,17 @@ from wing.gateway.frames import Frame
 from wing.gateway.remote_tools import RemoteToolManager
 from wing.provider.base import ModelProvider
 from wing.request_context import session_context
-from wing.schema import LLMResponse, LLMUsage, Message, TextBlock, ToolError
+from wing.schema import (
+    LLMResponse,
+    LLMUsage,
+    Message,
+    TextBlock,
+    ToolCallDelta,
+    ToolError,
+)
 from wing.session import SessionManager
 from wing.store import FileSessionStore, HistoryWriteUncertain, SessionMetadata
+from wing.store.file import FileMessageLog
 from wing.telemetry.registry import Registry, registry
 from wing.wake import WakeCycleError, WakeService
 from wing.wake.ports import WakePorts
@@ -282,17 +292,17 @@ async def test_compaction_survives_usage_callback_failure(tmp_path: Path, monkey
 
 
 @pytest.mark.parametrize(
-    ("error", "status", "failures"),
+    ("error", "status"),
     [
-        (TimeoutError(), 504, 1),
-        (Exception("failed"), 500, 1),
-        (LookupError(), 404, 0),
-        (RuntimeError("can't extract summary"), 400, 0),
-        (CompactionAborted("chain changed"), 409, 0),
+        (TimeoutError(), 504),
+        (Exception("failed"), 500),
+        (LookupError(), 404),
+        (RuntimeError("can't extract summary"), 400),
+        (CompactionAborted("chain changed"), 409),
     ],
 )
 def test_manual_compaction_http_failure_mapping(
-    tmp_path: Path, monkeypatch, error, status, failures
+    tmp_path: Path, monkeypatch, error, status
 ):
     with gateway_server(tmp_path, monkeypatch) as server:
         monkeypatch.setattr(
@@ -305,8 +315,486 @@ def test_manual_compaction_http_failure_mapping(
         assert response.status_code == status
         assert (
             _delta(before, 'wing_compactions_total{mode="manual",outcome="failed"}')
-            == failures
+            == 0
         )
+
+
+@pytest.mark.asyncio
+async def test_manual_compaction_http_timeout_settles_actual_cancellation(
+    tmp_path, monkeypatch
+):
+    provider_started = asyncio.Event()
+
+    async def limited_wait(awaitable, *, timeout):
+        assert timeout == 1200.0
+        task = asyncio.create_task(awaitable)
+        try:
+            await asyncio.wait_for(provider_started.wait(), timeout=3)
+        except BaseException:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            raise
+        return await asyncio.wait_for(task, timeout=0)
+
+    monkeypatch.setattr(
+        "wing.gateway.routes.session.asyncio",
+        SimpleNamespace(wait_for=limited_wait, TimeoutError=asyncio.TimeoutError),
+    )
+
+    async def hold_response(request):
+        provider_started.set()
+        await asyncio.Future()
+
+    provider = openai_provider("compaction")
+    await provider._client.aclose()
+    async with httpx.AsyncClient(
+        base_url="https://api.example.com", transport=httpx.MockTransport(hold_response)
+    ) as provider_client:
+        provider._client = provider_client
+        with gateway_server(tmp_path, monkeypatch) as server:
+            session = server.runtime.create_session()
+            monkeypatch.setattr(
+                type(session.agent), "model_provider", property(lambda _: provider)
+            )
+            cm = session.context_manager
+            cm.add_message(Message(role="user", content="hello"))
+            chain_before = [message.uuid for message in cm.get_context_window()]
+            before = _samples()
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://testserver",
+                    transport=httpx.ASGITransport(app=server._app),
+                ) as client:
+                    response = await client.post(
+                        "/api/session/compact", json={"session_id": session.session_id}
+                    )
+                assert provider_started.is_set()
+                assert response.status_code == 504
+                assert [
+                    message.uuid for message in cm.get_context_window()
+                ] == chain_before
+                assert not session.agent.compacting
+            finally:
+                server.runtime.sm.release_session(session.session_id)
+                await server.runtime.sm.wait_teardowns()
+
+    assert (
+        _delta(
+            before,
+            'wing_http_requests_total{method="POST",route="/api/session/compact",status="504"}',
+        )
+        == 1
+    )
+    assert _delta(before, 'wing_compaction_started_total{mode="manual"}') == 1
+    assert (
+        _delta(
+            before,
+            'wing_compaction_generation_total{mode="manual",outcome="cancelled"}',
+        )
+        == 1
+    )
+    assert (
+        _delta(before, 'wing_compactions_total{mode="manual",outcome="cancelled"}') == 1
+    )
+    assert _delta(before, 'wing_compactions_total{mode="manual",outcome="failed"}') == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response", "outcome", "output_format", "throws"),
+    [
+        (None, "no_response", None, True),
+        (
+            LLMResponse(reasoning_content="<summary>hidden</summary>"),
+            "missing_tags",
+            "missing_tags",
+            True,
+        ),
+        (
+            LLMResponse(
+                content="<summary><read-files></read-files></summary>",
+                tool_attempted=True,
+            ),
+            "generated",
+            "empty_summary",
+            False,
+        ),
+        (
+            LLMResponse(content="<summary>visible<summary>nested</summary></summary>"),
+            "generated",
+            "noncanonical",
+            False,
+        ),
+        (
+            LLMResponse(
+                content="<summary>visible</summary>",
+                tool_call_deltas=[ToolCallDelta(id="call", name="Read")],
+            ),
+            "generated",
+            "tool_attempted",
+            False,
+        ),
+        (
+            LLMResponse(
+                content="<summary>visible<last-user-message>copy</last-user-message></summary>"
+            ),
+            "generated",
+            "noncanonical",
+            False,
+        ),
+        (
+            LLMResponse(
+                content="<summary>visible</summary>", reasoning_content="hidden"
+            ),
+            "generated",
+            "valid",
+            False,
+        ),
+    ],
+)
+async def test_compaction_classifies_output_once(
+    tmp_path, response, outcome, output_format, throws
+):
+    cm = make_cm(tmp_path, compactor=Compactor(200, 50))
+    cm.add_message(Message(role="user", content="hello"))
+    provider = MagicMock(spec=ModelProvider)
+
+    async def generate(*args, **kwargs):
+        if response is not None:
+            yield response
+
+    provider.generate = generate
+    before = _samples()
+    if throws:
+        with pytest.raises(RuntimeError, match="can't extract summary"):
+            await cm.do_manual_compact("m", provider, list)
+    else:
+        await cm.do_manual_compact("m", provider, list)
+    assert _delta(before, 'wing_compaction_started_total{mode="manual"}') == 1
+    for label in (
+        "generated",
+        "no_response",
+        "missing_tags",
+        "provider_error",
+        "cancelled",
+        "internal_error",
+    ):
+        assert _delta(
+            before,
+            f'wing_compaction_generation_total{{mode="manual",outcome="{label}"}}',
+        ) == (label == outcome)
+    for label in (
+        "valid",
+        "noncanonical",
+        "empty_summary",
+        "tool_attempted",
+        "missing_tags",
+    ):
+        assert _delta(
+            before, f'wing_compaction_output_total{{mode="manual",format="{label}"}}'
+        ) == (label == output_format)
+    assert _delta(
+        before, 'wing_compactions_total{mode="manual",outcome="applied"}'
+    ) == (not throws)
+    assert (
+        _delta(before, 'wing_compactions_total{mode="manual",outcome="failed"}')
+        == throws
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["cleanup", "render", "sync_tools"])
+async def test_compaction_separates_response_and_chain_outcomes(
+    tmp_path, monkeypatch, failure
+):
+    cm = make_cm(tmp_path, compactor=Compactor(200, 50))
+    cm.add_message(Message(role="user", content="hello"))
+    provider = MagicMock(spec=ModelProvider)
+    error = RuntimeError("injected error")
+
+    async def generate(*args, **kwargs):
+        yield LLMResponse(
+            content="<summary>visible</summary>", usage=LLMUsage(prompt_tokens=5)
+        )
+        if failure == "cleanup":
+            raise error
+
+    provider.generate = generate
+    if failure == "render":
+        monkeypatch.setattr(
+            "wing.context.compaction.build_compact_node", MagicMock(side_effect=error)
+        )
+    if failure == "sync_tools":
+        monkeypatch.setattr(cm, "_sync_declared_tools", MagicMock(side_effect=error))
+
+    before = _samples()
+    with pytest.raises(RuntimeError) as caught:
+        await cm.do_manual_compact("m", provider, list)
+    assert caught.value is error
+    generation, disposition = {
+        "cleanup": ("provider_error", "failed"),
+        "render": ("internal_error", "failed"),
+        "sync_tools": ("generated", "applied"),
+    }[failure]
+    assert (
+        _delta(before, 'wing_compaction_output_total{mode="manual",format="valid"}')
+        == 1
+    )
+    assert (
+        _delta(before, 'wing_compaction_tokens_total{mode="manual",kind="prompt"}') == 5
+    )
+    assert (
+        _delta(
+            before,
+            f'wing_compaction_generation_total{{mode="manual",outcome="{generation}"}}',
+        )
+        == 1
+    )
+    for label in ("applied", "failed"):
+        assert _delta(
+            before, f'wing_compactions_total{{mode="manual",outcome="{label}"}}'
+        ) == (label == disposition)
+    assert (cm.get_context_window()[0].sender == "compaction") == (
+        disposition == "applied"
+    )
+
+
+def _pending_compaction_on_disk(tmp_path):
+    cm = make_cm(tmp_path, compactor=Compactor(200, 50))
+    cm.add_message(Message(role="user", content="x" * 4000))
+    message_uuid = cm.get_context_window()[0].uuid
+    assert message_uuid is not None
+    pending = PendingCompact("[Compact] summary", message_uuid, message_uuid)
+    cm._pending_compact_result = pending
+    cm._persist_pending_compact(pending)
+    return cm, pending
+
+
+def test_retryable_compaction_write_failure_preserves_pending(tmp_path, monkeypatch):
+    cm, pending = _pending_compaction_on_disk(tmp_path)
+    log = cm._messages._log
+    assert isinstance(log, FileMessageLog)
+    before = _samples()
+    original_window = cm.get_context_window()
+    error = OSError("injected append error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(log, "append", MagicMock(side_effect=error))
+        with pytest.raises(OSError) as caught:
+            cm.append_with_pending_compact(Message(role="user", content="next"), list)
+        assert caught.value is error
+    assert cm.get_context_window() == original_window
+    assert cm._pending_compact_result == cm._load_pending_compact() == pending
+    assert _delta(before, 'wing_compactions_total{mode="auto",outcome="failed"}') == 0
+
+    assert cm.append_with_pending_compact(Message(role="user", content="next"), list)
+    assert cm._pending_compact_result is None
+    assert cm._load_pending_compact() is None
+    assert cm.get_context_window()[0].uuid == pending.node_uuid
+    assert _delta(before, 'wing_compaction_started_total{mode="auto"}') == 0
+    assert _delta(before, 'wing_compaction_duration_seconds_count{mode="auto"}') == 0
+    assert (
+        _delta(before, 'wing_compaction_tokens_total{mode="auto",kind="prompt"}') == 0
+    )
+    assert _delta(before, 'wing_compactions_total{mode="auto",outcome="failed"}') == 0
+    assert _delta(before, 'wing_compactions_total{mode="auto",outcome="applied"}') == 1
+
+
+def test_set_tip_failure_has_one_final_disposition(tmp_path, monkeypatch):
+    cm, pending = _pending_compaction_on_disk(tmp_path)
+    error = ValueError("injected tip error")
+    monkeypatch.setattr(cm._messages, "set_tip", MagicMock(side_effect=error))
+    before = _samples()
+    with pytest.raises(ValueError) as caught:
+        cm.append_with_pending_compact(Message(role="user", content="next"), list)
+
+    assert caught.value is error
+    assert cm._messages.find(pending.node_uuid) is not None
+    assert cm._pending_compact_result is None
+    assert _delta(before, 'wing_compactions_total{mode="auto",outcome="failed"}') == 1
+    assert _delta(before, 'wing_compactions_total{mode="auto",outcome="applied"}') == 0
+
+
+def test_restored_compaction_does_not_settle_an_applied_candidate_twice(
+    tmp_path, monkeypatch
+):
+    cm, pending = _pending_compaction_on_disk(tmp_path)
+    log = cm._messages._log
+    assert isinstance(log, FileMessageLog)
+    unlink = Path.unlink
+
+    def fail_pending_unlink(path, *args, **kwargs):
+        if path.name == "pending_compact.json":
+            raise PermissionError("injected cleanup failure")
+        return unlink(path, *args, **kwargs)
+
+    before = _samples()
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", fail_pending_unlink)
+        assert cm.append_with_pending_compact(
+            Message(role="user", content="next"), list
+        )
+        assert log.read_aux("pending_compact") is not None
+        assert cm._pending_compact_result is None
+        assert cm.get_context_window()[0].uuid == pending.node_uuid
+
+    restored = ContextManager(
+        cm.id, TrackedList.load(log, Message), "system", Compactor(200, 50)
+    )
+    assert restored.get_context_window()[0].uuid == pending.node_uuid
+    assert restored._pending_compact_result is None
+    assert log.read_aux("pending_compact") is None
+    assert not restored.append_with_pending_compact(
+        Message(role="user", content="again"), list
+    )
+    assert _delta(before, 'wing_compactions_total{mode="auto",outcome="applied"}') == 1
+    assert (
+        _delta(before, 'wing_compactions_total{mode="auto",outcome="discarded"}') == 0
+    )
+    assert _delta(before, 'wing_compactions_total{mode="auto",outcome="failed"}') == 0
+
+
+def test_discard_settles_only_after_pending_aux_is_removed(tmp_path, monkeypatch):
+    cm, pending = _pending_compaction_on_disk(tmp_path)
+    log = cm._messages._log
+    assert isinstance(log, FileMessageLog)
+    before = _samples()
+    with monkeypatch.context() as patch:
+        patch.setattr(log, "delete_aux", MagicMock())
+        cm._discard_pending_compact()
+    assert cm._pending_compact_result is None
+    assert cm._load_pending_compact() == pending
+    assert (
+        _delta(before, 'wing_compactions_total{mode="auto",outcome="discarded"}') == 0
+    )
+
+    restored = ContextManager(
+        cm.id, TrackedList.load(log, Message), "system", Compactor(200, 50)
+    )
+    restored._discard_pending_compact()
+    restored._discard_pending_compact()
+    assert log.read_aux("pending_compact") is None
+    assert (
+        _delta(before, 'wing_compactions_total{mode="auto",outcome="discarded"}') == 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_superseded_compaction_cannot_publish_a_late_pending_result(tmp_path):
+    cm = make_cm(tmp_path, compactor=Compactor(200, 50))
+    cm.add_message(Message(role="user", content="x" * 1500))
+    cm.add_message(
+        Message(role="assistant", content_blocks=[TextBlock(text="response")])
+    )
+    started = asyncio.Event()
+    provider = MagicMock(spec=ModelProvider)
+
+    async def generate(*args, **kwargs):
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            yield LLMResponse(content="<summary>late</summary>")
+
+    provider.generate = generate
+    before = _samples()
+    await cm.get_messages_for_llm("m", provider, list)
+    task = cm._pending_compact_task
+    assert task is not None
+    await started.wait()
+    cm._discard_pending_compact()
+    await task
+    assert cm._pending_compact_result is None
+    assert cm._load_pending_compact() is None
+    assert (
+        _delta(
+            before, 'wing_compaction_generation_total{mode="auto",outcome="generated"}'
+        )
+        == 1
+    )
+    assert (
+        _delta(before, 'wing_compactions_total{mode="auto",outcome="discarded"}') == 1
+    )
+    assert (
+        _delta(before, 'wing_compactions_total{mode="auto",outcome="cancelled"}') == 0
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancelling_after_generation_only_cancels_disposition(
+    tmp_path, monkeypatch
+):
+    cm = make_cm(tmp_path, compactor=Compactor(200, 50))
+    cm.add_message(Message(role="user", content="hello"))
+    provider = MagicMock(spec=ModelProvider)
+    recording = asyncio.Event()
+
+    async def generate(*args, **kwargs):
+        yield LLMResponse(content="<summary>visible</summary>")
+
+    async def record(*args, **kwargs):
+        recording.set()
+        await asyncio.Future()
+
+    provider.generate = generate
+    monkeypatch.setattr(cm, "_record_compact_call", record)
+    before = _samples()
+    task = asyncio.create_task(cm.do_manual_compact("m", provider, list))
+    await recording.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert cm.get_context_window()[0].content == "hello"
+    assert (
+        _delta(
+            before,
+            'wing_compaction_generation_total{mode="manual",outcome="generated"}',
+        )
+        == 1
+    )
+    assert (
+        _delta(
+            before,
+            'wing_compaction_generation_total{mode="manual",outcome="cancelled"}',
+        )
+        == 0
+    )
+    assert (
+        _delta(before, 'wing_compactions_total{mode="manual",outcome="cancelled"}') == 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_early_compaction_without_a_cut_does_not_start(tmp_path):
+    cm = make_cm(tmp_path, compactor=Compactor(200, 50))
+    cm.add_message(Message(role="user", content="x" * 4000))
+    provider = MagicMock(spec=ModelProvider)
+    before = _samples()
+    await cm.get_messages_for_llm("m", provider, list)
+    assert cm._pending_compact_task is None
+    provider.generate.assert_not_called()
+    assert _delta(before, 'wing_compaction_started_total{mode="auto"}') == 0
+
+
+def test_stale_pending_compaction_only_disposes_once(tmp_path):
+    cm = make_cm(tmp_path, compactor=Compactor(200, 50))
+    cm.add_message(Message(role="user", content="hello"))
+    cm._pending_compact_result = PendingCompact(
+        "[Compact] summary", "stale-start", "stale-end"
+    )
+    before = _samples()
+    for _ in range(2):
+        assert not cm.append_with_pending_compact(
+            Message(role="user", content="next"), list
+        )
+    assert cm._pending_compact_result is None
+    assert cm.get_context_window()[0].content == "hello"
+    assert _delta(before, 'wing_compaction_started_total{mode="auto"}') == 0
+    assert (
+        _delta(before, 'wing_compactions_total{mode="auto",outcome="discarded"}') == 1
+    )
 
 
 @pytest.mark.asyncio

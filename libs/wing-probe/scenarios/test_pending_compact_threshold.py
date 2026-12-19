@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import pytest
 
+from _compact_metrics import assert_compaction_delta, compaction_metrics
+
 from wing_probe import Probe, Turn, Usage, wait_pending
 
 #: 场景私有 model 名（剧本按 model 名路由，场景之间零共享）。
@@ -55,10 +57,20 @@ async def test_pending_compact_waits_for_the_apply_threshold(probe: Probe) -> No
 
     first = await session.chat("alpha")
     assert first.data["subtype"] == "success", first.data
+    metrics_before = await compaction_metrics(probe)
     second = await session.chat("beta")
     assert second.data["subtype"] == "success", second.data
 
     pending = await wait_pending(probe, session)
+    metrics_pending = await compaction_metrics(probe)
+    assert_compaction_delta(
+        metrics_before,
+        metrics_pending,
+        mode="auto",
+        started=1,
+        generation="generated",
+        output_format="valid",
+    )
     chain_before = [record["uuid"] for record in probe.history(session).active_chain()]
 
     # 度量 700 跨不过 apply：这一轮沿用旧窗口。
@@ -88,7 +100,15 @@ async def test_pending_compact_waits_for_the_apply_threshold(probe: Probe) -> No
     )
 
     # 跨过 apply（1200 ≥ 1000 → 下一轮组装时换入）。
+    metrics_waiting = await compaction_metrics(probe)
+    assert_compaction_delta(metrics_pending, metrics_waiting, mode="auto")
     fifth = await session.chat("epsilon")
+    assert_compaction_delta(
+        metrics_waiting,
+        await compaction_metrics(probe),
+        mode="auto",
+        disposition="applied",
+    )
     assert fifth.data["subtype"] == "success", fifth.data
     assert probe.history(session).aux("pending_compact") is None
     applied = [
