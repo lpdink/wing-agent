@@ -886,6 +886,12 @@ async fn set_config_option_updates_the_session_and_relays_external_changes() {
                 .block_task()
                 .await?;
             let sid = new.session_id.to_string();
+            assert_eq!(
+                gw.count("/api/session/agent"),
+                1,
+                "初始 options 读取 AgentInfo"
+            );
+            assert_eq!(gw.count("/api/session/get"), 0, "初始 options 不下载历史");
 
             // 值域是全量的（两个 provider 的分组），currentValue 是本会话的 model_id。
             let options = new.config_options.expect("configOptions 已广告");
@@ -910,6 +916,8 @@ async fn set_config_option_updates_the_session_and_relays_external_changes() {
             // 切换：值就是 model_id → `POST /api/session/update{model_id}`（一个请求，
             // 不需要目录补 provider）。
             let switch_requests_before = gw.count("/api/session/update");
+            let agent_reads_before_switch = gw.count("/api/session/agent");
+            let history_reads_before_switch = gw.count("/api/session/get");
             let switched = connection
                 .send_request(SetSessionConfigOptionRequest::new(
                     new.session_id.clone(),
@@ -935,6 +943,11 @@ async fn set_config_option_updates_the_session_and_relays_external_changes() {
                 option["currentValue"], "echo-2",
                 "响应带回全量 options（网关是权威）"
             );
+            assert_eq!(
+                gw.count("/api/session/agent"),
+                agent_reads_before_switch + 1
+            );
+            assert_eq!(gw.count("/api/session/get"), history_reads_before_switch);
 
             // 外部（TUI 等）改模型 → `session_state_changed{model_id}` → `config_option_update` 中继。
             gw.set_session_state(&sid, Some("echo-3"), "fake", "echo-3", Some("Echo Three"));
@@ -949,6 +962,68 @@ async fn set_config_option_updates_the_session_and_relays_external_changes() {
                 .await;
             assert_eq!(relay["configOptions"][0]["id"], "model");
             assert_eq!(relay["configOptions"][0]["currentValue"], "echo-3");
+            assert_eq!(gw.count("/api/session/get"), history_reads_before_switch);
+
+            // 写入成功后 AgentInfo 读取失败：仍只写一次，并回显请求值。
+            for (index, status) in [500, 404, 503, 999].into_iter().enumerate() {
+                gw.fail_agent(status);
+                let target = if index % 2 == 0 { "echo-1" } else { "echo-2" };
+                let switched = connection
+                    .send_request(SetSessionConfigOptionRequest::new(
+                        new.session_id.clone(),
+                        "model",
+                        target,
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(
+                    serde_json::to_value(&switched.config_options[0]).unwrap()["currentValue"],
+                    target
+                );
+                assert_eq!(
+                    gw.count("/api/session/update"),
+                    switch_requests_before + 2 + index
+                );
+                assert_eq!(gw.count("/api/session/get"), history_reads_before_switch);
+                assert_eq!(
+                    gw.count("/api/session/agent"),
+                    agent_reads_before_switch + 3 + index
+                );
+            }
+
+            // 中继读取失败后，下一次事件仍能恢复并发送最新权威值。
+            for (index, status) in [404, 503, 999].into_iter().enumerate() {
+                gw.fail_agent(status);
+                let before = gw.count("/api/session/agent");
+                gw.push(wing_event(
+                    &sid,
+                    session_state_model("stale", "stale", "fake", None),
+                ));
+                wait_until("失败的 AgentInfo 中继读取", || {
+                    (gw.count("/api/session/agent") > before).then_some(())
+                })
+                .await;
+                assert_eq!(gw.count("/api/session/agent"), before + 1);
+
+                let target = format!("echo-{}", (index % 2) + 1);
+                gw.set_session_state(&sid, Some(&target), "fake", &target, None);
+                gw.push(wing_event(
+                    &sid,
+                    session_state_model("stale", "stale", "fake", None),
+                ));
+                let recovered = rec
+                    .wait_update("失败后的模型中继恢复", &sid, |update| {
+                        update_kind(update) == "config_option_update"
+                            && update["configOptions"][0]["currentValue"] == target
+                    })
+                    .await;
+                assert_eq!(recovered["configOptions"][0]["currentValue"], target);
+                wait_until("恢复中继的 AgentInfo 读取", || {
+                    (gw.count("/api/session/agent") == before + 2).then_some(())
+                })
+                .await;
+                assert_eq!(gw.count("/api/session/get"), history_reads_before_switch);
+            }
 
             // 未知 model id：网关 400（含 available ids）→ invalid params 带原文。
             let error = connection

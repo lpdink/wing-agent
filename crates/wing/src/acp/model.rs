@@ -18,9 +18,8 @@
 //!
 //! # 当前状态的数据源
 //!
-//! `GET /api/session/get` 的 `agent: AgentInfo`——`model_id` / `provider_name` /
-//! `model_display_name` 都在这里（info 端点有 `model_id` + `provider_name`，但 agent 才是本模块一直
-//! 对账的那一份）。
+//! `GET /api/session/agent` 的 `AgentInfo`——它与 `/api/session/get` 中的 `agent` 使用同一份
+//! Python 投影，包含本模块需要的 `model_id` / `provider_name` / `model_display_name`。
 //!
 //! # 中继
 //!
@@ -357,17 +356,16 @@ async fn fetch_catalog(hub: &SessionHub) -> Result<ModelsResponse, Error> {
     })
 }
 
-/// `GET /api/session/get` → 会话当前的模型身份。
+/// `GET /api/session/agent` → 会话当前的模型身份。
 async fn fetch_state(hub: &SessionHub, session_id: &str) -> Result<SessionModel, Error> {
-    let state = hub.http.get_session(session_id).await.map_err(|err| {
-        tracing::warn!(session_id, error = %err, "acp: /api/session/get failed");
-        state_error(session_id, err)
-    })?;
-    let Some(agent) = state.agent else {
-        return Err(
-            Error::internal_error().data(format!("session {session_id} carries no agent info"))
-        );
-    };
+    let agent = hub
+        .http
+        .get_session_agent(session_id)
+        .await
+        .map_err(|err| {
+            tracing::warn!(session_id, error = %err, "acp: /api/session/agent failed");
+            state_error(session_id, err)
+        })?;
     Ok(SessionModel {
         model_id: agent.model_id,
         model: agent.model_name,
@@ -432,6 +430,36 @@ mod tests {
     use agent_client_protocol::schema::v1::ErrorCode;
     use agent_client_protocol::schema::v1::SessionConfigKind;
     use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use wing_api_client::GatewayClient as GatewayApiClient;
+
+    #[tokio::test]
+    async fn fetch_state_decodes_the_agent_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = include_str!("../../../wing-api-client/tests/fixtures/session_agent_wire.json");
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let http = GatewayApiClient::new(format!("http://{addr}"), None).unwrap();
+        let hub = SessionHub::new_for_test(http, "client-test".into());
+        let state = fetch_state(&hub, "fixture-session").await.unwrap();
+
+        assert_eq!(state.model_id.as_deref(), Some("qmodel_latest"));
+        assert_eq!(state.model, "qwen4-max");
+        assert_eq!(state.provider.as_deref(), Some("qoder"));
+        assert_eq!(state.display_name.as_deref(), Some("Qwen4-Max"));
+    }
 
     /// 目录 fixture（走 JSON，与 `/api/models` 同一形状：对象数组 + id）。
     fn catalog() -> ModelsResponse {
