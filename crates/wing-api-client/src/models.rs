@@ -1327,11 +1327,33 @@ pub struct MemoryReceipt {
     pub message_uuid: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct MemoryHit {
     #[serde(flatten)]
     pub receipt: MemoryReceipt,
     pub summary: String,
+}
+
+impl<'de> Deserialize<'de> for MemoryHit {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct WireHit {
+            #[serde(flatten)]
+            receipt: MemoryReceipt,
+            summary: String,
+            #[serde(rename = "content", default, deserialize_with = "reject_content")]
+            _content: (),
+        }
+
+        fn reject_content<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+            Err(serde::de::Error::custom("memory hits must omit content"))
+        }
+
+        let WireHit {
+            receipt, summary, ..
+        } = WireHit::deserialize(deserializer)?;
+        Ok(Self { receipt, summary })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -27,7 +27,7 @@ async def _memory(
     *args: str,
     content: str | None = None,
 ) -> tuple[int, str, str]:
-    env = os.environ | {"WING_HOME": str(probe.env.wing_home)}
+    env = probe.env.env_vars()
     env.pop("WING_SESSION_ID", None)
     cli = Path(os.environ["WING_BIN"]).resolve(strict=True)
     process = await asyncio.create_subprocess_exec(
@@ -56,7 +56,7 @@ async def _memory(
     return process.returncode, stdout.decode(), stderr.decode()
 
 
-async def test_memory_cli_cross_session_lifecycle_and_service_pagination(
+async def test_memory_cli_cross_session_lifecycle_and_service_page_size(
     probe: Probe,
 ) -> None:
     cli = Path(os.environ["WING_BIN"]).resolve(strict=True)

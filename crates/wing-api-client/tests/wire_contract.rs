@@ -423,6 +423,7 @@ fn memory_models_round_trip_python_wire() {
             body: Some(body),
         };
         assert_eq!(error.is_not_found(), key == "not_found");
+        assert_eq!(error.is_gateway_timeout(), key == "timed_out");
         assert_eq!(error.is_memory_trace_read_only(), key == "trace_read_only");
         assert_eq!(error.is_memory_busy(), key == "busy");
         assert_eq!(error.is_memory_schema_error(), key == "schema_error");

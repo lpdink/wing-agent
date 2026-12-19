@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, HeaderMap};
-use reqwest::{Client, ClientBuilder, Method, RequestBuilder, Response};
+use reqwest::{Client, ClientBuilder, Method, RequestBuilder, Response, StatusCode};
 use tokio::sync::OnceCell;
 
 use crate::error::{ApiClientError, extract_api_error};
@@ -832,14 +832,21 @@ impl GatewayClient {
         req: &MemoryCreateRequest,
     ) -> Result<MemoryReceipt, ApiClientError> {
         let request = self.memory_mutation(Method::POST, MEMORY_PATH).await?;
-        let receipt: MemoryReceipt = Self::send_json(request.json(req)).await?;
+        let receipt: MemoryReceipt =
+            Self::send_memory_write(request.json(req), StatusCode::CREATED).await?;
         check_memory_id(receipt.id, None)?;
+        if receipt.source != MemorySource::Explicit {
+            return Err(invalid_memory_response(
+                "memory create must return an explicit note",
+            ));
+        }
         Ok(receipt)
     }
 
     /// List a page of memory summaries in time order.
     pub async fn memory_list(&self, req: &MemoryListRequest) -> Result<MemoryPage, ApiClientError> {
-        self.post_json("/api/memory/list", req).await
+        self.memory_browse("/api/memory/list", req, req.offset)
+            .await
     }
 
     /// Search for a page of memory summaries matching the text and filters.
@@ -847,7 +854,29 @@ impl GatewayClient {
         &self,
         req: &MemorySearchRequest,
     ) -> Result<MemoryPage, ApiClientError> {
-        self.post_json("/api/memory/search", req).await
+        self.memory_browse("/api/memory/search", req, req.browse.offset)
+            .await
+    }
+
+    async fn memory_browse(
+        &self,
+        path: &str,
+        req: &impl serde::Serialize,
+        offset: Option<i64>,
+    ) -> Result<MemoryPage, ApiClientError> {
+        let page: MemoryPage = self.post_json(path, req).await?;
+        for hit in &page.items {
+            check_memory_id(hit.receipt.id, None)?;
+        }
+        if page
+            .next_offset
+            .is_some_and(|next| next <= offset.unwrap_or_default().max(0))
+        {
+            return Err(invalid_memory_response(
+                "memory next_offset must advance the current offset",
+            ));
+        }
+        Ok(page)
     }
 
     /// Read the full record for a memory ID.
@@ -868,8 +897,14 @@ impl GatewayClient {
     ) -> Result<MemoryReceipt, ApiClientError> {
         let path = format!("{MEMORY_PATH}/{id}");
         let request = self.memory_mutation(Method::PATCH, &path).await?;
-        let receipt: MemoryReceipt = Self::send_json(request.json(req)).await?;
+        let receipt: MemoryReceipt =
+            Self::send_memory_write(request.json(req), StatusCode::OK).await?;
         check_memory_id(receipt.id, Some(id))?;
+        if receipt.source == MemorySource::Trace {
+            return Err(invalid_memory_response(
+                "memory update must return an editable note",
+            ));
+        }
         Ok(receipt)
     }
 
@@ -877,9 +912,25 @@ impl GatewayClient {
     pub async fn memory_delete(&self, id: i64) -> Result<MemoryDeleteResponse, ApiClientError> {
         let path = format!("{MEMORY_PATH}/{id}");
         let request = self.memory_mutation(Method::DELETE, &path).await?;
-        let deleted: MemoryDeleteResponse = Self::send_json(request).await?;
+        let deleted: MemoryDeleteResponse =
+            Self::send_memory_write(request, StatusCode::OK).await?;
         check_memory_id(deleted.id, Some(id))?;
         Ok(deleted)
+    }
+
+    async fn send_memory_write<T: serde::de::DeserializeOwned>(
+        request: RequestBuilder,
+        expected: StatusCode,
+    ) -> Result<T, ApiClientError> {
+        let response = Self::send_checked(request).await?;
+        let status = response.status();
+        if status != expected {
+            return Err(ApiClientError::UnexpectedStatus {
+                status: status.as_u16(),
+                expected: expected.as_u16(),
+            });
+        }
+        Ok(response.json().await?)
     }
 
     async fn memory_mutation(
@@ -964,13 +1015,17 @@ impl GatewayClient {
     }
 }
 
-fn check_memory_id(actual: i64, expected: Option<i64>) -> Result<(), serde_json::Error> {
+fn check_memory_id(actual: i64, expected: Option<i64>) -> Result<(), ApiClientError> {
     if actual <= 0 || expected.is_some_and(|id| actual != id) {
-        return Err(serde::de::Error::custom(
+        return Err(invalid_memory_response(
             "unexpected memory ID in the response",
         ));
     }
     Ok(())
+}
+
+fn invalid_memory_response(message: &str) -> ApiClientError {
+    ApiClientError::Deserialize(serde::de::Error::custom(message))
 }
 
 fn gateway_http_builder(headers: HeaderMap) -> ClientBuilder {

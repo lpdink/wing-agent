@@ -287,14 +287,21 @@ fn origin_from_env() -> Result<Option<MemoryOrigin>> {
 }
 
 fn write_error(error: ApiClientError, id: Option<i64>) -> anyhow::Error {
-    if !error.memory_write_may_have_committed() || error.is_memory_write_unconfirmed() {
+    if !error.memory_write_may_have_committed() {
         return error.into();
     }
-    let check = match id {
-        Some(id) => format!("Check with wing memory get {id} before retrying."),
-        None => "Search by keyword before retrying.".to_owned(),
+    let command = match id {
+        Some(id) => format!("wing memory get {id}"),
+        None => "wing memory search <keyword>".to_owned(),
     };
-    anyhow!("{error}\nThe write may have committed. {check}")
+    let reported = (error.is_memory_write_unconfirmed() || error.is_gateway_timeout())
+        && matches!(&error, ApiClientError::Api { body: Some(body), .. }
+            if body.detail.as_deref().is_some_and(|detail| !detail.trim().is_empty()));
+    if reported {
+        anyhow!("{error}\nTo verify, run {command}.")
+    } else {
+        anyhow!("{error}\nThe write may have committed. Run {command} before retrying.")
+    }
 }
 
 fn print_warnings(warnings: Option<&[String]>) {

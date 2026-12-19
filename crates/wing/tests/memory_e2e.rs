@@ -296,7 +296,7 @@ async fn list_search_and_get_preserve_filters_pagination_metadata_and_warnings()
             Reply::ok("warned_empty_page"),
             Reply::ok("list_page"),
             Reply::ok("list_page"),
-            Reply::ok("search_page"),
+            Reply::ok("warned_empty_page"),
             Reply::ok("search_page"),
             Reply::ok("empty_page"),
             Reply::ok("trace_detail"),
@@ -366,7 +366,7 @@ async fn list_search_and_get_preserve_filters_pagination_metadata_and_warnings()
     )
     .await;
     assert_eq!(code, 0, "{stderr}");
-    assert_json(&stdout, "search_page");
+    assert_json(&stdout, "warned_empty_page");
 
     let (code, stdout, stderr) = run_wing(&["memory", "search", "归档"], &stub.home).await;
     assert_eq!(code, 0, "{stderr}");
@@ -532,6 +532,128 @@ async fn rejects_invalid_details_and_mismatched_ids_in_mutation_receipts() {
 }
 
 #[tokio::test]
+async fn rejects_page_items_with_content_and_invalid_pagination_coordinates() {
+    let detail = json!({"items": [WIRE["explicit_detail"]]});
+    let mut null_content = detail.clone();
+    null_content["items"][0]["content"] = Value::Null;
+    let mut bad_id = WIRE["list_page"].clone();
+    bad_id["items"][0]["id"] = 0.into();
+    let mut negative_offset = WIRE["list_page"].clone();
+    negative_offset["next_offset"] = (-1).into();
+    let mut repeated_offset = WIRE["list_page"].clone();
+    repeated_offset["next_offset"] = 100.into();
+    let cases = [
+        (detail, "error decoding response body"),
+        (null_content, "error decoding response body"),
+        (bad_id, "unexpected memory ID"),
+        (negative_offset, "next_offset must advance"),
+        (repeated_offset, "next_offset must advance"),
+    ];
+    let mut replies = Vec::new();
+    for _ in 0..2 {
+        replies.extend(cases.iter().map(|(body, _)| Reply {
+            status: "200 OK",
+            body: body.clone(),
+        }));
+    }
+    let stub = Stub::start("invalid-page", replies).await;
+    for args in [
+        &["memory", "list", "--offset", "100", "--json"][..],
+        &["memory", "search", "archive", "--offset", "100", "--json"],
+    ] {
+        for (_, diagnostic) in &cases {
+            let (code, stdout, stderr) = run_wing(args, &stub.home).await;
+            assert_eq!(code, 1, "{stderr}");
+            assert!(stdout.is_empty());
+            assert!(stderr.contains(diagnostic), "{stderr}");
+        }
+    }
+    let list = json!({"offset": 100});
+    let search = json!({"text": "archive", "offset": 100});
+    stub.assert_requests(
+        &[
+            [("POST /api/memory/list", &list); 5],
+            [("POST /api/memory/search", &search); 5],
+        ]
+        .concat(),
+    );
+}
+
+#[tokio::test]
+async fn verifies_write_status_and_receipt_source_before_reporting_success() {
+    let mut trace_receipt = Reply::ok("updated_dream");
+    trace_receipt.body["source"] = "trace".into();
+    let stub = Stub::start(
+        "invalid-confirmation",
+        vec![
+            Reply::fixture("202 Accepted", "created_human"),
+            Reply::fixture("202 Accepted", "updated_dream"),
+            Reply::fixture("202 Accepted", "deleted"),
+            Reply::created("updated_dream"),
+            trace_receipt,
+        ],
+    )
+    .await;
+    let create = &[
+        "memory",
+        "create",
+        "--summary",
+        "note",
+        "--content",
+        "text",
+        "--json",
+    ][..];
+    let update = &["memory", "update", "1842", "--summary", "note", "--json"][..];
+    for (args, diagnostic) in [
+        (create, "unexpected response status 202 (expected 201)"),
+        (update, "unexpected response status 202 (expected 200)"),
+        (
+            &["memory", "delete", "418", "--json"],
+            "unexpected response status 202 (expected 200)",
+        ),
+        (create, "memory create must return an explicit note"),
+        (update, "memory update must return an editable note"),
+    ] {
+        let (code, stdout, stderr) = run_wing(args, &stub.home).await;
+        assert_eq!(code, 1, "{stderr}");
+        assert!(stdout.is_empty());
+        assert!(stderr.contains(diagnostic), "{stderr}");
+        assert!(stderr.contains("The write may have committed"), "{stderr}");
+    }
+    let create = json!({"summary": "note", "content": "text"});
+    let update = json!({"summary": "note"});
+    stub.assert_requests(&[
+        ("POST /api/memory", &create),
+        ("PATCH /api/memory/1842", &update),
+        ("DELETE /api/memory/418", &Value::Null),
+        ("POST /api/memory", &create),
+        ("PATCH /api/memory/1842", &update),
+    ]);
+}
+
+#[tokio::test]
+async fn write_request_builder_errors_do_not_report_uncertain_commit() {
+    let stub = Stub::start("builder-error", vec![]).await;
+    std::fs::write(
+        stub.home.join("core/config.yaml"),
+        "gateway:\n  host: 'not a host'\n",
+    )
+    .unwrap();
+    for args in [
+        &["memory", "create", "--summary", "note", "--content", "text"][..],
+        &["memory", "update", "418", "--summary", "note"],
+        &["memory", "delete", "418"],
+    ] {
+        let (code, stdout, stderr) = run_wing(args, &stub.home).await;
+        assert_eq!(code, 1, "{stderr}");
+        assert!(stdout.is_empty());
+        assert!(stderr.contains("builder error"), "{stderr}");
+        assert!(!stderr.contains("may have committed"), "{stderr}");
+    }
+    stub.assert_requests(&[]);
+}
+
+#[tokio::test]
 async fn all_mutations_preserve_errors_and_never_replay_writes() {
     let args = [
         (
@@ -550,8 +672,10 @@ async fn all_mutations_preserve_errors_and_never_replay_writes() {
         ("503 Service Unavailable", "busy", false),
         ("503 Service Unavailable", "schema_error", false),
         ("503 Service Unavailable", "write_unconfirmed", true),
+        ("503 Service Unavailable", "bare_write_unconfirmed", true),
         ("503 Service Unavailable", "unavailable", true),
         ("504 Gateway Timeout", "timed_out", true),
+        ("504 Gateway Timeout", "bare_timed_out", true),
         ("303 See Other", "not_found", true),
         ("307 Temporary Redirect", "not_found", true),
         ("", "not_found", true),
@@ -559,7 +683,17 @@ async fn all_mutations_preserve_errors_and_never_replay_writes() {
     let stub = Stub::start(
         "delivery-errors",
         args.iter()
-            .flat_map(|_| cases.map(|(status, key, _)| Reply::fixture(status, key)))
+            .flat_map(|_| {
+                cases.map(|(status, key, _)| {
+                    if let Some(key) = key.strip_prefix("bare_") {
+                        let mut reply = Reply::fixture(status, key);
+                        reply.body.as_object_mut().unwrap().remove("detail");
+                        reply
+                    } else {
+                        Reply::fixture(status, key)
+                    }
+                })
+            })
             .collect(),
     )
     .await;
@@ -578,21 +712,22 @@ async fn all_mutations_preserve_errors_and_never_replay_writes() {
                     stderr.contains(&format!("API error ({})", &status[..3])),
                     "{stderr}"
                 );
-                assert!(
-                    stderr.contains(WIRE[key]["detail"].as_str().unwrap()),
-                    "{stderr}"
-                );
+                let diagnostic = match key.strip_prefix("bare_") {
+                    Some(key) => WIRE[key]["error"].as_str().unwrap(),
+                    None => WIRE[key]["detail"].as_str().unwrap(),
+                };
+                assert!(stderr.contains(diagnostic), "{stderr}");
             }
             assert_eq!(
-                stderr.contains("The write may have committed"),
-                ambiguous,
+                stderr.matches("The write may have committed").count(),
+                usize::from(ambiguous),
                 "{stderr}"
             );
-            if ambiguous && !matches!(key, "write_unconfirmed" | "timed_out") {
+            if ambiguous {
                 let guidance = if line.starts_with("POST") {
-                    "Search by keyword before retrying"
+                    "wing memory search <keyword>"
                 } else {
-                    "Check with wing memory get 418 before retrying"
+                    "wing memory get 418"
                 };
                 assert!(stderr.contains(guidance), "{stderr}");
             }

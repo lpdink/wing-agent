@@ -18,6 +18,10 @@ pub enum ApiClientError {
         body: Option<ErrorResponse>,
     },
 
+    /// A successful HTTP status that does not confirm completion of the operation.
+    #[error("unexpected response status {status} (expected {expected})")]
+    UnexpectedStatus { status: u16, expected: u16 },
+
     /// 响应体反序列化失败。
     #[error("failed to deserialize response: {0}")]
     Deserialize(#[from] serde_json::Error),
@@ -76,15 +80,22 @@ impl ApiClientError {
         self.api_error_is(409, "memory_trace_read_only")
     }
 
+    /// The gateway reports that the operation timed out.
+    pub fn is_gateway_timeout(&self) -> bool {
+        self.api_error_is(504, "gateway_timeout")
+    }
+
     /// Whether a failed memory write may have committed before the error became visible.
     pub fn memory_write_may_have_committed(&self) -> bool {
         match self {
-            Self::Transport(error) => error.is_timeout() || !error.is_connect(),
+            Self::Transport(error) => {
+                !error.is_builder() && (error.is_timeout() || !error.is_connect())
+            }
             Self::Api {
                 status: 300..=399 | 408 | 500..=599,
                 ..
             } => !self.is_setup_mode() && !self.is_memory_busy() && !self.is_memory_schema_error(),
-            Self::Deserialize(_) => true,
+            Self::UnexpectedStatus { .. } | Self::Deserialize(_) => true,
             _ => false,
         }
     }
