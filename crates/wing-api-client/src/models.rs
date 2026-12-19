@@ -1231,7 +1231,7 @@ pub struct AgentsResponse {
     pub default_agent: String,
 }
 
-/// Caller-declared provenance for an explicit save.
+/// Caller-declared provenance for an explicit note.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryOrigin {
     pub session_id: String,
@@ -1240,24 +1240,53 @@ pub struct MemoryOrigin {
     pub workspace: Option<String>,
 }
 
-/// `POST /api/memory/save` request body.
+/// `POST /api/memory` request body.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MemorySaveRequest {
+pub struct MemoryCreateRequest {
     pub summary: String,
     pub content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<MemoryOrigin>,
 }
 
-/// `POST /api/memory/query` request body. Supply exactly one of `text` and `id`.
+/// `POST /api/memory/list` request body and shared search options.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemoryListRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<MemorySource>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_uuid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<i64>,
+}
+
+/// `POST /api/memory/search` request body.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MemoryQueryRequest {
+pub struct MemorySearchRequest {
+    pub text: String,
+    #[serde(flatten)]
+    pub browse: MemoryListRequest,
+}
+
+/// `PATCH /api/memory/{id}` request body. Supply at least one replacement field.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemoryUpdateRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
+    pub summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub limit: Option<u8>,
+    pub content: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1278,78 +1307,58 @@ impl std::fmt::Display for MemorySource {
     }
 }
 
-/// Public metadata shared by the save receipt and query results.
+/// Public metadata shared by write receipts, hits and details.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryReceipt {
-    pub id: String,
+    pub id: i64,
     pub source: MemorySource,
-    /// ISO timestamp, if known. Historical traces may retain their original time zone offset.
+    /// Original timestamp if known, including historical timestamps without a zone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ts: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_uuid: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(untagged)]
-pub enum MemoryItem {
-    Detail {
-        #[serde(flatten)]
-        receipt: MemoryReceipt,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        summary: Option<String>,
-        content: String,
-    },
-    Hit {
-        #[serde(flatten)]
-        receipt: MemoryReceipt,
-        summary: String,
-    },
-}
-
-impl<'de> Deserialize<'de> for MemoryItem {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct WireItem {
-            #[serde(flatten)]
-            receipt: MemoryReceipt,
-            summary: Option<String>,
-            #[serde(default, deserialize_with = "read_content")]
-            content: Option<String>,
-        }
-
-        fn read_content<'de, D: serde::Deserializer<'de>>(
-            deserializer: D,
-        ) -> Result<Option<String>, D::Error> {
-            String::deserialize(deserializer).map(Some)
-        }
-
-        let WireItem {
-            receipt,
-            summary,
-            content,
-        } = WireItem::deserialize(deserializer)?;
-        match content {
-            Some(content) => Ok(Self::Detail {
-                receipt,
-                summary,
-                content,
-            }),
-            None => Ok(Self::Hit {
-                receipt,
-                summary: summary.ok_or_else(|| serde::de::Error::missing_field("summary"))?,
-            }),
-        }
-    }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryHit {
+    #[serde(flatten)]
+    pub receipt: MemoryReceipt,
+    pub summary: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MemoryQueryResult {
-    pub items: Vec<MemoryItem>,
+pub struct MemoryDetail {
+    #[serde(flatten)]
+    pub receipt: MemoryReceipt,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub segment: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryPage {
+    pub items: Vec<MemoryHit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warnings: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryDeleteResponse {
+    pub id: i64,
 }
 
 /// 服务端返回的错误详情（HTTP 4xx/5xx 时反序列化）。
