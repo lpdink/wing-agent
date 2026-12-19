@@ -117,6 +117,7 @@ impl ToolSpec {
             param_type: param_type.into(),
             description: description.into(),
             default: None,
+            required: None,
             items: None,
         });
         self
@@ -135,6 +136,7 @@ impl ToolSpec {
             param_type: param_type.into(),
             description: description.into(),
             default: Some(default.into()),
+            required: None,
             items: None,
         });
         self
@@ -152,6 +154,7 @@ impl ToolSpec {
             param_type: "array".to_owned(),
             description: description.into(),
             default: None,
+            required: None,
             items: Some(Value::String(items_type.into())),
         });
         self

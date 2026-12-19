@@ -230,6 +230,24 @@ def test_missing_id_returns_404(client: TestClient, method, body):
     assert response.json() == {"error": "not_found", "detail": "Memory not found."}
 
 
+def test_missing_detail_reports_store_pause_without_changing_status(
+    client: TestClient, kernel: Mock
+):
+    kernel.trace_state.return_value = TraceState(True, True)
+    response = client.get(f"{MEMORY}/1")
+    assert response.status_code == 404
+    error = response.json()
+    assert set(error) == {"error", "detail"}
+    assert error["error"] == "not_found"
+    assert error["detail"].startswith("Memory not found. ")
+    assert "记忆库" in error["detail"] and "重建轨迹索引" in error["detail"]
+    assert response.json() == client.get(f"{MEMORY}/2").json()
+    assert client.delete(f"{MEMORY}/1").json() == {
+        "error": "not_found",
+        "detail": "Memory not found.",
+    }
+
+
 @pytest.mark.parametrize(
     ("method", "body", "operation"),
     [("PATCH", {"summary": "new"}, "update"), ("DELETE", None, "delete")],

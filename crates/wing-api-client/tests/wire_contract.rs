@@ -406,6 +406,7 @@ fn memory_models_round_trip_python_wire() {
     use wing_api_client::ApiClientError;
     for (key, status, code, may_have_committed) in [
         ("not_found", 404, "not_found", false),
+        ("not_found_with_paused_trace", 404, "not_found", false),
         ("trace_read_only", 409, "memory_trace_read_only", false),
         ("busy", 503, "memory_busy", false),
         ("schema_error", 503, "memory_schema_error", false),
@@ -422,7 +423,7 @@ fn memory_models_round_trip_python_wire() {
             detail,
             body: Some(body),
         };
-        assert_eq!(error.is_not_found(), key == "not_found");
+        assert_eq!(error.is_not_found(), status == 404);
         assert_eq!(error.is_gateway_timeout(), key == "timed_out");
         assert_eq!(error.is_memory_trace_read_only(), key == "trace_read_only");
         assert_eq!(error.is_memory_busy(), key == "busy");

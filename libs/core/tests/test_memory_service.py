@@ -512,8 +512,9 @@ async def test_trace_collection_state_and_warning_scope(kernel):
         and "已失效" in warnings[1]
     )
     assert (await disabled.browse(sources=["explicit"])).warnings is None
-    with pytest.raises(MemoryNotFound):
+    with pytest.raises(MemoryNotFound) as missing:
         await disabled.get(400)
+    assert str(missing.value) == f"Memory not found. {memory_module._TRACE_PAUSED}"
 
 
 @pytest.mark.parametrize("options", [{}, {"text": "recovery", "sources": ["trace"]}])
@@ -523,13 +524,11 @@ async def test_paused_trace_warning_survives_changing_history_roots(kernel, opti
         has_trace=True, has_paused_sources=True
     )
     root_a = MemoryService(kernel, index_history=True)
-    source_warning = (
-        "轨迹索引已暂停 1 个历史来源（root-a-session），请恢复原日志前缀或重建轨迹索引"
-    )
+    source_warning = "当前历史根的轨迹索引已暂停 1 个历史来源（root-a-session），请恢复原日志前缀或重建轨迹索引"
     root_a.trace_warnings = [source_warning]
     page = await root_a.browse(**options)
     assert page.items == []
-    assert page.warnings == [source_warning]
+    assert page.warnings == [source_warning, memory_module._TRACE_PAUSED]
 
     root_b = MemoryService(kernel, index_history=True)
     root_b.trace_warnings = []

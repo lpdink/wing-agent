@@ -868,13 +868,15 @@ impl GatewayClient {
         for hit in &page.items {
             check_memory_id(hit.receipt.id, None)?;
         }
-        if page
-            .next_offset
-            .is_some_and(|next| next <= offset.unwrap_or_default().max(0))
-        {
-            return Err(invalid_memory_response(
-                "memory next_offset must advance the current offset",
-            ));
+        if let Some(next) = page.next_offset {
+            let expected = i64::try_from(page.items.len())
+                .ok()
+                .and_then(|count| offset.unwrap_or_default().checked_add(count));
+            if page.items.is_empty() || next <= 0 || Some(next) != expected {
+                return Err(invalid_memory_response(
+                    "invalid memory next_offset: expected the offset plus the item count on a nonempty page",
+                ));
+            }
         }
         Ok(page)
     }
