@@ -578,6 +578,11 @@ impl StreamingRender {
         (self.stream_lines(), prefix)
     }
 
+    /// Drop the width key so the next composition rebuilds retained source text.
+    pub(crate) fn invalidate_palette(&mut self) {
+        self.width = None;
+    }
+
     fn sync_composed(&mut self, width: u16, palette: &ThemePalette) {
         if self.finalized && self.width == Some(width) {
             return;
@@ -1215,7 +1220,7 @@ fn compose_into<I>(
     I: IntoIterator<Item = MarkdownLine>,
 {
     let thinking_style = Style::default().fg(palette.thinking);
-    let bullet_style = Style::default().fg(palette.text);
+    let bullet_style = Style::default().fg(palette.accent);
     let limit = width as usize;
     // The `⦁ ` prefix belongs to the FIRST line ever composed into an
     // empty flat buffer — the tail is re-composed every frame, so
@@ -1396,7 +1401,7 @@ pub fn full_render(
         opts,
     );
     let thinking_style = Style::default().fg(palette.thinking);
-    let bullet_style = Style::default().fg(palette.text);
+    let bullet_style = Style::default().fg(palette.accent);
     let limit = width as usize;
 
     let composed = compose_lines(

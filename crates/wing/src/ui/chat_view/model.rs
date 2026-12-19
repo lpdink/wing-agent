@@ -684,7 +684,7 @@ impl ChatView {
         self.thinking_expanded
     }
 
-    /// 作废**每一个** cell 的行 / 高度缓存 —— 呈现参数（调色板）变了但内容没变。
+    /// 作废每个已提交 cell 和 pending 消息的行 / 高度缓存。
     ///
     /// `CellContext`（调色板 / 思考模式 / 布局）不是缓存的键：行缓存按
     /// `(宽度, 内容 generation)` 索引，所以任何影响**呈现**的全局变化都必须显式
@@ -694,7 +694,10 @@ impl ChatView {
     pub fn invalidate_cells(&mut self) {
         self.cell_heights.structure_changed(0);
         for cached in &mut self.cells {
-            cached.invalidate();
+            cached.invalidate_palette();
+        }
+        for pending in &mut self.pending {
+            pending.cell.invalidate_palette();
         }
     }
 
@@ -966,6 +969,21 @@ mod tests {
 
         view.remove_ask("ask-1");
         assert_eq!(ask_texts(&view), vec!["old"]);
+    }
+
+    #[test]
+    fn invalidate_cells_covers_history_and_pending_messages() {
+        let mut view = ChatView::new();
+        view.push(ChatCell::AssistantMessage("history".into()));
+        view.append_to_last_assistant(" active");
+        view.push_pending("request".into(), Submission::text("pending"));
+        let history_generation = view.cells[0].generation();
+        let pending_generation = view.pending[0].cell.generation();
+
+        view.invalidate_cells();
+
+        assert_eq!(view.cells[0].generation(), history_generation + 1);
+        assert_eq!(view.pending[0].cell.generation(), pending_generation + 1);
     }
 
     #[test]

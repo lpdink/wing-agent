@@ -112,8 +112,8 @@ struct LabelKey {
     hint: bool,
     /// 标题行的基色（`thinking_label`）—— 正文没被读，不进键。
     label: Color,
-    /// 前景亮暗只用来判高光方向（亮底主题朝深压）。
-    text: Color,
+    /// 与主题明暗档一致的刷光方向。
+    appearance: crate::config::Appearance,
 }
 
 impl ThinkingBlock {
@@ -250,7 +250,7 @@ impl ThinkingBlock {
             expanded: mode.expanded(explicit),
             hint: self.is_active() && explicit.is_none(),
             label: palette.thinking_label,
-            text: palette.text,
+            appearance: palette.appearance,
         };
         if let Some((cached_key, line)) = self.label_cache.borrow().as_ref()
             && *cached_key == key
