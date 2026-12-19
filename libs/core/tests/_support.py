@@ -264,6 +264,7 @@ class RecordingSink:
         model: str,
         media: list[MediaRef] | None = None,
         duration_ms: int | None = None,
+        interrupted: bool = False,
     ) -> None:
         self.finished.append(
             {

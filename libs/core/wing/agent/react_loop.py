@@ -683,7 +683,11 @@ class ReActLoop:
                 self._cm.add_messages([partial_msg] + tool_results)
                 for tc in interrupted_calls:
                     self._sink.tool_finished(
-                        tc, INTERRUPTED_RESULT, success=False, model=model
+                        tc,
+                        INTERRUPTED_RESULT,
+                        success=False,
+                        model=model,
+                        interrupted=True,
                     )
                 # 补提交完成：内容已进链，未提交投影失效（不再双重渲染）。
                 self._current_acc = None

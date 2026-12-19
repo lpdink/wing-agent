@@ -474,6 +474,8 @@ class ToolResultTurnEvent(WingEvent):
     tool_name: str
     content: str
     is_error: bool = False
+    interrupted: bool | None = None
+    """True for a result synthesized to settle a tool call during interruption."""
 
     @classmethod
     def from_execution(
@@ -482,6 +484,8 @@ class ToolResultTurnEvent(WingEvent):
         result: str,
         success: bool,
         session_id: str,
+        *,
+        interrupted: bool = False,
     ) -> Self:
         return cls(
             session_id=session_id,
@@ -489,6 +493,7 @@ class ToolResultTurnEvent(WingEvent):
             tool_name=tc.name,
             content=result,
             is_error=not success,
+            interrupted=True if interrupted else None,
         )
 
 

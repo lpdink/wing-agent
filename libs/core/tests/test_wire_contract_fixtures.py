@@ -73,6 +73,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from starlette.websockets import WebSocket
+from wing.agent.tool_executor import INTERRUPTED_RESULT
 from wing.event import (
     ASIDE_DELTA_REASONING,
     ASIDE_DELTA_TEXT,
@@ -127,7 +128,14 @@ from wing.gateway.protocol.session import AsideResponse, AsideUsage
 from wing.gateway.routes.session import router as session_router
 from wing.gateway.session_list import SessionListWatch, _list_row
 from wing.memory.types import Detail, Hit, Origin, QueryResult, Receipt
-from wing.schema import HistoryMessage, MediaRef, Message, TextBlock, ToolUseBlock
+from wing.schema import (
+    HistoryMessage,
+    MediaRef,
+    Message,
+    TextBlock,
+    ToolCall,
+    ToolUseBlock,
+)
 from wing.session.session import serialize_message
 from wing.store.models import SessionUsage, TagMeta
 
@@ -720,6 +728,29 @@ def remaining_event_frames() -> list[str]:
             created_at=_CREATED,
             request_id=_REQUEST,
             session_id=_SESSION,
+        ),
+        *(
+            ToolResultTurnEvent.from_execution(
+                ToolCall(id=_TOOL_CALL_ID, name=name, arguments={}),
+                content,
+                False,
+                _SESSION,
+                interrupted=True,
+            ).model_copy(
+                update={
+                    "uuid": _node_uuid(uuid),
+                    "created_at": _CREATED,
+                    "request_id": _REQUEST,
+                }
+            )
+            for uuid, name, content in (
+                (0x41, "Bash", INTERRUPTED_RESULT),
+                (
+                    0x42,
+                    "Write",
+                    f"{INTERRUPTED_RESULT}\nCheck the file before retrying.",
+                ),
+            )
         ),
         # ---- state_change ----
         # 订阅快照（turn 在飞、全字段非 null）与主动历史刷新（空闲、无在飞投影）
