@@ -39,6 +39,10 @@ SESSION_STREAM_REPLAYABLE_TYPES = frozenset(
         "assistant_turn",
         "tool_result_turn",
         "turn_result",
+        "aside_started",
+        "aside_delta",
+        "aside_done",
+        "aside_failed",
     }
 )
 
@@ -110,6 +114,12 @@ class EventStreamRegistry:
     def _stream(self, session_id: str) -> SessionStream:
         return self._streams.setdefault(session_id, SessionStream())
 
+    def reset_generation(self, session_id: str) -> None:
+        stream = self._stream(session_id)
+        stream.generation += 1
+        stream.next_seq = 1
+        self._clear_stream(session_id, stream)
+
     def current_cursor(self, session_id: str) -> StreamCursor:
         stream = self._stream(session_id)
         return StreamCursor(
@@ -128,9 +138,7 @@ class EventStreamRegistry:
             return
         stream = self._stream(session_id)
         if isinstance(event, SessionHistoryRefreshedEvent):
-            stream.generation += 1
-            stream.next_seq = 1
-            self._clear_stream(session_id, stream)
+            self.reset_generation(session_id)
             event.baseline_cursor = self.current_cursor(session_id)
             event.bootstrap_id = uuid.uuid4().hex
             return

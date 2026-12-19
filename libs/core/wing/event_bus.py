@@ -118,6 +118,10 @@ class EventBus:
         except ValueError:
             pass
 
+    def reset_stream_generation(self, session_id: str) -> None:
+        for stream_registry in self._stream_registries:
+            stream_registry.reset_generation(session_id)
+
     def emit(self, event: "WingEvent") -> None:
         """投递事件：根据 scope 查路由表，计算 EventTarget，注入到 event.target。
 

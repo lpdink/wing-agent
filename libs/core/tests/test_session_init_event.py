@@ -6,12 +6,20 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
 
-from wing.event import SessionInitEvent
+from wing.event import (
+    EventTarget,
+    SessionInitEvent,
+    StreamCursor,
+    TextEvent,
+    wire_dump,
+)
 from wing.event_bus import event_bus
+from wing.event_stream import EventStreamRegistry
 
 pytestmark = pytest.mark.usefixtures("cleanup_event_bus")
 
@@ -112,3 +120,64 @@ class TestSessionInitEvent:
         assert data["model"] == "gpt-4o"
         assert data["permission_mode"] == "bypassPermissions"
         assert data["cwd"] == "/home/user"
+
+    @pytest.mark.asyncio
+    async def test_sync_projection_drops_transport_cursor_metadata(self, runtime: Any):
+        session = runtime.create_session()
+        event = TextEvent(
+            session_id=session.session_id,
+            content="live",
+            cursor=StreamCursor(
+                epoch="e1", session_id=session.session_id, generation=0, seq=1
+            ),
+        )
+        session.context_manager.get_active_events = lambda **_: [event]
+
+        snapshot = session.sync_event()
+        assert "cursor" not in snapshot.events[0]
+        assert "baseline_cursor" not in snapshot.events[0]
+        assert "bootstrap_id" not in snapshot.events[0]
+        assert "fallback_reason" not in snapshot.events[0]
+
+    @pytest.mark.asyncio
+    async def test_runtime_replays_events_and_emits_completion(self, runtime: Any):
+        session = runtime.create_session()
+        stream = EventStreamRegistry()
+        sent: list[tuple[str, str, str]] = []
+        received: list = []
+        event_bus.subscribe(received.append)
+        runtime.configure_event_stream(
+            stream,
+            lambda client, payload, kind: sent.append((client, payload, kind)) or True,
+        )
+        event = TextEvent(
+            session_id=session.session_id,
+            content="gap",
+            target=EventTarget(scope="session"),
+        )
+        stream.observe(event)
+
+        runtime.subscribe(
+            "client",
+            session.session_id,
+            replay=True,
+            after=StreamCursor(
+                epoch=stream.epoch,
+                session_id=session.session_id,
+                generation=0,
+                seq=0,
+            ),
+        )
+        assert any(kind == "text" for _, _, kind in sent)
+        assert any(
+            wire_dump(event)["cursor"]
+            == StreamCursor.model_validate(json.loads(payload)["cursor"]).model_dump(
+                mode="json"
+            )
+            for _, payload, kind in sent
+            if kind == "text"
+        )
+        assert any(
+            isinstance(item, SessionInitEvent) and item.recovery_complete
+            for item in received
+        )

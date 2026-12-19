@@ -236,7 +236,6 @@ class GatewayServer:
         self._ws_to_client: dict[WebSocket, str] = {}
         self._event_senders: dict[WebSocket, _EventSender] = {}
         self._event_stream = EventStreamRegistry()
-        event_bus.attach_stream_registry(self._event_stream)
         self._remote_tools = RemoteToolManager()
         self.session_list = SessionListWatch(
             lambda session_id: self.runtime.read_list_session(session_id),
@@ -531,6 +530,7 @@ class GatewayServer:
         self._background_requested = True
         if self._in_setup_mode:
             return
+        event_bus.attach_stream_registry(self._event_stream)
         self.runtime.reaper.attach()
         self._background.start()
         self._start_wake()
