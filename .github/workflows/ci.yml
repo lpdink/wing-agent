@@ -125,6 +125,8 @@ jobs:
       - name: Ensure ripgrep is installed
         run: command -v rg || (sudo apt-get update && sudo apt-get install -y ripgrep)
 
+      - uses: dtolnay/rust-toolchain@stable
+
       - name: Probe scenarios
         run: make test-probe
 

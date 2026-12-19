@@ -1017,9 +1017,9 @@ async def test_changed_prefix_pauses_across_restart_and_original_prefix_recovers
         await _steps(index)
         assert _cursor(path, sid)[:2] == (len(original), 1)
         response = await memory.query(text="--modified-zircon")
-        assert not response.items and any(
-            sid in warning for warning in response.warnings
-        )
+        assert not response.items
+        assert response.warnings is not None
+        assert any(sid in warning for warning in response.warnings)
         assert (await memory.query(text="--new-tail-zircon")).items == []
         assert (await memory.query(id=old.id)).items[0].id == old.id
         await _step(index)

@@ -111,22 +111,31 @@ PROBE_WORKER_ARGS = $(if $(filter 1,$(PROBE_WORKERS)),,--dist loadfile -n $(PROB
 # probe 的 pytest 命令行：`test-probe` 与 `test-probe-cov` **共用这一份**——采集链路
 # 必须跑与门禁完全相同的场景集与并行度，否则两份读数没有可比性。
 PROBE_PYTEST_ARGS = libs/wing-probe/ --timeout=120 $(PROBE_WORKER_ARGS)
+PROBE_WING_TARGET := $(CURDIR)/target
+PROBE_WING_BIN := $(PROBE_WING_TARGET)/debug/wing
+
+.PHONY: build-probe-wing
+build-probe-wing:
+	cargo build --locked -p wing --bin wing --target-dir "$(PROBE_WING_TARGET)"
+	@test -x "$(PROBE_WING_BIN)" || { echo "Missing probe CLI: $(PROBE_WING_BIN)" >&2; exit 1; }
+
+test-probe test-probe-cov test-probe-cov-html: build-probe-wing
 
 test-probe:
-	uv run pytest $(PROBE_PYTEST_ARGS)
+	WING_BIN="$(PROBE_WING_BIN)" uv run pytest $(PROBE_PYTEST_ARGS)
 
 # 集成覆盖率：采集 probe 运行期间的网关（wing）和客户端/远程工具宿主（wing_sdk）。
 # 数据独立于单测覆盖率。采集链路见
 # scripts/ci/probe_coverage.py：引导脚本 + 刷盘信号 + combine → coverage-probe.json。
 # 场景红的 run 也照样导出（覆盖率最需要看的正是"红在哪"）。
 test-probe-cov:
-	uv run python scripts/ci/probe_coverage.py --out-json coverage-probe.json \
-		$(PROBE_PYTEST_ARGS)
+	WING_BIN="$(PROBE_WING_BIN)" uv run python scripts/ci/probe_coverage.py \
+		--out-json coverage-probe.json $(PROBE_PYTEST_ARGS)
 
 # 同上的 HTML 报告（本地排查用：哪个网关路径没被场景碰到）→ target/coverage-probe/
 test-probe-cov-html:
-	uv run python scripts/ci/probe_coverage.py --out-json coverage-probe.json \
-		--html target/coverage-probe $(PROBE_PYTEST_ARGS)
+	WING_BIN="$(PROBE_WING_BIN)" uv run python scripts/ci/probe_coverage.py \
+		--out-json coverage-probe.json --html target/coverage-probe $(PROBE_PYTEST_ARGS)
 
 # 注释块门禁（`scripts/ci/comment_budget.py`）挂在 check-python 里：脚本纯 stdlib（用 python3 直跑，
 # 与 ci.yml 里 patch_coverage 自检同一调用方式）、扫的是 Python + Rust 两种源文件；CI 的 Python Check
