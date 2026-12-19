@@ -166,7 +166,7 @@ if [ "$SERIAL" != "1" ]; then
 fi
 WALL=$((SECONDS - START))
 
-read_duration() {
+read_nonnegative_integer() {
   local path="$1" value
   if [ ! -f "$path" ]; then
     echo 0
@@ -200,7 +200,7 @@ for i in "${!LABELS[@]}"; do
       reason="本轮 .code 无效"
     fi
   fi
-  dur=$(read_duration "$LOG_DIR/${label}.dur")
+  dur=$(read_nonnegative_integer "$LOG_DIR/${label}.dur")
   CODES+=("$code")
   DURS+=("$dur")
   CODE_REASONS+=("$reason")
@@ -320,7 +320,7 @@ write_report() {
     printf '{\n  "groups": [\n'
     for i in "${!LABELS[@]}"; do
       label="${LABELS[$i]}"
-      ms=$(read_duration "$LOG_DIR/${label}.ms")
+      ms=$(read_nonnegative_integer "$LOG_DIR/${label}.ms")
       stat=$(stats_of "$LOG_DIR/${label}.log" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
       printf '    {"label": "%s", "code": %s, "ms": %s, "stat": "%s"}%s\n' \
         "$label" "${CODES[$i]}" "$ms" "$stat" \

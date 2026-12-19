@@ -65,6 +65,10 @@ class Round:
 
 
 KIND_CHOICES = ("test", "check")
+EXPECTED_GROUPS = {
+    "test": ("python", "probe", "rust"),
+    "check": ("python", "rust"),
+}
 
 
 def load_average() -> tuple[float, float, float]:
@@ -112,6 +116,11 @@ def run_once(tree: Path, mode: str) -> Round:
             raise SystemExit(
                 f"collect_output.sh 没有写出报告、也没有可解析的组耗时（{tree}）"
             )
+        try:
+            _validate_labels(groups_s, EXPECTED_GROUPS[mode])
+        except ValueError as exc:
+            print(proc.stdout, file=sys.stderr)
+            raise SystemExit(f"文本回退报告无效：{exc}（{tree}）") from exc
         if proc.returncode != 0 and not any(code != 0 for code in codes_s.values()):
             print(proc.stdout, file=sys.stderr)
             raise SystemExit(
@@ -125,7 +134,11 @@ def run_once(tree: Path, mode: str) -> Round:
             load=load_average(),
         )
 
-    groups, codes, stats = parse_report(raw)
+    try:
+        groups, codes, stats = parse_report(raw, EXPECTED_GROUPS[mode])
+    except (TypeError, ValueError, KeyError) as exc:
+        print(proc.stdout, file=sys.stderr)
+        raise SystemExit(f"机器报告无效：{exc}（{tree}）") from exc
     if proc.returncode != 0 and not any(code != 0 for code in codes.values()):
         print(proc.stdout, file=sys.stderr)
         raise SystemExit(
@@ -140,29 +153,58 @@ def run_once(tree: Path, mode: str) -> Round:
     )
 
 
-def parse_report(
-    raw: dict[str, Any],
-) -> tuple[dict[str, int], dict[str, int], dict[str, str]]:
-    """`collect_output.sh` 的报告 → (逐组毫秒, 逐组退出码, 逐组统计行)。
+def _validate_labels(groups: dict[str, int], expected: tuple[str, ...]) -> None:
+    actual = set(groups)
+    wanted = set(expected)
+    missing = sorted(wanted - actual)
+    extra = sorted(actual - wanted)
+    if missing or extra:
+        raise ValueError(f"缺少组 {missing}，多余组 {extra}")
 
-    形状就是 `{"groups": [{label, code, ms, stat}]}`——写方与读方之间只有这一处契约，
-    `--selftest` 用固定样本钉住它（`scripts/test_rust_parallel.py --selftest` 的同一个惯例）。
-    """
+
+def parse_report(
+    raw: dict[str, Any], expected: tuple[str, ...]
+) -> tuple[dict[str, int], dict[str, int], dict[str, str]]:
+    """校验 `collect_output.sh` 报告并返回逐组耗时、退出码和统计行。"""
+    if not isinstance(raw, dict) or not isinstance(raw.get("groups"), list):
+        raise TypeError("groups 必须是列表")
+
     groups: dict[str, int] = {}
     codes: dict[str, int] = {}
     stats: dict[str, str] = {}
     for entry in raw["groups"]:
-        groups[entry["label"]] = int(entry["ms"])
-        codes[entry["label"]] = int(entry["code"])
-        stats[entry["label"]] = entry["stat"]
+        if not isinstance(entry, dict):
+            raise TypeError("组条目必须是对象")
+        if not {"label", "code", "ms", "stat"} <= entry.keys():
+            raise ValueError("组条目缺少字段")
+        label = entry["label"]
+        code = entry["code"]
+        ms = entry["ms"]
+        stat = entry["stat"]
+        if (
+            not isinstance(label, str)
+            or not isinstance(code, int)
+            or isinstance(code, bool)
+            or not isinstance(ms, int)
+            or isinstance(ms, bool)
+            or not isinstance(stat, str)
+        ):
+            raise TypeError("组条目字段类型无效")
+        if label in groups:
+            raise ValueError(f"组重复：{label}")
+        if not 0 <= code <= 255 or ms < 0:
+            raise ValueError(f"组条目数值无效：{label}")
+        groups[label] = ms
+        codes[label] = code
+        stats[label] = stat
+    _validate_labels(groups, expected)
     return groups, codes, stats
 
 
-#: 进展行只接受明确的完成或失败状态，避免未知文本被默认为成功。
+#: 进展行只接受完成或失败状态，失败原因由 shell 展示，机器只取 exit 数字。
 _HUMAN_PROGRESS = re.compile(
     r"^\s*└\s+(?P<label>\S+)\s+"
-    r"(?:(?P<passed>完成)|失败（(?:exit=(?P<code>\d+)|"
-    r"本轮未写出 \.code|本轮 \.code 无效)）)，用时\s+(?P<secs>\d+)s",
+    r"(?:(?P<passed>完成)|失败（(?P<failure>[^）]*)）)，用时\s+(?P<secs>\d+)s",
     re.MULTILINE,
 )
 
@@ -176,9 +218,11 @@ def parse_human_output(output: str) -> tuple[dict[str, int], dict[str, int]]:
         groups[label] = int(match.group("secs")) * 1000
         if match.group("passed"):
             codes[label] = 0
-        else:
-            code = int(match.group("code") or 1)
-            codes[label] = code if code else 1
+            continue
+        failure = match.group("failure") or ""
+        exit_match = re.fullmatch(r"exit=(\d+)", failure)
+        code = int(exit_match.group(1)) if exit_match else 1
+        codes[label] = code if 1 <= code <= 255 else 1
     return groups, codes
 
 
@@ -259,7 +303,7 @@ def selftest() -> int:
             {"label": "probe", "code": 1, "ms": 17000, "stat": "1 failed"},
         ]
     }
-    groups, codes, stats = parse_report(raw)
+    groups, codes, stats = parse_report(raw, ("python", "probe"))
     check("report groups", groups, {"python": 4800, "probe": 17000})
     check("report codes", codes, {"python": 0, "probe": 1})
     check("report stats", stats["probe"], "1 failed")
