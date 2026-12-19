@@ -100,20 +100,31 @@ _INDEXES = {
 ON trace_cursors (root, session_id) WHERE paused = 1""",
     "memory_trace_origin": """CREATE UNIQUE INDEX memory_trace_origin
 ON memory_documents (history_root, session_id, message_uuid, segment) WHERE source = 'trace'""",
-    "memory_document_time": "CREATE INDEX memory_document_time ON memory_documents (ts_us DESC, id DESC)",
+    # Reverse scans supply ts_us DESC and the implicit rowid (id) DESC.
+    "memory_document_time": "CREATE INDEX memory_document_time ON memory_documents (ts_us)",
     "memory_document_session": """CREATE INDEX memory_document_session
-ON memory_documents (session_id, ts_us DESC, id DESC)""",
+ON memory_documents (session_id, ts_us)""",
     "memory_document_workspace": """CREATE INDEX memory_document_workspace
-ON memory_documents (workspace, ts_us DESC, id DESC)""",
+ON memory_documents (workspace, ts_us)""",
     "memory_document_source": """CREATE INDEX memory_document_source
-ON memory_documents (source, ts_us DESC, id DESC)""",
+ON memory_documents (source, ts_us)""",
     "memory_document_rank": """CREATE INDEX memory_document_rank
-ON memory_documents (id, source, ts_us, session_id, workspace, model_name, message_uuid, history_root)""",
+ON memory_documents (id, source, ts_us, session_id, workspace)""",
 }
 _SCHEMA = {
     **{name: ("table", sql) for name, sql in _TABLES.items()},
     **{name: ("index", sql) for name, sql in _INDEXES.items()},
 }
+_HAS_PAUSED_TRACE = "SELECT 1 FROM trace_cursors WHERE paused = 1"
+_PAUSED_ID_LIMIT = 64
+# Start at paused cursors so the trace-origin index can find their documents directly.
+_PAUSED_TRACE_IDS = """
+    SELECT paused.id FROM trace_cursors AS c
+    CROSS JOIN memory_documents AS paused
+        ON paused.history_root = c.root AND paused.session_id = c.session_id
+    WHERE c.paused = 1 AND paused.source = 'trace'
+    LIMIT ?
+"""
 _VISIBLE_TRACE = """(d.source <> 'trace' OR NOT EXISTS (
     SELECT 1 FROM trace_cursors AS c
     WHERE c.root = d.history_root AND c.session_id = d.session_id AND c.paused = 1
@@ -306,9 +317,9 @@ def _get(conn: sqlite3.Connection, id: int) -> Document | None:
 
 
 def _trace_state(conn: sqlite3.Connection) -> TraceState:
-    has_trace, paused = conn.execute("""
+    has_trace, paused = conn.execute(f"""
         SELECT EXISTS (SELECT 1 FROM memory_documents WHERE source = 'trace'),
-               EXISTS (SELECT 1 FROM trace_cursors WHERE paused = 1)
+               EXISTS ({_HAS_PAUSED_TRACE})
         """).fetchone()
     return TraceState(bool(has_trace), bool(paused))
 
@@ -331,8 +342,6 @@ def _filters(filters: Filters) -> tuple[str, tuple[str | int, ...]]:
         if value is not None:
             clauses.append(f"AND {clause}")
             values.append(value)
-    if "trace" in filters.sources:
-        clauses.append(f"AND {_VISIBLE_TRACE}")
     return " ".join(clauses), tuple(values)
 
 
@@ -343,7 +352,10 @@ def _search_ids(
     values: tuple[str | int, ...],
     take: int,
     skip: int,
+    *,
+    covering: bool,
 ) -> list[tuple[int, MatchStage | None]]:
+    index = "INDEXED BY memory_document_rank" if covering else ""
     matches: list[tuple[int, MatchStage | None]] = []
     earlier: list[str] = []
     for stage in stages:
@@ -352,9 +364,8 @@ def _search_ids(
         if earlier:
             exclude = "AND d.id NOT IN (SELECT rowid FROM memory_fts WHERE memory_fts MATCH ?)"
             params = (*params, " OR ".join(earlier))
-        # The covering join ranks candidates without loading document bodies.
         candidates = f"""
-            FROM memory_fts JOIN memory_documents AS d INDEXED BY memory_document_rank
+            FROM memory_fts JOIN memory_documents AS d {index}
                 ON d.id = memory_fts.rowid
             WHERE memory_fts MATCH ? {filters} {exclude}
         """
@@ -382,6 +393,18 @@ def _search_ids(
 
 def _browse(conn: sqlite3.Connection, request: Browse) -> tuple[list[Hit], bool]:
     filters, values = _filters(request.filters)
+    paused_ids = (
+        conn.execute(_PAUSED_TRACE_IDS, (_PAUSED_ID_LIMIT + 1,)).fetchall()
+        if "trace" in request.filters.sources
+        else []
+    )
+    # Keep small exclusions covering and large ones bounded to per-candidate source checks.
+    check_paused_by_source = len(paused_ids) > _PAUSED_ID_LIMIT
+    if check_paused_by_source:
+        filters += f" AND {_VISIBLE_TRACE}"
+    elif paused_ids:
+        filters += f" AND d.id NOT IN ({_marks(len(paused_ids))})"
+        values += tuple(id for (id,) in paused_ids)
     limit, skip = request.page.limit, request.page.offset
     if request.text is None:
         rows = conn.execute(
@@ -393,8 +416,20 @@ def _browse(conn: sqlite3.Connection, request: Browse) -> tuple[list[Hit], bool]
         )
         matches: list[tuple[int, MatchStage | None]] = [(id, None) for (id,) in rows]
     else:
+        # These filters need metadata outside the covering rank index.
+        covering = (
+            not check_paused_by_source
+            and request.filters.model_name is None
+            and request.filters.message_uuid is None
+        )
         matches = _search_ids(
-            conn, search_stages(request.text), filters, values, limit + 1, skip
+            conn,
+            search_stages(request.text),
+            filters,
+            values,
+            limit + 1,
+            skip,
+            covering=covering,
         )
     page = matches[:limit]
     if not page:
