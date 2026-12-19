@@ -110,9 +110,8 @@ async fn start_gateway_outcome_with_mode(
         if let Ok(Ok(health)) = healthy
             && health.service == "wing-gateway"
         {
-            if strict_ready && let Ok(Some(status)) = child.try_wait() {
-                let last_lines = recent_log_lines(&log_path);
-                anyhow::bail!("Gateway exited immediately ({status}):\n{last_lines}");
+            if strict_ready {
+                child_exit_error(&mut child, &log_path)?;
             }
             let _ = writeln!(
                 io::stderr(),
@@ -123,15 +122,8 @@ async fn start_gateway_outcome_with_mode(
             return Ok(StartOutcome::Ready);
         }
 
-        if let Ok(Some(status)) = child.try_wait() {
-            let last_lines = recent_log_lines(&log_path);
-            anyhow::bail!("Gateway exited immediately ({status}):\n{last_lines}");
-        }
-
+        child_exit_error(&mut child, &log_path)?;
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
         tokio::time::sleep(Duration::from_millis(100).min(remaining)).await;
     }
 
@@ -153,6 +145,17 @@ fn recent_log_lines(log_path: &std::path::Path) -> String {
         .take(5)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn child_exit_error(
+    child: &mut std::process::Child,
+    log_path: &std::path::Path,
+) -> anyhow::Result<()> {
+    if let Some(status) = child.try_wait()? {
+        let last_lines = recent_log_lines(log_path);
+        anyhow::bail!("Gateway exited immediately ({status}):\n{last_lines}");
+    }
+    Ok(())
 }
 
 /// Spawn the gateway in its own session, without a controlling terminal.

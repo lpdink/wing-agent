@@ -70,30 +70,8 @@ pub async fn run(host: Option<String>, port: Option<u16>, json: bool) -> ExitCod
         Ok(outcome) => outcome,
         Err(e) => return report_start_failure(host, port, json, stop_label, e.to_string()),
     };
-    match start_outcome {
-        start::StartOutcome::Ready => {}
-        start::StartOutcome::AlreadyRunning => {
-            return report_start_failure(
-                host,
-                port,
-                json,
-                stop_label,
-                "gateway was already running and was not replaced".to_string(),
-            );
-        }
-        start::StartOutcome::SpawnedUnconfirmed { pid, log_path } => {
-            return report_start_failure(
-                host,
-                port,
-                json,
-                stop_label,
-                format!(
-                    "gateway process {pid} was spawned but did not become ready within 5s; \
-                     check logs at {}",
-                    log_path.display()
-                ),
-            );
-        }
+    if let Some(detail) = start_failure_detail(&start_outcome) {
+        return report_start_failure(host, port, json, stop_label, detail);
     }
 
     let output = RestartOutput {
@@ -112,6 +90,20 @@ pub async fn run(host: Option<String>, port: Option<u16>, json: bool) -> ExitCod
         ));
     }
     ExitCode::SUCCESS
+}
+
+fn start_failure_detail(outcome: &start::StartOutcome) -> Option<String> {
+    match outcome {
+        start::StartOutcome::Ready => None,
+        start::StartOutcome::AlreadyRunning => {
+            Some("gateway was already running and was not replaced".to_string())
+        }
+        start::StartOutcome::SpawnedUnconfirmed { pid, log_path } => Some(format!(
+            "gateway process {pid} was spawned but did not become ready within 5s; \
+             check logs at {}",
+            log_path.display()
+        )),
+    }
 }
 
 /// The stop half left the old process running: report it and start nothing.
@@ -163,4 +155,40 @@ fn report_start_failure(
         common::gateway_ws_url(&output.host, output.port)
     );
     ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn start_failure_detail_distinguishes_all_launch_outcomes() {
+        assert!(start_failure_detail(&start::StartOutcome::Ready).is_none());
+        assert_eq!(
+            start_failure_detail(&start::StartOutcome::AlreadyRunning).as_deref(),
+            Some("gateway was already running and was not replaced")
+        );
+        let detail = start_failure_detail(&start::StartOutcome::SpawnedUnconfirmed {
+            pid: 42,
+            log_path: PathBuf::from("/tmp/gateway.log"),
+        })
+        .unwrap();
+        assert!(detail.contains("process 42"));
+        assert!(detail.contains("/tmp/gateway.log"));
+    }
+
+    #[test]
+    fn start_failure_always_returns_failure() {
+        assert_eq!(
+            report_start_failure(
+                "127.0.0.1".into(),
+                32523,
+                true,
+                "not_running",
+                "launcher failed".into(),
+            ),
+            ExitCode::FAILURE
+        );
+    }
 }

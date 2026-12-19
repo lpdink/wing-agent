@@ -834,3 +834,32 @@ async fn port_listening(endpoint: &GatewayEndpoint) -> bool {
         Ok(Ok(_))
     )
 }
+
+#[cfg(test)]
+mod restart_endpoint_tests {
+    use super::*;
+
+    fn endpoint(http_base: &str) -> GatewayEndpoint {
+        GatewayEndpoint {
+            ws_url: String::new(),
+            http_base: http_base.to_string(),
+            api_key: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn port_listening_parses_the_authority_and_probes_it() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(port_listening(&endpoint(&format!("http://127.0.0.1:{port}"))).await);
+        drop(listener);
+        assert!(!port_listening(&endpoint(&format!("http://127.0.0.1:{port}"))).await);
+    }
+
+    #[tokio::test]
+    async fn port_listening_rejects_invalid_authorities() {
+        for base in ["not a URL", "mailto:user@example.com", "custom://127.0.0.1"] {
+            assert!(!port_listening(&endpoint(base)).await, "{base}");
+        }
+    }
+}

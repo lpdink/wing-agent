@@ -1,5 +1,6 @@
 //! `wing stop` — stop gateway daemon via HTTP.
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use super::backend_config::read_backend_gateway_config;
@@ -57,8 +58,7 @@ pub async fn stop_gateway_quiet(host: &str, port: u16) -> anyhow::Result<StopOut
 
     // Send shutdown request.
     let peer = match client.shutdown_with_peer().await {
-        Ok(Some(peer)) => peer,
-        Ok(None) => return Ok(StopOutcome::ShutdownInitiated),
+        Ok(peer) => peer,
         Err(wing_api_client::ApiClientError::Transport(e)) if e.is_connect() => {
             return Ok(StopOutcome::NotRunning);
         }
@@ -66,8 +66,25 @@ pub async fn stop_gateway_quiet(host: &str, port: u16) -> anyhow::Result<StopOut
             anyhow::bail!("Failed to stop gateway: {e}");
         }
     };
+    if let Some(outcome) = stop_outcome_without_peer(peer) {
+        return Ok(outcome);
+    }
+    let peer = peer.expect("a missing peer has already returned a stop outcome");
+    let confirmed = confirm_listener_closed(peer, Duration::from_secs(5)).await;
 
-    let confirmed = tokio::time::timeout(Duration::from_secs(5), async {
+    if confirmed {
+        Ok(StopOutcome::Stopped)
+    } else {
+        Ok(StopOutcome::ShutdownInitiated)
+    }
+}
+
+fn stop_outcome_without_peer(peer: Option<SocketAddr>) -> Option<StopOutcome> {
+    peer.is_none().then_some(StopOutcome::ShutdownInitiated)
+}
+
+async fn confirm_listener_closed(peer: SocketAddr, timeout: Duration) -> bool {
+    tokio::time::timeout(timeout, async {
         loop {
             match tokio::net::TcpStream::connect(peer).await {
                 Ok(stream) => drop(stream),
@@ -80,11 +97,31 @@ pub async fn stop_gateway_quiet(host: &str, port: u16) -> anyhow::Result<StopOut
         }
     })
     .await
-    .unwrap_or(false);
+    .unwrap_or(false)
+}
 
-    if confirmed {
-        Ok(StopOutcome::Stopped)
-    } else {
-        Ok(StopOutcome::ShutdownInitiated)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_shutdown_peer_cannot_confirm_stop() {
+        assert_eq!(
+            stop_outcome_without_peer(None),
+            Some(StopOutcome::ShutdownInitiated)
+        );
+        assert_eq!(
+            stop_outcome_without_peer(Some("127.0.0.1:1".parse().unwrap())),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn listener_confirmation_requires_connection_refused() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+        assert!(!confirm_listener_closed(peer, Duration::from_millis(20)).await);
+        drop(listener);
+        assert!(confirm_listener_closed(peer, Duration::from_secs(1)).await);
     }
 }
