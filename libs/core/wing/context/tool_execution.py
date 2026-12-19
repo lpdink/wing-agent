@@ -41,6 +41,8 @@ class ToolExecutionRecovery:
 def classify_tool_execution(
     nodes: Iterable[ChainNode],
     expected_tool_calls: Sequence[ToolCall] = (),
+    *,
+    tool_message_nodes: Iterable[ChainNode] | None = None,
 ) -> list[ToolExecutionRecovery]:
     """Classify lifecycle facts without treating them as model messages.
 
@@ -51,8 +53,12 @@ def classify_tool_execution(
     finished: dict[str, ToolExecutionFinishedEvent] = {}
     tool_messages: dict[str, Message] = {}
     tool_message_counts: dict[str, int] = {}
+    all_nodes = list(nodes)
+    message_nodes = (
+        all_nodes if tool_message_nodes is None else list(tool_message_nodes)
+    )
 
-    for node in nodes:
+    for node in all_nodes:
         if isinstance(node, ToolExecutionStartedEvent):
             if node.tool_call_id in started:
                 raise ToolExecutionHistoryError(
@@ -69,7 +75,8 @@ def classify_tool_execution(
             if not node.tool_call_id:
                 raise ToolExecutionHistoryError("finished fact has an empty identifier")
             finished[node.tool_call_id] = node
-        elif isinstance(node, Message) and node.role == "tool" and node.tool_call_id:
+    for node in message_nodes:
+        if isinstance(node, Message) and node.role == "tool" and node.tool_call_id:
             tool_message_counts[node.tool_call_id] = (
                 tool_message_counts.get(node.tool_call_id, 0) + 1
             )

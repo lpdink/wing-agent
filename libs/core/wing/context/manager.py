@@ -1126,7 +1126,8 @@ class ContextManager:
             raise ToolExecutionHistoryError(
                 "unreadable lifecycle records: " + "; ".join(lifecycle_errors)
             )
-        return classify_tool_execution(self._messages.all_items())
+        active_chain = self._messages.active_chain
+        return classify_tool_execution(active_chain, tool_message_nodes=active_chain)
 
     def _last_prompt_tokens(self) -> int | None:
         """服务端回传的真实 context 大小（信任区间里最后一条 assistant 的 usage）。

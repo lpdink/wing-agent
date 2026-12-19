@@ -12,7 +12,11 @@ import pytest
 
 from _support import default_compactor, make_cm, make_tool
 from wing.agent.event_sink import AgentEventSink, ToolExecutionCompletion
-from wing.agent.tool_executor import InterruptedToolResults, ToolExecutor
+from wing.agent.tool_executor import (
+    InterruptedToolResults,
+    ToolExecutor,
+    _execution_barrier,
+)
 from wing.chain import TrackedList
 from wing.context import ContextManager
 from wing.context.tool_execution import (
@@ -20,6 +24,7 @@ from wing.context.tool_execution import (
     classify_tool_execution,
 )
 from wing.event import (
+    DiffContentEvent,
     FACT_EVENTS,
     ToolExecutionFinishedEvent,
     ToolExecutionStartedEvent,
@@ -94,6 +99,29 @@ def test_recovery_classifier_fails_closed_for_invalid_history() -> None:
         classify_tool_execution([_started(), _finished()])
 
 
+def test_recovery_rejects_empty_lifecycle_identifiers() -> None:
+    invalid_start = ToolExecutionStartedEvent.model_construct(
+        tool_call_id="", tool_name=""
+    )
+    invalid_finish = ToolExecutionFinishedEvent.model_construct(tool_call_id="")
+    with pytest.raises(ToolExecutionHistoryError, match="empty"):
+        classify_tool_execution([invalid_start])
+    with pytest.raises(ToolExecutionHistoryError, match="empty"):
+        classify_tool_execution([invalid_finish])
+
+
+def test_recovery_uses_active_tool_message_after_relink() -> None:
+    old_tool = _tool_message()
+    active_tool = _tool_message()
+    nodes = [_started(), old_tool, active_tool, _finished()]
+
+    assert classify_tool_execution(nodes, tool_message_nodes=[active_tool])[
+        0
+    ].state == ("committed")
+    with pytest.raises(ToolExecutionHistoryError, match="duplicate tool message"):
+        classify_tool_execution(nodes)
+
+
 def test_context_filters_lifecycle_facts_from_model_context() -> None:
     chain: TrackedList = TrackedList(MemoryMessageLog())
     chain.extend([_started(), Message(role="user", content="hi"), _tool_message()])
@@ -164,6 +192,68 @@ async def test_executor_records_non_success_outcomes() -> None:
     with pytest.raises(InterruptedToolResults):
         await task
     assert [fact.outcome for fact in executor.take_finished_facts()] == ["interrupted"]
+
+
+def test_execution_barrier_is_opt_in_and_releasable(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("WING_TOOL_EXECUTION_BARRIER", "test")
+    monkeypatch.setenv("WING_TOOL_EXECUTION_BARRIER_DIR", str(tmp_path))
+    (tmp_path / "release").write_text("ok", encoding="utf-8")
+
+    _execution_barrier("test")
+    assert (tmp_path / "entered").read_text(encoding="utf-8") == "test"
+
+
+@pytest.mark.asyncio
+async def test_started_write_failure_clears_executor_state(monkeypatch) -> None:
+    sink = AgentEventSink(session_id="session-1")
+    executor = ToolExecutor(sink)
+
+    def fail(_calls) -> None:
+        raise RuntimeError("started write failed")
+
+    monkeypatch.setattr(sink, "tool_execution_started", fail)
+    with pytest.raises(RuntimeError, match="started write failed"):
+        await executor.execute(
+            [ToolCall(id="call-1", name="Read", arguments={})],
+            "model",
+            durable_lifecycle=True,
+        )
+    assert executor.tool_execution_timings() == {}
+
+
+def test_lifecycle_writer_rejects_bad_batches() -> None:
+    context = ContextManager(
+        session_id="session-1",
+        messages=TrackedList(MemoryMessageLog()),
+        system_prompt="",
+        compactor=default_compactor(),
+    )
+    with pytest.raises(ToolExecutionHistoryError, match="finished fact"):
+        context.append_events([_finished()])
+    context._messages._load_errors.append("type='tool_execution_started'")
+    with pytest.raises(ToolExecutionHistoryError, match="unreadable"):
+        context.append_events([])
+    context._messages._load_errors.clear()
+    context._messages.append(_started())
+    context._messages.append(_started())
+    with pytest.raises(ToolExecutionHistoryError, match="duplicate lifecycle"):
+        context.append_events([])
+    with pytest.raises(TypeError, match="unrelated"):
+        AgentEventSink(
+            session_id="session-1", append_events=context.append_events
+        )._append_lifecycle_batch(
+            [
+                DiffContentEvent(
+                    old_start_line=1,
+                    new_start_line=1,
+                    tool_call_id="c",
+                    path="p",
+                    new_text="x",
+                )
+            ]
+        )
 
 
 def test_lifecycle_writes_are_three_fsync_batches(tmp_path: Path) -> None:
