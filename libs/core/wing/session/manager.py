@@ -87,6 +87,7 @@ from .tags import PIN_TAG, TagMutation, apply_tag_ops, sanitize_tag_meta, saniti
 from .template import AgentTemplate, AgentTemplateManager
 
 if TYPE_CHECKING:
+    from wing.memory.service import MemoryService
     from wing.event import WingEvent
 
 
@@ -217,6 +218,7 @@ class SessionManager:
         default_backend: str = "file",
         *,
         list_observer: SessionListObserver | None = None,
+        memory: MemoryService | None = None,
     ) -> None:
         if not stores:
             raise ValueError("stores cannot be empty")
@@ -228,6 +230,7 @@ class SessionManager:
         # 谁拥有 ``self._sessions``：列表投影的跨线程入口（``snapshot_live_sessions``）
         # 只允许在这个线程上取内存态（见那里的 RuntimeError 说明）。
         self._owner_thread = threading.get_ident()
+        self._memory = memory
         self._stores = stores
         self._default_backend = default_backend
         self._list_observer = list_observer
@@ -425,6 +428,7 @@ class SessionManager:
         messages: TrackedList[ChainNode] = TrackedList(store.open_log(sid))
 
         session = Session.from_template(
+            memory=self._memory,
             template=template,
             session_id=sid,
             messages=messages,
@@ -637,6 +641,7 @@ class SessionManager:
         # workspace=None 构建、patterns 退化到进程 cwd 展开，把错误文件加载进系统提示词（`Session.__init__` 的事后回填
         # 救不回来——rules/skills 在 CM.__init__ 里就已急切加载并缓存）。
         session = Session.from_template(
+            memory=self._memory,
             template=tpl,
             session_id=resolved,
             messages=messages,
@@ -781,6 +786,7 @@ class SessionManager:
             source.agent, name=source.template_name, model_id=source.model_id
         )
         new_session = Session.from_template(
+            memory=self._memory,
             template=template,
             session_id=new_session_id,
             messages=new_messages,

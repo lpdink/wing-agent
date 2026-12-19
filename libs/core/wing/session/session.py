@@ -74,6 +74,7 @@ from .tags import TagMutation, apply_tag_ops, sanitize_tag_meta, sanitize_tags
 from .usage import UsageTracker
 
 if TYPE_CHECKING:
+    from wing.memory.service import MemoryService
     from wing.agent import WingAgent
     from wing.agent.inbox import InputRequestIds
     from wing.event.base import AgentInfo, SessionStatus
@@ -190,6 +191,7 @@ def _build_runtime(
     store: SessionStore,
     workspace: str | None,
     *,
+    memory: MemoryService | None = None,
     input_request_ids: InputRequestIds | None = None,
 ) -> tuple[ContextManager, "WingAgent"]:
     """按模板装配一对 (ContextManager, WingAgent)。
@@ -222,6 +224,7 @@ def _build_runtime(
         max_turns=template.max_turns,
         yolo=template.yolo,
         media=media,
+        memory=memory,
         input_request_ids=input_request_ids,
     )
     return context_manager, agent
@@ -361,6 +364,8 @@ class Session:
         messages: TrackedList[ChainNode],
         store: SessionStore,
         workspace: str | None = None,
+        *,
+        memory: MemoryService | None = None,
     ) -> "Session":
         """从模板构建全新 Session。
 
@@ -372,7 +377,7 @@ class Session:
             workspace: 工作目录
         """
         context_manager, agent = _build_runtime(
-            template, session_id, messages, store, workspace
+            template, session_id, messages, store, workspace, memory=memory
         )
 
         session = cls(
@@ -464,6 +469,7 @@ class Session:
             self._messages,
             self._store,
             self._metadata.workspace,
+            memory=old_agent.memory,
             input_request_ids=old_agent.input_request_ids,
         )
         old_agent.on_status_change = None

@@ -56,6 +56,7 @@ from .react_loop import ReActLoop
 from .tool_executor import ToolExecutor, _current_tool_call_id
 
 if TYPE_CHECKING:
+    from wing.memory.service import MemoryService
     from wing.aside import AsideResult, AsideSpec
     from wing.event import PendingUserMessage
     from wing.media import MediaAccess
@@ -108,7 +109,9 @@ class WingAgent:
         yolo: bool | None = None,
         media: MediaAccess | None = None,
         input_request_ids: InputRequestIds | None = None,
+        memory: MemoryService | None = None,
     ) -> None:
+        self.memory = memory
         self.model = model
         self._provider_name = provider_name
         self.context_manager = context_manager

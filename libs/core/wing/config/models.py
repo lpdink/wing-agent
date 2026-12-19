@@ -542,6 +542,25 @@ class ArchiveConfig(BaseModel):
     )
 
 
+class MemoryConfig(BaseModel):
+    dream_idle_seconds: float | None = S(
+        doc="累计六次成功主调用后，连续空闲多少秒才整理记忆（null 关闭）",
+        notes="仅文件会话。设置为 270 即开启，每次整理会额外向当前模型发送上下文并可能产生费用。",
+        apply=ApplyScope.RESTART,
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+        strict=True,
+    )
+    index_history: bool = S(
+        doc="后台索引文件会话的历史轨迹",
+        notes="包括存量、归档和已回退的内容。可能含敏感信息，同一 WING_HOME 跨工作目录可查。关闭只隐藏轨迹，不删除磁盘副本。",
+        apply=ApplyScope.RESTART,
+        default=False,
+        strict=True,
+    )
+
+
 class SessionsConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -1069,6 +1088,11 @@ class Config(BaseModel):
         default_factory=SessionsConfig,
     )
     # ── Gateway ────────────────────────────────────
+    memory: MemoryConfig = S(
+        doc="跨会话记忆（同一 WING_HOME 共享）",
+        apply=ApplyScope.RESTART,
+        default_factory=MemoryConfig,
+    )
     gateway: GatewayConfig = S(
         doc="网关服务配置",
         apply=ApplyScope.RESTART,
