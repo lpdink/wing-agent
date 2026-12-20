@@ -870,7 +870,6 @@ impl SessionHub {
             }
         };
         if !known {
-            self.close_mcp(session_id).await;
             return;
         }
         self.close_mcp(session_id).await;

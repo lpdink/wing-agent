@@ -444,7 +444,16 @@ async fn create_session(
                     )));
                 }
             };
-            Some(merge_tools(resolved.tools, refs))
+            let base_refs = match registry_tool_refs(hub, &resolved.tools).await {
+                Ok(refs) => refs,
+                Err(error) => {
+                    if let Some(supervisor) = supervisor.take() {
+                        supervisor.close().await;
+                    }
+                    return Err(error);
+                }
+            };
+            Some(merge_tools(base_refs, refs))
         }
     } else {
         None
@@ -500,6 +509,26 @@ fn merge_tools(mut existing: Vec<String>, additions: &[String]) -> Vec<String> {
         }
     }
     existing
+}
+
+async fn registry_tool_refs(
+    hub: &Arc<SessionHub>,
+    effective_names: &[String],
+) -> Result<Vec<String>, Error> {
+    let listed = hub.http.list_tools().await.map_err(|error| {
+        Error::internal_error().data(format!("Gateway tools could not be listed: {error}"))
+    })?;
+    let mut refs = Vec::new();
+    for name in effective_names {
+        if let Some(tool) = listed.tools.iter().find(|tool| tool.llm_name == *name) {
+            refs.push(tool.ref_field.clone());
+        } else if !name.starts_with("mcp_") {
+            return Err(Error::internal_error().data(format!(
+                "Gateway registry has no tool reference for LLM tool '{name}'"
+            )));
+        }
+    }
+    Ok(refs)
 }
 
 /// 会话的模型 config options：取不到 / 空表都**不广告**（返回 None），只记日志。
@@ -748,7 +777,16 @@ async fn restore_session(
                     )));
                 }
             };
-            Some(merge_tools(agent.tools, mcp.tool_refs()))
+            let base_refs = match registry_tool_refs(hub, &agent.tools).await {
+                Ok(refs) => refs,
+                Err(error) => {
+                    if let Some(supervisor) = supervisor.take() {
+                        supervisor.close().await;
+                    }
+                    return Err(error);
+                }
+            };
+            Some(merge_tools(base_refs, mcp.tool_refs()))
         }
     } else {
         None

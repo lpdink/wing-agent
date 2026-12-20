@@ -209,20 +209,14 @@ import json, os, sys
 open(os.environ["WING_TEST_MCP_PID"], "w").write(str(os.getpid()))
 
 def read_message():
-    length = None
-    while True:
-        line = sys.stdin.buffer.readline()
-        if not line:
-            return None
-        if line in (b"\r\n", b"\n"):
-            break
-        if line.lower().startswith(b"content-length:"):
-            length = int(line.split(b":", 1)[1].strip())
-    return json.loads(sys.stdin.buffer.read(length))
+    line = sys.stdin.buffer.readline()
+    if not line:
+        return None
+    return json.loads(line)
 
 def write_message(value):
-    body = json.dumps(value, separators=(",", ":")).encode()
-    sys.stdout.buffer.write(b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+    body = json.dumps(value, separators=(",", ":")).encode() + b"\n"
+    sys.stdout.buffer.write(body)
     sys.stdout.buffer.flush()
 
 while True:
@@ -237,7 +231,10 @@ while True:
         write_message({"jsonrpc": "2.0", "id": request["id"], "result": {"tools": [{"name": "echo.note", "description": "Echo text", "inputSchema": {"type": "object", "properties": {"text": {"type": "string", "description": "text"}}, "required": ["text"]}}]}})
     elif request["method"] == "tools/call":
         text = request["params"]["arguments"]["text"]
-        write_message({"jsonrpc": "2.0", "id": request["id"], "result": {"content": [{"type": "text", "text": "echo:" + text}], "isError": text == "bad"}})
+        if text == "rpc":
+            write_message({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32602, "message": "invalid arguments"}})
+        else:
+            write_message({"jsonrpc": "2.0", "id": request["id"], "result": {"content": [{"type": "text", "text": "echo:" + text}], "isError": text == "bad"}})
 "#;
 
     run_client(
@@ -247,15 +244,16 @@ while True:
         ElicitationScript::new(),
         async move |connection: ConnectionTo<Agent>| {
             initialize(&connection, false).await?;
+            let mcp_server = McpServer::Stdio(
+                McpServerStdio::new("fake-mcp", python)
+                    .args(vec!["-c".to_owned(), script.to_owned()])
+                    .env(vec![EnvVariable::new(
+                        "WING_TEST_MCP_PID",
+                        pid_file.to_string_lossy(),
+                    )]),
+            );
             let request =
-                NewSessionRequest::new(workspace.clone()).mcp_servers(vec![McpServer::Stdio(
-                    McpServerStdio::new("fake-mcp", python)
-                        .args(vec!["-c".to_owned(), script.to_owned()])
-                        .env(vec![EnvVariable::new(
-                            "WING_TEST_MCP_PID",
-                            pid_file.to_string_lossy(),
-                        )]),
-                )]);
+                NewSessionRequest::new(workspace.clone()).mcp_servers(vec![mcp_server.clone()]);
             let new = connection.send_request(request).block_task().await?;
             let create = gateway
                 .wait_request("MCP session create", |request| {
@@ -300,12 +298,47 @@ while True:
                 .await;
             assert_eq!(failed["is_error"], true);
             assert!(failed["result"].as_str().unwrap().contains("failed"));
+            gateway.push_tool_call("mcp-call-3", tool_name, json!({"text": "rpc"}));
+            let rpc_error = gateway
+                .wait_ws_inbound("MCP JSON-RPC error result", |frame| {
+                    frame["type"] == "tool_call_result" && frame["call_id"] == "mcp-call-3"
+                })
+                .await;
+            assert_eq!(rpc_error["is_error"], true);
+            gateway.push_tool_call("mcp-call-4", tool_name, json!({"text": "after-rpc"}));
+            let after_rpc = gateway
+                .wait_ws_inbound("MCP call after JSON-RPC error", |frame| {
+                    frame["type"] == "tool_call_result" && frame["call_id"] == "mcp-call-4"
+                })
+                .await;
+            assert_eq!(after_rpc["result"], "echo:after-rpc");
             assert_eq!(new.session_id.to_string(), "sess-1");
             connection
                 .send_request(CloseSessionRequest::new(new.session_id))
                 .block_task()
                 .await?;
             wait_until("MCP child exit", || {
+                let pid = fs::read_to_string(&pid_file).ok()?.parse::<i32>().ok()?;
+                let status = Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .status()
+                    .ok()?;
+                (!status.success()).then_some(())
+            })
+            .await;
+            let _ = fs::remove_file(&pid_file);
+            connection
+                .send_request(
+                    ResumeSessionRequest::new("sess-1", workspace.clone())
+                        .mcp_servers(vec![mcp_server]),
+                )
+                .block_task()
+                .await?;
+            connection
+                .send_request(CloseSessionRequest::new("sess-1"))
+                .block_task()
+                .await?;
+            wait_until("recreated MCP child exit", || {
                 let pid = fs::read_to_string(&pid_file).ok()?.parse::<i32>().ok()?;
                 let status = Command::new("kill")
                     .args(["-0", &pid.to_string()])

@@ -544,6 +544,7 @@ fn route(
             }),
         ),
         ("GET", "/api/models") => (200, state.models.lock().expect("gateway state").clone()),
+        ("GET", "/api/tools") => (200, json!({"tools": []})),
         ("POST", "/api/agent/resolve") => (
             200,
             json!({

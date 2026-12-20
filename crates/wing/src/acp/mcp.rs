@@ -9,7 +9,7 @@ use std::time::Duration;
 use agent_client_protocol::schema::v1::{McpServer, McpServerStdio};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::{Mutex, Notify, oneshot};
 use tokio::task::JoinHandle;
@@ -19,7 +19,6 @@ use wing_api_client::tool_host::ToolHost;
 
 const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
-const MAX_HEADER_BYTES: usize = 8192;
 const MAX_TOOLS: usize = 100;
 const MCP_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -34,7 +33,15 @@ pub struct McpSupervisor {
 
 struct ServerHandle {
     shutdown: Option<oneshot::Sender<()>>,
-    task: JoinHandle<()>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl Drop for ServerHandle {
+    fn drop(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+    }
 }
 
 struct McpFailure {
@@ -129,7 +136,9 @@ impl McpSupervisor {
             if let Some(shutdown) = server.shutdown.take() {
                 let _ = shutdown.send(());
             }
-            tasks.push(&mut server.task);
+            if let Some(task) = server.task.as_mut() {
+                tasks.push(task);
+            }
         }
         for task in tasks {
             let _ = tokio::time::timeout(MCP_CALL_TIMEOUT, task).await;
@@ -142,8 +151,10 @@ impl McpSupervisor {
                 let _ = shutdown.send(());
             }
         }
-        for server in handles {
-            let _ = tokio::time::timeout(MCP_CALL_TIMEOUT, server.task).await;
+        for mut server in handles {
+            if let Some(task) = server.task.take() {
+                let _ = tokio::time::timeout(MCP_CALL_TIMEOUT, task).await;
+            }
         }
     }
 }
@@ -170,7 +181,7 @@ async fn start_server(
         .args(&config.args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
+        .stderr(std::process::Stdio::inherit());
     for env in &config.env {
         command.env(&env.name, &env.value);
     }
@@ -223,13 +234,22 @@ async fn start_server(
     let mut builder = ToolHost::builder(&client_id, ws_url).api_key(api_key);
     for (spec, source_name) in tools {
         let call_transport = Arc::clone(&transport);
+        let call_failure = Arc::clone(&failure);
         let server_name = config.name.clone();
         builder = builder.remote_tool(spec, move |arguments| {
             let call_transport = Arc::clone(&call_transport);
+            let call_failure = Arc::clone(&call_failure);
             let server_name = server_name.clone();
             let source_name = source_name.clone();
             Box::pin(async move {
-                call_tool(call_transport, &server_name, &source_name, arguments).await
+                call_tool(
+                    call_transport,
+                    call_failure,
+                    &server_name,
+                    &source_name,
+                    arguments,
+                )
+                .await
             })
         });
     }
@@ -265,7 +285,7 @@ async fn start_server(
     Ok((
         ServerHandle {
             shutdown: Some(shutdown),
-            task,
+            task: Some(task),
         },
         refs,
     ))
@@ -366,31 +386,33 @@ async fn discover(
 
 async fn call_tool(
     transport: Arc<Mutex<McpTransport>>,
+    failure: Arc<McpFailure>,
     server: &str,
     tool: &str,
     arguments: HashMap<String, Value>,
 ) -> Result<String, String> {
-    let failure = match tokio::time::timeout(MCP_CALL_TIMEOUT, transport.lock()).await {
-        Ok(transport) => Arc::clone(&transport.failure),
+    let mut transport = match tokio::time::timeout(MCP_CALL_TIMEOUT, transport.lock()).await {
+        Ok(transport) => transport,
         Err(_) => {
             return Err(format!(
                 "MCP server '{server}' tool '{tool}' call timed out before dispatch"
             ));
         }
     };
-    let result = match tokio::time::timeout(MCP_CALL_TIMEOUT, async {
-        let mut transport = transport.lock().await;
-        transport
-            .request(
-                "tools/call",
-                json!({"name": tool, "arguments": Value::Object(arguments.into_iter().collect())}),
-            )
-            .await
-    })
+    let result = match tokio::time::timeout(
+        MCP_CALL_TIMEOUT,
+        transport.request(
+            "tools/call",
+            json!({"name": tool, "arguments": Value::Object(arguments.into_iter().collect())}),
+        ),
+    )
     .await
     {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => {
+            if let Some(error) = error.strip_prefix("MCP_APPLICATION_ERROR: ") {
+                return Err(error.to_owned());
+            }
             failure.mark();
             return Err(error);
         }
@@ -493,7 +515,7 @@ impl McpTransport {
             }
             if let Some(error) = value.get("error") {
                 return Err(format!(
-                    "MCP server '{}' returned JSON-RPC error: {error}",
+                    "MCP_APPLICATION_ERROR: MCP server '{}' returned JSON-RPC error: {error}",
                     self.server
                 ));
             }
@@ -506,16 +528,12 @@ impl McpTransport {
 }
 
 async fn write_frame(stdin: &mut tokio::process::ChildStdin, value: &Value) -> Result<(), String> {
-    let body = serde_json::to_vec(value)
+    let mut body = serde_json::to_vec(value)
         .map_err(|error| format!("MCP request encoding failed: {error}"))?;
-    if body.len() > MAX_FRAME_BYTES {
+    if body.len() >= MAX_FRAME_BYTES {
         return Err(format!("MCP request exceeds {MAX_FRAME_BYTES} byte limit"));
     }
-    let header = format!("Content-Length: {}\r\n\r\n", body.len());
-    stdin
-        .write_all(header.as_bytes())
-        .await
-        .map_err(|error| format!("MCP stdio write failed: {error}"))?;
+    body.push(b'\n');
     stdin
         .write_all(&body)
         .await
@@ -527,53 +545,28 @@ async fn write_frame(stdin: &mut tokio::process::ChildStdin, value: &Value) -> R
 }
 
 async fn read_frame(stdout: &mut BufReader<ChildStdout>, server: &str) -> Result<Value, String> {
-    let mut content_length = None;
-    loop {
-        let mut line = Vec::new();
-        let bytes = stdout
-            .read_until(b'\n', &mut line)
-            .await
-            .map_err(|error| format!("MCP server '{server}' framing read failed: {error}"))?;
-        if bytes == 0 {
-            return Err(format!(
-                "MCP server '{server}' exited before returning a response"
-            ));
-        }
-        if line.len() > MAX_HEADER_BYTES {
-            return Err(format!(
-                "MCP server '{server}' sent an oversized framing header"
-            ));
-        }
-        if line == b"\r\n" || line == b"\n" {
-            break;
-        }
-        let line = std::str::from_utf8(&line)
-            .map_err(|_| format!("MCP server '{server}' sent a non-UTF-8 framing header"))?;
-        let Some((name, value)) = line.trim_end().split_once(':') else {
-            return Err(format!(
-                "MCP server '{server}' sent an invalid framing header"
-            ));
-        };
-        if name.eq_ignore_ascii_case("content-length") {
-            content_length =
-                Some(value.trim().parse::<usize>().map_err(|_| {
-                    format!("MCP server '{server}' sent an invalid Content-Length")
-                })?);
-        }
-    }
-    let length = content_length
-        .ok_or_else(|| format!("MCP server '{server}' response omitted Content-Length"))?;
-    if length > MAX_FRAME_BYTES {
+    let mut line = Vec::new();
+    let bytes = stdout
+        .read_until(b'\n', &mut line)
+        .await
+        .map_err(|error| format!("MCP server '{server}' framing read failed: {error}"))?;
+    if bytes == 0 {
         return Err(format!(
-            "MCP server '{server}' response exceeds {MAX_FRAME_BYTES} byte limit"
+            "MCP server '{server}' exited before returning a response"
         ));
     }
-    let mut body = vec![0; length];
-    stdout
-        .read_exact(&mut body)
-        .await
-        .map_err(|error| format!("MCP server '{server}' response body read failed: {error}"))?;
-    serde_json::from_slice(&body)
+    if line.len() > MAX_FRAME_BYTES {
+        return Err(format!(
+            "MCP server '{server}' sent an oversized JSON-RPC line"
+        ));
+    }
+    while matches!(line.last(), Some(b'\n' | b'\r')) {
+        line.pop();
+    }
+    if line.is_empty() {
+        return Err(format!("MCP server '{server}' sent an empty JSON-RPC line"));
+    }
+    serde_json::from_slice(&line)
         .map_err(|error| format!("MCP server '{server}' returned invalid JSON: {error}"))
 }
 
@@ -648,20 +641,26 @@ fn convert_input_schema(
     if object.get("type").and_then(Value::as_str) != Some("object") {
         return Err(reason(server, tool, "inputSchema.type must be object"));
     }
-    let properties = object
-        .get("properties")
-        .and_then(Value::as_object)
-        .ok_or_else(|| reason(server, tool, "inputSchema.properties must be an object"))?;
+    let properties = match object.get("properties") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_object()
+                .ok_or_else(|| reason(server, tool, "inputSchema.properties must be an object"))?,
+        ),
+    };
     let required = required_names(object.get("required"), server, tool)?;
-    let mut params = Vec::with_capacity(properties.len());
-    for (name, property) in properties {
-        params.push(convert_param(
-            server,
-            tool,
-            name,
-            property,
-            required.contains(name),
-        )?);
+    let mut params = Vec::with_capacity(properties.map_or(0, |properties| properties.len()));
+    if let Some(properties) = properties {
+        for (name, property) in properties {
+            params.push(convert_param(
+                server,
+                tool,
+                name,
+                property,
+                required.contains(name),
+            )?);
+        }
     }
     Ok(params)
 }
