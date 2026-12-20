@@ -66,6 +66,7 @@ class ResponseAssembler:
         self._blocks: dict[int, _BlockState] = {}
         self._usage = UsageSnapshot(request_id=request_id)
         self._stop_reason: str | None = None
+        self._empty = False
         self._tool_attempted = False
         self.first_token_ts: float | None = None
         self._final_tool_calls: list[ToolCall] = []
@@ -178,6 +179,7 @@ class ResponseAssembler:
             elif isinstance(event, GenerationFinished):
                 if self._stop_reason is None and event.stop_reason is not None:
                     self._stop_reason = event.stop_reason
+                self._empty = event.empty
             elif isinstance(event, ProviderFailure):
                 self._failure = event
                 self.request_id = event.request_id or self.request_id
@@ -230,7 +232,7 @@ class ResponseAssembler:
                     "cached_tokens": 0,
                 }
             )
-        content_blocks = self.content_blocks()
+        content_blocks = [] if self._empty else self.content_blocks()
         text = (
             "".join(
                 block.text for block in content_blocks if isinstance(block, TextBlock)

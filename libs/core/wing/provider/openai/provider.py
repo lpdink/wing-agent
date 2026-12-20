@@ -1,8 +1,8 @@
 # wing/provider/openai/provider.py
 """OpenAI 兼容协议 Provider — 基于 httpx 实现。
 
-实现按子包内三层切分：请求期消息序列化在 ``serialize``，流状态与处理器在
-``stream``；本模块承载 provider 对象（生命周期 / 公共 API / 状态 / 请求构造 / 泵）。
+实现按子包内两层切分：请求期消息序列化在 ``serialize``，本模块承载
+provider 对象、SSE 事件翻译和请求泵。领域结果由共享 assembler 收口。
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from wing.provider.events import (
     TextDelta,
     ToolArgumentsDelta,
     UsageSnapshot,
+    ProviderFailure,
 )
 from wing.provider.base import (
     ModelProvider,
@@ -33,7 +34,6 @@ from wing.provider.base import (
     configured_thinking,
 )
 from wing.provider.openai.serialize import _SerializeMixin
-from wing.provider.openai.stream import _StreamMixin
 from wing.provider.transport import (
     STREAM_IDLE_TIMEOUT,
     await_post,
@@ -70,7 +70,7 @@ def _usage_of(usage_data: dict) -> tuple[int, int, int]:
     )
 
 
-class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
+class OpenAICompatProvider(_SerializeMixin, ModelProvider):
     """OpenAI 兼容协议 provider（httpx 实现）。
 
     无状态：实例只含配置与连接池；会话级参数（session id / 会话媒体 / 开关）
@@ -148,12 +148,10 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
     def pending_tool_calls(
         self, accumulator: StreamAccumulator | None
     ) -> list[PendingToolView]:
-        """未终结 tool 调用投影——数据源 `state.pending`。
+        """未终结 tool 调用投影，来源是 assembler 的块状态。
 
-        与 `snapshot_blocks` 判定互斥：snapshot 只取已完成工具
-        （finish_reason=tool_calls 时解析入列并 clear pending），仍在 `pending`
-        中的即未终结调用。投影本体见 :func:`wing.provider.base.pending_views`。
-        截断检测走 `unfinished_tool_calls()`（不做 id 过滤的计数口径）。
+        与 `snapshot_blocks` 判定互斥，截断检测走
+        `unfinished_tool_calls()` 的完整计数口径。
         """
         state = accumulator.state if accumulator is not None else None
         if not isinstance(state, ResponseAssembler):
@@ -442,6 +440,17 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                 include_usage=False,
                 include_flat=False,
             )
+        except Exception as error:
+            assembler.consume(
+                [
+                    ProviderFailure(
+                        error_class=getattr(error, "error_class", type(error).__name__),
+                        message=str(error),
+                        request_id=request_id,
+                    )
+                ]
+            )
+            raise
         finally:
             await resp.aclose()
 

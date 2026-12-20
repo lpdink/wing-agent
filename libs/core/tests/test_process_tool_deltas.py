@@ -48,3 +48,29 @@ def test_arguments_are_parsed_only_at_block_finish():
     assembler.consume([BlockFinished(index=2)])
     result = assembler.finish()
     assert result.tool_calls and result.tool_calls[0].arguments == {"command": "ls"}
+
+
+def test_invalid_tool_argument_shapes_keep_error_details_without_raising():
+    from wing.provider.base import parse_tool_args
+
+    for raw in ('{"command":', "[1, 2]", '{"value":"\\ud800"}'):
+        arguments, error = parse_tool_args(raw)
+        assert arguments == {}
+        assert error
+
+
+def test_multiple_tool_indexes_keep_independent_argument_buffers():
+    assembler = ResponseAssembler()
+    assembler.consume(
+        [
+            BlockStarted(2, "tool_use", tool_id="a", tool_name="Bash"),
+            ToolArgumentsDelta(2, '{"a":'),
+            BlockStarted(3, "tool_use", tool_id="b", tool_name="Read"),
+            ToolArgumentsDelta(3, '{"b":'),
+            ToolArgumentsDelta(2, "1}"),
+            ToolArgumentsDelta(3, "2}"),
+        ]
+    )
+    response = assembler.consume([BlockFinished(2), BlockFinished(3)])
+    assert response and response.tool_calls
+    assert [call.arguments for call in response.tool_calls] == [{"a": 1}, {"b": 2}]
