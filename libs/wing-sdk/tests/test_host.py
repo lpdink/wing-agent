@@ -14,6 +14,7 @@ import websockets
 
 import wing_sdk.host as host_mod
 from wing_sdk.host import ConnectionClosed, ToolHost
+from wing_sdk.schema import ToolOutput
 
 pytestmark = pytest.mark.asyncio
 
@@ -331,6 +332,27 @@ async def test_serve_dispatches_registered_tool(monkeypatch):
             "is_error": False,
         }
     ]
+
+
+async def test_serve_sends_structured_tool_output(monkeypatch):
+    host = ToolHost(client_id="h1")
+
+    @host.tool(name="Manifest")
+    async def manifest(**kwargs: Any) -> ToolOutput:
+        return ToolOutput(content="1 entry", structured_content={"count": 1})
+
+    ws = _FakeWS(
+        first=_frame({"type": "connected"}),
+        frames=[_tool_call(call_id="c-structured", name="Manifest")],
+    )
+    _patch(monkeypatch, ws)
+
+    with pytest.raises(ConnectionClosed):
+        await host.run()
+
+    assert ws.sent[0]["result"] == "1 entry"
+    assert ws.sent[0]["structured_content"] == {"count": 1}
+    assert ws.sent[0]["is_error"] is False
 
 
 async def test_serve_reports_unknown_tool_as_error(monkeypatch):

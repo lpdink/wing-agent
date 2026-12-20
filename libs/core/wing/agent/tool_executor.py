@@ -24,6 +24,10 @@ from wing.config import get_config, get_wing_home
 from wing.event import NoticeEvent, ToolExecutionTiming
 from wing.hooks import hooks
 from wing.schema import MediaRef, Message, Tool, ToolCall, ToolError, ToolOutput
+from wing.schema.structured import (
+    StructuredContentError,
+    validate_structured_content,
+)
 from wing.spill import truncate_with_spill
 from wing.telemetry.errors import record_error
 
@@ -73,6 +77,7 @@ class _ToolCallOutcome:
 
     content: str
     success: bool
+    structured_content: dict | None = None
     media: list[MediaRef] | None = None
 
 
@@ -202,6 +207,7 @@ class ToolExecutor:
                 role="tool",
                 tool_call_id=tc.id,
                 content=outcome.content,
+                structured_content=outcome.structured_content,
                 media=outcome.media or None,
                 tool_success=outcome.success,
             )
@@ -302,6 +308,7 @@ class ToolExecutor:
             content: str,
             *,
             success: bool,
+            structured_content: dict | None = None,
             media: list[MediaRef] | None = None,
             executed: bool = True,
         ) -> _ToolCallOutcome:
@@ -312,11 +319,17 @@ class ToolExecutor:
                 success=success,
                 model=model,
                 media=media,
+                structured_content=structured_content,
                 duration_ms=(
                     int((time.monotonic() - started) * 1000) if executed else None
                 ),
             )
-            return _ToolCallOutcome(content=content, success=success, media=media)
+            return _ToolCallOutcome(
+                content=content,
+                success=success,
+                structured_content=structured_content,
+                media=media,
+            )
 
         # 参数 JSON 解析失败（provider 已容错并置 arguments_error）：不执行工具，把错误现场作为结果回灌给模型
         # 自纠——与 unknown-tool 同级的正常失败路径，MUST NOT 抛异常（抛了会触发整轮重试，丢弃本轮
@@ -379,14 +392,28 @@ class ToolExecutor:
                 )
             finally:
                 _tool_execution_measurement.reset(measurement_token)
+            structured_content = None
             if isinstance(result, ToolOutput):
                 content = result.content
                 media = list(result.media)
+                if result.structured_content is not None:
+                    try:
+                        validate_structured_content(
+                            result.structured_content, tool.output_schema
+                        )
+                    except StructuredContentError as exc:
+                        record_error("tool", "structured_result_invalid")
+                        return finish(
+                            f"Error: structured result for '{tc.name}' is invalid: {exc}",
+                            success=False,
+                            executed=True,
+                        )
+                    structured_content = result.structured_content
             else:
                 content = str(result)
                 media = []
 
-            # hook 只见文本——media 是引用元数据，hook 无权改写
+            # hook 只见文本——media 与 structured_content 都是不可改写的结果元数据
             modified_result = await hooks.invoke_async(
                 "after_tool_call",
                 content,
@@ -397,7 +424,12 @@ class ToolExecutor:
             if modified_result is not None:
                 content = modified_result
 
-            return finish(content, success=True, media=media)
+            return finish(
+                content,
+                success=True,
+                structured_content=structured_content,
+                media=media,
+            )
         except ToolError as e:
             record_error("tool", "error")
             return finish(str(e), success=False)

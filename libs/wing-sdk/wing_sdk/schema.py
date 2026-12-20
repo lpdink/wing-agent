@@ -31,6 +31,14 @@ class ToolParam:
 
 
 @dataclass
+class ToolOutput:
+    """文本回执与可选 JSON object 结果。"""
+
+    content: str
+    structured_content: dict[str, Any] | None = None
+
+
+@dataclass
 class RemoteToolSpec:
     """远程工具规格（注册时用）。"""
 
@@ -38,6 +46,7 @@ class RemoteToolSpec:
     description: str = ""
     llm_name: str | None = None
     params: list[ToolParam] = field(default_factory=list)
+    output_schema: dict[str, Any] | None = None
 
     def to_dict(self) -> dict:
         d: dict[str, Any] = {"name": self.name}
@@ -47,4 +56,6 @@ class RemoteToolSpec:
             d["llm_name"] = self.llm_name
         if self.params:
             d["params"] = [p.to_dict() for p in self.params]
+        if self.output_schema is not None:
+            d["output_schema"] = self.output_schema
         return d

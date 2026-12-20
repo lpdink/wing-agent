@@ -15,6 +15,7 @@ _KINDS = {
             "remote_unavailable",
             "remote_send_failed",
             "remote_timeout",
+            "structured_result_invalid",
         }
     ),
     "worker": frozenset({"undead", "died", "turn_crash"}),

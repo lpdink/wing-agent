@@ -140,7 +140,11 @@ async def handle_ws(ws: WebSocket) -> None:
                 if "call_id" in payload:
                     result = ToolCallResult(**payload)
                     manager.resolve_result(
-                        client_id, result.call_id, result.result, result.is_error
+                        client_id,
+                        result.call_id,
+                        result.result,
+                        result.is_error,
+                        result.structured_content,
                     )
                 else:
                     # tool_runtime 是纯工具执行远端，禁止投递用户消息。

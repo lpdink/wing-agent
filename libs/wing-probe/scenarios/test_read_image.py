@@ -323,6 +323,33 @@ async def test_positive_read_default_followup(probe: Probe) -> None:
     path = write_image(probe, "pic.png", data)
     envelope = envelope_text(path, data, 3, 2)
     ref = expected_ref("pic.png", data, 3, 2)
+    structured = {
+        "path": str(path),
+        "id": ref["id"],
+        "mime": "image/png",
+        "bytes": len(data),
+        "width": 3,
+        "height": 2,
+        "name": "pic.png",
+        "mtime": int(path.stat().st_mtime),
+    }
+
+    tools = await probe.driver_required.http.list_tools()
+    read_image_tool = next(
+        item for item in tools["tools"] if item["name"] == "ReadImage"
+    )
+    assert read_image_tool["output_schema"]["type"] == "object"
+    assert read_image_tool["output_schema"]["additionalProperties"] is False
+    assert set(read_image_tool["output_schema"]["required"]) == {
+        "path",
+        "id",
+        "mime",
+        "bytes",
+        "width",
+        "height",
+        "name",
+        "mtime",
+    }
 
     probe.register(
         VISION_MODEL,
@@ -341,6 +368,7 @@ async def test_positive_read_default_followup(probe: Probe) -> None:
     call_event = call_events[0]
     assert call_event.data["tool_success"] is True, call_event.data
     assert call_event.data["tool_result"] == envelope, call_event.data["tool_result"]
+    assert call_event.data["structured_content"] == structured, call_event.data
     assert call_event.data["tool_media"] == [ref], call_event.data["tool_media"]
     session.watch.assert_ordered(
         ["tool_call", "tool_call_result", "turn_result"], since=0
@@ -354,6 +382,7 @@ async def test_positive_read_default_followup(probe: Probe) -> None:
     tools = tool_messages(body)
     assert len(tools) == 1, context.describe()
     assert tools[0]["content"] == envelope, tools[0]  # 字符串形态、逐字节未改
+    assert "structured_content" not in tools[0]
 
     bearers = bearer_messages(body)
     assert len(bearers) == 1, context.describe()
@@ -370,6 +399,7 @@ async def test_positive_read_default_followup(probe: Probe) -> None:
     history = probe.history(session)
     tool_records = [m for m in history.messages() if m["role"] == "tool"]
     assert len(tool_records) == 1, history.describe()
+    assert tool_records[0]["structured_content"] == structured, tool_records[0]
     assert tool_records[0]["media"] == [ref], tool_records[0]
     assert_no_media_in_history(session, probe, data)
     history.assert_chain_invariants()

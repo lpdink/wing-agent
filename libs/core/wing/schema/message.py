@@ -191,6 +191,7 @@ class HistoryMessage(TypedDict):
     tool_calls: NotRequired[list[HistoryToolCall]]
     tool_call_id: NotRequired[str]
     tool_success: NotRequired[bool]
+    structured_content: NotRequired[dict[str, Any]]
     media: NotRequired[list[MediaRef]]
     origin_session_id: NotRequired[str]
     sender: NotRequired[MessageSender]
@@ -229,6 +230,8 @@ class Message(ChainNode):
 
     审计元数据——不进入 LLM 请求体（to_openai 不导出，两条协议的序列化逐字段
     读取）。落盘时不写 null：旧记录因此自然读回 ``None``，不做迁移。"""
+    structured_content: dict[str, Any] | None = None
+    """tool 消息的 JSON object 结果。缺省表示该次调用没有可用的结构化结果。"""
     usage: "LLMUsage | None" = (
         None  # assistant 消息的 token 审计信息，持久化后重放可恢复
     )
@@ -295,6 +298,7 @@ class Message(ChainNode):
         tool_calls: list[ToolCall] | None = None,
         tool_call_id: str | None = None,
         tool_success: bool | None = None,
+        structured_content: dict[str, Any] | None = None,
         usage: LLMUsage | None = None,
         model_name: str | None = None,
         workspace: str | None = None,
@@ -325,6 +329,7 @@ class Message(ChainNode):
                 ("tool_calls", tool_calls),
                 ("tool_call_id", tool_call_id),
                 ("tool_success", tool_success),
+                ("structured_content", structured_content),
                 ("usage", usage),
                 ("model_name", model_name),
                 ("workspace", workspace),

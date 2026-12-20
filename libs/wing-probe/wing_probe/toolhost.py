@@ -55,11 +55,19 @@ DEFAULT_WAIT_TIMEOUT = 10.0
 DEFAULT_HTTP_TIMEOUT = 10.0
 
 Handler = Callable[..., Any]
-"""工具 handler：``handler(**arguments)``，sync / async 均可，返回值 ``str()`` 后回传。"""
+"""工具 handler：``handler(**arguments)``，sync / async 均可。"""
 
 
 class ToolHostError(RuntimeError):
     """tool host 握手 / 注册 / 用法错误。"""
+
+
+@dataclass(frozen=True, slots=True)
+class StructuredResult:
+    """probe handler 返回的文本与 JSON object 结果。"""
+
+    content: str
+    structured_content: dict[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +79,7 @@ class RemoteTool:
     description: str = ""
     params: tuple[Mapping[str, Any], ...] = ()
     llm_name: str | None = None
+    output_schema: Mapping[str, Any] | None = None
 
     def to_wire(self) -> dict[str, Any]:
         """注册请求里的单个工具规格（字段名与 ``RemoteToolSpec`` 一致）。"""
@@ -81,6 +90,8 @@ class RemoteTool:
         }
         if self.llm_name is not None:
             spec["llm_name"] = self.llm_name
+        if self.output_schema is not None:
+            spec["output_schema"] = dict(self.output_schema)
         return spec
 
 
@@ -99,6 +110,7 @@ class _SentResult:
     call_id: str
     result: str
     is_error: bool
+    structured_content: dict[str, Any] | None = None
 
 
 class ToolHost:
@@ -155,6 +167,7 @@ class ToolHost:
         description: str = "",
         params: Sequence[Mapping[str, Any]] = (),
         llm_name: str | None = None,
+        output_schema: Mapping[str, Any] | None = None,
     ) -> RemoteTool:
         """登记一个工具（重复名 / ``start()`` 之后调用抛 ``ToolHostError``）。"""
         if not name:
@@ -169,6 +182,7 @@ class ToolHost:
             description=description,
             params=tuple(dict(param) for param in params),
             llm_name=llm_name,
+            output_schema=output_schema,
         )
         self._tools[name] = tool
         return tool
@@ -203,6 +217,11 @@ class ToolHost:
                 "call_id": entry.call_id,
                 "result": entry.result,
                 "is_error": entry.is_error,
+                **(
+                    {"structured_content": entry.structured_content}
+                    if entry.structured_content is not None
+                    else {}
+                ),
             }
             for entry in self._results
         ]
@@ -386,13 +405,28 @@ class ToolHost:
             result = tool.handler(**call.arguments)
             if inspect.isawaitable(result):
                 result = await result
-            await self._send_result(call.call_id, str(result), is_error=False)
+            if isinstance(result, StructuredResult):
+                await self._send_result(
+                    call.call_id,
+                    result.content,
+                    is_error=False,
+                    structured_content=result.structured_content,
+                )
+            else:
+                await self._send_result(call.call_id, str(result), is_error=False)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             await self._send_result(call.call_id, str(exc), is_error=True)
 
-    async def _send_result(self, call_id: str, result: str, *, is_error: bool) -> None:
+    async def _send_result(
+        self,
+        call_id: str,
+        result: str,
+        *,
+        is_error: bool,
+        structured_content: dict[str, Any] | None = None,
+    ) -> None:
         ws = self._ws
         if ws is None or self._closed:
             return
@@ -402,12 +436,19 @@ class ToolHost:
             "result": result,
             "is_error": is_error,
         }
+        if structured_content is not None and not is_error:
+            frame["structured_content"] = structured_content
         try:
             await ws.send(json.dumps(frame, ensure_ascii=False))
         except ConnectionClosed:
             return
         self._results.append(
-            _SentResult(call_id=call_id, result=result, is_error=is_error)
+            _SentResult(
+                call_id=call_id,
+                result=result,
+                is_error=is_error,
+                structured_content=structured_content,
+            )
         )
 
 
@@ -420,6 +461,7 @@ __all__ = [
     "RESULT_TYPE",
     "RemoteCall",
     "RemoteTool",
+    "StructuredResult",
     "ToolHost",
     "ToolHostError",
 ]

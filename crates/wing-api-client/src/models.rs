@@ -1422,6 +1422,8 @@ pub struct RemoteToolSpec {
     pub llm_name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub params: Vec<ToolParam>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<serde_json::Value>,
 }
 
 /// POST /api/tools/register 请求体。
@@ -1461,6 +1463,8 @@ pub struct WsToolCallResult {
     pub call_id: String,
     pub result: String,
     pub is_error: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_content: Option<serde_json::Value>,
 }
 
 impl WsToolCallResult {
@@ -1470,6 +1474,7 @@ impl WsToolCallResult {
             call_id: call_id.to_owned(),
             result,
             is_error: false,
+            structured_content: None,
         }
     }
 
@@ -1479,6 +1484,7 @@ impl WsToolCallResult {
             call_id: call_id.to_owned(),
             result,
             is_error: true,
+            structured_content: None,
         }
     }
 }
@@ -1498,6 +1504,8 @@ pub struct ToolInfo {
     pub llm_name: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<serde_json::Value>,
 }
 
 /// GET /api/tools response — all registered tools (built-in + remote).

@@ -15,7 +15,7 @@ from urllib.parse import quote
 import httpx
 import websockets
 
-from wing_sdk.schema import RemoteToolSpec, ToolParam
+from wing_sdk.schema import RemoteToolSpec, ToolOutput, ToolParam
 
 
 class ConnectionClosed(Exception):
@@ -65,6 +65,7 @@ class ToolHost:
         description: str | None = None,
         params: list[ToolParam] | None = None,
         llm_name: str | None = None,
+        output_schema: dict[str, Any] | None = None,
     ) -> Callable:
         """装饰器——将 async 函数注册为远程工具。
 
@@ -82,6 +83,7 @@ class ToolHost:
                 description=tool_desc,
                 llm_name=llm_name,
                 params=tool_params,
+                output_schema=output_schema,
             )
             self._tools[tool_name] = _ToolEntry(spec=spec, handler=fn)
             return fn
@@ -188,12 +190,26 @@ class ToolHost:
 
         try:
             result = await entry.handler(**arguments)
-            await self._send_result(ws, call_id, str(result), False)
+            if isinstance(result, ToolOutput):
+                await self._send_result(
+                    ws,
+                    call_id,
+                    result.content,
+                    False,
+                    result.structured_content,
+                )
+            else:
+                await self._send_result(ws, call_id, str(result), False)
         except Exception as e:
             await self._send_result(ws, call_id, str(e), True)
 
     async def _send_result(
-        self, ws: Any, call_id: str, result: str, is_error: bool
+        self,
+        ws: Any,
+        call_id: str,
+        result: str,
+        is_error: bool,
+        structured_content: dict[str, Any] | None = None,
     ) -> None:
         frame = {
             "type": "tool_call_result",
@@ -201,6 +217,8 @@ class ToolHost:
             "result": result,
             "is_error": is_error,
         }
+        if structured_content is not None and not is_error:
+            frame["structured_content"] = structured_content
         await ws.send(json.dumps(frame))
 
 

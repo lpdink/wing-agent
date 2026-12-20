@@ -130,6 +130,7 @@ def make_tool(
     description: str | None = None,
     params: Sequence[ToolParam] | None = None,
     namespace: str = "default",
+    output_schema: dict[str, Any] | None = None,
 ) -> Tool:
     """最小化 Tool；`params` 缺省 = 一个名为 `input` 的字符串参数。"""
     return Tool(
@@ -142,6 +143,7 @@ def make_tool(
             else [ToolParam(name="input", type="string", description="input")]
         ),
         function=fn,
+        output_schema=output_schema,
     )
 
 
@@ -263,6 +265,7 @@ class RecordingSink:
         success: bool,
         model: str,
         media: list[MediaRef] | None = None,
+        structured_content: dict | None = None,
         duration_ms: int | None = None,
         interrupted: bool = False,
     ) -> None:
@@ -273,6 +276,7 @@ class RecordingSink:
                 "result": result,
                 "success": success,
                 "media": media,
+                "structured_content": structured_content,
             }
         )
 

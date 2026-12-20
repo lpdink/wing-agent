@@ -235,6 +235,7 @@ mod tests {
             name: llm_name.into(),
             llm_name: llm_name.into(),
             description: description.into(),
+            output_schema: None,
         }
     }
 

@@ -24,7 +24,7 @@ from typing import Any
 
 from wing.common.logger import log
 from wing.config import get_config
-from wing.schema import Tool, ToolError
+from wing.schema import Tool, ToolError, ToolOutput
 from wing.telemetry.errors import record_error
 from wing.tool_registry import tool_registry
 
@@ -33,7 +33,7 @@ from .protocol import RemoteToolSpec, ToolCallRequest
 
 @dataclass(frozen=True, slots=True)
 class _PendingCall:
-    future: asyncio.Future[str]
+    future: asyncio.Future[str | ToolOutput]
     deadline: float
 
 
@@ -130,6 +130,7 @@ class RemoteToolManager:
                 description=spec.description,
                 params=list(spec.params),
                 function=self._make_dispatch(client_id, spec.name),
+                output_schema=spec.output_schema,
             )
             tool_registry.register_tool(tool)
             registered.append(f"{client_id}.{spec.name}")
@@ -148,12 +149,14 @@ class RemoteToolManager:
         远程 schema 完整定义，本闭包不解释参数，原样转发给 tool host。
         """
 
-        async def dispatch(**arguments: Any) -> str:
+        async def dispatch(**arguments: Any) -> str | ToolOutput:
             return await self._dispatch(client_id, tool_name, arguments)
 
         return dispatch
 
-    async def _dispatch(self, client_id: str, tool_name: str, arguments: dict) -> str:
+    async def _dispatch(
+        self, client_id: str, tool_name: str, arguments: dict
+    ) -> str | ToolOutput:
         ws = self._clients.get(client_id)
         if ws is None:
             record_error("tool", "remote_unavailable")
@@ -167,7 +170,7 @@ class RemoteToolManager:
         deadline = loop.time() + timeout
         call_id = uuid.uuid4().hex
         request = ToolCallRequest(call_id=call_id, name=tool_name, arguments=arguments)
-        future: asyncio.Future[str] = loop.create_future()
+        future: asyncio.Future[str | ToolOutput] = loop.create_future()
         self._pending[call_id] = _PendingCall(future, deadline)
         self._client_calls[client_id].add(call_id)
 
@@ -216,7 +219,12 @@ class RemoteToolManager:
                 future.exception()
 
     def resolve_result(
-        self, client_id: str, call_id: str, result: str, is_error: bool
+        self,
+        client_id: str,
+        call_id: str,
+        result: str,
+        is_error: bool,
+        structured_content: Any | None = None,
     ) -> bool:
         """resolve 一个在途调用。返回是否命中已知 call_id。
 
@@ -250,8 +258,12 @@ class RemoteToolManager:
         future = pending.future
         if is_error:
             future.set_exception(ToolError(result or "remote tool error"))
-        else:
+        elif structured_content is None:
             future.set_result(result)
+        else:
+            future.set_result(
+                ToolOutput(content=result, structured_content=structured_content)
+            )
         return True
 
     # ── 断连清理 ──────────────────────────────────────────────

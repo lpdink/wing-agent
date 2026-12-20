@@ -44,9 +44,24 @@ from wing.tools.internal.utils import resolve_path as _resolve_path
 # 降采样建议的目标长边（Anthropic 视觉推荐上限 1568px；Retina 截图常见
 # 3024px 宽，缩到一半即达标）。macOS 自带 sips，不需要额外依赖。
 _DOWNSCALE_MAX_EDGE = 1568
+_READ_IMAGE_OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "path": {"type": "string"},
+        "id": {"type": "string"},
+        "mime": {"type": "string"},
+        "bytes": {"type": "integer"},
+        "width": {"type": "integer"},
+        "height": {"type": "integer"},
+        "name": {"type": "string"},
+        "mtime": {"type": "integer"},
+    },
+    "required": ["path", "id", "mime", "bytes", "width", "height", "name", "mtime"],
+    "additionalProperties": False,
+}
 
 
-@tool_registry.register(name="ReadImage")
+@tool_registry.register(name="ReadImage", output_schema=_READ_IMAGE_OUTPUT_SCHEMA)
 async def read_image(path: str, ctx: ToolContext) -> ToolOutput:
     """Read an image file and attach it to the conversation so you can see it.
 
@@ -155,8 +170,22 @@ async def read_image(path: str, ctx: ToolContext) -> ToolOutput:
             f"ReadImage: {resolved}: failed to persist image bytes: {e.strerror or e}"
         )
 
-    content = format_image_envelope(resolved, ref, int(st.st_mtime))
-    return ToolOutput(content=content, media=[ref])
+    mtime = int(st.st_mtime)
+    content = format_image_envelope(resolved, ref, mtime)
+    return ToolOutput(
+        content=content,
+        structured_content={
+            "path": resolved,
+            "id": ref.id,
+            "mime": ref.mime,
+            "bytes": ref.bytes,
+            "width": ref.width,
+            "height": ref.height,
+            "name": ref.name,
+            "mtime": mtime,
+        },
+        media=[ref],
+    )
 
 
 def _too_large_error(resolved: str, nbytes: int, max_bytes: int) -> ToolError:

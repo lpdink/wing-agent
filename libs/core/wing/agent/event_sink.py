@@ -314,6 +314,7 @@ class AgentEventSink:
         success: bool,
         model: str,
         media: list[MediaRef] | None = None,
+        structured_content: dict | None = None,
         duration_ms: int | None = None,
         interrupted: bool = False,
     ) -> None:
@@ -330,6 +331,7 @@ class AgentEventSink:
                 model,
                 self._session_id,
                 media=media,
+                structured_content=structured_content,
                 duration_ms=duration_ms,
             )
         )

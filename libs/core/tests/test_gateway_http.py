@@ -2733,6 +2733,7 @@ class TestWsFrameRouting:
                 "c1",
                 "r",
                 False,
+                None,
             )
             server.runtime.post.assert_not_called()
 

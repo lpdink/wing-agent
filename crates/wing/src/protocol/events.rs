@@ -386,6 +386,8 @@ pub enum WingEvent {
         tool_call_id: String,
         tool_result: String,
         tool_success: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        structured_content: Option<serde_json::Value>,
         #[serde(default)]
         model: String,
         /// 工具产生的媒体引用（如 ReadImage 的图片）。键必填（空表 = 没有媒体）；

@@ -48,8 +48,14 @@ def test_remote_spec_full():
         description="Run stuff",
         llm_name="Bash",
         params=[ToolParam(name="command")],
+        output_schema={
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "additionalProperties": False,
+        },
     )
     d = spec.to_dict()
     assert d["name"] == "exec"
     assert d["llm_name"] == "Bash"
     assert d["params"] == [{"name": "command", "type": "string"}]
+    assert d["output_schema"]["type"] == "object"

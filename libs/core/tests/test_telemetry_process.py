@@ -207,6 +207,7 @@ def test_error_vocabulary_filters_unknown_pairs(monkeypatch, caplog):
             "remote_unavailable",
             "remote_send_failed",
             "remote_timeout",
+            "structured_result_invalid",
         ),
         "worker": ("undead", "died", "turn_crash"),
         "store": ("write_uncertain", "sealed_drop", "aux_corrupt", "archive_corrupt"),
