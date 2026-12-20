@@ -47,10 +47,21 @@ class _BlockState:
     finished: bool = False
     parsed_arguments: dict | None = None
     arguments_error: str | None = None
+    pending_arguments_cache: str | None = None
+    pending_arguments_parts: int = 0
 
     @property
     def arguments(self) -> str:
         return "".join(self.argument_chunks)
+
+    @property
+    def pending_arguments(self) -> str:
+        if self.pending_arguments_cache is None or self.pending_arguments_parts != len(
+            self.argument_chunks
+        ):
+            self.pending_arguments_cache = self.arguments
+            self.pending_arguments_parts = len(self.argument_chunks)
+        return self.pending_arguments_cache
 
 
 class ProviderAssemblyError(RuntimeError):
@@ -332,7 +343,7 @@ class ResponseAssembler:
                 pending[index] = PendingCall(
                     id=block.tool_id,
                     name=block.tool_name,
-                    args_buffer=block.arguments,
+                    args_buffer=block.pending_arguments,
                 )
         return pending_views(pending)
 
