@@ -991,7 +991,15 @@ def _protocol_kind(
     if not parts:
         return None
     if parts[-1] in {"wire_dump", "serialize_message"}:
-        return parts[-1]
+        if len(parts) == 1:
+            return symbol_aliases.get(parts[-1])
+        if module_aliases.get(parts[0]) in {
+            "wing.event",
+            "wing.session",
+            "wing.session.session",
+        }:
+            return parts[-1]
+        return None
     if parts[-1] != "emit":
         return None
     if "event_bus" in parts:
@@ -1007,11 +1015,7 @@ def _protocol_calls_in_source(source: str, path: str) -> list[ProtocolCall]:
     tree = ast.parse(source, filename=path)
     calls: list[ProtocolCall] = []
     function_stack: list[str] = []
-    symbol_aliases = {
-        "wire_dump": "wire_dump",
-        "serialize_message": "serialize_message",
-        "event_bus": "event_bus",
-    }
+    symbol_aliases: dict[str, str] = {}
     module_aliases: dict[str, str] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -1037,10 +1041,46 @@ def _protocol_calls_in_source(source: str, path: str) -> list[ProtocolCall]:
                     "serialize_message",
                 }:
                     symbol_aliases[alias.asname or alias.name] = alias.name
-                if module == "wing.event_bus" and alias.name == "event_bus":
+                if module == "wing.event_bus" and alias.name in {
+                    "event_bus",
+                    "EventBus",
+                }:
                     symbol_aliases[alias.asname or alias.name] = "event_bus"
                 if module == "wing" and alias.name == "event_bus":
                     symbol_aliases[alias.asname or alias.name] = "event_bus"
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if path == "wing/event/__init__.py" and node.name == "wire_dump":
+                symbol_aliases[node.name] = "wire_dump"
+            if path == "wing/session/session.py" and node.name == "serialize_message":
+                symbol_aliases[node.name] = "serialize_message"
+
+    for _ in range(len(tree.body) + 1):
+        changed = False
+        for node in ast.walk(tree):
+            value: ast.AST | None = None
+            targets: list[ast.expr] = []
+            if isinstance(node, ast.Assign):
+                value = node.value
+                targets = node.targets
+            elif isinstance(node, ast.AnnAssign):
+                value = node.value
+                targets = [node.target]
+            if value is None:
+                continue
+            kind = _protocol_kind(value, symbol_aliases, module_aliases)
+            if kind is None:
+                continue
+            for target in targets:
+                if (
+                    isinstance(target, ast.Name)
+                    and symbol_aliases.get(target.id) != kind
+                ):
+                    symbol_aliases[target.id] = kind
+                    changed = True
+        if not changed:
+            break
 
     class Visitor(ast.NodeVisitor):
         def visit_ClassDef(self, node: ast.ClassDef) -> None:
@@ -1205,6 +1245,16 @@ def emit_all(self, event):
     self.event_bus.emit(event)
     event_module.wire_dump(event)
     bus_module.event_bus.emit(event)
+    bus_alias = bus
+    bus_alias.emit(event)
+    emit = bus.emit
+    emit(event)
+    dump_alias = dump
+    dump_alias(event)
+    obj.wire_dump(event)
+
+def local_wire_dump(event):
+    wire_dump(event)
 """
     calls = _protocol_calls_in_source(source, "wing/probe.py")
     assert [call.kind for call in calls] == [
@@ -1214,6 +1264,9 @@ def emit_all(self, event):
         "event_bus.emit",
         "wire_dump",
         "event_bus.emit",
+        "event_bus.emit",
+        "event_bus.emit",
+        "wire_dump",
     ]
 
 

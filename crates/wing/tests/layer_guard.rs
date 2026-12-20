@@ -177,13 +177,6 @@ const HIGH_LEVEL_EDGE_REGISTRY: &[HighLevelEdge] = &[
         migration: "",
     },
     HighLevelEdge {
-        source: "acp",
-        target: "stdio",
-        reason: "ACP follows stdio transport conventions",
-        disposition: "keep",
-        migration: "",
-    },
-    HighLevelEdge {
         source: "app",
         target: "cmd",
         reason: "draft and settings use command startup helpers",
@@ -339,13 +332,6 @@ const HIGH_LEVEL_EDGE_REGISTRY: &[HighLevelEdge] = &[
     },
     HighLevelEdge {
         source: "config",
-        target: "app",
-        reason: "config persists app settings",
-        disposition: "keep",
-        migration: "",
-    },
-    HighLevelEdge {
-        source: "config",
         target: "util",
         reason: "config uses utility helpers",
         disposition: "keep",
@@ -359,30 +345,9 @@ const HIGH_LEVEL_EDGE_REGISTRY: &[HighLevelEdge] = &[
         migration: "",
     },
     HighLevelEdge {
-        source: "protocol",
-        target: "gateway",
-        reason: "protocol mirrors gateway contracts",
-        disposition: "keep",
-        migration: "",
-    },
-    HighLevelEdge {
         source: "render",
         target: "config",
         reason: "render reads display configuration",
-        disposition: "keep",
-        migration: "",
-    },
-    HighLevelEdge {
-        source: "render",
-        target: "protocol",
-        reason: "render consumes protocol values",
-        disposition: "keep",
-        migration: "",
-    },
-    HighLevelEdge {
-        source: "render",
-        target: "ui",
-        reason: "render delegates UI composition",
         disposition: "keep",
         migration: "",
     },
@@ -404,6 +369,20 @@ const HIGH_LEVEL_EDGE_REGISTRY: &[HighLevelEdge] = &[
         source: "stdio",
         target: "protocol",
         reason: "stdio serializes protocol messages",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "stdio",
+        target: "cmd",
+        reason: "stdio reuses CLI argument parsing",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "stdio",
+        target: "gateway",
+        reason: "stdio connects through gateway client",
         disposition: "keep",
         migration: "",
     },
@@ -465,29 +444,8 @@ const HIGH_LEVEL_EDGE_REGISTRY: &[HighLevelEdge] = &[
     },
     HighLevelEdge {
         source: "util",
-        target: "cmd",
-        reason: "utility adapts command types",
-        disposition: "keep",
-        migration: "",
-    },
-    HighLevelEdge {
-        source: "util",
-        target: "config",
-        reason: "utility reads configuration values",
-        disposition: "keep",
-        migration: "",
-    },
-    HighLevelEdge {
-        source: "util",
         target: "render",
         reason: "utility supports rendering",
-        disposition: "keep",
-        migration: "",
-    },
-    HighLevelEdge {
-        source: "util",
-        target: "tui",
-        reason: "utility supports terminal operations",
         disposition: "keep",
         migration: "",
     },
@@ -534,6 +492,69 @@ fn compact(text: &str) -> String {
         }
     }
     compacted
+}
+
+fn strip_comments(text: &str) -> String {
+    let characters: Vec<char> = text.chars().collect();
+    let mut output = String::new();
+    let mut index = 0;
+    let mut block_depth = 0;
+    let mut in_line_comment = false;
+    let mut in_string = false;
+    let mut escaped = false;
+    while index < characters.len() {
+        let character = characters[index];
+        let next = characters.get(index + 1).copied();
+        if in_line_comment {
+            if character == '\n' {
+                in_line_comment = false;
+                output.push(character);
+            }
+            index += 1;
+            continue;
+        }
+        if block_depth > 0 {
+            if character == '/' && next == Some('*') {
+                block_depth += 1;
+                index += 2;
+            } else if character == '*' && next == Some('/') {
+                block_depth -= 1;
+                index += 2;
+            } else {
+                if character == '\n' {
+                    output.push('\n');
+                }
+                index += 1;
+            }
+            continue;
+        }
+        if in_string {
+            output.push(character);
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if character == '/' && next == Some('/') {
+            in_line_comment = true;
+            index += 2;
+        } else if character == '/' && next == Some('*') {
+            block_depth = 1;
+            index += 2;
+        } else {
+            output.push(character);
+            if character == '"' {
+                in_string = true;
+            }
+            index += 1;
+        }
+    }
+    output
 }
 
 fn is_identifier_character(character: Option<char>) -> bool {
@@ -601,7 +622,7 @@ fn high_level_relations(sources: &[Source]) -> BTreeSet<(String, String)> {
             continue;
         }
         let module_depth = source.path.matches('/').count();
-        let text = compact(&source.text);
+        let text = compact(&strip_comments(&source.text));
         for target_module in HIGH_LEVEL_MODULES {
             if *target_module == source_module {
                 continue;
