@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 
 from _support import seed_messages
+from wing.common.prompt_fragments import HookApiMigrationError
 from wing.hooks import hooks
 from wing.schema import Message
 from wing.session import AgentTemplate, AgentOverride, SessionManager
@@ -137,7 +138,9 @@ class TestCreateOverridePersists:
         """override 追加与 hook 注入按顺序合并进同一字段并落盘。"""
 
         def hook_inject(session, **ctx):  # noqa: ANN001 - hook 契约签名
-            session.context_manager.append_to_system_prompt("<os>probe</os>")
+            session.context_manager.set_system_prompt_fragment(
+                "test_hook", "os", "<os>probe</os>"
+            )
 
         hooks.on("before_session_start")(hook_inject)
         try:
@@ -150,7 +153,14 @@ class TestCreateOverridePersists:
                 == "From override.\n<os>probe</os>"
             )
             raw = _raw_metadata(root, sid)
-            assert raw["append_system_prompt"] == "From override.\n<os>probe</os>"
+            assert raw["system_prompt_fragments"] == [
+                {
+                    "source": "agent_override",
+                    "key": "explicit",
+                    "content": "From override.",
+                },
+                {"source": "test_hook", "key": "os", "content": "<os>probe</os>"},
+            ]
 
             restored = _restart(root).resume_session(sid)
             assert (
@@ -244,7 +254,9 @@ class TestHookFiringFollowsSessionId:
 
         def hook_inject(session, **ctx):  # noqa: ANN001 - hook 契约签名
             calls.append(session.session_id)
-            session.context_manager.append_to_system_prompt("<os>probe</os>")
+            session.context_manager.set_system_prompt_fragment(
+                "test_hook", "os", "<os>probe</os>"
+            )
 
         hooks.on("before_session_start")(hook_inject)
         try:
@@ -267,7 +279,7 @@ class TestHookFiringFollowsSessionId:
             assert calls == [sid, child_sid], "fork（新 session id）必须触发 hook"
             assert (
                 child.context_manager.append_system_prompt
-                == "From override.\n<os>probe</os>\n<os>probe</os>"
+                == "From override.\n<os>probe</os>"
             )
 
             # resume（同一个 session id，只是换入内存）→ hook 不触发；
@@ -283,7 +295,7 @@ class TestHookFiringFollowsSessionId:
             child_restored = _restart(root).resume_session(child_sid)
             assert (
                 child_restored.context_manager.append_system_prompt
-                == "From override.\n<os>probe</os>\n<os>probe</os>"
+                == "From override.\n<os>probe</os>"
             )
         finally:
             assert hooks.off("before_session_start", hook_inject)
@@ -370,6 +382,30 @@ class TestForkSnapshot:
         assert restored.agent.yolo is True
 
     @pytest.mark.asyncio
+    async def test_fork_hook_failure_leaves_no_child_session(self, sm, root):
+        source = sm.create_session()
+        seed_messages(source, "hello", "question")
+        target = source.context_manager.get_context_window()[-1].uuid
+
+        def reject(session, **context):  # noqa: ANN001
+            session.set_title("should not persist")
+            raise HookApiMigrationError("hook_api_migration")
+
+        hooks.on("before_session_start")(reject)
+        try:
+            with pytest.raises(HookApiMigrationError):
+                sm.fork_session(source.session_id, target)
+        finally:
+            assert hooks.off("before_session_start", reject)
+
+        assert len(sm.iter_sessions()) == 1
+        directories = {path.name for path in root.iterdir() if path.is_dir()}
+        assert directories == {source.session_id}
+        assert list(root.glob("*/metadata.json")) == [
+            root / source.session_id / "metadata.json"
+        ]
+
+    @pytest.mark.asyncio
     async def test_fork_does_not_record_derived_provider_defaults(self, sm, root):
         """未动过开关的会话 fork：thinking / effort 不留记录（交给 provider 配置）。
 
@@ -413,8 +449,10 @@ class TestForkSnapshot:
         """存量会话（append 未落盘、只在内存）fork 时按 live 值拷贝。"""
         source = sm.create_session()
         # 模拟"字段引入前创建的会话"：hook 注入只存在于内存
-        source.context_manager.append_to_system_prompt(
-            "<current_directory>/x</current_directory>"
+        source.context_manager.set_system_prompt_fragment(
+            "test_hook",
+            "current_directory",
+            "<current_directory>/x</current_directory>",
         )
         seed_messages(source, "hello", "question")
         target = source.context_manager.get_context_window()[-1].uuid
@@ -423,9 +461,13 @@ class TestForkSnapshot:
         assert child is not None
 
         raw = _raw_metadata(root, child.session_id)
-        assert (
-            raw["append_system_prompt"] == "<current_directory>/x</current_directory>"
-        )
+        assert raw["system_prompt_fragments"] == [
+            {
+                "source": "test_hook",
+                "key": "current_directory",
+                "content": "<current_directory>/x</current_directory>",
+            }
+        ]
 
         restored = _restart(root).resume_session(child.session_id)
         assert (
@@ -507,7 +549,8 @@ class TestCompatibility:
         raw = _raw_metadata(root, sid)
         for field in (
             "system_prompt",
-            "append_system_prompt",
+            "system_prompt_fragments",
+            "prompt_fragments_legacy_frozen",
             "tools",
             "thinking",
             "reasoning_effort",

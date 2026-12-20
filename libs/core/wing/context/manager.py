@@ -33,6 +33,11 @@ from wing.telemetry.registry import registry
 from wing.telemetry.usage import record_provider_tokens
 
 from .cache_ledger import CacheLedger
+from wing.common.prompt_fragments import (
+    HookApiMigrationError,
+    SystemPromptFragment,
+    validate_fragment_budget,
+)
 from .compaction import (
     SYSTEM_REMINDER_PREFIX,
     CompactOutputFormat,
@@ -45,7 +50,6 @@ from .compaction import (
     resolve_context_tokens,
 )
 from .resources import (
-    append_prompt,
     collect_skill_sources,
     load_context_resources,
     project_resource_declarations,
@@ -129,9 +133,8 @@ class ContextManager:
         self._rules_patterns = rules_patterns or []
 
         self._load_resources()
-        # 会话级持久状态（metadata.append_system_prompt）：Session 构造时恢复、
-        # create/update 后落盘——丢失会让系统提示词变化，碎掉 KV cache 前缀。
-        self.append_system_prompt: str = ""
+        # 会话级持久状态：有序片段集合由 Session 恢复并在显式动作后落盘。
+        self._system_prompt_fragments: list[SystemPromptFragment] = []
 
         # ── 异步 compact 状态 ──────────────────────
         self._pending_compact_task: asyncio.Task[None] | None = None
@@ -188,8 +191,22 @@ class ContextManager:
         self._workspace = workspace
 
     @property
+    def system_prompt_fragments(self) -> list[SystemPromptFragment]:
+        """返回会话级片段的有序快照。"""
+        return list(self._system_prompt_fragments)
+
+    @property
+    def append_system_prompt(self) -> str:
+        """返回片段渲染结果，供请求和缓存使用。"""
+        return "\n".join(
+            fragment.content
+            for fragment in self._system_prompt_fragments
+            if fragment.content
+        )
+
+    @property
     def system_prompt(self) -> Message:
-        """构造完整系统提示词，按顺序拼接：system_prompt + append + rules + skills"""
+        """构造完整系统提示词，按顺序拼接基础提示、片段、rules 和 skills。"""
         return Message(
             role="system",
             content=render_system_prompt(
@@ -200,18 +217,70 @@ class ContextManager:
             ),
         )
 
+    def set_system_prompt_fragment(self, source: str, key: str, content: str) -> None:
+        """按来源和键替换片段，保留既有位置并在空内容时删除。"""
+        if not isinstance(content, str):
+            raise ValueError("fragment content must be a string")
+        normalized = content.strip()
+        if not normalized:
+            self.remove_system_prompt_fragment(source, key)
+            return
+        candidate = SystemPromptFragment.create(source, key, normalized)
+        fragments = list(self._system_prompt_fragments)
+        for index, fragment in enumerate(fragments):
+            if fragment.identity == candidate.identity:
+                fragments[index] = candidate
+                validate_fragment_budget(fragments, changed=candidate)
+                self._system_prompt_fragments = fragments
+                return
+        priority = {"agent_override": 0, "migration": 1}
+        candidate_priority = priority.get(source, 2)
+        insert_at = len(fragments)
+        for index, fragment in enumerate(fragments):
+            if priority.get(fragment.source, 2) > candidate_priority:
+                insert_at = index
+                break
+        fragments.insert(insert_at, candidate)
+        validate_fragment_budget(fragments, changed=candidate)
+        self._system_prompt_fragments = fragments
+
+    def remove_system_prompt_fragment(self, source: str, key: str) -> None:
+        """删除指定来源和键的片段，目标不存在时不改变集合。"""
+        candidate = SystemPromptFragment.create(source, key, "")
+        self._system_prompt_fragments = [
+            fragment
+            for fragment in self._system_prompt_fragments
+            if fragment.identity != candidate.identity
+        ]
+
+    def restore_system_prompt_fragments(
+        self, fragments: list[SystemPromptFragment] | list[object]
+    ) -> None:
+        """从 metadata 恢复片段，并在替换前校验唯一键和预算。"""
+        restored: list[SystemPromptFragment] = []
+        identities: set[tuple[str, str]] = set()
+        for raw_fragment in fragments:
+            fragment = (
+                raw_fragment
+                if isinstance(raw_fragment, SystemPromptFragment)
+                else SystemPromptFragment.from_dict(raw_fragment)
+            )
+            if fragment.identity in identities:
+                raise ValueError(
+                    f"duplicate system prompt fragment key {fragment.source}/{fragment.key}"
+                )
+            identities.add(fragment.identity)
+            restored.append(fragment)
+            validate_fragment_budget(restored, changed=fragment)
+        self._system_prompt_fragments = restored
+
     def append_to_system_prompt(self, text: str) -> None:
-        """追加系统提示词片段——append_system_prompt 的唯一写入入口。
-
-        hook（如 workspace_env_inject 注入环境信息）与 AgentOverride
-        共用本入口；多片段按追加顺序以换行连接，结果整体随会话持久化。
-        空串忽略（None 语义的字符串形态）。
-
-        约定：**写入端规范化（strip / 丢弃空串），还原端原样赋值**（Session
-        直接把持久化值写回 `append_system_prompt`）——还原必须逐字节，不能再
-        规整一次，否则落盘值与请求前缀会漂移。新增写入入口请同样走本方法。
-        """
-        self.append_system_prompt = append_prompt(self.append_system_prompt, text)
+        """拒绝旧的无来源追加 API，并给出迁移方法。"""
+        raise HookApiMigrationError(
+            "hook_api_migration: ContextManager.append_to_system_prompt was removed. "
+            "Use set_system_prompt_fragment(source='your_hook_name', "
+            "key='stable_key', content='...') instead."
+        )
 
     # ── 工具声明集管理 ─────────────────────────────
 

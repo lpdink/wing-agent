@@ -16,6 +16,10 @@ TDD：先定义行为，再实现。
 
 import pytest
 
+from wing.common.prompt_fragments import (
+    HookApiMigrationError,
+    SystemPromptFragmentError,
+)
 from wing.hooks import HookRegistry
 
 
@@ -153,7 +157,39 @@ class TestHookRegistryContext:
 # ============================================================
 
 
+class TestHookRegistryPromptErrors:
+    def test_fragment_errors_are_not_swallowed(self) -> None:
+        hooks = HookRegistry()
+
+        @hooks.on("before_session_start")
+        def handler(value: object) -> None:
+            raise SystemPromptFragmentError("invalid fragment")
+
+        with pytest.raises(SystemPromptFragmentError):
+            hooks.invoke("before_session_start", object())
+
+        hooks = HookRegistry()
+
+        @hooks.on("before_session_start")
+        def migration(value: object) -> None:
+            raise HookApiMigrationError("hook_api_migration")
+
+        with pytest.raises(HookApiMigrationError):
+            hooks.invoke("before_session_start", object())
+
+
 class TestHookRegistryAsync:
+    @pytest.mark.asyncio
+    async def test_fragment_errors_are_not_swallowed(self) -> None:
+        hooks = HookRegistry()
+
+        @hooks.on("before_session_start")
+        async def handler(value: object) -> None:
+            raise SystemPromptFragmentError("invalid fragment")
+
+        with pytest.raises(SystemPromptFragmentError):
+            await hooks.invoke_async("before_session_start", object())
+
     @pytest.mark.asyncio
     async def test_async_handler(self):
         """async handler 通过 invoke_async 执行"""

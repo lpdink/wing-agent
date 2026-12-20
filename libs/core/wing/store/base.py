@@ -174,6 +174,9 @@ class SessionStore(ABC):
         标签增删等"字段级清空"操作不能因整体变空而被静默吞掉）。
         """
 
+    def discard_uncreated_session(self, session_id: str) -> None:
+        """丢弃尚未提交 metadata 的创建中会话。"""
+
     @abstractmethod
     def open_log(self, session_id: str) -> MessageLog:
         """打开 session 的消息日志句柄。"""

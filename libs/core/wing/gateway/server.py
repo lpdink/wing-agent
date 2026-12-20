@@ -44,6 +44,7 @@ from wing.event import ErrorEvent, LLMCallFinishedEvent, WingEvent, wire_dump
 from wing.event_bus import event_bus
 from wing.request_context import get_request_context
 from wing.runtime import WingRuntime, WriteEffectResult
+from wing.store.prompt_migration import migrate_metadata
 from wing.system import ReloadResult, ReloadResultItem, record_step
 from wing.telemetry.errors import record_error
 from wing.telemetry.registry import registry
@@ -309,8 +310,8 @@ class GatewayServer:
         return self._boot.reason
 
     def _enter_operational(self, config: Config | None = None) -> ReloadResult:
-        """把网关推进正常模式（六步，**幂等**）：① 配置 ② 日志级别 ③ prompt commands
-        ④ 建 runtime ⑤ 装配后台周期任务 ⑥ auth 锁死警告。
+        """把网关推进正常模式（七步，**幂等**）：① 配置 ② 日志级别 ③ prompt commands
+        ④ metadata 迁移 ⑤ 建 runtime ⑥ 装配后台周期任务 ⑦ auth 锁死警告。
 
         任一步失败 ⇒ **停在 setup mode**（``_runtime`` 与 ``_in_setup_mode`` 都不翻转），
         返回 ``ReloadResult(ok=False, items=[…])`` 如实报明细；文件**不回滚**——它是
@@ -351,7 +352,16 @@ class GatewayServer:
         if not record_step(items, "prompt commands", _apply_prompt_commands):
             return ReloadResult(ok=False, items=items)
 
-        # ④ runtime（hooks 随之加载；providers 池按需懒建）。
+        # ④ metadata 预检和迁移先于 runtime，避免新旧 schema 并存。
+        def _migrate_prompt_metadata() -> None:
+            migrate_metadata(config.sessions.resolved_path())
+
+        if not record_step(
+            items, "session metadata migration", _migrate_prompt_metadata
+        ):
+            return ReloadResult(ok=False, items=items)
+
+        # ⑤ runtime（hooks 随之加载；providers 池按需懒建）。
         try:
             runtime = WingRuntime(
                 config=config,
@@ -364,7 +374,7 @@ class GatewayServer:
             return ReloadResult(ok=False, items=items)
         items.append(ReloadResultItem(name="runtime", ok=True))
 
-        # ⑤ 后台周期任务（lifespan 的 startup 已跑过时补启；幂等）。装配只有这一处——有哪些任务、各自的周期 /
+        # ⑥ 后台周期任务（lifespan 的 startup 已跑过时补启；幂等）。装配只有这一处——有哪些任务、各自的周期 /
         # 首轮延迟 / 回调 / 依赖都在 wing.background 里。这里必须直调 runtime.wake.start()，不能写
         # self._start_wake()（后者在 setup mode 下**早返回**，而模式标志要到本函数尾部才翻转）。
         def _start_background_jobs() -> None:
@@ -382,7 +392,7 @@ class GatewayServer:
         if not record_step(items, "background jobs", _start_background_jobs):
             return ReloadResult(ok=False, items=items)
 
-        # ⑥ auth 锁死警告（读**新**配置——auth_config 在 setup mode 下是安全默认值）。
+        # ⑦ auth 锁死警告（读**新**配置——auth_config 在 setup mode 下是安全默认值）。
         detail = self._warn_auth_lockout(config.gateway.auth)
         items.append(ReloadResultItem(name="auth", ok=True, detail=detail))
 

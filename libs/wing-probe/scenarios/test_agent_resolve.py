@@ -181,7 +181,7 @@ async def test_resolve_matches_creation_resources_by_workspace(
             "from wing.hooks import hooks\n\n"
             '@hooks.on("before_session_start")\n'
             "def record_create(session, **context):\n"
-            '    session.context_manager.append_to_system_prompt("Injected by create hook")\n'
+            '    session.context_manager.set_system_prompt_fragment("probe", "injected", "Injected by create hook")\n'
             '    with Path("create-hook-ran").open("a", encoding="utf-8") as log:\n'
             '        log.write(f"{session.session_id}\\n")\n',
             encoding="utf-8",

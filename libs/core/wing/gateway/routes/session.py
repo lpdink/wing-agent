@@ -14,6 +14,7 @@ import asyncio
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from starlette.responses import JSONResponse
 from starlette.websockets import WebSocket
 
 from typing import TYPE_CHECKING, get_args
@@ -57,6 +58,7 @@ from wing.gateway.protocol import (
     UnsubscribeRequest,
     UpdateSessionRequest,
     UpdateSessionResponse,
+    error_response,
 )
 from wing.gateway.projection import build_session_branches, build_session_info
 from wing.gateway.routes._common import (
@@ -69,7 +71,7 @@ from wing.gateway.routes._common import (
 from wing.common.utils import InvalidInputError, validate_session_id
 from wing.common.logger import log
 from wing.config import get_config
-from wing.context import CompactionAborted
+from wing.context import CompactionAborted, HookApiMigrationError
 from wing.event import SessionStatus
 from wing.media import file_too_large_message, sniff_image_mime, too_large_message
 from wing.agent import SessionBusyError
@@ -110,7 +112,7 @@ _media_upload_bytes = registry.counter(
 async def create_session(
     body: CreateSessionRequest,
     request: Request,
-) -> CreateSessionResponse:
+) -> CreateSessionResponse | JSONResponse:
     server = get_server(request)
     try:
         session = server.runtime.create_session(
@@ -124,6 +126,8 @@ async def create_session(
             thinking=body.thinking,
             title=body.title,
         )
+    except HookApiMigrationError as e:
+        return error_response(400, str(e), error=HookApiMigrationError.error_code)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return CreateSessionResponse(
@@ -173,13 +177,17 @@ async def resume_session(
 async def fork_session(
     body: ForkSessionRequest,
     request: Request,
-) -> ForkSessionResponse:
+) -> ForkSessionResponse | JSONResponse:
     server = get_server(request)
     try:
         new_session, draft = server.runtime.fork_session(
             source_session_id=body.source_session_id,
             target_uuid=body.target_uuid,
         )
+    except HookApiMigrationError as e:
+        return error_response(400, str(e), error=HookApiMigrationError.error_code)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except LookupError:
         raise HTTPException(status_code=404, detail="session or uuid not found")
     return ForkSessionResponse(

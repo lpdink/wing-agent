@@ -79,11 +79,12 @@ GOOD_DOCUMENT = {
     "agents": [{"name": "default", "model": "m"}],
 }
 
-#: 转入正常模式的六步（与 reload_system 的六项**不是**同一份列表）。
+#: 转入正常模式的七步（与 reload_system 的六项**不是**同一份列表）。
 ENTER_ITEMS = [
     "config.yaml",
     "log level",
     "prompt commands",
+    "session metadata migration",
     "runtime",
     "background jobs",
     "auth",
@@ -510,7 +511,7 @@ class TestEnterOperational:
             assert body["setup_mode_exited"] is False
             assert body["reload"]["ok"] is False
             assert [item["name"] for item in body["reload"]["results"]] == ENTER_ITEMS[
-                :4
+                :5
             ]
             assert body["reload"]["results"][-1]["detail"] == "boom"
 

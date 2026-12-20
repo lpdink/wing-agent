@@ -25,6 +25,12 @@ from .compaction import (
     pick_cut,
     resolve_context_tokens,
 )
+from wing.common.prompt_fragments import (
+    HookApiMigrationError,
+    SystemPromptFragment,
+    SystemPromptFragmentBudgetError,
+    SystemPromptFragmentError,
+)
 from .manager import ContextManager
 from .resources import preview_context_prompts
 from .snapshot import RequestSnapshot
@@ -32,6 +38,10 @@ from .snapshot import RequestSnapshot
 __all__ = [
     "CacheLedger",
     "ContextManager",
+    "HookApiMigrationError",
+    "SystemPromptFragment",
+    "SystemPromptFragmentBudgetError",
+    "SystemPromptFragmentError",
     "CompactionAborted",
     "Compactor",
     "LLMMessagesResult",

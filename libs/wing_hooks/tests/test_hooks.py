@@ -225,6 +225,30 @@ class TestTruncateToolResult:
 # ============================================================
 
 
+class TestWorkspaceEnvInject:
+    def test_repeated_invocation_replaces_keyed_fragments(self, monkeypatch):
+        from wing_hooks.workspace_env_inject import inject_workspace_env
+
+        class Context:
+            def __init__(self):
+                self.fragments = {}
+
+            def set_system_prompt_fragment(self, source, key, content):
+                self.fragments[(source, key)] = content
+
+        class Session:
+            session_workspace = "/workspace"
+            context_manager = Context()
+
+        monkeypatch.setenv("SHELL", "/bin/zsh")
+        inject_workspace_env(Session())
+        inject_workspace_env(Session())
+        fragments = Session.context_manager.fragments
+        assert len(fragments) == 2
+        assert ("workspace_env_inject", "current_directory") in fragments
+        assert ("workspace_env_inject", "runtime") in fragments
+
+
 class TestAuditEditWrite:
     def test_edit_tc_not_modified(self):
         """Edit 工具调用时 handler 不修改 ToolCall（返回 None → 保留原始 tc）"""

@@ -44,6 +44,10 @@ from uuid import uuid4
 
 from wing.common.fs import atomic_write_bytes, atomic_write_json
 from wing.common.logger import log
+from wing.common.prompt_fragments import (
+    SystemPromptFragment,
+    validate_fragment_budget,
+)
 from wing.common.utils import is_valid_session_id, validate_session_id
 from wing.store.base import (
     ARCHIVE_COMPRESS_LIMIT,
@@ -551,6 +555,7 @@ class FileSessionStore(SessionStore):
         # 而 save_metadata 的失效仍在事件循环线程。
         self._metadata_lock = threading.Lock()
         self._metadata_cache: dict[Path, tuple[int, int, int, dict[str, Any]]] = {}
+        self._uncreated_claims: set[str] = set()
 
     @property
     def root(self) -> Path:
@@ -627,8 +632,31 @@ class FileSessionStore(SessionStore):
         try:
             return SessionMetadata.model_validate(hit[3])
         except Exception as e:
-            # schema 不符与 JSON 解析失败同一条降级（旧代码在同一个 except 里）。
-            # 条目可能刚入表（或早在表里）——一律丢掉，坏文件不留在缓存里。
+            raw = hit[3]
+            if isinstance(raw, dict) and "system_prompt_fragments" in raw:
+                recovered = dict(raw)
+                recovered_fragments: list[SystemPromptFragment] = []
+                seen: set[tuple[str, str]] = set()
+                for item in raw.get("system_prompt_fragments") or []:
+                    try:
+                        fragment = SystemPromptFragment.from_dict(item)
+                        if fragment.identity in seen:
+                            raise ValueError("duplicate fragment key")
+                        candidate = [*recovered_fragments, fragment]
+                        validate_fragment_budget(candidate, changed=fragment)
+                    except (TypeError, ValueError) as fragment_error:
+                        log.warning(
+                            f"Dropping invalid prompt fragment for session '{session_id}' "
+                            f"at {path}: {fragment_error}"
+                        )
+                        continue
+                    seen.add(fragment.identity)
+                    recovered_fragments.append(fragment)
+                recovered["system_prompt_fragments"] = recovered_fragments
+                try:
+                    return SessionMetadata.model_validate(recovered)
+                except Exception:
+                    pass
             self._corrupt_metadata(session_dir, session_id, path, e)
             return SessionMetadata()
 
@@ -674,6 +702,16 @@ class FileSessionStore(SessionStore):
                 if key.parent == self._root and key not in seen:
                     self._metadata_cache.pop(key, None)
 
+    def discard_uncreated_session(self, session_id: str) -> None:
+        safe_id = validate_session_id(session_id)
+        if safe_id not in self._uncreated_claims:
+            return
+        self._uncreated_claims.discard(safe_id)
+        session_dir = self._session_dir(safe_id)
+        if not (session_dir / self._METADATA).exists():
+            shutil.rmtree(session_dir, ignore_errors=True)
+            self._forget_metadata(session_dir)
+
     def save_metadata(self, session_id: str, metadata: SessionMetadata) -> None:
         data = metadata.model_dump(exclude_none=True)
         session_dir = self._session_dir(session_id)
@@ -685,6 +723,7 @@ class FileSessionStore(SessionStore):
             return
         try:
             atomic_write_json(path, data)
+            self._uncreated_claims.discard(session_id)
         finally:
             # 写路径显式失效：同进程「写后立刻读」不依赖文件系统时间戳精度。
             # 失败路径也失效——写失败 = 盘上内容未知。
@@ -954,6 +993,7 @@ class FileSessionStore(SessionStore):
         except OSError as e:
             log.warning(f"session dir '{target}' not created here: {e}")
             return safe_id
+        self._uncreated_claims.add(safe_id)
         return safe_id
 
     def _on_disk_name(

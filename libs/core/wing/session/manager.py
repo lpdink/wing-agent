@@ -415,10 +415,8 @@ class SessionManager:
         template = self._template_manager.require(template_name)
 
         # 显式 ID 沿用存储的真实键，覆盖大小写别名和失败写入留下的空目录。
-        sid = (
-            self._generate_session_id()
-            if session_id is None
-            else store.claim_session_id(session_id)
+        sid = store.claim_session_id(
+            self._generate_session_id() if session_id is None else session_id
         )
         if session_id is not None and sid != session_id:
             _warn_alias(session_id, sid)
@@ -456,6 +454,7 @@ class SessionManager:
             )
         except BaseException:
             session.detach()
+            store.discard_uncreated_session(sid)
             # 同步调用可能没有运行中的事件循环，此时封写后保留原始异常。
             with suppress(RuntimeError):
                 self._schedule_teardown(session)
@@ -750,6 +749,7 @@ class SessionManager:
         except ValueError:
             log.warning(f"fork_session: uuid {target_uuid} not found")
             return None
+        new_session_id = store.claim_session_id(new_session_id)
         child_log = store.open_log(new_session_id)
         child_records = _remap_record_uuids(copied)
         child_log.append(child_records)
@@ -769,27 +769,24 @@ class SessionManager:
             template_name=source.template_name,
             model_id=source.model_id,
         )
-        store.save_metadata(
-            new_session_id,
-            SessionMetadata(
-                creation=creation,
-                workspace=creation.workspace,
-                forked_from=session_id,
-                template_name=creation.template_name,
-                model_id=creation.model_id,
-                model_name=source.agent.model,
-                provider_name=source.agent.provider_name,
-                system_prompt=source.context_manager.setin_system_prompt or None,
-                append_system_prompt=(
-                    source.context_manager.append_system_prompt or None
-                ),
-                tools=tool_refs(source.agent.tools),
-                thinking=source.persisted_thinking,
-                reasoning_effort=source.persisted_reasoning_effort,
-                yolo=source.agent.yolo,
-                max_turns=source.agent.max_turns,
-                last_interaction=creation.created_at.isoformat(),
-            ),
+        child_metadata = SessionMetadata(
+            creation=creation,
+            workspace=creation.workspace,
+            forked_from=session_id,
+            template_name=creation.template_name,
+            model_id=creation.model_id,
+            model_name=source.agent.model,
+            provider_name=source.agent.provider_name,
+            system_prompt=source.context_manager.setin_system_prompt or None,
+            system_prompt_fragments=source.context_manager.system_prompt_fragments
+            or None,
+            prompt_fragments_legacy_frozen=source.prompt_fragments_legacy_frozen,
+            tools=tool_refs(source.agent.tools),
+            thinking=source.persisted_thinking,
+            reasoning_effort=source.persisted_reasoning_effort,
+            yolo=source.agent.yolo,
+            max_turns=source.agent.max_turns,
+            last_interaction=creation.created_at.isoformat(),
         )
 
         template = AgentTemplate.from_agent(
@@ -803,21 +800,32 @@ class SessionManager:
             messages=new_messages,
             store=store,
             workspace=source.session_workspace,
+            metadata=child_metadata,
         )
-        # 先注册已有存储快照的子会话，使 hook 内发出的事件能投递到它。
+        # 先注册尚未提交的子会话，使 hook 内发出的事件能投递到它。
         self._register(new_session)
-        # 用量目录：fork 同样是新建（`forked_from` 是内容血统，父血缘不写——fork 是根）。
-        self._record_session_catalog(new_session, creation, forked_from=session_id)
 
-        # fork 也是"创建新 session"（session id 变化）：before_session_start 在子会话上生效，hook 注入的环境信息属于这个
-        # 新 session。子会话已继承源的追加内容，不自幂等的 hook 会在其上再叠一层（钩子自身的问题，见 issue #131）；
-        # session id 变化本就让上游缓存无法复用。
-        hooks.invoke("before_session_start", new_session)
+        new_session._initializing_metadata = True
+        try:
+            # 旧字符串无法拆分来源时保留冻结前缀，并跳过会再次追加的 Hook。
+            if not new_session.prompt_fragments_legacy_frozen:
+                hooks.invoke("before_session_start", new_session)
 
-        # 记录对齐（hook 注入后的 append + **实际生效**的工具集：按 ref 还原可能
-        # 降级——远程宿主断连——记录必须与 live 一致，否则重启后声明集凭空变化）。
-        new_session.sync_append_system_prompt()
-        new_session.sync_tools_record()
+            # Hook 成功后才提交子 metadata，失败路径不会留下可解析的半成品会话。
+            new_session._initializing_metadata = False
+            new_session.sync_system_prompt_fragments()
+            new_session.sync_tools_record()
+            store.save_metadata(new_session_id, child_metadata)
+            # 用量目录在 Hook 成功且 metadata 提交后登记，失败路径无半成品。
+            self._record_session_catalog(new_session, creation, forked_from=session_id)
+        except BaseException:
+            new_session._initializing_metadata = False
+            self._sessions.pop(new_session_id, None)
+            new_session.detach()
+            store.discard_uncreated_session(new_session_id)
+            with suppress(RuntimeError):
+                self._schedule_teardown(new_session)
+            raise
 
         return new_session, draft
 
