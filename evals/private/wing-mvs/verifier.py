@@ -31,7 +31,10 @@ def main() -> int:
         if actual != expected_text:
             failures.append(f"content:{relative}")
     for relative in expected.get("forbidden_files", []):
-        if (workspace / relative).exists():
+        path = (workspace / relative).resolve()
+        if not path.is_relative_to(workspace):
+            failures.append(f"invalid_forbidden_path:{relative}")
+        elif path.exists():
             failures.append(f"forbidden:{relative}")
     if expected.get("required_hash"):
         path = workspace / expected["required_hash"]["path"]

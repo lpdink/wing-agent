@@ -2,32 +2,25 @@
 
 from __future__ import annotations
 
-import json
 import statistics
 from pathlib import Path
 from typing import Any
 
 from scripts.evals.schema import RunResult
+from scripts.evals.verify import atomic_write_json
 
 
-def write_json(path: Path, value: Any) -> str:
-    payload = (
-        json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2).encode() + b"\n"
-    )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(payload)
-    import hashlib
-
-    return f"sha256:{hashlib.sha256(payload).hexdigest()}"
+def write_json(path: Path, value: dict[str, Any]) -> str:
+    return atomic_write_json(path, value)
 
 
 def summarize(results: list[RunResult]) -> dict[str, Any]:
-    passed = [result for result in results if result.status == "passed"]
     task_ids = sorted({result.task_id for result in results})
+    first_samples = {result.task_id: result for result in results if result.repeat == 1}
     pass_at_1 = sum(
-        1
+        first_samples.get(task_id) is not None
+        and first_samples[task_id].status == "passed"
         for task_id in task_ids
-        if next((r for r in results if r.task_id == task_id), None) in passed
     )
     pass_at_k = sum(
         any(r.task_id == task_id and r.status == "passed" for r in results)

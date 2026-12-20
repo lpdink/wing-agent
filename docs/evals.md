@@ -10,7 +10,7 @@ uv run python scripts/evals/run.py run \
   --output target/evals
 ```
 
-真实任务启动前必须存在 `sandbox-exec`、`bwrap` 或通过 `WING_EVAL_SANDBOX` 指定的隔离后端。缺少后端时 runner 拒绝启动真实任务。self-test 和受控 Provider plumbing smoke 不要求真实模型或隔离后端。
+真实任务启动前必须存在 `sandbox-exec`、`bwrap` 或通过 `WING_EVAL_SANDBOX` 指定的隔离后端。缺少后端时 runner 拒绝启动真实任务。self-test 和受控 Provider plumbing smoke 不要求真实模型或隔离后端。runner 从现有 `WING_HOME/core/config.yaml` 复制 Provider 配置到独立运行时，并为每次任务分配独立 Gateway 端口。
 
 每次运行使用五个物理根目录。
 

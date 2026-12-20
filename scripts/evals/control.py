@@ -22,16 +22,19 @@ class CliControl:
         wing: Path,
         environment: dict[str, str],
         command_prefix: list[str] | None = None,
+        cwd: Path | None = None,
     ) -> None:
         self.wing = wing
         self.environment = environment
         self.command_prefix = command_prefix or []
+        self.cwd = cwd
 
     def _run(self, args: list[str], timeout: float) -> CommandResult:
         try:
             completed = subprocess.run(
                 [*self.command_prefix, str(self.wing), *args],
                 env=self.environment,
+                cwd=self.cwd,
                 capture_output=True,
                 text=True,
                 timeout=timeout,
@@ -93,13 +96,9 @@ def classify_gateway_error(message: str) -> tuple[str, str]:
     return "harness_failure", "gateway_error"
 
 
-def cli_environment(
-    *, wing_home: Path, sessions: Path, gateway_url: str | None = None
-) -> dict[str, str]:
+def cli_environment(*, wing_home: Path, sessions: Path) -> dict[str, str]:
     environment = os.environ.copy()
     environment.update(
         {"WING_HOME": str(wing_home), "WING_SESSIONS_PATH": str(sessions)}
     )
-    if gateway_url:
-        environment["WING_GATEWAY_URL"] = gateway_url
     return environment

@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import socket
 import subprocess
 import time
 import uuid
+
+import yaml
 from pathlib import Path
 
 from scripts.evals.control import (
@@ -31,7 +35,12 @@ from scripts.evals.schema import (
     sha256_tree,
     task_hash,
 )
-from scripts.evals.verify import VerificationError, artifact_hash, verify_task
+from scripts.evals.verify import (
+    VerificationError,
+    artifact_hash,
+    atomic_write_json,
+    verify_task,
+)
 
 
 class EvalRunnerError(RuntimeError):
@@ -56,8 +65,37 @@ def private_bundle(root: Path) -> Path:
     return root / "evals" / "private" / "wing-mvs"
 
 
+def _reserve_port() -> int:
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        return int(listener.getsockname()[1])
+
+
+def _write_runtime_config(runtime: Path) -> None:
+    source_home = Path(
+        os.environ.get("WING_HOME", str(Path.home() / ".wing"))
+    ).expanduser()
+    source = source_home / "core" / "config.yaml"
+    if not source.is_file():
+        raise EvalRunnerError(f"Gateway config is missing: {source}")
+    config = yaml.safe_load(source.read_text())
+    if not isinstance(config, dict):
+        raise EvalRunnerError(f"Gateway config is not a mapping: {source}")
+    gateway = config.setdefault("gateway", {})
+    if not isinstance(gateway, dict):
+        raise EvalRunnerError("Gateway config field must be a mapping")
+    gateway["port"] = _reserve_port()
+    target = runtime / "core" / "config.yaml"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(yaml.safe_dump(config, sort_keys=False))
+
+
 def prepare_layout(
-    root: Path, task: TaskSpec, run_root: Path
+    root: Path,
+    task: TaskSpec,
+    run_root: Path,
+    *,
+    configure_gateway: bool = False,
 ) -> tuple[RunLayout, Path, Path]:
     layout = RunLayout.create(run_root)
     catalog_source = root / "evals" / "catalog" / "wing-mvs.json"
@@ -73,6 +111,8 @@ def prepare_layout(
     copy_seed(root / "evals" / "seeds" / task.task_id, workspace)
     runtime = workspace / ".wing-runtime"
     runtime.mkdir()
+    if configure_gateway:
+        _write_runtime_config(runtime)
     return layout, workspace, runtime
 
 
@@ -85,6 +125,41 @@ def _usage(info: dict[str, object]) -> dict[str, int | float]:
     }
 
 
+def _result(
+    *,
+    root: Path,
+    task: TaskSpec,
+    repeat: int,
+    model: str,
+    task_digest: str,
+    status: str,
+    failure_class: str | None,
+    reason: str | None,
+    usage: dict[str, int | float],
+    artifacts: dict[str, str],
+    elapsed: float,
+) -> RunResult:
+    return RunResult(
+        task_id=task.task_id,
+        repeat=repeat,
+        task_hash=task_digest,
+        seed_hash=task.seed_hash,
+        private_bundle_hash=task.bundle_hash,
+        commit=current_commit(root),
+        model=model,
+        model_hash=sha256_bytes(model.encode()),
+        tools=task.tools,
+        tools_hash=sha256_bytes(json.dumps(task.tools).encode()),
+        prompt_hash=sha256_bytes(task.prompt.encode()),
+        status=status,
+        failure_class=failure_class,
+        reason=reason,
+        usage=usage,
+        artifacts=artifacts,
+        wall_clock_seconds=elapsed,
+    )
+
+
 def run_task(
     *,
     root: Path,
@@ -95,17 +170,45 @@ def run_task(
     model: str,
 ) -> RunResult:
     started = time.monotonic()
-    layout, workspace, runtime = prepare_layout(root, task, run_root)
-    backend = preflight(layout, workspace)
-    environment = cli_environment(wing_home=runtime, sessions=runtime / "sessions")
-    environment["WING_EVAL_SANDBOX_BACKEND"] = backend
-    control = CliControl(wing, environment, sandbox_prefix(backend, layout, workspace))
-    run_id = f"{task.task_id}-repeat-{repeat}-{uuid.uuid4().hex[:8]}"
-    task_digest = task_hash(
-        task, sha256_tree(workspace), sha256_tree(layout.runner_private)
-    )
-    artifact_dir = layout.artifacts / task.task_id / f"repeat-{repeat}"
-    artifact_dir.mkdir(parents=True)
+    task_digest = task_hash(task, task.seed_hash, task.bundle_hash)
+    try:
+        layout, workspace, runtime = prepare_layout(
+            root, task, run_root, configure_gateway=True
+        )
+        backend = preflight(layout, workspace)
+        environment = cli_environment(wing_home=runtime, sessions=runtime / "sessions")
+        sibling_private = tuple(
+            path / "runner-private"
+            for path in run_root.parent.iterdir()
+            if path != run_root and (path / "runner-private").is_dir()
+        )
+        forbidden = (root / "evals" / "private", *sibling_private)
+        control = CliControl(
+            wing,
+            environment,
+            sandbox_prefix(backend, layout, workspace, forbidden),
+            cwd=workspace,
+        )
+        run_id = f"{task.task_id}-repeat-{repeat}-{uuid.uuid4().hex[:8]}"
+        task_digest = task_hash(
+            task, sha256_tree(workspace), sha256_tree(layout.runner_private)
+        )
+        artifact_dir = layout.artifacts / task.task_id / f"repeat-{repeat}"
+        artifact_dir.mkdir(parents=True)
+    except (OSError, RuntimeError) as exc:
+        return _result(
+            root=root,
+            task=task,
+            repeat=repeat,
+            model=model,
+            task_digest=task_digest,
+            status="harness_failure",
+            failure_class="harness_failure",
+            reason=str(exc),
+            usage={},
+            artifacts={},
+            elapsed=time.monotonic() - started,
+        )
     status = "task_failure"
     failure_class: str | None = "task_failure"
     reason: str | None = "verifier_failed"
@@ -126,10 +229,21 @@ def run_task(
             shutil.copy2(history, stored_history)
             artifacts["history"] = artifact_hash(stored_history)
         if wait_result.returncode != 0:
-            if "500" in wait_result.stderr or "provider" in wait_result.stderr.lower():
+            diagnostic = f"{wait_result.stdout}\n{wait_result.stderr}"
+            if "timed out" in diagnostic or '"subtype":"timeout"' in diagnostic:
+                try:
+                    control.interrupt(session_id)
+                except RuntimeError:
+                    pass
+                status, failure_class, reason = (
+                    "budget_exhausted",
+                    "budget_exhausted",
+                    "deadline",
+                )
+            elif "500" in diagnostic or "provider" in diagnostic.lower():
                 failure_class, reason = classify_provider_error(500)
             else:
-                failure_class, reason = classify_gateway_error(wait_result.stderr)
+                failure_class, reason = classify_gateway_error(diagnostic)
         else:
             info = control.info(session_id)
             usage = _usage(info)
@@ -163,28 +277,20 @@ def run_task(
     except (OSError, RuntimeError) as exc:
         status, failure_class, reason = "harness_failure", "harness_failure", str(exc)
     elapsed = time.monotonic() - started
-    result = RunResult(
-        task_id=task.task_id,
+    result = _result(
+        root=root,
+        task=task,
         repeat=repeat,
-        task_hash=task_digest,
-        seed_hash=task.seed_hash,
-        private_bundle_hash=task.bundle_hash,
-        commit=current_commit(root),
         model=model,
-        model_hash=sha256_bytes(model.encode()),
-        tools=task.tools,
-        tools_hash=sha256_bytes(json.dumps(task.tools).encode()),
-        prompt_hash=sha256_bytes(task.prompt.encode()),
+        task_digest=task_digest,
         status=status,
         failure_class=failure_class,
         reason=reason,
         usage=usage,
         artifacts=artifacts,
-        wall_clock_seconds=elapsed,
+        elapsed=elapsed,
     )
-    (artifact_dir / "run.json").write_text(
-        json.dumps(result.to_dict(), indent=2, sort_keys=True) + "\n"
-    )
+    atomic_write_json(artifact_dir / "run.json", result.to_dict())
     return result
 
 
@@ -197,6 +303,7 @@ def run_suite(
     repeats: int,
 ) -> list[RunResult]:
     tasks = load_catalog(root / "evals" / "catalog" / "wing-mvs.json")
+    batch_root = output / "runs" / f"run-{uuid.uuid4().hex[:8]}"
     results: list[RunResult] = []
     for repeat in range(1, repeats + 1):
         for task in tasks:
@@ -205,7 +312,7 @@ def run_suite(
                     root=root,
                     task=task,
                     repeat=repeat,
-                    run_root=output / f"task-{task.task_id}-repeat-{repeat}",
+                    run_root=batch_root / f"task-{task.task_id}-repeat-{repeat}",
                     wing=wing,
                     model=model,
                 )

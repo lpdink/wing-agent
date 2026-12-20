@@ -3,8 +3,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import yaml
 
 from scripts.evals.control import CliControl
+from scripts.evals.runner import _write_runtime_config
 from scripts.evals.report import summarize
 from scripts.evals.sandbox import (
     RunLayout,
@@ -13,7 +15,14 @@ from scripts.evals.sandbox import (
     sandbox_prefix,
 )
 from scripts.evals.schema import RunResult, load_catalog
-from scripts.evals.selftest import run_selftest
+from scripts.evals.selftest import run_selftest, validate_selftest
+
+
+@pytest.fixture(scope="module")
+def selftest_cases(repo_root: Path) -> dict[str, object]:
+    cases = run_selftest(repo_root)
+    validate_selftest(cases)
+    return {item.name: item for item in cases}
 
 
 @pytest.mark.parametrize(
@@ -30,15 +39,8 @@ from scripts.evals.selftest import run_selftest
         "asset_isolation",
     ],
 )
-def test_selftest_case(case: str, repo_root: Path) -> None:
-    cases = {item.name: item for item in run_selftest(repo_root)}
-    assert case in cases
-    assert cases[case].status in {
-        "passed",
-        "task_failure",
-        "harness_failure",
-        "budget_exhausted",
-    }
+def test_selftest_case(case: str, selftest_cases: dict[str, object]) -> None:
+    assert case in selftest_cases
 
 
 def test_catalog_has_eight_tasks_and_private_assets(repo_root: Path) -> None:
@@ -49,6 +51,21 @@ def test_catalog_has_eight_tasks_and_private_assets(repo_root: Path) -> None:
         (repo_root / "evals/private/wing-mvs" / f"{task.task_id}.json").is_file()
         for task in tasks
     )
+
+
+def test_runtime_config_uses_an_isolated_port(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source_home = tmp_path / "source-home"
+    source = source_home / "core" / "config.yaml"
+    source.parent.mkdir(parents=True)
+    source.write_text("gateway:\n  port: 32523\nproviders: []\n")
+    runtime = tmp_path / "runtime"
+    monkeypatch.setenv("WING_HOME", str(source_home))
+    _write_runtime_config(runtime)
+    config = yaml.safe_load((runtime / "core/config.yaml").read_text())
+    assert config["gateway"]["port"] != 32523
+    assert 1024 < config["gateway"]["port"] < 65536
 
 
 def test_private_assets_and_result_are_outside_workspace(tmp_path: Path) -> None:
@@ -95,7 +112,7 @@ def test_report_preserves_repeat_samples() -> None:
     repeated = sample.__class__(
         **(sample.to_dict() | {"repeat": 2, "tools": ("Read",)})
     )
-    summary = summarize([sample, repeated])
+    summary = summarize([repeated, sample])
     assert summary["samples"] == 2
     assert summary["pass@1"] == 1
 

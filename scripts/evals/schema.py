@@ -131,6 +131,18 @@ def load_catalog(path: Path) -> tuple[TaskSpec, ...]:
         raise EvalSchemaError(f"wing-mvs requires 8 tasks, got {len(tasks)}")
     if len({task.task_id for task in tasks}) != len(tasks):
         raise EvalSchemaError("catalog contains duplicate task ids")
+    asset_root = path.parent.parent
+    private = asset_root / "private" / "wing-mvs"
+    if private.is_dir():
+        actual_bundle_hash = sha256_tree(private)
+        for task in tasks:
+            seed = asset_root / "seeds" / task.task_id
+            if seed.is_dir() and task.seed_hash != sha256_tree(seed):
+                raise EvalSchemaError(f"seed hash mismatch for {task.task_id}")
+            if task.bundle_hash != actual_bundle_hash:
+                raise EvalSchemaError(
+                    f"private bundle hash mismatch for {task.task_id}"
+                )
     return tasks
 
 

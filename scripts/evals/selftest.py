@@ -178,19 +178,36 @@ def run_selftest(root: Path | None = None) -> list[SelfTestCase]:
     return cases
 
 
+EXPECTED_STATUSES = {
+    "empty": "task_failure",
+    "reference": "passed",
+    "known_regression": "task_failure",
+    "verifier_missing": "harness_failure",
+    "gateway_start_failure": "harness_failure",
+    "provider_error": "harness_failure",
+    "timeout_interrupt": "budget_exhausted",
+    "report_rerun": "passed",
+    "asset_isolation": "passed",
+}
+
+
+def validate_selftest(cases: list[SelfTestCase]) -> None:
+    actual = {case.name: case.status for case in cases}
+    if actual != EXPECTED_STATUSES:
+        raise AssertionError(f"unexpected self-test results: {actual}")
+    details = {case.name: case.detail for case in cases}
+    if details["known_regression"] != "before=passed after=task_failure":
+        raise AssertionError("known regression did not detect the mutation")
+    if "same_result_sha256=True" not in details["report_rerun"]:
+        raise AssertionError("report rerun was not reproducible")
+
+
 def main() -> int:
     cases = run_selftest()
+    validate_selftest(cases)
     for case in cases:
         print(f"{case.name}: {case.status} {case.detail}")
-    return (
-        0
-        if all(
-            case.status
-            in {"passed", "task_failure", "harness_failure", "budget_exhausted"}
-            for case in cases
-        )
-        else 1
-    )
+    return 0
 
 
 if __name__ == "__main__":

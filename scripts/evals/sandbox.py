@@ -100,18 +100,26 @@ def preflight(layout: RunLayout, workspace: Path) -> str:
     return require_sandbox()
 
 
-def sandbox_prefix(backend: str, layout: RunLayout, workspace: Path) -> list[str]:
+def sandbox_prefix(
+    backend: str,
+    layout: RunLayout,
+    workspace: Path,
+    forbidden_roots: tuple[Path, ...] = (),
+) -> list[str]:
+    blocked = tuple(
+        dict.fromkeys((layout.runner_private, layout.artifacts, *forbidden_roots))
+    )
     if backend == "bwrap":
+        mask_args: list[str] = []
+        for path in blocked:
+            mask_args.extend(["--tmpfs", str(path)])
         return [
             backend,
             "--die-with-parent",
             "--ro-bind",
             "/",
             "/",
-            "--tmpfs",
-            str(layout.runner_private),
-            "--tmpfs",
-            str(layout.artifacts),
+            *mask_args,
             "--bind",
             str(workspace),
             str(workspace),
@@ -120,14 +128,15 @@ def sandbox_prefix(backend: str, layout: RunLayout, workspace: Path) -> list[str
         ]
     if backend == "sandbox-exec":
         profile = layout.runner_private / "agent.sb"
-        profile.write_text(
-            "(version 1)\n"
-            "(allow default)\n"
-            f'(deny file-read* (subpath "{layout.runner_private}"))\n'
-            f'(deny file-read* (subpath "{layout.artifacts}"))\n'
-            f'(deny file-write* (subpath "{layout.runner_private}"))\n'
-            f'(deny file-write* (subpath "{layout.artifacts}"))\n'
-            f'(allow file-read* file-write* (subpath "{workspace}"))\n'
-        )
+        rules = ["(version 1)", "(allow default)", "(deny file-write*)"]
+        for path in blocked:
+            rules.extend(
+                [
+                    f'(deny file-read* (subpath "{path}"))',
+                    f'(deny file-write* (subpath "{path}"))',
+                ]
+            )
+        rules.append(f'(allow file-read* file-write* (subpath "{workspace}"))')
+        profile.write_text("\n".join(rules) + "\n")
         return [backend, "-f", str(profile)]
     raise SandboxUnavailable(f"unsupported sandbox backend: {backend}")
