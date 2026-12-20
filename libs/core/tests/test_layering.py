@@ -149,6 +149,8 @@ FAMILY_RULES: tuple[tuple[str, str], ...] = (
 
 @dataclass(frozen=True)
 class EdgeRegistration:
+    """Reviewed relation, with ``remove`` marking a pending migration."""
+
     source_family: str
     target_family: str
     reason: str
@@ -306,6 +308,14 @@ class ScanResult:
 
 def _rel_path(path: Path) -> str:
     return f"wing/{path.relative_to(WING_ROOT).as_posix()}"
+
+
+def _production_source_paths() -> tuple[str, ...]:
+    return tuple(
+        _rel_path(path)
+        for path in sorted(WING_ROOT.rglob("*.py"))
+        if "__pycache__" not in path.parts
+    )
 
 
 def _module_name(rel_path: str) -> str:
@@ -507,6 +517,10 @@ def _edge_registry_problems(
         if entry.disposition == "remove" and not entry.migration.strip():
             problems.append(
                 f"remove 边缺少迁移说明：{entry.source_family} → {entry.target_family}"
+            )
+        if entry.disposition == "remove" and key not in actual:
+            problems.append(
+                f"remove 边已清除，删除过渡登记：{entry.source_family} → {entry.target_family}"
             )
     missing = sorted(actual - seen)
     stale = sorted(seen - actual)
@@ -864,11 +878,20 @@ def _private_access_inventory() -> tuple[PrivateAccessCandidate, ...]:
     return tuple(candidates)
 
 
+def _private_access_report(candidates: tuple[PrivateAccessCandidate, ...]) -> str:
+    return "\n".join(
+        f"{candidate.path}:{candidate.lineno} "
+        f"{candidate.receiver}.{candidate.attribute} "
+        f"({candidate.source_family} → {candidate.target_family or 'unknown'})"
+        for candidate in candidates
+    )
+
+
 PROTOCOL_EXIT_REGISTRY: tuple[ProtocolProducer, ...] = (
     ProtocolProducer(
         "serialize_message",
         "wing/agent/core.py",
-        "uncommitted_message",
+        "WingAgent.uncommitted_message",
         1,
         "agent builds an uncommitted history projection",
     ),
@@ -882,7 +905,7 @@ PROTOCOL_EXIT_REGISTRY: tuple[ProtocolProducer, ...] = (
     ProtocolProducer(
         "event_bus.emit",
         "wing/agent/event_sink.py",
-        "_emit_strict",
+        "AgentEventSink._emit_strict",
         1,
         "agent sink publishes strict events",
     ),
@@ -896,61 +919,135 @@ PROTOCOL_EXIT_REGISTRY: tuple[ProtocolProducer, ...] = (
     ProtocolProducer(
         "wire_dump",
         "wing/gateway/server.py",
-        "_on_event",
+        "GatewayServer._on_event",
         1,
         "gateway serializes live event frames",
     ),
     ProtocolProducer(
         "wire_dump",
         "wing/gateway/server.py",
-        "send_ws_error",
+        "GatewayServer.send_ws_error",
         1,
         "gateway serializes websocket errors",
     ),
     ProtocolProducer(
         "event_bus.emit",
         "wing/runtime.py",
-        "apply_settings",
+        "WingRuntime.apply_settings",
         1,
         "runtime publishes settings changes",
     ),
     ProtocolProducer(
         "event_bus.emit",
         "wing/runtime.py",
-        "_push_sync",
+        "WingRuntime._push_sync",
         3,
         "runtime publishes session synchronization events",
     ),
     ProtocolProducer(
         "event_bus.emit",
         "wing/session/manager.py",
-        "_post",
+        "SessionManager._post",
         1,
         "session manager publishes lifecycle events",
     ),
     ProtocolProducer(
         "serialize_message",
         "wing/session/session.py",
-        "serialize_messages",
+        "Session.serialize_messages",
         1,
         "session projects persisted history",
     ),
     ProtocolProducer(
         "wire_dump",
         "wing/session/session.py",
-        "sync_event",
+        "Session.sync_event",
         1,
         "session projects synchronization events",
     ),
 )
 
 
+def _attribute_parts(node: ast.AST) -> list[str] | None:
+    parts: list[str] = []
+    current = node
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if not isinstance(current, ast.Name):
+        return None
+    parts.append(current.id)
+    return list(reversed(parts))
+
+
+def _protocol_kind(
+    target: ast.AST,
+    symbol_aliases: dict[str, str],
+    module_aliases: dict[str, str],
+) -> str | None:
+    if isinstance(target, ast.Name):
+        return symbol_aliases.get(target.id)
+    parts = _attribute_parts(target)
+    if not parts:
+        return None
+    if parts[-1] in {"wire_dump", "serialize_message"}:
+        return parts[-1]
+    if parts[-1] != "emit":
+        return None
+    if "event_bus" in parts:
+        return "event_bus.emit"
+    if len(parts) > 1 and symbol_aliases.get(parts[-2]) == "event_bus":
+        return "event_bus.emit"
+    if module_aliases.get(parts[0]) == "wing.event_bus":
+        return "event_bus.emit"
+    return None
+
+
 def _protocol_calls_in_source(source: str, path: str) -> list[ProtocolCall]:
     tree = ast.parse(source, filename=path)
     calls: list[ProtocolCall] = []
     function_stack: list[str] = []
+    symbol_aliases = {
+        "wire_dump": "wire_dump",
+        "serialize_message": "serialize_message",
+        "event_bus": "event_bus",
+    }
+    module_aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in {
+                    "wing.event",
+                    "wing.session",
+                    "wing.session.session",
+                    "wing.event_bus",
+                }:
+                    module_aliases[alias.asname or alias.name.split(".")[-1]] = (
+                        alias.name
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            for alias in node.names:
+                if module in {
+                    "wing.event",
+                    "wing.session",
+                    "wing.session.session",
+                } and alias.name in {
+                    "wire_dump",
+                    "serialize_message",
+                }:
+                    symbol_aliases[alias.asname or alias.name] = alias.name
+                if module == "wing.event_bus" and alias.name == "event_bus":
+                    symbol_aliases[alias.asname or alias.name] = "event_bus"
+                if module == "wing" and alias.name == "event_bus":
+                    symbol_aliases[alias.asname or alias.name] = "event_bus"
 
     class Visitor(ast.NodeVisitor):
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            function_stack.append(node.name)
+            self.generic_visit(node)
+            function_stack.pop()
+
         def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
             function_stack.append(node.name)
             self.generic_visit(node)
@@ -967,22 +1064,9 @@ def _protocol_calls_in_source(source: str, path: str) -> list[ProtocolCall]:
             function_stack.pop()
 
         def visit_Call(self, node: ast.Call) -> None:
-            function = ".".join(function_stack) or "<module>"
-            target = node.func
-            kind: str | None = None
-            if isinstance(target, ast.Name) and target.id in {
-                "wire_dump",
-                "serialize_message",
-            }:
-                kind = target.id
-            elif (
-                isinstance(target, ast.Attribute)
-                and target.attr == "emit"
-                and isinstance(target.value, ast.Name)
-                and target.value.id == "event_bus"
-            ):
-                kind = "event_bus.emit"
+            kind = _protocol_kind(node.func, symbol_aliases, module_aliases)
             if kind is not None:
+                function = ".".join(function_stack) or "<module>"
                 calls.append(ProtocolCall(kind, path, function))
             self.generic_visit(node)
 
@@ -999,6 +1083,14 @@ def _protocol_exit_calls() -> tuple[ProtocolCall, ...]:
         rel = _rel_path(path)
         calls.extend(_protocol_calls_in_source(path.read_text(encoding="utf-8"), rel))
     return tuple(calls)
+
+
+def _protocol_scan_source_paths() -> tuple[str, ...]:
+    paths: list[str] = []
+    for path in sorted(WING_ROOT.rglob("*.py")):
+        if "__pycache__" not in path.parts:
+            paths.append(_rel_path(path))
+    return tuple(paths)
 
 
 def _protocol_registry_problems(
@@ -1040,6 +1132,8 @@ def test_scanner_covers_sources() -> None:
     assert len(scan.edges) > 50, (
         f"扫描到的依赖边过少（{len(scan.edges)} 条），疑扫描器失效"
     )
+    expected_paths = _production_source_paths()
+    assert scan.source_paths == expected_paths
     for anchor in (
         "wing/runtime.py",
         "wing/gateway/server.py",
@@ -1047,6 +1141,7 @@ def test_scanner_covers_sources() -> None:
         "wing/memory/service.py",
     ):
         assert anchor in scan.source_paths, f"扫描器未覆盖生产锚点：{anchor}"
+    assert _protocol_scan_source_paths() == expected_paths
 
 
 def test_edge_registry_is_current() -> None:
@@ -1069,6 +1164,13 @@ def test_edge_registry_rejects_stale_empty_and_unregistered_entries() -> None:
     assert any("登记已失效" in problem for problem in problems)
     assert any("未登记当前边" in problem for problem in problems)
 
+    pending = EdgeRegistration(
+        "agent", "provider", "temporary migration", "remove", "use a facade"
+    )
+    assert not _edge_registry_problems({("agent", "provider")}, (pending,))
+    cleared = _edge_registry_problems(set(), (pending,))
+    assert any("remove 边已清除" in problem for problem in cleared)
+
 
 def test_protocol_exit_registry_is_current() -> None:
     problems = _protocol_registry_problems(
@@ -1088,8 +1190,46 @@ def test_protocol_exit_registry_rejects_a_new_call() -> None:
     assert any("未登记协议出口" in problem for problem in problems)
 
 
-def test_private_access_inventory_is_wellformed() -> None:
-    for candidate in _private_access_inventory():
+def test_protocol_exit_scanner_tracks_aliases_and_attribute_chains() -> None:
+    source = """
+from wing.event import wire_dump as dump
+from wing.session import serialize_message as project
+from wing.event_bus import event_bus as bus
+import wing.event as event_module
+import wing.event_bus as bus_module
+
+def emit_all(self, event):
+    dump(event)
+    project(event)
+    bus.emit(event)
+    self.event_bus.emit(event)
+    event_module.wire_dump(event)
+    bus_module.event_bus.emit(event)
+"""
+    calls = _protocol_calls_in_source(source, "wing/probe.py")
+    assert [call.kind for call in calls] == [
+        "wire_dump",
+        "serialize_message",
+        "event_bus.emit",
+        "event_bus.emit",
+        "wire_dump",
+        "event_bus.emit",
+    ]
+
+
+def test_protocol_exit_registry_rejects_stale_and_empty_entries() -> None:
+    entry = ProtocolProducer("wire_dump", "wing/missing.py", "old_route", 0, "")
+    problems = _protocol_registry_problems(_protocol_exit_calls(), (entry,))
+    assert any("协议出口理由为空" in problem for problem in problems)
+    assert any("协议出口登记失效" in problem for problem in problems)
+
+
+def test_private_access_inventory_report_is_wellformed() -> None:
+    inventory = _private_access_inventory()
+    report = _private_access_report(inventory)
+    assert inventory
+    assert report
+    for candidate in inventory:
         assert candidate.attribute.startswith("_")
         assert not candidate.attribute.startswith("__")
         assert candidate.source_family != candidate.target_family

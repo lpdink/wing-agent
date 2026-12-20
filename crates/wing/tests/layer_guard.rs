@@ -156,7 +156,10 @@ struct HighLevelEdge {
     migration: &'static str,
 }
 
-const HIGH_LEVEL_MODULES: &[&str] = &["app", "cmd", "stdio", "acp", "tui", "shared"];
+const HIGH_LEVEL_MODULES: &[&str] = &[
+    "acp", "app", "cmd", "config", "gateway", "protocol", "render", "shared", "stdio", "tui", "ui",
+    "util",
+];
 
 const HIGH_LEVEL_EDGE_REGISTRY: &[HighLevelEdge] = &[
     HighLevelEdge {
@@ -236,6 +239,258 @@ const HIGH_LEVEL_EDGE_REGISTRY: &[HighLevelEdge] = &[
         disposition: "keep",
         migration: "",
     },
+    HighLevelEdge {
+        source: "acp",
+        target: "gateway",
+        reason: "ACP connects through gateway client",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "acp",
+        target: "protocol",
+        reason: "ACP translates protocol events",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "app",
+        target: "config",
+        reason: "app applies configuration models",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "app",
+        target: "gateway",
+        reason: "app uses gateway transport",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "app",
+        target: "protocol",
+        reason: "app consumes gateway protocol values",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "app",
+        target: "render",
+        reason: "app uses render state",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "app",
+        target: "ui",
+        reason: "app coordinates UI panels",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "app",
+        target: "util",
+        reason: "app uses shared utility helpers",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "cmd",
+        target: "config",
+        reason: "CLI exposes config commands",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "cmd",
+        target: "gateway",
+        reason: "CLI starts gateway connections",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "cmd",
+        target: "protocol",
+        reason: "CLI consumes protocol responses",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "cmd",
+        target: "render",
+        reason: "CLI renders command output",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "cmd",
+        target: "ui",
+        reason: "CLI routes UI interactions",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "cmd",
+        target: "util",
+        reason: "CLI uses utility helpers",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "config",
+        target: "app",
+        reason: "config persists app settings",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "config",
+        target: "util",
+        reason: "config uses utility helpers",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "gateway",
+        target: "protocol",
+        reason: "gateway serves protocol frames",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "protocol",
+        target: "gateway",
+        reason: "protocol mirrors gateway contracts",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "render",
+        target: "config",
+        reason: "render reads display configuration",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "render",
+        target: "protocol",
+        reason: "render consumes protocol values",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "render",
+        target: "ui",
+        reason: "render delegates UI composition",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "shared",
+        target: "config",
+        reason: "shared panels read configuration",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "shared",
+        target: "protocol",
+        reason: "shared state uses protocol values",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "stdio",
+        target: "protocol",
+        reason: "stdio serializes protocol messages",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "tui",
+        target: "config",
+        reason: "terminal reads interface configuration",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "tui",
+        target: "ui",
+        reason: "terminal renders UI state",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "tui",
+        target: "util",
+        reason: "terminal uses utility helpers",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "ui",
+        target: "config",
+        reason: "UI reads display configuration",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "ui",
+        target: "protocol",
+        reason: "UI displays protocol values",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "ui",
+        target: "render",
+        reason: "UI uses render primitives",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "ui",
+        target: "shared",
+        reason: "UI consumes shared panel state",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "ui",
+        target: "util",
+        reason: "UI uses utility helpers",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "util",
+        target: "cmd",
+        reason: "utility adapts command types",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "util",
+        target: "config",
+        reason: "utility reads configuration values",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "util",
+        target: "render",
+        reason: "utility supports rendering",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "util",
+        target: "tui",
+        reason: "utility supports terminal operations",
+        disposition: "keep",
+        migration: "",
+    },
 ];
 
 fn high_level_sources() -> Vec<Source> {
@@ -243,13 +498,97 @@ fn high_level_sources() -> Vec<Source> {
         &[
             "app/mod.rs",
             "cmd/mod.rs",
+            "config/mod.rs",
+            "gateway/mod.rs",
+            "protocol/mod.rs",
+            "render/mod.rs",
             "stdio/mod.rs",
             "acp/mod.rs",
             "tui/mod.rs",
             "shared/mod.rs",
+            "ui/mod.rs",
+            "util/mod.rs",
         ],
         &["app/tests/mod.rs"],
     )
+}
+
+fn compact(text: &str) -> String {
+    let characters: Vec<char> = text.chars().collect();
+    let mut compacted = String::new();
+    for (index, character) in characters.iter().enumerate() {
+        if !character.is_whitespace() {
+            compacted.push(*character);
+            continue;
+        }
+        let previous = characters[..index]
+            .iter()
+            .rev()
+            .find(|character| !character.is_whitespace());
+        let next = characters[index + 1..]
+            .iter()
+            .find(|character| !character.is_whitespace());
+        if !matches!(previous, Some(&':') | Some(&'{')) && !matches!(next, Some(&':') | Some(&'}'))
+        {
+            compacted.push(' ');
+        }
+    }
+    compacted
+}
+
+fn is_identifier_character(character: Option<char>) -> bool {
+    character.is_some_and(|character| character.is_alphanumeric() || character == '_')
+}
+
+fn has_path_segment(text: &str, needle: &str) -> bool {
+    text.match_indices(needle).any(|(start, _)| {
+        let before = text[..start].chars().next_back();
+        let after = text[start + needle.len()..].chars().next();
+        !is_identifier_character(before) && !is_identifier_character(after)
+    })
+}
+
+fn has_group_member(text: &str, prefix: &str, target: &str) -> bool {
+    let mut offset = 0;
+    while let Some(relative) = text[offset..].find(prefix) {
+        let start = offset + relative + prefix.len();
+        let Some(end) = text[start..].find('}') else {
+            return false;
+        };
+        let body = &text[start..start + end];
+        if body
+            .split(|character: char| !is_identifier_character(Some(character)))
+            .any(|member| member == target)
+        {
+            return true;
+        }
+        offset = start + end + 1;
+    }
+    false
+}
+
+fn has_root_reference(text: &str, target: &str, module_depth: usize) -> bool {
+    let crate_path = format!("crate::{target}");
+    if has_path_segment(text, &crate_path) || has_group_member(text, "crate::{", target) {
+        return true;
+    }
+    let super_prefix = "super::".repeat(module_depth);
+    let super_path = format!("{super_prefix}{target}");
+    has_path_segment(text, &super_path)
+        || has_group_member(text, &format!("{super_prefix}{{"), target)
+}
+
+fn declared_root_modules(sources: &[Source]) -> BTreeSet<String> {
+    let lib = sources
+        .iter()
+        .find(|source| source.path == "lib.rs")
+        .expect("guard is not scanning lib.rs");
+    lib.text
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("pub mod "))
+        .filter_map(|module| module.strip_suffix(';'))
+        .map(str::to_owned)
+        .collect()
 }
 
 fn high_level_relations(sources: &[Source]) -> BTreeSet<(String, String)> {
@@ -261,18 +600,13 @@ fn high_level_relations(sources: &[Source]) -> BTreeSet<(String, String)> {
         if !HIGH_LEVEL_MODULES.contains(&source_module) {
             continue;
         }
+        let module_depth = source.path.matches('/').count();
+        let text = compact(&source.text);
         for target_module in HIGH_LEVEL_MODULES {
             if *target_module == source_module {
                 continue;
             }
-            let needles = [
-                format!("crate::{target_module}"),
-                format!("crate::{{{target_module}"),
-            ];
-            if needles
-                .iter()
-                .any(|needle| !hits(&source.text, needle).is_empty())
-            {
+            if has_root_reference(&text, target_module, module_depth) {
                 relations.insert((source_module.to_owned(), (*target_module).to_owned()));
             }
         }
@@ -309,6 +643,12 @@ fn high_level_registry_problems(
         if edge.disposition == "remove" && edge.migration.trim().is_empty() {
             problems.push(format!(
                 "remove high-level edge has no migration: {} → {}",
+                edge.source, edge.target
+            ));
+        }
+        if edge.disposition == "remove" && !actual.contains(&key) {
+            problems.push(format!(
+                "remove high-level edge is cleared, delete transition entry: {} → {}",
                 edge.source, edge.target
             ));
         }
@@ -383,16 +723,44 @@ fn high_level_directions_are_registered() {
 }
 
 #[test]
-fn high_level_registry_rejects_an_unregistered_reverse_edge() {
-    let sources = vec![source("app/mod.rs", "use crate::stdio::run_stdio;\n")];
-    let actual = high_level_relations(&sources);
-    let problems = high_level_registry_problems(&actual, HIGH_LEVEL_EDGE_REGISTRY);
-    assert!(
-        problems
-            .iter()
-            .any(|problem| problem.contains("unregistered high-level edge")),
-        "synthetic reverse edge was not rejected: {problems:?}"
+fn high_level_scope_tracks_lib_root_modules() {
+    let sources = high_level_sources();
+    let declared = declared_root_modules(&sources);
+    let registered: BTreeSet<String> = HIGH_LEVEL_MODULES
+        .iter()
+        .map(|name| (*name).into())
+        .collect();
+    assert_eq!(
+        registered, declared,
+        "high-level root module scope is stale"
     );
+    for module in declared {
+        let anchor = format!("{module}/mod.rs");
+        assert!(
+            sources.iter().any(|source| source.path == anchor),
+            "high-level root has no source anchor: {anchor}"
+        );
+    }
+}
+
+#[test]
+fn high_level_registry_rejects_unregistered_path_shapes() {
+    for text in [
+        "use crate::stdio::run_stdio;\n",
+        "use crate::{shared, stdio};\n",
+        "use super::stdio::run_stdio;\n",
+        "use super::super::stdio::run_stdio;\n",
+    ] {
+        let sources = vec![source("app/mod.rs", text)];
+        let actual = high_level_relations(&sources);
+        let problems = high_level_registry_problems(&actual, HIGH_LEVEL_EDGE_REGISTRY);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("unregistered high-level edge")),
+            "synthetic path shape was not rejected: {text:?} {problems:?}"
+        );
+    }
 }
 
 #[test]
@@ -415,6 +783,18 @@ fn high_level_registry_rejects_stale_and_empty_entries() {
             .iter()
             .any(|problem| problem.contains("stale high-level edge"))
     );
+
+    let pending = [HighLevelEdge {
+        source: "app",
+        target: "shared",
+        reason: "temporary migration",
+        disposition: "remove",
+        migration: "move through shared facade",
+    }];
+    let actual = BTreeSet::from([("app".to_owned(), "shared".to_owned())]);
+    assert!(high_level_registry_problems(&actual, &pending).is_empty());
+    let cleared = high_level_registry_problems(&BTreeSet::new(), &pending);
+    assert!(cleared.iter().any(|problem| problem.contains("cleared")));
 }
 
 // The frame entry point: `ui::emoji_width` normalizes a finished frame before ratatui diffs it, and
