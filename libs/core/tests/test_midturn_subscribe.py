@@ -37,7 +37,13 @@ from wing.event import (
 )
 from wing.event_bus import event_bus
 from wing.provider.base import StreamAccumulator
-from wing.provider.openai.stream import _OAIStreamState
+from wing.provider.assembler import ResponseAssembler
+from wing.provider.events import (
+    BlockFinished,
+    BlockStarted,
+    TextDelta,
+    ToolArgumentsDelta,
+)
 from wing.schema import Message, PendingCall, ToolCall
 
 pytestmark = pytest.mark.usefixtures("cleanup_event_bus")
@@ -58,15 +64,28 @@ def _collect() -> list[Any]:
 
 def _set_acc(agent, *, text=None, reasoning=None, finalized_tools=None, pending=None):
     """把 agent 的当前一轮 accumulator 置为携带指定状态的容器（模拟流进行中）。"""
-    state = _OAIStreamState()
+    state = ResponseAssembler()
     if reasoning:
-        state.reasoning_chunks.append(reasoning)
+        state.consume(
+            [BlockStarted(0, "thinking"), TextDelta(0, reasoning, "thinking")]
+        )
     if text:
-        state.content_chunks.append(text)
-    for tc in finalized_tools or []:
-        state.final_tool_calls.append(tc)
+        state.consume([BlockStarted(1, "text"), TextDelta(1, text, "text")])
+    for offset, tc in enumerate(finalized_tools or [], start=2):
+        state.consume(
+            [
+                BlockStarted(offset, "tool_use", tool_id=tc.id, tool_name=tc.name),
+                ToolArgumentsDelta(offset, tc.to_openai()["function"]["arguments"]),
+                BlockFinished(offset),
+            ]
+        )
     for idx, pc in (pending or {}).items():
-        state.pending[idx] = pc
+        state.consume(
+            [
+                BlockStarted(idx, "tool_use", tool_id=pc.id, tool_name=pc.name),
+                ToolArgumentsDelta(idx, pc.args_buffer),
+            ]
+        )
     acc = StreamAccumulator()
     acc.state = state
     agent._loop._current_acc = acc

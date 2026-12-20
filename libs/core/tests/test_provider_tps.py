@@ -24,7 +24,7 @@ from _support import anthropic_provider, anthropic_sse, openai_provider, openai_
 from wing.provider.anthropic.provider import AnthropicProvider
 from wing.provider.anthropic.stream import _StreamState
 from wing.provider.openai.provider import OpenAICompatProvider
-from wing.provider.openai.stream import _OAIStreamState
+from wing.provider.assembler import ResponseAssembler
 from wing.schema import ToolUseBlock
 
 # ─── SSE 伪造 ────────────────────────────────────────────────────
@@ -122,7 +122,7 @@ class TestOpenAIDecodeTps:
                 blocks = chunk.content_blocks
 
         state = acc.state
-        assert isinstance(state, _OAIStreamState)
+        assert isinstance(state, ResponseAssembler)
         assert state.first_token_ts is not None, "tool 增量必须打点首 token"
         assert usage_tps is not None
         assert usage_tps > 0, usage_tps
@@ -149,7 +149,7 @@ class TestOpenAIDecodeTps:
                 usage_tps = chunk.usage.tokens_per_sec
 
         state = acc.state
-        assert isinstance(state, _OAIStreamState)
+        assert isinstance(state, ResponseAssembler)
         assert state.first_token_ts is not None
         assert usage_tps is not None
         assert usage_tps > 0, usage_tps
