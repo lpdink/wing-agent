@@ -109,6 +109,7 @@ pub struct GatewayState {
     requests: Mutex<Vec<RecordedRequest>>,
     ws_inbound: Mutex<Vec<Value>>,
     ws_tx: Mutex<Option<mpsc::UnboundedSender<Message>>>,
+    tool_host_tx: Mutex<Option<mpsc::UnboundedSender<Message>>>,
     ws_pending: Mutex<Vec<Message>>,
     create_seq: AtomicUsize,
     sessions: Mutex<Vec<Value>>,
@@ -127,6 +128,7 @@ impl GatewayState {
             requests: Mutex::new(Vec::new()),
             ws_inbound: Mutex::new(Vec::new()),
             ws_tx: Mutex::new(None),
+            tool_host_tx: Mutex::new(None),
             ws_pending: Mutex::new(Vec::new()),
             create_seq: AtomicUsize::new(0),
             sessions: Mutex::new(Vec::new()),
@@ -161,15 +163,20 @@ impl GatewayState {
             let mut pending = self.ws_pending.lock().expect("gateway state");
             std::mem::take(&mut pending)
         };
-        *self.ws_tx.lock().expect("gateway state") = Some(tx.clone());
-        for message in pending {
-            let _ = tx.send(message);
+        let mut active = self.ws_tx.lock().expect("gateway state");
+        if active.is_none() {
+            *active = Some(tx.clone());
+            drop(active);
+            for message in pending {
+                let _ = tx.send(message);
+            }
+        } else {
+            drop(active);
+            *self.tool_host_tx.lock().expect("gateway state") = Some(tx);
         }
     }
 
-    fn detach_ws(&self) {
-        *self.ws_tx.lock().expect("gateway state") = None;
-    }
+    fn detach_ws(&self) {}
 
     fn state_of(&self, session_id: &str) -> SessionState {
         self.states
@@ -315,6 +322,24 @@ impl FakeGateway {
         push(&self.state, frame);
     }
 
+    pub fn push_tool_call(&self, call_id: &str, name: &str, arguments: Value) {
+        let frame = json!({
+            "type": "tool_call_request",
+            "call_id": call_id,
+            "name": name,
+            "arguments": arguments,
+        });
+        if let Some(tx) = self
+            .state
+            .tool_host_tx
+            .lock()
+            .expect("gateway state")
+            .as_ref()
+        {
+            let _ = tx.send(Message::Text(frame.to_string().into()));
+        }
+    }
+
     /// 已记录的 HTTP 请求快照。
     pub fn requests(&self) -> Vec<RecordedRequest> {
         self.state.requests.lock().expect("gateway state").clone()
@@ -455,7 +480,7 @@ async fn handle_http(
     state.record_request(RecordedRequest {
         method: method.clone(),
         path: path.clone(),
-        client_id,
+        client_id: client_id.clone(),
         query: recorded_query,
         body: body.clone(),
     });
@@ -471,7 +496,14 @@ async fn handle_http(
     let (status, payload) = if failure > 0 {
         (failure as u16, json!({"detail": "agent read failure"}))
     } else {
-        route(&method, &path, &query, body.as_ref(), &state)
+        route(
+            &method,
+            &path,
+            &query,
+            body.as_ref(),
+            client_id.as_deref(),
+            &state,
+        )
     };
     let response = Response::builder()
         .status(status)
@@ -487,6 +519,7 @@ fn route(
     path: &str,
     query: &str,
     body: Option<&Value>,
+    client_id: Option<&str>,
     state: &GatewayState,
 ) -> (u16, Value) {
     match (method, path) {
@@ -511,6 +544,39 @@ fn route(
             }),
         ),
         ("GET", "/api/models") => (200, state.models.lock().expect("gateway state").clone()),
+        ("POST", "/api/agent/resolve") => (
+            200,
+            json!({
+                "template_name": "default",
+                "model": "echo-1",
+                "model_id": "echo-1",
+                "provider_name": "fake",
+                "model_display_name": "Echo One",
+                "api_url": "http://fake.invalid",
+                "thinking": false,
+                "reasoning_effort": null,
+                "yolo": false,
+                "tools": [],
+                "context_window_tokens": 262144,
+                "keep_recent_tokens": 200000,
+                "system_prompt": "",
+                "skills_info": "",
+                "skills": [],
+                "rules": []
+            }),
+        ),
+        ("POST", "/api/tools/register") => {
+            let namespace = client_id.unwrap_or_default();
+            let registered = body
+                .and_then(|body| body.get("tools"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+                .map(|name| format!("{namespace}.{name}"))
+                .collect::<Vec<_>>();
+            (200, json!({"ok": true, "registered": registered}))
+        }
         ("GET", "/api/commands") => (200, state.commands.lock().expect("gateway state").clone()),
         ("GET", "/api/session/list") => (
             200,

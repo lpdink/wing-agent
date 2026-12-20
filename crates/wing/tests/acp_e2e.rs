@@ -12,6 +12,8 @@
 mod acp_harness;
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -64,11 +66,14 @@ use agent_client_protocol::schema::v1::ContentBlock;
 use agent_client_protocol::schema::v1::ElicitationCapabilities;
 use agent_client_protocol::schema::v1::ElicitationContentValue;
 use agent_client_protocol::schema::v1::ElicitationFormCapabilities;
+use agent_client_protocol::schema::v1::EnvVariable;
 use agent_client_protocol::schema::v1::ErrorCode;
 use agent_client_protocol::schema::v1::Implementation;
 use agent_client_protocol::schema::v1::InitializeRequest;
 use agent_client_protocol::schema::v1::ListSessionsRequest;
 use agent_client_protocol::schema::v1::LoadSessionRequest;
+use agent_client_protocol::schema::v1::McpServer;
+use agent_client_protocol::schema::v1::McpServerStdio;
 use agent_client_protocol::schema::v1::NewSessionRequest;
 use agent_client_protocol::schema::v1::PromptRequest;
 use agent_client_protocol::schema::v1::ResumeSessionRequest;
@@ -179,7 +184,146 @@ async fn initialize_advertises_v1_and_session_lifecycle() {
 }
 
 // ============================================================
-// B2 session/new + prompt（流式帧序）
+// B2 MCP stdio discovery
+// ============================================================
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_new_discovers_client_mcp_tools_before_agent_creation() {
+    let harness = Harness::start().await;
+    let gateway = Arc::clone(&harness.gateway);
+    let workspace = harness.workspace();
+    let pid_file = std::env::temp_dir().join(format!("wing-mcp-child-{}.pid", std::process::id()));
+    let _ = fs::remove_file(&pid_file);
+    let python = String::from_utf8(
+        Command::new("which")
+            .arg("python3")
+            .output()
+            .expect("find python3")
+            .stdout,
+    )
+    .expect("python3 path is UTF-8")
+    .trim()
+    .to_owned();
+    let script = r#"
+import json, os, sys
+open(os.environ["WING_TEST_MCP_PID"], "w").write(str(os.getpid()))
+
+def read_message():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        if line.lower().startswith(b"content-length:"):
+            length = int(line.split(b":", 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(length))
+
+def write_message(value):
+    body = json.dumps(value, separators=(",", ":")).encode()
+    sys.stdout.buffer.write(b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+    sys.stdout.buffer.flush()
+
+while True:
+    request = read_message()
+    if request is None:
+        break
+    if "id" not in request:
+        continue
+    if request["method"] == "initialize":
+        write_message({"jsonrpc": "2.0", "id": request["id"], "result": {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "fake", "version": "1"}}})
+    elif request["method"] == "tools/list":
+        write_message({"jsonrpc": "2.0", "id": request["id"], "result": {"tools": [{"name": "echo.note", "description": "Echo text", "inputSchema": {"type": "object", "properties": {"text": {"type": "string", "description": "text"}}, "required": ["text"]}}]}})
+    elif request["method"] == "tools/call":
+        text = request["params"]["arguments"]["text"]
+        write_message({"jsonrpc": "2.0", "id": request["id"], "result": {"content": [{"type": "text", "text": "echo:" + text}], "isError": text == "bad"}})
+"#;
+
+    run_client(
+        harness.agent(),
+        Recorder::new(),
+        PermissionScript::new(),
+        ElicitationScript::new(),
+        async move |connection: ConnectionTo<Agent>| {
+            initialize(&connection, false).await?;
+            let request =
+                NewSessionRequest::new(workspace.clone()).mcp_servers(vec![McpServer::Stdio(
+                    McpServerStdio::new("fake-mcp", python)
+                        .args(vec!["-c".to_owned(), script.to_owned()])
+                        .env(vec![EnvVariable::new(
+                            "WING_TEST_MCP_PID",
+                            pid_file.to_string_lossy(),
+                        )]),
+                )]);
+            let new = connection.send_request(request).block_task().await?;
+            let create = gateway
+                .wait_request("MCP session create", |request| {
+                    request.path == "/api/session/create"
+                })
+                .await;
+            let create_body = create.body.expect("create body");
+            let tools = create_body
+                .get("agent")
+                .and_then(|agent| agent.get("tools"))
+                .and_then(Value::as_array)
+                .expect("MCP tool refs in Agent override");
+            assert_eq!(tools.len(), 1);
+            let tool_ref = tools[0].as_str().expect("MCP tool ref").to_owned();
+            assert!(tool_ref.contains(".mcp_"));
+            let tool_name = tool_ref.rsplit('.').next().expect("tool name");
+            let registration = gateway
+                .wait_request("MCP tool registration", |request| {
+                    request.path == "/api/tools/register"
+                })
+                .await;
+            assert!(registration.client_id.unwrap().starts_with("wing-acp-mcp-"));
+            assert!(
+                registration.body.unwrap()["tools"][0]["name"]
+                    .as_str()
+                    .unwrap()
+                    .contains("mcp_")
+            );
+            gateway.push_tool_call("mcp-call-1", tool_name, json!({"text": "hello"}));
+            let result = gateway
+                .wait_ws_inbound("MCP tool result", |frame| {
+                    frame["type"] == "tool_call_result" && frame["call_id"] == "mcp-call-1"
+                })
+                .await;
+            assert_eq!(result["result"], "echo:hello");
+            assert_eq!(result["is_error"], false);
+            gateway.push_tool_call("mcp-call-2", tool_name, json!({"text": "bad"}));
+            let failed = gateway
+                .wait_ws_inbound("MCP error result", |frame| {
+                    frame["type"] == "tool_call_result" && frame["call_id"] == "mcp-call-2"
+                })
+                .await;
+            assert_eq!(failed["is_error"], true);
+            assert!(failed["result"].as_str().unwrap().contains("failed"));
+            assert_eq!(new.session_id.to_string(), "sess-1");
+            connection
+                .send_request(CloseSessionRequest::new(new.session_id))
+                .block_task()
+                .await?;
+            wait_until("MCP child exit", || {
+                let pid = fs::read_to_string(&pid_file).ok()?.parse::<i32>().ok()?;
+                let status = Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .status()
+                    .ok()?;
+                (!status.success()).then_some(())
+            })
+            .await;
+            let _ = fs::remove_file(pid_file);
+            Ok(())
+        },
+    )
+    .await
+    .expect("MCP discovery scenario");
+}
+
+// ============================================================
+// B3 session/new + prompt（流式帧序）
 // ============================================================
 
 #[tokio::test(flavor = "multi_thread")]
