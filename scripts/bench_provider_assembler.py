@@ -12,12 +12,11 @@ import tracemalloc
 from collections.abc import Callable
 
 from wing.provider.assembler import ResponseAssembler
+from wing.provider.openai.provider import OpenAICompatProvider
 from wing.provider.events import (
     BlockFinished,
-    BlockStarted,
     GenerationFinished,
     TextDelta,
-    ToolArgumentsDelta,
 )
 from wing.provider.transport import SSEEvent, parse_json_event
 
@@ -32,6 +31,7 @@ def measure(
 ) -> dict[str, object]:
     durations: list[float] = []
     peak_allocations: list[int] = []
+    rss_before = peak_rss_bytes()
     for _ in range(repeats):
         tracemalloc.start()
         started = time.perf_counter()
@@ -41,13 +41,13 @@ def measure(
         peak_allocations.append(peak)
         tracemalloc.stop()
     durations.sort()
-    p95_index = min(len(durations) - 1, int(len(durations) * 0.95))
+    p95 = statistics.quantiles(durations, n=20, method="inclusive")[18]
     return {
         "label": label,
-        "p50_ms": durations[len(durations) // 2],
-        "p95_ms": durations[p95_index],
+        "p50_ms": statistics.median(durations),
+        "p95_ms": p95,
         "tracemalloc_peak_bytes": max(peak_allocations),
-        "rss_peak_bytes": peak_rss_bytes(),
+        "rss_peak_delta_bytes": max(0, peak_rss_bytes() - rss_before),
     }
 
 
@@ -58,32 +58,53 @@ def text_stream(frames: int) -> None:
         chunk = parse_json_event(SSEEvent(data=raw))
         assert chunk is not None
         content = chunk["choices"][0]["delta"]["content"]
-        event = TextDelta(index=0, text=content, kind="text")
+        events = OpenAICompatProvider._stream_events(
+            {"delta": {"content": content}}, None, content
+        )
+        event = next(item for item in events if isinstance(item, TextDelta))
         assert event.text is content
-        assembler.consume([BlockStarted(index=0, kind="text"), event])
+        assembler.consume(events)
     assembler.consume([GenerationFinished(stop_reason="stop")])
     assembler.finish(include_usage=False, include_flat=False)
 
 
 def long_tool_stream(fragments: int, fragment_size: int) -> None:
     assembler = ResponseAssembler(model="bench")
-    assembler.consume(
-        [BlockStarted(index=0, kind="tool_use", tool_id="bench", tool_name="Bash")]
+    prefix = '{"command":"'
+    suffix = '"}'
+    argument = (
+        prefix + "x" * (fragments * fragment_size - len(prefix) - len(suffix)) + suffix
     )
-    fragment = "x" * fragment_size
-    for _ in range(fragments):
-        raw = json.dumps({"choices": [{"delta": {"content": fragment}}]})
-        chunk = parse_json_event(SSEEvent(data=raw))
-        assert chunk is not None
-        value = chunk["choices"][0]["delta"]["content"]
-        assembler.consume([ToolArgumentsDelta(index=0, arguments=value)])
-    assembler.consume([BlockFinished(index=0), GenerationFinished("tool_calls")])
+    for index in range(fragments):
+        start = index * fragment_size
+        piece = argument[start : start + fragment_size]
+        choice = {
+            "delta": {
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "bench" if index == 0 else "",
+                        "function": {
+                            "name": "Bash" if index == 0 else "",
+                            "arguments": piece,
+                        },
+                    }
+                ]
+            }
+        }
+        assembler.consume(OpenAICompatProvider._stream_events(choice, None, None))
+    assembler.consume(
+        [
+            BlockFinished(2),
+            GenerationFinished("tool_calls"),
+        ]
+    )
     assembler.finish(include_usage=False, include_flat=False)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--repeats", type=int, default=10)
     args = parser.parse_args()
     results = [
         measure("json_sse_10000_frames", lambda: text_stream(10_000), args.repeats),

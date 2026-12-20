@@ -350,22 +350,28 @@ class TestBackoffWindowResidueKnownLimitation:
         是否已解除。
         """
         from wing.provider.openai.provider import OpenAICompatProvider
-        from wing.provider.openai.stream import _OAIStreamState
+        from wing.provider.assembler import ResponseAssembler
+        from wing.provider.events import BlockStarted, TextDelta
 
         provider = OpenAICompatProvider.__new__(OpenAICompatProvider)
         acc = provider.create_accumulator()
 
         # 上次尝试失败后的残留 state
-        residue = _OAIStreamState()
-        residue.content_chunks.append("stale partial from failed attempt")
+        residue = ResponseAssembler()
+        residue.consume(
+            [
+                BlockStarted(1, "text"),
+                TextDelta(1, "stale partial from failed attempt", "text"),
+            ]
+        )
         acc.state = residue
         blocks = provider.snapshot_blocks(acc)
         assert blocks is not None
         assert blocks[0].text == "stale partial from failed attempt"  # 残留可见
 
         # 下次尝试开始：provider 重置 state → 投影反映新尝试
-        fresh = _OAIStreamState()
-        fresh.content_chunks.append("new attempt")
+        fresh = ResponseAssembler()
+        fresh.consume([BlockStarted(1, "text"), TextDelta(1, "new attempt", "text")])
         acc.state = fresh
         blocks2 = provider.snapshot_blocks(acc)
         assert blocks2 is not None

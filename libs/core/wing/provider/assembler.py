@@ -43,11 +43,18 @@ class _BlockState:
     redacted: bool = False
     text_chunks: list[str] = field(default_factory=list)
     argument_chunks: list[str] = field(default_factory=list)
+    emitted_argument_len: int = 0
     finished: bool = False
+    parsed_arguments: dict | None = None
+    arguments_error: str | None = None
 
     @property
     def arguments(self) -> str:
         return "".join(self.argument_chunks)
+
+
+class ProviderAssemblyError(RuntimeError):
+    """响应收口器拒绝把失败尝试伪装成成功终帧。"""
 
 
 class ResponseAssembler:
@@ -59,9 +66,8 @@ class ResponseAssembler:
         self._blocks: dict[int, _BlockState] = {}
         self._usage = UsageSnapshot(request_id=request_id)
         self._stop_reason: str | None = None
-        self._empty = False
-        self._finished = False
         self._tool_attempted = False
+        self.first_token_ts: float | None = None
         self._final_tool_calls: list[ToolCall] = []
         self._failure: ProviderFailure | None = None
 
@@ -107,10 +113,13 @@ class ResponseAssembler:
                     )
                     self._blocks[event.index] = block
                 else:
+                    previous_id = block.tool_id
                     if event.tool_id:
                         block.tool_id = event.tool_id
                     if event.tool_name:
                         block.tool_name = event.tool_name
+                    if block.tool_id and not previous_id:
+                        self._append_tool_delta(block, tool_deltas)
                 saw_tool |= event.kind == "tool_use"
                 self._tool_attempted |= event.kind == "tool_use"
             elif isinstance(event, TextDelta):
@@ -136,30 +145,27 @@ class ResponseAssembler:
                 block.argument_chunks.append(event.arguments)
                 saw_tool = True
                 self._tool_attempted = True
-                if block.tool_id and event.arguments:
-                    tool_deltas.append(
-                        ToolCallDelta(
-                            id=block.tool_id,
-                            name=block.tool_name,
-                            args_fragment=event.arguments,
-                        )
-                    )
+                self._append_tool_delta(block, tool_deltas)
             elif isinstance(event, BlockFinished):
                 should_emit = True
                 block = self._blocks.get(event.index)
                 if block is not None and not block.finished:
                     block.finished = True
                     if block.kind == "tool_use":
-                        args, args_error = parse_tool_args(block.arguments)
+                        block.parsed_arguments, block.arguments_error = parse_tool_args(
+                            block.arguments
+                        )
                         new_tool_calls.append(
                             ToolCall(
                                 id=block.tool_id,
                                 name=block.tool_name,
-                                arguments=args,
-                                arguments_error=args_error,
+                                arguments=block.parsed_arguments,
+                                arguments_error=block.arguments_error,
                             )
                         )
                         self._final_tool_calls.append(new_tool_calls[-1])
+                        if block.tool_id:
+                            self._append_tool_delta(block, tool_deltas, is_final=True)
                         saw_tool = True
             elif isinstance(event, UsageSnapshot):
                 should_emit = True
@@ -170,12 +176,11 @@ class ResponseAssembler:
             elif isinstance(event, GenerationFinished):
                 if self._stop_reason is None and event.stop_reason is not None:
                     self._stop_reason = event.stop_reason
-                self._empty = event.empty
-                self._finished = True
             elif isinstance(event, ProviderFailure):
                 self._failure = event
                 self.request_id = event.request_id or self.request_id
                 should_emit = False
+                break
 
         if not should_emit or self._failure is not None:
             return None
@@ -209,6 +214,8 @@ class ResponseAssembler:
         include_flat: bool = True,
     ) -> LLMResponse:
         """生成唯一的权威终帧，未完成工具不会进入最终结果。"""
+        if self._failure is not None:
+            raise ProviderAssemblyError(self._failure.message)
         usage = self._usage_model(
             first_chunk_rt_ms=first_chunk_rt_ms,
             tokens_per_sec=tokens_per_sec,
@@ -252,10 +259,7 @@ class ResponseAssembler:
         blocks: list[ContentBlock] = []
         ordered = sorted(
             self._blocks.items(),
-            key=lambda item: (
-                {"thinking": 0, "text": 1, "tool_use": 2}.get(item[1].kind, 3),
-                item[0],
-            ),
+            key=lambda item: item[0],
         )
         for _, block in ordered:
             if block.kind == "thinking":
@@ -273,13 +277,12 @@ class ResponseAssembler:
                 if text:
                     blocks.append(TextBlock(text=text))
             elif block.kind == "tool_use" and block.finished:
-                args, args_error = parse_tool_args(block.arguments)
                 blocks.append(
                     ToolUseBlock(
                         id=block.tool_id,
                         name=block.tool_name,
-                        input=args,
-                        input_error=args_error,
+                        input=block.parsed_arguments or {},
+                        input_error=block.arguments_error,
                     )
                 )
         return blocks
@@ -291,31 +294,27 @@ class ResponseAssembler:
             if block.kind == "tool_use" and not block.finished
         )
 
-    def compatibility_state(
+    def _append_tool_delta(
         self,
-    ) -> tuple[list[str], list[str], list[ToolCall], dict[int, PendingCall]]:
-        """Return the legacy accumulator projection during the migration window."""
-        reasoning = [
-            text
-            for block in self._blocks.values()
-            if block.kind == "thinking"
-            for text in block.text_chunks
-        ]
-        content = [
-            text
-            for block in self._blocks.values()
-            if block.kind == "text"
-            for text in block.text_chunks
-        ]
-        pending = {
-            index: PendingCall(
-                id=self._blocks[index].tool_id,
-                name=self._blocks[index].tool_name,
-                args_buffer=self._blocks[index].arguments,
+        block: _BlockState,
+        deltas: list[ToolCallDelta],
+        *,
+        is_final: bool = False,
+    ) -> None:
+        if not block.tool_id:
+            return
+        raw = block.arguments
+        fragment = raw[block.emitted_argument_len :]
+        block.emitted_argument_len = len(raw)
+        if fragment or is_final:
+            deltas.append(
+                ToolCallDelta(
+                    id=block.tool_id,
+                    name=block.tool_name,
+                    args_fragment=fragment,
+                    is_final=is_final,
+                )
             )
-            for index in self.unfinished_tool_indexes()
-        }
-        return reasoning, content, list(self._final_tool_calls), pending
 
     def pending_tool_calls(self) -> list[PendingToolView]:
         pending: dict[int, PendingCall] = {}

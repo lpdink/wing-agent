@@ -20,7 +20,14 @@ import pytest
 from _support import anthropic_sse, openai_sse
 from wing.config import AgentConfig, Config, ProviderConfig
 from wing.provider.anthropic.provider import AnthropicProvider
+from wing.provider.assembler import ResponseAssembler
 from wing.provider.base import RequestOptions
+from wing.provider.events import (
+    BlockFinished,
+    BlockStarted,
+    TextDelta,
+    ToolArgumentsDelta,
+)
 from wing.provider.openai.provider import OpenAICompatProvider
 from wing.provider.pool import get_provider, reset_providers
 from wing.schema import (
@@ -1060,16 +1067,25 @@ class TestOpenAICompat:
 
     def test_sync_builds_blocks(self):
         """同步路径同样产出 content_blocks。"""
-        p = self._make()
-        blocks = p._build_content_blocks(
-            "hmm", "answer", [ToolCall(id="c1", name="Bash", arguments={"a": 1})]
+        assembler = ResponseAssembler()
+        assembler.consume(
+            [
+                BlockStarted(0, "thinking"),
+                TextDelta(0, "hmm", "thinking"),
+                BlockStarted(1, "text"),
+                TextDelta(1, "answer", "text"),
+                BlockStarted(2, "tool_use", tool_id="c1", tool_name="Bash"),
+                ToolArgumentsDelta(2, '{"a":1}'),
+                BlockFinished(2),
+            ]
         )
+        blocks = assembler.finish().content_blocks or []
         assert len(blocks) == 3
         assert isinstance(blocks[0], ThinkingBlock) and blocks[0].thinking == "hmm"
         assert isinstance(blocks[1], TextBlock) and blocks[1].text == "answer"
         assert isinstance(blocks[2], ToolUseBlock) and blocks[2].input == {"a": 1}
         # 空响应 → 空块数组（合法空 turn，非 None）
-        assert p._build_content_blocks(None, None, []) == []
+        assert ResponseAssembler().finish().content_blocks == []
 
     @pytest.mark.asyncio
     async def test_build_body_serialization(self):

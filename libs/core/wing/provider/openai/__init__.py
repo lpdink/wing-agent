@@ -5,7 +5,7 @@
 
   - ``provider``：provider 对象（生命周期 / 公共 API / 状态 / 请求构造 / 流式泵）
   - ``serialize``：请求期消息序列化（Message 列表 → OpenAI 格式）
-  - ``stream``：流状态与处理器（``_OAIStreamState`` / tool delta / 权威块数组）
+  - ``stream``：OpenAI 载荷到内部事件的扩展点
 
 实现细节直达子模块；包根只 re-export 稳定入口。
 """

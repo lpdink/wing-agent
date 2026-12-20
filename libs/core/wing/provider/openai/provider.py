@@ -31,10 +31,9 @@ from wing.provider.base import (
     RequestOptions,
     StreamAccumulator,
     configured_thinking,
-    pending_views,
 )
 from wing.provider.openai.serialize import _SerializeMixin
-from wing.provider.openai.stream import _OAIStreamState, _StreamMixin
+from wing.provider.openai.stream import _StreamMixin
 from wing.provider.transport import (
     STREAM_IDLE_TIMEOUT,
     await_post,
@@ -137,50 +136,36 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
     def snapshot_blocks(self, accumulator: StreamAccumulator | None) -> list | None:
         """从累积状态提取已生成块——中断补提交路径。
 
-        已终结的 tool call（finish_reason=tool_calls 时解析入 final_tool_calls）
+        已终结的 tool call（finish_reason=tool_calls 后仅收口已完成工具）
         保留；仍在 pending（参数流未完成）的调用丢弃——半截参数不可解析。
         状态从未填充（流未开始/非流式）返回 None。
         """
         state = accumulator.state if accumulator is not None else None
-        if not isinstance(state, _OAIStreamState):
+        if not isinstance(state, ResponseAssembler):
             return None
-        if state.assembler is not None:
-            return state.assembler.snapshot_blocks()
-        if not (
-            state.reasoning_chunks or state.content_chunks or state.final_tool_calls
-        ):
-            return None
-        return self._build_content_blocks(
-            "".join(state.reasoning_chunks) or None,
-            "".join(state.content_chunks) or None,
-            state.final_tool_calls,
-        )
+        return state.snapshot_blocks()
 
     def pending_tool_calls(
         self, accumulator: StreamAccumulator | None
     ) -> list[PendingToolView]:
         """未终结 tool 调用投影——数据源 `state.pending`。
 
-        与 `snapshot_blocks` 判定互斥：snapshot 只取 `final_tool_calls`
+        与 `snapshot_blocks` 判定互斥：snapshot 只取已完成工具
         （finish_reason=tool_calls 时解析入列并 clear pending），仍在 `pending`
         中的即未终结调用。投影本体见 :func:`wing.provider.base.pending_views`。
         截断检测走 `unfinished_tool_calls()`（不做 id 过滤的计数口径）。
         """
         state = accumulator.state if accumulator is not None else None
-        if not isinstance(state, _OAIStreamState):
+        if not isinstance(state, ResponseAssembler):
             return []
-        if state.assembler is not None:
-            return state.assembler.pending_tool_calls()
-        return pending_views(state.pending)
+        return state.pending_tool_calls()
 
     def unfinished_tool_calls(self, accumulator: StreamAccumulator | None) -> int:
         """未终结 tool call 计数——截断检测；含无 id 的半截调用（无盲区）。"""
         state = accumulator.state if accumulator is not None else None
-        if not isinstance(state, _OAIStreamState):
+        if not isinstance(state, ResponseAssembler):
             return 0
-        if state.assembler is not None:
-            return state.assembler.unfinished_tool_calls()
-        return len(state.pending)
+        return state.unfinished_tool_calls()
 
     async def _close_transport(self) -> None:
         await self._client.aclose()
@@ -312,8 +297,7 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
 
         assembler = ResponseAssembler(model=model, request_id=request_id)
         if accumulator is not None:
-            state = _OAIStreamState(assembler=assembler)
-            accumulator.state = state
+            accumulator.state = assembler
 
         events = self._sync_events(data, choice, message, request_id)
         assembler.consume(events)
@@ -389,7 +373,7 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         log.info("[DONE] openai_compat response header received")
 
         assembler = ResponseAssembler(model=model, request_id=request_id)
-        state = _OAIStreamState(assembler=assembler)
+        state = assembler
         if accumulator is not None:
             accumulator.state = state
 
@@ -449,7 +433,6 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                     first_chunk_rt_ms=ttft_ms(),
                     tokens_per_sec=decode_tps,
                 )
-                self._sync_compat_state(state, assembler)
                 if response is not None:
                     yield response
 
@@ -459,7 +442,6 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                 include_usage=False,
                 include_flat=False,
             )
-            self._sync_compat_state(state, assembler)
         finally:
             await resp.aclose()
 
@@ -496,7 +478,7 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         return events
 
     @staticmethod
-    def _tool_indexes(choice: dict, state: _OAIStreamState) -> list[int]:
+    def _tool_indexes(choice: dict, state: ResponseAssembler) -> list[int]:
         indexes = {
             index + 2
             for index in (
@@ -504,17 +486,5 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                 for tc in choice.get("delta", {}).get("tool_calls") or []
             )
         }
-        if state.assembler is not None:
-            indexes.update(state.assembler.unfinished_tool_indexes())
+        indexes.update(state.unfinished_tool_indexes())
         return sorted(indexes)
-
-    @staticmethod
-    def _sync_compat_state(
-        state: _OAIStreamState, assembler: ResponseAssembler
-    ) -> None:
-        reasoning, content, final_tools, pending = assembler.compatibility_state()
-        state.reasoning_chunks = reasoning
-        state.content_chunks = content
-        state.stop_reason = assembler.stop_reason
-        state.final_tool_calls = final_tools
-        state.pending = pending

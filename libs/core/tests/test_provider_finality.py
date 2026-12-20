@@ -5,7 +5,7 @@
   tool 块剔除（max_tokens 砍在 args 中间时不执行半截工具调用）；
 - anthropic `_build_final_response`：stop_reason 随最终 usage 传导；
 - anthropic `snapshot_blocks`：中断快照保留 text/thinking、丢弃 pending tool；
-- openai_compat `_OAIStreamState` 快照：只含已终结的 tool call；
+- openai_compat assembler 快照：只含已终结的 tool call；
 - openai_compat 流式 finish_reason=length 传导：真实 `_generate_stream` 上，
   带内 usage 帧与流尾终帧都携带 stop_reason（帧序两种都覆盖）。
 """
@@ -19,7 +19,13 @@ from _support import openai_sse
 from wing.provider.anthropic.provider import AnthropicProvider
 from wing.provider.anthropic.stream import _StreamState
 from wing.provider.openai.provider import OpenAICompatProvider
-from wing.provider.openai.stream import _OAIStreamState
+from wing.provider.assembler import ResponseAssembler
+from wing.provider.events import (
+    BlockFinished,
+    BlockStarted,
+    TextDelta,
+    ToolArgumentsDelta,
+)
 from wing.schema import PendingCall, TextBlock, ThinkingBlock, ToolUseBlock
 
 
@@ -98,32 +104,37 @@ class TestOpenAIStreamSnapshot:
         return OpenAICompatProvider.__new__(OpenAICompatProvider)
 
     def test_snapshot_keeps_finalized_drops_pending(self):
-        """快照只含已终结 tool call（finish_reason=tool_calls 时解析入列）。"""
-        from wing.schema import ToolCall
-
         provider = self._provider()
-        state = _OAIStreamState()
-        state.reasoning_chunks.append("think ")
-        state.reasoning_chunks.append("more")
-        state.content_chunks.append("answer")
-        state.final_tool_calls.append(
-            ToolCall(id="c1", name="Bash", arguments={"cmd": "ls"})
+        assembler = ResponseAssembler()
+        assembler.consume(
+            [
+                BlockStarted(0, "thinking"),
+                TextDelta(0, "think more", "thinking"),
+                BlockStarted(1, "text"),
+                TextDelta(1, "answer", "text"),
+                BlockStarted(2, "tool_use", tool_id="c1", tool_name="Bash"),
+                ToolArgumentsDelta(2, '{"cmd":"ls"}'),
+                BlockFinished(2),
+                BlockStarted(3, "tool_use", tool_id="c2", tool_name="Read"),
+                ToolArgumentsDelta(3, '{"pa"'),
+            ]
         )
-        # pending：未终结的调用（半截）
-        state.pending[1] = PendingCall(id="c2", name="Read", args_buffer='{"pa')
-
         acc = provider.create_accumulator()
-        acc.state = state
+        acc.state = assembler
         blocks = provider.snapshot_blocks(acc)
         assert blocks is not None
-        kinds = [type(b).__name__ for b in blocks]
-        assert kinds == ["ThinkingBlock", "TextBlock", "ToolUseBlock"]
-        assert all(getattr(b, "id", None) != "c2" for b in blocks)
+        assert [type(block).__name__ for block in blocks] == [
+            "ThinkingBlock",
+            "TextBlock",
+            "ToolUseBlock",
+        ]
+        assert all(getattr(block, "id", None) != "c2" for block in blocks)
+        assert provider.pending_tool_calls(acc)[0].tool_call_id == "c2"
 
     def test_snapshot_none_when_empty(self):
         provider = self._provider()
         acc = provider.create_accumulator()
-        acc.state = _OAIStreamState()  # 流已开始但无内容
+        acc.state = ResponseAssembler()
         assert provider.snapshot_blocks(acc) is None
         assert provider.snapshot_blocks(None) is None
 
@@ -142,10 +153,12 @@ class TestUnfinishedToolCallCount:
 
     def test_openai_counts_id_less_pending(self):
         provider = OpenAICompatProvider.__new__(OpenAICompatProvider)
-        state = _OAIStreamState()
-        state.pending[0] = PendingCall(args_buffer='{"pa')  # 无 id
+        assembler = ResponseAssembler()
+        from wing.provider.events import BlockStarted, ToolArgumentsDelta
+
+        assembler.consume([BlockStarted(0, "tool_use"), ToolArgumentsDelta(0, '{"pa')])
         acc = provider.create_accumulator()
-        acc.state = state
+        acc.state = assembler
         assert provider.unfinished_tool_calls(acc) == 1
         assert provider.pending_tool_calls(acc) == []
 

@@ -26,7 +26,13 @@ from wing.event_bus import event_bus
 from wing.provider.anthropic.provider import AnthropicProvider
 from wing.provider.anthropic.stream import _StreamState
 from wing.provider.openai.provider import OpenAICompatProvider
-from wing.provider.openai.stream import _OAIStreamState
+from wing.provider.assembler import ResponseAssembler
+from wing.provider.events import (
+    BlockStarted,
+    BlockFinished,
+    TextDelta,
+    ToolArgumentsDelta,
+)
 from wing.provider.base import PendingToolView, StreamAccumulator
 from wing.schema import (
     LLMResponse,
@@ -127,14 +133,23 @@ class TestAnthropicDoubleProjection:
         assert provider.pending_tool_calls(acc) == []
 
 
-def _oai_state() -> _OAIStreamState:
-    """reasoning + content + 已终结 tool（final_tool_calls）+ 半截 tool（pending）。"""
-    state = _OAIStreamState()
-    state.reasoning_chunks.append("think ")
-    state.reasoning_chunks.append("more")
-    state.content_chunks.append("answer")
-    state.final_tool_calls.append(ToolCall(id="c1", name="Edit", arguments={"p": 1}))
-    state.pending[1] = PendingCall(id="c2", name="Bash", args_buffer='{"comma')
+def _oai_state() -> ResponseAssembler:
+    state = ResponseAssembler()
+    state.consume([BlockStarted(0, "thinking"), TextDelta(0, "think more", "thinking")])
+    state.consume([BlockStarted(1, "text"), TextDelta(1, "answer", "text")])
+    state.consume(
+        [
+            BlockStarted(2, "tool_use", tool_id="c1", tool_name="Edit"),
+            ToolArgumentsDelta(2, '{"p":1}'),
+            BlockFinished(2),
+        ]
+    )
+    state.consume(
+        [
+            BlockStarted(3, "tool_use", tool_id="c2", tool_name="Bash"),
+            ToolArgumentsDelta(3, '{"comma'),
+        ]
+    )
     return state
 
 
@@ -170,7 +185,7 @@ class TestOpenAIDoubleProjection:
         acc = provider.create_accumulator()
         assert provider.snapshot_blocks(acc) is None
         assert provider.pending_tool_calls(acc) == []
-        acc.state = _OAIStreamState()  # 流已开始但无内容
+        acc.state = ResponseAssembler()  # 流已开始但无内容
         assert provider.snapshot_blocks(acc) is None
         assert provider.pending_tool_calls(acc) == []
 
@@ -186,14 +201,24 @@ def _oai_acc(
     finalized_tools: list[ToolCall] | None = None,
     pending: dict[int, PendingCall] | None = None,
 ) -> StreamAccumulator:
-    """构造一个携带 _OAIStreamState 的 accumulator（默认 provider 为 openai）。"""
-    state = _OAIStreamState()
+    state = ResponseAssembler()
     if text:
-        state.content_chunks.append(text)
-    for tc in finalized_tools or []:
-        state.final_tool_calls.append(tc)
+        state.consume([BlockStarted(1, "text"), TextDelta(1, text, "text")])
+    for offset, tc in enumerate(finalized_tools or [], start=2):
+        state.consume(
+            [
+                BlockStarted(offset, "tool_use", tool_id=tc.id, tool_name=tc.name),
+                ToolArgumentsDelta(offset, tc.to_openai()["function"]["arguments"]),
+                BlockFinished(offset),
+            ]
+        )
     for idx, pc in (pending or {}).items():
-        state.pending[idx] = pc
+        state.consume(
+            [
+                BlockStarted(idx, "tool_use", tool_id=pc.id, tool_name=pc.name),
+                ToolArgumentsDelta(idx, pc.args_buffer),
+            ]
+        )
     acc = StreamAccumulator()
     acc.state = state
     return acc
@@ -262,15 +287,15 @@ class TestAgentUncommittedProjection:
         session = runtime.create_session()
         agent = session.agent
         # 持有 typed state 引用，模拟流持续累积进同一 accumulator
-        state = _OAIStreamState()
-        state.content_chunks.append("first")
+        state = ResponseAssembler()
+        state.consume([BlockStarted(1, "text"), TextDelta(1, "first", "text")])
         acc = StreamAccumulator()
         acc.state = state
         agent._loop._current_acc = acc
         assert agent.uncommitted_message()["content"] == "first"
 
         # 流继续累积（同一 accumulator 对象）→ 投影立即反映，无缓存副本
-        state.content_chunks.append(" more")
+        state.consume([TextDelta(1, " more", "text")])
         assert agent.uncommitted_message()["content"] == "first more"
         await agent.shutdown()
 
@@ -322,8 +347,10 @@ class TestTurnBoundaryInvalidation:
 
         async def fake_generate(*args: Any, **kwargs: Any):
             acc = kwargs.get("accumulator")
-            state = _OAIStreamState()
-            state.content_chunks.append("round answer")
+            state = ResponseAssembler()
+            state.consume(
+                [BlockStarted(1, "text"), TextDelta(1, "round answer", "text")]
+            )
             if acc is not None:
                 acc.state = state
             yield LLMResponse(
