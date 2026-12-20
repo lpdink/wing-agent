@@ -1409,6 +1409,7 @@ pub(crate) async fn new_draft_app(
     workspace: Option<String>,
 ) -> Result<App> {
     let mut app = App::with_images(None, config, workspace, Images::disabled());
+    app.stream_cursors = transport.cursor_store();
     runner::resolve_draft(&mut app, transport)
         .await
         .map_err(|error| anyhow::anyhow!("Failed to resolve agent configuration: {error:#}"))?;
@@ -1423,7 +1424,6 @@ pub async fn run_app(
     mut endpoint: GatewayEndpoint,
 ) -> Result<TuiExit> {
     let entered = std::time::Instant::now();
-    app.stream_cursors = transport.cursor_store();
     // Terminal graphics: probe **once**, before `spawn_event_stream` — the query writes to stdout and
     // reads stdin, so starting the event reader first would let the two race for the same file
     // descriptors. `off` skips the probe entirely (no query, no tmux side effects, no startup delay).

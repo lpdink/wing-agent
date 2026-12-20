@@ -475,6 +475,36 @@ mod tests {
     }
 
     #[test]
+    fn cursor_ack_ignores_unknown_and_handles_refresh_boundaries() {
+        let store = CursorStore::default();
+        store.ack_event(&WingEvent::Unknown);
+        let cursor = StreamCursor {
+            epoch: "e1".into(),
+            session_id: "s1".into(),
+            generation: 1,
+            seq: 0,
+        };
+        store.ack_metadata(&CursorAck {
+            session_id: "s1".into(),
+            event_type: "session_history_refreshed",
+            cursor: None,
+            baseline_cursor: Some(cursor.clone()),
+            bootstrap_id: Some("refresh".into()),
+            recovery_complete: false,
+        });
+        assert_eq!(store.confirmed("s1").unwrap().generation, 1);
+        store.ack_metadata(&CursorAck {
+            session_id: "s1".into(),
+            event_type: "session_init",
+            cursor: None,
+            baseline_cursor: None,
+            bootstrap_id: None,
+            recovery_complete: true,
+        });
+        assert_eq!(store.confirmed("s1").unwrap().generation, 1);
+    }
+
+    #[test]
     fn recovery_notice_explains_the_transition_to_draft() {
         let notice = Recovery::Archived
             .notice()
