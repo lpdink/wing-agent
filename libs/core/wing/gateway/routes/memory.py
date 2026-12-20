@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Awaitable
+from dataclasses import asdict
 from typing import Annotated, Any, cast
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
 from pydantic import BeforeValidator
 from starlette.responses import JSONResponse
 
@@ -16,7 +17,11 @@ from wing.gateway.protocol.memory import (
     MemoryDeleteResponse,
     MemoryListRequest,
     MemorySearchRequest,
+    MemoryTraceRepairRequest,
     MemoryUpdateRequest,
+    TraceRepairResponse,
+    TraceSourceStatusResponse,
+    TraceStatusResponse,
 )
 from wing.memory.types import (
     BrowseOptions,
@@ -25,7 +30,12 @@ from wing.memory.types import (
     MemoryBusy,
     MemoryNotFound,
     MemorySchemaError,
+    MemoryTraceDisabled,
     MemoryTraceReadOnly,
+    MemoryTraceRepairInProgress,
+    MemoryTraceRootMismatch,
+    MemoryTraceSourceNotFound,
+    MemoryTraceStateUnavailable,
     MemoryUnavailable,
     MemoryWriteUnconfirmed,
     Page,
@@ -47,6 +57,12 @@ _MUTATION_ERRORS: dict[int | str, dict[str, Any]] = {
     **_NOT_FOUND,
     409: {"model": ErrorResponse},
 }
+_MAINTENANCE_ERRORS: dict[int | str, dict[str, Any]] = {
+    400: {"model": ErrorResponse},
+    404: {"model": ErrorResponse},
+    409: {"model": ErrorResponse},
+    503: {"model": ErrorResponse},
+}
 
 
 def _decimal_id(value: str) -> str:
@@ -67,6 +83,16 @@ async def _run[T](call: Awaitable[T]) -> T | JSONResponse:
         return error_response(404, str(exc))
     except MemoryTraceReadOnly as exc:
         return error_response(409, str(exc), error="memory_trace_read_only")
+    except MemoryTraceDisabled as exc:
+        return error_response(409, str(exc), error="memory_trace_disabled")
+    except MemoryTraceRootMismatch as exc:
+        return error_response(400, str(exc), error="memory_trace_root_mismatch")
+    except MemoryTraceSourceNotFound as exc:
+        return error_response(404, str(exc), error="memory_trace_source_not_found")
+    except MemoryTraceRepairInProgress as exc:
+        return error_response(503, str(exc), error="memory_trace_repair_busy")
+    except MemoryTraceStateUnavailable as exc:
+        return error_response(503, str(exc), error="memory_trace_state_unavailable")
     except MemoryBusy as exc:
         return error_response(503, str(exc), error="memory_busy")
     except MemorySchemaError as exc:
@@ -120,6 +146,67 @@ async def search_memory(
     memory = get_server(request).runtime.memory
     return await _run(
         memory.browse(**cast(BrowseOptions, body.model_dump(exclude_unset=True)))
+    )
+
+
+@router.get(
+    "/status",
+    response_model=TraceStatusResponse,
+    response_model_exclude_none=True,
+    responses=_MAINTENANCE_ERRORS,
+    summary="检查 trace 记忆投影状态",
+)
+async def trace_status(
+    request: Request,
+    source: str = Query(default="trace"),
+    session_id: str | None = None,
+    after: str = "",
+    limit: int = Query(default=100, ge=1, le=100),
+) -> TraceStatusResponse | JSONResponse:
+    if source != "trace":
+        return error_response(400, "Only the trace memory source is supported.")
+    memory = get_server(request).runtime.memory
+    result = await _run(
+        memory.trace_status(session_id=session_id, after=after, limit=limit)
+    )
+    if isinstance(result, JSONResponse):
+        return result
+    source_statuses, next_session_id = result
+    statuses = [
+        TraceSourceStatusResponse.model_validate(asdict(status))
+        for status in source_statuses
+    ]
+    return TraceStatusResponse(items=statuses, next_session_id=next_session_id)
+
+
+@router.post(
+    "/trace/repair",
+    response_model=TraceRepairResponse,
+    response_model_exclude_none=True,
+    responses=_MAINTENANCE_ERRORS,
+    summary="预览或确认重建一个 trace 来源",
+)
+async def repair_trace(
+    body: MemoryTraceRepairRequest, request: Request
+) -> TraceRepairResponse | JSONResponse:
+    memory = get_server(request).runtime.memory
+    result = await _run(
+        memory.repair_trace(
+            history_root=body.history_root,
+            session_id=body.session_id,
+            confirm=body.confirm,
+            dry_run=body.dry_run,
+        )
+    )
+    if isinstance(result, JSONResponse):
+        return result
+    return TraceRepairResponse(
+        **asdict(result.plan),
+        executed=result.executed,
+        trace_rows_deleted=result.trace_rows_deleted,
+        cursor_deleted=result.cursor_deleted,
+        queued=result.queued,
+        source_exists=result.source_exists,
     )
 
 

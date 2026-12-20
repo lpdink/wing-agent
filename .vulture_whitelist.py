@@ -47,6 +47,10 @@ last_fire_at
 next_fire_at
 wakes
 
+# Trace doctor / repair wire fields consumed by the Rust client.
+cursor_offset
+next_session_id
+
 # 缓存账本（`GET /api/session/cache`）的 wire 字段：Python 侧只负责填值，
 # 消费方是序列化之后的前端（Rust CLI/TUI / SDK）——无人读字段名。
 expected_tokens

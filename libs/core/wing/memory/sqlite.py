@@ -22,6 +22,7 @@ from .trace_cursor import (
     TraceCounts,
     TraceCursor,
     TraceCursors,
+    TraceSourceSnapshot,
 )
 from .types import (
     SOURCES,
@@ -874,6 +875,54 @@ class _SQLiteTraceCursors:
 
         return await self._kernel._read_cursor(run)
 
+    async def inspect(self, session_id: str) -> TraceSourceSnapshot:
+        snapshots = await self.inspect_many([session_id])
+        return snapshots[0]
+
+    async def inspect_many(self, session_ids: list[str]) -> list[TraceSourceSnapshot]:
+        def run(db: sqlite3.Connection) -> list[TraceSourceSnapshot]:
+            root = self._initialized_root()
+            projection_version = _projection_version(db)
+            snapshots = []
+            for session_id in session_ids:
+                cursor = db.execute(
+                    f"SELECT {_TRACE_FIELDS}, {_TRACE_COUNTS} FROM trace_cursors "
+                    "WHERE root = ? AND session_id = ?",
+                    (root, session_id),
+                ).fetchone()
+                parsed = None
+                if cursor is not None:
+                    values = list(cursor)
+                    parsed = TraceCursor(
+                        offset=values[0],
+                        prefix=values[1],
+                        version=values[2],
+                        lineage=values[3],
+                        settled=bool(values[4]),
+                        paused=bool(values[5]),
+                        rejected_version=values[6],
+                        pending_offset=values[7],
+                        pending_prefix=values[8],
+                        counts=TraceCounts(*values[9:]),
+                    )
+                (trace_rows,) = db.execute(
+                    "SELECT count(*) FROM memory_documents "
+                    "WHERE source = 'trace' AND history_root = ? AND session_id = ?",
+                    (root, session_id),
+                ).fetchone()
+                snapshots.append(
+                    TraceSourceSnapshot(
+                        root=root,
+                        session_id=session_id,
+                        cursor=parsed,
+                        trace_rows=trace_rows,
+                        projection_version=projection_version,
+                    )
+                )
+            return snapshots
+
+        return await self._kernel._read_cursor(run)
+
     async def save(self, session_id: str, cursor: TraceCursor) -> None:
         def run(db: sqlite3.Connection) -> None:
             values = (
@@ -898,10 +947,20 @@ class _SQLiteTraceCursors:
 
         await self._kernel._write(run, trace=True)
 
-    async def reset(self, session_id: str) -> None:
-        def run(db: sqlite3.Connection) -> None:
+    async def reset(self, session_id: str) -> tuple[int, bool]:
+        def run(db: sqlite3.Connection) -> tuple[int, bool]:
             origin = (self._initialized_root(), session_id)
             scope = "source = 'trace' AND history_root = ? AND session_id = ?"
+            (trace_rows,) = db.execute(
+                f"SELECT count(*) FROM memory_documents WHERE {scope}", origin
+            ).fetchone()
+            cursor_present = (
+                db.execute(
+                    "SELECT 1 FROM trace_cursors WHERE root = ? AND session_id = ?",
+                    origin,
+                ).fetchone()
+                is not None
+            )
             for id, summary, content in db.execute(
                 f"SELECT id, summary, content FROM memory_documents WHERE {scope}",
                 origin,
@@ -912,5 +971,6 @@ class _SQLiteTraceCursors:
                 "DELETE FROM trace_cursors WHERE root = ? AND session_id = ?",
                 origin,
             )
+            return trace_rows, cursor_present
 
-        await self._kernel._write(run, trace=True)
+        return await self._kernel._write(run, trace=True)

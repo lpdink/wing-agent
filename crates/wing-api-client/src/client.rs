@@ -858,6 +858,43 @@ impl GatewayClient {
             .await
     }
 
+    /// Read structured trace projection status without reading history content.
+    pub async fn memory_trace_status(
+        &self,
+        session_id: Option<&str>,
+        after: Option<&str>,
+        limit: Option<i64>,
+    ) -> Result<TraceStatusResponse, ApiClientError> {
+        let mut query = vec![("source", "trace")];
+        if let Some(session_id) = session_id {
+            query.push(("session_id", session_id));
+        }
+        if let Some(after) = after {
+            query.push(("after", after));
+        }
+        let limit_text;
+        if let Some(limit) = limit {
+            limit_text = limit.to_string();
+            query.push(("limit", &limit_text));
+        }
+        let request = self
+            .http
+            .get(format!("{}{MEMORY_PATH}/status", self.base_url))
+            .query(&query);
+        Self::send_json(request).await
+    }
+
+    /// Preview or confirm a single-source trace reset and reindex request.
+    pub async fn memory_trace_repair(
+        &self,
+        req: &MemoryTraceRepairRequest,
+    ) -> Result<TraceRepairResponse, ApiClientError> {
+        let request = self
+            .memory_mutation(Method::POST, "/api/memory/trace/repair")
+            .await?;
+        Self::send_memory_write(request.json(req), StatusCode::OK).await
+    }
+
     async fn memory_browse(
         &self,
         path: &str,
@@ -2298,6 +2335,57 @@ mod tests {
             matches!(err, ApiClientError::TooLarge { limit } if limit == MAX_MEDIA_BODY_BYTES),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn memory_trace_status_sends_query_and_decodes_response() {
+        let server = MockGateway::start(vec![(
+            "/api/memory/status",
+            200,
+            r#"{"source":"trace","items":[{"history_root":"/history","session_id":"s1","state":"paused","reason":"changed","cursor_offset":12,"pending_offset":0,"indexed_segments":2,"projection_version":1,"source_exists":true}],"next_session_id":"s1"}"#,
+        )])
+        .await;
+        let client = GatewayClient::new(&server.url, Some("fixture-key")).unwrap();
+        let response = client
+            .memory_trace_status(Some("s1"), Some("s0"), Some(10))
+            .await
+            .unwrap();
+        assert_eq!(response.items[0].state, "paused");
+        assert_eq!(response.next_session_id.as_deref(), Some("s1"));
+        let request = &server.recorded()[0];
+        assert_eq!(request.method, "GET");
+        assert_eq!(
+            request.path,
+            "/api/memory/status?source=trace&session_id=s1&after=s0&limit=10"
+        );
+        assert_eq!(request.authorization.as_deref(), Some("Bearer fixture-key"));
+    }
+
+    #[tokio::test]
+    async fn memory_trace_repair_posts_confirmation_and_decodes_receipt() {
+        let server = MockGateway::start(vec![(
+            "/api/memory/trace/repair",
+            200,
+            r#"{"history_root":"/history","session_id":"s1","trace_rows":2,"cursor_present":true,"action":"reset_and_reindex","requires_confirmation":false,"executed":true,"trace_rows_deleted":2,"cursor_deleted":true,"queued":true,"source_exists":true}"#,
+        )])
+        .await;
+        let client = GatewayClient::new(&server.url, Some("fixture-key")).unwrap();
+        let response = client
+            .memory_trace_repair(&MemoryTraceRepairRequest {
+                history_root: Some("/history".into()),
+                session_id: "s1".into(),
+                confirm: true,
+                dry_run: false,
+            })
+            .await
+            .unwrap();
+        assert!(response.executed && response.queued);
+        assert_eq!(response.trace_rows_deleted, 2);
+        let request = &server.recorded()[0];
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/api/memory/trace/repair");
+        assert!(request.body.contains("\"confirm\":true"));
+        assert_eq!(request.authorization.as_deref(), Some("Bearer fixture-key"));
     }
 
     #[tokio::test]

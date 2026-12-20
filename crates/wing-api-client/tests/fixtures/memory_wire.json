@@ -52,6 +52,18 @@
   "update_content": {
     "content": "Read the plain history first.\n    Preserve indentation.\n"
   },
+  "repair_dry_run": {
+    "history_root": "/tmp/fixture/history",
+    "session_id": "20260101-000000-00000000",
+    "confirm": false,
+    "dry_run": true
+  },
+  "repair_confirm": {
+    "history_root": "/tmp/fixture/history",
+    "session_id": "20260101-000000-00000000",
+    "confirm": true,
+    "dry_run": false
+  },
   "created_human": {
     "id": 418,
     "source": "explicit",
@@ -176,6 +188,48 @@
   },
   "deleted": {
     "id": 418
+  },
+  "trace_status": {
+    "source": "trace",
+    "items": [
+      {
+        "history_root": "/tmp/fixture/history",
+        "session_id": "20260101-000000-00000000",
+        "state": "paused",
+        "reason": "history prefix changed after the cursor was confirmed",
+        "cursor_offset": 4096,
+        "pending_offset": 0,
+        "indexed_segments": 7,
+        "projection_version": 1,
+        "source_exists": true
+      }
+    ]
+  },
+  "trace_repair_dry_run": {
+    "history_root": "/tmp/fixture/history",
+    "session_id": "20260101-000000-00000000",
+    "trace_rows": 7,
+    "cursor_present": true,
+    "action": "reset_and_reindex",
+    "requires_confirmation": true,
+    "executed": false,
+    "trace_rows_deleted": 0,
+    "cursor_deleted": false,
+    "queued": false,
+    "source_exists": true
+  },
+  "trace_repair_confirmed": {
+    "history_root": "/tmp/fixture/history",
+    "session_id": "20260101-000000-00000000",
+    "trace_rows": 7,
+    "cursor_present": true,
+    "action": "reset_and_reindex",
+    "requires_confirmation": false,
+    "executed": true,
+    "trace_rows_deleted": 7,
+    "cursor_deleted": true,
+    "queued": true,
+    "source_exists": true
   },
   "not_found": {
     "error": "not_found",

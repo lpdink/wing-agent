@@ -322,6 +322,7 @@ class WingRuntime:
             if config.memory.index_history
             else None
         )
+        self.memory.set_trace_maintenance(self.trace)
         self.reaper = SessionReaper(self.sm)
         """空闲会话逐出器（gateway lifespan 负责 attach/detach）。"""
         self.archiver = SessionArchiver(self.sm)

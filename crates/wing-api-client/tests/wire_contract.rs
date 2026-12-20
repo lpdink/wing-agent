@@ -28,8 +28,9 @@
 use wing_api_client::models::{
     AsideRequest, AsideResponse, CreateSessionRequest, CreateSessionResponse, ErrorResponse,
     MemoryCreateRequest, MemoryDeleteResponse, MemoryDetail, MemoryListRequest, MemoryPage,
-    MemoryReceipt, MemorySearchRequest, MemoryUpdateRequest, SessionInfoResponse,
-    SessionListResponse, SessionListSnapshot, SessionStatusResponse,
+    MemoryReceipt, MemorySearchRequest, MemoryTraceRepairRequest, MemoryUpdateRequest,
+    SessionInfoResponse, SessionListResponse, SessionListSnapshot, SessionStatusResponse,
+    TraceRepairResponse, TraceStatusResponse,
 };
 
 const WIRE: &str = include_str!("fixtures/session_list_wire.json");
@@ -369,6 +370,7 @@ fn memory_models_round_trip_python_wire() {
     check::<MemoryListRequest>(&fixture, &["list_default", "list_filtered"]);
     check::<MemorySearchRequest>(&fixture, &["search_text", "search_filtered"]);
     check::<MemoryUpdateRequest>(&fixture, &["update_summary", "update_content"]);
+    check::<MemoryTraceRepairRequest>(&fixture, &["repair_dry_run", "repair_confirm"]);
     check::<MemoryReceipt>(
         &fixture,
         &["created_human", "created_agent", "updated_dream"],
@@ -392,6 +394,11 @@ fn memory_models_round_trip_python_wire() {
         ],
     );
     check::<MemoryDeleteResponse>(&fixture, &["deleted"]);
+    check::<TraceStatusResponse>(&fixture, &["trace_status"]);
+    check::<TraceRepairResponse>(
+        &fixture,
+        &["trace_repair_dry_run", "trace_repair_confirmed"],
+    );
 
     let trace: MemoryDetail = serde_json::from_value(fixture["trace_detail"].clone()).unwrap();
     assert_eq!(trace.receipt.id, 9_007_199_254_740_993);

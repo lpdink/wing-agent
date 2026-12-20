@@ -136,6 +136,43 @@ def test_invalid_search_text(text):
 
 
 @pytest.mark.asyncio
+async def test_trace_reset_reports_scope_and_preserves_other_sources(kernel, tmp_path):
+    explicit = await kernel.create(note("explicit evidence", summary="Explicit"))
+    dream = await kernel.create(
+        DreamNote(
+            summary="Dream",
+            content="dream evidence",
+            ts=TS,
+            session_id="s1",
+            model_name="model",
+            message_uuid="dream-1",
+        )
+    )
+    root = str((tmp_path / "history").resolve())
+    trace_doc = await kernel.index_trace(trace("trace evidence", root=root))
+    cursors = kernel.trace_cursors(tmp_path / "history")
+    await cursors.initialize()
+    await cursors.save("s1", TraceCursor(offset=10, settled=True))
+
+    assert await cursors.inspect("s1")
+    assert await cursors.reset("s1") == (1, True)
+    assert await cursors.reset("s1") == (0, False)
+    assert await kernel.get(explicit.id) == explicit
+    assert await kernel.get(dream.id) == dream
+    assert await kernel.get(trace_doc.id) is None
+    assert await page_ids(
+        kernel, "trace evidence", filters=Filters(sources=frozenset({"trace"}))
+    ) == ([], False)
+    with closing(sqlite3.connect(tmp_path / "memory.db")) as conn:
+        assert conn.execute(
+            "SELECT rowid FROM memory_fts ORDER BY rowid"
+        ).fetchall() == [
+            (explicit.id,),
+            (dream.id,),
+        ]
+
+
+@pytest.mark.asyncio
 async def test_note_identity_restarts_and_never_reuses_deleted_ids(tmp_path):
     path = tmp_path / "special #?%" / "memory.db"
     unused = SQLiteKernel(path)

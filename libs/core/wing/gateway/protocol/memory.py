@@ -1,6 +1,6 @@
 """Request bodies and the delete response for the gateway's memory endpoints."""
 
-from typing import Annotated, get_args
+from typing import Annotated, Literal, get_args
 
 from pydantic import (
     BaseModel,
@@ -70,3 +70,42 @@ class MemoryUpdateRequest(_MemoryRequest):
 
 class MemoryDeleteResponse(BaseModel):
     id: int
+
+
+class TraceSourceStatusResponse(BaseModel):
+    history_root: str
+    session_id: str
+    state: Literal["healthy", "lagging", "paused", "retrying", "missing", "oversized"]
+    reason: str | None = None
+    cursor_offset: int
+    pending_offset: int
+    indexed_segments: int
+    projection_version: int
+    source_exists: bool
+
+
+class TraceStatusResponse(BaseModel):
+    source: Literal["trace"] = "trace"
+    items: list[TraceSourceStatusResponse]
+    next_session_id: str | None = None
+
+
+class MemoryTraceRepairRequest(_MemoryRequest):
+    history_root: str | None = None
+    session_id: str
+    confirm: bool = False
+    dry_run: bool = True
+
+
+class TraceRepairResponse(BaseModel):
+    history_root: str
+    session_id: str
+    trace_rows: int
+    cursor_present: bool
+    action: Literal["reset_and_reindex"]
+    requires_confirmation: bool
+    executed: bool
+    trace_rows_deleted: int
+    cursor_deleted: bool
+    queued: bool
+    source_exists: bool
