@@ -13,6 +13,7 @@ from pydantic import (
 )
 
 from .message import MediaRef
+from .structured import validate_output_schema
 
 
 ########## EXCEPTIONS
@@ -43,15 +44,15 @@ class AgentSkill(BaseModel):
 
 @dataclass
 class ToolOutput:
-    """工具结构化结果：文本信封 + 媒体引用列表。
+    """工具结果的文本信封、可选 JSON object 和媒体引用列表。
 
-    工具返回值 `str` 仍完全兼容（存量工具零改动）。返回 `ToolOutput` 时
-    ToolExecutor 把 media 原样带进 Message.media——截断与 `after_tool_call`
-    hook 只作用于 content 文本（hook 拿不到 media，也无法改动它）。
+    工具返回值 `str` 仍完全兼容。结构化结果经执行器校验后进入消息与事件，
+    `after_tool_call` hook 和文本截断只作用于 content。
     """
 
     content: str
     media: list[MediaRef] = field(default_factory=list)
+    structured_content: Any | None = None
 
 
 class ToolParam(BaseModel):
@@ -95,6 +96,7 @@ class Tool(BaseModel):
     description: str
     params: list[ToolParam]
     function: Callable
+    output_schema: dict[str, Any] | None = None
     inject_agent_param: str | None = Field(default=None, exclude=True)
     strict_args: bool = Field(default=False, exclude=True)
 
@@ -105,6 +107,15 @@ class Tool(BaseModel):
     def _namespace_not_empty(cls, v: str) -> str:
         if not v.strip():
             raise ValueError("namespace must not be empty")
+        return v
+
+    @field_validator("output_schema")
+    @classmethod
+    def _output_schema_supported(
+        cls, v: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        if v is not None:
+            validate_output_schema(v)
         return v
 
     @field_validator("llm_name")

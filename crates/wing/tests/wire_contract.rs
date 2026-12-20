@@ -75,6 +75,38 @@ fn every_frame_decodes_to_a_known_variant() {
     }
 }
 
+#[test]
+fn structured_tool_result_decodes_each_non_default_field() {
+    let event = decode("tool_call_result", |raw| {
+        raw.get("structured_content").is_some()
+    });
+    match event {
+        WingEvent::ToolCallResult {
+            tool_success,
+            structured_content: Some(value),
+            tool_media,
+            ..
+        } => {
+            assert!(tool_success);
+            assert_eq!(value["path"], "/workspace/shot.png");
+            assert_eq!(value["id"], "5f2a".repeat(16));
+            assert_eq!(value["mime"], "image/png");
+            assert_eq!(value["bytes"], 4096);
+            assert_eq!(value["width"], 640);
+            assert_eq!(value["height"], 480);
+            assert_eq!(value["name"], "shot.png");
+            assert_eq!(value["mtime"], 1760000000);
+            assert_eq!(tool_media[0].id, "5f2a".repeat(16));
+            assert_eq!(tool_media[0].mime, "image/png");
+            assert_eq!(tool_media[0].bytes, 4096);
+            assert_eq!(tool_media[0].width, 640);
+            assert_eq!(tool_media[0].height, 480);
+            assert_eq!(tool_media[0].name.as_deref(), Some("shot.png"));
+        }
+        other => panic!("expected structured tool result, got {other:?}"),
+    }
+}
+
 /// Keys the gateway sends but the Rust mirror deliberately does not consume.
 /// A written decision, not a silent drop: if the mirror ever grows a field for
 /// one of these, the round-trip below starts carrying it, and the reclamation

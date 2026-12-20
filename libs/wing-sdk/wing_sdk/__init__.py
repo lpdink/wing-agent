@@ -20,6 +20,6 @@
 """
 
 from wing_sdk.host import ToolHost
-from wing_sdk.schema import ToolParam
+from wing_sdk.schema import ToolOutput, ToolParam
 
-__all__ = ["ToolHost", "ToolParam"]
+__all__ = ["ToolHost", "ToolOutput", "ToolParam"]

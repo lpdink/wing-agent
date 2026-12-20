@@ -1260,6 +1260,7 @@ class ContextManager:
                 tool_calls=parent_msg.tool_calls if stored_flat else None,
                 tool_call_id=parent_msg.tool_call_id,
                 tool_success=parent_msg.tool_success,
+                structured_content=parent_msg.structured_content,
                 media=parent_msg.media,
                 origin_session_id=parent_msg.origin_session_id,
                 sender=parent_msg.sender,

@@ -549,6 +549,11 @@ def _tool_history_messages() -> list[HistoryMessage]:
             content="fixture tool output",
             tool_call_id=call_id,
             tool_success=success,
+            structured_content=(
+                {"entries": [{"name": "a.txt", "size": 3}], "note": None}
+                if call_id == "tc-history-a"
+                else None
+            ),
             uuid=_node_uuid(node),
         )
         for call_id, success, node in (
@@ -617,11 +622,21 @@ def remaining_event_frames() -> list[str]:
             session_id=_SESSION,
         ),
         ToolCallResultEvent(
-            tool_name="Bash",
-            tool_args={"command": "ls -la"},
+            tool_name="ReadImage",
+            tool_args={"path": "/workspace/shot.png"},
             tool_call_id=_TOOL_CALL_ID,
-            tool_result="total 0\n",
+            tool_result="[image: /workspace/shot.png | png 640x480]",
             tool_success=True,
+            structured_content={
+                "path": "/workspace/shot.png",
+                "id": _MEDIA_ID,
+                "mime": "image/png",
+                "bytes": 4096,
+                "width": 640,
+                "height": 480,
+                "name": "shot.png",
+                "mtime": 1760000000,
+            },
             model="qwen4-max",
             tool_media=[_MEDIA.model_dump(mode="json")],
             duration_ms=1200,

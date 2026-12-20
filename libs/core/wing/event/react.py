@@ -98,6 +98,7 @@ class ToolCallResultEvent(WingEvent):
     tool_call_id: str
     tool_result: str
     tool_success: bool
+    structured_content: dict[str, Any] | None = None
     model: str = ""
     tool_media: list[dict]
     """工具结果携带的图片引用（MediaRef.model_dump() 列表）。
@@ -118,6 +119,7 @@ class ToolCallResultEvent(WingEvent):
         model: str,
         session_id: str,
         media: list[MediaRef] | None = None,
+        structured_content: dict[str, Any] | None = None,
         duration_ms: int | None = None,
     ) -> Self:
         return cls(
@@ -127,6 +129,7 @@ class ToolCallResultEvent(WingEvent):
             tool_call_id=tc.id,
             tool_result=result,
             tool_success=success,
+            structured_content=structured_content,
             model=model,
             tool_media=[m.model_dump() for m in (media or [])],
             duration_ms=duration_ms,

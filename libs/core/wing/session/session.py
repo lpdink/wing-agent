@@ -110,6 +110,8 @@ def serialize_message(msg: Message) -> HistoryMessage:
         d["tool_call_id"] = msg.tool_call_id
     if msg.role == "tool" and msg.tool_success is not None:
         d["tool_success"] = msg.tool_success
+    if msg.role == "tool" and msg.structured_content is not None:
+        d["structured_content"] = msg.structured_content
     if msg.media:
         # 引用式媒体（MediaRef 元数据），绝无 base64——字节在 SessionStore。
         d["media"] = list(msg.media)

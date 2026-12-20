@@ -40,8 +40,13 @@ def manager():
     tool_registry.unregister_namespace(HOST)
 
 
-def _spec(name: str) -> RemoteToolSpec:
-    return RemoteToolSpec(name=name, description=f"remote {name}", params=[])
+def _spec(name: str, output_schema: dict | None = None) -> RemoteToolSpec:
+    return RemoteToolSpec(
+        name=name,
+        description=f"remote {name}",
+        params=[],
+        output_schema=output_schema,
+    )
 
 
 class TestRemoteToolSpecValidation:
@@ -110,6 +115,65 @@ async def test_register_and_dispatch_round_trip(manager: RemoteToolManager):
 
     assert manager.resolve_result(HOST, frame["call_id"], "file content", False) is True
     assert await task == "file content"
+
+
+@pytest.mark.asyncio
+async def test_structured_result_round_trip_uses_tool_output(
+    manager: RemoteToolManager,
+):
+    ws = FakeWS()
+    manager.attach(HOST, ws)
+    manager.register_tools(
+        HOST,
+        [
+            _spec(
+                "ReadManifest",
+                {
+                    "type": "object",
+                    "properties": {
+                        "entries": {"type": "array", "items": {"type": "string"}}
+                    },
+                    "required": ["entries"],
+                    "additionalProperties": False,
+                },
+            )
+        ],
+    )
+    tool = tool_registry.resolve(f"{HOST}.ReadManifest")
+    assert tool is not None
+
+    task = asyncio.create_task(tool.function())
+    while not ws.sent:
+        await asyncio.sleep(0)
+    frame = ws.sent[-1]
+    assert manager.resolve_result(
+        HOST,
+        frame["call_id"],
+        "1 entry",
+        False,
+        {"entries": ["a.txt"]},
+    )
+    output = await task
+    assert output.content == "1 entry"
+    assert output.structured_content == {"entries": ["a.txt"]}
+
+
+@pytest.mark.asyncio
+async def test_error_result_discards_structured_content(manager: RemoteToolManager):
+    ws = FakeWS()
+    manager.attach(HOST, ws)
+    manager.register_tools(HOST, [_spec("ReadManifest")])
+    tool = tool_registry.resolve(f"{HOST}.ReadManifest")
+    assert tool is not None
+
+    task = asyncio.create_task(tool.function())
+    while not ws.sent:
+        await asyncio.sleep(0)
+    assert manager.resolve_result(
+        HOST, ws.last_call_id(), "remote failure", True, {"ok": True}
+    )
+    with pytest.raises(ToolError, match="remote failure"):
+        await task
 
 
 @pytest.mark.asyncio

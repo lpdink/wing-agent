@@ -167,6 +167,7 @@ impl ToolSpec {
             description: self.description.clone(),
             llm_name: self.llm_name.clone(),
             params: self.params.clone(),
+            output_schema: None,
         }
     }
 }

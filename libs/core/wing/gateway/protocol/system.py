@@ -9,11 +9,13 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from wing.event import CommandInfo
 from wing.schema import ToolParam
+from wing.schema.structured import validate_output_schema
 
 
 # ============================================================
@@ -58,6 +60,9 @@ class ToolInfo(BaseModel):
     name: str = Field(description="注册名")
     llm_name: str = Field(description="LLM 可见名（effective_llm_name）")
     description: str = Field(default="", description="工具描述")
+    output_schema: dict[str, Any] | None = Field(
+        default=None, description="可选的结构化 JSON object 输出 schema"
+    )
 
 
 class ToolsListResponse(BaseModel):
@@ -162,6 +167,18 @@ class RemoteToolSpec(BaseModel):
     params: list[ToolParam] = Field(
         default_factory=list, description="工具参数列表（复用核心 ToolParam）"
     )
+    output_schema: dict[str, Any] | None = Field(
+        default=None, description="可选的结构化 JSON object 输出 schema"
+    )
+
+    @field_validator("output_schema")
+    @classmethod
+    def _output_schema_supported(
+        cls, v: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        if v is not None:
+            validate_output_schema(v)
+        return v
 
     @field_validator("name")
     @classmethod

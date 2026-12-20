@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import uuid
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -94,4 +94,7 @@ class ToolCallResult(BaseModel):
     )
     call_id: str = Field(description="对应的调用 ID")
     result: str = Field(default="", description="工具执行结果文本")
+    structured_content: Any | None = Field(
+        default=None, description="可选的结构化 JSON object 结果"
+    )
     is_error: bool = Field(default=False, description="结果是否为错误")

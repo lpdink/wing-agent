@@ -29,13 +29,16 @@ from __future__ import annotations
 
 import asyncio
 import time
+from typing import Any, cast
 
 import pytest
 import yaml
 
-from wing_probe import Probe, ToolCall, ToolHost, Turn
+from wing_probe import Probe, StructuredResult, ToolCall, ToolHost, Turn
 
 ROUNDTRIP_MODEL = "probe/remote-tool-roundtrip"
+STRUCTURED_MODEL = "probe/remote-tool-structured"
+INVALID_STRUCTURED_MODEL = "probe/remote-tool-invalid-structured"
 DISCONNECT_MODEL = "probe/remote-tool-disconnect"
 
 #: tool host 的 client_id（= 工具 namespace；`default` 是保留字）。
@@ -51,6 +54,27 @@ TOOL_TOKEN_PARAM = {
     "type": "string",
     "description": "token to echo",
 }
+MANIFEST_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "entries": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "size": {"type": "integer"},
+                    "digest": {"type": "string"},
+                },
+                "required": ["name", "size", "digest"],
+                "additionalProperties": False,
+            },
+        },
+        "note": {"type": "null"},
+    },
+    "required": ["entries", "note"],
+    "additionalProperties": False,
+}
 
 #: `remote_tool_timeout` 的默认值（配置未暴露给 probe env）；墙钟上界取它的 1/60。
 REMOTE_TOOL_TIMEOUT_S = 1800.0
@@ -59,6 +83,26 @@ IMMEDIATE_FAILURE_BUDGET_S = 30.0
 
 async def _echo_note(token: str) -> str:
     return f"echo:{token}"
+
+
+async def _read_manifest(path: str) -> StructuredResult:
+    assert path == "workspace/manifest.json"
+    return StructuredResult(
+        content="2 entries",
+        structured_content={
+            "entries": [
+                {"name": "a.txt", "size": 3, "digest": "aaa"},
+                {"name": "b.txt", "size": 5, "digest": "bbb"},
+            ],
+            "note": None,
+        },
+    )
+
+
+async def _invalid_manifest() -> StructuredResult:
+    return StructuredResult(
+        content="raw success text", structured_content=cast(Any, [])
+    )
 
 
 def _remote_refs(tools_payload: dict) -> list[dict]:
@@ -173,6 +217,104 @@ async def test_remote_tool_roundtrip_registers_and_returns_result(probe: Probe) 
             }
         ], body_tools
         assert (await session.info())["tools"] == [TOOL_NAME]
+    finally:
+        await host.close()
+
+
+@pytest.mark.probe_env(models=[STRUCTURED_MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_structured_read_manifest_round_trip_and_provider_compatibility(
+    probe: Probe,
+) -> None:
+    """结构化结果经过事件、history 和下一轮 Provider 请求。"""
+    host = ToolHost(CLIENT_ID, probe.env.gateway_url, started_at=probe.env.started_at)
+    host.add_tool(
+        "ReadManifest",
+        _read_manifest,
+        description="Read a fixed manifest without side effects.",
+        params=[{"name": "path", "type": "string", "required": True}],
+        output_schema=MANIFEST_SCHEMA,
+    )
+    try:
+        await host.start()
+        tools = await probe.driver_required.http.list_tools()
+        manifest = [item for item in tools["tools"] if item["name"] == "ReadManifest"]
+        assert len(manifest) == 1
+        assert manifest[0]["output_schema"] == MANIFEST_SCHEMA
+
+        probe.register(
+            STRUCTURED_MODEL,
+            Turn.of(
+                tool_calls=[
+                    ToolCall("ReadManifest", {"path": "workspace/manifest.json"})
+                ]
+            ),
+            Turn.of(text="manifest loaded"),
+        )
+        session = await probe.session(
+            model=STRUCTURED_MODEL, tools=[f"{CLIENT_ID}.ReadManifest"], yolo=True
+        )
+        result = await session.chat("load the manifest")
+        assert result.data["subtype"] == "success", result.data
+        event = session.watch.events(type="tool_call_result")[0].data
+        expected = {
+            "entries": [
+                {"name": "a.txt", "size": 3, "digest": "aaa"},
+                {"name": "b.txt", "size": 5, "digest": "bbb"},
+            ],
+            "note": None,
+        }
+        assert event["tool_result"] == "2 entries"
+        assert event["structured_content"] == expected
+        assert event["tool_success"] is True
+
+        history = probe.history(session)
+        tool_message = history.messages()[2]
+        assert tool_message["structured_content"] == expected
+        reloaded = probe.history(session.session_id)
+        assert reloaded.messages()[2]["structured_content"] == expected
+
+        provider_body = probe.request(STRUCTURED_MODEL, index=1).body
+        assert all(
+            "structured_content" not in message for message in provider_body["messages"]
+        )
+        content = provider_body["messages"][-1]["content"]
+        if isinstance(content, list):
+            assert content[-1]["text"] == "2 entries"
+        else:
+            assert content == "2 entries"
+        assert host.sent_results[0]["structured_content"] == expected
+    finally:
+        await host.close()
+
+
+@pytest.mark.probe_env(models=[INVALID_STRUCTURED_MODEL])
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_invalid_remote_structured_root_is_visible_failure(probe: Probe) -> None:
+    host = ToolHost(CLIENT_ID, probe.env.gateway_url, started_at=probe.env.started_at)
+    host.add_tool("ReadManifest", _invalid_manifest)
+    try:
+        await host.start()
+        probe.register(
+            INVALID_STRUCTURED_MODEL,
+            Turn.of(tool_calls=[ToolCall("ReadManifest", {})]),
+            Turn.of(text="handled"),
+        )
+        session = await probe.session(
+            model=INVALID_STRUCTURED_MODEL,
+            tools=[f"{CLIENT_ID}.ReadManifest"],
+            yolo=True,
+        )
+        result = await session.chat("read manifest")
+        assert result.data["subtype"] == "success", result.data
+        event = session.watch.events(type="tool_call_result")[0].data
+        assert event["tool_success"] is False
+        assert "root value must be an object" in event["tool_result"]
+        assert "raw success text" not in event["tool_result"]
+        assert "structured_content" not in event
+        assert "structured_content" not in probe.history(session).messages()[2]
     finally:
         await host.close()
 

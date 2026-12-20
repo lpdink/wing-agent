@@ -167,6 +167,7 @@ from wing_probe.provider import (
 from wing_probe.toolhost import (
     RemoteCall,
     RemoteTool,
+    StructuredResult,
     ToolHost,
     ToolHostError,
 )
@@ -250,6 +251,7 @@ __all__ = [
     "RemoteCall",
     "RemoteTool",
     "RequestLog",
+    "StructuredResult",
     "SSEFrame",
     "Script",
     "ScriptError",

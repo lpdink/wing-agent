@@ -169,6 +169,7 @@ async def list_tools() -> ToolsListResponse:
                 name=t.name,
                 llm_name=t.effective_llm_name,
                 description=t.description,
+                output_schema=t.output_schema,
             )
             for t in tool_registry.tools
         ]
