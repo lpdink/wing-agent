@@ -50,6 +50,7 @@
 //! are all absent): the rule is "zero occurrences" on both sides, so the only
 //! fix is to reference the neutral layer instead.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 mod common;
@@ -146,6 +147,181 @@ const SHARED_ANCHORS: &[&str] = &[
     "shared/panels/settings/problems.rs",
 ];
 
+#[derive(Clone, Copy)]
+struct HighLevelEdge {
+    source: &'static str,
+    target: &'static str,
+    reason: &'static str,
+    disposition: &'static str,
+    migration: &'static str,
+}
+
+const HIGH_LEVEL_MODULES: &[&str] = &["app", "cmd", "stdio", "acp", "tui", "shared"];
+
+const HIGH_LEVEL_EDGE_REGISTRY: &[HighLevelEdge] = &[
+    HighLevelEdge {
+        source: "acp",
+        target: "cmd",
+        reason: "ACP uses shared headless command setup",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "acp",
+        target: "shared",
+        reason: "ACP reuses shared prompt constants",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "acp",
+        target: "stdio",
+        reason: "ACP follows stdio transport conventions",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "app",
+        target: "cmd",
+        reason: "draft and settings use command startup helpers",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "app",
+        target: "shared",
+        reason: "app orchestrates shared state and panels",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "app",
+        target: "tui",
+        reason: "app owns terminal interaction lifecycle",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "cmd",
+        target: "acp",
+        reason: "CLI dispatches the ACP entry point",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "cmd",
+        target: "app",
+        reason: "CLI starts and configures the app",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "cmd",
+        target: "shared",
+        reason: "CLI consumes shared presentation data",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "cmd",
+        target: "stdio",
+        reason: "CLI dispatches stdio mode",
+        disposition: "keep",
+        migration: "",
+    },
+    HighLevelEdge {
+        source: "cmd",
+        target: "tui",
+        reason: "CLI owns terminal setup and rendering",
+        disposition: "keep",
+        migration: "",
+    },
+];
+
+fn high_level_sources() -> Vec<Source> {
+    production_sources(
+        &[
+            "app/mod.rs",
+            "cmd/mod.rs",
+            "stdio/mod.rs",
+            "acp/mod.rs",
+            "tui/mod.rs",
+            "shared/mod.rs",
+        ],
+        &["app/tests/mod.rs"],
+    )
+}
+
+fn high_level_relations(sources: &[Source]) -> BTreeSet<(String, String)> {
+    let mut relations = BTreeSet::new();
+    for source in sources {
+        let Some(source_module) = source.path.split('/').next() else {
+            continue;
+        };
+        if !HIGH_LEVEL_MODULES.contains(&source_module) {
+            continue;
+        }
+        for target_module in HIGH_LEVEL_MODULES {
+            if *target_module == source_module {
+                continue;
+            }
+            let needles = [
+                format!("crate::{target_module}"),
+                format!("crate::{{{target_module}"),
+            ];
+            if needles
+                .iter()
+                .any(|needle| !hits(&source.text, needle).is_empty())
+            {
+                relations.insert((source_module.to_owned(), (*target_module).to_owned()));
+            }
+        }
+    }
+    relations
+}
+
+fn high_level_registry_problems(
+    actual: &BTreeSet<(String, String)>,
+    registry: &[HighLevelEdge],
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut registered = BTreeSet::new();
+    for edge in registry {
+        let key = (edge.source.to_owned(), edge.target.to_owned());
+        if !registered.insert(key.clone()) {
+            problems.push(format!(
+                "duplicate high-level edge: {} → {}",
+                edge.source, edge.target
+            ));
+        }
+        if edge.reason.trim().is_empty() {
+            problems.push(format!(
+                "high-level edge has empty reason: {} → {}",
+                edge.source, edge.target
+            ));
+        }
+        if !["keep", "remove"].contains(&edge.disposition) {
+            problems.push(format!(
+                "high-level edge has invalid disposition: {} → {}",
+                edge.source, edge.target
+            ));
+        }
+        if edge.disposition == "remove" && edge.migration.trim().is_empty() {
+            problems.push(format!(
+                "remove high-level edge has no migration: {} → {}",
+                edge.source, edge.target
+            ));
+        }
+    }
+    for (source, target) in actual.difference(&registered) {
+        problems.push(format!("unregistered high-level edge: {source} → {target}"));
+    }
+    for (source, target) in registered.difference(actual) {
+        problems.push(format!("stale high-level edge: {source} → {target}"));
+    }
+    problems
+}
+
 /// Scan `sources` for `needles`, panicking with every offending site.
 fn assert_clean(layer: &str, sources: &[Source], needles: &[String]) {
     let mut report = String::new();
@@ -193,6 +369,52 @@ fn the_neutral_layer_never_reaches_up() {
     let mut needles = layer_needles(SHARED_FORBIDDEN_LAYERS);
     needles.extend(crate_needles(SHARED_FORBIDDEN_CRATES));
     assert_clean("shared", &sources, &needles);
+}
+
+#[test]
+fn high_level_directions_are_registered() {
+    let sources = high_level_sources();
+    let actual = high_level_relations(&sources);
+    let problems = high_level_registry_problems(&actual, HIGH_LEVEL_EDGE_REGISTRY);
+    assert!(
+        problems.is_empty(),
+        "high-level architecture registry failed: {problems:?}"
+    );
+}
+
+#[test]
+fn high_level_registry_rejects_an_unregistered_reverse_edge() {
+    let sources = vec![source("app/mod.rs", "use crate::stdio::run_stdio;\n")];
+    let actual = high_level_relations(&sources);
+    let problems = high_level_registry_problems(&actual, HIGH_LEVEL_EDGE_REGISTRY);
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("unregistered high-level edge")),
+        "synthetic reverse edge was not rejected: {problems:?}"
+    );
+}
+
+#[test]
+fn high_level_registry_rejects_stale_and_empty_entries() {
+    let registry = [HighLevelEdge {
+        source: "app",
+        target: "shared",
+        reason: "",
+        disposition: "keep",
+        migration: "",
+    }];
+    let problems = high_level_registry_problems(&BTreeSet::new(), &registry);
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("empty reason"))
+    );
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("stale high-level edge"))
+    );
 }
 
 // The frame entry point: `ui::emoji_width` normalizes a finished frame before ratatui diffs it, and
