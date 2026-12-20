@@ -63,7 +63,7 @@ pub fn production_text(text: &str) -> &str {
             && lines[index + 1..]
                 .iter()
                 .find(|next| !is_insignificant(next))
-                .is_some_and(|next| opens_a_module(next))
+                .is_some_and(|next| opens_inline_module(next))
         {
             return &text[..offset];
         }
@@ -84,6 +84,10 @@ pub fn opens_a_module(line: &str) -> bool {
     line.starts_with("mod ") || line.starts_with("pub mod ") || line.starts_with("pub(crate) mod ")
 }
 
+fn opens_inline_module(line: &str) -> bool {
+    opens_a_module(line) && line.contains('{')
+}
+
 /// 白空格压缩后的源码：逐字符记「压缩串偏移 → 原始字节偏移 + 原始行号」。
 ///
 /// 源码里有中文注释（多字节），命中偏移是**字节**偏移，所以映射必须按字节走。
@@ -96,6 +100,10 @@ pub struct Squashed {
     pub text: String,
     /// 每个保留字符的 `(压缩串偏移, 原始字节偏移, 1 起的行号)`；只经 `origin` 读取。
     at: Vec<(usize, usize, usize)>,
+}
+
+pub fn squashed_text(source: &str) -> String {
+    Squashed::new(source).text
 }
 
 impl Squashed {
@@ -483,6 +491,12 @@ mod tests {
             "the inline test tail must be cut: {}",
             a.text
         );
+    }
+
+    #[test]
+    fn an_external_test_module_does_not_hide_following_production() {
+        let text = "before();\n#[cfg(test)]\npub(crate) mod test_support;\nafter();\n";
+        assert!(production_text(text).contains("after();"));
     }
 
     #[test]

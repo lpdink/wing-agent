@@ -35,6 +35,9 @@ R5 叶子纯净：``wing/common/**``、``wing/media*``、``wing/schema*`` 不得
 R6 顶层无副作用：``wing/__init__.py`` 不得 import 任何 ``wing.*`` 子模块。
 R7 旁路叶子纯净：``wing/aside/**`` 只允许依赖协议类型 / 通用工具 / provider /
    ``wing.context.snapshot``（同包内自由）——旁路机制"依赖集里没有写口"的守门。
+R8 架构边登记：当前跨族同层或向上关系必须在 ``EDGE_REGISTRY`` 中有理由和迁移目标。
+R9 协议出口登记：生产代码调用 ``wire_dump``、``event_bus.emit`` 和 ``serialize_message`` 必须登记。
+R10 私有访问 inventory：静态跨族私有属性候选只生成报告，接收者归属稳定后再升级规则。
 
 已知边界：动态导入（``importlib.import_module("wing…")`` / ``__import__`` / 运行时拼接的
 模块名）不在守门范围——静态 AST 不猜运行时才能定名的形态（口径对齐 probe 门禁
@@ -47,7 +50,7 @@ import ast
 import functools
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Callable, Iterator, Literal
 
 import pytest
 
@@ -146,6 +149,97 @@ FAMILY_RULES: tuple[tuple[str, str], ...] = (
     ("wing.gateway", "gateway"),
 )
 
+
+@dataclass(frozen=True)
+class EdgeRegistration:
+    """Reviewed relation, with ``remove`` marking a pending migration."""
+
+    source_family: str
+    target_family: str
+    reason: str
+    disposition: Literal["keep", "remove"]
+    migration: str = ""
+
+
+# Cross-family same-level or upward edges are reviewed here as architecture facts.
+EDGE_REGISTRY: tuple[EdgeRegistration, ...] = (
+    EdgeRegistration("agent", "aside", "agent delegates isolated side work", "keep"),
+    EdgeRegistration("agent", "config", "agent reads runtime configuration", "keep"),
+    EdgeRegistration("agent", "context", "agent coordinates context snapshots", "keep"),
+    EdgeRegistration("agent", "memory", "agent invokes memory services", "keep"),
+    EdgeRegistration("agent", "provider", "agent owns provider orchestration", "keep"),
+    EdgeRegistration("agent", "session", "agent builds history projections", "keep"),
+    EdgeRegistration("aside", "context", "aside receives immutable snapshots", "keep"),
+    EdgeRegistration("aside", "provider", "aside uses the provider contract", "keep"),
+    EdgeRegistration("audit", "db", "audit recorder persists through db", "keep"),
+    EdgeRegistration("audit", "metrics", "audit reports usage metrics", "keep"),
+    EdgeRegistration(
+        "background",
+        "gateway",
+        "background terminal cleanup uses gateway service",
+        "keep",
+    ),
+    EdgeRegistration(
+        "background", "runtime", "background jobs use runtime lifecycle", "keep"
+    ),
+    EdgeRegistration("chain", "event", "chain emits tracked events", "keep"),
+    EdgeRegistration("chain", "schema", "chain stores schema messages", "keep"),
+    EdgeRegistration(
+        "chain", "store", "chain persists through store interfaces", "keep"
+    ),
+    EdgeRegistration("common", "config", "retry logging reads configuration", "keep"),
+    EdgeRegistration("common", "event", "retry reporting emits domain events", "keep"),
+    EdgeRegistration("common", "media", "token counting handles media", "keep"),
+    EdgeRegistration("common", "schema", "token counting reads message schema", "keep"),
+    EdgeRegistration("context", "db", "context cache ledger uses db", "keep"),
+    EdgeRegistration(
+        "context", "provider", "context compaction uses provider limits", "keep"
+    ),
+    EdgeRegistration("db", "config", "database setup reads configuration", "keep"),
+    EdgeRegistration(
+        "event", "request_context", "event bus selects request recipients", "keep"
+    ),
+    EdgeRegistration("event", "store", "event records retain store metadata", "keep"),
+    EdgeRegistration("event", "telemetry", "event bus records telemetry", "keep"),
+    EdgeRegistration(
+        "gateway", "background", "gateway exposes background lifecycle hooks", "keep"
+    ),
+    EdgeRegistration("gateway", "runtime", "gateway routes runtime operations", "keep"),
+    EdgeRegistration("gateway", "system", "gateway serves system status", "keep"),
+    EdgeRegistration("media", "schema", "media policy uses message schema", "keep"),
+    EdgeRegistration(
+        "metrics", "config", "metrics reporting reads configuration", "keep"
+    ),
+    EdgeRegistration("metrics", "db", "metrics storage uses db", "keep"),
+    EdgeRegistration(
+        "provider", "config", "providers read model configuration", "keep"
+    ),
+    EdgeRegistration("runtime", "system", "runtime owns system lifecycle", "keep"),
+    EdgeRegistration("session", "agent", "session creates agent instances", "keep"),
+    EdgeRegistration("session", "audit", "session records audit facts", "keep"),
+    EdgeRegistration("session", "commands", "session exposes command metadata", "keep"),
+    EdgeRegistration(
+        "session", "config", "session loads session configuration", "keep"
+    ),
+    EdgeRegistration("session", "context", "session coordinates context state", "keep"),
+    EdgeRegistration(
+        "session", "memory", "session persists memory lifecycle facts", "keep"
+    ),
+    EdgeRegistration("session", "metrics", "session reports usage metrics", "keep"),
+    EdgeRegistration("session", "provider", "session binds provider instances", "keep"),
+    EdgeRegistration(
+        "store", "telemetry", "store reports persistence failures", "keep"
+    ),
+    EdgeRegistration("telemetry", "event", "telemetry publishes event facts", "keep"),
+    EdgeRegistration(
+        "tools", "agent", "tools consume the narrow agent interface", "keep"
+    ),
+    EdgeRegistration("tools", "config", "tools read tool configuration", "keep"),
+    EdgeRegistration("tools", "memory", "memory tool uses memory value types", "keep"),
+    EdgeRegistration("wake", "db", "wake state persists through db", "keep"),
+)
+
+
 # R5 的叶子组：叶子组内互依允许（现状：media→schema、schema→common.token_counter、
 # common.token_counter→schema/media），它们都在依赖图最底层，互依不引入上层耦合。
 LEAF_GROUP: frozenset[str] = frozenset({"common", "media", "schema"})
@@ -212,10 +306,19 @@ class ImportEdge:
 class ScanResult:
     edges: tuple[ImportEdge, ...]
     problems: tuple[str, ...]  # R0：未登记模块 / 未登记目标 / 语法错误
+    source_paths: tuple[str, ...]
 
 
 def _rel_path(path: Path) -> str:
     return f"wing/{path.relative_to(WING_ROOT).as_posix()}"
+
+
+def _production_source_paths() -> tuple[str, ...]:
+    return tuple(
+        _rel_path(path)
+        for path in sorted(WING_ROOT.rglob("*.py"))
+        if "__pycache__" not in path.parts
+    )
 
 
 def _module_name(rel_path: str) -> str:
@@ -334,10 +437,12 @@ def _scan() -> ScanResult:
     """扫描 ``libs/core/wing/**``，返回 wing 内部依赖边与登记问题。"""
     edges: list[ImportEdge] = []
     problems: list[str] = []
+    source_paths: list[str] = []
     for path in sorted(WING_ROOT.rglob("*.py")):
         if "__pycache__" in path.parts:
             continue
         rel = _rel_path(path)
+        source_paths.append(rel)
         source = path.read_text(encoding="utf-8")
         try:
             tree = ast.parse(source, filename=rel)
@@ -368,7 +473,63 @@ def _scan() -> ScanResult:
                     _stmt_text(source, resolved.node),
                 )
             )
-    return ScanResult(tuple(edges), tuple(problems))
+    return ScanResult(tuple(edges), tuple(problems), tuple(source_paths))
+
+
+def _cross_family_relations(edges: tuple[ImportEdge, ...]) -> set[tuple[str, str]]:
+    relations: set[tuple[str, str]] = set()
+    for edge in edges:
+        source = _family_of(_module_name(edge.src_rel))
+        target = _family_of(edge.dst_module)
+        if (
+            source is not None
+            and target is not None
+            and source.name != target.name
+            and source.layer is not None
+            and target.layer is not None
+            and target.layer >= source.layer
+        ):
+            relations.add((source.name, target.name))
+    return relations
+
+
+def _edge_registry_problems(
+    actual: set[tuple[str, str]], registry: tuple[EdgeRegistration, ...]
+) -> list[str]:
+    problems: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in registry:
+        key = (entry.source_family, entry.target_family)
+        if key in seen:
+            problems.append(
+                f"重复登记边：{entry.source_family} → {entry.target_family}"
+            )
+        seen.add(key)
+        if entry.source_family not in FAMILIES or entry.target_family not in FAMILIES:
+            problems.append(
+                f"边登记使用未知包族：{entry.source_family} → {entry.target_family}"
+            )
+        if not entry.reason.strip():
+            problems.append(
+                f"边登记理由为空：{entry.source_family} → {entry.target_family}"
+            )
+        if entry.disposition not in {"keep", "remove"}:
+            problems.append(
+                f"边登记目标非法：{entry.source_family} → {entry.target_family}"
+            )
+        if entry.disposition == "remove" and not entry.migration.strip():
+            problems.append(
+                f"remove 边缺少迁移说明：{entry.source_family} → {entry.target_family}"
+            )
+        if entry.disposition == "remove" and key not in actual:
+            problems.append(
+                f"remove 边已清除，删除过渡登记：{entry.source_family} → {entry.target_family}"
+            )
+    missing = sorted(actual - seen)
+    stale = sorted(seen - actual)
+    problems.extend(f"未登记当前边：{source} → {target}" for source, target in missing)
+    problems.extend(f"登记已失效：{source} → {target}" for source, target in stale)
+    return problems
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -637,6 +798,378 @@ def _rule_hits_for_source(source: str, rel_path: str) -> set[str]:
     return hits
 
 
+@dataclass(frozen=True)
+class ProtocolCall:
+    kind: str
+    path: str
+    function: str
+
+    @property
+    def key(self) -> tuple[str, str, str]:
+        return self.kind, self.path, self.function
+
+
+@dataclass(frozen=True)
+class ProtocolProducer:
+    kind: str
+    path: str
+    function: str
+    count: int
+    reason: str
+
+    @property
+    def key(self) -> tuple[str, str, str]:
+        return self.kind, self.path, self.function
+
+
+@dataclass(frozen=True)
+class PrivateAccessCandidate:
+    path: str
+    lineno: int
+    receiver: str
+    attribute: str
+    source_family: str
+    target_family: str | None
+
+
+# This inventory is diagnostic only until receiver ownership is statically stable.
+def _private_access_inventory() -> tuple[PrivateAccessCandidate, ...]:
+    candidates: list[PrivateAccessCandidate] = []
+    for path in sorted(WING_ROOT.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        rel = _rel_path(path)
+        source_family = _family_of(_module_name(rel))
+        if source_family is None:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        imported_families: dict[str, str] = {}
+        imported_names: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    name = alias.asname or alias.name.split(".")[0]
+                    imported_names.add(name)
+                    target = _family_of(alias.name)
+                    if target is not None:
+                        imported_families[name] = target.name
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    name = alias.asname or alias.name
+                    imported_names.add(name)
+                    target = _family_of(node.module or "")
+                    if target is not None:
+                        imported_families[name] = target.name
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Attribute) or not node.attr.startswith("_"):
+                continue
+            if node.attr.startswith("__") or not isinstance(node.value, ast.Name):
+                continue
+            receiver = node.value.id
+            if receiver in {"self", "cls"}:
+                continue
+            target_family = imported_families.get(receiver)
+            if target_family == source_family.name:
+                continue
+            if target_family is None and receiver in imported_names:
+                continue
+            candidates.append(
+                PrivateAccessCandidate(
+                    rel,
+                    node.lineno,
+                    receiver,
+                    node.attr,
+                    source_family.name,
+                    target_family,
+                )
+            )
+    return tuple(candidates)
+
+
+def _private_access_report(candidates: tuple[PrivateAccessCandidate, ...]) -> str:
+    return "\n".join(
+        f"{candidate.path}:{candidate.lineno} "
+        f"{candidate.receiver}.{candidate.attribute} "
+        f"({candidate.source_family} → {candidate.target_family or 'unknown'})"
+        for candidate in candidates
+    )
+
+
+PROTOCOL_EXIT_REGISTRY: tuple[ProtocolProducer, ...] = (
+    ProtocolProducer(
+        "serialize_message",
+        "wing/agent/core.py",
+        "WingAgent.uncommitted_message",
+        1,
+        "agent builds an uncommitted history projection",
+    ),
+    ProtocolProducer(
+        "event_bus.emit",
+        "wing/agent/event_sink.py",
+        "emit_best_effort",
+        1,
+        "agent sink publishes recoverable events",
+    ),
+    ProtocolProducer(
+        "event_bus.emit",
+        "wing/agent/event_sink.py",
+        "AgentEventSink._emit_strict",
+        1,
+        "agent sink publishes strict events",
+    ),
+    ProtocolProducer(
+        "event_bus.emit",
+        "wing/common/with_retry.py",
+        "_emit_retry_event",
+        1,
+        "retry helper publishes retry facts",
+    ),
+    ProtocolProducer(
+        "wire_dump",
+        "wing/gateway/server.py",
+        "GatewayServer._on_event",
+        1,
+        "gateway serializes live event frames",
+    ),
+    ProtocolProducer(
+        "wire_dump",
+        "wing/gateway/server.py",
+        "GatewayServer.send_ws_error",
+        1,
+        "gateway serializes websocket errors",
+    ),
+    ProtocolProducer(
+        "event_bus.emit",
+        "wing/runtime.py",
+        "WingRuntime.apply_settings",
+        1,
+        "runtime publishes settings changes",
+    ),
+    ProtocolProducer(
+        "event_bus.emit",
+        "wing/runtime.py",
+        "WingRuntime._push_sync",
+        3,
+        "runtime publishes session synchronization events",
+    ),
+    ProtocolProducer(
+        "event_bus.emit",
+        "wing/session/manager.py",
+        "SessionManager._post",
+        1,
+        "session manager publishes lifecycle events",
+    ),
+    ProtocolProducer(
+        "serialize_message",
+        "wing/session/session.py",
+        "Session.serialize_messages",
+        1,
+        "session projects persisted history",
+    ),
+    ProtocolProducer(
+        "wire_dump",
+        "wing/session/session.py",
+        "Session.sync_event",
+        1,
+        "session projects synchronization events",
+    ),
+)
+
+
+def _attribute_parts(node: ast.AST) -> list[str] | None:
+    parts: list[str] = []
+    current = node
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if not isinstance(current, ast.Name):
+        return None
+    parts.append(current.id)
+    return list(reversed(parts))
+
+
+def _protocol_kind(
+    target: ast.AST,
+    symbol_aliases: dict[str, str],
+    module_aliases: dict[str, str],
+) -> str | None:
+    if isinstance(target, ast.Name):
+        return symbol_aliases.get(target.id)
+    parts = _attribute_parts(target)
+    if not parts:
+        return None
+    if parts[-1] in {"wire_dump", "serialize_message"}:
+        if len(parts) == 1:
+            return symbol_aliases.get(parts[-1])
+        if module_aliases.get(parts[0]) in {
+            "wing.event",
+            "wing.session",
+            "wing.session.session",
+        }:
+            return parts[-1]
+        return None
+    if parts[-1] != "emit":
+        return None
+    if any(part.lstrip("_") == "event_bus" for part in parts):
+        return "event_bus.emit"
+    if len(parts) > 1 and symbol_aliases.get(parts[-2]) == "event_bus":
+        return "event_bus.emit"
+    if module_aliases.get(parts[0]) == "wing.event_bus":
+        return "event_bus.emit"
+    return None
+
+
+def _protocol_calls_in_source(source: str, path: str) -> list[ProtocolCall]:
+    tree = ast.parse(source, filename=path)
+    calls: list[ProtocolCall] = []
+    function_stack: list[str] = []
+    symbol_aliases: dict[str, str] = {}
+    module_aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in {
+                    "wing.event",
+                    "wing.session",
+                    "wing.session.session",
+                    "wing.event_bus",
+                }:
+                    module_aliases[alias.asname or alias.name.split(".")[-1]] = (
+                        alias.name
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            for alias in node.names:
+                if module in {
+                    "wing.event",
+                    "wing.session",
+                    "wing.session.session",
+                } and alias.name in {
+                    "wire_dump",
+                    "serialize_message",
+                }:
+                    symbol_aliases[alias.asname or alias.name] = alias.name
+                if module == "wing.event_bus" and alias.name in {
+                    "event_bus",
+                    "EventBus",
+                }:
+                    symbol_aliases[alias.asname or alias.name] = "event_bus"
+                if module == "wing" and alias.name == "event_bus":
+                    symbol_aliases[alias.asname or alias.name] = "event_bus"
+                if module == "wing" and alias.name == "event":
+                    module_aliases[alias.asname or alias.name] = "wing.event"
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if path == "wing/event/__init__.py" and node.name == "wire_dump":
+                symbol_aliases[node.name] = "wire_dump"
+            if path == "wing/session/session.py" and node.name == "serialize_message":
+                symbol_aliases[node.name] = "serialize_message"
+
+    for _ in range(len(tree.body) + 1):
+        changed = False
+        for node in ast.walk(tree):
+            value: ast.AST | None = None
+            targets: list[ast.expr] = []
+            if isinstance(node, ast.Assign):
+                value = node.value
+                targets = node.targets
+            elif isinstance(node, ast.AnnAssign):
+                value = node.value
+                targets = [node.target]
+            if value is None:
+                continue
+            kind = _protocol_kind(value, symbol_aliases, module_aliases)
+            if kind is None:
+                continue
+            for target in targets:
+                if (
+                    isinstance(target, ast.Name)
+                    and symbol_aliases.get(target.id) != kind
+                ):
+                    symbol_aliases[target.id] = kind
+                    changed = True
+        if not changed:
+            break
+
+    class Visitor(ast.NodeVisitor):
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            function_stack.append(node.name)
+            self.generic_visit(node)
+            function_stack.pop()
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            function_stack.append(node.name)
+            self.generic_visit(node)
+            function_stack.pop()
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            function_stack.append(node.name)
+            self.generic_visit(node)
+            function_stack.pop()
+
+        def visit_Lambda(self, node: ast.Lambda) -> None:
+            function_stack.append("<lambda>")
+            self.generic_visit(node)
+            function_stack.pop()
+
+        def visit_Call(self, node: ast.Call) -> None:
+            kind = _protocol_kind(node.func, symbol_aliases, module_aliases)
+            if kind is not None:
+                function = ".".join(function_stack) or "<module>"
+                calls.append(ProtocolCall(kind, path, function))
+            self.generic_visit(node)
+
+    Visitor().visit(tree)
+    return calls
+
+
+@functools.lru_cache(maxsize=1)
+def _protocol_exit_calls() -> tuple[ProtocolCall, ...]:
+    calls: list[ProtocolCall] = []
+    for path in sorted(WING_ROOT.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        rel = _rel_path(path)
+        calls.extend(_protocol_calls_in_source(path.read_text(encoding="utf-8"), rel))
+    return tuple(calls)
+
+
+def _protocol_scan_source_paths() -> tuple[str, ...]:
+    paths: list[str] = []
+    for path in sorted(WING_ROOT.rglob("*.py")):
+        if "__pycache__" not in path.parts:
+            paths.append(_rel_path(path))
+    return tuple(paths)
+
+
+def _protocol_registry_problems(
+    actual: tuple[ProtocolCall, ...], registry: tuple[ProtocolProducer, ...]
+) -> list[str]:
+    problems: list[str] = []
+    actual_counts: dict[tuple[str, str, str], int] = {}
+    for call in actual:
+        actual_counts[call.key] = actual_counts.get(call.key, 0) + 1
+    registered: set[tuple[str, str, str]] = set()
+    for entry in registry:
+        if entry.key in registered:
+            problems.append(f"重复登记协议出口：{entry.key}")
+        registered.add(entry.key)
+        if not entry.reason.strip():
+            problems.append(f"协议出口理由为空：{entry.key}")
+        if entry.count <= 0:
+            problems.append(f"协议出口次数非法：{entry.key}")
+        if not (CORE_ROOT / entry.path).exists():
+            problems.append(f"协议出口源文件不存在：{entry.path}")
+        if actual_counts.get(entry.key) != entry.count:
+            problems.append(
+                f"协议出口登记失效：{entry.key}（登记 {entry.count}，实际 {actual_counts.get(entry.key, 0)}）"
+            )
+    for key in sorted(set(actual_counts) - registered):
+        problems.append(f"未登记协议出口：{key}")
+    return problems
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 测试
 # ─────────────────────────────────────────────────────────────────────────────
@@ -649,6 +1182,124 @@ def test_scanner_covers_sources() -> None:
     assert len(scan.edges) > 50, (
         f"扫描到的依赖边过少（{len(scan.edges)} 条），疑扫描器失效"
     )
+    expected_paths = _production_source_paths()
+    assert scan.source_paths == expected_paths
+    for anchor in (
+        "wing/runtime.py",
+        "wing/gateway/server.py",
+        "wing/session/session.py",
+        "wing/memory/service.py",
+    ):
+        assert anchor in scan.source_paths, f"扫描器未覆盖生产锚点：{anchor}"
+    assert _protocol_scan_source_paths() == expected_paths
+
+
+def test_edge_registry_is_current() -> None:
+    problems = _edge_registry_problems(
+        _cross_family_relations(_scan().edges), EDGE_REGISTRY
+    )
+    if problems:
+        pytest.fail(
+            "[EDGE_REGISTRY] 架构边界不完整：\\n" + "\\n".join(problems), pytrace=False
+        )
+
+
+def test_edge_registry_rejects_stale_empty_and_unregistered_entries() -> None:
+    valid = EdgeRegistration("common", "schema", "schema values", "keep")
+    problems = _edge_registry_problems(
+        {("common", "event"), ("media", "schema")},
+        (valid, EdgeRegistration("common", "event", "", "keep")),
+    )
+    assert any("理由为空" in problem for problem in problems)
+    assert any("登记已失效" in problem for problem in problems)
+    assert any("未登记当前边" in problem for problem in problems)
+
+    pending = EdgeRegistration(
+        "agent", "provider", "temporary migration", "remove", "use a facade"
+    )
+    assert not _edge_registry_problems({("agent", "provider")}, (pending,))
+    cleared = _edge_registry_problems(set(), (pending,))
+    assert any("remove 边已清除" in problem for problem in cleared)
+
+
+def test_protocol_exit_registry_is_current() -> None:
+    problems = _protocol_registry_problems(
+        _protocol_exit_calls(), PROTOCOL_EXIT_REGISTRY
+    )
+    if problems:
+        pytest.fail(
+            "[PROTOCOL_EXIT_REGISTRY] 协议出口不完整：\\n" + "\\n".join(problems),
+            pytrace=False,
+        )
+
+
+def test_protocol_exit_registry_rejects_a_new_call() -> None:
+    actual = list(_protocol_exit_calls())
+    actual.append(ProtocolCall("wire_dump", "wing/gateway/server.py", "new_route"))
+    problems = _protocol_registry_problems(tuple(actual), PROTOCOL_EXIT_REGISTRY)
+    assert any("未登记协议出口" in problem for problem in problems)
+
+
+def test_protocol_exit_scanner_tracks_aliases_and_attribute_chains() -> None:
+    source = """
+from wing.event import wire_dump as dump
+from wing.session import serialize_message as project
+from wing.event_bus import event_bus as bus
+from wing import event as root_event
+import wing.event as event_module
+import wing.event_bus as bus_module
+
+def emit_all(self, event):
+    dump(event)
+    project(event)
+    bus.emit(event)
+    self.event_bus.emit(event)
+    event_module.wire_dump(event)
+    bus_module.event_bus.emit(event)
+    root_event.wire_dump(event)
+    self._event_bus.emit(event)
+    bus_alias = bus
+    bus_alias.emit(event)
+    emit = bus.emit
+    emit(event)
+    dump_alias = dump
+    dump_alias(event)
+    obj.wire_dump(event)
+
+def local_wire_dump(event):
+    wire_dump(event)
+"""
+    calls = _protocol_calls_in_source(source, "wing/probe.py")
+    assert [call.kind for call in calls] == [
+        "wire_dump",
+        "serialize_message",
+        "event_bus.emit",
+        "event_bus.emit",
+        "wire_dump",
+        "event_bus.emit",
+        "wire_dump",
+        "event_bus.emit",
+        "event_bus.emit",
+        "event_bus.emit",
+        "wire_dump",
+    ]
+
+
+def test_protocol_exit_registry_rejects_stale_and_empty_entries() -> None:
+    entry = ProtocolProducer("wire_dump", "wing/missing.py", "old_route", 0, "")
+    problems = _protocol_registry_problems(_protocol_exit_calls(), (entry,))
+    assert any("协议出口理由为空" in problem for problem in problems)
+    assert any("协议出口登记失效" in problem for problem in problems)
+
+
+def test_private_access_inventory_report_is_wellformed() -> None:
+    inventory = _private_access_inventory()
+    report = _private_access_report(inventory)
+    assert report.count("\n") + bool(report) == len(inventory)
+    for candidate in inventory:
+        assert candidate.attribute.startswith("_")
+        assert not candidate.attribute.startswith("__")
+        assert candidate.source_family != candidate.target_family
 
 
 def test_every_module_and_target_is_registered() -> None:
