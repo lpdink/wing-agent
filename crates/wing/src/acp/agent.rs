@@ -444,7 +444,7 @@ async fn create_session(
                     )));
                 }
             };
-            let base_refs = match registry_tool_refs(hub, &resolved.tools).await {
+            let base_refs = match registry_tool_refs(hub, &resolved.tools, Some(mcp)).await {
                 Ok(refs) => refs,
                 Err(error) => {
                     if let Some(supervisor) = supervisor.take() {
@@ -514,13 +514,16 @@ fn merge_tools(mut existing: Vec<String>, additions: &[String]) -> Vec<String> {
 async fn registry_tool_refs(
     hub: &Arc<SessionHub>,
     effective_names: &[String],
+    mcp: Option<&McpSupervisor>,
 ) -> Result<Vec<String>, Error> {
     let listed = hub.http.list_tools().await.map_err(|error| {
         Error::internal_error().data(format!("Gateway tools could not be listed: {error}"))
     })?;
     let mut refs = Vec::new();
     for name in effective_names {
-        if let Some(tool) = listed.tools.iter().find(|tool| tool.llm_name == *name) {
+        if let Some(reference) = mcp.and_then(|mcp| mcp.ref_for_effective_name(name)) {
+            refs.push(reference.to_owned());
+        } else if let Some(tool) = listed.tools.iter().find(|tool| tool.llm_name == *name) {
             refs.push(tool.ref_field.clone());
         } else if !name.starts_with("mcp_") {
             return Err(Error::internal_error().data(format!(
@@ -777,7 +780,7 @@ async fn restore_session(
                     )));
                 }
             };
-            let base_refs = match registry_tool_refs(hub, &agent.tools).await {
+            let base_refs = match registry_tool_refs(hub, &agent.tools, Some(mcp)).await {
                 Ok(refs) => refs,
                 Err(error) => {
                     if let Some(supervisor) = supervisor.take() {

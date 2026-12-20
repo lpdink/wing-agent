@@ -29,6 +29,7 @@ type ConvertedTools = (Vec<ConvertedTool>, Vec<String>);
 pub struct McpSupervisor {
     servers: Vec<ServerHandle>,
     tool_refs: Vec<String>,
+    tool_bindings: HashMap<String, String>,
 }
 
 struct ServerHandle {
@@ -99,6 +100,7 @@ impl McpSupervisor {
     ) -> Result<Self, String> {
         let mut handles = Vec::new();
         let mut tool_refs = Vec::new();
+        let mut tool_bindings = HashMap::new();
         for (server_index, server) in servers.iter().enumerate() {
             let config = match server {
                 McpServer::Stdio(config) => config,
@@ -110,9 +112,10 @@ impl McpSupervisor {
             };
             let started = start_server(config, server_index, ws_url, api_key).await;
             match started {
-                Ok((handle, refs)) => {
+                Ok((handle, refs, bindings)) => {
                     handles.push(handle);
                     tool_refs.extend(refs);
+                    tool_bindings.extend(bindings);
                 }
                 Err(error) => {
                     Self::stop_handles(handles).await;
@@ -123,11 +126,16 @@ impl McpSupervisor {
         Ok(Self {
             servers: handles,
             tool_refs,
+            tool_bindings,
         })
     }
 
     pub fn tool_refs(&self) -> &[String] {
         &self.tool_refs
+    }
+
+    pub fn ref_for_effective_name(&self, name: &str) -> Option<&str> {
+        self.tool_bindings.get(name).map(String::as_str)
     }
 
     pub async fn close(mut self) {
@@ -164,7 +172,7 @@ async fn start_server(
     server_index: usize,
     ws_url: &str,
     api_key: Option<&str>,
-) -> Result<(ServerHandle, Vec<String>), String> {
+) -> Result<(ServerHandle, Vec<String>, HashMap<String, String>), String> {
     if !config.command.is_absolute() {
         return Err(format!(
             "MCP server '{}' command must be an absolute path: {}",
@@ -231,6 +239,15 @@ async fn start_server(
     };
 
     let client_id = format!("wing-acp-mcp-{}", Uuid::new_v4().simple());
+    let bindings = tools
+        .iter()
+        .map(|(spec, _)| {
+            (
+                spec.llm_name.clone().unwrap_or_else(|| spec.name.clone()),
+                format!("{client_id}.{}", spec.name),
+            )
+        })
+        .collect();
     let mut builder = ToolHost::builder(&client_id, ws_url).api_key(api_key);
     for (spec, source_name) in tools {
         let call_transport = Arc::clone(&transport);
@@ -288,6 +305,7 @@ async fn start_server(
             task: Some(task),
         },
         refs,
+        bindings,
     ))
 }
 
