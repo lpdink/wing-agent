@@ -39,10 +39,10 @@ class RunLayout:
 def copy_seed(seed: Path, workspace: Path) -> None:
     if workspace.exists():
         raise FileExistsError(f"workspace already exists: {workspace}")
-    shutil.copytree(seed, workspace, symlinks=False)
-    for path in workspace.rglob("*"):
+    for path in seed.rglob("*"):
         if path.is_symlink():
             raise ValueError(f"seed contains symlink: {path}")
+    shutil.copytree(seed, workspace, symlinks=False)
 
 
 def freeze_workspace(workspace: Path) -> None:

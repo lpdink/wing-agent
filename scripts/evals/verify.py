@@ -16,11 +16,8 @@ class VerificationError(RuntimeError):
     """The verifier could not produce a trusted result."""
 
 
-def atomic_write_json(path: Path, value: dict[str, Any]) -> str:
+def atomic_write_bytes(path: Path, payload: bytes) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = (
-        json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2).encode() + b"\n"
-    )
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -32,6 +29,13 @@ def atomic_write_json(path: Path, value: dict[str, Any]) -> str:
         Path(temporary).unlink(missing_ok=True)
         raise
     return sha256_bytes(payload)
+
+
+def atomic_write_json(path: Path, value: dict[str, Any]) -> str:
+    payload = (
+        json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2).encode() + b"\n"
+    )
+    return atomic_write_bytes(path, payload)
 
 
 def verify_task(

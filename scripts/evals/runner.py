@@ -7,11 +7,13 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import time
+import urllib.request
 import uuid
+from pathlib import Path
 
 import yaml
-from pathlib import Path
 
 from scripts.evals.control import (
     CliControl,
@@ -32,7 +34,6 @@ from scripts.evals.schema import (
     TaskSpec,
     load_catalog,
     sha256_bytes,
-    sha256_tree,
     task_hash,
 )
 from scripts.evals.verify import (
@@ -71,7 +72,7 @@ def _reserve_port() -> int:
         return int(listener.getsockname()[1])
 
 
-def _write_runtime_config(runtime: Path) -> None:
+def _source_config() -> dict[str, object]:
     source_home = Path(
         os.environ.get("WING_HOME", str(Path.home() / ".wing"))
     ).expanduser()
@@ -81,13 +82,90 @@ def _write_runtime_config(runtime: Path) -> None:
     config = yaml.safe_load(source.read_text())
     if not isinstance(config, dict):
         raise EvalRunnerError(f"Gateway config is not a mapping: {source}")
+    return config
+
+
+def _redact_config(value: object) -> object:
+    secret_names = {"api_key", "key", "password", "secret", "token"}
+    if isinstance(value, dict):
+        return {
+            str(key): _redact_config(item)
+            for key, item in value.items()
+            if str(key).lower() not in secret_names
+        }
+    if isinstance(value, list):
+        return [_redact_config(item) for item in value]
+    return value
+
+
+def _write_runtime_config(
+    runtime: Path, *, redacted: bool = True, port: int | None = None
+) -> int:
+    config = _source_config()
     gateway = config.setdefault("gateway", {})
     if not isinstance(gateway, dict):
         raise EvalRunnerError("Gateway config field must be a mapping")
-    gateway["port"] = _reserve_port()
+    selected_port = port or _reserve_port()
+    gateway["port"] = selected_port
+    if redacted:
+        config = _redact_config(config)
     target = runtime / "core" / "config.yaml"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(yaml.safe_dump(config, sort_keys=False))
+    return selected_port
+
+
+def _gateway_binary() -> Path:
+    candidate = Path(sys.executable).parent / "wing-gateway"
+    if candidate.is_file():
+        return candidate
+    located = shutil.which("wing-gateway")
+    if located:
+        return Path(located)
+    raise EvalRunnerError("wing-gateway executable is missing")
+
+
+def _stop_gateway(process: subprocess.Popen[bytes] | None) -> None:
+    if process is None or process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+
+
+def _start_gateway(
+    private_runtime: Path, sessions: Path, port: int, log_path: Path
+) -> subprocess.Popen[bytes]:
+    environment = os.environ.copy()
+    environment.update(
+        {"WING_HOME": str(private_runtime), "WING_SESSIONS_PATH": str(sessions)}
+    )
+    stream = log_path.open("wb")
+    process = subprocess.Popen(
+        [str(_gateway_binary()), "-p", str(port)],
+        env=environment,
+        stdout=stream,
+        stderr=subprocess.STDOUT,
+    )
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            stream.close()
+            raise EvalRunnerError("gateway_start_failed")
+        try:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/api/health", timeout=1
+            ):
+                return process
+        except OSError:
+            time.sleep(0.05)
+    process.terminate()
+    process.wait(timeout=5)
+    stream.close()
+    raise EvalRunnerError("gateway_start_timeout")
 
 
 def prepare_layout(
@@ -112,8 +190,29 @@ def prepare_layout(
     runtime = workspace / ".wing-runtime"
     runtime.mkdir()
     if configure_gateway:
-        _write_runtime_config(runtime)
+        port = _write_runtime_config(runtime)
+        private_runtime = layout.runner_private / "gateway-runtime"
+        _write_runtime_config(private_runtime, redacted=False, port=port)
     return layout, workspace, runtime
+
+
+def _outside_writable_paths(
+    workspace: Path, writable_paths: tuple[str, ...]
+) -> list[str]:
+    allowed = tuple(Path(item).as_posix().rstrip("/") for item in writable_paths)
+    violations: list[str] = []
+    for path in workspace.rglob("*"):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(workspace).as_posix()
+        if relative.startswith(".wing-runtime/"):
+            continue
+        if not any(
+            item in (".", relative) or relative.startswith(f"{item}/")
+            for item in allowed
+        ):
+            violations.append(relative)
+    return violations
 
 
 def _usage(info: dict[str, object]) -> dict[str, int | float]:
@@ -171,18 +270,17 @@ def run_task(
 ) -> RunResult:
     started = time.monotonic()
     task_digest = task_hash(task, task.seed_hash, task.bundle_hash)
+    gateway_process: subprocess.Popen[bytes] | None = None
     try:
         layout, workspace, runtime = prepare_layout(
             root, task, run_root, configure_gateway=True
         )
         backend = preflight(layout, workspace)
         environment = cli_environment(wing_home=runtime, sessions=runtime / "sessions")
-        sibling_private = tuple(
-            path / "runner-private"
-            for path in run_root.parent.iterdir()
-            if path != run_root and (path / "runner-private").is_dir()
+        historical_private = tuple(
+            path for path in run_root.parent.rglob("runner-private") if path.is_dir()
         )
-        forbidden = (root / "evals" / "private", *sibling_private)
+        forbidden = (root / ".git", root / "evals" / "private", *historical_private)
         control = CliControl(
             wing,
             environment,
@@ -190,11 +288,17 @@ def run_task(
             cwd=workspace,
         )
         run_id = f"{task.task_id}-repeat-{repeat}-{uuid.uuid4().hex[:8]}"
-        task_digest = task_hash(
-            task, sha256_tree(workspace), sha256_tree(layout.runner_private)
-        )
+        task_digest = task_hash(task, task.seed_hash, task.bundle_hash)
         artifact_dir = layout.artifacts / task.task_id / f"repeat-{repeat}"
         artifact_dir.mkdir(parents=True)
+        agent_config = yaml.safe_load((runtime / "core/config.yaml").read_text())
+        port = int(agent_config["gateway"]["port"])
+        gateway_process = _start_gateway(
+            layout.runner_private / "gateway-runtime",
+            runtime / "sessions",
+            port,
+            artifact_dir / "gateway.log",
+        )
     except (OSError, RuntimeError) as exc:
         return _result(
             root=root,
@@ -247,25 +351,44 @@ def run_task(
         else:
             info = control.info(session_id)
             usage = _usage(info)
-            freeze_workspace(workspace)
-            verifier_result, verifier_hash = verify_task(
-                verifier=layout.runner_private / "verifier.py",
-                private_root=layout.runner_private,
-                workspace=workspace,
-                task_id=task.task_id,
-                run_id=run_id,
-                artifact_path=artifact_dir / "verifier.result.json",
-                timeout=task.deadline_seconds,
+            token_total = sum(
+                value for key, value in usage.items() if key.endswith("tokens")
             )
-            artifacts["verifier_result"] = verifier_hash
-            if verifier_result.get("passed") is True:
-                status, failure_class, reason = "passed", None, None
-            else:
+            violations = _outside_writable_paths(workspace, task.writable_paths)
+            _stop_gateway(gateway_process)
+            gateway_process = None
+            if token_total > task.max_tokens:
                 status, failure_class, reason = (
-                    "task_failure",
-                    "task_failure",
-                    "verifier_failed",
+                    "budget_exhausted",
+                    "budget_exhausted",
+                    "token_budget",
                 )
+            elif violations:
+                status, failure_class, reason = (
+                    "harness_failure",
+                    "harness_failure",
+                    f"writable_path_violation:{','.join(violations)}",
+                )
+            else:
+                freeze_workspace(workspace)
+                verifier_result, verifier_hash = verify_task(
+                    verifier=layout.runner_private / "verifier.py",
+                    private_root=layout.runner_private,
+                    workspace=workspace,
+                    task_id=task.task_id,
+                    run_id=run_id,
+                    artifact_path=artifact_dir / "verifier.result.json",
+                    timeout=task.deadline_seconds,
+                )
+                artifacts["verifier_result"] = verifier_hash
+                if verifier_result.get("passed") is True:
+                    status, failure_class, reason = "passed", None, None
+                else:
+                    status, failure_class, reason = (
+                        "task_failure",
+                        "task_failure",
+                        "verifier_failed",
+                    )
     except TimeoutError:
         status, failure_class, reason = (
             "budget_exhausted",
@@ -276,6 +399,8 @@ def run_task(
         status, failure_class, reason = "harness_failure", "harness_failure", str(exc)
     except (OSError, RuntimeError) as exc:
         status, failure_class, reason = "harness_failure", "harness_failure", str(exc)
+    finally:
+        _stop_gateway(gateway_process)
     elapsed = time.monotonic() - started
     result = _result(
         root=root,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -11,8 +12,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from scripts.evals.control import classify_gateway_error, classify_provider_error
+from scripts.evals.report import write_report
 from scripts.evals.runner import prepare_layout, repository_root
-from scripts.evals.schema import load_catalog
+from scripts.evals.schema import RunResult, load_catalog
 from scripts.evals.verify import VerificationError, verify_task
 
 
@@ -138,14 +140,45 @@ def run_selftest(root: Path | None = None) -> list[SelfTestCase]:
     )
     cases.append(SelfTestCase("provider_error", *classify_provider_error(500)))
     cases.append(_timeout_case())
-    first, first_hash, _ = _verify_fixture(checkout, "task-1", 2, True)
-    second, second_hash, _ = _verify_fixture(checkout, "task-1", 2, True)
-    cases.append(
-        SelfTestCase(
-            "report_rerun",
-            "passed",
-            f"same_result_sha256={first == second and first_hash == second_hash}",
+    with tempfile.TemporaryDirectory(prefix="wing-eval-report-") as temporary:
+        report_root = Path(temporary)
+        sample = RunResult(
+            task_id="task-1",
+            repeat=1,
+            task_hash="sha256:task",
+            seed_hash="sha256:seed",
+            private_bundle_hash="sha256:bundle",
+            commit="commit",
+            model="probe/eval-smoke",
+            model_hash="sha256:model",
+            tools=("Read",),
+            tools_hash="sha256:tools",
+            prompt_hash="sha256:prompt",
+            status="passed",
+            failure_class=None,
+            reason=None,
+            usage={"prompt_tokens": 1},
+            artifacts={"verifier_result": "sha256:artifact"},
+            wall_clock_seconds=0.1,
         )
+        metadata = {
+            "suite": "wing-mvs",
+            "commit": "commit",
+            "model": "model",
+            "repeats": 1,
+        }
+        write_report(report_root, [sample], metadata)
+        first = tuple(
+            hashlib.sha256((report_root / name).read_bytes()).hexdigest()
+            for name in ("report.json", "report.md")
+        )
+        write_report(report_root, [sample], metadata)
+        second = tuple(
+            hashlib.sha256((report_root / name).read_bytes()).hexdigest()
+            for name in ("report.json", "report.md")
+        )
+    cases.append(
+        SelfTestCase("report_rerun", "passed", f"same_result_sha256={first == second}")
     )
     with tempfile.TemporaryDirectory(prefix="wing-eval-asset-") as temporary:
         task = load_catalog(checkout / "evals/catalog/wing-mvs.json")[0]

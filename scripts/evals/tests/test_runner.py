@@ -59,13 +59,16 @@ def test_runtime_config_uses_an_isolated_port(
     source_home = tmp_path / "source-home"
     source = source_home / "core" / "config.yaml"
     source.parent.mkdir(parents=True)
-    source.write_text("gateway:\n  port: 32523\nproviders: []\n")
+    source.write_text(
+        "gateway:\n  port: 32523\nproviders:\n  - api_key: secret-value\n"
+    )
     runtime = tmp_path / "runtime"
     monkeypatch.setenv("WING_HOME", str(source_home))
     _write_runtime_config(runtime)
     config = yaml.safe_load((runtime / "core/config.yaml").read_text())
     assert config["gateway"]["port"] != 32523
     assert 1024 < config["gateway"]["port"] < 65536
+    assert "api_key" not in config["providers"][0]
 
 
 def test_private_assets_and_result_are_outside_workspace(tmp_path: Path) -> None:

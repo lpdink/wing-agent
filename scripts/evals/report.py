@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from scripts.evals.schema import RunResult
-from scripts.evals.verify import atomic_write_json
+from scripts.evals.verify import atomic_write_bytes, atomic_write_json
 
 
 def write_json(path: Path, value: dict[str, Any]) -> str:
@@ -77,4 +77,4 @@ def write_report(
         root / "report.json",
         {"metadata": metadata, "summary": summarize(results), "samples": rows},
     )
-    (root / "report.md").write_text(render_markdown(results, metadata))
+    atomic_write_bytes(root / "report.md", render_markdown(results, metadata).encode())
