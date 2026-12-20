@@ -6,7 +6,7 @@ import asyncio
 import logging
 from collections.abc import Coroutine, Mapping
 from datetime import UTC, datetime
-from typing import Any, Literal, Unpack
+from typing import Any, Literal, Protocol, Unpack
 
 from wing.common.utils import is_utf8_encodable, is_valid_session_id
 from wing.memory.trace_cursor import TRACE_LAGGING_WARNING
@@ -32,6 +32,7 @@ from wing.memory.types import (
     MemoryKernel,
     MemoryNotFound,
     MemorySchemaError,
+    MemoryTraceDisabled,
     MemoryTraceReadOnly,
     MemoryUnavailable,
     MemoryWriteUnconfirmed,
@@ -43,7 +44,9 @@ from wing.memory.types import (
     PatchOptions,
     Receipt,
     TraceIndexResult,
+    TraceRepairResult,
     TraceSegment,
+    TraceSourceStatus,
     TraceState,
     WriteOptions,
     timestamp_us,
@@ -205,6 +208,18 @@ def _time_filter(field: str, value: str) -> int:
     return micros
 
 
+class TraceMaintenance(Protocol):
+    async def inspect_source(self, session_id: str) -> TraceSourceStatus: ...
+
+    async def inspect_sources(
+        self, after: str, limit: int
+    ) -> tuple[list[TraceSourceStatus], str | None]: ...
+
+    async def repair_source(
+        self, history_root: str | None, session_id: str, *, confirm: bool, dry_run: bool
+    ) -> TraceRepairResult: ...
+
+
 def _browse_request(options: BrowseOptions) -> Browse:
     _reject_unknown(options, BrowseOptions.__optional_keys__)
     for key, value in options.items():
@@ -253,6 +268,7 @@ class MemoryService:
         self._kernel_tasks: set[asyncio.Task[object]] = set()
         self._index_history = index_history
         self._trace_warnings = (TRACE_LAGGING_WARNING,) if index_history else ()
+        self._trace_maintenance: TraceMaintenance | None = None
 
     @property
     def trace_warnings(self) -> list[str]:
@@ -262,6 +278,44 @@ class MemoryService:
     @trace_warnings.setter
     def trace_warnings(self, warnings: list[str]) -> None:
         self._trace_warnings = tuple(warnings)
+
+    def set_trace_maintenance(self, maintenance: TraceMaintenance | None) -> None:
+        self._trace_maintenance = maintenance
+
+    async def trace_status(
+        self, *, session_id: str | None, after: str, limit: int
+    ) -> tuple[list[TraceSourceStatus], str | None]:
+        if not self._index_history or self._trace_maintenance is None:
+            raise MemoryTraceDisabled("Trace collection is disabled.")
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise InvalidMemory("limit must be an integer from 1 to 100.")
+        if session_id is not None:
+            if not is_valid_session_id(session_id):
+                raise InvalidMemory("Invalid session_id.")
+            return [await self._trace_maintenance.inspect_source(session_id)], None
+        if not isinstance(after, str) or "\x00" in after:
+            raise InvalidMemory("after must be UTF-8 text without NUL.")
+        return await self._trace_maintenance.inspect_sources(after, limit)
+
+    async def repair_trace(
+        self,
+        *,
+        history_root: str | None,
+        session_id: str,
+        confirm: bool,
+        dry_run: bool,
+    ) -> TraceRepairResult:
+        if not self._index_history or self._trace_maintenance is None:
+            raise MemoryTraceDisabled("Trace collection is disabled.")
+        if history_root is not None:
+            _validate("history_root", history_root)
+        if not is_valid_session_id(session_id):
+            raise InvalidMemory("Invalid session_id.")
+        if type(confirm) is not bool or type(dry_run) is not bool:
+            raise InvalidMemory("confirm and dry_run must be booleans.")
+        return await self._trace_maintenance.repair_source(
+            history_root, session_id, confirm=confirm, dry_run=dry_run
+        )
 
     async def _call_kernel[T](
         self,

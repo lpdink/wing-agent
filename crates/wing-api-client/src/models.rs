@@ -1383,6 +1383,52 @@ pub struct MemoryDeleteResponse {
     pub id: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraceSourceStatus {
+    pub history_root: String,
+    pub session_id: String,
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub cursor_offset: i64,
+    pub pending_offset: i64,
+    pub indexed_segments: i64,
+    pub projection_version: i64,
+    pub source_exists: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraceStatusResponse {
+    pub source: MemorySource,
+    pub items: Vec<TraceSourceStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryTraceRepairRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_root: Option<String>,
+    pub session_id: String,
+    pub confirm: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraceRepairResponse {
+    pub history_root: String,
+    pub session_id: String,
+    pub trace_rows: i64,
+    pub cursor_present: bool,
+    pub action: String,
+    pub requires_confirmation: bool,
+    pub executed: bool,
+    pub trace_rows_deleted: i64,
+    pub cursor_deleted: bool,
+    pub queued: bool,
+    pub source_exists: bool,
+}
+
 /// 服务端返回的错误详情（HTTP 4xx/5xx 时反序列化）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ErrorResponse {

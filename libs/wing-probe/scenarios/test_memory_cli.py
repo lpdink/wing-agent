@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shlex
 from pathlib import Path
 
@@ -29,6 +30,7 @@ async def _memory(
 ) -> tuple[int, str, str]:
     env = probe.env.env_vars()
     env.pop("WING_SESSION_ID", None)
+    env["LLVM_PROFILE_FILE"] = str(probe.workspace / "wing-cli-%p.profraw")
     cli = Path(os.environ["WING_BIN"]).resolve(strict=True)
     process = await asyncio.create_subprocess_exec(
         str(cli),
@@ -56,6 +58,57 @@ async def _memory(
     return process.returncode, stdout.decode(), stderr.decode()
 
 
+async def test_memory_cli_doctor_and_repair_require_explicit_confirmation(
+    probe: Probe,
+) -> None:
+    original = probe.env.config_path.read_text(encoding="utf-8")
+    probe.env.config_text = f"{original}\nmemory:\n  index_history: true\n"
+    await probe.restart_gateway()
+    config = probe.env.config_path.read_text(encoding="utf-8")
+    config = re.sub(r"(?m)^(  port: )\d+$", rf"\g<1>{probe.env.port}", config, count=1)
+    probe.env.config_path.write_text(config, encoding="utf-8")
+    probe.register(MODEL, Turn.of(text="CLI doctor response."))
+    token = "--cli-doctor-token"
+    session = await probe.session()
+    await session.chat(token)
+    http = probe.driver_required.http
+    async with asyncio.timeout(45):
+        while True:
+            page = await http.request(
+                "POST", "/api/memory/search", body={"text": token, "sources": ["trace"]}
+            )
+            if page["items"]:
+                break
+            await asyncio.sleep(0.2)
+    status = await http.request(
+        "GET", f"/api/memory/status?source=trace&session_id={session.session_id}"
+    )
+    root = status["items"][0]["history_root"]
+    code, stdout, stderr = await _memory(
+        probe, "doctor", "--source", "trace", "--session-id", session.session_id
+    )
+    assert code == 0, stderr
+    doctor = json.loads(stdout)
+    assert doctor["items"][0]["session_id"] == session.session_id
+
+    repair_args = (
+        "repair",
+        "trace",
+        "--session-id",
+        session.session_id,
+        "--history-root",
+        root,
+    )
+    code, stdout, stderr = await _memory(probe, *repair_args)
+    assert code != 0 and "confirmation required" in stderr
+    dry_run = json.loads(stdout)
+    assert dry_run["requires_confirmation"] and not dry_run["executed"]
+    code, stdout, stderr = await _memory(probe, *repair_args, "--confirm")
+    assert code == 0, stderr
+    confirmed = json.loads(stdout)
+    assert confirmed["executed"] and confirmed["queued"]
+
+
 async def test_memory_cli_cross_session_lifecycle_and_service_page_size(
     probe: Probe,
 ) -> None:
@@ -65,7 +118,8 @@ async def test_memory_cli_cross_session_lifecycle_and_service_page_size(
     create = shlex.join(
         [str(cli), "memory", "create", "--summary", summary, "--content", "-", "--json"]
     )
-    command = f"cd / && printf %s {shlex.quote(original)} | {create}"
+    profile = shlex.quote(str(probe.workspace / "wing-cli-%p.profraw"))
+    command = f"cd / && printf %s {shlex.quote(original)} | LLVM_PROFILE_FILE={profile} {create}"
     probe.register(
         MODEL,
         Turn.of(tool_calls=[ToolCall("Bash", {"command": command}, id="create-note")]),

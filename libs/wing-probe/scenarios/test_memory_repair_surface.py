@@ -45,6 +45,21 @@ async def _wait_for_trace(
         pytest.fail(f"trace {token!r} did not settle for {paused_session=}: {page}")
 
 
+async def _pause_live(probe: Probe, token: str) -> tuple[str, int]:
+    session = await probe.session()
+    await session.chat(token)
+    (hit,) = (await _wait_for_trace(probe, token))["items"]
+    history = probe.env.sessions_path / session.session_id / "history.jsonl"
+    original = history.read_bytes()
+    changed = original.replace(token.encode(), b"--rewritten-live-trace")
+    assert changed != original
+    replacement = history.with_suffix(".replacement")
+    replacement.write_bytes(changed)
+    replacement.replace(history)
+    await _wait_for_trace(probe, token, paused_session=session.session_id)
+    return session.session_id, hit["id"]
+
+
 async def _pause_archive(probe: Probe, token: str) -> tuple[str, int]:
     session = await probe.session()
     await session.chat(token)
@@ -139,6 +154,114 @@ async def test_paused_trace_warnings_cover_both_history_roots(probe: Probe) -> N
     (result,) = reader.watch.events("tool_call_result")
     assert result.data["tool_success"] is False
     assert result.data["tool_result"] == f"Memory not found. {store_warning}"
+
+
+@pytest.mark.probe_env(models=[READER_MODEL])
+async def test_trace_doctor_and_repair_are_confirmed_and_scoped(probe: Probe) -> None:
+    original = probe.env.config_path.read_text(encoding="utf-8")
+    probe.env.config_text = f"{original}\nmemory:\n  index_history: true\n"
+    await probe.restart_gateway()
+    http = probe.driver_required.http
+
+    explicit = await http.request(
+        "POST", MEMORY, body={"summary": "Keep this note", "content": "explicit-safe"}
+    )
+    live_session, live_id = await _pause_live(probe, "--live-doctor-token")
+    archived_session, archived_id = await _pause_archive(
+        probe, "--archived-doctor-token"
+    )
+
+    live_status = await http.request(
+        "GET", f"{MEMORY}/status?source=trace&session_id={live_session}"
+    )
+    archived_status = await http.request(
+        "GET", f"{MEMORY}/status?source=trace&session_id={archived_session}"
+    )
+    assert live_status["items"][0]["state"] == "paused", live_status
+    assert archived_status["items"][0]["state"] == "paused", archived_status
+    assert live_status["items"][0]["source_exists"]
+    assert archived_status["items"][0]["source_exists"]
+    assert live_id != archived_id
+
+    all_status = await http.request("GET", f"{MEMORY}/status?source=trace&limit=100")
+    assert {item["session_id"] for item in all_status["items"]} >= {
+        live_session,
+        archived_session,
+    }
+    root = live_status["items"][0]["history_root"]
+    rows_before = live_status["items"][0]["indexed_segments"]
+    dry_run = await http.request(
+        "POST",
+        f"{MEMORY}/trace/repair",
+        body={"history_root": root, "session_id": live_session},
+    )
+    assert dry_run["requires_confirmation"] and not dry_run["executed"]
+    unchanged = await http.request(
+        "GET", f"{MEMORY}/status?source=trace&session_id={live_session}"
+    )
+    assert unchanged["items"][0]["indexed_segments"] == rows_before
+
+    with pytest.raises(DriverHttpError) as wrong_root:
+        await http.request(
+            "POST",
+            f"{MEMORY}/trace/repair",
+            body={
+                "history_root": str(probe.env.sessions_path / "wrong-root"),
+                "session_id": live_session,
+                "confirm": True,
+                "dry_run": False,
+            },
+        )
+    assert wrong_root.value.status == 400
+    assert wrong_root.value.call.response["error"] == "memory_trace_root_mismatch"
+
+    confirmed = await http.request(
+        "POST",
+        f"{MEMORY}/trace/repair",
+        body={
+            "history_root": root,
+            "session_id": live_session,
+            "confirm": True,
+            "dry_run": False,
+        },
+    )
+    assert confirmed["executed"] and confirmed["queued"]
+    assert confirmed["trace_rows_deleted"] == rows_before
+    assert confirmed["cursor_deleted"]
+    try:
+        duplicate = await http.request(
+            "POST",
+            f"{MEMORY}/trace/repair",
+            body={
+                "history_root": root,
+                "session_id": live_session,
+                "confirm": True,
+                "dry_run": False,
+            },
+        )
+    except DriverHttpError as error:
+        assert error.status == 503
+        assert error.call.response["error"] == "memory_trace_repair_busy"
+    else:
+        assert duplicate["executed"] and duplicate["queued"]
+    await _wait_for_trace(probe, "--rewritten-live-trace")
+    repaired = await http.request(
+        "GET", f"{MEMORY}/status?source=trace&session_id={live_session}"
+    )
+    assert repaired["items"][0]["state"] == "healthy", repaired
+    assert repaired["items"][0]["source_exists"]
+    assert await http.request("GET", f"{MEMORY}/{explicit['id']}") == {
+        **explicit,
+        "summary": "Keep this note",
+        "content": "explicit-safe",
+    }
+
+    with pytest.raises(DriverHttpError) as missing:
+        await http.request(
+            "GET", f"{MEMORY}/status?source=trace&session_id=20260101-000000-ffffffff"
+        )
+    assert missing.value.status == 404
+    assert missing.value.call.response["error"] == "memory_trace_source_not_found"
 
 
 async def test_memory_tools_declare_their_argument_constraints(probe: Probe) -> None:

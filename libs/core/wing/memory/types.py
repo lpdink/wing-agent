@@ -86,6 +86,26 @@ class MemorySchemaError(MemoryUnavailable):
     """The on-disk schema is incompatible with the memory store."""
 
 
+class MemoryTraceDisabled(MemoryUnavailable):
+    """Trace maintenance is unavailable because history indexing is disabled."""
+
+
+class MemoryTraceStateUnavailable(MemoryUnavailable):
+    """Trace maintenance cannot read the source state safely."""
+
+
+class MemoryTraceRootMismatch(MemoryUnavailable):
+    """A repair named a history root other than the configured source root."""
+
+
+class MemoryTraceSourceNotFound(MemoryUnavailable):
+    """The requested history source is not known to the configured store."""
+
+
+class MemoryTraceRepairInProgress(MemoryUnavailable):
+    """A second repair cannot overlap the first repair or its reindex queue."""
+
+
 class Origin(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
     session_id: str
@@ -171,6 +191,39 @@ class TraceIndexResult:
 class TraceState:
     has_trace: bool
     has_paused_sources: bool
+
+
+@dataclass(frozen=True, kw_only=True)
+class TraceSourceStatus:
+    history_root: str
+    session_id: str
+    state: Literal["healthy", "lagging", "paused", "retrying", "missing", "oversized"]
+    reason: str | None
+    cursor_offset: int
+    pending_offset: int
+    indexed_segments: int
+    projection_version: int
+    source_exists: bool
+
+
+@dataclass(frozen=True, kw_only=True)
+class TraceRepairPlan:
+    history_root: str
+    session_id: str
+    trace_rows: int
+    cursor_present: bool
+    action: Literal["reset_and_reindex"]
+    requires_confirmation: bool
+
+
+@dataclass(frozen=True, kw_only=True)
+class TraceRepairResult:
+    plan: TraceRepairPlan
+    executed: bool
+    trace_rows_deleted: int
+    cursor_deleted: bool
+    queued: bool
+    source_exists: bool
 
 
 @dataclass(frozen=True, kw_only=True)

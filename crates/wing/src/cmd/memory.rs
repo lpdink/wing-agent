@@ -7,7 +7,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Subcommand};
 use wing_api_client::models::{
     MemoryCreateRequest, MemoryDetail, MemoryListRequest, MemoryOrigin, MemoryPage, MemoryReceipt,
-    MemorySearchRequest, MemorySource, MemoryUpdateRequest,
+    MemorySearchRequest, MemorySource, MemoryTraceRepairRequest, MemoryUpdateRequest,
+    TraceRepairResponse, TraceStatusResponse,
 };
 use wing_api_client::{ApiClientError, GatewayClient};
 
@@ -52,10 +53,46 @@ pub enum MemoryCommand {
         #[arg(long)]
         content: Option<String>,
     },
+    /// Inspect structured trace projection status.
+    Doctor {
+        /// Memory source. The first phase supports trace.
+        #[arg(long, default_value = "trace", value_parser = parse_source)]
+        source: MemorySource,
+        /// Inspect one history session instead of a page of sources.
+        #[arg(long)]
+        session_id: Option<String>,
+        /// Resume a paginated source listing after this session ID.
+        #[arg(long)]
+        after: Option<String>,
+        /// Maximum number of source statuses to return.
+        #[arg(long)]
+        limit: Option<i64>,
+    },
+    /// Preview or confirm a trace projection repair.
+    Repair {
+        #[command(subcommand)]
+        command: MemoryRepairCommand,
+    },
     /// Delete one note by ID.
     Delete {
         #[arg(allow_negative_numbers = true)]
         id: i64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MemoryRepairCommand {
+    /// Reset and reindex one trace history source.
+    Trace {
+        /// History session to repair.
+        #[arg(long)]
+        session_id: String,
+        /// Exact configured history root. Omit to use the gateway's current root.
+        #[arg(long)]
+        history_root: Option<String>,
+        /// Execute the reset. Without this flag the command only prints a plan.
+        #[arg(long)]
+        confirm: bool,
     },
 }
 
@@ -133,6 +170,25 @@ pub async fn run(command: MemoryCommand, json: bool) -> ExitCode {
             .await,
         ),
         MemoryCommand::Get { id } => ("memory get", get(id, json).await),
+        MemoryCommand::Doctor {
+            source,
+            session_id,
+            after,
+            limit,
+        } => (
+            "memory doctor",
+            doctor(source, session_id, after, limit, json).await,
+        ),
+        MemoryCommand::Repair { command } => match command {
+            MemoryRepairCommand::Trace {
+                session_id,
+                history_root,
+                confirm,
+            } => (
+                "memory repair trace",
+                repair_trace(session_id, history_root, confirm, json).await,
+            ),
+        },
         MemoryCommand::Update {
             id,
             summary,
@@ -183,6 +239,112 @@ async fn get(id: i64, json: bool) -> Result<()> {
     let detail = client()?.memory_get(id).await?;
     print_detail(detail, json);
     Ok(())
+}
+
+async fn doctor(
+    source: MemorySource,
+    session_id: Option<String>,
+    after: Option<String>,
+    limit: Option<i64>,
+    json: bool,
+) -> Result<()> {
+    if source != MemorySource::Trace {
+        bail!("memory doctor only supports --source trace")
+    }
+    let gateway = client()?;
+    doctor_with_client(gateway, session_id, after, limit, json).await
+}
+
+async fn doctor_with_client(
+    gateway: GatewayClient,
+    session_id: Option<String>,
+    after: Option<String>,
+    limit: Option<i64>,
+    json: bool,
+) -> Result<()> {
+    let status = gateway
+        .memory_trace_status(session_id.as_deref(), after.as_deref(), limit)
+        .await?;
+    print_trace_status(status, json);
+    Ok(())
+}
+
+async fn repair_trace(
+    session_id: String,
+    history_root: Option<String>,
+    confirm: bool,
+    json: bool,
+) -> Result<()> {
+    let gateway = client()?;
+    repair_trace_with_client(gateway, session_id, history_root, confirm, json).await
+}
+
+async fn repair_trace_with_client(
+    gateway: GatewayClient,
+    session_id: String,
+    history_root: Option<String>,
+    confirm: bool,
+    json: bool,
+) -> Result<()> {
+    let response = gateway
+        .memory_trace_repair(&MemoryTraceRepairRequest {
+            history_root,
+            session_id: session_id.clone(),
+            confirm,
+            dry_run: !confirm,
+        })
+        .await
+        .map_err(|error| repair_error(error, &session_id))?;
+    let needs_confirmation = !response.executed;
+    print_trace_repair(response, json);
+    if needs_confirmation {
+        bail!("confirmation required: rerun with --confirm")
+    }
+    Ok(())
+}
+
+fn print_trace_status(status: TraceStatusResponse, json: bool) {
+    if json {
+        common::print_json_compact(&status);
+        return;
+    }
+    println!("Trace source status: {} source(s)", status.items.len());
+    for item in status.items {
+        let reason = item
+            .reason
+            .map(|value| format!(" · {}", common::single_line(&value)))
+            .unwrap_or_default();
+        println!(
+            "{} {} · rows={} · cursor={} · source_exists={}{}",
+            item.session_id,
+            item.state,
+            item.indexed_segments,
+            item.cursor_offset,
+            item.source_exists,
+            reason
+        );
+    }
+    if let Some(next) = status.next_session_id {
+        println!("next_session_id={next}");
+    }
+}
+
+fn print_trace_repair(response: TraceRepairResponse, json: bool) {
+    if json {
+        common::print_json_compact(&response);
+        return;
+    }
+    if response.executed {
+        println!(
+            "Trace repair reset {} row(s), cursor_deleted={}, queued={}",
+            response.trace_rows_deleted, response.cursor_deleted, response.queued
+        );
+    } else {
+        println!(
+            "Dry run: reset {} row(s), cursor_present={}, rerun with --confirm",
+            response.trace_rows, response.cursor_present
+        );
+    }
 }
 
 async fn update(
@@ -286,6 +448,15 @@ fn origin_from_env() -> Result<Option<MemoryOrigin>> {
     }))
 }
 
+fn repair_error(error: ApiClientError, session_id: &str) -> anyhow::Error {
+    if error.memory_write_may_have_committed() || error.is_gateway_timeout() {
+        return anyhow!(
+            "{error}\nTo verify, run wing memory doctor --source trace --session-id {session_id}."
+        );
+    }
+    error.into()
+}
+
 fn write_error(error: ApiClientError, id: Option<i64>) -> anyhow::Error {
     if !error.memory_write_may_have_committed() {
         return error.into();
@@ -384,4 +555,123 @@ fn format_metadata(receipt: &MemoryReceipt) -> String {
         }
     }
     header
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn maintenance_client() -> (GatewayClient, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                let size = stream.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..size]);
+                let (status, body) = if request.contains("/api/memory/status") {
+                    (
+                        200,
+                        r#"{"source":"trace","items":[],"next_session_id":null}"#,
+                    )
+                } else if request.contains("\"confirm\":true") {
+                    (
+                        200,
+                        r#"{"history_root":"/history","session_id":"s1","trace_rows":1,"cursor_present":true,"action":"reset_and_reindex","requires_confirmation":false,"executed":true,"trace_rows_deleted":1,"cursor_deleted":true,"queued":true,"source_exists":true}"#,
+                    )
+                } else {
+                    (
+                        200,
+                        r#"{"history_root":"/history","session_id":"s1","trace_rows":1,"cursor_present":true,"action":"reset_and_reindex","requires_confirmation":true,"executed":false,"trace_rows_deleted":0,"cursor_deleted":false,"queued":false,"source_exists":true}"#,
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (GatewayClient::new(url, None).unwrap(), task)
+    }
+
+    #[tokio::test]
+    async fn maintenance_network_wrappers_cover_status_and_confirm_paths() {
+        let (gateway, task) = maintenance_client().await;
+        doctor_with_client(gateway.clone(), None, None, None, true)
+            .await
+            .unwrap();
+        let dry_run = repair_trace_with_client(
+            gateway.clone(),
+            "s1".into(),
+            Some("/history".into()),
+            false,
+            true,
+        )
+        .await;
+        assert!(dry_run.is_err());
+        repair_trace_with_client(gateway, "s1".into(), None, true, true)
+            .await
+            .unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn doctor_rejects_an_unsupported_source_before_network_access() {
+        let error = doctor(MemorySource::Explicit, None, None, None, true)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("only supports --source trace"));
+    }
+
+    #[test]
+    fn repair_error_points_to_doctor_after_an_ambiguous_failure() {
+        let error = ApiClientError::Api {
+            status: 504,
+            detail: "timed out".into(),
+            body: None,
+        };
+        let message = repair_error(error, "s1").to_string();
+        assert!(message.contains("wing memory doctor --source trace --session-id s1"));
+    }
+
+    #[test]
+    fn trace_outputs_cover_human_and_json_paths() {
+        let status = TraceStatusResponse {
+            source: MemorySource::Trace,
+            items: vec![wing_api_client::models::TraceSourceStatus {
+                history_root: "/history".into(),
+                session_id: "s1".into(),
+                state: "paused".into(),
+                reason: Some("changed".into()),
+                cursor_offset: 12,
+                pending_offset: 0,
+                indexed_segments: 2,
+                projection_version: 1,
+                source_exists: true,
+            }],
+            next_session_id: Some("s1".into()),
+        };
+        print_trace_status(status.clone(), false);
+        print_trace_status(status, true);
+        let response = TraceRepairResponse {
+            history_root: "/history".into(),
+            session_id: "s1".into(),
+            trace_rows: 2,
+            cursor_present: true,
+            action: "reset_and_reindex".into(),
+            requires_confirmation: true,
+            executed: false,
+            trace_rows_deleted: 0,
+            cursor_deleted: false,
+            queued: false,
+            source_exists: true,
+        };
+        print_trace_repair(response.clone(), false);
+        print_trace_repair(response, true);
+        assert_eq!(parse_source("trace"), Ok(MemorySource::Trace));
+        assert!(parse_source("explicit").is_ok());
+    }
 }

@@ -8,7 +8,7 @@ Wing 记忆在会话和工作目录之间共享。先列出或搜索摘要，再
 | `dream`（L2） | 会话空闲时由模型整理的笔记 | 列表、搜索、详情 | 支持，保留原始来源 |
 | `trace`（L3） | 从完整文件会话历史生成的轨迹 | 列表、搜索、详情 | 只读，返回 `memory_trace_read_only` |
 
-同一数据库里的 ID 在编辑、重启和重建全文索引后保持不变。删除已提交的记录后，该 ID 不会复用。换库、恢复旧备份或重新采集已清理的轨迹后，请重新查询 ID。删除笔记只移除该条及其索引。原会话、归档、其他记忆和备份仍保留，新一轮 Dream 也可能独立整理出类似结论。
+同一数据库里的 ID 在编辑、重启和重建全文索引后保持不变。定向重建 trace 投影会重新分配派生行 ID，核对时使用历史根、会话、消息 UUID、segment 和正文集合。删除已提交的记录后，该 ID 不会复用。换库、恢复旧备份或重新采集已清理的轨迹后，请重新查询 ID。删除笔记只移除该条及其索引。原会话、归档、其他记忆和备份仍保留，新一轮 Dream 也可能独立整理出类似结论。
 
 ## 命令行
 
@@ -20,9 +20,14 @@ wing memory search --source trace -- '--session-id'
 wing memory get 1842 --json
 wing memory update 1842 --content - < correction.md
 wing memory delete 418
+wing memory doctor --source trace --session-id 20260102-030405-a1b2c3d4
+wing memory repair trace --session-id 20260102-030405-a1b2c3d4 --json
+wing memory repair trace --session-id 20260102-030405-a1b2c3d4 --confirm --json
 ```
 
-把示例 ID 换成查询结果中的 ID。六个命令都支持 `--json`。`create` 和 `update` 都接受 `--content -` 从标准输入读取 UTF-8 正文。`update` 至少给出 `--summary` 或 `--content`，指定字段整体替换，省略字段保留。实际改动后才记录 `updated_at` 并显示编辑标记。出现结果未确认、超时或断连时，创建后先搜索关键词，更新或删除后先按 ID 核对，再决定是否重试。
+把示例 ID 换成查询结果中的 ID。八个命令都支持 `--json`。`create` 和 `update` 都接受 `--content -` 从标准输入读取 UTF-8 正文。`update` 至少给出 `--summary` 或 `--content`，指定字段整体替换，省略字段保留。实际改动后才记录 `updated_at` 并显示编辑标记。出现结果未确认、超时或断连时，创建后先搜索关键词，更新或删除后先按 ID 核对，再决定是否重试。
+
+`memory doctor` 只读 trace 来源的结构化快照，包含历史根、会话、状态、暂停原因、游标、派生行数、投影版本和来源文件状态。省略 `--session-id` 时返回分页来源列表，可用 `--after` 和 `--limit` 继续查询。`memory repair trace` 默认打印 dry-run 计划并以非零退出码要求确认。确认执行需要 `--confirm`，也可以传入从 doctor 结果复制的 `--history-root`。确认后命令只清理目标 trace 行、FTS 词项和 cursor，并把存在的历史来源排回后台索引队列。
 
 ## 内置工具
 
@@ -67,10 +72,13 @@ CLI 使用以下路由，内置工具调用同一套记忆服务。发送 JSON �
 | `GET /api/memory/1842` | 无 | `200` 一条详情 |
 | `PATCH /api/memory/1842` | `{"content":"先读取 history.jsonl。"}` | `200` 回执 |
 | `DELETE /api/memory/418` | 无 | `200 {"id":418}` |
+| `GET /api/memory/status?source=trace&session_id=...` | 无 | `200 {"source":"trace","items":[...]}` |
+| `POST /api/memory/trace/repair` | `{"session_id":"...","history_root":"..."}` | `200` dry-run 计划 |
+| `POST /api/memory/trace/repair` | `{"session_id":"...","history_root":"...","confirm":true,"dry_run":false}` | `200` reset 与排队结果 |
 
 回执含整数 `id`、`source`，并按已知情况附 `ts`、`updated_at`、`session_id`、`workspace`、`model_name` 和 `message_uuid`。摘要页在 `items` 中返回带 `summary` 的记录，还可附 `next_offset` 和 `warnings`。详情在回执基础上返回 `content`、有值时的 `summary`，轨迹还返回从 1 开始的 `segment`。轨迹状态警告可能随详情或空页返回。摘要最多 240 个 Unicode 码点，正文最多 8192，搜索 `text` 最多 512。文本必须可编码为 UTF-8、非空白且无 NUL，正文保留原换行和缩进。
 
-错误响应包含 `error` 和 `detail`。业务参数错误为 `400`，传输结构错误为 `422`，不存在或不可见的记录为 `404`，编辑或删除轨迹为 `409 memory_trace_read_only`。`503 memory_busy` 表示本次写入未提交，稍后可重试。`503 memory_write_unconfirmed` 或写请求超时 `504` 表示应先查询确认结果。其他存储故障也可返回 `503`，旧库返回 `503 memory_schema_error`。
+错误响应包含 `error` 和 `detail`。业务参数错误为 `400`，传输结构错误为 `422`，不存在或不可见的记录为 `404`，编辑或删除轨迹为 `409 memory_trace_read_only`。`503 memory_busy` 表示本次写入未提交，稍后可重试。`503 memory_write_unconfirmed` 或写请求超时 `504` 表示应先查询确认结果。其他存储故障也可返回 `503`，旧库返回 `503 memory_schema_error`。维护接口还会返回 `409 memory_trace_disabled`、`400 memory_trace_root_mismatch`、`404 memory_trace_source_not_found`、`503 memory_trace_repair_busy` 和 `503 memory_trace_state_unavailable`。reset 超时会返回 `503 memory_write_unconfirmed`，提示先用 doctor 复核来源状态。这些结果表示请求没有报告为已完成。
 
 人直接走 HTTP 时可省略 `origin`。要声明来源可传 `"origin":{"session_id":"s17","model_name":"model-a","workspace":"/work/project"}`，会话 ID 与模型调用名必填，目录未知时省略。Agent 调用内置工具或通过 Bash 运行 `wing memory create` 时，来源取当前工具批次的会话、实际调用模型及已知的会话目录。随后切换会话设置或在 Bash 执行 `cd` 均不改变该批次的来源。Gateway 采用通用访问规则。开启鉴权时，`tool_runtime` 角色无权访问记忆路由。未开启鉴权时，能访问网关的客户端都可以读取同库记忆并维护笔记。
 
@@ -93,7 +101,9 @@ memory:
 
 `WING_SESSIONS_PATH` 指定历史根，默认 `$WING_HOME/core/sessions`。换历史根不会撤回同一库已保存的内容。该库可跨目录查询，工作目录过滤用于检索。同一可信使用者可以共享一套数据目录，需要隔离时用独立的 `WING_HOME` 和历史根。轨迹可能含私有路径、凭据和过期信息，采集没有通用脱敏。
 
-## 旧库与离线重建
+## 旧库与低层离线逃生方案
+
+日常的单来源维护使用 `memory doctor`、dry-run 和 `memory repair trace --confirm`。下面的 SQLite 操作保留给维护在线入口不可用的兼容性场景，执行前需要备份并核对来源坐标。
 
 **记忆库路径为 `$WING_HOME/core/memory/memory.db`，默认 `~/.wing/core/memory/memory.db`。** 若出现 `memory_schema_error`，停止使用该目录的 Gateway，完整备份 `core/memory`（包括存在的 `memory.db-wal`、`memory.db-shm` 和 `memory.db-journal`），将旧库及其旁文件移到该目录之外，再启动新版 Gateway 初始化。旧库不会自动迁移。根据需要从备份的旧 `memory_documents` 表只读导出 `explicit` 和 `dream` 的 `summary`、`content`，并将所需内容手动新建为笔记。开启采集可从仍可读的会话历史重建轨迹，新建或重采记录会分配新 ID。
 

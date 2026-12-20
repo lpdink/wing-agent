@@ -31,6 +31,15 @@ class TraceCursor:
     pending_prefix: bytes | None = None
 
 
+@dataclass(frozen=True)
+class TraceSourceSnapshot:
+    root: str
+    session_id: str
+    cursor: TraceCursor | None
+    trace_rows: int
+    projection_version: int
+
+
 class TraceCursors(Protocol):
     """A history-root cursor store. Initialize it before reading or changing cursors."""
 
@@ -40,8 +49,14 @@ class TraceCursors(Protocol):
 
     async def session_ids(self, after: str, limit: int) -> list[str]: ...
 
+    async def inspect(self, session_id: str) -> TraceSourceSnapshot: ...
+
+    async def inspect_many(
+        self, session_ids: list[str]
+    ) -> list[TraceSourceSnapshot]: ...
+
     async def save(self, session_id: str, cursor: TraceCursor) -> None: ...
 
-    async def reset(self, session_id: str) -> None:
+    async def reset(self, session_id: str) -> tuple[int, bool]:
         """Clear one source and its checkpoint atomically after draining its collector."""
         ...

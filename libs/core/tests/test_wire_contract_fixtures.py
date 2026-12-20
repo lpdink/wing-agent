@@ -127,6 +127,7 @@ from wing.gateway.protocol.memory import (
     MemoryCreateRequest,
     MemoryListRequest,
     MemorySearchRequest,
+    MemoryTraceRepairRequest,
     MemoryUpdateRequest,
 )
 from wing.gateway.protocol.session import AsideResponse, AsideUsage
@@ -146,6 +147,9 @@ from wing.memory.types import (
     MemoryWriteUnconfirmed,
     Page,
     Receipt,
+    TraceRepairPlan,
+    TraceRepairResult,
+    TraceSourceStatus,
     TraceState,
 )
 from wing.schema import (
@@ -1230,6 +1234,18 @@ def memory_payloads() -> dict[str, object]:
         ),
         "update_summary": MemoryUpdateRequest(summary=summary),
         "update_content": MemoryUpdateRequest(content=content),
+        "repair_dry_run": MemoryTraceRepairRequest(
+            history_root="/tmp/fixture/history",
+            session_id=_OTHER_SESSION,
+            confirm=False,
+            dry_run=True,
+        ),
+        "repair_confirm": MemoryTraceRepairRequest(
+            history_root="/tmp/fixture/history",
+            session_id=_OTHER_SESSION,
+            confirm=True,
+            dry_run=False,
+        ),
     }
     explicit_hit = Hit(**created.model_dump(), summary=summary)
     dream_hit = Hit(**dream.model_dump(), summary="Check the gzip archive")
@@ -1244,6 +1260,8 @@ def memory_payloads() -> dict[str, object]:
         get=AsyncMock(),
         update=AsyncMock(),
         delete=AsyncMock(),
+        trace_status=AsyncMock(),
+        repair_trace=AsyncMock(),
     )
     runtime = SimpleNamespace(memory=memory)
     app = FastAPI()
@@ -1304,6 +1322,63 @@ def memory_payloads() -> dict[str, object]:
     payloads["updated_dream"] = capture("PATCH", f"/{dream.id}", 200, "update_content")
     memory.delete.return_value = created.id
     payloads["deleted"] = capture("DELETE", f"/{created.id}", 200)
+    memory.trace_status.return_value = (
+        [
+            TraceSourceStatus(
+                history_root="/tmp/fixture/history",
+                session_id=_OTHER_SESSION,
+                state="paused",
+                reason="history prefix changed after the cursor was confirmed",
+                cursor_offset=4096,
+                pending_offset=0,
+                indexed_segments=7,
+                projection_version=1,
+                source_exists=True,
+            )
+        ],
+        None,
+    )
+    payloads["trace_status"] = capture(
+        "GET", "/status?source=trace&session_id=" + _OTHER_SESSION, 200
+    )
+    plan = TraceRepairPlan(
+        history_root="/tmp/fixture/history",
+        session_id=_OTHER_SESSION,
+        trace_rows=7,
+        cursor_present=True,
+        action="reset_and_reindex",
+        requires_confirmation=True,
+    )
+    memory.repair_trace.return_value = TraceRepairResult(
+        plan=plan,
+        executed=False,
+        trace_rows_deleted=0,
+        cursor_deleted=False,
+        queued=False,
+        source_exists=True,
+    )
+    payloads["trace_repair_dry_run"] = capture(
+        "POST", "/trace/repair", 200, "repair_dry_run"
+    )
+    confirmed_plan = TraceRepairPlan(
+        history_root=plan.history_root,
+        session_id=plan.session_id,
+        trace_rows=plan.trace_rows,
+        cursor_present=plan.cursor_present,
+        action=plan.action,
+        requires_confirmation=False,
+    )
+    memory.repair_trace.return_value = TraceRepairResult(
+        plan=confirmed_plan,
+        executed=True,
+        trace_rows_deleted=7,
+        cursor_deleted=True,
+        queued=True,
+        source_exists=True,
+    )
+    payloads["trace_repair_confirmed"] = capture(
+        "POST", "/trace/repair", 200, "repair_confirm"
+    )
 
     kernel = Mock(spec=MemoryKernel)
     runtime.memory = MemoryService(kernel)

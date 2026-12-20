@@ -7,6 +7,7 @@ from collections.abc import Generator
 from contextlib import ExitStack
 from dataclasses import astuple, dataclass, replace
 from itertools import islice
+from pathlib import Path
 
 from wing.common.logger import log
 from wing.memory.service import MemoryService
@@ -15,9 +16,22 @@ from wing.memory.trace_cursor import (
     TraceCounts,
     TraceCursor,
     TraceCursors,
+    TraceSourceSnapshot,
 )
 from wing.memory.trace_projection import TraceProjection
-from wing.memory.types import MemoryConflict, MemoryUnavailable, TraceSegment
+from wing.memory.types import (
+    MemoryConflict,
+    MemoryTraceRepairInProgress,
+    MemoryTraceRootMismatch,
+    MemoryTraceSourceNotFound,
+    MemoryTraceStateUnavailable,
+    MemoryUnavailable,
+    MemoryWriteUnconfirmed,
+    TraceRepairPlan,
+    TraceRepairResult,
+    TraceSegment,
+    TraceSourceStatus,
+)
 from wing.store.base import UNREADABLE_HISTORY_ERRORS
 from wing.store.file import FileSessionStore
 from wing.store.history import (
@@ -34,6 +48,7 @@ _READ_BYTES = 512 * 1024
 _READ_LINES = 32
 _SAVE_LIMIT = 32
 _SAVE_BYTES = 256 * 1024
+_REPAIR_TIMEOUT = 30
 _coverage = registry.gauge(
     "wing_memory_trace_attribution_ratio",
     "Fraction of trace actions with recorded attribution",
@@ -150,12 +165,17 @@ class TraceIndexer:
         self._root = ""
         self._scans: dict[bool, _Scan] = {}
         self._covered: dict[bool, str | None] = {}
+        self._source_ids: set[str] = set()
+        self._source_ids_by_root: dict[bool, set[str]] = {False: set(), True: set()}
+        self._source_versions: dict[bool, str | None] = {}
         self._scan_faults: set[bool] = set()
         self._pending_scan = {False, True}
         self._cursor_after = ""
         self._waiting: dict[str, None] = {}
         self._task: asyncio.Task[None] | None = None
         self._closing: asyncio.Task[None] | None = None
+        self._repair_barrier = asyncio.Lock()
+        self._repair_pending: set[str] = set()
         self._active: dict[str, _Work] = {}
         self._retrying: dict[str, str] = {}
         self._missing: set[str] = set()
@@ -170,13 +190,245 @@ class TraceIndexer:
 
     def tick(self) -> None:
         """Start one bounded step when the previous step has settled."""
-        if self._closing is None and (self._task is None or self._task.done()):
+        if (
+            self._closing is None
+            and not self._repair_barrier.locked()
+            and (self._task is None or self._task.done())
+        ):
             self._task = asyncio.create_task(self._step(), name="memory-trace")
 
     async def close(self) -> None:
         if self._closing is None:
             self._closing = asyncio.create_task(self._shutdown())
         await asyncio.shield(self._closing)
+
+    async def _ensure_ready(self) -> None:
+        if self._ready:
+            return
+        self._root, self._paused, self._counts = await self._cursors.initialize()
+        self._ready = True
+        self._publish()
+
+    async def _history_exists(self, session_id: str) -> bool:
+        try:
+            reader = await asyncio.to_thread(
+                self._store.open_history_reader, session_id
+            )
+        except OSError:
+            raise MemoryUnavailable(
+                "Trace history source state is unavailable."
+            ) from None
+        if reader is None:
+            return False
+        try:
+            await asyncio.to_thread(reader.close)
+        except OSError:
+            raise MemoryUnavailable(
+                "Trace history source state is unavailable."
+            ) from None
+        return True
+
+    def _status(
+        self, snapshot: TraceSourceSnapshot, source_exists: bool
+    ) -> TraceSourceStatus:
+        cursor = snapshot.cursor
+        if self._fault is not None or self._scan_faults:
+            raise MemoryTraceStateUnavailable(
+                "Trace source state is unavailable while history scanning is failing."
+            )
+        if (
+            snapshot.session_id in self._missing
+            or not source_exists
+            and cursor is not None
+        ):
+            state = "missing"
+            reason = "history source is missing"
+        elif snapshot.session_id in self._retrying:
+            state = "retrying"
+            reason = self._retrying[snapshot.session_id]
+        elif snapshot.session_id in self._oversized:
+            state = "oversized"
+            reason = "history record exceeds the trace reader limit"
+        elif snapshot.session_id in self._repair_pending:
+            state = "lagging"
+            reason = "repair queued for reindex"
+        elif (
+            snapshot.session_id in self._paused or cursor is not None and cursor.paused
+        ):
+            state = "paused"
+            reason = "history prefix changed after the cursor was confirmed"
+        elif (
+            cursor is None
+            or snapshot.session_id in self._active
+            or snapshot.session_id in self._waiting
+            or snapshot.session_id in self._recheck
+            or not cursor.settled
+        ):
+            state = "lagging"
+            reason = "trace source has not reached a settled cursor"
+        else:
+            state = "healthy"
+            reason = None
+        return TraceSourceStatus(
+            history_root=snapshot.root,
+            session_id=snapshot.session_id,
+            state=state,
+            reason=reason,
+            cursor_offset=cursor.offset if cursor is not None else 0,
+            pending_offset=cursor.pending_offset if cursor is not None else 0,
+            indexed_segments=snapshot.trace_rows,
+            projection_version=snapshot.projection_version,
+            source_exists=source_exists,
+        )
+
+    async def inspect_source(self, session_id: str) -> TraceSourceStatus:
+        await self._ensure_ready()
+        snapshot = await self._cursors.inspect(session_id)
+        source_exists = await self._history_exists(session_id)
+        known = (
+            source_exists
+            or snapshot.cursor is not None
+            or snapshot.trace_rows > 0
+            or session_id in self._missing
+            or session_id in self._repair_pending
+        )
+        if not known:
+            raise MemoryTraceSourceNotFound("Trace history source was not found.")
+        return self._status(snapshot, source_exists)
+
+    async def _history_ids(self) -> list[str]:
+        def collect(archived: bool) -> set[str]:
+            ids: set[str] = set()
+            scan = self._store.iter_history_session_ids(archived=archived)
+            try:
+                ids.update(session_id for session_id in scan if session_id is not None)
+            finally:
+                scan.close()
+            return ids
+
+        try:
+            for archived in (False, True):
+                version = await asyncio.to_thread(
+                    self._store.history_directory_version, archived=archived
+                )
+                if self._source_versions.get(archived) != version:
+                    self._source_ids_by_root[archived] = await asyncio.to_thread(
+                        collect, archived
+                    )
+                    self._source_ids = set().union(*self._source_ids_by_root.values())
+                    self._source_versions[archived] = version
+            return sorted(self._source_ids)
+        except OSError:
+            raise MemoryUnavailable(
+                "Trace history source state is unavailable."
+            ) from None
+
+    async def inspect_sources(
+        self, after: str, limit: int
+    ) -> tuple[list[TraceSourceStatus], str | None]:
+        await self._ensure_ready()
+        ids = set(await self._cursors.session_ids(after, limit + 1))
+        ids.update(await self._history_ids())
+        selected = sorted(session_id for session_id in ids if session_id > after)[
+            : limit + 1
+        ]
+        statuses = []
+        snapshots = await self._cursors.inspect_many(selected[:limit])
+        for snapshot in snapshots:
+            source_exists = await self._history_exists(snapshot.session_id)
+            known = (
+                source_exists
+                or snapshot.cursor is not None
+                or snapshot.trace_rows > 0
+                or snapshot.session_id in self._missing
+                or snapshot.session_id in self._repair_pending
+            )
+            if known:
+                statuses.append(self._status(snapshot, source_exists))
+        next_session_id = selected[limit - 1] if len(selected) > limit else None
+        return statuses, next_session_id
+
+    async def repair_source(
+        self, history_root: str | None, session_id: str, *, confirm: bool, dry_run: bool
+    ) -> TraceRepairResult:
+        await self._ensure_ready()
+        if history_root is not None:
+            try:
+                normalized_root = str(Path(history_root).expanduser().resolve())
+            except (OSError, RuntimeError):
+                raise MemoryTraceRootMismatch(
+                    "history_root cannot be normalized."
+                ) from None
+            if normalized_root != self._root:
+                raise MemoryTraceRootMismatch(
+                    "history_root does not match the configured history root."
+                )
+        if session_id in self._repair_pending or self._repair_barrier.locked():
+            raise MemoryTraceRepairInProgress("Trace repair is already in progress.")
+        status = await self.inspect_source(session_id)
+        snapshot = await self._cursors.inspect(session_id)
+        plan = TraceRepairPlan(
+            history_root=status.history_root,
+            session_id=session_id,
+            trace_rows=status.indexed_segments,
+            cursor_present=snapshot.cursor is not None,
+            action="reset_and_reindex",
+            requires_confirmation=not (confirm and not dry_run),
+        )
+        if not confirm or dry_run:
+            return TraceRepairResult(
+                plan=plan,
+                executed=False,
+                trace_rows_deleted=0,
+                cursor_deleted=False,
+                queued=False,
+                source_exists=status.source_exists,
+            )
+        async with self._repair_barrier:
+            if session_id in self._repair_pending:
+                raise MemoryTraceRepairInProgress(
+                    "Trace repair is already in progress."
+                )
+            task = self._task
+            if task is not None and not task.done():
+                await asyncio.shield(task)
+            await self._drop(session_id)
+            self._waiting.pop(session_id, None)
+            self._retrying.pop(session_id, None)
+            self._missing.discard(session_id)
+            self._recheck.pop(session_id, None)
+            self._tails.pop(session_id, None)
+            self._oversized.pop(session_id, None)
+            self._paused.discard(session_id)
+            try:
+                trace_rows, cursor_deleted = await asyncio.wait_for(
+                    self._cursors.reset(session_id), timeout=_REPAIR_TIMEOUT
+                )
+                _, self._paused, self._counts = await self._cursors.initialize()
+            except TimeoutError as exc:
+                self._retry(session_id, exc)
+                raise MemoryWriteUnconfirmed(
+                    "Trace repair reset could not be confirmed. It may have committed. "
+                    "Run memory doctor before retrying."
+                ) from None
+            except Exception as exc:
+                self._retry(session_id, exc)
+                raise
+            queued = status.source_exists
+            if queued:
+                self._repair_pending.add(session_id)
+                self._recheck[session_id] = None
+            else:
+                self._missing.add(session_id)
+            self._publish()
+            return TraceRepairResult(
+                plan=plan,
+                executed=True,
+                trace_rows_deleted=trace_rows,
+                cursor_deleted=cursor_deleted,
+                queued=queued,
+                source_exists=status.source_exists,
+            )
 
     async def _shutdown(self) -> None:
         try:
@@ -366,6 +618,7 @@ class TraceIndexer:
             await self._drop(session_id)
         except HistoryTooLarge as exc:
             assert work is not None
+            self._repair_pending.discard(session_id)
             self._oversized[session_id] = work.reader.key
             self._recheck[session_id] = None
             log.warning(str(exc))
@@ -475,6 +728,7 @@ class TraceIndexer:
 
     def _healthy(self, session_id: str) -> None:
         self._missing.discard(session_id)
+        self._repair_pending.discard(session_id)
         self._retrying.pop(session_id, None)
         self._oversized.pop(session_id, None)
         self._tails.pop(session_id, None)
@@ -485,6 +739,7 @@ class TraceIndexer:
             await asyncio.to_thread(work.reader.close)
 
     def _retry(self, session_id: str, error: Exception) -> None:
+        self._repair_pending.discard(session_id)
         reason = (
             "history read"
             if isinstance(error, UNREADABLE_HISTORY_ERRORS)

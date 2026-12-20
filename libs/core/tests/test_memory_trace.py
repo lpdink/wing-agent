@@ -6,6 +6,7 @@ import json
 import sqlite3
 import threading
 from contextlib import closing
+from typing import cast
 from dataclasses import asdict
 from datetime import datetime
 from stat import S_IMODE
@@ -20,14 +21,22 @@ from wing.context import ContextManager
 from wing.memory import trace
 from wing.memory.service import MemoryService
 from wing.memory.sqlite import SQLiteKernel
-from wing.memory.trace_cursor import TRACE_LAGGING_WARNING
+from wing.memory.trace_cursor import TRACE_LAGGING_WARNING, TraceCursor
 from wing.memory.trace import TraceIndexer
 from wing.memory.types import (
     Document,
     MemoryConflict,
+    InvalidMemory,
     MemoryNotFound,
+    MemoryTraceDisabled,
+    MemoryTraceRepairInProgress,
+    MemoryTraceRootMismatch,
+    MemoryTraceSourceNotFound,
     MemoryUnavailable,
     TraceIndexResult,
+    TraceRepairPlan,
+    TraceRepairResult,
+    TraceSourceStatus,
     TraceState,
 )
 from wing.schema import Message, TextBlock, ThinkingBlock, ToolUseBlock
@@ -141,6 +150,201 @@ def _cursor(path, sid):
             "SELECT offset, paused, bad, unmatched, model_known, model_total, workspace_known, workspace_total FROM trace_cursors WHERE session_id = ?",
             (sid,),
         ).fetchone()
+
+
+@pytest.mark.asyncio
+async def test_trace_status_repair_is_dry_run_then_requeues_one_source(rig):
+    store, kernel, path, cursor_kernel = rig
+    store.open_log("one").append([_user("message", "repair evidence")])
+    memory = MemoryService(cursor_kernel, index_history=True)
+    index = TraceIndexer(store, memory, cursor_kernel.trace_cursors(store.root))
+    try:
+        await _steps(index)
+        status = await index.inspect_source("one")
+        assert status.state == "healthy"
+        assert status.source_exists and status.indexed_segments == 1
+        before = await memory.browse(sources=["trace"])
+        cursor_store = cursor_kernel.trace_cursors(store.root)
+        await cursor_store.initialize()
+        before_cursor = await cursor_store.load("one")
+
+        dry_run = await index.repair_source(
+            status.history_root, "one", confirm=False, dry_run=True
+        )
+        assert not dry_run.executed and dry_run.plan.requires_confirmation
+        assert await memory.browse(sources=["trace"]) == before
+        assert await cursor_store.load("one") == before_cursor
+
+        repaired = await index.repair_source(
+            status.history_root, "one", confirm=True, dry_run=False
+        )
+        assert repaired.executed and repaired.queued
+        assert repaired.trace_rows_deleted == 1 and repaired.cursor_deleted
+        assert (await memory.browse(sources=["trace"])).items == []
+        assert await cursor_store.load("one") == TraceCursor()
+        queued = await index.inspect_source("one")
+        assert queued.state == "lagging"
+        await _steps(index)
+        rebuilt = await index.inspect_source("one")
+        assert rebuilt.state == "healthy"
+        assert rebuilt.indexed_segments == 1
+    finally:
+        await index.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_repairs_have_one_commit_and_one_busy_result(rig):
+    store, _, _, cursor_kernel = rig
+    store.open_log("one").append([_user("message", "concurrent evidence")])
+    index = TraceIndexer(
+        store,
+        MemoryService(cursor_kernel, index_history=True),
+        cursor_kernel.trace_cursors(store.root),
+    )
+    try:
+        await _steps(index)
+        root = (await index.inspect_source("one")).history_root
+
+        async def repair():
+            try:
+                return await index.repair_source(
+                    root, "one", confirm=True, dry_run=False
+                )
+            except Exception as error:
+                return error
+
+        results = await asyncio.gather(repair(), repair())
+        assert sum(isinstance(result, TraceRepairResult) for result in results) == 1
+        assert (
+            sum(isinstance(result, MemoryTraceRepairInProgress) for result in results)
+            == 1
+        )
+    finally:
+        await index.close()
+
+
+@pytest.mark.asyncio
+async def test_trace_status_reports_transient_failures_and_rejects_unknown_sources(rig):
+    store, _, _, cursor_kernel = rig
+    store.open_log("one").append([_user("message", "status evidence")])
+    memory = MemoryService(cursor_kernel, index_history=True)
+    index = TraceIndexer(store, memory, cursor_kernel.trace_cursors(store.root))
+    try:
+        await _steps(index)
+        status = await index.inspect_source("one")
+        index._retrying["one"] = "history read"
+        assert (await index.inspect_source("one")).state == "retrying"
+        index._retrying.clear()
+        index._oversized["one"] = "version"
+        assert (await index.inspect_source("one")).state == "oversized"
+        index._oversized.clear()
+        index._repair_pending.add("one")
+        assert (await index.inspect_source("one")).state == "lagging"
+        index._repair_pending.clear()
+        index._fault = "scan"
+        with pytest.raises(MemoryUnavailable):
+            await index.inspect_source("one")
+        index._fault = None
+        history_path = _history(store, "one")
+        history_path.unlink()
+        assert (await index.inspect_source("one")).state == "missing"
+        with pytest.raises(MemoryTraceSourceNotFound):
+            await index.inspect_source("unknown")
+        with pytest.raises(MemoryTraceRootMismatch):
+            await index.repair_source("/wrong", "one", confirm=False, dry_run=True)
+        async with index._repair_barrier:
+            with pytest.raises(MemoryTraceRepairInProgress):
+                await index.repair_source(
+                    status.history_root, "one", confirm=False, dry_run=True
+                )
+        statuses, next_session = await index.inspect_sources("", 10)
+        assert statuses and next_session is None
+    finally:
+        await index.close()
+
+
+@pytest.mark.asyncio
+async def test_trace_status_pagination_has_stable_after_cursor(rig):
+    store, _, _, cursor_kernel = rig
+    for session_id in ("a", "b", "c"):
+        store.open_log(session_id).append([_user(f"message-{session_id}", session_id)])
+    index = TraceIndexer(
+        store,
+        MemoryService(cursor_kernel, index_history=True),
+        cursor_kernel.trace_cursors(store.root),
+    )
+    try:
+        await _steps(index)
+        first, after = await index.inspect_sources("", 2)
+        second, end = await index.inspect_sources(after or "", 2)
+        assert [item.session_id for item in first] == ["a", "b"]
+        assert after == "b"
+        assert [item.session_id for item in second] == ["c"]
+        assert end is None
+    finally:
+        await index.close()
+
+
+@pytest.mark.asyncio
+async def test_memory_service_maintenance_validation_is_explicit(rig):
+    store, _, _, cursor_kernel = rig
+
+    class Maintenance:
+        async def inspect_source(self, session_id):
+            return TraceSourceStatus(
+                history_root="/history",
+                session_id=session_id,
+                state="healthy",
+                reason=None,
+                cursor_offset=1,
+                pending_offset=0,
+                indexed_segments=1,
+                projection_version=1,
+                source_exists=True,
+            )
+
+        async def inspect_sources(self, after, limit):
+            return [], None
+
+        async def repair_source(self, history_root, session_id, *, confirm, dry_run):
+            return TraceRepairResult(
+                plan=TraceRepairPlan(
+                    history_root=history_root or "/history",
+                    session_id=session_id,
+                    trace_rows=0,
+                    cursor_present=False,
+                    action="reset_and_reindex",
+                    requires_confirmation=True,
+                ),
+                executed=False,
+                trace_rows_deleted=0,
+                cursor_deleted=False,
+                queued=False,
+                source_exists=True,
+            )
+
+    disabled = MemoryService(cursor_kernel)
+    with pytest.raises(MemoryTraceDisabled):
+        await disabled.trace_status(session_id=None, after="", limit=1)
+    memory = MemoryService(cursor_kernel, index_history=True)
+    memory.set_trace_maintenance(Maintenance())
+    assert (await memory.trace_status(session_id="one", after="", limit=1))[0][
+        0
+    ].state == "healthy"
+    with pytest.raises(InvalidMemory):
+        await memory.trace_status(session_id=None, after="\0", limit=1)
+    with pytest.raises(InvalidMemory):
+        await memory.repair_trace(
+            history_root="", session_id="one", confirm=False, dry_run=True
+        )
+    with pytest.raises(InvalidMemory):
+        await memory.repair_trace(
+            history_root=None, session_id="\0", confirm=False, dry_run=True
+        )
+    with pytest.raises(InvalidMemory):
+        await memory.repair_trace(
+            history_root=None, session_id="one", confirm=cast(bool, 1), dry_run=True
+        )
 
 
 @pytest.mark.asyncio
