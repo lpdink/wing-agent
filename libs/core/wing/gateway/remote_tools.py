@@ -183,20 +183,20 @@ class RemoteToolManager:
 
         sent = False
         send_lock = self._send_locks[client_id]
-        acquired = False
         try:
-            if deadline.expired():
-                raise TimeoutError
-            await wait_for_deadline(send_lock.acquire(), deadline)
-            acquired = True
-            if future.done():
-                return future.result()
+
+            async def send_request() -> bool:
+                async with send_lock:
+                    if future.done():
+                        return True
+                    payload = request.model_dump_json()
+                    if deadline.expired():
+                        raise DeadlineTimeoutError
+                    await ws.send_text(payload)
+                    return True
+
             try:
-                payload = request.model_dump_json()
-                if deadline.expired():
-                    raise DeadlineTimeoutError
-                await wait_for_deadline(ws.send_text(payload), deadline)
-                sent = True
+                sent = await wait_for_deadline(send_request(), deadline)
             except DeadlineTimeoutError:
                 raise
             except Exception as e:
@@ -206,8 +206,6 @@ class RemoteToolManager:
                 raise ToolError(
                     f"remote tool '{tool_name}' failed to dispatch: connection error: {e}"
                 ) from e
-            send_lock.release()
-            acquired = False
             return await wait_for_deadline(future, deadline)
         except TimeoutError:
             # 定时回调可能在已结算的 future 唤醒调用前执行。
@@ -222,8 +220,6 @@ class RemoteToolManager:
                 f"remote tool '{tool_name}' timed out after {timeout:.0f}s"
             ) from None
         finally:
-            if acquired:
-                send_lock.release()
             self._discard_call(client_id, call_id)
             if not future.done():
                 future.cancel()

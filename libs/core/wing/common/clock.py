@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -85,6 +86,8 @@ class DeadlineTimeoutError(TimeoutError):
 async def wait_for_deadline(awaitable: Awaitable[_T], deadline: Deadline) -> _T:
     """Await an operation until a shared deadline while preserving cancellation."""
     if deadline.expired():
+        if inspect.iscoroutine(awaitable):
+            awaitable.close()
         raise DeadlineTimeoutError
     if isinstance(deadline.clock, RealClock):
         try:

@@ -8,6 +8,23 @@ import signal
 import subprocess
 from collections.abc import Sequence
 
+_MAX_WORKERS = 64
+
+
+def stop_process(process: subprocess.Popen[bytes]) -> None:
+    if process.poll() is None:
+        process.send_signal(signal.SIGTERM)
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+def stop_workers(workers: Sequence[subprocess.Popen[bytes]]) -> None:
+    for worker in workers:
+        stop_process(worker)
+
 
 def start_workers(count: int) -> list[subprocess.Popen[bytes]]:
     workers: list[subprocess.Popen[bytes]] = []
@@ -27,24 +44,12 @@ def start_workers(count: int) -> list[subprocess.Popen[bytes]]:
     return workers
 
 
-def stop_workers(workers: Sequence[subprocess.Popen[bytes]]) -> None:
-    for worker in workers:
-        if worker.poll() is None:
-            worker.send_signal(signal.SIGTERM)
-    for worker in workers:
-        try:
-            worker.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            worker.kill()
-            worker.wait()
-
-
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--workers",
         type=int,
-        default=max(1, (os.cpu_count() or 1) * 8),
+        default=min(_MAX_WORKERS, max(1, (os.cpu_count() or 1) * 8)),
         help="number of disposable CPU workers",
     )
     parser.add_argument("command", nargs=argparse.REMAINDER)
@@ -54,11 +59,17 @@ def main() -> int:
         parser.error("provide at least one worker and a command after --")
 
     workers = start_workers(args.workers)
+    command_process: subprocess.Popen[bytes] | None = None
     try:
-        return subprocess.run(command, check=False).returncode
-    except KeyboardInterrupt:
-        return 130
+        command_process = subprocess.Popen(command)
+        try:
+            return command_process.wait()
+        except KeyboardInterrupt:
+            stop_process(command_process)
+            return 130
     finally:
+        if command_process is not None:
+            stop_process(command_process)
         stop_workers(workers)
 
 

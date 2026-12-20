@@ -30,7 +30,7 @@ import uvicorn
 
 from wing.background import BackgroundScheduler, install_background_jobs
 from wing.build_info import get_commit, resolve_version
-from wing.common.clock import Deadline, RealClock
+from wing.common.clock import Clock, Deadline, coerce_clock
 from wing.common.logger import log, setup_logger
 from wing.commands import register_prompt_commands
 from wing.config import (
@@ -219,6 +219,7 @@ class GatewayServer:
         *,
         boot: BootResult | None = None,
         fleet: FleetSupervisor | None = None,
+        clock: Clock | None = None,
     ) -> None:
         """
         Args:
@@ -229,7 +230,7 @@ class GatewayServer:
         self.host = host
         self.port = port
         self._boot = boot if boot is not None else boot_config()
-        self._clock = RealClock()
+        self._clock = coerce_clock(clock)
         # setup mode 的替身：``runtime`` 因此恒非 Optional——配置不可用不是
         # 「有时没有 runtime」，而是「除修复路径外一律 503」（守门 + 替身共同保证）。
         self._runtime: WingRuntime = _SetupRuntime(self)
@@ -535,20 +536,22 @@ class GatewayServer:
 
     async def stop_background(self) -> None:
         """停止后台任务并在五秒内收口已排队的 session teardown。"""
-        await self._stop_wake()
-        await self._background.stop()
-        if self._in_setup_mode:
-            return
+        deadline = Deadline.after(self._clock, 5)
         try:
-            wait_teardowns = getattr(
-                getattr(self.runtime, "sm", None), "wait_teardowns", None
-            )
-            if wait_teardowns is not None:
-                result = wait_teardowns(Deadline.after(self._clock, 5))
-                if inspect.isawaitable(result):
-                    await result
+            await self._stop_wake()
+            await self._background.stop(deadline)
+            if self._in_setup_mode:
+                return
         finally:
-            self.runtime.reaper.detach()
+            if not self._in_setup_mode:
+                try:
+                    result = self.runtime.wait_teardowns(deadline)
+                    if inspect.isawaitable(result):
+                        await result
+                    else:
+                        log.warning("Gateway runtime did not await session teardown")
+                finally:
+                    self.runtime.reaper.detach()
 
     def _start_wake(self) -> None:
         """启动唤醒调度循环（幂等；生命周期与 ``BackgroundScheduler`` 同层）。

@@ -136,7 +136,7 @@ class BackgroundScheduler:
         self._task = asyncio.create_task(self._run())
         log.info(f"BackgroundScheduler started: jobs={list(self._jobs)}")
 
-    async def stop(self) -> None:
+    async def stop(self, deadline: Deadline | None = None) -> None:
         """停止调度循环（幂等）。
 
         会等待**正在执行**的 job 跑完（`await task` 语义），但不会再触发
@@ -148,7 +148,13 @@ class BackgroundScheduler:
             return
         self._stop.set()
         try:
-            await task
+            if deadline is None:
+                await task
+            else:
+                await wait_for_deadline(task, deadline)
+        except TimeoutError:
+            log.error("BackgroundScheduler stop deadline exceeded")
+            raise
         except asyncio.CancelledError:
             # 区分两种取消：调度循环自身被取消（如事件循环收尾）→ 吞掉；
             # 调用方自己被取消（await 被打断，循环其实没停）→ 继续向上传播
