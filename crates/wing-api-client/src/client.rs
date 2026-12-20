@@ -1383,6 +1383,16 @@ mod tests {
                 json!({}),
                 fixture["create_override"].clone(),
                 json!({"session_id":"fixture-session","replay":true}),
+                json!({
+                    "session_id": "fixture-session",
+                    "replay": true,
+                    "after": {
+                        "epoch": "fixture-epoch",
+                        "session_id": "fixture-session",
+                        "generation": 0,
+                        "seq": 3
+                    }
+                }),
                 fixture["send"].clone()
             ]
         );
