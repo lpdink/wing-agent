@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from wing_probe import Probe, ProbeEnv
+from wing_probe import Probe, ProbeEnv, Turn
 
 #: 网关的退出码（子进程视角）：快路径吃 SIGKILL，优雅路径吃 SIGTERM（见文件头）。优雅路径的 ``-SIGTERM`` 是 uvicorn
 #: 的行为而非产品契约（``Server.capture_signals`` 会 re-raise），所以退出码只是佐证；主断言是 WAL 与兜底日志标记。
@@ -62,7 +62,18 @@ async def test_fast_stop_skips_the_lifespan_teardown(probe: Probe) -> None:
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_shutdown_runs_the_lifespan_teardown(probe: Probe) -> None:
-    """``shutdown()``：网关自己走 lifespan 收尾，``close_database()`` 收掉 WAL。"""
+    """``shutdown()``：收口 queued session teardown 后再关闭数据库。"""
+    probe.register("probe/default", Turn.of(text="ready"))
+    session = await probe.session(model="probe/default")
+    await session.chat("start")
+    await probe.driver_required.http.unsubscribe(
+        session.session_id, probe.driver_required.client_id
+    )
+    released = await probe.driver_required.http.request(
+        "POST", "/api/session/release", body={"session_id": session.session_id}
+    )
+    assert released["released"] is True, released
+
     assert _wal(probe.env).exists(), "gateway never opened wing.db in WAL mode"
     process = probe.env.process
     assert process is not None and process.poll() is None

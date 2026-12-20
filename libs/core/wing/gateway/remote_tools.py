@@ -22,6 +22,13 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
+from wing.common.clock import (
+    Clock,
+    Deadline,
+    DeadlineTimeoutError,
+    coerce_clock,
+    wait_for_deadline,
+)
 from wing.common.logger import log
 from wing.config import get_config
 from wing.schema import Tool, ToolError
@@ -34,7 +41,7 @@ from .protocol import RemoteToolSpec, ToolCallRequest
 @dataclass(frozen=True, slots=True)
 class _PendingCall:
     future: asyncio.Future[str]
-    deadline: float
+    deadline: Deadline
 
 
 class _RemoteToolAborted(ToolError):
@@ -52,7 +59,10 @@ class RemoteToolManager:
       - _receives_events: client_id → bool（tool_runtime 为 False，不收事件）
     """
 
-    def __init__(self, timeout: float | None = None) -> None:
+    def __init__(
+        self, timeout: float | None = None, *, clock: Clock | None = None
+    ) -> None:
+        self._clock = coerce_clock(clock)
         # timeout=None 时每次 dispatch 从 config 读 remote_tool_timeout，
         # 便于热重载；测试可注入固定值。
         self._timeout = timeout
@@ -164,7 +174,7 @@ class RemoteToolManager:
 
         loop = asyncio.get_running_loop()
         timeout = self._effective_timeout
-        deadline = loop.time() + timeout
+        deadline = Deadline.after(self._clock, timeout)
         call_id = uuid.uuid4().hex
         request = ToolCallRequest(call_id=call_id, name=tool_name, arguments=arguments)
         future: asyncio.Future[str] = loop.create_future()
@@ -172,29 +182,31 @@ class RemoteToolManager:
         self._client_calls[client_id].add(call_id)
 
         sent = False
+        send_lock = self._send_locks[client_id]
         try:
-            async with asyncio.timeout_at(deadline):
-                async with self._send_locks[client_id]:
+
+            async def send_request() -> bool:
+                async with send_lock:
                     if future.done():
-                        return future.result()
-                    # 获取空闲锁和序列化请求都可能不让出事件循环。
-                    if loop.time() >= deadline:
-                        raise TimeoutError
-                    try:
-                        payload = request.model_dump_json()
-                        if loop.time() < deadline:
-                            await ws.send_text(payload)
-                            sent = True
-                    except Exception as e:
-                        if future.done():
-                            return future.result()
-                        record_error("tool", "remote_send_failed")
-                        raise ToolError(
-                            f"remote tool '{tool_name}' failed to dispatch: connection error: {e}"
-                        ) from e
-                    if not sent:
-                        raise TimeoutError
-                return await future
+                        return True
+                    payload = request.model_dump_json()
+                    if deadline.expired():
+                        raise DeadlineTimeoutError
+                    await ws.send_text(payload)
+                    return True
+
+            try:
+                sent = await wait_for_deadline(send_request(), deadline)
+            except DeadlineTimeoutError:
+                raise
+            except Exception as e:
+                if future.done():
+                    return future.result()
+                record_error("tool", "remote_send_failed")
+                raise ToolError(
+                    f"remote tool '{tool_name}' failed to dispatch: connection error: {e}"
+                ) from e
+            return await wait_for_deadline(future, deadline)
         except TimeoutError:
             # 定时回调可能在已结算的 future 唤醒调用前执行。
             if future.done() and not future.cancelled():
@@ -235,14 +247,13 @@ class RemoteToolManager:
             )
             return False
         pending = self._pending.get(call_id)
-        if pending is not None:
-            overdue = asyncio.get_running_loop().time() - pending.deadline
-            if overdue >= 0:
-                log.debug(
-                    f"RemoteToolManager: ignored late result for call {call_id!r} "
-                    f"from {client_id!r} ({overdue:.6f}s past deadline)"
-                )
-                return False
+        if pending is not None and pending.deadline.expired():
+            overdue = pending.deadline.overdue()
+            log.debug(
+                f"RemoteToolManager: ignored late result for call {call_id!r} "
+                f"from {client_id!r} ({overdue:.6f}s past deadline)"
+            )
+            return False
         calls.discard(call_id)
         self._pending.pop(call_id, None)
         if pending is None or pending.future.done():

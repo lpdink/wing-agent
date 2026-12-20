@@ -28,15 +28,21 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
 from weakref import WeakSet
 
+from wing.common.clock import Clock, coerce_clock
 from wing.common.logger import log
 from wing.provider.base import ModelProvider
 from wing.provider.factory import create_provider
 
+if TYPE_CHECKING:
+    from wing.config import ProviderConfig
+
 __all__ = [
     "ProviderPool",
     "close_providers",
+    "configure_provider_clock",
     "get_provider",
     "inflight",
     "peek_provider",
@@ -47,9 +53,16 @@ __all__ = [
 class ProviderPool:
     """provider name → 共享实例；实例的生命周期（构建 / 退场 / 关闭）全归本池。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, clock: Clock | None = None) -> None:
+        self._clock = coerce_clock(clock)
         self._providers: dict[str, ModelProvider] = {}
         self._draining: WeakSet[ModelProvider] = WeakSet()
+
+    def configure_clock(self, clock: Clock) -> None:
+        self._clock = clock
+
+    def _create(self, config: ProviderConfig) -> ModelProvider:
+        return create_provider(config, clock=self._clock)
 
     def inflight(self) -> dict[str, int]:
         """Snapshot calls on current instances and instances draining after reload."""
@@ -79,7 +92,7 @@ class ProviderPool:
         from wing.config import get_config
 
         cfg = get_config().get_provider(name)  # 名称未知 → 按配置报错
-        provider = create_provider(cfg)
+        provider = self._create(cfg)
         self._providers[name] = provider
         return provider
 
@@ -97,7 +110,7 @@ class ProviderPool:
         configs = list(get_config().providers)
         fresh: dict[str, ModelProvider] = {}
         for cfg in configs:
-            fresh[cfg.name] = create_provider(cfg)
+            fresh[cfg.name] = self._create(cfg)
 
         displaced = [
             provider for name, provider in self._providers.items() if name in fresh
@@ -124,6 +137,10 @@ class ProviderPool:
 
 
 _pool = ProviderPool()
+
+
+def configure_provider_clock(clock: Clock) -> None:
+    _pool.configure_clock(clock)
 
 
 def get_provider(name: str) -> ModelProvider:

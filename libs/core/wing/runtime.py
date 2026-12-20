@@ -36,6 +36,7 @@ from wing.event import (
     SettingsChangedEvent,
     WingEvent,
 )
+from wing.common.clock import Clock, Deadline, coerce_clock
 from wing.common.fs import atomic_write_bytes, atomic_write_text
 from wing.common.logger import log
 from wing.common.utils import validate_request_id
@@ -284,8 +285,13 @@ class WingRuntime:
         config: Config | None = None,
         list_observer: SessionListObserver | None = None,
         on_config_reload: ConfigReloadHook | None = None,
+        clock: Clock | None = None,
     ) -> None:
         self._on_config_reload = on_config_reload
+        self._clock = coerce_clock(clock)
+        from wing.provider.pool import configure_provider_clock
+
+        configure_provider_clock(self._clock)
         # 显式安装内置能力（顶层 wing/__init__ 不再有 import 副作用）：
         #   - import wing.tools：装饰器注册内置工具（第一次 tool_registry.resolve
         #     之前必须完成，否则 AgentTemplate.from_config 解析不到任何工具）
@@ -311,7 +317,11 @@ class WingRuntime:
             "memory": MemorySessionStore(),
         }
         self.sm = SessionManager(
-            stores, config=config, list_observer=list_observer, memory=self.memory
+            stores,
+            config=config,
+            list_observer=list_observer,
+            memory=self.memory,
+            clock=self._clock,
         )
         self.trace = (
             TraceIndexer(
@@ -333,6 +343,9 @@ class WingRuntime:
         ``start()`` 起（与 ``BackgroundScheduler`` 同层）——构造期没有运行中的事件循环。
         """
         self.wake.install()
+
+    async def wait_teardowns(self, deadline: Deadline | None = None) -> None:
+        await self.sm.wait_teardowns(deadline)
 
     async def close_memory(self) -> None:
         try:

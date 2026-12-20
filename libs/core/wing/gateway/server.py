@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import inspect
 import os
 import socket
 import sys
@@ -29,6 +30,7 @@ import uvicorn
 
 from wing.background import BackgroundScheduler, install_background_jobs
 from wing.build_info import get_commit, resolve_version
+from wing.common.clock import Clock, Deadline, coerce_clock
 from wing.common.logger import log, setup_logger
 from wing.commands import register_prompt_commands
 from wing.config import (
@@ -77,6 +79,9 @@ EVENT_DRAIN_SLICE_SECONDS = 0.002
 
 # 回收时关闭连接的上界（秒）：对手正是"不读的客户端"，回收路径自己不能挂住。
 CLOSE_TIMEOUT_SECONDS = 5.0
+
+# Covers the agent shutdown staircase (6s × 3) with room for scheduler cleanup.
+SERVER_SHUTDOWN_TIMEOUT_SECONDS = 30.0
 
 # Account for escaping in chunk envelopes in addition to the 64 MiB reassembled payload.
 MAX_PENDING_EVENT_BYTES = 128 * 1024 * 1024
@@ -217,6 +222,7 @@ class GatewayServer:
         *,
         boot: BootResult | None = None,
         fleet: FleetSupervisor | None = None,
+        clock: Clock | None = None,
     ) -> None:
         """
         Args:
@@ -227,6 +233,7 @@ class GatewayServer:
         self.host = host
         self.port = port
         self._boot = boot if boot is not None else boot_config()
+        self._clock = coerce_clock(clock)
         # setup mode 的替身：``runtime`` 因此恒非 Optional——配置不可用不是
         # 「有时没有 runtime」，而是「除修复路径外一律 503」（守门 + 替身共同保证）。
         self._runtime: WingRuntime = _SetupRuntime(self)
@@ -234,7 +241,7 @@ class GatewayServer:
         self._client_to_ws: dict[str, WebSocket] = {}
         self._ws_to_client: dict[WebSocket, str] = {}
         self._event_senders: dict[WebSocket, _EventSender] = {}
-        self._remote_tools = RemoteToolManager()
+        self._remote_tools = RemoteToolManager(clock=self._clock)
         self.session_list = SessionListWatch(
             lambda session_id: self.runtime.read_list_session(session_id),
             self._send_session_list_frame,
@@ -242,7 +249,7 @@ class GatewayServer:
         # 后台周期任务宿主（job 清单见 wing.background.build_background_jobs）。interval 在**进入正常模式**时读取一次，
         # config 热重载不改变已注册 job 的间隔；阈值（TTL / idle_days）每个 sweep 都从当前 config 读，热重载即时生效。
         # setup mode 下没有 reaper 可 attach，job 也不注册。
-        self._background = BackgroundScheduler()
+        self._background = BackgroundScheduler(clock=self._clock)
         self._background_requested = False
         self._started_at = datetime.now(timezone.utc)
         # 终端服务（PTY 槽位）必须在**转入正常模式之前**就位：⑤ 装配的 ``terminal-reap`` job 在装的那一刻就拿到
@@ -357,6 +364,7 @@ class GatewayServer:
                 config=config,
                 list_observer=self.session_list,
                 on_config_reload=self._apply_fleet_config,
+                clock=self._clock,
             )
         except Exception as e:
             items.append(ReloadResultItem(name="runtime", ok=False, detail=str(e)))
@@ -530,11 +538,23 @@ class GatewayServer:
         self._start_wake()
 
     async def stop_background(self) -> None:
-        """停止后台周期任务（gateway lifespan shutdown 调用）；setup mode 下无 reaper 可 detach。"""
-        await self._stop_wake()
-        await self._background.stop()
-        if not self._in_setup_mode:
-            self.runtime.reaper.detach()
+        """停止后台任务并在五秒内收口已排队的 session teardown。"""
+        deadline = Deadline.after(self._clock, SERVER_SHUTDOWN_TIMEOUT_SECONDS)
+        try:
+            await self._stop_wake()
+            await self._background.stop(deadline)
+            if self._in_setup_mode:
+                return
+        finally:
+            if not self._in_setup_mode:
+                try:
+                    result = self.runtime.wait_teardowns(deadline)
+                    if inspect.isawaitable(result):
+                        await result
+                    else:
+                        log.warning("Gateway runtime did not await session teardown")
+                finally:
+                    self.runtime.reaper.detach()
 
     def _start_wake(self) -> None:
         """启动唤醒调度循环（幂等；生命周期与 ``BackgroundScheduler`` 同层）。

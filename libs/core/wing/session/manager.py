@@ -29,6 +29,7 @@ from wing.agent.dream import DreamSettings
 from wing.attribution import validate_origin_session_id
 from wing.audit import AuditRecorder
 from wing.chain import TrackedList
+from wing.common.clock import Clock, Deadline, coerce_clock, wait_for_deadline
 from wing.context.cache_store import CacheStore
 from wing.common.logger import log, log_excerpt
 from wing.common.utils import (
@@ -221,6 +222,7 @@ class SessionManager:
         config: Config | None = None,
         list_observer: SessionListObserver | None = None,
         memory: MemoryService | None = None,
+        clock: Clock | None = None,
     ) -> None:
         if not stores:
             raise ValueError("stores cannot be empty")
@@ -233,6 +235,7 @@ class SessionManager:
         # 只允许在这个线程上取内存态（见那里的 RuntimeError 说明）。
         self._owner_thread = threading.get_ident()
         self._memory = memory
+        self._clock = coerce_clock(clock)
         self._stores = stores
         self._default_backend = default_backend
         self._list_observer = list_observer
@@ -981,7 +984,7 @@ class SessionManager:
         全量来源，无需在各调用点插桩。未加载的 session id 静默忽略。
         """
         if session_id in self._sessions:
-            self._last_active[session_id] = time.monotonic()
+            self._last_active[session_id] = self._clock.monotonic()
 
     def ensure_loaded(self, session_id: str) -> Session:
         """取会话；不在内存时从磁盘水合（复用 resume 路径）。
@@ -1032,7 +1035,9 @@ class SessionManager:
         return True
 
     def _schedule_teardown(self, session: Session, reason: str | None = None) -> None:
-        task = asyncio.get_running_loop().create_task(self._teardown(session, reason))
+        task = asyncio.get_running_loop().create_task(
+            self._teardown(session, reason), name=f"teardown:{session.session_id}"
+        )
         self._teardowns.add(task)
         task.add_done_callback(self._teardowns.discard)
 
@@ -1057,7 +1062,7 @@ class SessionManager:
 
         同步完成「决策 + 摘除」；拆解异步收尾。`now` 可注入（单测用假时钟）。
         """
-        current = time.monotonic() if now is None else now
+        current = self._clock.monotonic() if now is None else now
         evicted: list[str] = []
         for session_id, session in list(self._sessions.items()):
             if self._blocked_reason(session) is not None:
@@ -1092,23 +1097,29 @@ class SessionManager:
         self.evict(session_id, reason="released", category="released")
         return True, "released"
 
-    async def wait_teardowns(self) -> None:
-        """等待全部在途拆解完成（测试与收尾路径用）。
-
-        只等**未完成**的 task：``_schedule_teardown`` 的清理是
-        ``task.add_done_callback(self._teardowns.discard)``——done callback 只是排进
-        ready 队列，在它轮到之前集合里躺着一个 ``done()`` 的 task；而
-        ``await asyncio.gather(已完成的 task)`` **不挂起**（子 task 全完成时同步
-        ``set_result``），``while`` 于是成了一个不让出事件循环的忙转，那个
-        discard 被永久饿死、函数永不返回（issue #347）。过滤 ``done()`` 是结构性的：
-        判据只看状态，不赌谁先排队。集合的清理仍由它自己的 discard 回调负责。
-
-        残余：**没有内部 deadline**——真有 teardown task 永远不完成时，这里仍会
-        老实 await 到底（只是不再空转）。pytest 跑的测试面由全局兜底超时接住
-        （带栈失败）；#347 建议的「``wait_for`` + 超时报出未完成清单」可以另补。
-        """
+    async def wait_teardowns(self, deadline: Deadline | None = None) -> None:
+        """等待在途拆解，预算耗尽时先取消并收口 pending task。"""
         while pending := [t for t in self._teardowns if not t.done()]:
-            await asyncio.gather(*pending, return_exceptions=True)
+            if deadline is not None and deadline.expired():
+                names = ", ".join(task.get_name() for task in pending)
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                raise TimeoutError(
+                    f"session teardown deadline exceeded; pending tasks: {names or '<none>'}"
+                ) from None
+            operation = asyncio.gather(*pending, return_exceptions=True)
+            if deadline is None:
+                await operation
+                continue
+            names = ", ".join(task.get_name() for task in pending)
+            try:
+                await wait_for_deadline(operation, deadline)
+            except TimeoutError:
+                await asyncio.gather(*pending, return_exceptions=True)
+                raise TimeoutError(
+                    f"session teardown deadline exceeded; pending tasks: {names or '<none>'}"
+                ) from None
 
     async def stop_dreaming(self) -> None:
         settings = self._dream_settings

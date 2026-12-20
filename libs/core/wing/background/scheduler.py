@@ -23,6 +23,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from wing.background.job import JobCallback, PeriodicJob
+from wing.common.clock import Clock, Deadline, coerce_clock, wait_for_deadline
 from wing.common.logger import log
 from wing.telemetry.registry import registry
 
@@ -63,13 +64,8 @@ class BackgroundScheduler:
         await scheduler.stop()
     """
 
-    #: 最小等待间隔（秒）。job 时长超过 interval 时 `min(deadlines) - clock()` 会 ≤ 0，而
-    #: `asyncio.wait_for(timeout<=0)` 走特例分支**立即超时**、连已 set 的停止事件也不观察——加一个下限，
-    #: 保证每轮都真的等待、都能看到停止信号。
-    _MIN_TICK_SECONDS = 0.01
-
-    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
-        self._clock = clock
+    def __init__(self, *, clock: Clock | Callable[[], float] | None = None) -> None:
+        self._clock = coerce_clock(clock)
         self._jobs: dict[str, _Job] = {}
         self._task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
@@ -111,7 +107,7 @@ class BackgroundScheduler:
             name=job.name,
             interval=interval,
             callback=job.callback,
-            next_run=self._clock() + first_delay,
+            next_run=self._clock.monotonic() + first_delay,
         )
         log.info(
             f"Background job registered: {job.name} "
@@ -140,19 +136,28 @@ class BackgroundScheduler:
         self._task = asyncio.create_task(self._run())
         log.info(f"BackgroundScheduler started: jobs={list(self._jobs)}")
 
-    async def stop(self) -> None:
+    async def stop(self, deadline: Deadline | None = None) -> None:
         """停止调度循环（幂等）。
 
         会等待**正在执行**的 job 跑完（`await task` 语义），但不会再触发
-        任何后续轮次——调用方（gateway lifespan shutdown）需要的是
-        "停止后不再有新的 job 启动"。
+        任何后续轮次。带 deadline 时会取消并收口超时的调度 task。
         """
         task, self._task = self._task, None
         if task is None:
             return
         self._stop.set()
         try:
-            await task
+            if deadline is None:
+                await task
+            elif deadline.expired():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                raise TimeoutError
+            else:
+                await wait_for_deadline(task, deadline)
+        except TimeoutError:
+            log.error("BackgroundScheduler stop deadline exceeded")
+            raise
         except asyncio.CancelledError:
             # 区分两种取消：调度循环自身被取消（如事件循环收尾）→ 吞掉；
             # 调用方自己被取消（await 被打断，循环其实没停）→ 继续向上传播
@@ -173,16 +178,21 @@ class BackgroundScheduler:
             if not deadlines:
                 await self._stop.wait()
                 return
-            wait = max(self._MIN_TICK_SECONDS, min(deadlines) - self._clock())
-            try:
-                await asyncio.wait_for(self._stop.wait(), timeout=wait)
-                return
-            except TimeoutError:
-                pass
+            wait = min(deadlines) - self._clock.monotonic()
+            if wait <= 0:
+                await self._clock.yield_once()
+            else:
+                try:
+                    await wait_for_deadline(
+                        self._stop.wait(), Deadline.after(self._clock, wait)
+                    )
+                    return
+                except TimeoutError:
+                    pass
             await self._run_due_jobs()
 
     async def _run_due_jobs(self) -> None:
-        now = self._clock()
+        now = self._clock.monotonic()
         for job in list(self._jobs.values()):
             if job.next_run > now:
                 continue

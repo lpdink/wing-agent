@@ -173,7 +173,7 @@ class TestRetryDefaults:
         provider = FakeProvider(config=FakeConfig())
         obj = _AsyncCallable(provider, fail_times=10)
         # 失败 10 次后第 11 次成功（总尝试 = max_retries + 1）
-        with mock.patch("wing.common.with_retry.asyncio.sleep", new=_noop_sleep):
+        with mock.patch("wing.common.clock.asyncio.sleep", new=_noop_sleep):
             result = asyncio.run(obj.run())
         assert result == "ok"
         assert obj.calls == DEFAULT_MAX_RETRIES + 1
@@ -182,7 +182,7 @@ class TestRetryDefaults:
         """超过最大重试次数后抛出异常。"""
         provider = FakeProvider(config=FakeConfig())
         obj = _AsyncCallable(provider, fail_times=11)
-        with mock.patch("wing.common.with_retry.asyncio.sleep", new=_noop_sleep):
+        with mock.patch("wing.common.clock.asyncio.sleep", new=_noop_sleep):
             with pytest.raises(RuntimeError, match="boom"):
                 asyncio.run(obj.run())
         assert obj.calls == DEFAULT_MAX_RETRIES + 1
@@ -203,7 +203,7 @@ class TestRetryDelayCap:
         async def fake_sleep(delay):
             sleeps.append(delay)
 
-        with mock.patch("wing.common.with_retry.asyncio.sleep", new=fake_sleep):
+        with mock.patch("wing.common.clock.asyncio.sleep", new=fake_sleep):
             asyncio.run(obj.run())
 
         # base_delay=3 -> 3,6,12,24,48,96,192->clamp 180,180,180,180
@@ -220,7 +220,7 @@ class TestRetryDelayCap:
         async def fake_sleep(delay):
             sleeps.append(delay)
 
-        with mock.patch("wing.common.with_retry.asyncio.sleep", new=fake_sleep):
+        with mock.patch("wing.common.clock.asyncio.sleep", new=fake_sleep):
             asyncio.run(obj.run())
 
         # 3,6,12->clamp 10, 20->clamp 10, 40->clamp 10
@@ -235,7 +235,7 @@ class TestRetryConfigurable:
         """config.max_retries 被装饰器采用。"""
         provider = FakeProvider(config=FakeConfig(max_retries=3, max_retry_delay=180.0))
         obj = _AsyncCallable(provider, fail_times=3)
-        with mock.patch("wing.common.with_retry.asyncio.sleep", new=_noop_sleep):
+        with mock.patch("wing.common.clock.asyncio.sleep", new=_noop_sleep):
             result = asyncio.run(obj.run())
         assert result == "ok"
         assert obj.calls == 4
@@ -259,7 +259,7 @@ class TestRetryConfigurable:
                 return "ok"
 
         obj = Explicit(provider)
-        with mock.patch("wing.common.with_retry.asyncio.sleep", new=_noop_sleep):
+        with mock.patch("wing.common.clock.asyncio.sleep", new=_noop_sleep):
             result = asyncio.run(obj.run())
         assert result == "ok"
         assert obj.calls == 3
@@ -285,7 +285,7 @@ class TestRetryOnFilter:
                 raise RuntimeError("transport")
 
         obj = Callable_()
-        with mock.patch("wing.common.with_retry.asyncio.sleep", new=_noop_sleep):
+        with mock.patch("wing.common.clock.asyncio.sleep", new=_noop_sleep):
             with pytest.raises(RuntimeError, match="transport"):
                 asyncio.run(obj.run())
         assert obj.calls == 1  # 不在过滤名单 → 不重试
@@ -309,7 +309,7 @@ class TestRetryOnFilter:
                 return "ok"
 
         obj = Callable_()
-        with mock.patch("wing.common.with_retry.asyncio.sleep", new=_noop_sleep):
+        with mock.patch("wing.common.clock.asyncio.sleep", new=_noop_sleep):
             result = asyncio.run(obj.run())
         assert result == "ok"
         assert obj.calls == 3
@@ -337,7 +337,7 @@ class TestShouldRetryFilter:
             "wing.common.with_retry._retry_observer",
             lambda subject, exc, exhausted: observed.append((subject, exc, exhausted)),
         )
-        monkeypatch.setattr("wing.common.with_retry.asyncio.sleep", record_sleep)
+        monkeypatch.setattr("wing.common.clock.asyncio.sleep", record_sleep)
 
         host = Flaky()
 
@@ -387,7 +387,7 @@ class TestShouldRetryFilter:
         async def record_sleep(delay: float) -> None:
             sleeps.append(delay)
 
-        monkeypatch.setattr("wing.common.with_retry.asyncio.sleep", record_sleep)
+        monkeypatch.setattr("wing.common.clock.asyncio.sleep", record_sleep)
 
         host = Flaky()
 
@@ -446,7 +446,7 @@ class TestShouldRetryFilter:
             "wing.common.with_retry._retry_observer",
             lambda subject, exc, exhausted: observed.append((subject, exc, exhausted)),
         )
-        monkeypatch.setattr("wing.common.with_retry.asyncio.sleep", record_sleep)
+        monkeypatch.setattr("wing.common.clock.asyncio.sleep", record_sleep)
 
         host = Flaky()
 
@@ -495,7 +495,7 @@ class TestShouldRetryFilter:
         async def record_sleep(delay: float) -> None:
             sleeps.append(delay)
 
-        monkeypatch.setattr("wing.common.with_retry.asyncio.sleep", record_sleep)
+        monkeypatch.setattr("wing.common.clock.asyncio.sleep", record_sleep)
 
         host = Flaky()
 
@@ -544,7 +544,7 @@ class TestRetryLabel:
                     return "ok"
 
             obj = Callable_()
-            with mock.patch("wing.common.with_retry.asyncio.sleep", new=_noop_sleep):
+            with mock.patch("wing.common.clock.asyncio.sleep", new=_noop_sleep):
                 assert asyncio.run(obj.run()) == "ok"
 
             notices = [e for e in events if isinstance(e, NoticeEvent)]

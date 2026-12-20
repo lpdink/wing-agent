@@ -1,9 +1,9 @@
-import asyncio
 import inspect
 from collections.abc import AsyncIterator, Callable
 from functools import wraps
 from typing import Any
 
+from .clock import Clock, coerce_clock
 from .logger import log
 
 
@@ -131,6 +131,7 @@ async def _await_backoff(
     exc: Exception,
     base_delay: float,
     max_delay: float,
+    clock: Clock,
 ) -> None:
     """一次失败后的退避阶梯（日志 → 前端通知 → 睡眠），协程与生成器两条路径共用。"""
     log.error(
@@ -140,7 +141,7 @@ async def _await_backoff(
     delay = min(base_delay * (2**attempt), max_delay)
     _emit_retry_event(attempt, max_retries, subject, exc, delay)
     _notify_retry_observer(observer_subject, exc, exhausted=False)
-    await asyncio.sleep(delay)
+    await clock.sleep(delay)
 
 
 def with_retry(
@@ -152,6 +153,7 @@ def with_retry(
     *,
     observer_subject: str | None = None,
     should_retry: Callable[[Exception], bool] | None = None,
+    clock: Clock | None = None,
 ) -> Callable:
     """指数退避重试。支持协程、异步生成器和返回异步迭代器的同步工厂。
 
@@ -178,6 +180,13 @@ def with_retry(
     def decorator(func: Callable) -> Callable:
         fn_name = getattr(func, "__name__", repr(func))
         subject = label or fn_name
+
+        def resolve_clock(args: tuple[Any, ...]) -> Clock:
+            selected = clock
+            if selected is None and args:
+                selected = getattr(args[0], "_clock", None)
+            return coerce_clock(selected)
+
         # 装饰器拿到的是裸 `Callable`，两个 wrapper 的签名在这里没有可保留的
         # 精度：模块级 ParamSpec 只会让 ty 报 out-of-scope（见 #307 的依赖升级）。
         if inspect.iscoroutinefunction(func):
@@ -187,6 +196,7 @@ def with_retry(
                 resolved_retries, resolved_max_delay = _resolve_retry_params(
                     args[0] if args else None, max_retries, max_delay
                 )
+                retry_clock = resolve_clock(args)
                 last_exc: Exception | None = None
                 for attempt in range(resolved_retries + 1):
                     try:
@@ -207,6 +217,7 @@ def with_retry(
                             exc=e,
                             base_delay=base_delay,
                             max_delay=resolved_max_delay,
+                            clock=retry_clock,
                         )
                 raise last_exc  # ty: ignore # unreachable
 
@@ -220,6 +231,7 @@ def with_retry(
             resolved_retries, resolved_max_delay = _resolve_retry_params(
                 args[0] if args else None, max_retries, max_delay
             )
+            retry_clock = resolve_clock(args)
             last_exc: Exception | None = None
             for attempt in range(resolved_retries + 1):
                 try:
@@ -242,6 +254,7 @@ def with_retry(
                         exc=e,
                         base_delay=base_delay,
                         max_delay=resolved_max_delay,
+                        clock=retry_clock,
                     )
 
         return async_gen_wrapper
