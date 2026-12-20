@@ -80,6 +80,9 @@ EVENT_DRAIN_SLICE_SECONDS = 0.002
 # 回收时关闭连接的上界（秒）：对手正是"不读的客户端"，回收路径自己不能挂住。
 CLOSE_TIMEOUT_SECONDS = 5.0
 
+# Covers the agent shutdown staircase (6s × 3) with room for scheduler cleanup.
+SERVER_SHUTDOWN_TIMEOUT_SECONDS = 30.0
+
 # Account for escaping in chunk envelopes in addition to the 64 MiB reassembled payload.
 MAX_PENDING_EVENT_BYTES = 128 * 1024 * 1024
 
@@ -536,7 +539,7 @@ class GatewayServer:
 
     async def stop_background(self) -> None:
         """停止后台任务并在五秒内收口已排队的 session teardown。"""
-        deadline = Deadline.after(self._clock, 5)
+        deadline = Deadline.after(self._clock, SERVER_SHUTDOWN_TIMEOUT_SECONDS)
         try:
             await self._stop_wake()
             await self._background.stop(deadline)

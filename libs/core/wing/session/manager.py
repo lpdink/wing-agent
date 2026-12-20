@@ -1098,16 +1098,25 @@ class SessionManager:
         return True, "released"
 
     async def wait_teardowns(self, deadline: Deadline | None = None) -> None:
-        """等待在途拆解，并在显式预算耗尽时报告未完成 task。"""
+        """等待在途拆解，预算耗尽时先取消并收口 pending task。"""
         while pending := [t for t in self._teardowns if not t.done()]:
+            if deadline is not None and deadline.expired():
+                names = ", ".join(task.get_name() for task in pending)
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                raise TimeoutError(
+                    f"session teardown deadline exceeded; pending tasks: {names or '<none>'}"
+                ) from None
             operation = asyncio.gather(*pending, return_exceptions=True)
             if deadline is None:
                 await operation
                 continue
-            names = ", ".join(task.get_name() for task in pending if not task.done())
+            names = ", ".join(task.get_name() for task in pending)
             try:
                 await wait_for_deadline(operation, deadline)
             except TimeoutError:
+                await asyncio.gather(*pending, return_exceptions=True)
                 raise TimeoutError(
                     f"session teardown deadline exceeded; pending tasks: {names or '<none>'}"
                 ) from None

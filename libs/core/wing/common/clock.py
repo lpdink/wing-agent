@@ -70,6 +70,9 @@ class Deadline:
     def expired(self) -> bool:
         return self.clock.monotonic() >= self.at
 
+    def overdue(self) -> float:
+        return max(0.0, self.clock.monotonic() - self.at)
+
     async def sleep_until(self) -> None:
         remaining = self.remaining()
         if remaining > 0:
@@ -166,9 +169,14 @@ class VirtualClock:
     async def run_until_idle(self) -> None:
         """Run ready tasks without advancing virtual time or waiting for I/O."""
         loop = asyncio.get_running_loop()
+        ready = getattr(loop, "_ready", None)
+        if ready is None:
+            raise RuntimeError(
+                "virtual clock requires an event loop with a ready queue"
+            )
         for _ in range(1000):
             await asyncio.sleep(0)
-            if not getattr(loop, "_ready", ()):
+            if not ready:
                 return
         raise RuntimeError("virtual clock did not become idle")
 

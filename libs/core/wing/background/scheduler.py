@@ -140,8 +140,7 @@ class BackgroundScheduler:
         """停止调度循环（幂等）。
 
         会等待**正在执行**的 job 跑完（`await task` 语义），但不会再触发
-        任何后续轮次——调用方（gateway lifespan shutdown）需要的是
-        "停止后不再有新的 job 启动"。
+        任何后续轮次。带 deadline 时会取消并收口超时的调度 task。
         """
         task, self._task = self._task, None
         if task is None:
@@ -150,6 +149,10 @@ class BackgroundScheduler:
         try:
             if deadline is None:
                 await task
+            elif deadline.expired():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                raise TimeoutError
             else:
                 await wait_for_deadline(task, deadline)
         except TimeoutError:

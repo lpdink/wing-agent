@@ -1,4 +1,3 @@
-import asyncio  # noqa: F401 - existing tests patch this module attribute
 import inspect
 from collections.abc import AsyncIterator, Callable
 from functools import wraps

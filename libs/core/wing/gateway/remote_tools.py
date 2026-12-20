@@ -247,14 +247,13 @@ class RemoteToolManager:
             )
             return False
         pending = self._pending.get(call_id)
-        if pending is not None:
-            overdue = -pending.deadline.remaining()
-            if overdue >= 0:
-                log.debug(
-                    f"RemoteToolManager: ignored late result for call {call_id!r} "
-                    f"from {client_id!r} ({overdue:.6f}s past deadline)"
-                )
-                return False
+        if pending is not None and pending.deadline.expired():
+            overdue = pending.deadline.overdue()
+            log.debug(
+                f"RemoteToolManager: ignored late result for call {call_id!r} "
+                f"from {client_id!r} ({overdue:.6f}s past deadline)"
+            )
+            return False
         calls.discard(call_id)
         self._pending.pop(call_id, None)
         if pending is None or pending.future.done():

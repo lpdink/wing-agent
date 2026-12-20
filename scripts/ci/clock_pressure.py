@@ -13,11 +13,11 @@ _MAX_WORKERS = 64
 
 def stop_process(process: subprocess.Popen[bytes]) -> None:
     if process.poll() is None:
-        process.send_signal(signal.SIGTERM)
+        os.killpg(process.pid, signal.SIGTERM)
     try:
         process.wait(timeout=2)
     except subprocess.TimeoutExpired:
-        process.kill()
+        os.killpg(process.pid, signal.SIGKILL)
         process.wait()
 
 
@@ -61,7 +61,7 @@ def main() -> int:
     workers = start_workers(args.workers)
     command_process: subprocess.Popen[bytes] | None = None
     try:
-        command_process = subprocess.Popen(command)
+        command_process = subprocess.Popen(command, start_new_session=True)
         try:
             return command_process.wait()
         except KeyboardInterrupt:

@@ -62,9 +62,7 @@ class ProviderPool:
         self._clock = clock
 
     def _create(self, config: ProviderConfig) -> ModelProvider:
-        provider = create_provider(config)
-        provider._clock = self._clock
-        return provider
+        return create_provider(config, clock=self._clock)
 
     def inflight(self) -> dict[str, int]:
         """Snapshot calls on current instances and instances draining after reload."""

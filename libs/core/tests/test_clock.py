@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
@@ -197,7 +198,7 @@ async def test_remote_tool_budget_covers_send_and_rejects_late_reply() -> None:
             self.call_id: str | None = None
 
         async def send_text(self, payload: str) -> None:
-            self.call_id = __import__("json").loads(payload)["call_id"]
+            self.call_id = json.loads(payload)["call_id"]
             await self.clock.sleep(4)
 
     clock = VirtualClock()
@@ -219,8 +220,6 @@ async def test_remote_tool_budget_covers_send_and_rejects_late_reply() -> None:
 
 @pytest.mark.asyncio
 async def test_teardown_deadline_reports_session_task() -> None:
-    from wing.common.clock import Deadline
-
     clock = VirtualClock()
     manager = SessionManager(
         {"memory": MemorySessionStore()}, default_backend="memory", clock=clock
@@ -232,6 +231,7 @@ async def test_teardown_deadline_reports_session_task() -> None:
 
     session.aclose = slow_close  # type: ignore[method-assign]
     manager.evict(session.session_id, reason="test")
+    teardown_task = next(iter(manager._teardowns))
     waiter = asyncio.create_task(manager.wait_teardowns(Deadline.after(clock, 1)))
     await clock.run_until_idle()
     clock.advance(1)
@@ -239,6 +239,7 @@ async def test_teardown_deadline_reports_session_task() -> None:
 
     with pytest.raises(TimeoutError, match=f"teardown:{session.session_id}"):
         await waiter
+    assert teardown_task.cancelled()
 
 
 @pytest.mark.asyncio

@@ -229,7 +229,7 @@ class TestPoolReset:
         pool = ProviderPool()
         old = pool.get("default")
 
-        def _boom(cfg):
+        def _boom(cfg, *, clock=None):
             raise RuntimeError("boom")
 
         monkeypatch.setattr(pool_mod, "create_provider", _boom)
