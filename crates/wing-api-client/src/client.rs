@@ -1367,6 +1367,7 @@ mod tests {
                 "/api/session/create",
                 "/api/session/create",
                 "/api/session/subscribe",
+                "/api/session/subscribe",
                 "/api/session/send",
             ]
         );

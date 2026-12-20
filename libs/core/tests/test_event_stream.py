@@ -90,20 +90,34 @@ def test_invalid_and_high_water_cursors_return_explicit_results() -> None:
     event = _text("s-1")
     stream.observe(event)
     assert event.cursor is not None
-    base = dict(
+    base = StreamCursor(
         epoch=event.cursor.epoch,
         session_id="s-1",
         generation=0,
         seq=0,
     )
     assert (
-        stream.recovery("s-1", StreamCursor(**{**base, "seq": 2})).fallback_reason
+        stream.recovery(
+            "s-1",
+            StreamCursor(
+                epoch=base.epoch,
+                session_id=base.session_id,
+                generation=base.generation,
+                seq=2,
+            ),
+        ).fallback_reason
         == "invalid"
     )
-    assert stream.recovery("s-1", StreamCursor(**base)).completion_cursor is not None
+    assert stream.recovery("s-1", base).completion_cursor is not None
     assert (
         stream.recovery(
-            "s-1", StreamCursor(**{**base, "session_id": "other"})
+            "s-1",
+            StreamCursor(
+                epoch=base.epoch,
+                session_id="other",
+                generation=base.generation,
+                seq=base.seq,
+            ),
         ).fallback_reason
         == "invalid"
     )
