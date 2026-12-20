@@ -1,0 +1,6 @@
+{
+  "files": {
+    "output.txt": "one\ntwo\nthree\n"
+  },
+  "verifier_version": 1
+}

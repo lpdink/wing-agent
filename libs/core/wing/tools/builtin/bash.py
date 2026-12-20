@@ -13,6 +13,7 @@
 import asyncio
 import codecs
 import os
+import shlex
 import time
 from pathlib import Path
 
@@ -352,9 +353,32 @@ async def _join(
     return list(pending)
 
 
+def _sandboxed_command(command: str) -> str:
+    backend = os.environ.get("WING_EVAL_TOOL_SANDBOX")
+    if backend == "sandbox-exec":
+        profile = os.environ.get("WING_EVAL_SANDBOX_PROFILE")
+        if profile:
+            return shlex.join([backend, "-f", profile, "/bin/sh", "-c", command])
+    if backend == "bwrap":
+        workspace = os.environ.get("WING_EVAL_WORKSPACE")
+        if workspace:
+            blocked = [
+                item
+                for item in os.environ.get("WING_EVAL_DENY_ROOTS", "").split(os.pathsep)
+                if item
+            ]
+            prefix = [backend, "--die-with-parent", "--ro-bind", "/", "/"]
+            for path in blocked:
+                prefix.extend(["--tmpfs", path])
+            prefix.extend(["--bind", workspace, workspace, "--chdir", workspace])
+            return shlex.join([*prefix, "/bin/sh", "-c", command])
+    return command
+
+
 async def _execute_command(command: str, ctx: ToolContext, timeout: int) -> str:
     """Execute a shell command with interrupt hook for process cleanup."""
     cwd = tool_cwd(ctx)
+    command = _sandboxed_command(command)
     origin = tool_execution_origin()
     env = {**os.environ, "WING_SESSION_ID": ctx.session_id}
     for key, value in (

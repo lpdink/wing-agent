@@ -3,6 +3,7 @@ from pathlib import Path
 
 from wing.agent import ToolContext
 from wing.agent.tool_context import tool_cwd
+from wing.tools.internal.eval_boundary import check_path
 
 
 def resolve_path(path: str, ctx: ToolContext | None = None) -> str:
@@ -12,9 +13,9 @@ def resolve_path(path: str, ctx: ToolContext | None = None) -> str:
     workspace directory.
     """
     if os.path.isabs(path):
-        return path
+        return check_path(path)
     if ctx is not None:
         cwd = tool_cwd(ctx)
         if cwd is not None:
-            return str(Path(cwd) / path)
-    return os.path.abspath(path)
+            return check_path(str(Path(cwd) / path))
+    return check_path(os.path.abspath(path))
