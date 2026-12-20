@@ -16,13 +16,21 @@ import httpx
 
 from wing.common.logger import log
 from wing.config import get_headers
+from wing.provider.assembler import ResponseAssembler
+from wing.provider.events import (
+    BlockFinished,
+    BlockStarted,
+    GenerationFinished,
+    TextDelta,
+    ToolArgumentsDelta,
+    UsageSnapshot,
+)
 from wing.provider.base import (
     ModelProvider,
     PendingToolView,
     RequestOptions,
     StreamAccumulator,
     configured_thinking,
-    parse_tool_args,
     pending_views,
 )
 from wing.provider.openai.serialize import _SerializeMixin
@@ -40,10 +48,8 @@ from wing.provider.transport import (
 from wing.schema import (
     CachePart,
     LLMResponse,
-    LLMUsage,
     Message,
     Tool,
-    ToolCall,
 )
 from wing.schema.cache import SYSTEM_WIRE, tools_label
 
@@ -122,7 +128,7 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
             async for item in self._generate_stream(body, model, accumulator):
                 yield item
         else:
-            async for item in self._generate_sync(body, model):
+            async for item in self._generate_sync(body, model, accumulator):
                 yield item
 
     def create_accumulator(self) -> StreamAccumulator:
@@ -138,6 +144,8 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         state = accumulator.state if accumulator is not None else None
         if not isinstance(state, _OAIStreamState):
             return None
+        if state.assembler is not None:
+            return state.assembler.snapshot_blocks()
         if not (
             state.reasoning_chunks or state.content_chunks or state.final_tool_calls
         ):
@@ -161,6 +169,8 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         state = accumulator.state if accumulator is not None else None
         if not isinstance(state, _OAIStreamState):
             return []
+        if state.assembler is not None:
+            return state.assembler.pending_tool_calls()
         return pending_views(state.pending)
 
     def unfinished_tool_calls(self, accumulator: StreamAccumulator | None) -> int:
@@ -168,6 +178,8 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         state = accumulator.state if accumulator is not None else None
         if not isinstance(state, _OAIStreamState):
             return 0
+        if state.assembler is not None:
+            return state.assembler.unfinished_tool_calls()
         return len(state.pending)
 
     async def _close_transport(self) -> None:
@@ -272,7 +284,10 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
     # ─── Non-streaming ────────────────────────────────────────────
 
     async def _generate_sync(
-        self, body: dict, model: str
+        self,
+        body: dict,
+        model: str,
+        accumulator: StreamAccumulator | None = None,
     ) -> AsyncIterator[LLMResponse]:
         t0 = time.monotonic()
         resp = await await_post(
@@ -286,9 +301,6 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         log.info("[DONE] openai_compat sync call")
 
         choices = data.get("choices") or []
-        # 空 choices / 缺 message 折成空响应——与 Anthropic 侧 `content: []` 同判据。不抛：这类响应本来就没有内容可
-        # 交付，而抛异常会被 `with_retry(retry_on=None)` 当成抖动重投 10 次（压缩一次 40 万 token 起）。但错误体会被
-        # 整条丢掉，留一行带 request_id 的日志当现场。
         choice = choices[0] if choices else {}
         message = choice.get("message") or {}
         if not message:
@@ -297,44 +309,71 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                 f"(request_id={request_id}, choices={len(choices)}, "
                 f"keys={sorted(data)}){payload_error_snippet(data)}"
             )
-        # 缺字段 / 显式 null 折成空串与空对象，不在解析里抛（与流式路径同一条判据）。
-        tool_calls: list[ToolCall] = []
-        for tc in message.get("tool_calls") or []:
-            function = tc.get("function") or {}
-            args, args_error = parse_tool_args(function.get("arguments") or "")
-            tool_calls.append(
-                ToolCall(
-                    id=tc.get("id") or "",
-                    name=function.get("name") or "",
-                    arguments=args,
-                    arguments_error=args_error,
-                )
-            )
 
-        prompt_tokens, completion_tokens, cached_tokens = _usage_of(
-            data.get("usage") or {}
+        assembler = ResponseAssembler(model=model, request_id=request_id)
+        if accumulator is not None:
+            state = _OAIStreamState(assembler=assembler)
+            accumulator.state = state
+
+        events = self._sync_events(data, choice, message, request_id)
+        assembler.consume(events)
+        completion_tokens = _usage_of(data.get("usage") or {})[1]
+        yield assembler.finish(
+            first_chunk_rt_ms=elapsed * 1000,
+            tokens_per_sec=completion_tokens / elapsed if elapsed > 0 else 0.0,
         )
 
-        yield LLMResponse(
-            content=message.get("content"),
-            reasoning_content=message.get("reasoning_content"),
-            tool_calls=tool_calls or None,
-            tool_attempted=bool(message.get("function_call")),
-            content_blocks=self._build_content_blocks(
-                message.get("reasoning_content"), message.get("content"), tool_calls
-            ),
-            usage=LLMUsage(
+    @staticmethod
+    def _sync_events(data: dict, choice: dict, message: dict, request_id: str) -> list:
+        events = []
+        reasoning = message.get("reasoning_content")
+        content = message.get("content")
+        if reasoning:
+            events.extend(
+                (
+                    BlockStarted(index=0, kind="thinking"),
+                    TextDelta(0, reasoning, "thinking"),
+                )
+            )
+        if content:
+            events.extend(
+                (BlockStarted(index=1, kind="text"), TextDelta(1, content, "text"))
+            )
+
+        for tool_index, tool_call in enumerate(
+            message.get("tool_calls") or [], start=2
+        ):
+            function = tool_call.get("function") or {}
+            events.append(
+                BlockStarted(
+                    index=tool_index,
+                    kind="tool_use",
+                    tool_id=tool_call.get("id") or "",
+                    tool_name=function.get("name") or "",
+                )
+            )
+            arguments = function.get("arguments") or ""
+            if arguments:
+                events.append(ToolArgumentsDelta(tool_index, arguments))
+            events.append(BlockFinished(tool_index))
+
+        usage_data = data.get("usage") or {}
+        prompt_tokens, completion_tokens, cached_tokens = _usage_of(usage_data)
+        events.append(
+            UsageSnapshot(
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 cached_tokens=cached_tokens,
-                # 非流式没有逐 token 时序：首 token RT 不可知，退化为整个请求耗时
-                first_chunk_rt_ms=elapsed * 1000,
-                tokens_per_sec=completion_tokens / elapsed if elapsed > 0 else 0.0,
-                model=model,
                 request_id=request_id,
-                stop_reason=choice.get("finish_reason"),
-            ),
+            )
         )
+        events.append(
+            GenerationFinished(
+                stop_reason=choice.get("finish_reason"),
+                empty=not bool(message),
+            )
+        )
+        return events
 
     # ─── Streaming ────────────────────────────────────────────────
 
@@ -346,23 +385,15 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         resp = await open_stream(self._client, req, self.timeout_first_chunk)
 
         request_id = resp.headers.get("x-request-id", "")
-        # 响应头到达时刻（首包 RT）——只是首 token RT 的兜底：本地/自建服务端
-        # 常常先把流打开（头 + 空 role 帧）再排队/预填充，头到得早不说明有生成。
         header_rt_ms = (time.monotonic() - t0) * 1000
         log.info("[DONE] openai_compat response header received")
 
-        # 累积状态装入 caller 持有的容器（每次尝试重置——重试重传时
-        # 快照只反映当前尝试，与消费者看到的内容一致）
-        state = _OAIStreamState()
+        assembler = ResponseAssembler(model=model, request_id=request_id)
+        state = _OAIStreamState(assembler=assembler)
         if accumulator is not None:
             accumulator.state = state
 
         def ttft_ms() -> float:
-            """首 token RT：请求发出 → 首个正文/思考/tool 增量到达。
-
-            流内尚未产出任何生成（空响应 / 立即失败）时退回首包 RT——一个
-            下界，不代表完整等待（空流可以持续任意久）。
-            """
             if state.first_token_ts is None:
                 return header_rt_ms
             return (state.first_token_ts - t0) * 1000
@@ -380,84 +411,110 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                 choices = chunk.get("choices") or []
                 choice = choices[0] if choices else None
                 delta = choice.get("delta", {}) if choice else {}
-
-                # Usage（通常在最后一个 chunk）
-                prompt_tokens, completion_tokens, cached_tokens = _usage_of(
-                    chunk.get("usage") or {}
-                )
-
                 reasoning = delta.get("reasoning_content")
                 content = delta.get("content")
+                tool_events = self._stream_events(choice, reasoning, content)
 
-                if reasoning:
-                    state.reasoning_chunks.append(reasoning)
-                if content:
-                    state.content_chunks.append(content)
+                if reasoning or content or delta.get("tool_calls"):
+                    if state.first_token_ts is None:
+                        state.first_token_ts = time.monotonic()
 
-                # 正文 / 思考 / tool 参数增量都是模型解码产出，都要打点：纯 tool call 响应缺了 tool 分支，decode TPS
-                # 恒为 0。按原始 delta 判断而非解析产物（首片可能只带 id / name）；该时刻同时是首 token RT 的计时点。
-                if state.first_token_ts is None and (
-                    content or reasoning or delta.get("tool_calls")
-                ):
-                    state.first_token_ts = time.monotonic()
-
-                # 终止原因（stop / length / tool_calls）——首个非空值生效
-                if state.stop_reason is None and choice is not None:
-                    state.stop_reason = choice.get("finish_reason")
-
-                tcs, deltas = (
-                    self._process_tool_deltas(choice, state.pending)
-                    if choice
-                    else (None, None)
-                )
-                if tcs:
-                    state.final_tool_calls.extend(tcs)
+                completion_tokens = 0
+                if "usage" in chunk:
+                    usage_data = chunk.get("usage") or {}
+                    prompt_tokens, completion_tokens, cached_tokens = _usage_of(
+                        usage_data
+                    )
+                    tool_events.append(
+                        UsageSnapshot(
+                            prompt_tokens=prompt_tokens,
+                            completion_tokens=completion_tokens,
+                            cached_tokens=cached_tokens,
+                            request_id=request_id,
+                        )
+                    )
+                if choice is not None and choice.get("finish_reason") == "tool_calls":
+                    for index in self._tool_indexes(choice, state):
+                        tool_events.append(BlockFinished(index))
+                if choice is not None and choice.get("finish_reason") is not None:
+                    tool_events.append(GenerationFinished(choice.get("finish_reason")))
 
                 decode_tps = 0.0
                 if completion_tokens > 0 and state.first_token_ts is not None:
                     decode_elapsed = time.monotonic() - state.first_token_ts
                     if decode_elapsed > 0:
                         decode_tps = completion_tokens / decode_elapsed
-
-                chunk_usage = LLMUsage(
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    cached_tokens=cached_tokens,
+                response = assembler.consume(
+                    tool_events,
                     first_chunk_rt_ms=ttft_ms(),
                     tokens_per_sec=decode_tps,
-                    model=model,
-                    request_id=request_id,
-                    # 此刻已知的终止原因（标准帧序下 usage 帧在 finish_reason 之后到达）：带上它直播路径才看得到
-                    # length ≠ stop。帧序反了也不丢——终结帧永远携带权威值，取值侧按帧全量捕获。
-                    stop_reason=state.stop_reason,
                 )
+                self._sync_compat_state(state, assembler)
+                if response is not None:
+                    yield response
 
-                yield LLMResponse(
-                    content=content,
-                    reasoning_content=reasoning,
-                    tool_calls=tcs,
-                    tool_call_deltas=deltas,
-                    tool_attempted=bool(
-                        delta.get("tool_calls") or delta.get("function_call")
-                    ),
-                    usage=chunk_usage,
-                )
-
-            # 流结束：产出权威 content_blocks（ReActLoop 以此为 Message 唯一组装依据）。usage 只带零 token 元
-            # 信息——非零 usage 已由带内 usage chunk 触发过 metrics 发射，此处再附着会造成 token 双计。
-            # stop_reason 随最终 usage 传导（截断审计：length ≠ stop）。
-            yield LLMResponse(
-                content_blocks=self._build_content_blocks(
-                    "".join(state.reasoning_chunks) or None,
-                    "".join(state.content_chunks) or None,
-                    state.final_tool_calls,
-                ),
-                usage=LLMUsage(
-                    first_chunk_rt_ms=ttft_ms(),
-                    model=model,
-                    request_id=request_id,
-                    stop_reason=state.stop_reason,
-                ),
+            assembler.consume([GenerationFinished()])
+            yield assembler.finish(
+                first_chunk_rt_ms=ttft_ms(),
+                include_usage=False,
+                include_flat=False,
             )
+            self._sync_compat_state(state, assembler)
         finally:
             await resp.aclose()
+
+    @staticmethod
+    def _stream_events(
+        choice: dict | None, reasoning: str | None, content: str | None
+    ) -> list:
+        events = []
+        if reasoning:
+            events.extend(
+                (
+                    BlockStarted(index=0, kind="thinking"),
+                    TextDelta(0, reasoning, "thinking"),
+                )
+            )
+        if content:
+            events.extend(
+                (BlockStarted(index=1, kind="text"), TextDelta(1, content, "text"))
+            )
+        for tool_call in (choice or {}).get("delta", {}).get("tool_calls") or []:
+            tool_index = tool_call.get("index", 0) + 2
+            function = tool_call.get("function") or {}
+            events.append(
+                BlockStarted(
+                    index=tool_index,
+                    kind="tool_use",
+                    tool_id=tool_call.get("id") or "",
+                    tool_name=function.get("name") or "",
+                )
+            )
+            arguments = function.get("arguments") or ""
+            if arguments:
+                events.append(ToolArgumentsDelta(tool_index, arguments))
+        return events
+
+    @staticmethod
+    def _tool_indexes(choice: dict, state: _OAIStreamState) -> list[int]:
+        indexes = {
+            index + 2
+            for index in (
+                tc.get("index", 0)
+                for tc in choice.get("delta", {}).get("tool_calls") or []
+            )
+        }
+        if state.assembler is not None:
+            indexes.update(state.assembler.unfinished_tool_indexes())
+        return sorted(indexes)
+
+    @staticmethod
+    def _sync_compat_state(
+        state: _OAIStreamState, assembler: ResponseAssembler
+    ) -> None:
+        reasoning, content, final_tools, pending = assembler.compatibility_state()
+        state.reasoning_chunks = reasoning
+        state.content_chunks = content
+        state.stop_reason = assembler.stop_reason
+        state.final_tool_calls = final_tools
+        state.pending = pending

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from wing.provider.assembler import ResponseAssembler
+
 from wing.provider.base import parse_tool_args
 from wing.schema import (
     ContentBlock,
@@ -36,6 +38,8 @@ class _OAIStreamState:
     pending: dict[int, PendingCall] = field(default_factory=dict)
     first_token_ts: float | None = None
     stop_reason: str | None = None
+    # Compatibility projection for callers that inspect the old opaque state.
+    assembler: ResponseAssembler | None = None
 
 
 class _StreamMixin:
