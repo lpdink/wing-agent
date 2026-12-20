@@ -1,0 +1,6 @@
+{
+  "files": {
+    "src/config.txt": "retries=3\n"
+  },
+  "verifier_version": 1
+}

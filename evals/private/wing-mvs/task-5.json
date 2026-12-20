@@ -1,0 +1,6 @@
+{
+  "files": {
+    "src/state.txt": "start\ncontinued\ncomplete\n"
+  },
+  "verifier_version": 1
+}

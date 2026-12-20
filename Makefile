@@ -1,4 +1,4 @@
-.PHONY: check check-python check-rust test test-python test-python-cov test-python-html test-eventbus-scale test-rust test-rust-cov test-rust-html test-probe test-probe-cov test-probe-cov-html fmt fmt-python fmt-rust fmt-check fmt-check-python fmt-check-rust export-cov-python patch-cov-python patch-cov-python-json patch-cov-rust run install gateway demo capacity capacity-selftest
+.PHONY: check check-python check-rust test test-python test-evals test-python-cov test-python-html test-eventbus-scale test-rust test-rust-cov test-rust-html test-probe test-probe-cov test-probe-cov-html fmt fmt-python fmt-rust fmt-check fmt-check-python fmt-check-rust export-cov-python patch-cov-python patch-cov-python-json patch-cov-rust run install gateway demo capacity capacity-selftest
 
 # ── 演示素材 ──────────────────────────────────────────────────
 
@@ -84,6 +84,11 @@ PYTEST_WORKER_ARGS = $(if $(filter 1,$(PYTEST_WORKERS)),,--dist loadfile -n $(PY
 test-python:
 	uv run pytest libs/wing_hooks/tests/ $(PYTEST_WORKER_ARGS)
 	uv run pytest libs/core/tests/ libs/wing-sdk/tests/ $(PYTEST_WORKER_ARGS)
+	$(MAKE) test-evals
+
+test-evals:
+	uv run pytest scripts/evals/tests/
+	uv run python scripts/evals/run.py selftest
 
 test-python-cov:
 	uv run pytest libs/wing_hooks/tests/ --cov --cov-report= $(PYTEST_WORKER_ARGS)

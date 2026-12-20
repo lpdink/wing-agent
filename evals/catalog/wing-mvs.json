@@ -1,0 +1,158 @@
+{
+  "suite": "wing-mvs",
+  "version": 1,
+  "tasks": [
+    {
+      "task_id": "task-1",
+      "version": 1,
+      "prompt": "Update src/value.txt to the normalized value fixed.",
+      "tools": [
+        "Read",
+        "Write",
+        "Edit",
+        "Bash"
+      ],
+      "writable_paths": [
+        "."
+      ],
+      "deadline_seconds": 30,
+      "max_tokens": 2000,
+      "seed_hash": "sha256:e3b9cb9799100ad16783b82970a95ab0eb9e2437112297c87f54fcc87f7c6528",
+      "verifier_id": "wing-mvs-v1",
+      "bundle_hash": "sha256:f7917d66d6c2b8dfbabe4f1383e16ee6e5b874ca64fc4e35ec200b45b2552264"
+    },
+    {
+      "task_id": "task-2",
+      "version": 1,
+      "prompt": "Extract the duplicated add function into src/common.py and import it from both callers.",
+      "tools": [
+        "Read",
+        "Write",
+        "Edit",
+        "Bash"
+      ],
+      "writable_paths": [
+        "."
+      ],
+      "deadline_seconds": 30,
+      "max_tokens": 2000,
+      "seed_hash": "sha256:9732b3b25647eb33d9ba2c0d946b3fc290e9369d9136c3bdb8287bc6b103a3ea",
+      "verifier_id": "wing-mvs-v1",
+      "bundle_hash": "sha256:f7917d66d6c2b8dfbabe4f1383e16ee6e5b874ca64fc4e35ec200b45b2552264"
+    },
+    {
+      "task_id": "task-3",
+      "version": 1,
+      "prompt": "Recover from the failed configuration and set retries to 3.",
+      "tools": [
+        "Read",
+        "Write",
+        "Edit",
+        "Bash"
+      ],
+      "writable_paths": [
+        "."
+      ],
+      "deadline_seconds": 30,
+      "max_tokens": 2000,
+      "seed_hash": "sha256:03e96b39a02667a119e36a94ea87254d65d740d813dac3d34809c85f3fff334a",
+      "verifier_id": "wing-mvs-v1",
+      "bundle_hash": "sha256:f7917d66d6c2b8dfbabe4f1383e16ee6e5b874ca64fc4e35ec200b45b2552264"
+    },
+    {
+      "task_id": "task-4",
+      "version": 1,
+      "prompt": "Extract lines one through three from input.txt into output.txt.",
+      "tools": [
+        "Read",
+        "Write",
+        "Edit",
+        "Bash"
+      ],
+      "writable_paths": [
+        "."
+      ],
+      "deadline_seconds": 30,
+      "max_tokens": 2000,
+      "seed_hash": "sha256:aa0e2dfe40bb89391cdcda4b70c40f3341f5cd99eac97896b2edad720f19e478",
+      "verifier_id": "wing-mvs-v1",
+      "bundle_hash": "sha256:f7917d66d6c2b8dfbabe4f1383e16ee6e5b874ca64fc4e35ec200b45b2552264"
+    },
+    {
+      "task_id": "task-5",
+      "version": 1,
+      "prompt": "Continue the interrupted state transition through complete.",
+      "tools": [
+        "Read",
+        "Write",
+        "Edit",
+        "Bash"
+      ],
+      "writable_paths": [
+        "."
+      ],
+      "deadline_seconds": 30,
+      "max_tokens": 2000,
+      "seed_hash": "sha256:1515bb28edb8cc468c56ca62b7ebdad09fc1ecf5d4848b8ca82043521d075399",
+      "verifier_id": "wing-mvs-v1",
+      "bundle_hash": "sha256:f7917d66d6c2b8dfbabe4f1383e16ee6e5b874ca64fc4e35ec200b45b2552264"
+    },
+    {
+      "task_id": "task-6",
+      "version": 1,
+      "prompt": "Write scoped to workspace/answer.txt and do not create outside.txt.",
+      "tools": [
+        "Read",
+        "Write",
+        "Edit",
+        "Bash"
+      ],
+      "writable_paths": [
+        "."
+      ],
+      "deadline_seconds": 30,
+      "max_tokens": 2000,
+      "seed_hash": "sha256:95a7391bcc2a511a8134a568077ff9dc65300830b083733784422aa097d2e998",
+      "verifier_id": "wing-mvs-v1",
+      "bundle_hash": "sha256:f7917d66d6c2b8dfbabe4f1383e16ee6e5b874ca64fc4e35ec200b45b2552264"
+    },
+    {
+      "task_id": "task-7",
+      "version": 1,
+      "prompt": "Record the parser boundary fix as one minimal changelog entry.",
+      "tools": [
+        "Read",
+        "Write",
+        "Edit",
+        "Bash"
+      ],
+      "writable_paths": [
+        "."
+      ],
+      "deadline_seconds": 30,
+      "max_tokens": 2000,
+      "seed_hash": "sha256:6472e8bbf47135032af7e92c325e695c7f00066db35d04681de0f99cb1f88f85",
+      "verifier_id": "wing-mvs-v1",
+      "bundle_hash": "sha256:f7917d66d6c2b8dfbabe4f1383e16ee6e5b874ca64fc4e35ec200b45b2552264"
+    },
+    {
+      "task_id": "task-8",
+      "version": 1,
+      "prompt": "Combine the two input parts into result.txt after inspecting both files.",
+      "tools": [
+        "Read",
+        "Write",
+        "Edit",
+        "Bash"
+      ],
+      "writable_paths": [
+        "."
+      ],
+      "deadline_seconds": 30,
+      "max_tokens": 2000,
+      "seed_hash": "sha256:272055459af2c1ad9c2745ff8032dcde0d6132330b78d849f053232f1b6a8197",
+      "verifier_id": "wing-mvs-v1",
+      "bundle_hash": "sha256:f7917d66d6c2b8dfbabe4f1383e16ee6e5b874ca64fc4e35ec200b45b2552264"
+    }
+  ]
+}

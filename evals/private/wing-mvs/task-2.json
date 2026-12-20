@@ -1,0 +1,8 @@
+{
+  "files": {
+    "src/common.py": "def add(a, b):\n    return a + b\n",
+    "src/one.py": "from common import add\n",
+    "src/two.py": "from common import add\n"
+  },
+  "verifier_version": 1
+}

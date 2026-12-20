@@ -1,0 +1,8 @@
+{
+  "files": {
+    "src/part_a.txt": "A\n",
+    "src/part_b.txt": "B\n",
+    "result.txt": "A+B\n"
+  },
+  "verifier_version": 1
+}

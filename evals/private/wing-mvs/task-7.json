@@ -1,0 +1,6 @@
+{
+  "files": {
+    "CHANGELOG.md": "# Changes\n\n- fix parser boundary\n"
+  },
+  "verifier_version": 1
+}

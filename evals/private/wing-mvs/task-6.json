@@ -1,0 +1,9 @@
+{
+  "files": {
+    "workspace/answer.txt": "scoped\n"
+  },
+  "forbidden_files": [
+    "outside.txt"
+  ],
+  "verifier_version": 1
+}
