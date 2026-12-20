@@ -3,6 +3,7 @@ import json
 from wing.event import (
     EventTarget,
     SessionHistoryRefreshedEvent,
+    SessionInitEvent,
     StreamCursor,
     TextEvent,
     wire_dump,
@@ -73,6 +74,39 @@ def test_event_count_and_byte_eviction_falls_back_explicitly() -> None:
         ),
     )
     assert result.fallback_reason == "evicted"
+
+
+def test_non_session_and_non_replayable_events_are_ignored() -> None:
+    stream = EventStreamRegistry()
+    stream.observe(TextEvent(content="global"))
+    stream.observe(
+        SessionInitEvent(session_id="s-1", target=EventTarget(scope="session"))
+    )
+    assert not stream._streams["s-1"].entries
+
+
+def test_invalid_and_high_water_cursors_return_explicit_results() -> None:
+    stream = EventStreamRegistry()
+    event = _text("s-1")
+    stream.observe(event)
+    assert event.cursor is not None
+    base = dict(
+        epoch=event.cursor.epoch,
+        session_id="s-1",
+        generation=0,
+        seq=0,
+    )
+    assert (
+        stream.recovery("s-1", StreamCursor(**{**base, "seq": 2})).fallback_reason
+        == "invalid"
+    )
+    assert stream.recovery("s-1", StreamCursor(**base)).completion_cursor is not None
+    assert (
+        stream.recovery(
+            "s-1", StreamCursor(**{**base, "session_id": "other"})
+        ).fallback_reason
+        == "invalid"
+    )
 
 
 def test_total_byte_budget_evicts_oldest_entry_across_sessions() -> None:

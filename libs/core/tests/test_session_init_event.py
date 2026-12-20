@@ -20,6 +20,7 @@ from wing.event import (
 )
 from wing.event_bus import event_bus
 from wing.event_stream import EventStreamRegistry
+from wing.common.utils import InvalidInputError
 
 pytestmark = pytest.mark.usefixtures("cleanup_event_bus")
 
@@ -181,3 +182,19 @@ class TestSessionInitEvent:
             isinstance(item, SessionInitEvent) and item.recovery_complete
             for item in received
         )
+
+    @pytest.mark.asyncio
+    async def test_cursor_recovery_rejects_kinds_filter(self, runtime: Any):
+        session = runtime.create_session()
+        with pytest.raises(InvalidInputError, match="after cannot"):
+            runtime.subscribe(
+                "client",
+                session.session_id,
+                kinds=["text"],
+                after={
+                    "epoch": "e1",
+                    "session_id": session.session_id,
+                    "generation": 0,
+                    "seq": 0,
+                },
+            )

@@ -442,11 +442,6 @@ impl GatewayClient {
         self.info.session_list_token.as_deref()
     }
 
-    /// Epoch advertised by the gateway for session event recovery.
-    pub fn event_epoch(&self) -> Option<&str> {
-        self.info.event_epoch.as_deref()
-    }
-
     /// Why the event stream ended, or `None` while the read task is running.
     ///
     /// Stable across calls: the first reason recorded by the read task is the

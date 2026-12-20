@@ -1326,6 +1326,20 @@ mod tests {
             .subscribe_with_replay("fixture-session", "fixture-client", Some(true))
             .await
             .unwrap();
+        client
+            .subscribe_after(
+                "fixture-session",
+                "fixture-client",
+                Some(true),
+                StreamCursor {
+                    epoch: "fixture-epoch".into(),
+                    session_id: "fixture-session".into(),
+                    generation: 0,
+                    seq: 3,
+                },
+            )
+            .await
+            .unwrap();
         let request = serde_json::from_value(fixture["send"].clone()).unwrap();
         assert_eq!(
             client
