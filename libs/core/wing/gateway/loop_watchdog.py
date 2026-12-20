@@ -31,6 +31,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from types import FrameType
 
+from wing.common.clock import Clock, coerce_clock
 from wing.common.logger import NO_CORRELATION, log, source_path
 from wing.telemetry.registry import registry
 
@@ -163,12 +164,12 @@ class LoopWatchdog:
         repeat_s: float = 2.0,
         max_per_stall: int = 5,
         max_per_minute: int = 20,
-        clock: Callable[[], float] = time.monotonic,
+        clock: Clock | Callable[[], float] | None = None,
         cpu_clock: Callable[[], float] = time.process_time,
     ) -> None:
         self._beat_interval_s = beat_interval_s
         self._poll_interval_s = poll_interval_s
-        self._clock = clock
+        self._clock = coerce_clock(clock)
         self._cpu_clock = cpu_clock
         self._gate = _StallGate(
             threshold_s=threshold_s,
@@ -197,7 +198,7 @@ class LoopWatchdog:
             return
         self._loop_ident = threading.get_ident()
         # 初值在这儿定：否则线程起来的第一拍会把「还没跳过」读成一次卡顿。
-        self._beat = (self._clock(), self._cpu_clock())
+        self._beat = (self._clock.monotonic(), self._cpu_clock())
         stop = threading.Event()
         self._stop = stop
         try:
@@ -239,8 +240,8 @@ class LoopWatchdog:
 
     async def _beat_loop(self) -> None:
         while True:
-            await asyncio.sleep(self._beat_interval_s)
-            self._beat = (self._clock(), self._cpu_clock())
+            await self._clock.sleep(self._beat_interval_s)
+            self._beat = (self._clock.monotonic(), self._cpu_clock())
 
     def _watch(self, stop: threading.Event) -> None:
         while not stop.wait(self._poll_interval_s):
@@ -257,7 +258,7 @@ class LoopWatchdog:
                 return
 
     def _tick(self) -> None:
-        now = self._clock()
+        now = self._clock.monotonic()
         beat, beat_cpu = self._beat
         if not self._gate.check(now, beat):
             return

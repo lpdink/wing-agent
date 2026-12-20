@@ -10,13 +10,13 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 
 import httpx
 
+from wing.common.clock import Clock, Deadline, coerce_clock, wait_for_deadline
 from wing.common.logger import log
 
 # ── httpx 构造 ──────────────────────────────────────────────────
@@ -143,16 +143,20 @@ class _SSELineDecoder:
 
 
 async def _line_batches(
-    chunks: AsyncIterator[str], timeout: float, context: str
+    chunks: AsyncIterator[str], timeout: float, context: str, clock: Clock
 ) -> AsyncIterator[list[str]]:
     decoder = _SSELineDecoder()
     while True:
         try:
             # Partial data does not extend the deadline. Any complete line,
             # including a comment, starts a fresh deadline on the next read.
-            async with asyncio.timeout(timeout):
-                while not (lines := decoder.decode(await anext(chunks))):
-                    pass
+            deadline = Deadline.after(clock, timeout)
+            while not (
+                lines := decoder.decode(
+                    await wait_for_deadline(anext(chunks), deadline)
+                )
+            ):
+                pass
         except StopAsyncIteration:
             return  # A partial line cannot terminate an SSE event.
         except TimeoutError:
@@ -173,10 +177,11 @@ async def parse_sse_stream(
     *,
     timeout: float = STREAM_IDLE_TIMEOUT,
     context: str = "LLM stream",
+    clock: Clock | None = None,
 ) -> AsyncGenerator[SSEEvent]:
     """Parse SSE from decoded response batches, with a complete-line idle timeout."""
     parser = SSEParser()
-    async for lines in _line_batches(chunks, timeout, context):
+    async for lines in _line_batches(chunks, timeout, context, coerce_clock(clock)):
         for line in lines:
             event = parser.feed(line)
             if event is not None:
@@ -268,11 +273,16 @@ async def raise_with_body(resp: httpx.Response) -> None:
 
 
 async def open_stream(
-    client: httpx.AsyncClient, request: httpx.Request, timeout: float
+    client: httpx.AsyncClient,
+    request: httpx.Request,
+    timeout: float,
+    *,
+    clock: Clock | None = None,
 ) -> httpx.Response:
     try:
-        response = await asyncio.wait_for(
-            client.send(request, stream=True), timeout=timeout
+        response = await wait_for_deadline(
+            client.send(request, stream=True),
+            Deadline.after(coerce_clock(clock), timeout),
         )
     except TimeoutError:
         message = (
@@ -288,10 +298,15 @@ async def open_stream(
 
 
 async def await_post(
-    post: Callable[[], Awaitable[httpx.Response]], timeout: float
+    post: Callable[[], Awaitable[httpx.Response]],
+    timeout: float,
+    *,
+    clock: Clock | None = None,
 ) -> httpx.Response:
     try:
-        response = await asyncio.wait_for(post(), timeout=timeout)
+        response = await wait_for_deadline(
+            post(), Deadline.after(coerce_clock(clock), timeout)
+        )
         await raise_with_body(response)
     except TimeoutError:
         log.error(f"LLM request timeout after {timeout}s")

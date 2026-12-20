@@ -20,6 +20,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, AsyncIterator, Sequence, cast
 
+from wing.common.clock import Clock, RealClock, coerce_clock
 from wing.common.logger import log, utf8_safe
 from wing.common.utils import is_utf8_encodable
 from wing.common.with_retry import notify_retry_failure, with_retry
@@ -222,13 +223,18 @@ class ModelProvider(ABC):
     _config: ProviderConfig
     """创建时固化的 provider 配置（只读；配置变更 = 池换新实例）。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, clock: Clock | None = None) -> None:
+        self._clock = coerce_clock(clock)
         # ── 生命周期（池所有权的支撑状态；与「会话状态」无关）──
         # 在途计数：generate 全程（含共享重试入口的退避）持有，retire 只在
         # 归零时真正关闭 client——退场绝不打断已发出的请求。
         self._inflight: int = 0
         self._retired: bool = False
         self._closed: bool = False
+
+    @property
+    def clock(self) -> Clock:
+        return getattr(self, "_clock", RealClock())
 
     @property
     def name(self) -> str:

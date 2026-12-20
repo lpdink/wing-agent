@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator
 
 import httpx
 
+from wing.common.clock import Clock
 from wing.common.logger import log
 from wing.provider.anthropic.serialize import _SerializeMixin
 from wing.provider.anthropic.stream import (
@@ -75,8 +76,8 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
     `generate(..., options=RequestOptions)` 注入（见 ModelProvider）。
     """
 
-    def __init__(self, config: ProviderConfig) -> None:
-        super().__init__()
+    def __init__(self, config: ProviderConfig, *, clock: Clock | None = None) -> None:
+        super().__init__(clock=clock)
         self._config = config
         self.base_url = config.api_url
         self.timeout_first_chunk = config.timeout_first_chunk
@@ -317,6 +318,7 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                 "/v1/messages", json=body, headers=self._request_headers(options)
             ),
             self.timeout_total,
+            clock=self.clock,
         )
 
         request_id = resp.headers.get("request-id", "")
@@ -431,7 +433,9 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         req = self._client.build_request(
             "POST", "/v1/messages", json=body, headers=self._request_headers(options)
         )
-        resp = await open_stream(self._client, req, self.timeout_first_chunk)
+        resp = await open_stream(
+            self._client, req, self.timeout_first_chunk, clock=self.clock
+        )
 
         # 累积状态装入 caller 持有的容器（每次尝试重置——重试重传时
         # 快照只反映当前尝试，与消费者看到的内容一致）
@@ -451,6 +455,7 @@ class AnthropicProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                 resp.aiter_text(),
                 timeout=STREAM_IDLE_TIMEOUT,
                 context=f"anthropic {model}",
+                clock=self.clock,
             ):
                 data = parse_json_event(event)
                 if data is None:

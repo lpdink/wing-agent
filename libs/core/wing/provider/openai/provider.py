@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator
 
 import httpx
 
+from wing.common.clock import Clock
 from wing.common.logger import log
 from wing.config import get_headers
 from wing.provider.base import (
@@ -72,8 +73,8 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
     经 `generate(..., options=RequestOptions)` 注入（见 ModelProvider）。
     """
 
-    def __init__(self, config: ProviderConfig) -> None:
-        super().__init__()
+    def __init__(self, config: ProviderConfig, *, clock: Clock | None = None) -> None:
+        super().__init__(clock=clock)
         self._config = config
         self.base_url = config.api_url
         self.timeout_first_chunk = config.timeout_first_chunk
@@ -278,6 +279,7 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
         resp = await await_post(
             lambda: self._client.post("/chat/completions", json=body),
             self.timeout_total,
+            clock=self.clock,
         )
 
         request_id = resp.headers.get("x-request-id", "")
@@ -343,7 +345,9 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
     ) -> AsyncIterator[LLMResponse]:
         t0 = time.monotonic()
         req = self._client.build_request("POST", "/chat/completions", json=body)
-        resp = await open_stream(self._client, req, self.timeout_first_chunk)
+        resp = await open_stream(
+            self._client, req, self.timeout_first_chunk, clock=self.clock
+        )
 
         request_id = resp.headers.get("x-request-id", "")
         # 响应头到达时刻（首包 RT）——只是首 token RT 的兜底：本地/自建服务端
@@ -372,6 +376,7 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                 resp.aiter_text(),
                 timeout=STREAM_IDLE_TIMEOUT,
                 context=f"openai_compat {model}",
+                clock=self.clock,
             ):
                 chunk = parse_json_event(event)
                 if chunk is None:
