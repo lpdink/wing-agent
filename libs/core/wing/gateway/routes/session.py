@@ -76,6 +76,7 @@ from wing.agent import SessionBusyError
 from wing.aside import AsideInterrupted
 from wing.store import HistoryWriteUncertain
 from wing.request_context import session_context
+from wing.session import SessionArchivedError
 from wing.session.tags import validate_tag
 from wing.store.names import validate_file_name
 from wing.telemetry.registry import registry
@@ -675,8 +676,14 @@ async def session_agent(
     request: Request,
     session_id: str = Query(..., description="目标 session ID"),
 ) -> AgentInfo:
-    """返回完整同源投影，避免为 AgentInfo 再维护一套字段语义。"""
-    return require_session(get_server(request), session_id).to_agent_info()
+    """返回完整同源投影，并水合已逐出的持久会话。"""
+    try:
+        session = get_server(request).runtime.ensure_loaded(session_id)
+    except SessionArchivedError:
+        raise
+    except LookupError:
+        raise HTTPException(status_code=404, detail="session not found")
+    return session.to_agent_info()
 
 
 @router.get(

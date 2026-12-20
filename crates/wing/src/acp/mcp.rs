@@ -389,7 +389,11 @@ async fn call_tool(
     })
     .await
     {
-        Ok(result) => result?,
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => {
+            failure.mark();
+            return Err(error);
+        }
         Err(_) => {
             failure.mark();
             return Err(format!(
@@ -463,6 +467,12 @@ impl McpTransport {
             if value.get("id").is_none() {
                 continue;
             }
+            if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+                return Err(format!(
+                    "MCP server '{}' returned a response without JSON-RPC 2.0",
+                    self.server
+                ));
+            }
             let response_id = value.get("id").and_then(Value::as_u64).ok_or_else(|| {
                 format!(
                     "MCP server '{}' returned a non-numeric response id",
@@ -472,6 +482,12 @@ impl McpTransport {
             if response_id != id {
                 return Err(format!(
                     "MCP server '{}' returned response id {response_id} for request id {id}",
+                    self.server
+                ));
+            }
+            if value.get("error").is_some() && value.get("result").is_some() {
+                return Err(format!(
+                    "MCP server '{}' returned both result and error",
                     self.server
                 ));
             }
@@ -597,7 +613,7 @@ fn build_specs(
             RemoteToolSpec {
                 name,
                 description,
-                llm_name: Some(safe_llm_name(server, source_name)),
+                llm_name: Some(safe_llm_name(server, server_index, source_name)),
                 params,
             },
             source_name.to_owned(),
@@ -614,7 +630,21 @@ fn convert_input_schema(
     let object = schema
         .as_object()
         .ok_or_else(|| reason(server, tool, "inputSchema must be an object"))?;
-    validate_keys(object, &["type", "properties", "required"], server, tool)?;
+    validate_keys(
+        object,
+        &[
+            "type",
+            "properties",
+            "required",
+            "$schema",
+            "title",
+            "description",
+            "additionalProperties",
+            "examples",
+        ],
+        server,
+        tool,
+    )?;
     if object.get("type").and_then(Value::as_str) != Some("object") {
         return Err(reason(server, tool, "inputSchema.type must be object"));
     }
@@ -652,7 +682,32 @@ fn convert_param(
     })?;
     validate_keys(
         object,
-        &["type", "description", "default", "enum", "items"],
+        &[
+            "type",
+            "description",
+            "default",
+            "enum",
+            "items",
+            "$schema",
+            "title",
+            "format",
+            "examples",
+            "deprecated",
+            "readOnly",
+            "writeOnly",
+            "minLength",
+            "maxLength",
+            "pattern",
+            "minimum",
+            "maximum",
+            "exclusiveMinimum",
+            "exclusiveMaximum",
+            "multipleOf",
+            "minItems",
+            "maxItems",
+            "uniqueItems",
+            "additionalProperties",
+        ],
         server,
         tool,
     )?;
@@ -753,7 +808,32 @@ fn convert_items(
     })?;
     validate_keys(
         object,
-        &["type", "description", "default", "enum", "items"],
+        &[
+            "type",
+            "description",
+            "default",
+            "enum",
+            "items",
+            "$schema",
+            "title",
+            "format",
+            "examples",
+            "deprecated",
+            "readOnly",
+            "writeOnly",
+            "minLength",
+            "maxLength",
+            "pattern",
+            "minimum",
+            "maximum",
+            "exclusiveMinimum",
+            "exclusiveMaximum",
+            "multipleOf",
+            "minItems",
+            "maxItems",
+            "uniqueItems",
+            "additionalProperties",
+        ],
         server,
         tool,
     )?;
@@ -834,8 +914,14 @@ fn safe_name(server: &str, server_index: usize, tool: &str) -> String {
     prefix.chars().take(63).collect()
 }
 
-fn safe_llm_name(server: &str, tool: &str) -> String {
-    let prefix = format!("mcp_{}_{}_{}", digest(server), digest(tool), sanitize(tool));
+fn safe_llm_name(server: &str, server_index: usize, tool: &str) -> String {
+    let prefix = format!(
+        "mcp_{}_{}_{}_{}",
+        digest(&format!("{server}:{server_index}")),
+        digest(server),
+        digest(tool),
+        sanitize(tool)
+    );
     prefix.chars().take(64).collect()
 }
 
@@ -894,6 +980,24 @@ mod tests {
     }
 
     #[test]
+    fn accepts_metadata_and_provider_constraints_that_do_not_change_tool_shape() {
+        let schema = json!({
+            "type": "object",
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "additionalProperties": false,
+            "properties": {
+                "value": {
+                    "type": "string",
+                    "title": "Value",
+                    "format": "date-time",
+                    "minLength": 1
+                }
+            }
+        });
+        assert!(convert_input_schema("server", "tool", &schema).is_ok());
+    }
+
+    #[test]
     fn rejects_unrepresentable_schema_with_source() {
         let schema = json!({
             "type": "object",
@@ -907,11 +1011,15 @@ mod tests {
 
     #[test]
     fn safe_names_fit_provider_limit() {
-        let name = safe_llm_name("server", &"x".repeat(200));
+        let name = safe_llm_name("server", 0, &"x".repeat(200));
         assert!(name.len() <= 64);
         assert!(
             name.chars()
                 .all(|char| char.is_ascii_alphanumeric() || char == '_' || char == '-')
+        );
+        assert_ne!(
+            safe_llm_name("server", 0, "read"),
+            safe_llm_name("server", 1, "read")
         );
     }
 }

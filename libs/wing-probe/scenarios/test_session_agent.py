@@ -31,6 +31,10 @@ async def test_session_agent_matches_get_and_has_memory_only_errors(
     assert agent["model_display_name"] == "Alpha"
 
     await http.unsubscribe(session.session_id, probe.driver_required.client_id)
+    released = await http.request("POST", "/api/session/release", body=query)
+    assert released["released"] is True
+    reloaded = await http.request("GET", "/api/session/agent", params=query)
+    assert reloaded == agent
     await http.request("POST", "/api/session/archive", body={**query, "archived": True})
 
     for session_id, archived in (
