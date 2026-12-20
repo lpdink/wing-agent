@@ -137,9 +137,14 @@ def _stop_gateway(process: subprocess.Popen[bytes] | None) -> None:
 
 
 def _start_gateway(
-    private_runtime: Path, sessions: Path, port: int, log_path: Path
+    private_runtime: Path,
+    sessions: Path,
+    port: int,
+    log_path: Path,
+    tool_environment: dict[str, str],
 ) -> subprocess.Popen[bytes]:
     environment = os.environ.copy()
+    environment.update(tool_environment)
     environment.update(
         {"WING_HOME": str(private_runtime), "WING_SESSIONS_PATH": str(sessions)}
     )
@@ -281,12 +286,19 @@ def run_task(
             path for path in run_root.parent.rglob("runner-private") if path.is_dir()
         )
         forbidden = (root / ".git", root / "evals" / "private", *historical_private)
-        control = CliControl(
-            wing,
-            environment,
-            sandbox_prefix(backend, layout, workspace, forbidden),
-            cwd=workspace,
+        command_prefix = sandbox_prefix(backend, layout, workspace, forbidden)
+        environment.update(
+            {
+                "WING_EVAL_TOOL_SANDBOX": backend,
+                "WING_EVAL_WORKSPACE": str(workspace),
+                "WING_EVAL_DENY_ROOTS": os.pathsep.join(
+                    str(path) for path in forbidden
+                ),
+            }
         )
+        if backend == "sandbox-exec":
+            environment["WING_EVAL_SANDBOX_PROFILE"] = command_prefix[2]
+        control = CliControl(wing, environment, command_prefix, cwd=workspace)
         run_id = f"{task.task_id}-repeat-{repeat}-{uuid.uuid4().hex[:8]}"
         task_digest = task_hash(task, task.seed_hash, task.bundle_hash)
         artifact_dir = layout.artifacts / task.task_id / f"repeat-{repeat}"
@@ -298,6 +310,7 @@ def run_task(
             runtime / "sessions",
             port,
             artifact_dir / "gateway.log",
+            environment,
         )
     except (OSError, RuntimeError) as exc:
         return _result(
