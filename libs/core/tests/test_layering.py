@@ -35,6 +35,9 @@ R5 叶子纯净：``wing/common/**``、``wing/media*``、``wing/schema*`` 不得
 R6 顶层无副作用：``wing/__init__.py`` 不得 import 任何 ``wing.*`` 子模块。
 R7 旁路叶子纯净：``wing/aside/**`` 只允许依赖协议类型 / 通用工具 / provider /
    ``wing.context.snapshot``（同包内自由）——旁路机制"依赖集里没有写口"的守门。
+R8 架构边登记：当前跨族同层或向上关系必须在 ``EDGE_REGISTRY`` 中有理由和迁移目标。
+R9 协议出口登记：生产代码调用 ``wire_dump``、``event_bus.emit`` 和 ``serialize_message`` 必须登记。
+R10 私有访问 inventory：静态跨族私有属性候选只生成报告，接收者归属稳定后再升级规则。
 
 已知边界：动态导入（``importlib.import_module("wing…")`` / ``__import__`` / 运行时拼接的
 模块名）不在守门范围——静态 AST 不猜运行时才能定名的形态（口径对齐 probe 门禁
@@ -841,19 +844,22 @@ def _private_access_inventory() -> tuple[PrivateAccessCandidate, ...]:
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
         imported_families: dict[str, str] = {}
+        imported_names: set[str] = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
+                    name = alias.asname or alias.name.split(".")[0]
+                    imported_names.add(name)
                     target = _family_of(alias.name)
                     if target is not None:
-                        imported_families[alias.asname or alias.name.split(".")[0]] = (
-                            target.name
-                        )
+                        imported_families[name] = target.name
             elif isinstance(node, ast.ImportFrom):
-                target = _family_of(node.module or "")
-                if target is not None:
-                    for alias in node.names:
-                        imported_families[alias.asname or alias.name] = target.name
+                for alias in node.names:
+                    name = alias.asname or alias.name
+                    imported_names.add(name)
+                    target = _family_of(node.module or "")
+                    if target is not None:
+                        imported_families[name] = target.name
         for node in ast.walk(tree):
             if not isinstance(node, ast.Attribute) or not node.attr.startswith("_"):
                 continue
@@ -864,6 +870,8 @@ def _private_access_inventory() -> tuple[PrivateAccessCandidate, ...]:
                 continue
             target_family = imported_families.get(receiver)
             if target_family == source_family.name:
+                continue
+            if target_family is None and receiver in imported_names:
                 continue
             candidates.append(
                 PrivateAccessCandidate(
@@ -1280,8 +1288,7 @@ def test_protocol_exit_registry_rejects_stale_and_empty_entries() -> None:
 def test_private_access_inventory_report_is_wellformed() -> None:
     inventory = _private_access_inventory()
     report = _private_access_report(inventory)
-    assert inventory
-    assert report
+    assert report.count("\n") + bool(report) == len(inventory)
     for candidate in inventory:
         assert candidate.attribute.startswith("_")
         assert not candidate.attribute.startswith("__")

@@ -102,6 +102,10 @@ pub struct Squashed {
     at: Vec<(usize, usize, usize)>,
 }
 
+pub fn squashed_text(source: &str) -> String {
+    Squashed::new(source).text
+}
+
 impl Squashed {
     pub fn new(source: &str) -> Self {
         let mut text = String::with_capacity(source.len());

@@ -57,7 +57,7 @@ mod common;
 
 use common::guard::{
     Hit, SRC, Scanner, Source, collect, hits as scan, is_test_file, production_sources,
-    production_text, test_only_files,
+    production_text, squashed_text, test_only_files,
 };
 
 /// The layer needles are paths (`crate::app`, `super::ui`): a match must not be
@@ -471,40 +471,67 @@ fn high_level_sources() -> Vec<Source> {
     )
 }
 
-fn compact(text: &str) -> String {
-    let characters: Vec<char> = text.chars().collect();
-    let mut compacted = String::new();
-    for (index, character) in characters.iter().enumerate() {
-        if !character.is_whitespace() {
-            compacted.push(*character);
-            continue;
-        }
-        let previous = characters[..index]
-            .iter()
-            .rev()
-            .find(|character| !character.is_whitespace());
-        let next = characters[index + 1..]
-            .iter()
-            .find(|character| !character.is_whitespace());
-        if !matches!(previous, Some(&':') | Some(&'{')) && !matches!(next, Some(&':') | Some(&'}'))
-        {
-            compacted.push(' ');
-        }
+fn raw_string_opening(characters: &[char], index: usize) -> Option<(usize, usize)> {
+    let mut cursor = index;
+    if characters.get(cursor) == Some(&'b') && characters.get(cursor + 1) == Some(&'r') {
+        cursor += 2;
+    } else if characters.get(cursor) == Some(&'r') {
+        cursor += 1;
+    } else {
+        return None;
     }
-    compacted
+    let hash_start = cursor;
+    while characters.get(cursor) == Some(&'#') {
+        cursor += 1;
+    }
+    if characters.get(cursor) != Some(&'"') {
+        return None;
+    }
+    Some((cursor - index + 1, cursor - hash_start))
 }
 
-fn strip_comments(text: &str) -> String {
+fn char_literal_start(characters: &[char], index: usize) -> bool {
+    if characters.get(index) != Some(&'\'') {
+        return false;
+    }
+    if characters.get(index + 1) == Some(&'\\') {
+        return characters.get(index + 3) == Some(&'\'');
+    }
+    characters.get(index + 2) == Some(&'\'')
+}
+
+fn strip_comments_and_literals(text: &str) -> String {
     let characters: Vec<char> = text.chars().collect();
     let mut output = String::new();
     let mut index = 0;
     let mut block_depth = 0;
     let mut in_line_comment = false;
     let mut in_string = false;
+    let mut in_char = false;
+    let mut in_raw_string = None;
     let mut escaped = false;
     while index < characters.len() {
         let character = characters[index];
         let next = characters.get(index + 1).copied();
+        if let Some(hashes) = in_raw_string {
+            output.push(if character == '\n' { '\n' } else { ' ' });
+            if character == '"'
+                && characters.len() >= index + 1 + hashes
+                && characters[index + 1..]
+                    .iter()
+                    .take(hashes)
+                    .all(|candidate| *candidate == '#')
+            {
+                for _ in 0..hashes {
+                    output.push(' ');
+                }
+                index += hashes + 1;
+                in_raw_string = None;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
         if in_line_comment {
             if character == '\n' {
                 in_line_comment = false;
@@ -528,28 +555,41 @@ fn strip_comments(text: &str) -> String {
             }
             continue;
         }
-        if in_string {
-            output.push(character);
+        if in_string || in_char {
+            output.push(if character == '\n' { '\n' } else { ' ' });
             if escaped {
                 escaped = false;
             } else if character == '\\' {
                 escaped = true;
-            } else if character == '"' {
+            } else if (in_string && character == '"') || (in_char && character == '\'') {
                 in_string = false;
+                in_char = false;
             }
             index += 1;
             continue;
         }
-        if character == '/' && next == Some('/') {
+        if let Some((opening, hashes)) = raw_string_opening(&characters, index) {
+            output.extend(std::iter::repeat_n(' ', opening));
+            index += opening;
+            in_raw_string = Some(hashes);
+        } else if character == '/' && next == Some('/') {
             in_line_comment = true;
             index += 2;
         } else if character == '/' && next == Some('*') {
             block_depth = 1;
             index += 2;
         } else {
-            output.push(character);
+            if character == '"' || char_literal_start(&characters, index) {
+                output.push(' ');
+            } else {
+                output.push(character);
+            }
             if character == '"' {
                 in_string = true;
+                escaped = false;
+            } else if char_literal_start(&characters, index) {
+                in_char = true;
+                escaped = false;
             }
             index += 1;
         }
@@ -557,28 +597,35 @@ fn strip_comments(text: &str) -> String {
     output
 }
 
-fn is_identifier_character(character: Option<char>) -> bool {
-    character.is_some_and(|character| character.is_alphanumeric() || character == '_')
-}
-
-fn has_path_segment(text: &str, needle: &str) -> bool {
-    text.match_indices(needle).any(|(start, _)| {
-        let before = text[..start].chars().next_back();
-        let after = text[start + needle.len()..].chars().next();
-        !is_identifier_character(before) && !is_identifier_character(after)
-    })
+fn is_identifier_character(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
 }
 
 fn has_group_member(text: &str, prefix: &str, target: &str) -> bool {
     let mut offset = 0;
     while let Some(relative) = text[offset..].find(prefix) {
         let start = offset + relative + prefix.len();
-        let Some(end) = text[start..].find('}') else {
+        let mut depth = 1;
+        let mut end = None;
+        for (relative_end, character) in text[start..].char_indices() {
+            match character {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(relative_end);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else {
             return false;
         };
         let body = &text[start..start + end];
         if body
-            .split(|character: char| !is_identifier_character(Some(character)))
+            .split(|character: char| !is_identifier_character(character))
             .any(|member| member == target)
         {
             return true;
@@ -588,15 +635,15 @@ fn has_group_member(text: &str, prefix: &str, target: &str) -> bool {
     false
 }
 
-fn has_root_reference(text: &str, target: &str, module_depth: usize) -> bool {
+fn has_root_reference(source: &str, squashed: &str, target: &str, module_depth: usize) -> bool {
     let crate_path = format!("crate::{target}");
-    if has_path_segment(text, &crate_path) || has_group_member(text, "crate::{", target) {
+    if !hits(source, &crate_path).is_empty() || has_group_member(squashed, "crate::{", target) {
         return true;
     }
     let super_prefix = "super::".repeat(module_depth);
     let super_path = format!("{super_prefix}{target}");
-    has_path_segment(text, &super_path)
-        || has_group_member(text, &format!("{super_prefix}{{"), target)
+    !hits(source, &super_path).is_empty()
+        || has_group_member(squashed, &format!("{super_prefix}{{"), target)
 }
 
 fn declared_root_modules(sources: &[Source]) -> BTreeSet<String> {
@@ -604,12 +651,34 @@ fn declared_root_modules(sources: &[Source]) -> BTreeSet<String> {
         .iter()
         .find(|source| source.path == "lib.rs")
         .expect("guard is not scanning lib.rs");
-    lib.text
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("pub mod "))
-        .filter_map(|module| module.strip_suffix(';'))
-        .map(str::to_owned)
-        .collect()
+    let mut modules = BTreeSet::new();
+    let mut cfg_test = false;
+    for line in lib.text.lines().map(str::trim) {
+        if line.starts_with("#[cfg(test)]") {
+            cfg_test = true;
+            continue;
+        }
+        let module = line
+            .strip_prefix("pub(crate) mod ")
+            .or_else(|| line.strip_prefix("pub mod "))
+            .or_else(|| line.strip_prefix("mod "));
+        let Some(module) = module else {
+            continue;
+        };
+        if cfg_test {
+            cfg_test = false;
+            continue;
+        }
+        let name = module
+            .split([';', '{'])
+            .next()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        if let Some(name) = name {
+            modules.insert(name.to_owned());
+        }
+    }
+    modules
 }
 
 fn high_level_relations(sources: &[Source]) -> BTreeSet<(String, String)> {
@@ -622,12 +691,13 @@ fn high_level_relations(sources: &[Source]) -> BTreeSet<(String, String)> {
             continue;
         }
         let module_depth = source.path.matches('/').count();
-        let text = compact(&strip_comments(&source.text));
+        let text = strip_comments_and_literals(&source.text);
+        let squashed = squashed_text(&text);
         for target_module in HIGH_LEVEL_MODULES {
             if *target_module == source_module {
                 continue;
             }
-            if has_root_reference(&text, target_module, module_depth) {
+            if has_root_reference(&text, &squashed, target_module, module_depth) {
                 relations.insert((source_module.to_owned(), (*target_module).to_owned()));
             }
         }
@@ -769,6 +839,7 @@ fn high_level_registry_rejects_unregistered_path_shapes() {
     for text in [
         "use crate::stdio::run_stdio;\n",
         "use crate::{shared, stdio};\n",
+        "use crate::{app::{self, App}, stdio::run_stdio};\n",
         "use super::stdio::run_stdio;\n",
         "use super::super::stdio::run_stdio;\n",
     ] {
@@ -782,6 +853,16 @@ fn high_level_registry_rejects_unregistered_path_shapes() {
             "synthetic path shape was not rejected: {text:?} {problems:?}"
         );
     }
+}
+
+#[test]
+fn high_level_scanner_ignores_comments_and_literals() {
+    let sources = vec![source(
+        "app/mod.rs",
+        "// use crate::stdio::run_stdio\nlet raw = r#\"crate::stdio\"#;\n",
+    )];
+    let actual = high_level_relations(&sources);
+    assert!(!actual.contains(&("app".to_owned(), "stdio".to_owned())));
 }
 
 #[test]
