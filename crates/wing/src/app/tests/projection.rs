@@ -21,6 +21,16 @@ fn utc_ago(secs: i64) -> String {
     (chrono::Utc::now() - chrono::Duration::seconds(secs)).to_rfc3339()
 }
 
+// ── recovery state ──
+
+#[test]
+fn recovery_completion_clears_pending_snapshot() {
+    let mut app = test_app();
+    app.await_session_snapshot("test-session".into());
+    app.complete_session_recovery("test-session");
+    assert!(app.user_input_ready());
+}
+
 // ── notice events: warn without faking end-of-turn ──
 
 fn notice_event(level: Option<&str>, message: &str) -> WingEvent {
