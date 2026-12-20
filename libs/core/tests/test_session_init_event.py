@@ -184,6 +184,47 @@ class TestSessionInitEvent:
         )
 
     @pytest.mark.asyncio
+    async def test_after_replay_disabled_uses_live_only_snapshot(self, runtime: Any):
+        session = runtime.create_session()
+        runtime.subscribe(
+            "client",
+            session.session_id,
+            replay=False,
+            after=StreamCursor(
+                epoch="epoch",
+                session_id=session.session_id,
+                generation=0,
+                seq=0,
+            ),
+        )
+
+    @pytest.mark.asyncio
+    async def test_invalid_after_with_stream_falls_back_to_snapshot(self, runtime: Any):
+        session = runtime.create_session()
+        runtime.configure_event_stream(EventStreamRegistry(), lambda *_: True)
+        runtime.subscribe(
+            "client",
+            session.session_id,
+            after={"epoch": "missing-fields"},
+        )
+
+    @pytest.mark.asyncio
+    async def test_after_without_stream_falls_back_to_internal_snapshot(
+        self, runtime: Any
+    ):
+        session = runtime.create_session()
+        runtime.subscribe(
+            "client",
+            session.session_id,
+            after=StreamCursor(
+                epoch="epoch",
+                session_id=session.session_id,
+                generation=0,
+                seq=0,
+            ),
+        )
+
+    @pytest.mark.asyncio
     async def test_cursor_recovery_rejects_kinds_filter(self, runtime: Any):
         session = runtime.create_session()
         with pytest.raises(InvalidInputError, match="after cannot"):

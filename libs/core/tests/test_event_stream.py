@@ -1,4 +1,5 @@
 import json
+from collections import deque
 
 from wing.event import (
     EventTarget,
@@ -79,10 +80,45 @@ def test_event_count_and_byte_eviction_falls_back_explicitly() -> None:
 def test_non_session_and_non_replayable_events_are_ignored() -> None:
     stream = EventStreamRegistry()
     stream.observe(TextEvent(content="global"))
+    stream.observe(TextEvent(target=EventTarget(scope="session"), content="no id"))
     stream.observe(
         SessionInitEvent(session_id="s-1", target=EventTarget(scope="session"))
     )
     assert not stream._streams["s-1"].entries
+
+
+def test_recovery_none_high_water_and_empty_window() -> None:
+    stream = EventStreamRegistry()
+    assert stream.recovery("s-1", None).fallback_reason is None
+    event = _text("s-1")
+    stream.observe(event)
+    assert event.cursor is not None
+    assert stream.recovery("s-1", event.cursor).completion_cursor == event.cursor
+    stream._streams["s-1"].entries.clear()
+    assert (
+        stream.recovery(
+            "s-1",
+            StreamCursor(epoch=stream.epoch, session_id="s-1", generation=0, seq=0),
+        ).fallback_reason
+        == "evicted"
+    )
+
+
+def test_recovery_detects_a_gap_inside_the_replay_window() -> None:
+    stream = EventStreamRegistry()
+    events = [_text("s-1", str(index)) for index in range(3)]
+    for event in events:
+        stream.observe(event)
+    entries = stream._streams["s-1"].entries
+    stream._streams["s-1"].entries = deque((entries[0], entries[2]))
+    assert events[0].cursor is not None
+    assert (
+        stream.recovery(
+            "s-1",
+            StreamCursor(epoch=stream.epoch, session_id="s-1", generation=0, seq=0),
+        ).fallback_reason
+        == "evicted"
+    )
 
 
 def test_invalid_and_high_water_cursors_return_explicit_results() -> None:
