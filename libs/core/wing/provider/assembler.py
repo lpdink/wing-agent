@@ -145,7 +145,9 @@ class ResponseAssembler:
                 block.argument_chunks.append(event.arguments)
                 saw_tool = True
                 self._tool_attempted = True
-                self._append_tool_delta(block, tool_deltas)
+                self._append_tool_delta(
+                    block, tool_deltas, new_fragment=event.arguments
+                )
             elif isinstance(event, BlockFinished):
                 should_emit = True
                 block = self._blocks.get(event.index)
@@ -299,13 +301,18 @@ class ResponseAssembler:
         block: _BlockState,
         deltas: list[ToolCallDelta],
         *,
+        new_fragment: str | None = None,
         is_final: bool = False,
     ) -> None:
         if not block.tool_id:
             return
-        raw = block.arguments
-        fragment = raw[block.emitted_argument_len :]
-        block.emitted_argument_len = len(raw)
+        if new_fragment is not None:
+            fragment = new_fragment
+            block.emitted_argument_len += len(new_fragment)
+        else:
+            raw = block.arguments
+            fragment = raw[block.emitted_argument_len :]
+            block.emitted_argument_len = len(raw)
         if fragment or is_final:
             deltas.append(
                 ToolCallDelta(
