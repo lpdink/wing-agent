@@ -118,6 +118,7 @@ impl ToolSpec {
             description: description.into(),
             default: None,
             required: None,
+            enum_values: None,
             items: None,
         });
         self
@@ -137,6 +138,7 @@ impl ToolSpec {
             description: description.into(),
             default: Some(default.into()),
             required: None,
+            enum_values: None,
             items: None,
         });
         self
@@ -155,6 +157,7 @@ impl ToolSpec {
             description: description.into(),
             default: None,
             required: None,
+            enum_values: None,
             items: Some(Value::String(items_type.into())),
         });
         self
@@ -176,14 +179,28 @@ pub struct ToolHostBuilder {
     client_id: String,
     ws_url: String,
     api_key: Option<String>,
-    tools: Vec<(ToolSpec, ToolHandler)>,
+    tools: Vec<(RemoteToolSpec, ToolHandler)>,
 }
 
 impl ToolHostBuilder {
     /// 注册一个工具及其 handler。
     pub fn tool(
-        mut self,
+        self,
         spec: ToolSpec,
+        handler: impl Fn(
+            HashMap<String, Value>,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.remote_tool(spec.to_remote_spec(), handler)
+    }
+
+    /// 注册一个已转换的远程工具规格。
+    pub fn remote_tool(
+        mut self,
+        spec: RemoteToolSpec,
         handler: impl Fn(
             HashMap<String, Value>,
         ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>
@@ -262,8 +279,7 @@ impl ToolHostBuilder {
         let http_base = http_base.trim_end_matches("/ws");
         let http_client = GatewayClient::new(http_base, self.api_key.as_deref())?;
 
-        let specs: Vec<RemoteToolSpec> =
-            self.tools.iter().map(|(s, _)| s.to_remote_spec()).collect();
+        let specs: Vec<RemoteToolSpec> = self.tools.iter().map(|(s, _)| s.clone()).collect();
         if let Err(e) = http_client.register_tools(&self.client_id, specs).await {
             // Rollback: close WS
             drop(ws_stream_rx);

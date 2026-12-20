@@ -55,6 +55,7 @@ use wing_api_client::GatewayClient as GatewayApiClient;
 use wing_api_client::models::AgentOverride;
 use wing_api_client::models::CreateSessionRequest;
 
+use super::mcp::McpSupervisor;
 use super::translate::ToolCards;
 
 /// 每会话事件通道容量。
@@ -397,6 +398,10 @@ pub struct SessionHub {
     /// 的 `cx`，所以连接得在 hub 里留一份。一个进程只服务一个 ACP 连接（stdio 传输性质），
     /// 一份就够（同一前提）。
     client: Mutex<Option<ConnectionTo<Client>>>,
+    /// session-owned MCP supervisors，生命周期与 ACP session 一致。
+    mcp: Mutex<HashMap<String, McpSupervisor>>,
+    /// ToolHost 连接所需的 Gateway 地址，供 MCP supervisor 建立独立 WS。
+    mcp_gateway: Mutex<(String, Option<String>)>,
     state: Mutex<HubState>,
 }
 
@@ -415,8 +420,15 @@ impl SessionHub {
     ///
     /// 泵持有连接本体的**弱引用**（防循环引用）：hub 被丢弃 → 出站 channel 关闭 →
     /// 泵退出。
-    pub fn start(ws: GatewayClient, http: GatewayApiClient, client_id: String) -> Arc<Self> {
+    pub fn start(
+        ws: GatewayClient,
+        http: GatewayApiClient,
+        client_id: String,
+        mcp_ws_url: String,
+        mcp_api_key: Option<String>,
+    ) -> Arc<Self> {
         let (hub, outbound_rx) = Self::new_unstarted(http, client_id);
+        hub.set_mcp_gateway(mcp_ws_url, mcp_api_key);
         tokio::spawn(pump(ws, Arc::downgrade(&hub), outbound_rx));
         hub
     }
@@ -443,9 +455,24 @@ impl SessionHub {
             stream_dead: AtomicBool::new(false),
             stream_dead_notify: Notify::new(),
             client: Mutex::new(None),
+            mcp: Mutex::new(HashMap::new()),
+            mcp_gateway: Mutex::new((String::new(), None)),
             state: Mutex::new(HubState::default()),
         });
         (hub, outbound_rx)
+    }
+
+    fn set_mcp_gateway(&self, ws_url: String, api_key: Option<String>) {
+        *self.mcp_gateway.lock().expect("hub mutex poisoned") = (ws_url, api_key);
+    }
+
+    pub fn mcp_gateway(&self) -> (String, Option<String>) {
+        self.mcp_gateway.lock().expect("hub mutex poisoned").clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_for_test(http: GatewayApiClient, client_id: String) -> Arc<Self> {
+        Self::new_unstarted(http, client_id).0
     }
 
     /// 记录 `initialize` 的客户端能力与身份（据此决定 elicitation 走不走）。
@@ -526,6 +553,7 @@ impl SessionHub {
             // 明确不设 yolo：危险操作要在 ACP 客户端里可见（映射为权限询问）。
             agent: Some(AgentOverride {
                 model_id: params.model,
+                tools: params.tools,
                 ..Default::default()
             }),
             thinking: None,
@@ -563,6 +591,41 @@ impl SessionHub {
             .sessions
             .insert(session_id.to_string(), Arc::clone(&entry));
         entry
+    }
+
+    pub async fn register_mcp(&self, session_id: &str, supervisor: McpSupervisor) {
+        let old = self
+            .mcp
+            .lock()
+            .expect("hub mutex poisoned")
+            .insert(session_id.to_owned(), supervisor);
+        if let Some(old) = old {
+            old.close().await;
+        }
+    }
+
+    async fn close_mcp(&self, session_id: &str) {
+        let supervisor = self
+            .mcp
+            .lock()
+            .expect("hub mutex poisoned")
+            .remove(session_id);
+        if let Some(supervisor) = supervisor {
+            supervisor.close().await;
+        }
+    }
+
+    async fn close_all_mcp(&self) {
+        let supervisors = self
+            .mcp
+            .lock()
+            .expect("hub mutex poisoned")
+            .drain()
+            .map(|(_, supervisor)| supervisor)
+            .collect::<Vec<_>>();
+        for supervisor in supervisors {
+            supervisor.close().await;
+        }
     }
 
     /// 会话条目（未知 id → [`HubError::UnknownSession`]）。
@@ -809,6 +872,7 @@ impl SessionHub {
         if !known {
             return;
         }
+        self.close_mcp(session_id).await;
         if let Err(err) = self.http.unsubscribe(session_id, &self.client_id).await {
             tracing::warn!(session_id, error = %err, "acp: unsubscribe failed during close");
         }
@@ -1084,6 +1148,7 @@ async fn pump(
         // 让错误帧真的写到客户端再退：SDK 的「有限前台」收尾不等物理写出
         // （见 DRAIN_GRACE 的说明），等客户端关连接（或最坏再等 DRAIN_GRACE）。
         hub.wait_client_closed(DRAIN_GRACE).await;
+        hub.close_all_mcp().await;
         hub.mark_closed();
     }
 }
@@ -1101,6 +1166,8 @@ pub struct NewSessionParams {
     pub template: Option<String>,
     /// 初始模型覆盖（`--model`；值 = 引用词 model_id）。
     pub model: Option<String>,
+    /// MCP 工具引用，已在 Agent 创建前注册到 Gateway。
+    pub tools: Option<Vec<String>>,
 }
 
 // ============================================================
@@ -1843,6 +1910,7 @@ mod tests {
                 workspace: PathBuf::from("/tmp"),
                 template: None,
                 model: None,
+                tools: None,
             })
             .await
             .expect_err("session/new on a dead stream must fail fast");

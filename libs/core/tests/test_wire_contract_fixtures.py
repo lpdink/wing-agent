@@ -201,6 +201,9 @@ STATUS_FIXTURE = (
 CREATE_FIXTURE = (
     REPO_ROOT / "crates/wing-api-client/tests/fixtures/session_create_wire.json"
 )
+AGENT_FIXTURE = (
+    REPO_ROOT / "crates/wing-api-client/tests/fixtures/session_agent_wire.json"
+)
 MEMORY_FIXTURE = REPO_ROOT / "crates/wing-api-client/tests/fixtures/memory_wire.json"
 EVENTS_FIXTURE = REPO_ROOT / "crates/wing/tests/fixtures/wire_events.jsonl"
 MEMORY_SETTINGS_FIXTURE = (
@@ -293,6 +296,7 @@ def _route_client(
         runtime=SimpleNamespace(
             list_sessions=lambda **kwargs: rows,
             get_session=lambda session_id: by_id.get(session_id),
+            ensure_loaded=lambda session_id: by_id[session_id],
             # 路由在 loop 上拍 live 快照再进线程池（见 routes/session.py:list_sessions）；
             # 这里的数据源本身就是固定两行，空快照即可。
             snapshot_live_sessions=lambda: {},
@@ -304,6 +308,20 @@ def _route_client(
     app.state.server = server
     app.include_router(session_router)
     return TestClient(app)
+
+
+def test_session_agent_route_serializes_the_real_agent_info() -> None:
+    """路由使用完整 AgentInfo 投影，客户端可直接解码同一份线格式。"""
+    session = SimpleNamespace(to_agent_info=_agent_info)
+    with _route_client(
+        SessionListWatch(read_row=lambda session_id: None, send=lambda *args: True),
+        cast("WebSocket", object()),
+        {_SESSION: session},
+    ) as client:
+        response = client.get("/api/session/agent", params={"session_id": _SESSION})
+
+    assert response.status_code == 200
+    assert response.json() == json.loads(_agent_info().model_dump_json())
 
 
 def _info_session(
@@ -972,6 +990,11 @@ def _agent_info() -> AgentInfo:
     )
 
 
+def agent_info_payload() -> dict:
+    """真实 Pydantic 序列化的 AgentInfo 顶层响应。"""
+    return _agent_info().model_dump()
+
+
 def aside_frames() -> list[str]:
     """旁路调用（`/btw`）的五条下行帧（同一生产序列化路径）。
 
@@ -1430,6 +1453,7 @@ def test_fixtures_match_real_serialization() -> None:
         INFO_FIXTURE: _render(session_info_payloads()),
         STATUS_FIXTURE: _render(session_status_payload()),
         CREATE_FIXTURE: _render(create_response_payload()),
+        AGENT_FIXTURE: _render(agent_info_payload()),
         MEMORY_FIXTURE: _render(memory_payloads()),
         EVENTS_FIXTURE: _render_jsonl(event_frames()),
         MEMORY_SETTINGS_FIXTURE: memory_settings_node_payload(),
@@ -1703,6 +1727,7 @@ if __name__ == "__main__":
         INFO_FIXTURE.write_text(_render(session_info_payloads()))
         STATUS_FIXTURE.write_text(_render(session_status_payload()))
         CREATE_FIXTURE.write_text(_render(create_response_payload()))
+        AGENT_FIXTURE.write_text(_render(agent_info_payload()))
         MEMORY_FIXTURE.write_text(_render(memory_payloads()))
         EVENTS_FIXTURE.write_text(_render_jsonl(event_frames()))
     print(f"wrote {API_FIXTURE}")
@@ -1710,6 +1735,7 @@ if __name__ == "__main__":
     print(f"wrote {INFO_FIXTURE}")
     print(f"wrote {STATUS_FIXTURE}")
     print(f"wrote {CREATE_FIXTURE}")
+    print(f"wrote {AGENT_FIXTURE}")
     print(f"wrote {MEMORY_FIXTURE}")
     print(f"wrote {EVENTS_FIXTURE}")
     MEMORY_SETTINGS_FIXTURE.write_text(memory_settings_node_payload(), encoding="utf-8")

@@ -1,0 +1,19 @@
+{
+  "model_name": "qwen4-max",
+  "model_id": "qmodel_latest",
+  "system_prompt": "You are wing.",
+  "tools": [
+    "Bash",
+    "Read",
+    "Edit"
+  ],
+  "skills": [
+    "pdf-tools"
+  ],
+  "rules": [
+    "AGENTS.md"
+  ],
+  "workspace": "/tmp/contract-ws",
+  "provider_name": "qoder",
+  "model_display_name": "Qwen4-Max"
+}

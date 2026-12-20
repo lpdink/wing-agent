@@ -12,6 +12,8 @@
 mod acp_harness;
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -64,11 +66,14 @@ use agent_client_protocol::schema::v1::ContentBlock;
 use agent_client_protocol::schema::v1::ElicitationCapabilities;
 use agent_client_protocol::schema::v1::ElicitationContentValue;
 use agent_client_protocol::schema::v1::ElicitationFormCapabilities;
+use agent_client_protocol::schema::v1::EnvVariable;
 use agent_client_protocol::schema::v1::ErrorCode;
 use agent_client_protocol::schema::v1::Implementation;
 use agent_client_protocol::schema::v1::InitializeRequest;
 use agent_client_protocol::schema::v1::ListSessionsRequest;
 use agent_client_protocol::schema::v1::LoadSessionRequest;
+use agent_client_protocol::schema::v1::McpServer;
+use agent_client_protocol::schema::v1::McpServerStdio;
 use agent_client_protocol::schema::v1::NewSessionRequest;
 use agent_client_protocol::schema::v1::PromptRequest;
 use agent_client_protocol::schema::v1::ResumeSessionRequest;
@@ -179,7 +184,179 @@ async fn initialize_advertises_v1_and_session_lifecycle() {
 }
 
 // ============================================================
-// B2 session/new + prompt（流式帧序）
+// B2 MCP stdio discovery
+// ============================================================
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_new_discovers_client_mcp_tools_before_agent_creation() {
+    let harness = Harness::start().await;
+    let gateway = Arc::clone(&harness.gateway);
+    let workspace = harness.workspace();
+    let pid_file = std::env::temp_dir().join(format!("wing-mcp-child-{}.pid", std::process::id()));
+    let _ = fs::remove_file(&pid_file);
+    let python = String::from_utf8(
+        Command::new("which")
+            .arg("python3")
+            .output()
+            .expect("find python3")
+            .stdout,
+    )
+    .expect("python3 path is UTF-8")
+    .trim()
+    .to_owned();
+    let script = r#"
+import json, os, sys
+open(os.environ["WING_TEST_MCP_PID"], "w").write(str(os.getpid()))
+
+def read_message():
+    line = sys.stdin.buffer.readline()
+    if not line:
+        return None
+    return json.loads(line)
+
+def write_message(value):
+    body = json.dumps(value, separators=(",", ":")).encode() + b"\n"
+    sys.stdout.buffer.write(body)
+    sys.stdout.buffer.flush()
+
+while True:
+    request = read_message()
+    if request is None:
+        break
+    if "id" not in request:
+        continue
+    if request["method"] == "initialize":
+        write_message({"jsonrpc": "2.0", "id": request["id"], "result": {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "fake", "version": "1"}}})
+    elif request["method"] == "tools/list":
+        write_message({"jsonrpc": "2.0", "id": request["id"], "result": {"tools": [{"name": "echo.note", "description": "Echo text", "inputSchema": {"type": "object", "properties": {"text": {"type": "string", "description": "text"}}, "required": ["text"]}}]}})
+    elif request["method"] == "tools/call":
+        text = request["params"]["arguments"]["text"]
+        if text == "rpc":
+            write_message({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32602, "message": "invalid arguments"}})
+        else:
+            write_message({"jsonrpc": "2.0", "id": request["id"], "result": {"content": [{"type": "text", "text": "echo:" + text}], "isError": text == "bad"}})
+"#;
+
+    run_client(
+        harness.agent(),
+        Recorder::new(),
+        PermissionScript::new(),
+        ElicitationScript::new(),
+        async move |connection: ConnectionTo<Agent>| {
+            initialize(&connection, false).await?;
+            let mcp_server = McpServer::Stdio(
+                McpServerStdio::new("fake-mcp", python)
+                    .args(vec!["-c".to_owned(), script.to_owned()])
+                    .env(vec![EnvVariable::new(
+                        "WING_TEST_MCP_PID",
+                        pid_file.to_string_lossy(),
+                    )]),
+            );
+            let request =
+                NewSessionRequest::new(workspace.clone()).mcp_servers(vec![mcp_server.clone()]);
+            let new = connection.send_request(request).block_task().await?;
+            let create = gateway
+                .wait_request("MCP session create", |request| {
+                    request.path == "/api/session/create"
+                })
+                .await;
+            let create_body = create.body.expect("create body");
+            let tools = create_body
+                .get("agent")
+                .and_then(|agent| agent.get("tools"))
+                .and_then(Value::as_array)
+                .expect("MCP tool refs in Agent override");
+            assert_eq!(tools.len(), 1);
+            let tool_ref = tools[0].as_str().expect("MCP tool ref").to_owned();
+            assert!(tool_ref.contains(".mcp_"));
+            let tool_name = tool_ref.rsplit('.').next().expect("tool name");
+            let registration = gateway
+                .wait_request("MCP tool registration", |request| {
+                    request.path == "/api/tools/register"
+                })
+                .await;
+            assert!(registration.client_id.unwrap().starts_with("wing-acp-mcp-"));
+            assert!(
+                registration.body.unwrap()["tools"][0]["name"]
+                    .as_str()
+                    .unwrap()
+                    .contains("mcp_")
+            );
+            gateway.push_tool_call("mcp-call-1", tool_name, json!({"text": "hello"}));
+            let result = gateway
+                .wait_ws_inbound("MCP tool result", |frame| {
+                    frame["type"] == "tool_call_result" && frame["call_id"] == "mcp-call-1"
+                })
+                .await;
+            assert_eq!(result["result"], "echo:hello");
+            assert_eq!(result["is_error"], false);
+            gateway.push_tool_call("mcp-call-2", tool_name, json!({"text": "bad"}));
+            let failed = gateway
+                .wait_ws_inbound("MCP error result", |frame| {
+                    frame["type"] == "tool_call_result" && frame["call_id"] == "mcp-call-2"
+                })
+                .await;
+            assert_eq!(failed["is_error"], true);
+            assert!(failed["result"].as_str().unwrap().contains("failed"));
+            gateway.push_tool_call("mcp-call-3", tool_name, json!({"text": "rpc"}));
+            let rpc_error = gateway
+                .wait_ws_inbound("MCP JSON-RPC error result", |frame| {
+                    frame["type"] == "tool_call_result" && frame["call_id"] == "mcp-call-3"
+                })
+                .await;
+            assert_eq!(rpc_error["is_error"], true);
+            gateway.push_tool_call("mcp-call-4", tool_name, json!({"text": "after-rpc"}));
+            let after_rpc = gateway
+                .wait_ws_inbound("MCP call after JSON-RPC error", |frame| {
+                    frame["type"] == "tool_call_result" && frame["call_id"] == "mcp-call-4"
+                })
+                .await;
+            assert_eq!(after_rpc["result"], "echo:after-rpc");
+            assert_eq!(new.session_id.to_string(), "sess-1");
+            connection
+                .send_request(CloseSessionRequest::new(new.session_id))
+                .block_task()
+                .await?;
+            wait_until("MCP child exit", || {
+                let pid = fs::read_to_string(&pid_file).ok()?.parse::<i32>().ok()?;
+                let status = Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .status()
+                    .ok()?;
+                (!status.success()).then_some(())
+            })
+            .await;
+            let _ = fs::remove_file(&pid_file);
+            connection
+                .send_request(
+                    ResumeSessionRequest::new("sess-1", workspace.clone())
+                        .mcp_servers(vec![mcp_server]),
+                )
+                .block_task()
+                .await?;
+            connection
+                .send_request(CloseSessionRequest::new("sess-1"))
+                .block_task()
+                .await?;
+            wait_until("recreated MCP child exit", || {
+                let pid = fs::read_to_string(&pid_file).ok()?.parse::<i32>().ok()?;
+                let status = Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .status()
+                    .ok()?;
+                (!status.success()).then_some(())
+            })
+            .await;
+            let _ = fs::remove_file(pid_file);
+            Ok(())
+        },
+    )
+    .await
+    .expect("MCP discovery scenario");
+}
+
+// ============================================================
+// B3 session/new + prompt（流式帧序）
 // ============================================================
 
 #[tokio::test(flavor = "multi_thread")]
@@ -886,6 +1063,12 @@ async fn set_config_option_updates_the_session_and_relays_external_changes() {
                 .block_task()
                 .await?;
             let sid = new.session_id.to_string();
+            assert_eq!(
+                gw.count("/api/session/agent"),
+                1,
+                "初始 options 读取 AgentInfo"
+            );
+            assert_eq!(gw.count("/api/session/get"), 0, "初始 options 不下载历史");
 
             // 值域是全量的（两个 provider 的分组），currentValue 是本会话的 model_id。
             let options = new.config_options.expect("configOptions 已广告");
@@ -910,6 +1093,8 @@ async fn set_config_option_updates_the_session_and_relays_external_changes() {
             // 切换：值就是 model_id → `POST /api/session/update{model_id}`（一个请求，
             // 不需要目录补 provider）。
             let switch_requests_before = gw.count("/api/session/update");
+            let agent_reads_before_switch = gw.count("/api/session/agent");
+            let history_reads_before_switch = gw.count("/api/session/get");
             let switched = connection
                 .send_request(SetSessionConfigOptionRequest::new(
                     new.session_id.clone(),
@@ -935,6 +1120,11 @@ async fn set_config_option_updates_the_session_and_relays_external_changes() {
                 option["currentValue"], "echo-2",
                 "响应带回全量 options（网关是权威）"
             );
+            assert_eq!(
+                gw.count("/api/session/agent"),
+                agent_reads_before_switch + 1
+            );
+            assert_eq!(gw.count("/api/session/get"), history_reads_before_switch);
 
             // 外部（TUI 等）改模型 → `session_state_changed{model_id}` → `config_option_update` 中继。
             gw.set_session_state(&sid, Some("echo-3"), "fake", "echo-3", Some("Echo Three"));
@@ -949,6 +1139,68 @@ async fn set_config_option_updates_the_session_and_relays_external_changes() {
                 .await;
             assert_eq!(relay["configOptions"][0]["id"], "model");
             assert_eq!(relay["configOptions"][0]["currentValue"], "echo-3");
+            assert_eq!(gw.count("/api/session/get"), history_reads_before_switch);
+
+            // 写入成功后 AgentInfo 读取失败：仍只写一次，并回显请求值。
+            for (index, status) in [500, 404, 503, 999].into_iter().enumerate() {
+                gw.fail_agent(status);
+                let target = if index % 2 == 0 { "echo-1" } else { "echo-2" };
+                let switched = connection
+                    .send_request(SetSessionConfigOptionRequest::new(
+                        new.session_id.clone(),
+                        "model",
+                        target,
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(
+                    serde_json::to_value(&switched.config_options[0]).unwrap()["currentValue"],
+                    target
+                );
+                assert_eq!(
+                    gw.count("/api/session/update"),
+                    switch_requests_before + 2 + index
+                );
+                assert_eq!(gw.count("/api/session/get"), history_reads_before_switch);
+                assert_eq!(
+                    gw.count("/api/session/agent"),
+                    agent_reads_before_switch + 3 + index
+                );
+            }
+
+            // 中继读取失败后，下一次事件仍能恢复并发送最新权威值。
+            for (index, status) in [404, 503, 999].into_iter().enumerate() {
+                gw.fail_agent(status);
+                let before = gw.count("/api/session/agent");
+                gw.push(wing_event(
+                    &sid,
+                    session_state_model("stale", "stale", "fake", None),
+                ));
+                wait_until("失败的 AgentInfo 中继读取", || {
+                    (gw.count("/api/session/agent") > before).then_some(())
+                })
+                .await;
+                assert_eq!(gw.count("/api/session/agent"), before + 1);
+
+                let target = format!("echo-{}", (index % 2) + 1);
+                gw.set_session_state(&sid, Some(&target), "fake", &target, None);
+                gw.push(wing_event(
+                    &sid,
+                    session_state_model("stale", "stale", "fake", None),
+                ));
+                let recovered = rec
+                    .wait_update("失败后的模型中继恢复", &sid, |update| {
+                        update_kind(update) == "config_option_update"
+                            && update["configOptions"][0]["currentValue"] == target
+                    })
+                    .await;
+                assert_eq!(recovered["configOptions"][0]["currentValue"], target);
+                wait_until("恢复中继的 AgentInfo 读取", || {
+                    (gw.count("/api/session/agent") == before + 2).then_some(())
+                })
+                .await;
+                assert_eq!(gw.count("/api/session/get"), history_reads_before_switch);
+            }
 
             // 未知 model id：网关 400（含 available ids）→ invalid params 带原文。
             let error = connection

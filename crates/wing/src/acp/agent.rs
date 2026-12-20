@@ -5,7 +5,7 @@
 //! | 方法 | 形态 | 要点 |
 //! |------|------|------|
 //! | `initialize` | request | 固定回 v1 + `agentInfo`；能力广告见 [`agent_capabilities`] |
-//! | `session/new` | request | 用客户端 `cwd` 建 wing 会话（workspace），忽略 `mcpServers` / `additionalDirectories`；应答后补发 `available_commands_update` |
+//! | `session/new` | request | 先接通 MCP stdio，再用客户端 `cwd` 建 wing 会话；应答后补发 `available_commands_update` |
 //! | `session/prompt` | request | 拍平 prompt → WS 投递 → 事件流转 update → 终态收口 |
 //! | `session/cancel` | notification | → HTTP interrupt；在途轮次等 `interrupted` 事件回 `stopReason: "cancelled"` |
 //! | `session/list` | request | `GET /api/session/list` → 过滤 / 分页 / 映射（[`list_page`]） |
@@ -48,6 +48,7 @@ use agent_client_protocol::schema::v1::ListSessionsRequest;
 use agent_client_protocol::schema::v1::ListSessionsResponse;
 use agent_client_protocol::schema::v1::LoadSessionRequest;
 use agent_client_protocol::schema::v1::LoadSessionResponse;
+use agent_client_protocol::schema::v1::McpServer;
 use agent_client_protocol::schema::v1::NewSessionRequest;
 use agent_client_protocol::schema::v1::NewSessionResponse;
 use agent_client_protocol::schema::v1::PromptRequest;
@@ -69,6 +70,7 @@ use agent_client_protocol::schema::v1::StopReason;
 
 use super::AcpArgs;
 use super::ask;
+use super::mcp::McpSupervisor;
 use super::model;
 use super::session::Attached;
 use super::session::HubError;
@@ -212,16 +214,14 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
                 // `spawn` 自身要借用 `cx`，闭包里用的连接单独克隆一份。
                 let task_cx = cx.clone();
                 cx.spawn(async move {
-                    log_ignored_request_fields(
-                        request.mcp_servers.len(),
-                        request.additional_directories.len(),
-                    );
+                    log_ignored_request_fields(request.additional_directories.len());
                     let session_key = request.session_id.to_string();
                     let result = restore_session(
                         &hub,
                         &task_cx,
                         request.session_id,
                         &request.cwd,
+                        request.mcp_servers,
                         HistoryReplay::Load,
                     )
                     .await;
@@ -249,16 +249,14 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
                 let pending = hub.pending_reply();
                 let task_cx = cx.clone();
                 cx.spawn(async move {
-                    log_ignored_request_fields(
-                        request.mcp_servers.len(),
-                        request.additional_directories.len(),
-                    );
+                    log_ignored_request_fields(request.additional_directories.len());
                     let session_key = request.session_id.to_string();
                     let result = restore_session(
                         &hub,
                         &task_cx,
                         request.session_id,
                         &request.cwd,
+                        request.mcp_servers,
                         HistoryReplay::Skip,
                     )
                     .await;
@@ -389,6 +387,7 @@ fn agent_version() -> String {
 ///
 /// - `loadSession: true`：支持 `session/load`（回放历史为 update 序列）；
 /// - `sessionCapabilities { list, resume, close }`：三种会话生命周期方法（`{}` = 支持）；
+/// - ACP v1 将 stdio MCP 作为 Agent 必须支持的 transport；
 /// - **不广告** `delete`（wing 无删除 API）与 `additionalDirectories`（单 workspace）；
 /// - `promptCapabilities` 保持全 false（不广告 image / audio / embeddedContext）。
 fn agent_capabilities() -> AgentCapabilities {
@@ -415,28 +414,124 @@ async fn create_session(
     request: NewSessionRequest,
 ) -> Result<(SessionId, NewSessionResponse), Error> {
     let cwd = validate_cwd(&request.cwd)?;
-    log_ignored_request_fields(
-        request.mcp_servers.len(),
-        request.additional_directories.len(),
-    );
-
-    let session_id = hub
+    log_ignored_request_fields(request.additional_directories.len());
+    let mut supervisor = prepare_mcp(hub, request.mcp_servers).await?;
+    let tools = if let Some(mcp) = supervisor.as_ref() {
+        let refs = mcp.tool_refs();
+        if refs.is_empty() {
+            None
+        } else {
+            let resolved = match hub
+                .http
+                .resolve_agent(&wing_api_client::models::ResolveAgentRequest {
+                    template: defaults.template.clone(),
+                    agent: Some(wing_api_client::models::AgentOverride {
+                        model_id: defaults.model.clone(),
+                        ..Default::default()
+                    }),
+                    thinking: None,
+                    workspace: Some(cwd.to_string_lossy().to_string()),
+                })
+                .await
+            {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    if let Some(supervisor) = supervisor.take() {
+                        supervisor.close().await;
+                    }
+                    return Err(Error::internal_error().data(format!(
+                        "MCP tools were discovered but the Agent configuration could not be resolved: {error}"
+                    )));
+                }
+            };
+            let base_refs = match registry_tool_refs(hub, &resolved.tools, Some(mcp)).await {
+                Ok(refs) => refs,
+                Err(error) => {
+                    if let Some(supervisor) = supervisor.take() {
+                        supervisor.close().await;
+                    }
+                    return Err(error);
+                }
+            };
+            Some(merge_tools(base_refs, refs))
+        }
+    } else {
+        None
+    };
+    let session_id = match hub
         .new_session(NewSessionParams {
             workspace: cwd,
             template: defaults.template.clone(),
             model: defaults.model.clone(),
+            tools,
         })
         .await
-        .map_err(hub_error)?;
+    {
+        Ok(session_id) => session_id,
+        Err(error) => {
+            if let Some(supervisor) = supervisor.take() {
+                supervisor.close().await;
+            }
+            return Err(hub_error(error));
+        }
+    };
+    if let Some(supervisor) = supervisor.take() {
+        hub.register_mcp(&session_id, supervisor).await;
+    }
 
     tracing::info!(session_id = %session_id, "acp: session created");
-    // 模型 config options（id=model / category=model / select，值 = 纯 model_id）。
     let options = model_options(hub, &session_id).await;
     let session_id = SessionId::new(session_id);
     Ok((
         session_id.clone(),
         NewSessionResponse::new(session_id).config_options(options),
     ))
+}
+
+async fn prepare_mcp(
+    hub: &Arc<SessionHub>,
+    servers: Vec<McpServer>,
+) -> Result<Option<McpSupervisor>, Error> {
+    if servers.is_empty() {
+        return Ok(None);
+    }
+    let (ws_url, api_key) = hub.mcp_gateway();
+    McpSupervisor::start(&servers, &ws_url, api_key.as_deref())
+        .await
+        .map(Some)
+        .map_err(|error| Error::invalid_params().data(error))
+}
+
+fn merge_tools(mut existing: Vec<String>, additions: &[String]) -> Vec<String> {
+    for tool in additions {
+        if !existing.iter().any(|current| current == tool) {
+            existing.push(tool.clone());
+        }
+    }
+    existing
+}
+
+async fn registry_tool_refs(
+    hub: &Arc<SessionHub>,
+    effective_names: &[String],
+    mcp: Option<&McpSupervisor>,
+) -> Result<Vec<String>, Error> {
+    let listed = hub.http.list_tools().await.map_err(|error| {
+        Error::internal_error().data(format!("Gateway tools could not be listed: {error}"))
+    })?;
+    let mut refs = Vec::new();
+    for name in effective_names {
+        if let Some(reference) = mcp.and_then(|mcp| mcp.ref_for_effective_name(name)) {
+            refs.push(reference.to_owned());
+        } else if let Some(tool) = listed.tools.iter().find(|tool| tool.llm_name == *name) {
+            refs.push(tool.ref_field.clone());
+        } else if !name.starts_with("mcp_") {
+            return Err(Error::internal_error().data(format!(
+                "Gateway registry has no tool reference for LLM tool '{name}'"
+            )));
+        }
+    }
+    Ok(refs)
 }
 
 /// 会话的模型 config options：取不到 / 空表都**不广告**（返回 None），只记日志。
@@ -656,10 +751,70 @@ async fn restore_session(
     cx: &ConnectionTo<Client>,
     session_id: SessionId,
     cwd: &std::path::Path,
+    servers: Vec<McpServer>,
     replay: HistoryReplay,
 ) -> Result<(), Error> {
     let key = session_id.to_string();
-    let mut attached = attach_existing(hub, &key, cwd).await?;
+    let mut supervisor = prepare_mcp(hub, servers).await?;
+    let tools = if let Some(mcp) = supervisor.as_ref() {
+        if mcp.tool_refs().is_empty() {
+            None
+        } else {
+            let agent = match hub.http.get_session_agent(&key).await {
+                Ok(agent) => agent,
+                Err(error) => {
+                    if let Some(supervisor) = supervisor.take() {
+                        supervisor.close().await;
+                    }
+                    if error.is_session_archived() {
+                        return Err(Error::invalid_params().data(format!(
+                            "session {key} is archived; restore it with \
+                             `wing archive --restore {key}`"
+                        )));
+                    }
+                    if error.is_not_found() {
+                        return Err(Error::invalid_params().data(format!("unknown session: {key}")));
+                    }
+                    return Err(Error::internal_error().data(format!(
+                        "MCP tools were discovered but session Agent configuration could not be read: {error}"
+                    )));
+                }
+            };
+            let base_refs = match registry_tool_refs(hub, &agent.tools, Some(mcp)).await {
+                Ok(refs) => refs,
+                Err(error) => {
+                    if let Some(supervisor) = supervisor.take() {
+                        supervisor.close().await;
+                    }
+                    return Err(error);
+                }
+            };
+            Some(merge_tools(base_refs, mcp.tool_refs()))
+        }
+    } else {
+        None
+    };
+    let result = restore_session_with_tools(hub, cx, session_id, cwd, tools, replay).await;
+    if result.is_ok() {
+        if let Some(supervisor) = supervisor.take() {
+            hub.register_mcp(&key, supervisor).await;
+        }
+    } else if let Some(supervisor) = supervisor.take() {
+        supervisor.close().await;
+    }
+    result
+}
+
+async fn restore_session_with_tools(
+    hub: &Arc<SessionHub>,
+    cx: &ConnectionTo<Client>,
+    session_id: SessionId,
+    cwd: &std::path::Path,
+    tools: Option<Vec<String>>,
+    replay: HistoryReplay,
+) -> Result<(), Error> {
+    let key = session_id.to_string();
+    let mut attached = attach_existing(hub, &key, cwd, tools).await?;
 
     if replay == HistoryReplay::Load {
         let snapshot = attached
@@ -682,7 +837,6 @@ async fn restore_session(
         )?;
     }
 
-    // 卸载：回到空闲语义（事件丢弃，下一个 prompt 自己再 arm）。
     drop(attached);
     Ok(())
 }
@@ -696,22 +850,31 @@ async fn attach_existing(
     hub: &Arc<SessionHub>,
     session_id: &str,
     cwd: &std::path::Path,
+    tools: Option<Vec<String>>,
 ) -> Result<Attached, Error> {
-    let resumed = hub.http.resume_session(session_id).await.map_err(|err| {
-        if err.is_session_archived() {
-            // 已归档不是"未知"：会话还在，只是冻着——给出可行动的指引
-            // （ACP 客户端把 data 展示给用户）。
-            Error::invalid_params().data(format!(
-                "session {session_id} is archived; restore it with \
+    let agent = tools.map(|tools| wing_api_client::models::AgentOverride {
+        tools: Some(tools),
+        ..Default::default()
+    });
+    let resumed = hub
+        .http
+        .resume_session_with_override(session_id, agent.as_ref())
+        .await
+        .map_err(|err| {
+            if err.is_session_archived() {
+                // 已归档不是"未知"：会话还在，只是冻着——给出可行动的指引
+                // （ACP 客户端把 data 展示给用户）。
+                Error::invalid_params().data(format!(
+                    "session {session_id} is archived; restore it with \
                  `wing archive --restore {session_id}`"
-            ))
-        } else if err.is_not_found() {
-            // 未知会话：客户端拿 invalid params（与 hub 的 UnknownSession 同码）。
-            Error::invalid_params().data(format!("unknown session: {session_id}"))
-        } else {
-            hub_error(HubError::Gateway(err.to_string()))
-        }
-    })?;
+                ))
+            } else if err.is_not_found() {
+                // 未知会话：客户端拿 invalid params（与 hub 的 UnknownSession 同码）。
+                Error::invalid_params().data(format!("unknown session: {session_id}"))
+            } else {
+                hub_error(HubError::Gateway(err.to_string()))
+            }
+        })?;
     if let Some(workspace) = resumed.workspace.as_deref().map(PathBuf::from)
         && workspace.is_absolute()
         && workspace.as_path() != cwd
@@ -766,14 +929,8 @@ fn send_update(
         })
 }
 
-/// 记录本构建不桥接的请求字段（MCP / 额外工作目录）：明确记日志，别让客户端以为生效了。
-fn log_ignored_request_fields(mcp_servers: usize, additional_directories: usize) {
-    if mcp_servers > 0 {
-        tracing::info!(
-            count = mcp_servers,
-            "acp: mcpServers ignored (MCP bridge not implemented)"
-        );
-    }
+/// 记录本构建不桥接的请求字段（额外工作目录）。
+fn log_ignored_request_fields(additional_directories: usize) {
     if additional_directories > 0 {
         tracing::info!(
             count = additional_directories,

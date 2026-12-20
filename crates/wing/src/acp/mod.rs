@@ -34,6 +34,7 @@
 
 pub mod agent;
 pub mod ask;
+pub mod mcp;
 pub mod model;
 pub mod session;
 pub mod translate;
@@ -92,7 +93,7 @@ async fn run_acp_inner(args: AcpArgs) -> Result<ExitCode> {
         .with_context(|| format!("failed to connect to gateway at {ws_url}"))?;
     let client_id = gateway.client_id().to_string();
 
-    let hub = SessionHub::start(gateway, http, client_id);
+    let hub = SessionHub::start(gateway, http, client_id, ws_url, api_key);
 
     agent::serve(hub, args).await.context("ACP serve failed")?;
     Ok(ExitCode::SUCCESS)

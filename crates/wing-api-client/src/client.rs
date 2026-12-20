@@ -476,6 +476,17 @@ impl GatewayClient {
         Self::send_json(request).await
     }
 
+    /// 获取 session 当前的 Agent 配置。
+    ///
+    /// 会话不存在与归档会话沿用其他只读查询的 404 语义。
+    pub async fn get_session_agent(&self, session_id: &str) -> Result<AgentInfo, ApiClientError> {
+        let request = self
+            .http
+            .get(format!("{}{}", self.base_url, "/api/session/agent"))
+            .query(&[("session_id", session_id)]);
+        Self::send_json(request).await
+    }
+
     /// 获取 session 的运行状态（轻量：4 个字段，给 1 Hz 状态轮询用）。
     ///
     /// 与 [`Self::get_session_info`] 同一套存在性语义（不在内存 → 404，归档 →
@@ -1109,6 +1120,32 @@ mod tests {
         let client = GatewayClient::localhost(None);
         assert!(client.is_ok());
         assert_eq!(client.unwrap().base_url, "http://127.0.0.1:32523");
+    }
+
+    #[tokio::test]
+    async fn get_session_agent_decodes_the_real_agent_info_response() {
+        let stub = MockGateway::start(vec![(
+            "/api/session/agent",
+            200,
+            include_str!("../tests/fixtures/session_agent_wire.json"),
+        )])
+        .await;
+        let client = GatewayClient::new(&stub.url, Some("fixture-key")).unwrap();
+
+        let agent = client.get_session_agent("fixture-session").await.unwrap();
+
+        assert_eq!(agent.model_name, "qwen4-max");
+        let requests = stub.recorded();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0]
+                .path
+                .starts_with("/api/session/agent?session_id=fixture-session")
+        );
+        assert_eq!(
+            requests[0].authorization.as_deref(),
+            Some("Bearer fixture-key")
+        );
     }
 
     // Settings 端点 — 进程内假网关（手写 HTTP/1.1 应答，零新依赖）：L1 的真网关此刻还没
