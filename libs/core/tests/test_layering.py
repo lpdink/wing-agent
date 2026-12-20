@@ -1010,7 +1010,7 @@ def _protocol_kind(
         return None
     if parts[-1] != "emit":
         return None
-    if "event_bus" in parts:
+    if any(part.lstrip("_") == "event_bus" for part in parts):
         return "event_bus.emit"
     if len(parts) > 1 and symbol_aliases.get(parts[-2]) == "event_bus":
         return "event_bus.emit"
@@ -1056,6 +1056,8 @@ def _protocol_calls_in_source(source: str, path: str) -> list[ProtocolCall]:
                     symbol_aliases[alias.asname or alias.name] = "event_bus"
                 if module == "wing" and alias.name == "event_bus":
                     symbol_aliases[alias.asname or alias.name] = "event_bus"
+                if module == "wing" and alias.name == "event":
+                    module_aliases[alias.asname or alias.name] = "wing.event"
 
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1243,6 +1245,7 @@ def test_protocol_exit_scanner_tracks_aliases_and_attribute_chains() -> None:
 from wing.event import wire_dump as dump
 from wing.session import serialize_message as project
 from wing.event_bus import event_bus as bus
+from wing import event as root_event
 import wing.event as event_module
 import wing.event_bus as bus_module
 
@@ -1253,6 +1256,8 @@ def emit_all(self, event):
     self.event_bus.emit(event)
     event_module.wire_dump(event)
     bus_module.event_bus.emit(event)
+    root_event.wire_dump(event)
+    self._event_bus.emit(event)
     bus_alias = bus
     bus_alias.emit(event)
     emit = bus.emit
@@ -1269,6 +1274,8 @@ def local_wire_dump(event):
         "wire_dump",
         "serialize_message",
         "event_bus.emit",
+        "event_bus.emit",
+        "wire_dump",
         "event_bus.emit",
         "wire_dump",
         "event_bus.emit",
