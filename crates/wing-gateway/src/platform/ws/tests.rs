@@ -85,6 +85,7 @@ impl Harness {
                 }),
                 sessions,
                 tool_hosts,
+                metrics: None,
             },
             limits,
             false,
@@ -1028,6 +1029,7 @@ async fn base_origin_policy_rejects_foreign_and_accepts_loopback_over_tcp() {
         authenticate: policy.ws_authorizer(),
         sessions: None,
         tool_hosts: None,
+        metrics: None,
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

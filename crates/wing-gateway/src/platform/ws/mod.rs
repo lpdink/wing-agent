@@ -48,6 +48,7 @@ pub struct Dependencies {
     pub authenticate: HandshakeAuth,
     pub sessions: Option<Arc<dyn SessionPort>>,
     pub tool_hosts: Option<Arc<dyn ToolHosts>>,
+    pub metrics: Option<Arc<crate::services::ops::Metrics>>,
 }
 
 #[derive(Clone, Copy)]

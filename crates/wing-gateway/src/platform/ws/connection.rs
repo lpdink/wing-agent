@@ -19,10 +19,13 @@ use tokio_tungstenite::{
 };
 use tokio_util::task::TaskTracker;
 
-use crate::boundary::{
-    CancellationToken, Document, ErrorKind, GatewayError, Result,
-    message::{InboundMessage, RequestContext},
-    tools::ToolHostWriter,
+use crate::{
+    boundary::{
+        CancellationToken, Document, ErrorKind, GatewayError, Result,
+        message::{InboundMessage, RequestContext},
+        tools::ToolHostWriter,
+    },
+    services::ops::{ErrorSignal, Metrics},
 };
 
 use super::{
@@ -107,7 +110,15 @@ pub(super) async fn run(
     };
     tokio::join!(
         shutdown,
-        reader(stream, client, input_budget, incoming, &control, &gate),
+        reader(
+            stream,
+            client,
+            input_budget,
+            incoming,
+            &control,
+            &gate,
+            state.dependencies.metrics.as_deref()
+        ),
         writer(
             sink,
             client,
@@ -129,6 +140,7 @@ async fn reader(
     incoming: mpsc::Sender<InboundFrame>,
     control: &Notify,
     gate: &WriteGate,
+    metrics: Option<&Metrics>,
 ) {
     loop {
         let frame = tokio::select! {
@@ -155,7 +167,12 @@ async fn reader(
             | Some(Err(WsError::ConnectionClosed | WsError::AlreadyClosed))
             | None => PEER_CLOSE,
             Some(Ok(Message::Binary(_))) => Close::new(1003, "WebSocket text required"),
-            Some(Err(WsError::Capacity(_))) => INPUT_LIMIT,
+            Some(Err(WsError::Capacity(_))) => {
+                if let Some(metrics) = metrics {
+                    metrics.error(ErrorSignal::OversizedWsFrame);
+                }
+                INPUT_LIMIT
+            }
             Some(Err(WsError::Utf8(_))) => Close::new(1007, "invalid UTF-8"),
             Some(Err(WsError::Io(_))) => PEER_CLOSE,
             _ => PEER_MESSAGE,
@@ -410,10 +427,18 @@ async fn application(
                 return;
             }
             Ok(Inbound::Malformed) => {
+                if let Some(metrics) = &state.dependencies.metrics {
+                    metrics.error(ErrorSignal::InvalidWsFrame);
+                }
                 tracing::warn!(client_id = %client.key.client_id, "Invalid WebSocket JSON");
                 continue;
             }
-            Ok(Inbound::Invalid(message)) => Some(error_frame(None, 500, message)),
+            Ok(Inbound::Invalid(message)) => {
+                if let Some(metrics) = &state.dependencies.metrics {
+                    metrics.error(ErrorSignal::InvalidWsFrame);
+                }
+                Some(error_frame(None, 500, message))
+            }
             Ok(Inbound::ToolOnly) => Some(error_frame(
                 None,
                 500,

@@ -293,6 +293,7 @@ impl PlatformRoutes {
             authenticate: context.policy.ws_authorizer(),
             sessions: services.sessions,
             tool_hosts: services.tool_hosts,
+            metrics: None,
         });
         self.routers.push(router);
         self.shutdown.push(registry.clone());

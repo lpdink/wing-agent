@@ -296,6 +296,7 @@ impl RuntimeAssembler for Assembler {
                     authenticate: self.context.policy.ws_authorizer(),
                     sessions: Some(sessions.clone()),
                     tool_hosts: Some(tools),
+                    metrics: Some(ops.metrics.clone()),
                 },
                 self.registry.clone(),
             ))
