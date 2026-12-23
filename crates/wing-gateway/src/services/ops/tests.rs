@@ -940,6 +940,10 @@ impl SessionStore for Store {
                 ),
                 ("legacy", json!({"last_interaction":"2026-02-03T00:00:00"})),
                 ("no-facts", json!({})),
+                (
+                    "unconfirmed-fork",
+                    json!({"forked_from":"root","creation":{"created_at":"2026-01-02T00:00:00"}}),
+                ),
             ],
             StorageArea::Archived => vec![(
                 "archived",
@@ -1634,7 +1638,22 @@ async fn usage_reads_confirmed_facts_after_a_definite_rollback() {
     let late = ops.audit.submit(message("bad", None), &cancel).unwrap();
     gate.started.acquire().await.unwrap().forget();
     gate.proceed.add_permits(1);
+    gate.started.acquire().await.unwrap().forget();
+    let failure = "wing_errors_total{component=\"db\",kind=\"write_failed\"}";
+    assert!(
+        ops.metrics
+            .render(live().as_ref(), None)
+            .contains(&format!("{failure} 1\n"))
+    );
+    assert_eq!(db.count("audit_user_message"), 5);
+    gate.proceed.add_permits(1);
     late.committed().await.unwrap_err();
+    assert!(
+        ops.metrics
+            .render(live().as_ref(), None)
+            .contains(&format!("{failure} 2\n"))
+    );
+    assert!(rollup::built(&db.open()).unwrap());
     first_only.await.unwrap();
     let healthy = ops.audit.submit(message("child", None), &cancel).unwrap();
     gate.started.acquire().await.unwrap().forget();
@@ -2513,5 +2532,184 @@ async fn aside_snapshot_uses_owner_totals_once_on_each_scrape() {
                 "{sample}"
             );
         }
+    }
+}
+
+struct PublishedCatalog;
+
+fn initial_fork() -> Document {
+    json!({
+        "creation":{"created_at":"2026-01-02T09:10:11.123456+03:00","workspace":"/initial",
+            "template_name":"initial-agent","model_id":"initial-model"},
+        "workspace":"/edited", "template_name":"edited-agent", "model_id":"edited-model",
+        "parent_session_id":"parent", "forked_from":"root"
+    })
+    .as_object()
+    .unwrap()
+    .clone()
+}
+
+#[async_trait]
+impl CatalogSource for PublishedCatalog {
+    async fn confirmed_sessions(
+        &self,
+        area: StorageArea,
+        cancel: CancellationToken,
+    ) -> Result<ResultStream<StoredSummary>> {
+        cancelled(&cancel)?;
+        let (id, metadata) = match area {
+            StorageArea::Live => (
+                "external-empty",
+                json!({"creation":{"created_at":"2026-01-01T08:09:10"}})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+            StorageArea::Archived => ("fork", initial_fork()),
+        };
+        Ok(Box::pin(futures_util::stream::iter([Ok(StoredSummary {
+            session: StoredSession {
+                id: id.into(),
+                area,
+                generation: 1,
+            },
+            metadata,
+            first_user_message: None,
+        })])))
+    }
+}
+
+#[tokio::test]
+async fn catalog_replays_only_confirmed_creations_and_preserves_initial_attributes() {
+    let db = FileDb::empty();
+    let cancel = CancellationToken::new();
+    let ops = new_ops(db.clone());
+    ops.catalog.bind_source(Arc::new(PublishedCatalog)).unwrap();
+    assert_eq!(
+        ops.catalog
+            .bind_source(Arc::new(PublishedCatalog))
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    let stores: Vec<Arc<dyn SessionStore>> = vec![Arc::new(Store {
+        directory: tempfile::tempdir().unwrap(),
+        refuse: false.into(),
+    })];
+    db.open()
+        .execute_batch(
+            "CREATE TRIGGER fail_catalog BEFORE INSERT ON session_catalog
+         BEGIN SELECT RAISE(ROLLBACK, 'catalog write failed'); END;",
+        )
+        .unwrap();
+    assert!(
+        ops.catalog
+            .backfill(&stores, &History, &cancel)
+            .await
+            .is_err()
+    );
+    assert_eq!(db.count("session_catalog"), 0);
+    db.open()
+        .execute_batch("DROP TRIGGER fail_catalog")
+        .unwrap();
+    drop(ops);
+    let ops = new_ops(db.clone());
+    ops.catalog.bind_source(Arc::new(PublishedCatalog)).unwrap();
+    assert_eq!(
+        ops.catalog
+            .backfill(&stores, &History, &cancel)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        ops.catalog
+            .backfill(&stores, &History, &cancel)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        !ops.catalog
+            .record_confirmed_creation("fork".into(), &initial_fork(), &cancel)
+            .await
+            .unwrap()
+    );
+    assert!(
+        ops.catalog
+            .record_confirmed_creation("direct".into(), &initial_fork(), &cancel)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        ops.catalog
+            .record_confirmed_creation("invalid".into(), &Document::new(), &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidInput
+    );
+    let conn = db.open();
+    let mut statement = conn
+        .prepare(
+            "SELECT session_id, created_source, created_ts, workspace, template_name, model_id,
+         forked_from, parent_session_id FROM session_catalog ORDER BY session_id",
+        )
+        .unwrap();
+    let rows: Vec<Vec<Option<String>>> = statement
+        .query_map([], |row| (0..8).map(|index| row.get(index)).collect())
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let strings = |columns: &[&str]| {
+        columns
+            .iter()
+            .map(|column| Some((*column).into()))
+            .collect::<Vec<_>>()
+    };
+    for (index, id) in [(0, "direct"), (2, "fork")] {
+        assert_eq!(
+            rows[index],
+            strings(&[
+                id,
+                "create",
+                "2026-01-02T09:10:11.123456+03:00",
+                "/initial",
+                "initial-agent",
+                "initial-model",
+                "root",
+                "parent"
+            ])
+        );
+    }
+    assert_eq!(
+        &rows[1][..3],
+        strings(&["external-empty", "create", "2026-01-01T08:09:10"])
+    );
+    assert!(rows[1][3..].iter().all(Option::is_none));
+}
+
+#[test]
+fn log_loss_and_compaction_counters_keep_their_labels() {
+    let metrics = Metrics::new(config(true));
+    LogSink::ConfigWarnings.record_drop();
+    LogSink::DailyFile.record_drop();
+    LogSink::DailyFile.record_drop();
+    for prompt_tokens in [45, u64::MAX, 1 << 63] {
+        let usage = Usage {
+            prompt_tokens,
+            completion_tokens: 7,
+            ..Usage::default()
+        };
+        metrics.compaction_generation(false, "generated", Duration::from_secs(1), Some(&usage));
+    }
+    let scrape = metrics.render(live().as_ref(), None);
+    for sample in [
+        "wing_log_dropped_total{sink=\"config_warnings\"} 1\n",
+        "wing_log_dropped_total{sink=\"daily_file\"} 2\n",
+        "wing_compaction_tokens_total{mode=\"manual\",kind=\"prompt\"} 45\n",
+        "wing_compaction_tokens_total{mode=\"manual\",kind=\"completion\"} 21\n",
+    ] {
+        assert!(scrape.contains(sample), "missing {sample}");
     }
 }

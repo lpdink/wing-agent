@@ -576,13 +576,15 @@ impl Audit {
             rows.into_iter().map(|row| (row.fact, row.receipt)).unzip();
         let facts: Arc<[AuditFact]> = facts.into();
         let result = self.persist(facts.clone(), 0..facts.len()).await;
-        if matches!(result, Ok(Outcome::Split(_))) && facts.len() > 1 {
-            for (index, receipt) in receipts.into_iter().enumerate() {
-                let outcome = self.persist(facts.clone(), index..index + 1).await;
-                self.settle([receipt], outcome);
+        match result {
+            Ok(Outcome::Split(error)) if facts.len() > 1 => {
+                self.write_failure(&error, facts.len() as u64);
+                for (index, receipt) in receipts.into_iter().enumerate() {
+                    let outcome = self.persist(facts.clone(), index..index + 1).await;
+                    self.settle([receipt], outcome);
+                }
             }
-        } else {
-            self.settle(receipts, result);
+            result => self.settle(receipts, result),
         }
     }
 
@@ -592,20 +594,19 @@ impl Audit {
         range: std::ops::Range<usize>,
     ) -> Result<Outcome> {
         let deadline = Instant::now() + WRITE_RETRY_LIMIT;
-        let mut outcome = self
+        let outcome = self
             .attempt_with_retry(facts.clone(), range.clone(), false, deadline)
             .await?;
-        if let Outcome::ProjectionFailed(error) = outcome {
-            self.metrics.error(ErrorSignal::UsageRollupFailed);
-            tracing::warn!(
-                ?error,
-                "usage projection failed, retrying audit after confirmed rollback"
-            );
-            outcome = self
-                .attempt_with_retry(facts, range, true, deadline)
-                .await?;
+        match outcome {
+            Outcome::ProjectionFailed(error) => {
+                self.metrics.error(ErrorSignal::UsageRollupFailed);
+                self.write_failure(&error, range.len() as u64);
+            }
+            Outcome::Split(error) if range.len() == 1 => self.write_failure(&error, 1),
+            outcome => return Ok(outcome),
         }
-        Ok(outcome)
+        // A confirmed rollback permits a fact-only retry. Commit the fact and invalidate the rollup together.
+        self.attempt_with_retry(facts, range, true, deadline).await
     }
 
     async fn attempt_with_retry(
@@ -674,6 +675,15 @@ impl Audit {
         outcome
     }
 
+    fn write_failure(&self, error: &GatewayError, count: u64) {
+        self.metrics.error(if super::sqlite_busy(error) {
+            ErrorSignal::DatabaseBusy
+        } else {
+            ErrorSignal::AuditWriteFailed
+        });
+        tracing::error!(?error, count, "audit write failed");
+    }
+
     fn settle(
         &self,
         receipts: impl IntoIterator<IntoIter: ExactSizeIterator, Item = oneshot::Sender<Result<()>>>,
@@ -688,12 +698,7 @@ impl Audit {
             }
         };
         if let Some(error) = &error {
-            self.metrics.error(if super::sqlite_busy(error) {
-                ErrorSignal::DatabaseBusy
-            } else {
-                ErrorSignal::AuditWriteFailed
-            });
-            tracing::error!(?error, count, "audit write failed");
+            self.write_failure(error, count);
         }
         {
             let mut queue = self.queue.lock().unwrap();

@@ -1,12 +1,16 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::{Arc, OnceLock},
+};
 
+use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, SecondsFormat, Timelike};
 use futures_util::StreamExt;
 use rusqlite::{TransactionBehavior, params, params_from_iter};
 use serde_json::Value;
 
 use crate::boundary::{
-    CancellationToken, Document, Result,
+    CancellationToken, Document, ErrorKind, GatewayError, Result, ResultStream,
     storage::{Database, HistorySource, SessionStore, StorageArea, StoredSummary},
 };
 
@@ -66,13 +70,53 @@ impl CatalogTime {
     }
 }
 
+/// Enumerates committed session metadata, including empty sessions, independently of UI listing filters.
+#[async_trait]
+pub trait CatalogSource: Send + Sync {
+    /// Exclude uncommitted creations, staged forks, and unresolved storage generations.
+    async fn confirmed_sessions(
+        &self,
+        area: StorageArea,
+        cancel: CancellationToken,
+    ) -> Result<ResultStream<StoredSummary>>;
+}
+
+enum Source<'a> {
+    Confirmed(&'a dyn CatalogSource),
+    Store(&'a dyn SessionStore),
+}
+
+impl Source<'_> {
+    async fn summaries(
+        &self,
+        area: StorageArea,
+        cancel: CancellationToken,
+    ) -> Result<ResultStream<StoredSummary>> {
+        match self {
+            Self::Confirmed(source) => source.confirmed_sessions(area, cancel).await,
+            Self::Store(store) => store.summaries(area, cancel).await,
+        }
+    }
+}
+
 pub struct Catalog {
     database: Arc<dyn Database>,
+    confirmed: OnceLock<Arc<dyn CatalogSource>>,
 }
 
 impl Catalog {
     pub(super) fn new(database: Arc<dyn Database>) -> Self {
-        Self { database }
+        Self {
+            database,
+            confirmed: OnceLock::new(),
+        }
+    }
+
+    /// Bind the storage owner's confirmed enumeration before starting maintenance.
+    pub fn bind_source(&self, source: Arc<dyn CatalogSource>) -> Result<()> {
+        self.confirmed
+            .set(source)
+            .map_err(|_| GatewayError::new(ErrorKind::Conflict, "catalog source already bound"))
     }
 
     /// Called after creation or fork commits metadata. Duplicate registration preserves the original.
@@ -85,18 +129,43 @@ impl Catalog {
         Ok(self.write(vec![row], cancel).await? != 0)
     }
 
+    /// Record the creation snapshot of a session or fork whose publication is confirmed by storage.
+    pub async fn record_confirmed_creation(
+        &self,
+        id: String,
+        metadata: &Document,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
+        cancelled(cancel)?;
+        let time = creation_time(metadata).ok_or_else(|| {
+            GatewayError::new(
+                ErrorKind::InvalidInput,
+                "invalid catalog creation timestamp",
+            )
+        })?;
+        let row = catalog_row(id, metadata, time, "create");
+        Ok(self.write(vec![row], cancel).await? != 0)
+    }
+
     pub async fn backfill(
         &self,
         stores: &[Arc<dyn SessionStore>],
         history: &dyn HistorySource,
         cancel: &CancellationToken,
     ) -> Result<usize> {
+        let sources = match self.confirmed.get() {
+            Some(source) => vec![Source::Confirmed(source.as_ref())],
+            None => stores
+                .iter()
+                .map(|store| Source::Store(store.as_ref()))
+                .collect(),
+        };
         let mut added = 0;
         let mut failure = None;
         for area in [StorageArea::Live, StorageArea::Archived] {
-            for store in stores {
+            for source in &sources {
                 cancelled(cancel)?;
-                let summaries = match store.summaries(area, cancel.clone()).await {
+                let summaries = match source.summaries(area, cancel.clone()).await {
                     Ok(summaries) => summaries,
                     Err(error) => {
                         tracing::warn!(?area, ?error, "catalog could not list sessions");
@@ -133,6 +202,15 @@ impl Catalog {
                     let mut entries = Vec::with_capacity(candidates.len());
                     for summary in candidates {
                         if known.contains(&summary.session.id) {
+                            continue;
+                        }
+                        // The ordinary summary can see a fork after rename but before directory sync.
+                        if matches!(source, Source::Store(_))
+                            && summary
+                                .metadata
+                                .get("forked_from")
+                                .is_some_and(Value::is_string)
+                        {
                             continue;
                         }
                         if let Some(entry) = candidate(summary, history, cancel).await? {
@@ -236,10 +314,7 @@ async fn candidate(
     cancel: &CancellationToken,
 ) -> Result<Option<CatalogRow>> {
     let metadata = summary.metadata;
-    let initial = metadata.get("creation").and_then(Value::as_object);
-    let created = initial
-        .and_then(|initial| parse_time(initial.get("created_at")?))
-        .map(|at| (at, "create"));
+    let created = creation_time(&metadata).map(|at| (at, "create"));
     let id = &summary.session.id;
     let from_id = || {
         NaiveDateTime::parse_from_str(id.get(..15)?, "%Y%m%d-%H%M%S")
@@ -265,21 +340,41 @@ async fn candidate(
     else {
         return Ok(None);
     };
-    let initial = initial.unwrap_or(&metadata);
-    let entry = CatalogEntry {
-        created_at: time.local(),
-        parent_session_id: value(&metadata, "parent_session_id"),
-        forked_from: value(&metadata, "forked_from"),
-        workspace: value(initial, "workspace"),
-        template_name: value(initial, "template_name"),
-        model_id: value(initial, "model_id"),
-        session_id: summary.session.id,
-    };
-    Ok(Some(CatalogRow {
-        entry,
+    Ok(Some(catalog_row(
+        summary.session.id,
+        &metadata,
+        time,
+        source,
+    )))
+}
+
+fn creation_time(metadata: &Document) -> Option<CatalogTime> {
+    parse_time(metadata.get("creation")?.get("created_at")?)
+}
+
+fn catalog_row(
+    session_id: String,
+    metadata: &Document,
+    time: CatalogTime,
+    source: &'static str,
+) -> CatalogRow {
+    let initial = metadata
+        .get("creation")
+        .and_then(Value::as_object)
+        .unwrap_or(metadata);
+    CatalogRow {
+        entry: CatalogEntry {
+            created_at: time.local(),
+            parent_session_id: value(metadata, "parent_session_id"),
+            forked_from: value(metadata, "forked_from"),
+            workspace: value(initial, "workspace"),
+            template_name: value(initial, "template_name"),
+            model_id: value(initial, "model_id"),
+            session_id,
+        },
         source,
         time,
-    }))
+    }
 }
 
 async fn log_time(
