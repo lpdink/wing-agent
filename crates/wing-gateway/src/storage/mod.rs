@@ -25,12 +25,22 @@ pub struct Storage {
     pub spills: Arc<dyn SpillStore>,
     pub history: Arc<dyn HistorySource>,
     pub db: Arc<dyn Database>,
+    pub usage_reads: Arc<dyn Database>,
     pub memory_db: Arc<dyn Database>,
     pub shutdown: Arc<dyn Shutdown>,
     spill_cleanup: Arc<spill::Spills>,
+    database_readiness: database::DatabaseReadiness,
 }
 
 impl Storage {
+    pub fn database_ready(&self) -> bool {
+        self.database_readiness.is_ready()
+    }
+
+    pub fn database_readiness(&self) -> database::DatabaseReadiness {
+        self.database_readiness.clone()
+    }
+
     pub async fn sweep_spills(&self, cancel: &CancellationToken) -> Result<SpillSweep> {
         self.spill_cleanup.sweep(cancel).await
     }
@@ -123,6 +133,7 @@ async fn open_owned(paths: Paths, lifetime: CancellationToken) -> Result<Storage
             return Err(error);
         }
     };
+    let database_readiness = databases.database_readiness();
     let shutdown = Arc::new(Owners {
         stop: lifetime.clone(),
         files: files.shutdown,
@@ -138,9 +149,11 @@ async fn open_owned(paths: Paths, lifetime: CancellationToken) -> Result<Storage
         spills: files.spills.clone(),
         history: files.history,
         db: databases.main,
+        usage_reads: databases.usage_reads,
         memory_db: databases.memory,
         shutdown,
         spill_cleanup: files.spills,
+        database_readiness,
     })
 }
 

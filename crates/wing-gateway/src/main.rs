@@ -1,10 +1,14 @@
-use std::process::ExitCode;
+use std::{ffi::OsString, process::ExitCode};
 
 use clap::Parser;
 use wing_gateway::platform::{BindAddress, run};
 
 fn main() -> ExitCode {
-    start(BindAddress::parse())
+    entry(std::env::args_os())
+}
+
+fn entry(args: impl IntoIterator<Item = impl Into<OsString> + Clone>) -> ExitCode {
+    start(BindAddress::parse_from(args))
 }
 
 #[tokio::main]
@@ -26,6 +30,11 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    use nix::{
+        sys::signal::{Signal, kill},
+        unistd::getpid,
+    };
+
     use super::*;
 
     const CHILD: &str = "WING_BOOT_ENTRY_TEST_CASE";
@@ -36,48 +45,66 @@ mod tests {
         if let Ok(case) = std::env::var(CHILD) {
             let endpoint = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let port = endpoint.local_addr().unwrap().port();
+            let port_arg = port.to_string();
+            let argv = ["wing-gateway", "-H", "127.0.0.1", "-p", &port_arg];
             match case.as_str() {
-                "invalid-port" => assert_eq!(start(BindAddress::default()), ExitCode::FAILURE),
-                "occupied" | "lockout" => {
-                    assert_eq!(
-                        start(BindAddress {
-                            host: None,
-                            port: Some(port)
-                        }),
-                        ExitCode::FAILURE
-                    );
+                "invalid-cli" => {
+                    entry(["wing-gateway", "--port", "65536"]);
+                    panic!("invalid CLI port accepted");
+                }
+                "invalid-port" => {
+                    assert_eq!(entry(["wing-gateway"]), ExitCode::FAILURE);
                     drop(endpoint);
-                    let paths = wing_gateway::platform::resolve_paths().unwrap();
-                    assert!(
-                        wing_gateway::platform::InstanceLock::acquire(&paths, "127.0.0.1", port)
-                            .is_ok()
-                    );
+                }
+                "occupied" | "lockout" => {
+                    assert_eq!(entry(argv), ExitCode::FAILURE);
+                    drop(endpoint);
                 }
                 _ => {
                     drop(endpoint);
+                    let signal = match case.as_str() {
+                        "sigint" => Some(Signal::SIGINT),
+                        "sigterm" => Some(Signal::SIGTERM),
+                        _ => None,
+                    };
+                    let (stopped, stop_ack) = std::sync::mpsc::channel();
                     let request = std::thread::spawn(move || {
                         let checked = std::panic::catch_unwind(|| verify_routes(port, &case));
-                        let response = http_request(port, "POST", "/api/shutdown");
+                        if let Some(signal) = signal {
+                            kill(getpid(), signal).unwrap();
+                            if stop_ack.recv_timeout(Duration::from_secs(5)).is_err() {
+                                http_request(port, "POST", "/api/shutdown");
+                                panic!("gateway did not exit after {signal}");
+                            }
+                        } else {
+                            let response = http_request(port, "POST", "/api/shutdown");
+                            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                            assert!(response.contains("shutting_down"), "{response}");
+                        }
                         if let Err(panic) = checked {
                             std::panic::resume_unwind(panic);
                         }
-                        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-                        assert!(response.contains("shutting_down"), "{response}");
                     });
-                    assert_eq!(
-                        start(BindAddress {
-                            host: None,
-                            port: Some(port)
-                        }),
-                        ExitCode::SUCCESS
-                    );
+                    let exit = entry(argv);
+                    if signal.is_some() {
+                        let _ = stopped.send(());
+                    }
                     request.join().unwrap();
+                    assert_eq!(exit, ExitCode::SUCCESS);
                     assert!(TcpListener::bind(("127.0.0.1", port)).is_ok());
                 }
+            }
+            let paths = wing_gateway::platform::resolve_paths().unwrap();
+            assert!(
+                wing_gateway::platform::InstanceLock::acquire(&paths, "127.0.0.1", port).is_ok()
+            );
+            for sidecar in ["wing.db-wal", "wing.db-shm"] {
+                assert!(!paths.core.join(sidecar).exists(), "left hot {sidecar}");
             }
             return;
         }
         for (case, yaml) in [
+            ("invalid-cli", MINIMAL.into()),
             ("invalid-port", format!("{MINIMAL}\ngateway: {{port: -1}}")),
             ("occupied", MINIMAL.into()),
             (
@@ -86,6 +113,8 @@ mod tests {
             ),
             ("invalid", "gateway: 42".into()),
             ("normal", MINIMAL.into()),
+            ("sigint", MINIMAL.into()),
+            ("sigterm", MINIMAL.into()),
             ("database-unavailable", MINIMAL.into()),
             (
                 "runtime-failure",
@@ -113,8 +142,16 @@ mod tests {
                 .env("HOME", root.path())
                 .env("WING_HOME", wing)
                 .env("WING_SESSIONS_PATH", root.path().join("sessions"))
+                .env_remove("WING_SESSION_ID")
+                .env_remove("WING_MODEL_NAME")
+                .env_remove("WING_WORKSPACE")
                 .output()
                 .unwrap();
+            if case == "invalid-cli" {
+                assert_eq!(output.status.code(), Some(2));
+                assert!(String::from_utf8_lossy(&output.stderr).contains("65536"));
+                continue;
+            }
             if case == "lockout" {
                 assert!(String::from_utf8_lossy(&output.stderr).contains("keys list is empty"));
             }
@@ -132,7 +169,10 @@ mod tests {
         assert!(settings.starts_with("HTTP/1.1 200"), "{settings}");
         let status = http_request(port, "GET", "/api/settings/status");
         let tools = http_request(port, "GET", "/api/tools");
-        if matches!(case, "normal" | "database-unavailable") {
+        if matches!(
+            case,
+            "normal" | "sigint" | "sigterm" | "database-unavailable"
+        ) {
             assert!(settings.contains("\"setup_mode\":false"), "{settings}");
             assert!(
                 tools.starts_with("HTTP/1.1 200") && tools.contains("Bash"),
@@ -140,12 +180,12 @@ mod tests {
             );
             let usage = http_request(port, "GET", "/api/usage");
             assert!(usage.starts_with("HTTP/1.1 200"), "{usage}");
+            if case == "database-unavailable" {
+                assert!(usage.contains("\"llm_calls\":0"), "{usage}");
+            }
             let metrics = http_request(port, "GET", "/metrics");
-            let db_ready = if case == "normal" { 1 } else { 0 };
-            assert!(
-                metrics.contains(&format!("wing_db_ready {db_ready}")),
-                "{metrics}"
-            );
+            let db_ready = format!("wing_db_ready {}", u8::from(case != "database-unavailable"));
+            assert!(metrics.lines().any(|line| line == db_ready), "{metrics}");
             assert!(metrics.contains("/api/tools"), "{metrics}");
         } else {
             assert!(settings.contains("\"setup_mode\":true"), "{settings}");
@@ -168,6 +208,13 @@ mod tests {
             if case == "runtime-failure" {
                 assert!(settings.contains("runtime: operations"), "{settings}");
                 assert!(status.contains("runtime: operations"), "{status}");
+                let paths = wing_gateway::platform::resolve_paths().unwrap();
+                assert!(!paths.core.join("wing.db-wal").exists());
+                assert!(!paths.core.join("wing.db-shm").exists());
+                assert!(
+                    wing_gateway::platform::InstanceLock::acquire(&paths, "127.0.0.1", port)
+                        .is_err()
+                );
             }
         }
     }

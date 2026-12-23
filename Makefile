@@ -30,7 +30,7 @@ test-eventbus-scale:
 	uv run python scripts/capacity/microbench.py --case eventbus --check
 
 run:
-	cargo run
+	cargo run -p wing --bin wing
 
 # 装进用户当下在用的环境。假设：PATH 上有 pip，且 ~/.cargo/bin 在 PATH 上。
 # uv 管理的 .venv 不带 pip——那个环境走 uv sync，不是这个入口。

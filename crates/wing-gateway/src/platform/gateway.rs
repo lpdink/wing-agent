@@ -9,7 +9,6 @@ use crate::{
     boundary::{
         BackgroundService, CancellationToken, ErrorKind, GatewayError, Result, Shutdown,
         agent::AgentDependencies, services::ServiceDependencies, session::SessionDependencies,
-        storage::Database,
     },
     config::{self, Boot, BootMode, Problem},
     provider,
@@ -17,7 +16,9 @@ use crate::{
         self, Services,
         ops::{self, MetricsSource, Ops, RuntimeMetrics},
     },
-    session, storage, tools,
+    session,
+    storage::{self, database::DatabaseReadiness},
+    tools,
 };
 
 use super::{
@@ -100,7 +101,13 @@ async fn operational(
         .await
         .map_err(|error| ("memory", error))?;
     register(memory.shutdown)?;
-    let ops = Ops::with_shared_main(config.clone(), storage.db.clone());
+    let ops = Ops::new(
+        config.clone(),
+        storage.db.clone(),
+        storage.usage_reads.clone(),
+    )
+    .map_err(|error| ("operations", error))?;
+    let database_readiness = storage.database_readiness();
     let provider = provider::new(config.clone()).map_err(|error| ("provider", error))?;
     register(provider.shutdown)?;
     let cache = provider::cache_ledger(storage.db.clone());
@@ -156,7 +163,7 @@ async fn operational(
             Arc::new(LiveMetrics {
                 websocket: registry.clone(),
                 core: context.paths.core.clone(),
-                database: storage.db,
+                database_readiness,
             }),
         )
         .map_err(|error| ("operations", error))?;
@@ -206,7 +213,7 @@ async fn operational(
 struct LiveMetrics {
     websocket: Arc<ws::Registry>,
     core: PathBuf,
-    database: Arc<dyn Database>,
+    database_readiness: DatabaseReadiness,
 }
 
 impl MetricsSource for LiveMetrics {
@@ -225,7 +232,7 @@ impl MetricsSource for LiveMetrics {
     }
 
     fn database_ready(&self) -> Option<bool> {
-        self.database.readiness()
+        Some(self.database_readiness.is_ready())
     }
 }
 

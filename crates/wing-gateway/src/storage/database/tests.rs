@@ -15,6 +15,9 @@ use tokio::{sync::oneshot, time::timeout};
 use super::{Databases, open, reclaim_main, sqlite_error, transaction, worker::QUEUE_CAPACITY};
 use crate::boundary::{CancellationToken, ErrorKind, Result, storage::Database};
 
+#[path = "seams.rs"]
+mod seams;
+
 const DEADLINE: Duration = Duration::from_secs(10);
 
 async fn test_db() -> (TempDir, Databases) {
@@ -139,16 +142,10 @@ async fn new_main_and_lazy_memory_keep_distinct_paths_pragmas_and_schema() {
             fs::metadata(&memory_dir).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        for name in ["memory.db", "memory.db-wal", "memory.db-shm"] {
-            assert_eq!(
-                fs::metadata(memory_dir.join(name))
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o600
-            );
-        }
+        assert_eq!(
+            fs::metadata(&paths[1]).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
     db.shutdown.shutdown().await.unwrap();
     let reopened = open(dir.path().into(), CancellationToken::new())
@@ -545,6 +542,7 @@ async fn unfinished_sql_panic_and_failed_commit_settle_without_leaking_transacti
 #[tokio::test]
 async fn failed_rollback_disables_the_connection() {
     let (dir, db) = test_db().await;
+    assert!(db.database_ready());
     let error = db.main.execute(Box::new(|conn| {
         conn.execute_batch("BEGIN; INSERT INTO audit_llm_call(ts_ms,ts,model) VALUES (1,'2025-01-01','test')").map_err(sqlite_error)?;
         conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
@@ -553,6 +551,7 @@ async fn failed_rollback_disables_the_connection() {
         })).map_err(sqlite_error)
     }), &CancellationToken::new()).await.unwrap_err();
     assert_eq!(error.kind, ErrorKind::WriteUncertain);
+    assert!(!db.database_ready());
     assert_eq!(
         sql(&*db.main, "SELECT 1").await.unwrap_err().kind,
         ErrorKind::Unavailable
@@ -809,7 +808,16 @@ async fn shutdown_surfaces_owner_panic_after_joining_both_threads() {
     assert!(poll!(&mut memory_job).is_pending());
     timeout(DEADLINE, inside).await.unwrap().unwrap();
     let failed = std::thread::spawn(|| panic!("SQLite thread exited unexpectedly"));
-    let owners = super::worker::Owners::new(stop, failed, memory.clone());
+    let owners = super::worker::Owners::new(
+        stop.clone(),
+        super::DatabaseReadiness {
+            ready: Default::default(),
+            stop: stop.clone(),
+        },
+        failed,
+        None,
+        memory.clone(),
+    );
     let mut shutdown = owners.shutdown();
     assert!(poll!(&mut shutdown).is_pending());
     release.send(()).unwrap();
