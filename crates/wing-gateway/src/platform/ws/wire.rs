@@ -1,7 +1,10 @@
-use std::io::{self, Write};
+use std::{
+    collections::HashMap,
+    io::{self, Write},
+};
 
 use serde::{Deserialize, Serialize, ser::SerializeMap};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 
 use crate::boundary::{
@@ -135,16 +138,29 @@ pub(super) fn error_frame(
     status: u16,
     message: String,
 ) -> Payload {
+    coded_error_frame(context, status, message, None)
+}
+
+pub(super) fn coded_error_frame(
+    context: Option<&RequestContext>,
+    status: u16,
+    message: String,
+    code: Option<&str>,
+) -> Payload {
+    let mut fields = Document::from_iter([
+        ("message".into(), json!(message)),
+        ("status_code".into(), json!(status)),
+    ]);
+    if let Some(code) = code {
+        fields.insert("error_code".into(), code.into());
+    }
     Payload::Event(Event {
         kind: "error".into(),
         session_id: context.map(|ctx| ctx.session_id.clone()),
         request_id: context.map_or_else(opaque_id, |ctx| ctx.request_id.clone()),
         created_at: chrono::Local::now().naive_local(),
         uuid: None,
-        fields: Document::from_iter([
-            ("message".into(), json!(message)),
-            ("status_code".into(), json!(status)),
-        ]),
+        fields,
     })
 }
 
@@ -300,7 +316,17 @@ fn media_integer(value: &Value) -> Option<i64> {
         }),
         Value::Bool(value) => Some(i64::from(*value)),
         Value::String(value) => {
-            let value = value.trim().replace('_', "");
+            let value = value.trim();
+            let bytes = value.as_bytes();
+            if bytes.iter().enumerate().any(|(index, byte)| {
+                *byte == b'_'
+                    && (index == 0
+                        || !bytes[index - 1].is_ascii_digit()
+                        || !bytes.get(index + 1).is_some_and(u8::is_ascii_digit))
+            }) {
+                return None;
+            }
+            let value = value.replace('_', "");
             let (whole, fraction) = value.split_once('.').unwrap_or((&value, ""));
             fraction
                 .bytes()
@@ -314,7 +340,7 @@ fn media_integer(value: &Value) -> Option<i64> {
 
 #[derive(Deserialize)]
 struct ToolResult {
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     kind: ToolResultKind,
     call_id: String,
     #[serde(default)]
@@ -323,8 +349,9 @@ struct ToolResult {
     is_error: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 enum ToolResultKind {
+    #[default]
     #[serde(rename = "tool_call_result")]
     Result,
 }
@@ -355,13 +382,16 @@ pub(super) enum Inbound {
     Invalid(String),
     ToolOnly,
     ToolResult(RemoteResult),
-    Request(ClientRequest),
+    Request {
+        request: ClientRequest,
+        valid_content: bool,
+    },
 }
 
 pub(super) fn decode(text: &str, tool_only: bool) -> Inbound {
     let payload: Value = match serde_json::from_str(text) {
         Ok(payload) => payload,
-        Err(_) => return Inbound::Malformed,
+        Err(_) => return decode_escaped_content(text, tool_only),
     };
     if payload
         .as_object()
@@ -384,6 +414,38 @@ pub(super) fn decode(text: &str, tool_only: bool) -> Inbound {
     if tool_only {
         return Inbound::ToolOnly;
     }
+    client_request(payload, true)
+}
+
+fn decode_escaped_content(text: &str, tool_only: bool) -> Inbound {
+    let Ok(mut raw) = serde_json::from_str::<HashMap<String, &RawValue>>(text) else {
+        return Inbound::Malformed;
+    };
+    if raw.contains_key("call_id") {
+        return Inbound::Invalid("invalid tool_call_result frame".into());
+    }
+    if tool_only {
+        return Inbound::ToolOnly;
+    }
+    let Some(content) = raw.remove("content") else {
+        return Inbound::Invalid("invalid client request frame".into());
+    };
+    if !content.get().starts_with('"') || serde_json::from_str::<String>(content.get()).is_ok() {
+        return Inbound::Invalid("invalid client request frame".into());
+    }
+    // Raw JSON validates the escapes without requiring a Unicode scalar for each code unit.
+    let mut fields = Document::new();
+    for (key, value) in raw {
+        let Ok(value) = serde_json::from_str(value.get()) else {
+            return Inbound::Invalid("invalid client request frame".into());
+        };
+        fields.insert(key, value);
+    }
+    fields.insert("content".into(), "".into());
+    client_request(Value::Object(fields), false)
+}
+
+fn client_request(payload: Value, valid_content: bool) -> Inbound {
     match serde_json::from_value::<ClientRequest>(payload) {
         Ok(request)
             if request.media.iter().flatten().all(|media| {
@@ -393,7 +455,10 @@ pub(super) fn decode(text: &str, tool_only: bool) -> Inbound {
                     .is_none_or(|name| name.chars().take(256).count() <= 255)
             }) =>
         {
-            Inbound::Request(request)
+            Inbound::Request {
+                request,
+                valid_content,
+            }
         }
         _ => Inbound::Invalid("invalid client request frame".into()),
     }

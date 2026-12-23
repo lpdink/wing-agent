@@ -119,6 +119,7 @@ pub(super) struct Pending {
 pub(super) struct Outbox {
     budget: Arc<Budget>,
     sender: mpsc::Sender<Pending>,
+    order: Mutex<()>,
 }
 
 impl Outbox {
@@ -128,6 +129,7 @@ impl Outbox {
             Self {
                 budget: Budget::new(slots, bytes),
                 sender,
+                order: Mutex::default(),
             },
             receiver,
         )
@@ -143,6 +145,7 @@ impl Outbox {
         bytes: usize,
         receipt: Option<Receipt>,
     ) -> Result<()> {
+        let _order = self.order.lock().unwrap();
         let charge = self.budget.reserve(bytes)?;
         self.sender
             .try_send(Pending {
@@ -150,13 +153,40 @@ impl Outbox {
                 charge,
                 receipt,
             })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => {
-                    GatewayError::new(ErrorKind::Overloaded, "WebSocket output queue full")
-                }
-                mpsc::error::TrySendError::Closed(_) => {
-                    GatewayError::new(ErrorKind::Unavailable, "WebSocket disconnected")
-                }
+            .map_err(queue_error)
+    }
+
+    pub(super) fn push_initial(&self, batch: Vec<(Arc<Payload>, usize)>) -> Result<()> {
+        let _order = self.order.lock().unwrap();
+        let pending = batch
+            .into_iter()
+            .map(|(payload, bytes)| {
+                let charge = self.budget.reserve(bytes)?;
+                Ok(Pending {
+                    payload,
+                    charge,
+                    receipt: None,
+                })
             })
+            .collect::<Result<Vec<_>>>()?;
+        let permits = self
+            .sender
+            .try_reserve_many(pending.len())
+            .map_err(queue_error)?;
+        for (permit, item) in permits.zip(pending) {
+            permit.send(item);
+        }
+        Ok(())
+    }
+}
+
+fn queue_error<T>(error: mpsc::error::TrySendError<T>) -> GatewayError {
+    match error {
+        mpsc::error::TrySendError::Full(_) => {
+            GatewayError::new(ErrorKind::Overloaded, "WebSocket output queue full")
+        }
+        mpsc::error::TrySendError::Closed(_) => {
+            GatewayError::new(ErrorKind::Unavailable, "WebSocket disconnected")
+        }
     }
 }

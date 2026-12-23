@@ -131,7 +131,7 @@ impl Registry {
             return Err(StatusCode::FORBIDDEN);
         }
         let (outbox, writes) = Outbox::new(self.limits.outbound_slots, self.limits.outbound_bytes);
-        let (subscriptions, streams) = mpsc::channel(self.limits.subscriptions);
+        let (subscriptions, streams) = mpsc::channel(self.limits.subscriptions * 2);
         let client = Arc::new(Client {
             key: ConnectionKey {
                 client_id: client_id.clone(),
@@ -143,7 +143,7 @@ impl Registry {
             ready: AtomicBool::new(false),
             declared: is_declared,
             list_token: (!tool_only).then(opaque_id),
-            subscription_slots: Arc::new(Semaphore::new(self.limits.subscriptions)),
+            subscription_slots: Arc::new(Semaphore::new(self.limits.subscriptions * 2)),
             subscription_state: Mutex::default(),
             subscriptions,
             outbox,
@@ -182,6 +182,74 @@ impl Registry {
             snapshot.largest_pending_bytes = snapshot.largest_pending_bytes.max(bytes);
         }
         snapshot
+    }
+
+    /// Queue the complete initial prefix before acknowledging a session subscription.
+    /// The stream starts immediately after that prefix, at the same S3 snapshot cut.
+    pub fn bind_session_with_initial(
+        &self,
+        key: &ConnectionKey,
+        subscription: EventSubscription,
+        initial: Vec<Event>,
+    ) -> Result<()> {
+        let client = self.current(key, ErrorKind::InvalidInput)?;
+        let EventSubscription { session_id, events } = subscription;
+        let mut batch = Vec::with_capacity(initial.len().min(3));
+        for mut event in initial {
+            if batch.len() == 3
+                || event
+                    .session_id
+                    .as_ref()
+                    .is_some_and(|id| id != &session_id)
+            {
+                return Err(GatewayError::new(
+                    ErrorKind::InvalidInput,
+                    "invalid initial session subscription events",
+                ));
+            }
+            event.session_id = Some(session_id.clone());
+            let payload = Arc::new(Payload::Event(event));
+            let bytes = payload
+                .queued_bytes(self.limits.outbound_bytes)
+                .inspect_err(|_| client.stop(SLOW))?;
+            batch.push((payload, bytes));
+        }
+        let mut bindings = client.subscription_state.lock().unwrap();
+        client.check_live(ErrorKind::InvalidInput)?;
+        if !bindings.sessions.contains_key(&session_id) {
+            bindings.check_capacity(self.limits.subscriptions)?;
+        }
+        let cancel = client.subscribe(Feed::Session {
+            session_id: session_id.clone(),
+            events,
+        })?;
+        if !batch.is_empty()
+            && let Err(error) = client.outbox.push_initial(batch)
+        {
+            cancel.cancel();
+            if error.kind == ErrorKind::Overloaded {
+                client.stop(SLOW);
+            }
+            return Err(error);
+        }
+        if let Some(old) = bindings.sessions.insert(session_id, cancel) {
+            old.cancel();
+        }
+        Ok(())
+    }
+
+    /// Public list unsubscribe semantics. Exact unbind is reserved for internal cleanup.
+    pub fn unbind_list_through(&self, key: &ConnectionKey, generation: u64) -> Result<()> {
+        let client = self.current(key, ErrorKind::InvalidInput)?;
+        let mut bindings = client.subscription_state.lock().unwrap();
+        client.check_live(ErrorKind::InvalidInput)?;
+        if generation >= bindings.list_generation {
+            bindings.list_generation = generation;
+            if let Some(old) = bindings.list.take() {
+                old.cancel();
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn cpu_job(&self) -> TaskTrackerToken {
@@ -294,18 +362,7 @@ impl ConnectionRegistry for Registry {
     }
 
     fn bind_session(&self, key: &ConnectionKey, subscription: EventSubscription) -> Result<()> {
-        let client = self.current(key, ErrorKind::InvalidInput)?;
-        let mut bindings = client.subscription_state.lock().unwrap();
-        client.check_live(ErrorKind::InvalidInput)?;
-        let EventSubscription { session_id, events } = subscription;
-        let cancel = client.subscribe(Feed::Session {
-            session_id: session_id.clone(),
-            events,
-        })?;
-        if let Some(old) = bindings.sessions.insert(session_id, cancel) {
-            old.cancel();
-        }
-        Ok(())
+        self.bind_session_with_initial(key, subscription, Vec::new())
     }
 
     fn unbind_session(&self, key: &ConnectionKey, session_id: &str) {
@@ -336,7 +393,14 @@ impl ConnectionRegistry for Registry {
                 "session list generation is obsolete",
             ));
         }
-        let cancel = client.subscribe(Feed::List { generation, frames })?;
+        if bindings.list.is_none() {
+            bindings.check_capacity(self.limits.subscriptions)?;
+        }
+        let cancel = client.subscribe(Feed::List {
+            generation,
+            frames,
+            seq: 0,
+        })?;
         bindings.list_generation = generation;
         if let Some(old) = bindings.list.replace(cancel) {
             old.cancel();
@@ -395,6 +459,18 @@ struct Bindings {
     list: Option<CancellationToken>,
 }
 
+impl Bindings {
+    fn check_capacity(&self, limit: usize) -> Result<()> {
+        if self.sessions.len() + usize::from(self.list.is_some()) >= limit {
+            return Err(GatewayError::new(
+                ErrorKind::Overloaded,
+                "WebSocket subscription limit exceeded",
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub(super) enum Feed {
     Session {
         session_id: String,
@@ -402,6 +478,7 @@ pub(super) enum Feed {
     },
     List {
         generation: u64,
+        seq: u64,
         frames: ResultStream<Document>,
     },
 }

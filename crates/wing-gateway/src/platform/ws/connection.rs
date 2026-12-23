@@ -21,21 +21,22 @@ use tokio_util::task::TaskTracker;
 
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, Result,
-    message::{InboundMessage, MessageSender, RequestContext},
+    message::{InboundMessage, RequestContext},
     tools::ToolHostWriter,
 };
 
 use super::{
-    Transport,
+    RequestErrorCode, Transport,
+    io::{GuardedIo, WriteGate},
     queue::{Budget, Charge, Pending, Receipt},
     registry::{
         Channels, Client, Close, Feed, Lease, PEER_CLOSE, SHUTDOWN, SLOW, Subscription,
         WRITE_FAILED, WRITE_TIMEOUT,
     },
-    wire::{Inbound, Payload, decode, encode, error_frame},
+    wire::{Inbound, Payload, coded_error_frame, decode, encode, error_frame},
 };
 
-type Socket = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
+type Socket = WebSocketStream<GuardedIo<TokioIo<hyper::upgrade::Upgraded>>>;
 type InboundFrame = (Utf8Bytes, Charge);
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 const PEER_MESSAGE: Close = Close::new(1002, "invalid WebSocket message");
@@ -48,7 +49,7 @@ pub(super) async fn run(
     mut lease: Lease,
     channels: Channels,
     stop: CancellationToken,
-    cpu: TaskTracker,
+    (cpu, gate): (TaskTracker, Arc<WriteGate>),
 ) {
     let client = &lease.client;
     let (mut sink, stream) = socket.split();
@@ -97,8 +98,14 @@ pub(super) async fn run(
     };
     tokio::join!(
         shutdown,
-        reader(stream, client, input_budget, incoming, &control),
-        writer(sink, client, &state, channels.writes, &control, &cpu),
+        reader(stream, client, input_budget, incoming, &control, &gate),
+        writer(
+            sink,
+            client,
+            &state,
+            channels.writes,
+            (&control, &cpu, &gate)
+        ),
         application(requests, client, &state, attached, &cpu),
         subscriptions(client, channels.streams),
     );
@@ -112,12 +119,13 @@ async fn reader(
     budget: Arc<Budget>,
     incoming: mpsc::Sender<InboundFrame>,
     control: &Notify,
+    gate: &WriteGate,
 ) {
     loop {
         let frame = tokio::select! {
             biased;
             () = client.closed.cancelled() => return,
-            frame = stream.next() => frame,
+            frame = gate.read(stream.next()) => frame,
         };
         let close = match frame {
             Some(Ok(Message::Text(text))) => {
@@ -169,8 +177,7 @@ async fn writer(
     client: &Client,
     state: &Transport,
     mut outgoing: mpsc::Receiver<Pending>,
-    control: &Notify,
-    cpu: &TaskTracker,
+    (control, cpu, gate): (&Notify, &TaskTracker, &WriteGate),
 ) {
     loop {
         let entry = tokio::select! {
@@ -229,6 +236,9 @@ async fn writer(
             .as_ref()
             .map_or(deadline, |receipt| deadline.min(receipt.deadline));
         drop(encoder);
+        if let Some(receipt) = &receipt {
+            gate.begin(deadline, receipt.cancel.clone(), client.closed.clone());
+        }
         let result = during_write(client, receipt.as_ref(), deadline, async {
             for frame in frames {
                 sink.send(Message::Text(frame)).await?;
@@ -236,10 +246,13 @@ async fn writer(
             Ok(())
         })
         .await;
+        let failed = result.is_err();
+        if receipt.is_some() {
+            gate.finish(!failed);
+        }
         if let Err(error) = &result {
             client.stop(write_close(error));
         }
-        let failed = result.is_err();
         if let Some(receipt) = &mut receipt {
             receipt.finish(result);
         }
@@ -312,7 +325,12 @@ async fn during_write(
         () = client.closed.cancelled() => Err(GatewayError::new(ErrorKind::Unavailable, "WebSocket disconnected")),
         () = remote_cancel(receipt) => Err(cancelled()),
         () = sleep_until(deadline) => Err(timed_out()),
-        result = write => result.map_err(|_| GatewayError::new(ErrorKind::Unavailable, "WebSocket socket write failed")),
+        result = write => result.map_err(|error| match error {
+            WsError::Io(error) if error.kind() == std::io::ErrorKind::TimedOut => timed_out(),
+            WsError::Io(error) if error.kind() == std::io::ErrorKind::ConnectionAborted
+                && receipt.is_some_and(|receipt| receipt.cancel.is_cancelled()) => cancelled(),
+            _ => GatewayError::new(ErrorKind::Unavailable, "WebSocket socket write failed"),
+        }),
     }
 }
 
@@ -414,7 +432,10 @@ async fn application(
                 }
                 _ => None,
             },
-            Ok(Inbound::Request(request)) => post(client, state, request).await,
+            Ok(Inbound::Request {
+                request,
+                valid_content,
+            }) => post(client, state, request, valid_content).await,
         };
         if let Some(reply) = reply
             && client.send(reply).is_err()
@@ -428,6 +449,7 @@ async fn post(
     client: &Client,
     state: &Transport,
     request: super::wire::ClientRequest,
+    valid_content: bool,
 ) -> Option<Payload> {
     if !(1..=64).contains(&request.request_id.len())
         || !request
@@ -446,6 +468,13 @@ async fn post(
         request_id: request.request_id,
         client_id: Some(client.key.client_id.clone()),
     };
+    if !valid_content {
+        return Some(error_frame(
+            Some(&context),
+            400,
+            "message content contains invalid Unicode".into(),
+        ));
+    }
     let Some(sessions) = &state.dependencies.sessions else {
         return Some(error_frame(
             Some(&context),
@@ -459,7 +488,7 @@ async fn post(
         media: request.media.unwrap_or_default(),
         tool_call_id: request.tool_call_id,
         origin_session_id: request.origin_session_id,
-        sender: Some(MessageSender::User),
+        sender: None,
     };
     let cancel = client.closed.child_token();
     tokio::select! {
@@ -476,7 +505,16 @@ fn domain_error(context: Option<&RequestContext>, error: GatewayError) -> Payloa
         ErrorKind::Overloaded | ErrorKind::Unavailable => 503,
         _ => 500,
     };
-    error_frame(context, status, error.detail)
+    let code = error
+        .source
+        .as_ref()
+        .and_then(|source| source.downcast_ref::<RequestErrorCode>());
+    coded_error_frame(
+        context,
+        status,
+        error.detail,
+        code.filter(|_| status == 400).map(|code| code.0),
+    )
 }
 
 async fn subscriptions(client: &Client, mut jobs: mpsc::Receiver<Subscription>) {
@@ -522,7 +560,15 @@ async fn forward_subscription(client: &Client, mut job: Subscription) {
                     }
                 }
             }
-            Feed::List { generation, frames } => {
+            Feed::List {
+                generation,
+                seq,
+                frames,
+            } => {
+                let Some(next_seq) = seq.checked_add(1) else {
+                    client.fail_subscription(cancel, SUBSCRIPTION_FAILED);
+                    return;
+                };
                 let next = tokio::select! {
                     biased;
                     () = cancel.cancelled() => return,
@@ -530,24 +576,28 @@ async fn forward_subscription(client: &Client, mut job: Subscription) {
                 };
                 match next {
                     Some(Ok(frame))
-                        if frame.get("generation").and_then(serde_json::Value::as_u64)
-                            == Some(*generation) =>
+                        if list_kind(&frame, *generation, next_seq)
+                            == Some("session_list_changed") =>
                     {
-                        let reset = frame.get("type").and_then(serde_json::Value::as_str)
-                            == Some("session_list_reset");
                         let result = client.forward(cancel, Payload::Document(frame));
-                        if reset {
-                            client.retire_list(*generation);
-                            return;
-                        }
+                        *seq = next_seq;
                         result
                     }
-                    _ => {
-                        let reset = Document::from_iter([
-                            ("type".into(), "session_list_reset".into()),
-                            ("generation".into(), json!(generation)),
-                        ]);
-                        let _ = client.forward(cancel, Payload::Document(reset));
+                    other => {
+                        let frame = match other {
+                            Some(Ok(frame))
+                                if list_kind(&frame, *generation, next_seq)
+                                    == Some("session_list_reset") =>
+                            {
+                                frame
+                            }
+                            _ => Document::from_iter([
+                                ("type".into(), "session_list_reset".into()),
+                                ("generation".into(), json!(generation)),
+                                ("seq".into(), json!(next_seq)),
+                            ]),
+                        };
+                        let _ = client.forward(cancel, Payload::Document(frame));
                         client.retire_list(*generation);
                         return;
                     }
@@ -559,4 +609,12 @@ async fn forward_subscription(client: &Client, mut job: Subscription) {
         }
         tokio::task::yield_now().await;
     }
+}
+
+fn list_kind(frame: &Document, generation: u64, seq: u64) -> Option<&str> {
+    let read = |name| frame.get(name).and_then(serde_json::Value::as_u64);
+    if read("generation") != Some(generation) || read("seq") != Some(seq) {
+        return None;
+    }
+    frame.get("type").and_then(serde_json::Value::as_str)
 }

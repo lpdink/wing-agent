@@ -29,6 +29,7 @@ use tokio_util::task::TaskTracker;
 use crate::boundary::{CancellationToken, Result, session::SessionPort, tools::ToolHosts};
 
 mod connection;
+mod io;
 mod queue;
 mod registry;
 mod wire;
@@ -38,6 +39,11 @@ pub use registry::{MetricsSnapshot, Registry};
 /// The shared HTTP policy checks setup state, authentication and Origin before admission.
 /// A successful `true` denotes the restricted `tool_runtime` role.
 pub type HandshakeAuth = Arc<dyn Fn(&HeaderMap, &Uri) -> Result<bool> + Send + Sync>;
+
+/// Attach this typed source to an invalid-input GatewayError to expose a public request code.
+#[derive(Debug, thiserror::Error)]
+#[error("request error code: {0}")]
+pub struct RequestErrorCode(pub &'static str);
 
 pub struct Dependencies {
     pub authenticate: HandshakeAuth,
@@ -181,13 +187,18 @@ async fn upgrade(
         };
         let config = WebSocketConfig::default()
             .read_buffer_size(16 * 1024)
+            .max_write_buffer_size(wire::HARD_FRAME_BYTES + 16 * 1024)
             .max_message_size(Some(state.limits.inbound_message))
             .max_frame_size(Some(
                 state.limits.inbound_message.min(wire::HARD_FRAME_BYTES),
             ));
-        let socket =
-            WebSocketStream::from_raw_socket(TokioIo::new(io), Role::Server, Some(config)).await;
-        connection::run(socket, state, lease, outbox, stop, cpu).await;
+        let gate = Arc::new(io::WriteGate::default());
+        let io = io::GuardedIo {
+            io: TokioIo::new(io),
+            gate: gate.clone(),
+        };
+        let socket = WebSocketStream::from_raw_socket(io, Role::Server, Some(config)).await;
+        connection::run(socket, state, lease, outbox, stop, (cpu, gate)).await;
     }));
     response
 }

@@ -17,7 +17,7 @@ use tokio_tungstenite::{
 use crate::boundary::{
     Document, ErrorKind, GatewayError, ResultStream, Shutdown,
     event::{Audience, ConnectionRegistry, Event, EventSink, EventSubscription},
-    message::{InboundMessage, MessageSender, RequestContext},
+    message::{InboundMessage, RequestContext},
     session::SessionSubscription,
     tools::{RemoteCall, RemoteResult, RemoteWrite, ToolHostWriter},
 };
@@ -91,6 +91,38 @@ impl Harness {
         let router = router.route("/peer", get(|axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>| async move {
             peer.to_string()
         }));
+        let bindings = registry.clone();
+        let router = router.route(
+            "/test-bind/{client}/{replay}",
+            get(
+                move |axum::extract::Path((id, replay)): axum::extract::Path<(String, bool)>| {
+                    let bindings = bindings.clone();
+                    async move {
+                        let key = bindings.lookup(&id).unwrap().key;
+                        let mut initial = Vec::new();
+                        if replay {
+                            initial.push(record(
+                                "sync_session",
+                                Some("s1"),
+                                "x".repeat(1024 * 1024),
+                            ));
+                        }
+                        initial.push(record("session_init", Some("s1"), "init"));
+                        initial.push(record("context_stats", Some("s1"), "context"));
+                        bindings
+                            .bind_session_with_initial(
+                                &key,
+                                EventSubscription {
+                                    session_id: "s1".into(),
+                                    events: Box::pin(futures_util::stream::pending()),
+                                },
+                                initial,
+                            )
+                            .map_or(StatusCode::SERVICE_UNAVAILABLE, |_| StatusCode::OK)
+                    }
+                },
+            ),
+        );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let stop = CancellationToken::new();
@@ -225,6 +257,11 @@ impl SessionPort for Sessions {
         if let Some(gate) = &self.gate {
             gate.notified().await;
         }
+        if session == "inactive-ask" {
+            let mut error = GatewayError::new(ErrorKind::InvalidInput, "feedback waiter inactive");
+            error.source = Some(RequestErrorCode("feedback_waiter_inactive").into());
+            return Err(error);
+        }
         let kind = match session.as_str() {
             "missing" => ErrorKind::NotFound,
             "busy" => ErrorKind::Conflict,
@@ -274,6 +311,30 @@ async fn real_requests_keep_correlation_and_recover_after_invalid_frames() {
     assert_eq!(bad_id["status_code"], 400);
     assert!(bad_id.get("session_id").is_none());
     assert_ne!(bad_id["request_id"], "has spaces");
+    peer.send(Message::text(
+        r#"{"session_id":"s1","content":"\ud800","request_id":"surrogate"}"#,
+    ))
+    .await
+    .unwrap();
+    let invalid_content = value(&mut peer).await;
+    assert_eq!(invalid_content["status_code"], 400);
+    assert_eq!(invalid_content["request_id"], "surrogate");
+    assert_eq!(invalid_content["session_id"], "s1");
+    assert!(posts.try_recv().is_err());
+    send(&mut peer, json!({"session_id":"inactive-ask","content":"","request_id":"answer","tool_call_id":"ask"})).await;
+    let inactive = value(&mut peer).await;
+    assert_eq!(inactive["status_code"], 400);
+    assert_eq!(inactive["request_id"], "answer");
+    assert_eq!(inactive["session_id"], "inactive-ask");
+    assert_eq!(inactive["error_code"], "feedback_waiter_inactive");
+    assert!(
+        timeout(WAIT, posts.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .sender
+            .is_none()
+    );
     let mut request = fixture()["request"].clone();
     request["sender"] = "wake".into();
     send(&mut peer, request.clone()).await;
@@ -283,7 +344,7 @@ async fn real_requests_keep_correlation_and_recover_after_invalid_frames() {
     assert_eq!(post.origin_session_id.as_deref(), Some("peer"));
     assert_eq!(post.tool_call_id.as_deref(), Some("ask-1"));
     assert_eq!(post.context.client_id.as_deref(), Some("user-1"));
-    assert_eq!(post.sender, Some(MessageSender::User));
+    assert_eq!(post.sender, None);
     for (sid, status) in [
         ("missing", 500),
         ("busy", 409),
@@ -320,6 +381,13 @@ async fn real_requests_keep_correlation_and_recover_after_invalid_frames() {
         .media
         .remove(0);
     assert_eq!((media.bytes, media.width, media.height), (10, 8, 6));
+    for invalid in ["1__0", "_1", "1_", "1._0"] {
+        let mut request = fixture()["request"].clone();
+        request["media"][0]["bytes"] = json!(invalid);
+        send(&mut peer, request).await;
+        assert_eq!(value(&mut peer).await["status_code"], 500);
+        assert!(posts.try_recv().is_err());
+    }
     send(
         &mut peer,
         json!({"session_id":"s1","content":"uses generated id"}),
@@ -463,10 +531,7 @@ async fn directed_session_and_list_streams_preserve_identity_and_replacement() {
     list.send(Err(GatewayError::new(ErrorKind::Lagged, "lagged")))
         .await
         .unwrap();
-    assert_eq!(
-        value(&mut a).await,
-        json!({"type":"session_list_reset","generation":2})
-    );
+    assert_eq!(value(&mut a).await, fixture()["list_reset"]);
     let (fresh, frames) = items();
     registry.bind_list(&first.key, 3, frames).unwrap();
     registry.unbind_list(&first.key, 2);
@@ -783,6 +848,9 @@ async fn remote_io_uses_real_receipts_and_the_bound_host_identity() {
         "tool_runtime role cannot send user messages"
     );
     send(&mut host, fixture()["tool_result"].clone()).await;
+    send(&mut host, json!({"call_id":"compact"})).await;
+    send(&mut host, json!({"call_id":"bad-type","type":"invalid"})).await;
+    assert_eq!(value(&mut host).await["status_code"], 500);
     send(&mut host, json!({"content":"not allowed"})).await;
     assert_eq!(
         value(&mut host).await["message"],
@@ -790,12 +858,17 @@ async fn remote_io_uses_real_receipts_and_the_bound_host_identity() {
     );
     {
         let results = hosts.results.lock().unwrap();
-        assert_eq!(results.len(), 2);
+        assert_eq!(results.len(), 3);
         assert_eq!(results[0].0, "tool-2");
         assert_eq!(results[1].0, "tool-1");
         assert_eq!(results[1].1.call_id, "call-1");
         assert_eq!(results[1].1.result, "工具结果");
         assert!(results[1].1.is_error);
+        let base = fixture();
+        assert_eq!(results[2].0, "tool-1");
+        assert_eq!(results[2].1.call_id, base["compact_tool_result"]["call_id"]);
+        assert_eq!(results[2].1.result, base["compact_tool_result"]["result"]);
+        assert!(!results[2].1.is_error);
     }
     gateway.end().await;
     assert!(hosts.attached.lock().unwrap().is_empty());
@@ -915,4 +988,184 @@ async fn base_origin_probe() {
     let result = timeout(WAIT, child.status()).await;
     gateway.end().await;
     assert!(result.unwrap().unwrap().success());
+}
+
+#[tokio::test]
+async fn a_full_connection_replaces_existing_subscriptions_and_fences_future_list_generations() {
+    let gateway = Harness::start(
+        Limits {
+            subscriptions: 1,
+            ..Limits::default()
+        },
+        None,
+        None,
+    )
+    .await;
+    let (_peer, hello) = gateway.peer("", "user").await;
+    let table = &gateway.registry;
+    let key = table
+        .lookup(hello["client_id"].as_str().unwrap())
+        .unwrap()
+        .key;
+    let (old, events) = items();
+    table
+        .bind_session(
+            &key,
+            EventSubscription {
+                session_id: "s1".into(),
+                events,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        table
+            .bind_session(
+                &key,
+                EventSubscription {
+                    session_id: "s2".into(),
+                    events: items().1
+                }
+            )
+            .unwrap_err()
+            .kind,
+        ErrorKind::Overloaded
+    );
+    let (replacement, events) = items();
+    table
+        .bind_session(
+            &key,
+            EventSubscription {
+                session_id: "s1".into(),
+                events,
+            },
+        )
+        .unwrap();
+    timeout(WAIT, old.closed()).await.unwrap();
+    table.unbind_session(&key, "s1");
+    timeout(WAIT, replacement.closed()).await.unwrap();
+
+    let (list, frames) = items();
+    table.bind_list(&key, 1, frames).unwrap();
+    table.unbind_list_through(&key, 3).unwrap();
+    timeout(WAIT, list.closed()).await.unwrap();
+    assert_eq!(
+        table.bind_list(&key, 2, items().1).unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+    let (list, frames) = items();
+    table.bind_list(&key, 4, frames).unwrap();
+    table.unbind_list_through(&key, 2).unwrap();
+    assert!(!list.is_closed());
+    let (current, frames) = items();
+    table.bind_list(&key, 5, frames).unwrap();
+    timeout(WAIT, list.closed()).await.unwrap();
+    table.unbind_list(&key, 4);
+    assert!(!current.is_closed());
+    gateway.end().await;
+}
+
+#[tokio::test]
+async fn http_subscribe_acknowledges_initial_frames_while_socket_is_blocked() {
+    let gateway = Harness::start(Limits::default(), None, None).await;
+    let (mut peer, _) = gateway.peer("?client_id=snapshot", "user").await;
+    gateway
+        .registry
+        .publish(
+            Audience::Global,
+            record("text", None, "x".repeat(12 * 1024 * 1024)),
+        )
+        .unwrap();
+    let MaybeTlsStream::Plain(socket) = peer.get_ref() else {
+        unreachable!()
+    };
+    assert_eq!(
+        timeout(WAIT, socket.peek(&mut [0])).await.unwrap().unwrap(),
+        1
+    );
+    let old_backlog = gateway.registry.metrics().largest_pending_bytes;
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(WAIT)
+        .build()
+        .unwrap();
+    let target = format!("http://{}/test-bind/snapshot", gateway.address);
+    let status = http
+        .get(format!("{target}/true"))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, StatusCode::OK);
+    assert!(gateway.registry.metrics().largest_pending_bytes >= old_backlog + 1024 * 1024);
+    assert_eq!(
+        http.get(format!("{target}/false"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    loop {
+        let frame = value(&mut peer).await;
+        if frame["type"] != "_chunk" {
+            assert_eq!(frame["type"], "sync_session");
+            break;
+        }
+    }
+    for kind in [
+        "session_init",
+        "context_stats",
+        "session_init",
+        "context_stats",
+    ] {
+        assert_eq!(value(&mut peer).await["type"], kind);
+    }
+    gateway.end().await;
+}
+
+#[tokio::test]
+async fn a_ping_during_a_cancelled_tcp_tool_write_cannot_deliver_the_call() {
+    let hosts = Arc::new(Hosts::default());
+    let gateway = Harness::start(Limits::default(), None, Some(hosts.clone())).await;
+    let (mut peer, _) = gateway.peer("?client_id=tool-1", "tool_runtime").await;
+    let (mut healthy, _) = gateway.peer("", "user").await;
+    let writer = hosts.attached.lock().unwrap()["tool-1"].clone();
+    let cancel = CancellationToken::new();
+    let receipt = writer
+        .try_send(remote(
+            "partial",
+            Instant::now() + WAIT,
+            cancel.clone(),
+            json!({"text": "x".repeat(15 * 1024 * 1024)}),
+        ))
+        .unwrap();
+    let MaybeTlsStream::Plain(socket) = peer.get_ref() else {
+        unreachable!()
+    };
+    assert_eq!(
+        timeout(WAIT, socket.peek(&mut [0])).await.unwrap().unwrap(),
+        1
+    );
+    peer.send(Message::Ping(vec![1].into())).await.unwrap();
+    cancel.cancel();
+    assert_eq!(
+        timeout(WAIT, receipt)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err()
+            .kind,
+        ErrorKind::Cancelled
+    );
+    assert!(matches!(
+        timeout(WAIT, peer.next()).await.unwrap(),
+        Some(Err(_)) | None
+    ));
+    timeout(WAIT, hosts.detached.notified()).await.unwrap();
+    gateway
+        .registry
+        .publish(Audience::Global, record("text", None, "unaffected"))
+        .unwrap();
+    assert_eq!(value(&mut healthy).await["content"], "unaffected");
+    gateway.end().await;
 }
