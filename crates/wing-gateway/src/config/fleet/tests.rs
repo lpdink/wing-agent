@@ -198,6 +198,15 @@ fn ssh_discovery_uses_static_order_file_bounds_and_host_overrides() {
         "Include \"${__WING_FLEET_UNSET_INCLUDE__}\"\nHost \"bad\nHost override\n"
     ));
     let parts = fixture.root.path().join("parts");
+    let condition = fixture.root.path().join("condition");
+    let stanzas = fs::read_to_string(&fixture.config)
+        .unwrap()
+        .replace("parts/*", &format!("{}/*", parts.display()))
+        .replace(
+            "Include condition",
+            &format!("Include {}", condition.display()),
+        );
+    fs::write(&fixture.config, stanzas).unwrap();
     fs::create_dir(&parts).unwrap();
     fs::create_dir(parts.join("broken")).unwrap();
     fs::write(
@@ -212,14 +221,13 @@ fn ssh_discovery_uses_static_order_file_bounds_and_host_overrides() {
     .unwrap();
     fs::write(
         parts.join("first"),
-        "Include ssh_config\nHost dev !blocked\n HostName=%h.example\n",
+        format!(
+            "Include {}\nHost dev !blocked\n HostName=%h.example\n",
+            fixture.config.display()
+        ),
     )
     .unwrap();
-    fs::write(
-        fixture.root.path().join("condition"),
-        "Host hidden\n HostName hidden.example\n",
-    )
-    .unwrap();
+    fs::write(condition, "Host hidden\n HostName hidden.example\n").unwrap();
     let settings = discovery::Settings::parse(&document(json!({"fleet": {
         "include": ["[Dd][Ee][Vv]", "other", "override", "hidden", "no-name", "local", ".", ".."],
         "exclude": ["DEV"], "hosts": {"override": {"hostname": "fixed.test", "port": 4321, "user": "two", "api_key": "token"}}
@@ -363,6 +371,7 @@ async fn reconciles_refreshes_rolls_back_and_cancels_each_host() {
         &original.upgrade().unwrap(),
         &working.target().unwrap()
     ));
+    effective["fleet"]["include"] = json!(["working"]);
     fs::write(&fixture.config, vec![b'x'; 1024 * 1024 + 1]).unwrap();
     assert!(fleet.reconcile(Some(&effective)).await.is_err());
     assert!(fleet.refresh().await.is_err());
@@ -372,10 +381,11 @@ async fn reconciles_refreshes_rolls_back_and_cancels_each_host() {
     ));
     fs::write(
         &fixture.config,
-        "Host working\nHostName changed.test\nPort 2222\n",
+        "Host working\nHostName changed.test\nPort 2222\nHost fails\nHostName fails.test\n",
     )
     .unwrap();
     fleet.refresh().await.unwrap();
+    assert!(fleet.host("fails").is_none());
     let current = fleet.host("working").unwrap();
     assert_eq!(current.spec.hostname, "changed.test");
     assert!(working.target().is_none());
@@ -817,14 +827,14 @@ async fn upgrades_real_websockets_negotiates_and_relays_both_close_directions() 
         remote_stop,
     )
     .await;
-    let fixture =
-        Sandbox::new("Host working\nHostName loopback.test\nHost fails\nHostName offline.test\n");
+    let fixture = Sandbox::new(
+        "Host working\nHostName loopback.test\nHost fails\nHostName offline.test\nHost other\nHostName other.test\n",
+    );
     let hub_stop = CancellationToken::new();
     let fleet = fixture.fleet(&hub_stop);
-    fleet
-        .reconcile(Some(&config(remote.addr.port())))
-        .await
-        .unwrap();
+    let mut effective = config(remote.addr.port());
+    effective["fleet"]["hosts"]["other"] = json!({"api_key":REMOTE_KEY});
+    fleet.reconcile(Some(&effective)).await.unwrap();
     fleet.refresh().await.unwrap();
     let hub = hub(fleet.clone(), hub_stop.clone()).await;
     for (path, status, code) in [
@@ -849,6 +859,23 @@ async fn upgrades_real_websockets_negotiates_and_relays_both_close_directions() 
         "service_unavailable"
     );
     drop(capacity);
+    let one = fleet.host("working").unwrap();
+    let per_host = one
+        .ws_limit
+        .acquire_many(one.ws_limit.available_permits() as u32)
+        .await
+        .unwrap();
+    assert_eq!(
+        denial(&hub, "/m/working/ws?api_key=hub-key", 503).await["error"],
+        "service_unavailable"
+    );
+    let other = format!("ws://{}/m/other/ws?api_key=hub-key&mode=upstream", hub.addr);
+    let (mut independent, _) = connect_async(other).await.unwrap();
+    assert!(independent.next().await.unwrap().unwrap().is_text());
+    assert!(independent.next().await.unwrap().unwrap().is_close());
+    let _ = independent.flush().await;
+    drop(per_host);
+
     let mut request = ws_request(&hub, "/m/working/ws/future");
     request.headers_mut().insert(
         header::AUTHORIZATION,
@@ -856,8 +883,16 @@ async fn upgrades_real_websockets_negotiates_and_relays_both_close_directions() 
     );
     let error = connect_async(request).await.unwrap_err();
     assert!(matches!(error, tungstenite::Error::Http(response) if response.status() == 403));
-    let malformed = raw(&hub, "GET /m/working/ws HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer hub-key\r\nConnection: close, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: INVALID\r\n\r\n").await;
-    assert!(malformed.starts_with(b"HTTP/1.1 400"));
+    for fields in [
+        "Sec-WebSocket-Key: INVALID\r\n",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: bad token\r\n",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: console, console\r\n",
+    ] {
+        let malformed = raw(&hub, &format!("GET /m/working/ws HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer hub-key\r\nConnection: close, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n{fields}\r\n")).await;
+        assert!(malformed.starts_with(b"HTTP/1.1 400"));
+    }
     let mut request = ws_request(&hub, "/m/working/ws?mode=upstream&api_key=hub-key");
     request.headers_mut().insert(
         header::SEC_WEBSOCKET_PROTOCOL,
@@ -1053,4 +1088,61 @@ async fn rejects_invalid_oversized_and_delayed_gateway_health() {
             .contains("Timed out")
     );
     remote.stop().await;
+}
+
+#[test]
+fn slow_control_directory_cleanup_is_joined_off_the_io_runtime() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let fixture = Sandbox::new("Host retry\nHostName synthetic.test\n");
+            let mut specs = discovery::hosts(
+                Some(&fixture.config),
+                &discovery::Settings::parse(&config(5)).unwrap(),
+            )
+            .unwrap();
+            let tunnel = ssh::open(
+                &fixture.ssh,
+                Some(&fixture.config),
+                &specs.remove(0),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            let (occupied, waiting) = oneshot::channel();
+            let (release, blocked) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                occupied.send(()).unwrap();
+                blocked.recv_timeout(WAIT).unwrap();
+            });
+            waiting.await.unwrap();
+            let job = tokio::spawn(tunnel.close());
+            let attempts = fixture.attempts();
+            eventually(|| {
+                (nix::sys::signal::kill(nix::unistd::Pid::from_raw(attempts[0].1), None)
+                    == Err(nix::errno::Errno::ESRCH))
+                .then_some(())
+            })
+            .await;
+            assert!(attempts[0].2.parent().unwrap().exists());
+            assert!(!job.is_finished());
+            let ingress = Server::new(platform::health_router(), CancellationToken::new()).await;
+            assert_eq!(
+                client()
+                    .get(ingress.url("/api/health"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                200
+            );
+            ingress.stop().await;
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            timeout(WAIT, job).await.unwrap().unwrap();
+            fixture.reaped();
+        });
 }

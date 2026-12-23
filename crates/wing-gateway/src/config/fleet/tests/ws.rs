@@ -1,0 +1,133 @@
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, duplex},
+    net::TcpListener,
+    time::sleep,
+};
+
+use super::*;
+
+#[tokio::test]
+async fn upstream_cannot_return_duplicate_accept_or_select_an_unoffered_protocol() {
+    for fields in [
+        "Sec-WebSocket-Accept: another\r\n",
+        "Sec-WebSocket-Protocol: wrong\r\n",
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = Target {
+            port: listener.local_addr().unwrap().port(),
+            timeout: Duration::from_secs(2),
+            authorization: None,
+            stop: CancellationToken::new(),
+        };
+        let fixed_key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(socket.read_u8().await.unwrap());
+            }
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {}\r\n{fields}\r\n",
+                derive_accept_key(fixed_key.as_bytes())
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let request = Request::builder()
+            .uri("/ws")
+            .header(header::HOST, "example.test")
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(header::SEC_WEBSOCKET_KEY, fixed_key)
+            .header(header::SEC_WEBSOCKET_PROTOCOL, "right")
+            .body(Body::empty())
+            .unwrap();
+        let err = timeout(Duration::from_secs(3), open(request, &target))
+            .await
+            .unwrap()
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains(if fields.contains("Accept") {
+            "Invalid WebSocket"
+        } else {
+            "unoffered"
+        }));
+        peer.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn empty_close_normalizes_and_bridge_waits_for_delayed_peer_ack() {
+    let (local, gateway_local) = duplex(4096);
+    let (gateway_remote, remote) = duplex(4096);
+    let mut local = WebSocketStream::from_raw_socket(local, Role::Client, None).await;
+    let mut remote = WebSocketStream::from_raw_socket(remote, Role::Server, None).await;
+    let gateway_local = WebSocketStream::from_raw_socket(gateway_local, Role::Server, None).await;
+    let gateway_remote = WebSocketStream::from_raw_socket(gateway_remote, Role::Client, None).await;
+    let job = tokio::spawn(async move {
+        let tokens = CancellationToken::new();
+        bridge(gateway_local, gateway_remote, &tokens, &tokens).await;
+    });
+    local.send(Message::Close(None)).await.unwrap();
+    let message = timeout(Duration::from_secs(2), remote.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(message, close(CloseCode::Normal, ""));
+    sleep(Duration::from_millis(80)).await;
+    assert!(
+        !job.is_finished(),
+        "bridge dropped the peer prior to its close acknowledgement"
+    );
+    let _ = remote.flush().await;
+    timeout(Duration::from_millis(400), job)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn stalled_writes_close_the_healthy_peer_in_either_direction() {
+    async fn stalls(local_stalled: bool) {
+        let (local, gateway_local) = duplex(if local_stalled { 128 } else { 8192 });
+        let (gateway_remote, remote) = duplex(if local_stalled { 8192 } else { 128 });
+        let local = WebSocketStream::from_raw_socket(local, Role::Client, None).await;
+        let remote = WebSocketStream::from_raw_socket(remote, Role::Server, None).await;
+        let gateway_local =
+            WebSocketStream::from_raw_socket(gateway_local, Role::Server, None).await;
+        let gateway_remote =
+            WebSocketStream::from_raw_socket(gateway_remote, Role::Client, None).await;
+        let job = tokio::spawn(async move {
+            let stop = CancellationToken::new();
+            bridge(gateway_local, gateway_remote, &stop, &stop).await;
+        });
+        let (mut healthy, _stalled) = if local_stalled {
+            (remote, local)
+        } else {
+            (local, remote)
+        };
+        healthy
+            .send(Message::Binary(vec![42; 4096].into()))
+            .await
+            .unwrap();
+        let message = timeout(WRITE_WAIT + Duration::from_secs(3), healthy.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            message,
+            close(
+                CloseCode::Again,
+                if local_stalled {
+                    "Downstream write timed out"
+                } else {
+                    "Upstream write timed out"
+                }
+            )
+        );
+        let _ = healthy.flush().await;
+        timeout(Duration::from_secs(2), job).await.unwrap().unwrap();
+    }
+    tokio::join!(stalls(true), stalls(false));
+}

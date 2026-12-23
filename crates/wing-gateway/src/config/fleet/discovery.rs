@@ -506,17 +506,6 @@ impl<'a> Effective<'a> {
     }
 }
 
-fn local_user() -> String {
-    for key in ["LOGNAME", "USER", "LNAME", "USERNAME"] {
-        if let Ok(name) = std::env::var(key)
-            && !name.is_empty()
-        {
-            return name;
-        }
-    }
-    account(None).map(|(name, _)| name).unwrap_or_default()
-}
-
 #[cfg(unix)]
 fn account(name: Option<&str>) -> Option<(String, PathBuf)> {
     use std::{
@@ -560,6 +549,9 @@ fn account(name: Option<&str>) -> Option<(String, PathBuf)> {
         // A nonnull result points at the initialized entry until its backing buffer is dropped.
         return unsafe {
             let entry = entry.assume_init();
+            if entry.pw_name.is_null() || entry.pw_dir.is_null() {
+                return None;
+            }
             let user = CStr::from_ptr(entry.pw_name).to_string_lossy().into_owned();
             let home = PathBuf::from(OsStr::from_bytes(CStr::from_ptr(entry.pw_dir).to_bytes()));
             Some((user, home))
@@ -573,13 +565,24 @@ fn account(_: Option<&str>) -> Option<(String, PathBuf)> {
 }
 
 pub(super) fn hosts(path: Option<&Path>, settings: &Settings) -> io::Result<Vec<HostSpec>> {
-    let home = dirs::home_dir();
-    let default_path = home.as_ref().map(|home| home.join(".ssh/config"));
+    let (local_user, login_home) = match account(None) {
+        Some((user, home)) => (user, Some(home)),
+        None => (std::env::var("USER").unwrap_or_default(), None),
+    };
+    // OpenSSH reads the default config from the account home and globs ~/.ssh Includes under HOME.
+    let home = dirs::home_dir().or_else(|| login_home.clone());
+    let root = home.as_ref().map(|home| home.join(".ssh"));
+    let default_path = login_home
+        .as_ref()
+        .or(home.as_ref())
+        .map(|home| home.join(".ssh/config"));
     let path = path
         .or(default_path.as_deref())
         .ok_or_else(|| io::Error::other("Could not locate SSH config home"))?;
     let mut reader = Reader {
-        root: path.parent().unwrap_or_else(|| Path::new(".")),
+        root: root
+            .as_deref()
+            .ok_or_else(|| io::Error::other("Could not locate SSH include directory"))?,
         home: home.as_deref(),
         files: 0,
         bytes: 0,
@@ -587,7 +590,6 @@ pub(super) fn hosts(path: Option<&Path>, settings: &Settings) -> io::Result<Vec<
     let directives = reader.read(path, &mut Vec::new())?;
     let mut aliases = BTreeSet::new();
     directives.aliases(&mut aliases);
-    let local_user = local_user();
     let mut result = Vec::new();
     for alias in aliases {
         if matches!(alias, LOCAL_ALIAS | "." | "..")

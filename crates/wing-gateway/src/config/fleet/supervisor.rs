@@ -1,12 +1,13 @@
 use std::{
     collections::BTreeMap,
+    panic::AssertUnwindSafe,
     path::PathBuf,
     sync::{Arc, Mutex, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::http::HeaderValue;
-use futures_util::future::join_all;
+use futures_util::{FutureExt, future::join_all};
 use tokio::{
     sync::{Semaphore, mpsc, oneshot, watch},
     task::JoinHandle,
@@ -26,6 +27,7 @@ const COMMANDS: usize = 16;
 const MAX_HTTP: usize = 512;
 const MAX_HOST_HTTP: usize = 100;
 const MAX_WS: usize = 128;
+const MAX_HOST_WS: usize = 32;
 const FAILURE_STREAK: u32 = 6;
 const MAX_FAILURES: u32 = 16;
 
@@ -93,7 +95,8 @@ impl Fleet {
     }
 
     /// Atomically publish the discovered host set from an effective configuration.
-    /// Pass `None` in repair mode. Failed discovery preserves the last applied set.
+    /// Pass `None` in repair mode. Discovery failure keeps the last applied host set,
+    /// and a manual refresh retries the requested configuration.
     pub async fn reconcile(&self, effective: Option<&Document>) -> boundary::Result<()> {
         let settings = effective
             .map(Settings::parse)
@@ -227,7 +230,8 @@ impl Actor {
             };
             match command {
                 Some(Command::Reconcile(settings, reply)) => {
-                    let result = self.reconcile(settings).await;
+                    self.settings = settings;
+                    let result = self.reconcile(self.settings.clone()).await;
                     let _ = reply.send(result);
                 }
                 Some(Command::Refresh(reply)) => {
@@ -299,13 +303,16 @@ impl Actor {
             )
             .collect();
         *self.hosts.write().unwrap() = visible;
-        self.settings = settings;
         for host in new {
-            let job = tokio::spawn(watch_host(
-                host.clone(),
-                self.ssh.clone(),
-                self.ssh_config.clone(),
-            ));
+            let ssh = self.ssh.clone();
+            let config = self.ssh_config.clone();
+            let worker_host = host.clone();
+            let job = tokio::spawn(async move {
+                supervise_worker(&worker_host, || {
+                    watch_host(&worker_host, &ssh, config.as_deref())
+                })
+                .await;
+            });
             self.workers
                 .insert(host.spec.alias.clone(), Worker { host, job });
         }
@@ -353,6 +360,7 @@ pub(super) struct Host {
     requested: watch::Sender<Probe>,
     completed: watch::Sender<u64>,
     pub http_limit: Arc<Semaphore>,
+    pub ws_limit: Arc<Semaphore>,
 }
 
 struct HostState {
@@ -398,6 +406,7 @@ impl Host {
             }),
             completed: watch::Sender::new(0),
             http_limit: Arc::new(Semaphore::new(MAX_HOST_HTTP)),
+            ws_limit: Arc::new(Semaphore::new(MAX_HOST_WS)),
         })
     }
 
@@ -492,7 +501,40 @@ fn backoff(failures: u32, interval: Duration) -> Duration {
     Duration::from_secs(2_u64.pow(failures)).min(cap)
 }
 
-async fn watch_host(host: Arc<Host>, ssh: PathBuf, config: Option<PathBuf>) {
+async fn supervise_worker<F: Future<Output = ()>>(host: &Host, mut run: impl FnMut() -> F) {
+    let mut requested = host.requested.subscribe();
+    let mut failures = 0;
+    while !host.stop.is_cancelled() {
+        let _ = AssertUnwindSafe(run()).catch_unwind().await;
+        if host.stop.is_cancelled() {
+            return;
+        }
+        let error = "Fleet host worker stopped unexpectedly";
+        tracing::error!(alias = %host.spec.alias, "{error}");
+        {
+            let mut state = host
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(target) = state.target.as_ref() {
+                target.stop.cancel();
+            }
+            state.offline(error.into());
+            host.state.clear_poison();
+        }
+        let probe = *requested.borrow_and_update();
+        host.completed.send_replace(probe.generation);
+        let delay = backoff(failures, probe.interval);
+        failures = (failures + 1).min(MAX_FAILURES);
+        tokio::select! {
+            () = host.stop.cancelled() => return,
+            _ = requested.changed() => (),
+            () = sleep(delay) => (),
+        }
+    }
+}
+
+async fn watch_host(host: &Host, ssh: &std::path::Path, config: Option<&std::path::Path>) {
     let mut requested = host.requested.subscribe();
     let mut failures = 0;
     let mut reported = None;
@@ -503,8 +545,7 @@ async fn watch_host(host: Arc<Host>, ssh: PathBuf, config: Option<PathBuf>) {
             state.status = HostStatus::Connecting;
             state.error = None;
         }
-        let (probe, error) = match ssh::open(&ssh, config.as_deref(), &host.spec, &host.stop).await
-        {
+        let (probe, error) = match ssh::open(ssh, config, &host.spec, &host.stop).await {
             Ok(mut tunnel) => {
                 let target = Arc::new(Target {
                     port: tunnel.port,
@@ -512,17 +553,30 @@ async fn watch_host(host: Arc<Host>, ssh: PathBuf, config: Option<PathBuf>) {
                     authorization: host.spec.authorization.clone(),
                     stop: host.stop.child_token(),
                 });
-                let result = watch_tunnel(
-                    &host,
+                let outcome = AssertUnwindSafe(watch_tunnel(
+                    host,
                     &mut tunnel,
                     &target,
                     &mut requested,
                     &mut failures,
                     &mut reported,
-                )
+                ))
+                .catch_unwind()
                 .await;
+                let result = outcome.unwrap_or_else(|_| {
+                    let message = "Fleet health worker stopped unexpectedly";
+                    tracing::error!(alias = %host.spec.alias, "{message}");
+                    (*requested.borrow(), message.into())
+                });
                 target.stop.cancel();
-                host.state.lock().unwrap().offline(result.1.clone());
+                {
+                    let mut state = host
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.offline(result.1.clone());
+                    host.state.clear_poison();
+                }
                 tunnel.close().await;
                 result
             }
@@ -590,3 +644,7 @@ async fn watch_tunnel(
         }
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "tests/supervisor.rs"]
+mod tests;

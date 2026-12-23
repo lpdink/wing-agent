@@ -194,10 +194,13 @@ async fn proxy(State(routes): State<Routes>, request: Request) -> Response {
         return offline(&alias);
     };
     if websocket {
-        let Ok(permit) = routes.fleet.ws_limit.clone().try_acquire_owned() else {
+        let Ok(global) = routes.fleet.ws_limit.clone().try_acquire_owned() else {
             return capacity();
         };
-        ws::proxy(request, raw, routes.fleet, host, target, permit).await
+        let Ok(local) = host.ws_limit.clone().try_acquire_owned() else {
+            return capacity();
+        };
+        ws::proxy(request, raw, routes.fleet, host, target, (global, local)).await
     } else {
         let Ok(global) = routes.fleet.http_limit.clone().try_acquire_owned() else {
             return capacity();

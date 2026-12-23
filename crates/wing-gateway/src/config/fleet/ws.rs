@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use axum::{body::Body, extract::Request, response::Response};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -44,6 +44,26 @@ fn tokens(headers: &HeaderMap, name: http::HeaderName) -> impl Iterator<Item = &
         .flat_map(|value| value.split(',').map(str::trim))
 }
 
+fn single(headers: &HeaderMap, name: http::HeaderName) -> Option<&HeaderValue> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
+}
+
+fn protocols(headers: &HeaderMap) -> Option<Vec<&str>> {
+    let mut seen = HashSet::new();
+    let mut ordered = Vec::new();
+    for line in headers.get_all(header::SEC_WEBSOCKET_PROTOCOL) {
+        for token in line.to_str().ok()?.split(',').map(str::trim) {
+            if http::HeaderName::from_bytes(token.as_bytes()).is_err() || !seen.insert(token) {
+                return None;
+            }
+            ordered.push(token);
+        }
+    }
+    Some(ordered)
+}
+
 fn configuration() -> WebSocketConfig {
     WebSocketConfig::default()
         .read_buffer_size(16 * 1024)
@@ -55,7 +75,7 @@ fn configuration() -> WebSocketConfig {
 
 fn client_key(request: &Request) -> Option<&HeaderValue> {
     let headers = request.headers();
-    let key = headers.get(header::SEC_WEBSOCKET_KEY)?;
+    let key = single(headers, header::SEC_WEBSOCKET_KEY)?;
     if request.method() != Method::GET
         || request.version() != Version::HTTP_11
         || !headers
@@ -63,7 +83,7 @@ fn client_key(request: &Request) -> Option<&HeaderValue> {
             .as_bytes()
             .eq_ignore_ascii_case(b"websocket")
         || !tokens(headers, header::CONNECTION).any(|value| value.eq_ignore_ascii_case("upgrade"))
-        || headers.get(header::SEC_WEBSOCKET_VERSION)?.as_bytes() != b"13"
+        || single(headers, header::SEC_WEBSOCKET_VERSION)?.as_bytes() != b"13"
         || STANDARD.decode(key.as_bytes()).ok()?.len() != 16
         || request.extensions().get::<OnUpgrade>().is_none()
     {
@@ -74,16 +94,18 @@ fn client_key(request: &Request) -> Option<&HeaderValue> {
 
 fn upstream_request(headers: &HeaderMap, raw: Uri, target: &Target) -> Option<Request> {
     let authority = match headers.get(header::HOST) {
-        Some(host) => host.to_str().ok()?.parse::<Authority>().ok()?,
+        Some(_) => single(headers, header::HOST)?
+            .to_str()
+            .ok()?
+            .parse::<Authority>()
+            .ok()?,
         None => Authority::from_static("127.0.0.1"),
     };
     if authority.as_str().contains('@') {
         return None;
     }
     let mut request = Request::builder().uri(raw).body(Body::empty()).ok()?;
-    let protocols = tokens(headers, header::SEC_WEBSOCKET_PROTOCOL)
-        .collect::<Vec<_>>()
-        .join(", ");
+    let protocols = protocols(headers)?.join(", ");
     let mut headers = transport::upstream_headers(headers.clone(), target.authorization.as_ref());
     for name in [
         header::SEC_WEBSOCKET_KEY,
@@ -125,7 +147,7 @@ pub(super) async fn proxy(
     fleet: Arc<Fleet>,
     host: Arc<Host>,
     target: Arc<Target>,
-    permit: OwnedSemaphorePermit,
+    permit: (OwnedSemaphorePermit, OwnedSemaphorePermit),
 ) -> Response {
     let alias = &host.spec.alias;
     let bad_request = || {
@@ -232,8 +254,7 @@ async fn open(request: Request, target: &Target) -> anyhow::Result<Join> {
             requested(headers)
                 && tokens(headers, header::CONNECTION)
                     .any(|token| token.eq_ignore_ascii_case("upgrade"))
-                && headers
-                    .get(header::SEC_WEBSOCKET_ACCEPT)
+                && single(headers, header::SEC_WEBSOCKET_ACCEPT)
                     .is_some_and(|value| value.as_bytes() == expect.as_bytes())
                 && !headers.contains_key(header::SEC_WEBSOCKET_EXTENSIONS),
             "Invalid WebSocket response from Fleet upstream"
@@ -267,6 +288,7 @@ async fn open(request: Request, target: &Target) -> anyhow::Result<Join> {
 enum End {
     Close(Option<CloseFrame>),
     Lost,
+    WriteFailed,
     Stalled,
 }
 
@@ -279,7 +301,10 @@ async fn relay(
             Ok(message @ (Message::Text(_) | Message::Binary(_))) => {
                 match timeout(WRITE_WAIT, to.send(message)).await {
                     Ok(Ok(())) => (),
-                    Ok(Err(_)) => return End::Stalled,
+                    Ok(Err(error)) => {
+                        tracing::debug!(%error, "Fleet WebSocket write failed");
+                        return End::WriteFailed;
+                    }
                     Err(_) => {
                         tracing::warn!("Fleet WebSocket write timed out");
                         return End::Stalled;
@@ -302,6 +327,26 @@ fn close(code: CloseCode, reason: &'static str) -> Message {
         code,
         reason: reason.into(),
     }))
+}
+
+async fn close_peer<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    message: Message,
+) {
+    if socket.send(message).await.is_ok() {
+        while let Some(Ok(message)) = socket.next().await {
+            if message.is_close() {
+                break;
+            }
+        }
+    }
+}
+
+fn forwarded_close(frame: Option<CloseFrame>) -> Message {
+    frame.map_or_else(
+        || close(CloseCode::Normal, ""),
+        |frame| Message::Close(Some(frame)),
+    )
 }
 
 async fn bridge<L, R>(
@@ -333,27 +378,57 @@ async fn bridge<L, R>(
     let _ = timeout(CLOSE_WAIT, async {
         match end {
             Side::Remote(End::Close(frame)) => {
-                let _ = tokio::join!(remote.flush(), local.send(Message::Close(frame)));
+                let _ = tokio::join!(
+                    remote.flush(),
+                    close_peer(&mut local, forwarded_close(frame))
+                );
             }
             Side::Local(End::Close(frame)) => {
-                let _ = tokio::join!(local.flush(), remote.send(Message::Close(frame)));
+                let _ = tokio::join!(
+                    local.flush(),
+                    close_peer(&mut remote, forwarded_close(frame))
+                );
             }
-            Side::TunnelLost | Side::Remote(End::Lost) => {
-                let _ = local
-                    .send(close(CloseCode::Error, "Upstream connection lost"))
-                    .await;
+            Side::TunnelLost | Side::Remote(End::Lost) | Side::Local(End::WriteFailed) => {
+                close_peer(
+                    &mut local,
+                    close(CloseCode::Error, "Upstream connection lost"),
+                )
+                .await;
             }
-            Side::Local(End::Lost) => {
-                let _ = remote.send(close(CloseCode::Normal, "")).await;
+            Side::Local(End::Lost) => close_peer(&mut remote, close(CloseCode::Normal, "")).await,
+            Side::Remote(End::WriteFailed) => {
+                close_peer(
+                    &mut remote,
+                    close(CloseCode::Error, "Downstream connection lost"),
+                )
+                .await;
             }
             Side::ShuttingDown => {
                 let _ = tokio::join!(
-                    local.send(close(CloseCode::Away, "Gateway shutting down")),
-                    remote.send(close(CloseCode::Away, "Gateway shutting down"))
+                    close_peer(&mut local, close(CloseCode::Away, "Gateway shutting down")),
+                    close_peer(&mut remote, close(CloseCode::Away, "Gateway shutting down")),
                 );
             }
-            Side::Local(End::Stalled) | Side::Remote(End::Stalled) => (),
+            Side::Local(End::Stalled) => {
+                close_peer(
+                    &mut local,
+                    close(CloseCode::Again, "Upstream write timed out"),
+                )
+                .await;
+            }
+            Side::Remote(End::Stalled) => {
+                close_peer(
+                    &mut remote,
+                    close(CloseCode::Again, "Downstream write timed out"),
+                )
+                .await;
+            }
         }
     })
     .await;
 }
+
+#[cfg(test)]
+#[path = "tests/ws.rs"]
+mod tests;

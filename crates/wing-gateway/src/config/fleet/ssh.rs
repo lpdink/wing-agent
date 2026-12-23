@@ -164,9 +164,15 @@ impl Tunnel {
 
     pub async fn close(self) {
         self.master.close().await;
-        if let Err(error) = self.directory.close() {
-            tracing::warn!(%error, "Could not remove SSH control directory");
-        }
+        close_directory(self.directory).await;
+    }
+}
+
+async fn close_directory(directory: TempDir) {
+    match tokio::task::spawn_blocking(move || directory.close()).await {
+        Ok(Ok(())) => (),
+        Ok(Err(error)) => tracing::warn!(%error, "Could not remove SSH control directory"),
+        Err(error) => tracing::error!(%error, "Could not join SSH control directory cleanup"),
     }
 }
 
@@ -299,7 +305,17 @@ pub(super) async fn open(
         .await
         .map_err(io::Error::other)??;
     let control = directory.path().join("s");
-    let mut master = Process::spawn(&mut master_command(ssh, config, &control, host))?;
+    let started = until(stop, deadline, async {
+        Process::spawn(&mut master_command(ssh, config, &control, host))
+    })
+    .await;
+    let mut master = match started {
+        Ok(master) => master,
+        Err(error) => {
+            close_directory(directory).await;
+            return Err(error);
+        }
+    };
     let ready = until(stop, deadline, async {
         loop {
             if let Some(status) = master.child.try_wait()? {
@@ -324,6 +340,7 @@ pub(super) async fn open(
         }),
         Err(error) => {
             let detail = master.close().await;
+            close_directory(directory).await;
             if detail.is_empty()
                 || matches!(
                     error.kind(),
