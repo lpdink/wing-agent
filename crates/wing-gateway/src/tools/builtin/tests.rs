@@ -1,0 +1,1570 @@
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::{
+    io::AsyncWriteExt,
+    sync::{Notify, Semaphore},
+    time,
+};
+
+use crate::boundary::{
+    config::{AgentTemplate, ConfigSnapshot, ModelBinding, ProviderConfig},
+    message::RequestContext,
+    model::ToolCall,
+    storage::{FileRef, MediaReader, SessionFiles, SpillReport, SpillWriter},
+    tools::{Ask, ToolEvents, ToolFeedback},
+};
+
+use super::*;
+
+fn doc(value: Value) -> Document {
+    value.as_object().unwrap().clone()
+}
+
+fn failure(kind: ErrorKind, message: &str) -> GatewayError {
+    GatewayError::new(kind, message)
+}
+
+struct Settings(Document);
+
+impl ConfigSource for Settings {
+    fn snapshot(&self) -> Result<Arc<dyn ConfigSnapshot>> {
+        Ok(Arc::new(Self(self.0.clone())))
+    }
+}
+
+impl ConfigSnapshot for Settings {
+    fn model(&self, _: &str) -> Result<ModelBinding> {
+        unreachable!()
+    }
+    fn provider(&self, _: &str) -> Result<Arc<ProviderConfig>> {
+        unreachable!()
+    }
+    fn template(&self, _: Option<&str>) -> Result<AgentTemplate> {
+        unreachable!()
+    }
+    fn expand_prompt(&self, _: &str, _: &str) -> Option<String> {
+        unreachable!()
+    }
+    fn effective(&self) -> &Document {
+        &self.0
+    }
+}
+
+enum Reply {
+    Value(&'static str),
+    Failure(ErrorKind),
+    Pending,
+}
+
+#[derive(Default)]
+struct Ports {
+    asks: Mutex<Vec<Ask>>,
+    replies: Mutex<VecDeque<Reply>>,
+    hints: Mutex<Vec<(String, String)>>,
+    facts: Mutex<Vec<(String, Document)>>,
+    notices: Mutex<Vec<(String, Document)>>,
+    entered: Notify,
+    pending: AtomicUsize,
+    reject_fact: usize,
+    reject_notice: bool,
+    gate: Option<Semaphore>,
+}
+
+struct Pending<'a>(&'a AtomicUsize);
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl ToolFeedback for Ports {
+    async fn ask(&self, request: Ask, cancel: &CancellationToken) -> Result<String> {
+        self.asks.lock().unwrap().push(request);
+        let next = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("test reply");
+        match next {
+            Reply::Value(answer) => Ok(answer.into()),
+            Reply::Failure(kind) => Err(failure(kind, "injected feedback failure")),
+            Reply::Pending => {
+                self.pending.fetch_add(1, Ordering::SeqCst);
+                let _pending = Pending(&self.pending);
+                self.entered.notify_one();
+                cancel.cancelled().await;
+                Err(cancelled())
+            }
+        }
+    }
+
+    fn interruption_hint(&self, call: &str, detail: String) {
+        self.hints.lock().unwrap().push((call.into(), detail));
+    }
+}
+
+#[async_trait]
+impl ToolEvents for Ports {
+    async fn emit(&self, event: ToolEvent) -> Result<()> {
+        match event {
+            ToolEvent::Fact { kind, fields } => {
+                let index = {
+                    let mut facts = self.facts.lock().unwrap();
+                    facts.push((kind, fields));
+                    facts.len()
+                };
+                if let Some(gate) = &self.gate {
+                    self.entered.notify_one();
+                    gate.acquire().await.unwrap().forget();
+                }
+                if index == self.reject_fact {
+                    return Err(failure(ErrorKind::Unavailable, "injected history failure"));
+                }
+            }
+            ToolEvent::Notice { kind, fields } => {
+                self.notices.lock().unwrap().push((kind, fields));
+                if self.reject_notice {
+                    return Err(failure(ErrorKind::Unavailable, "injected notice failure"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum SpillFault {
+    #[default]
+    None,
+    Open,
+    Write,
+    Finish,
+}
+
+struct Spills {
+    path: PathBuf,
+    opens: AtomicUsize,
+    fault: SpillFault,
+    cap: usize,
+}
+
+struct Spill {
+    path: PathBuf,
+    file: tokio::fs::File,
+    fault: SpillFault,
+    cap: usize,
+    size: usize,
+    capped: bool,
+}
+
+#[async_trait]
+impl SpillStore for Spills {
+    async fn open(&self, cancel: &CancellationToken) -> Result<Box<dyn SpillWriter>> {
+        check_cancel(cancel)?;
+        let id = self.opens.fetch_add(1, Ordering::SeqCst);
+        if matches!(self.fault, SpillFault::Open) {
+            return Err(failure(
+                ErrorKind::Unavailable,
+                "injected spill open failure",
+            ));
+        }
+        let path = self.path.join(format!("spill-{id}.txt"));
+        let file = tokio::fs::File::create(&path).await.unwrap();
+        Ok(Box::new(Spill {
+            path,
+            file,
+            fault: self.fault,
+            cap: self.cap,
+            size: 0,
+            capped: false,
+        }))
+    }
+}
+
+#[async_trait]
+impl SpillWriter for Spill {
+    async fn write(&mut self, text: &str, cancel: &CancellationToken) -> Result<()> {
+        check_cancel(cancel)?;
+        if matches!(self.fault, SpillFault::Write) {
+            return Err(failure(
+                ErrorKind::Unavailable,
+                "injected spill write failure",
+            ));
+        }
+        let mut count = self.cap.saturating_sub(self.size).min(text.len());
+        while !text.is_char_boundary(count) {
+            count -= 1;
+        }
+        self.file
+            .write_all(&text.as_bytes()[..count])
+            .await
+            .unwrap();
+        self.size += count;
+        self.capped |= count < text.len();
+        Ok(())
+    }
+
+    async fn finish(mut self: Box<Self>) -> Result<SpillReport> {
+        if matches!(self.fault, SpillFault::Finish) {
+            self.discard().await?;
+            return Err(failure(
+                ErrorKind::Unavailable,
+                "injected spill finish failure",
+            ));
+        }
+        self.file.flush().await.unwrap();
+        Ok(SpillReport {
+            path: self.path,
+            capped: self.capped,
+        })
+    }
+
+    async fn discard(self: Box<Self>) -> Result<()> {
+        drop(self.file);
+        tokio::fs::remove_file(self.path).await.unwrap();
+        Ok(())
+    }
+}
+
+struct Rig {
+    root: TempDir,
+    tools: Arc<Builtins>,
+    ports: Arc<Ports>,
+    spills: Arc<Spills>,
+}
+
+impl Rig {
+    fn new(config: Value, ports: Ports) -> Self {
+        Self::with_spills(config, ports, SpillFault::None, 1 << 20)
+    }
+
+    fn with_spills(config: Value, ports: Ports, fault: SpillFault, cap: usize) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let spill_path = root.path().join("spills");
+        std::fs::create_dir(&spill_path).unwrap();
+        let spills = Arc::new(Spills {
+            path: spill_path,
+            opens: AtomicUsize::new(0),
+            fault,
+            cap,
+        });
+        Self {
+            tools: Arc::new(Builtins::new(
+                Arc::new(Settings(doc(config))),
+                spills.clone(),
+            )),
+            root,
+            ports: Arc::new(ports),
+            spills,
+        }
+    }
+
+    fn request(&self, name: &str, args: Value, yolo: bool) -> ToolRequest {
+        ToolRequest {
+            context: RequestContext {
+                session_id: "s6-isolated".into(),
+                request_id: "request-1".into(),
+                client_id: None,
+            },
+            definition: self.tools.resolve(name).unwrap(),
+            call: ToolCall {
+                id: "tool-1".into(),
+                name: name.into(),
+                arguments: doc(args),
+                arguments_error: None,
+            },
+            workspace: Some(self.root.path().into()),
+            model: ModelBinding {
+                model_id: Some("public-model".into()),
+                model_name: "model-test".into(),
+                provider_name: "mock-provider".into(),
+                display_name: None,
+                vision: false,
+                context_window_tokens: 0,
+                keep_recent_tokens: 0,
+            },
+            yolo,
+            files: None,
+            memory: None,
+            feedback: self.ports.clone(),
+            events: self.ports.clone(),
+        }
+    }
+
+    async fn call(&self, name: &str, args: Value) -> ToolOutput {
+        self.tools
+            .execute(self.request(name, args, true), CancellationToken::new())
+            .await
+            .unwrap()
+    }
+
+    async fn launch(
+        &self,
+        request: ToolRequest,
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<Result<ToolOutput>> {
+        let tools = self.tools.clone();
+        tokio::spawn(async move { tools.execute(request, cancel).await })
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.root.path().join(name)
+    }
+}
+
+fn expect_error(result: Result<ToolOutput>, kind: ErrorKind) -> GatewayError {
+    let error = result.err().expect("gateway error expected");
+    assert_eq!(error.kind, kind, "{error}");
+    error
+}
+
+#[tokio::test]
+async fn registry_and_argument_and_permission_short_circuits() {
+    let rig = Rig::new(json!({}), Ports::default());
+    let names: Vec<_> = rig
+        .tools
+        .definitions()
+        .map(|item| item.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "AskUserQuestion",
+            "Bash",
+            "Edit",
+            "Glob",
+            "Grep",
+            "Read",
+            "ReadImage",
+            "TodoWrite",
+            "Write"
+        ]
+    );
+    let port: &dyn ToolExecutor = &*rig.tools;
+    let def = port.resolve("default.Bash").unwrap();
+    assert_eq!(def.effective_llm_name(), "Bash");
+    assert_eq!(def.params[1]["default"], 120);
+    assert_eq!(def.params[2]["name"], "description");
+    for name in ["", "default.", ".Bash", "remote.Write", "MemoryWrite"] {
+        assert!(port.resolve(name).is_err());
+    }
+    let args = json!({"path":"late", "content":"wrong"});
+    let mut request = rig.request("Write", args.clone(), true);
+    request.call.arguments_error = Some("malformed JSON".into());
+    let output = port
+        .execute(request, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!output.success && output.content.contains("malformed JSON"));
+    let mut request = rig.request("Write", args.clone(), true);
+    request.definition = rig.tools.resolve("Read").unwrap();
+    let output = port
+        .execute(request, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!output.success && output.content.contains("permission"));
+    let mut request = rig.request("Write", args.clone(), true);
+    request.definition.namespace = "remote".into();
+    assert!(
+        !port
+            .execute(request, CancellationToken::new())
+            .await
+            .unwrap()
+            .success
+    );
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    expect_error(
+        port.execute(rig.request("Write", args, true), cancel).await,
+        ErrorKind::Cancelled,
+    );
+    assert!(
+        !rig.call("Write", json!({"path":"late", "content":null}))
+            .await
+            .success
+    );
+    assert!(!rig.call("Read", json!({"path":false})).await.success);
+    assert!(
+        !rig.call("Read", json!({"path":"late", "offset":1.2}))
+            .await
+            .success
+    );
+    assert!(
+        !rig.call("Read", json!({"path":"late", "line_numbers":"true"}))
+            .await
+            .success
+    );
+    assert!(!rig.file("late").exists());
+    assert!(rig.ports.facts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn workspace_real_io_and_diff_wire_shapes() {
+    let rig = Rig::new(json!({}), Ports::default());
+    let created = rig
+        .call(
+            "Write",
+            json!({"path":"nested/data.txt", "content":"x\nb\nx\nd\ne\nf\nx\n", "ignored":true}),
+        )
+        .await;
+    assert!(created.success);
+    let read = rig
+        .call(
+            "Read",
+            json!({"path":"nested/data.txt", "offset":-2,"line_numbers":true}),
+        )
+        .await;
+    let edited = rig.call("Edit", json!({"path":rig.file("nested/data.txt"),"old_string":"x", "new_string":"wide\nrow", "replace_all":true})).await;
+    assert!(edited.success);
+    let overwritten = rig
+        .call(
+            "Write",
+            json!({"path":"nested/data.txt","content":"final\n"}),
+        )
+        .await;
+    assert!(overwritten.success);
+    assert_eq!(
+        std::fs::read_to_string(rig.file("nested/data.txt")).unwrap(),
+        "final\n"
+    );
+    let facts = rig.ports.facts.lock().unwrap();
+    assert_eq!(facts.len(), 5);
+    assert!(
+        facts
+            .iter()
+            .all(|(kind, fields)| kind == "diff_content" && fields["tool_call_id"] == "tool-1")
+    );
+    assert!(!facts[0].1.contains_key("old_text"));
+    assert_eq!(facts[3].1["old_start_line"], 4);
+    assert_eq!(facts[3].1["new_start_line"], 6);
+    assert_eq!(facts[3].1["new_text"], "d\ne\nf\nwide\nrow");
+    let relative = rig.root.path().to_string_lossy();
+    let normalized_facts: Vec<_> = facts
+        .iter()
+        .map(|(kind, fields)| {
+            let mut fields = fields.clone();
+            fields["path"] = fields["path"]
+                .as_str()
+                .unwrap()
+                .replace(relative.as_ref(), "<workspace>")
+                .into();
+            json!({"type":kind, "fields":fields})
+        })
+        .collect();
+    let (read_header, read_body) = read.content.split_once('\n').unwrap();
+    let read = format!(
+        "{} | mtime <time>]\n{read_body}",
+        read_header
+            .split(" | mtime ")
+            .next()
+            .unwrap()
+            .replace(relative.as_ref(), "<workspace>")
+    );
+    let trace = json!({"write":created.content,"read":read,"edit":edited.content,"overwrite":overwritten.content,"facts":normalized_facts});
+    println!("S6_BASE_COMPARISON {trace}");
+}
+
+#[tokio::test]
+async fn read_edge_cases_use_real_files_and_gate() {
+    use std::io::Write;
+    let rig = Rig::new(json!({}), Ports::default());
+    std::fs::write(rig.file("empty"), b"").unwrap();
+    assert!(
+        rig.call("Read", json!({"path":"empty"}))
+            .await
+            .content
+            .ends_with("| empty | utf-8]")
+    );
+    std::fs::write(rig.file("latin"), b"a\r\n\xe9\x85last").unwrap();
+    let latin = rig
+        .call("Read", json!({"path":"latin","offset":0,"limit":0}))
+        .await;
+    assert!(
+        latin.content.contains("lines 1-1/3 | latin-1")
+            && latin.content.ends_with("a\n[... 2 more lines]")
+    );
+    let beyond = rig.call("Read", json!({"path":"latin","offset":4})).await;
+    assert!(beyond.content.contains("offset 4 beyond EOF (3 lines)"));
+    std::fs::write(rig.file("bom"), "\u{feff}你好\u{2028}ok\r").unwrap();
+    let bom = rig.call("Read", json!({"path":"bom","offset":-90})).await;
+    assert!(bom.content.ends_with("你好\nok"));
+    let mut file = std::fs::File::create(rig.file("long")).unwrap();
+    file.write_all(&vec![b'a'; 65_535]).unwrap();
+    writeln!(file, "界{}", "b".repeat((1 << 20) - 65_533)).unwrap();
+    let long = rig.call("Read", json!({"path":"long","limit":1})).await;
+    assert!(
+        long.content.contains("界")
+            && long
+                .content
+                .ends_with("… [line truncated: +3 chars over MAX_LINE_BYTES]")
+    );
+    file.set_len((64 << 20) + 1).unwrap();
+    let gate = rig.call("Read", json!({"path":"long"})).await;
+    assert!(!gate.success && gate.content.contains("read gate (MAX_READ_BYTES)"));
+    std::fs::write(rig.file("image.png"), b"\x89PNG\r\n\x1a\n\0").unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(rig.file("image.png"))
+        .unwrap();
+    file.set_len((64 << 20) + 1).unwrap();
+    assert!(
+        rig.call("Read", json!({"path":"image.png"}))
+            .await
+            .content
+            .contains("Binary file (image/png) — use ReadImage")
+    );
+    file.flush().unwrap();
+    std::fs::write(rig.file("blob"), b"\0x").unwrap();
+    assert!(
+        rig.call("Read", json!({"path":"blob"}))
+            .await
+            .content
+            .ends_with("Binary file (unknown)")
+    );
+    for (path, reason) in [
+        ("missing", "No such file"),
+        ("spills", "Is a directory"),
+        ("/dev/null", "Not a regular file"),
+    ] {
+        let out = rig.call("Read", json!({"path":path})).await;
+        assert!(
+            !out.success && out.content.ends_with(reason),
+            "{}",
+            out.content
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_target_modes_links_and_failure_without_mutation() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let rig = Rig::new(json!({}), Ports::default());
+    let actual = rig.file("actual");
+    std::fs::write(&actual, b"one\r\nx\r\nx\r\n").unwrap();
+    std::fs::set_permissions(&actual, std::fs::Permissions::from_mode(0o751)).unwrap();
+    symlink("actual", rig.file("link")).unwrap();
+    let ambiguous = rig
+        .call(
+            "Edit",
+            json!({"path":"link", "old_string":"x", "new_string":"z"}),
+        )
+        .await;
+    assert!(!ambiguous.success && ambiguous.content.contains("at lines: 2, 3"));
+    let missing = rig
+        .call(
+            "Edit",
+            json!({"path":"link", "old_string":"missing", "new_string":"z"}),
+        )
+        .await;
+    assert!(!missing.success && missing.content.contains("not found in 3 lines"));
+    assert!(
+        !rig.call(
+            "Edit",
+            json!({"path":"link", "old_string":"", "new_string":"z"})
+        )
+        .await
+        .success
+    );
+    assert_eq!(std::fs::read(&actual).unwrap(), b"one\r\nx\r\nx\r\n");
+    let fixed = rig
+        .call(
+            "Edit",
+            json!({"path":"link", "old_string":"x\n", "new_string":"", "replace_all":true}),
+        )
+        .await;
+    assert!(fixed.success);
+    assert_eq!(std::fs::read(&actual).unwrap(), b"one\n");
+    assert_eq!(
+        actual.metadata().unwrap().permissions().mode() & 0o777,
+        0o751
+    );
+    assert!(rig.file("link").is_symlink());
+    symlink("new-target", rig.file("dangling")).unwrap();
+    assert!(
+        rig.call("Write", json!({"path":"dangling","content":"ok"}))
+            .await
+            .success
+    );
+    assert_eq!(std::fs::read(rig.file("new-target")).unwrap(), b"ok");
+    symlink("gone/inner", rig.file("bad")).unwrap();
+    symlink("cycle", rig.file("cycle")).unwrap();
+    for (path, reason) in [
+        ("bad", "No such file or directory"),
+        ("actual/no", "Not a directory"),
+        ("spills", "Is a directory"),
+        ("cycle", "too many symbolic links"),
+        ("a\0b", "embedded null character in path"),
+    ] {
+        let out = rig.call("Write", json!({"path":path,"content":"no"})).await;
+        assert!(
+            !out.success && out.content.contains(reason),
+            "{}",
+            out.content
+        );
+    }
+    assert!(!rig.file("gone").exists());
+    assert_eq!(std::fs::read(&actual).unwrap(), b"one\n");
+    std::fs::write(rig.file("binary"), b"\xff").unwrap();
+    assert!(
+        rig.call("Write", json!({"path":"binary","content":"safe"}))
+            .await
+            .success
+    );
+    assert!(
+        !rig.ports
+            .facts
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .1
+            .contains_key("old_text")
+    );
+    if unsafe { libc::geteuid() } != 0 {
+        std::fs::set_permissions(&actual, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(
+            !rig.call("Write", json!({"path":"link", "content":"unexpected"}))
+                .await
+                .success
+        );
+        assert!(
+            !rig.call(
+                "Edit",
+                json!({"path":"link", "old_string":"one", "new_string":"unexpected"})
+            )
+            .await
+            .success
+        );
+    }
+    let locked = Arc::new(Mutex::new(()));
+    rig.tools
+        .state
+        .files
+        .lock()
+        .unwrap()
+        .insert(actual.clone(), Arc::downgrade(&locked));
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = std::sync::mpsc::sync_channel(1);
+    let holder = tokio::task::spawn_blocking(move || {
+        let _guard = locked.lock().unwrap();
+        entered.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    entered_rx.await.unwrap();
+    expect_error(
+        rig.tools
+            .execute(
+                rig.request("Write", json!({"path":"link", "content":"racing"}), true),
+                CancellationToken::new(),
+            )
+            .await,
+        ErrorKind::Conflict,
+    );
+    release.send(()).unwrap();
+    holder.await.unwrap();
+    assert_eq!(std::fs::read(&actual).unwrap(), b"one\n");
+}
+
+#[tokio::test]
+async fn commit_survives_cancellation_and_fact_and_notice_failures() {
+    let rig = Rig::new(
+        json!({}),
+        Ports {
+            reject_fact: 1,
+            reject_notice: true,
+            gate: Some(Semaphore::new(0)),
+            ..Ports::default()
+        },
+    );
+    std::fs::write(rig.file("data"), "a\nb\na\n").unwrap();
+    let cancel = CancellationToken::new();
+    let task = rig.launch(rig.request("Edit", json!({"path":"data", "old_string":"a", "new_string":"changed", "replace_all":true}), true), cancel.clone()).await;
+    rig.ports.entered.notified().await;
+    assert_eq!(
+        std::fs::read_to_string(rig.file("data")).unwrap(),
+        "changed\nb\nchanged\n"
+    );
+    cancel.cancel();
+    let owner = rig.tools.clone();
+    let shutdown = tokio::spawn(async move { owner.shutdown().await });
+    assert!(!shutdown.is_finished());
+    rig.ports.gate.as_ref().unwrap().add_permits(2);
+    let error = expect_error(task.await.unwrap(), ErrorKind::WriteUncertain);
+    assert!(
+        error.detail.contains("File change already committed")
+            && error.detail.contains("1 of 2")
+            && error.detail.contains("Warning delivery also failed")
+    );
+    assert_eq!(rig.ports.facts.lock().unwrap().len(), 2);
+    assert!(
+        rig.ports.hints.lock().unwrap()[0]
+            .1
+            .contains("already committed")
+    );
+    shutdown.await.unwrap().unwrap();
+    expect_error(
+        rig.tools
+            .execute(
+                rig.request("Write", json!({"path":"new", "content":"no"}), true),
+                CancellationToken::new(),
+            )
+            .await,
+        ErrorKind::Unavailable,
+    );
+    assert!(!rig.file("new").exists());
+}
+
+#[tokio::test]
+async fn drop_after_file_commit_still_delivers_and_acquires_no_late_work() {
+    let rig = Rig::new(
+        json!({}),
+        Ports {
+            gate: Some(Semaphore::new(0)),
+            ..Ports::default()
+        },
+    );
+    let task = rig
+        .launch(
+            rig.request("Write", json!({"path":"new", "content":"committed"}), true),
+            CancellationToken::new(),
+        )
+        .await;
+    rig.ports.entered.notified().await;
+    task.abort();
+    assert!(task.await.err().unwrap().is_cancelled());
+    rig.ports.gate.as_ref().unwrap().add_permits(1);
+    rig.tools.shutdown().await.unwrap();
+    assert_eq!(
+        rig.ports.facts.lock().unwrap()[0].1["new_text"],
+        "committed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(rig.file("new")).unwrap(),
+        "committed"
+    );
+}
+
+#[tokio::test]
+async fn ask_normalization_replies_failures_and_local_cancellation() {
+    let rig = Rig::new(
+        json!({}),
+        Ports {
+            replies: Mutex::new(VecDeque::from([
+                Reply::Value("Decision: A: why\nq2: (user did not answer)"),
+                Reply::Value(ask::CANCEL_TOKEN),
+                Reply::Value("   "),
+                Reply::Failure(ErrorKind::TimedOut),
+                Reply::Failure(ErrorKind::Unavailable),
+                Reply::Pending,
+            ])),
+            ..Ports::default()
+        },
+    );
+    let args = json!({"questions":[{"id":"first","header":" Decision ","question":"Which one?", "multi_select":true,"options":["A",{"label":"B","description":" second "}]},{"question":"Why?"}]});
+    let results = [
+        "A: why\n(user did not answer)",
+        "User cancelled the questions. Proceed with your best judgment.",
+        "(user gave no answer)",
+    ];
+    for result in results {
+        assert_eq!(
+            rig.call("AskUserQuestion", args.clone()).await.content,
+            result
+        );
+    }
+    let timed = rig.call("AskUserQuestion", args.clone()).await;
+    assert!(!timed.success && timed.content.contains("Feedback timeout"));
+    expect_error(
+        rig.tools
+            .execute(
+                rig.request("AskUserQuestion", args.clone(), true),
+                CancellationToken::new(),
+            )
+            .await,
+        ErrorKind::Unavailable,
+    );
+    let token = CancellationToken::new();
+    let waiting = rig
+        .launch(rig.request("AskUserQuestion", args, true), token.clone())
+        .await;
+    rig.ports.entered.notified().await;
+    token.cancel();
+    expect_error(waiting.await.unwrap(), ErrorKind::Cancelled);
+    assert_eq!(rig.ports.pending.load(Ordering::SeqCst), 0);
+    {
+        let asks = rig.ports.asks.lock().unwrap();
+        assert_eq!(asks[0].tool_call_id, "tool-1");
+        assert_eq!(asks[0].timeout, Duration::from_secs(6000));
+        assert_eq!(
+            asks[0].questions[0],
+            doc(
+                json!({"id":"first","header":"Decision","question":"Which one?","multiSelect":true,"options":[{"label":"A","description":""},{"label":"B","description":"second"}]})
+            )
+        );
+        assert_eq!(asks[0].questions[1]["header"], "q2");
+    }
+    for questions in [
+        json!([]),
+        json!([1]),
+        json!([{}]),
+        json!([{}, {}, {}, {}, {}]),
+        json!([{"question":"x", "options":"bad"}]),
+        json!([{"question":"x", "options":[1]}]),
+        json!([{"question":"x", "options":[""]}]),
+        json!([{"question":"x", "options":["a", "a"]}]),
+        json!([{"question":"x", "options":["a","b","c","d","e"]}]),
+        json!([{"id":"q", "question":"x"},{"id":"q", "question":"y"}]),
+    ] {
+        assert!(
+            !rig.call("AskUserQuestion", json!({"questions":questions}))
+                .await
+                .success
+        );
+    }
+    assert_eq!(rig.ports.asks.lock().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn shutdown_cancels_dropped_and_live_asks_and_bounds_admission() {
+    let rig = Rig::new(
+        json!({}),
+        Ports {
+            replies: Mutex::new((0..MAX_CALLS).map(|_| Reply::Pending).collect()),
+            ..Ports::default()
+        },
+    );
+    let mut tasks = Vec::new();
+    let args = json!({"questions":[{"header":"test","question":"continue?"}]});
+    for _ in 0..MAX_CALLS {
+        tasks.push(
+            rig.launch(
+                rig.request("AskUserQuestion", args.clone(), true),
+                CancellationToken::new(),
+            )
+            .await,
+        );
+        rig.ports.entered.notified().await;
+    }
+    expect_error(
+        rig.tools
+            .execute(
+                rig.request("AskUserQuestion", args, true),
+                CancellationToken::new(),
+            )
+            .await,
+        ErrorKind::Overloaded,
+    );
+    let dropped = tasks.pop().unwrap();
+    dropped.abort();
+    assert!(dropped.await.err().unwrap().is_cancelled());
+    time::timeout(Duration::from_secs(2), rig.tools.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    for task in tasks {
+        expect_error(task.await.unwrap(), ErrorKind::Cancelled);
+    }
+    assert_eq!(rig.ports.pending.load(Ordering::SeqCst), 0);
+    assert_eq!(rig.tools.state.calls.available_permits(), MAX_CALLS);
+    assert_eq!(rig.tools.state.tasks.len(), 0);
+    rig.tools.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_workdir_model_env_stdout_stderr_and_timing() {
+    let rig = Rig::new(
+        json!({"safe_command_patterns":["^printf "]}),
+        Ports::default(),
+    );
+    let command = "printf '%s|%s|%s|%s' \"$WING_SESSION_ID\" \"$WING_MODEL_NAME\" \"$WING_WORKSPACE\" \"$PWD\"; printf err >&2; exit 7";
+    let result = rig
+        .tools
+        .execute(
+            rig.request(
+                "Bash",
+                json!({"command":command,"description":"label only"}),
+                false,
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(!result.success);
+    assert!(result.content.starts_with("[exit code: 7 | "));
+    assert!(result.content.ends_with(&format!(
+        "s6-isolated|model-test|{0}|{0}\n[stderr] err",
+        rig.root.path().display()
+    )));
+    let notices = rig.ports.notices.lock().unwrap();
+    assert_eq!(notices.len(), 2);
+    assert_eq!(notices[0].0, "tool_execution_timing");
+    assert_eq!(notices[0].1["timing"]["timeout_secs"], 120.0);
+    assert_eq!(notices[0].1["timing"]["running"], true);
+    assert_eq!(notices[1].1["timing"]["running"], false);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_confirmation_options_reprompt_and_never_run_rejected_calls() {
+    let rig = Rig::new(
+        json!({"safe_command_patterns":["^[a&&b]", "(?<=unsupported)yes"]}),
+        Ports {
+            replies: Mutex::new(VecDeque::from([
+                Reply::Value("Dangerous command: n"),
+                Reply::Value(ask::CANCEL_TOKEN),
+                Reply::Value("Dangerous command: (user did not answer)"),
+                Reply::Failure(ErrorKind::TimedOut),
+                Reply::Failure(ErrorKind::Unavailable),
+                Reply::Value("y"),
+                Reply::Value("Dangerous command: y"),
+                Reply::Value("Dangerous command: yolo"),
+            ])),
+            ..Ports::default()
+        },
+    );
+    let execute = |file: &str| {
+        let request = rig.request(
+            "Bash",
+            json!({"command":format!("printf yes > {file}")}),
+            false,
+        );
+        rig.tools.execute(request, CancellationToken::new())
+    };
+    for scenario in ["denied", "cancelled", "unanswered", "timeout"] {
+        let result = execute(scenario).await.unwrap();
+        assert!(!result.success && !rig.file(scenario).exists());
+        assert!(result.content.contains(if scenario == "timeout" {
+            "Feedback timeout"
+        } else {
+            "Command rejected"
+        }));
+    }
+    expect_error(execute("feedback-failure").await, ErrorKind::Unavailable);
+    assert!(!rig.file("feedback-failure").exists());
+    for scenario in ["approved", "approved-yolo"] {
+        let result = execute(scenario).await.unwrap();
+        assert!(result.success && rig.file(scenario).is_file());
+    }
+    let asked = rig.ports.asks.lock().unwrap();
+    assert_eq!(asked.len(), 8);
+    assert_eq!(asked[0].questions[0]["options"][2]["label"], "yolo");
+    assert!(
+        asked[6].questions[0]["question"]
+            .as_str()
+            .unwrap()
+            .contains("choose one")
+    );
+    assert!(
+        rig.ports
+            .notices
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(kind, fields)| kind == "notice"
+                && fields["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Session-wide yolo"))
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_missing_cwd_invalid_budget_and_pre_spawn_event_failure() {
+    let rig = Rig::new(json!({}), Ports::default());
+    let mut request = rig.request("Bash", json!({"command":"printf unexpected > late"}), true);
+    request.workspace = Some(rig.file("missing"));
+    let out = rig
+        .tools
+        .execute(request, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!out.success && out.content.contains("Error executing command"));
+    assert!(
+        !rig.call("Bash", json!({"command":"printf x\u{0000} > late"}))
+            .await
+            .success
+    );
+    assert!(
+        !rig.call(
+            "Bash",
+            json!({"command":"echo x > late","timeout":i64::MAX})
+        )
+        .await
+        .success
+    );
+    let deny = Rig::new(
+        json!({}),
+        Ports {
+            reject_notice: true,
+            ..Ports::default()
+        },
+    );
+    let request = deny.request("Bash", json!({"command":"printf unexpected > late"}), true);
+    expect_error(
+        deny.tools.execute(request, CancellationToken::new()).await,
+        ErrorKind::Unavailable,
+    );
+    assert!(!rig.file("late").exists() && !deny.file("late").exists());
+    let busy = rig
+        .tools
+        .state
+        .processes
+        .acquire_many(MAX_PROCESSES as u32)
+        .await
+        .unwrap();
+    let request = rig.request("Bash", json!({"command":"printf unexpected > late"}), true);
+    expect_error(
+        rig.tools.execute(request, CancellationToken::new()).await,
+        ErrorKind::Overloaded,
+    );
+    assert!(!rig.file("late").exists());
+    drop(busy);
+}
+
+#[cfg(unix)]
+const TREE: &str = "printf '%s\\n' $$ > leader; /bin/sh -c '\
+    printf \"%s\\n\" $$ > worker; sleep 2 & printf \"%s\\n\" $! > leaf; wait; printf late > late' & wait";
+
+#[cfg(unix)]
+async fn pids(rig: &Rig) -> [i32; 3] {
+    time::timeout(Duration::from_secs(4), async {
+        loop {
+            let read = |name| {
+                std::fs::read_to_string(rig.file(name))
+                    .ok()?
+                    .trim()
+                    .parse::<i32>()
+                    .ok()
+            };
+            if let (Some(leader), Some(worker), Some(leaf)) =
+                (read("leader"), read("worker"), read("leaf"))
+            {
+                return [leader, worker, leaf];
+            }
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn running(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            stat.rsplit_once(") ")
+                .and_then(|(_, values)| values.as_bytes().first().copied())
+        })
+        .is_some_and(|state| !matches!(state, b'Z' | b'X'))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn running(pid: i32) -> bool {
+    std::process::Command::new("ps")
+        .args(["-o", "state=", "-p", &pid.to_string()])
+        .output()
+        .ok()
+        .is_some_and(|output| {
+            output.status.success()
+                && !String::from_utf8_lossy(&output.stdout)
+                    .trim()
+                    .starts_with('Z')
+        })
+}
+
+#[cfg(unix)]
+async fn reclaimed(ids: [i32; 3], rig: &Rig) {
+    time::timeout(Duration::from_secs(1), async {
+        while ids.iter().copied().any(running) {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("no executable process remains in the owned tree");
+    #[cfg(target_os = "linux")]
+    assert!(
+        !Path::new(&format!("/proc/{}", ids[0])).exists(),
+        "shell was reaped by the executor"
+    );
+    assert!(!rig.file("late").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_real_timeout_kills_and_reaps_group_with_partial_output() {
+    let rig = Rig::new(json!({}), Ports::default());
+    let task = rig.launch(rig.request("Bash", json!({"command":format!("printf partial; printf diagnostic >&2; {TREE}"),"timeout":1}), true), CancellationToken::new()).await;
+    let ids = pids(&rig).await;
+    assert!(ids.iter().copied().all(running));
+    let result = time::timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!result.success);
+    assert!(result.content.contains("timed out after 1s (budget 1s)"));
+    assert!(
+        result.content.contains("partial stdout ---\npartial")
+            && result.content.contains("partial stderr ---\ndiagnostic")
+    );
+    reclaimed(ids, &rig).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_real_cancellation_drop_and_shutdown_kill_grandchildren() {
+    for mode in ["cancel", "drop", "shutdown"] {
+        let rig = Rig::new(
+            json!({"tool_result_truncate":{"max_length":20,"keep_chars":5}}),
+            Ports::default(),
+        );
+        let cancel = CancellationToken::new();
+        let command = format!("printf '%0100d' 0; {TREE}");
+        let task = rig
+            .launch(
+                rig.request("Bash", json!({"command":command}), true),
+                cancel.clone(),
+            )
+            .await;
+        let ids = pids(&rig).await;
+        assert!(ids.iter().copied().all(running));
+        time::timeout(Duration::from_secs(1), async {
+            while rig.spills.opens.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        match mode {
+            "cancel" => {
+                cancel.cancel();
+                expect_error(task.await.unwrap(), ErrorKind::Cancelled);
+            }
+            "drop" => {
+                task.abort();
+                assert!(task.await.err().unwrap().is_cancelled());
+            }
+            _ => {
+                time::timeout(Duration::from_secs(1), rig.tools.shutdown())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                expect_error(task.await.unwrap(), ErrorKind::Cancelled);
+            }
+        }
+        rig.tools.shutdown().await.unwrap();
+        reclaimed(ids, &rig).await;
+        assert_eq!(std::fs::read_dir(&rig.spills.path).unwrap().count(), 0);
+        assert_eq!(rig.tools.state.processes.available_permits(), MAX_PROCESSES);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_leader_exit_does_not_leave_background_process_holding_pipes() {
+    let rig = Rig::new(json!({}), Ports::default());
+    let command = "sleep 10 & printf '%s' $! > background; printf done";
+    let result = time::timeout(
+        Duration::from_secs(2),
+        rig.call("Bash", json!({"command":command})),
+    )
+    .await
+    .unwrap();
+    assert!(result.success && result.content.ends_with("done"));
+    let pid = std::fs::read_to_string(rig.file("background"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    time::timeout(Duration::from_secs(1), async {
+        while running(pid) {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_cancellation_before_approval_never_spawns_process() {
+    let rig = Rig::new(
+        json!({}),
+        Ports {
+            replies: Mutex::new(VecDeque::from([Reply::Pending])),
+            ..Ports::default()
+        },
+    );
+    let task = rig
+        .launch(
+            rig.request(
+                "Bash",
+                json!({"command":"printf should-not-run > late"}),
+                false,
+            ),
+            CancellationToken::new(),
+        )
+        .await;
+    rig.ports.entered.notified().await;
+    task.abort();
+    assert!(task.await.err().unwrap().is_cancelled());
+    rig.tools.shutdown().await.unwrap();
+    assert!(!rig.file("late").exists());
+    assert_eq!(rig.ports.pending.load(Ordering::SeqCst), 0);
+    assert!(rig.ports.notices.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_large_both_streams_utf8_bounded_spill_and_failure_visibility() {
+    let command = "head -c 200000 /dev/zero | tr '\\000' a; printf '尾'; head -c 200000 /dev/zero | tr '\\000' b >&2; printf '\\303' >&2";
+    for (fault, cap, note, spills) in [
+        (SpillFault::None, 300_000, "full result saved to:", 2),
+        (SpillFault::None, 100_000, "capped at the spill limit", 2),
+        (SpillFault::Open, 300_000, "injected spill open failure", 0),
+        (
+            SpillFault::Write,
+            300_000,
+            "injected spill write failure",
+            0,
+        ),
+        (
+            SpillFault::Finish,
+            300_000,
+            "injected spill finish failure",
+            0,
+        ),
+    ] {
+        let rig = Rig::with_spills(
+            json!({"tool_result_truncate":{"max_length":128,"keep_chars":4}}),
+            Ports::default(),
+            fault,
+            cap,
+        );
+        let out = time::timeout(
+            Duration::from_secs(5),
+            rig.call("Bash", json!({"command":command})),
+        )
+        .await
+        .unwrap();
+        assert!(out.success, "{}", out.content);
+        assert_eq!(out.content.matches(note).count(), 2, "{}", out.content);
+        assert_eq!(
+            out.content.matches("original length: 200001 chars").count(),
+            2
+        );
+        assert!(out.content.contains("aaa尾") && out.content.ends_with("bbb�"));
+        assert!(out.content.len() < 1000);
+        let files = std::fs::read_dir(&rig.spills.path)
+            .unwrap()
+            .collect::<std::io::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(files.len(), spills);
+        if spills != 0 {
+            let mut sizes: Vec<_> = files
+                .iter()
+                .map(|file| file.metadata().unwrap().len())
+                .collect();
+            sizes.sort_unstable();
+            assert_eq!(sizes, vec![200_003.min(cap as u64); 2]);
+        }
+    }
+    let rig = Rig::new(
+        json!({"tool_result_truncate":{"max_length":null,"keep_chars":0}}),
+        Ports::default(),
+    );
+    let out = rig
+        .call(
+            "Bash",
+            json!({"command":"printf '\\342'; printf '\\202\\254'"}),
+        )
+        .await;
+    assert!(out.success && out.content.ends_with('€'));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn glob_grep_real_subprocesses_modes_ignores_and_limits() {
+    let rig = Rig::new(json!({}), Ports::default());
+    std::fs::write(rig.file("notes.txt"), "alpha\nBeta\nalpha\n").unwrap();
+    std::fs::write(rig.file(".ignore"), "ignored.txt\n").unwrap();
+    std::fs::write(rig.file("ignored.txt"), "alpha\n").unwrap();
+    let out = rig.call("Grep", json!({"pattern":"alpha"})).await;
+    assert!(out.success && out.content == "notes.txt", "{}", out.content);
+    let out = rig
+        .call(
+            "Grep",
+            json!({"pattern":"alpha","output_mode":"count","respect_gitignore":false}),
+        )
+        .await;
+    assert!(
+        out.success
+            && out.content.contains("notes.txt: 2")
+            && out.content.contains("ignored.txt: 1")
+    );
+    let out = rig.call("Grep", json!({"pattern":"beta","path":"notes.txt","output_mode":"content","context":1,"i":true})).await;
+    assert!(out.success && out.content.contains("notes.txt:2:Beta"));
+    let out = rig
+        .call(
+            "Grep",
+            json!({"pattern":"alpha","path":"notes.txt","output_mode":"count"}),
+        )
+        .await;
+    assert_eq!(out.content, "notes.txt: 2");
+    let out = rig
+        .call(
+            "Grep",
+            json!({"pattern":"alpha","output_mode":"content","glob":"*.txt","head_limit":1}),
+        )
+        .await;
+    assert!(out.content.ends_with("[... truncated at 1 results]"));
+    assert!(
+        rig.call("Grep", json!({"pattern":"alpha","head_limit":-5}))
+            .await
+            .content
+            .ends_with("[... truncated at 0 results]")
+    );
+    assert!(
+        rig.call("Grep", json!({"pattern":"not-found"}))
+            .await
+            .content
+            .ends_with("no matches found")
+    );
+    assert!(
+        rig.call("Grep", json!({"pattern":"[bad"}))
+            .await
+            .content
+            .contains("invalid regex")
+    );
+    assert!(
+        !rig.call("Grep", json!({"pattern":"alpha","path":"missing"}))
+            .await
+            .success
+    );
+    assert!(
+        !rig.call("Glob", json!({"pattern":"*.txt","path":"notes.txt"}))
+            .await
+            .success
+    );
+    assert_eq!(
+        rig.call("Glob", json!({"pattern":"*.nope"})).await.content,
+        "glob: no matches found"
+    );
+    assert!(
+        !rig.call("Glob", json!({"pattern":"*.txt","path":"missing"}))
+            .await
+            .success
+    );
+    for i in 0..101 {
+        std::fs::write(rig.file(&format!("match-{i}.data")), b"").unwrap();
+    }
+    let out = rig.call("Glob", json!({"pattern":"*.data"})).await;
+    assert!(out.success && out.content.ends_with("[... 1 more files]"));
+}
+
+#[tokio::test]
+async fn todo_state_is_scoped_and_batch_warning_uses_previous_state() {
+    let rig = Rig::new(json!({}), Ports::default());
+    let list = json!({"todos":[{"content":"first","status":"in_progress"},{"content":"second","activeForm":"Testing tools","status":"in_progress"},{"content":"next","status":"pending"},{"content":"skip","status":"bad"},{"status":"pending"}]});
+    let out = rig.call("TodoWrite", list).await;
+    assert!(
+        out.success
+            && out.content.contains("Currently Testing tools")
+            && out.content.contains("Downgraded to pending: first")
+            && out.content.contains("invalid status")
+            && out.content.contains("missing or empty")
+    );
+    let done = json!({"todos":[{"content":"first","status":"completed"},{"content":"second","status":"completed"},{"content":"next","status":"completed"}]});
+    let mut other = rig.request("TodoWrite", done.clone(), true);
+    other.context.session_id = "other-session".into();
+    let other = rig
+        .tools
+        .execute(other, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!other.content.contains("3 tasks"));
+    assert!(
+        rig.call("TodoWrite", done.clone())
+            .await
+            .content
+            .contains("3 tasks")
+    );
+    assert!(
+        !rig.call("TodoWrite", done)
+            .await
+            .content
+            .contains("3 tasks")
+    );
+    assert!(
+        rig.call(
+            "TodoWrite",
+            json!({"todos":[{"content":"first","status":"pending"}]})
+        )
+        .await
+        .content
+        .contains("Next task: first")
+    );
+    assert!(
+        !rig.call("TodoWrite", json!({"todos":[false]}))
+            .await
+            .success
+    );
+    assert!(
+        !rig.call(
+            "TodoWrite",
+            json!({"todos":[{"content":"x".repeat(1025),"status":"pending"}]})
+        )
+        .await
+        .success
+    );
+}
+
+struct Media {
+    path: PathBuf,
+    writes: AtomicUsize,
+    error: bool,
+}
+
+#[async_trait]
+impl MediaReader for Media {
+    async fn read(&self, _: &str, _: &CancellationToken) -> Result<Option<Bytes>> {
+        unreachable!()
+    }
+    async fn path(&self, _: &str, _: &CancellationToken) -> Result<Option<PathBuf>> {
+        unreachable!()
+    }
+}
+
+#[async_trait]
+impl SessionFiles for Media {
+    async fn media_exists(&self, _: &str, _: &CancellationToken) -> Result<bool> {
+        unreachable!()
+    }
+    async fn write_media(&self, id: &str, data: Bytes, cancel: &CancellationToken) -> Result<()> {
+        check_cancel(cancel)?;
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        if self.error {
+            return Err(failure(ErrorKind::Unavailable, "media store failed"));
+        }
+        tokio::fs::write(self.path.join(id), data).await.unwrap();
+        Ok(())
+    }
+    async fn write_file(&self, _: &str, _: Bytes, _: &CancellationToken) -> Result<FileRef> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn read_image_proves_vision_gates_valid_formats_and_media_commit() {
+    let rig = Rig::new(
+        json!({"images":{"max_edge":9,"max_bytes":128}}),
+        Ports::default(),
+    );
+    let store = Arc::new(Media {
+        path: rig.spills.path.clone(),
+        writes: AtomicUsize::new(0),
+        error: false,
+    });
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x03";
+    let gif = b"GIF89a\x02\0\x03\0";
+    let jpeg = b"\xff\xd8\xff\xe0\x00\x02\xff\xc0\x00\x07\x08\x00\x03\x00\x02";
+    let extended = b"RIFF\0\0\0\0WEBPVP8X\0\0\0\0\0\0\0\0\x01\0\0\x02\0\0";
+    let lossy = b"RIFF\0\0\0\0WEBPVP8 \0\0\0\0\0\0\0\x9d\x01\x2a\x02\0\x03\0";
+    let lossless = b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0\x2f\x01\x80\0\0";
+    let input: [(&str, &[u8]); 6] = [
+        ("png", png),
+        ("gif", gif),
+        ("jpeg", jpeg),
+        ("webp", extended),
+        ("webp", lossy),
+        ("webp", lossless),
+    ];
+    let request = |file: &str, store: Arc<Media>| {
+        let mut request = rig.request("ReadImage", json!({"path":file}), true);
+        request.model.vision = true;
+        request.files = Some(store);
+        request
+    };
+    let disabled = rig
+        .call("ReadImage", json!({"path":"does-not-exist"}))
+        .await;
+    assert!(!disabled.success && disabled.content.contains("No file was read"));
+    for (i, (mime, bytes)) in input.iter().enumerate() {
+        let name = format!("picture-{i}.wrong-extension");
+        std::fs::write(rig.file(&name), bytes).unwrap();
+        let out = rig
+            .tools
+            .execute(request(&name, store.clone()), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(out.success, "{}", out.content);
+        let media = &out.media[0];
+        assert_eq!(media.mime, format!("image/{mime}"));
+        assert_eq!((media.width, media.height), (2, 3));
+        assert_eq!(std::fs::read(store.path.join(&media.id)).unwrap(), *bytes);
+        assert!(out.content.contains(&media.id[..8]));
+    }
+    let errors: [(&[u8], &str); 6] = [
+        (b"", "empty file"),
+        (b"not an image", "not a supported image"),
+        (b"\x89PNG\r\n\x1a\n\0\0\0\0CgBI", "Apple CgBI"),
+        (b"GIF89a\x02", "header is truncated"),
+        (b"GIF89a\x10\0\x03\0", "long-edge limit"),
+        (&[b'x'; 129], "per-image limit"),
+    ];
+    for (data, message) in errors {
+        std::fs::write(rig.file("invalid"), data).unwrap();
+        let out = rig
+            .tools
+            .execute(request("invalid", store.clone()), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            !out.success && out.content.contains(message),
+            "{}",
+            out.content
+        );
+    }
+    assert_eq!(store.writes.load(Ordering::SeqCst), 6);
+    let mut no_store = request("picture-0.wrong-extension", store.clone());
+    no_store.files = None;
+    assert!(
+        !rig.tools
+            .execute(no_store, CancellationToken::new())
+            .await
+            .unwrap()
+            .success
+    );
+    let bad = Arc::new(Media {
+        path: store.path.clone(),
+        writes: AtomicUsize::new(0),
+        error: true,
+    });
+    expect_error(
+        rig.tools
+            .execute(
+                request("picture-0.wrong-extension", bad),
+                CancellationToken::new(),
+            )
+            .await,
+        ErrorKind::Unavailable,
+    );
+}
