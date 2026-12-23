@@ -16,7 +16,7 @@ use crate::boundary::{
     event::{Audience, Event, EventSink},
 };
 
-use super::{DreamService, DreamSnapshot, Execution, generation::Batch};
+use super::{DreamService, DreamSnapshot, Execution, QueueBlock, generation::Batch};
 use crate::services::memory::DreamOrigin;
 
 const MIN_CALLS: u64 = 6;
@@ -27,7 +27,9 @@ struct State {
     attempted: u64,
     reviewed: u64,
     eligible_turn: bool,
-    idle: bool,
+    idle_since: Option<Instant>,
+    transitioning: bool,
+    writing: bool,
     compacting: bool,
     interrupts: usize,
     closed: bool,
@@ -99,7 +101,8 @@ impl DreamSession {
     /// A successful turn has completed and the live owner has no pending input.
     pub fn enter_idle(&self) {
         self.inner.with_state(|state| {
-            state.idle = state.eligible_turn && state.interrupts == 0 && !state.closed;
+            state.idle_since =
+                (state.eligible_turn && state.interrupts == 0 && !state.closed).then(Instant::now);
         });
         self.arm();
     }
@@ -112,7 +115,12 @@ impl DreamSession {
     }
 
     pub fn resume_idle_after_compaction(&self) {
-        self.inner.with_state(|state| state.compacting = false);
+        self.inner.with_state(|state| {
+            state.compacting = false;
+            if state.idle_since.is_some() {
+                state.idle_since = Some(Instant::now());
+            }
+        });
         self.arm();
     }
 
@@ -126,12 +134,38 @@ impl DreamSession {
 
     /// Invalidates the work and clears watermarks after a successful rewind or chain reset.
     pub fn reset(&self) {
+        self.inner.with_state(State::reset);
+    }
+
+    /// Atomically rejects release of an active generation or fences a pending one.
+    pub fn try_release(&self) -> Result<DreamTransition<'_>> {
+        self.transition(Transition::Release)
+    }
+
+    /// Blocks new Dream writes until the owner's rewind succeeds or rolls back.
+    pub fn begin_rewind(&self) -> Result<DreamTransition<'_>> {
+        self.transition(Transition::Rewind)
+    }
+
+    fn transition(&self, kind: Transition) -> Result<DreamTransition<'_>> {
         self.inner.with_state(|state| {
-            state.invalidate();
-            state.calls = 0;
-            state.attempted = 0;
-            state.reviewed = 0;
-        });
+            if state.closed
+                || state.transitioning
+                || (kind == Transition::Release && state.active.is_some())
+            {
+                return Err(GatewayError::new(
+                    ErrorKind::Conflict,
+                    "Dream session cannot begin this transition",
+                ));
+            }
+            state.transitioning = true;
+            state.cancel_pending();
+            Ok(DreamTransition {
+                session: self,
+                kind,
+                settled: false,
+            })
+        })
     }
 
     /// Idle timers and queued work never pin the agent.
@@ -177,7 +211,9 @@ impl DreamSession {
             let job = Job {
                 inner: self.inner.clone(),
                 id: state.next,
-                deadline: Instant::now().checked_add(self.idle),
+                deadline: state
+                    .idle_since
+                    .and_then(|start| start.checked_add(self.idle)),
                 cancel,
                 _admission: slot,
             };
@@ -210,9 +246,69 @@ impl Drop for DreamInterrupt {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transition {
+    Release,
+    Rewind,
+}
+
+/// Owns the Dream side of a session mutation until its actual outcome is known.
+pub struct DreamTransition<'a> {
+    session: &'a DreamSession,
+    kind: Transition,
+    settled: bool,
+}
+
+impl DreamTransition<'_> {
+    /// Rewind waits here before its first durable history mutation.
+    pub async fn drain_writes(&self) {
+        let inner = &self.session.inner;
+        loop {
+            let wake = inner.settled.notified();
+            if !inner.with_state(|state| state.writing) {
+                return;
+            }
+            wake.await;
+        }
+    }
+
+    /// Commits release, or invalidates the previous context and clears all rewind watermarks.
+    pub fn commit(mut self) {
+        self.session.inner.with_state(|state| match self.kind {
+            Transition::Release => {
+                state.closed = true;
+                state.invalidate();
+            }
+            Transition::Rewind => state.reset(),
+        });
+        self.settled = true;
+    }
+
+    /// Retires this Dream session if the owner cannot establish the rewind's durable outcome.
+    pub fn fence(mut self) {
+        self.session.stop();
+        self.settled = true;
+    }
+}
+
+impl Drop for DreamTransition<'_> {
+    fn drop(&mut self) {
+        self.session
+            .inner
+            .with_state(|state| state.transitioning = false);
+        self.session.inner.settled.notify_waiters();
+        if !self.settled {
+            self.session.arm();
+        }
+    }
+}
+
 impl State {
     fn eligible(&self) -> bool {
-        self.idle && !self.compacting && self.calls - self.attempted >= MIN_CALLS
+        self.idle_since.is_some()
+            && !self.compacting
+            && !self.transitioning
+            && self.calls - self.attempted >= MIN_CALLS
     }
 
     fn cancel_pending(&mut self) {
@@ -222,8 +318,15 @@ impl State {
     }
 
     fn leave_idle(&mut self) {
-        self.idle = false;
+        self.idle_since = None;
         self.cancel_pending();
+    }
+
+    fn reset(&mut self) {
+        self.invalidate();
+        self.calls = 0;
+        self.attempted = 0;
+        self.reviewed = 0;
     }
 
     fn invalidate(&mut self) {
@@ -290,20 +393,25 @@ impl Job {
                 }
             } => (),
         }
-        let mut draining = execution.draining.subscribe();
-        let mut paused = false;
+        let mut blocked = execution.blocked.subscribe();
+        let mut paused = None;
         let slot = execution.slot.acquire();
         tokio::pin!(slot);
         let _slot = loop {
-            let now_paused = *draining.borrow_and_update();
-            if now_paused != paused && !self.cancel.is_cancelled() {
-                self.queue_notice(now_paused);
-                paused = now_paused;
+            let reason = *blocked.borrow_and_update();
+            if reason != paused && !self.cancel.is_cancelled() {
+                if let Some(previous) = paused {
+                    self.queue_notice(previous, false);
+                }
+                if let Some(current) = reason {
+                    self.queue_notice(current, true);
+                }
+                paused = reason;
             }
             tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => return,
-                changed = draining.changed() => { changed.expect("Dream drain signal open"); },
+                changed = blocked.changed() => { changed.expect("Dream queue signal open"); },
                 slot = &mut slot => break slot.expect("Dream slot open"),
             }
         };
@@ -339,13 +447,37 @@ impl Job {
         self.clear_active();
     }
 
-    fn queue_notice(&self, paused: bool) {
-        if paused {
-            self.inner
-                .background_notice("warning", "记忆整理队列已暂停，正在等待前一批旁路退出。");
-        } else {
-            self.inner
-                .background_notice("info", "前一批旁路已退出，记忆整理队列已恢复。");
+    fn queue_notice(&self, reason: QueueBlock, paused: bool) {
+        let message = match (reason, paused) {
+            (QueueBlock::Provider, true) => "记忆整理队列已暂停，正在等待前一批旁路退出。",
+            (QueueBlock::Provider, false) => "前一批旁路已退出，记忆整理队列已恢复。",
+            (QueueBlock::Memory, true) => "记忆整理队列已暂停，正在等待前一批保存结果。",
+            (QueueBlock::Memory, false) => "前一批保存已结算，记忆整理队列已恢复。",
+        };
+        self.inner
+            .background_notice(if paused { "warning" } else { "info" }, message);
+    }
+
+    pub(super) async fn reserve_write(&self) -> Option<WritePermit<'_>> {
+        loop {
+            let wake = self.inner.settled.notified();
+            let reserved = self.inner.with_state(|state| {
+                if self.cancel.is_cancelled() {
+                    return None;
+                }
+                if state.transitioning {
+                    return Some(false);
+                }
+                state.writing = true;
+                Some(true)
+            })?;
+            if reserved {
+                return Some(WritePermit(&self.inner));
+            }
+            tokio::select! {
+                () = self.cancel.cancelled() => return None,
+                () = wake => (),
+            }
         }
     }
 
@@ -426,5 +558,14 @@ impl Drop for Job {
             }
         });
         self.clear_active();
+    }
+}
+
+pub(super) struct WritePermit<'a>(&'a Session);
+
+impl Drop for WritePermit<'_> {
+    fn drop(&mut self) {
+        self.0.with_state(|state| state.writing = false);
+        self.0.settled.notify_waiters();
     }
 }

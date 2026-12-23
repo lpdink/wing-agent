@@ -5,7 +5,7 @@ mod metrics;
 mod schedule;
 
 pub use metrics::DreamMetrics;
-pub use schedule::{DreamInterrupt, DreamSession};
+pub use schedule::{DreamInterrupt, DreamSession, DreamTransition};
 
 use std::{
     sync::{Arc, Mutex},
@@ -28,11 +28,15 @@ use crate::boundary::{
     storage::SessionFiles,
 };
 
+use tokio_util::task::TaskTracker;
+
 use super::memory::DreamMemory;
 use schedule::Job;
 
 const CAPACITY: usize = 256;
 const GENERATION_TIMEOUT: Duration = Duration::from_secs(120);
+const WRITE_OBSERVE: Duration = Duration::from_secs(30);
+const CACHE_CAPACITY: usize = 8;
 
 /// Consistent, immutable request and origin read from the same live agent generation.
 pub struct DreamSnapshot {
@@ -59,9 +63,18 @@ struct Execution {
     provider: Arc<dyn ModelProvider>,
     ledger: Arc<dyn CacheLedger>,
     generation_timeout: Duration,
+    write_observe: Duration,
     slot: Semaphore,
-    draining: watch::Sender<bool>,
+    blocked: watch::Sender<Option<QueueBlock>>,
+    cache_slots: Arc<Semaphore>,
+    cache_jobs: TaskTracker,
     metrics: metrics::Counters,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum QueueBlock {
+    Provider,
+    Memory,
 }
 
 impl DreamService {
@@ -106,8 +119,11 @@ impl DreamService {
                 provider,
                 ledger,
                 generation_timeout: GENERATION_TIMEOUT,
+                write_observe: WRITE_OBSERVE,
                 slot: Semaphore::new(1),
-                draining: watch::Sender::new(false),
+                blocked: watch::Sender::new(None),
+                cache_slots: Arc::new(Semaphore::new(CACHE_CAPACITY)),
+                cache_jobs: TaskTracker::new(),
                 metrics: metrics::Counters::default(),
             }),
         }))
@@ -178,6 +194,8 @@ impl BackgroundService for DreamService {
                 failure.get_or_insert(error);
             }
         }
+        self.execution.cache_jobs.close();
+        self.execution.cache_jobs.wait().await;
         if let Some(error) = failure {
             tracing::error!(%error, "Dream job exited unexpectedly");
             return Err(GatewayError::new(

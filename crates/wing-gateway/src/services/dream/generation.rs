@@ -20,7 +20,7 @@ use crate::boundary::{
 use crate::services::memory::{DreamNote, DreamOrigin, NoteText};
 
 use super::{
-    DreamSnapshot, Execution,
+    DreamSnapshot, Execution, QueueBlock,
     metrics::{AsideOutcome, BatchOutcome, NoteOutcome},
     schedule::Job,
 };
@@ -72,38 +72,38 @@ impl Batch<'_> {
             () = sleep_until(self.deadline) => None,
             reply = &mut generation => Some(reply),
         };
-        let cancelled = self.job.cancel().is_cancelled();
-        if cancelled || Instant::now() >= self.deadline {
-            let outcome = if cancelled {
-                BatchOutcome::Cancelled
-            } else {
-                self.notice("warning", "记忆整理超时，未保存记录。");
-                tracing::warn!(
-                    session = self.job.session_id(),
-                    request = self.request,
-                    "Dream generation timed out"
-                );
-                BatchOutcome::Timeout
-            };
+        if let Some(outcome) = self.generation_stop() {
             transport.cancel();
-            self.failed_aside(AsideOutcome::Cancelled, "interrupted");
             self.finish(outcome);
             if result.is_none() {
-                self.execution.draining.send_replace(true);
+                self.execution
+                    .blocked
+                    .send_replace(Some(QueueBlock::Provider));
                 let _ = generation.await;
-                self.execution.draining.send_replace(false);
+                self.execution.blocked.send_replace(None);
             }
+            self.failed_aside(AsideOutcome::Cancelled, "interrupted");
             return;
         }
-        let reply = match result.expect("generation responded before the deadline") {
-            Ok(reply) => reply,
-            Err(error) => {
-                self.failed_aside(AsideOutcome::Error, &error.detail);
-                self.fail(&error);
-                self.finish(BatchOutcome::GenerationError);
-                return;
-            }
-        };
+        let (mut reply, observation) =
+            match result.expect("generation responded before the deadline") {
+                Ok(reply) => reply,
+                Err(error) => {
+                    self.failed_aside(AsideOutcome::Error, &error.detail);
+                    self.fail(&error);
+                    self.finish(BatchOutcome::GenerationError);
+                    return;
+                }
+            };
+        if let Some(observation) = observation {
+            self.observe_cache(&mut reply, observation).await;
+        }
+        if let Some(outcome) = self.generation_stop() {
+            self.aside("aside_done", reply.fields);
+            self.finish_aside(AsideOutcome::Success);
+            self.finish(outcome);
+            return;
+        }
         let parsed = tokio::task::spawn_blocking(move || {
             let notes = reply.notes();
             (reply, notes)
@@ -156,7 +156,7 @@ impl Batch<'_> {
         snapshot: DreamSnapshot,
         count: u64,
         cancel: &CancellationToken,
-    ) -> Result<Reply> {
+    ) -> Result<(Reply, Option<CacheObservation>)> {
         let model = snapshot.request.model;
         let model_name = model.model_name.clone();
         let provider = model.provider_name.clone();
@@ -191,10 +191,7 @@ impl Batch<'_> {
         // EOF includes the Provider owner's settlement. Keep consuming even after a terminal frame.
         while let Some(frame) = call.frames.next().await {
             match frame {
-                Ok(ModelFrame::AttemptStarted(_)) => {
-                    saw_tool = false;
-                    completed = None;
-                }
+                Ok(ModelFrame::AttemptStarted(_)) => completed = None,
                 Ok(ModelFrame::Text(text)) => self.delta(cancel, "text", text),
                 Ok(ModelFrame::Reasoning(text)) => self.delta(cancel, "reasoning", text),
                 Ok(ModelFrame::ToolDelta(_)) => saw_tool = true,
@@ -204,7 +201,8 @@ impl Batch<'_> {
                     tool_attempted,
                     cache_parts,
                 }) => {
-                    completed = Some((blocks, usage, tool_attempted, cache_parts));
+                    saw_tool |= tool_attempted;
+                    completed = Some((blocks, usage, cache_parts));
                 }
                 Ok(ModelFrame::Usage(_)) => (),
                 Err(error) => {
@@ -218,59 +216,99 @@ impl Batch<'_> {
         if let Some(error) = failure {
             return Err(safe_provider_error(error));
         }
-        let (blocks, usage, tool_attempted, cache_parts) = completed.ok_or_else(|| {
+        let (blocks, usage, cache_parts) = completed.ok_or_else(|| {
             GatewayError::new(
                 ErrorKind::Internal,
                 "provider did not emit authoritative content_blocks",
             )
         })?;
         let duration = started.elapsed().as_millis() as u64;
-        let mut reply = tokio::task::spawn_blocking(move || {
-            Reply::from_blocks(
-                blocks,
-                usage,
-                saw_tool || tool_attempted,
-                duration,
-                model_name,
-            )
+        let reply = tokio::task::spawn_blocking(move || {
+            Reply::from_blocks(blocks, usage, saw_tool, duration, model_name)
         })
         .await
         .map_err(|_| {
             GatewayError::new(ErrorKind::Internal, "Dream response processing failed")
         })??;
-        if snapshot.cache_probe && !cancel.is_cancelled() {
-            let observation = CacheObservation {
-                session_id: self.job.session_id().into(),
-                parts: cache_parts,
-                purpose: "aside:dream".into(),
-                model: reply.fields["model"]
-                    .as_str()
-                    .expect("model is text")
-                    .into(),
-                provider,
-                prompt_tokens: reply.usage.prompt_tokens,
-                cached_tokens: reply.usage.cached_tokens,
-                advance_head: false,
-            };
-            match self.execution.ledger.record(observation, cancel).await {
-                Ok(Some(mut cache)) => {
-                    if let Some(expected) = cache.remove("expected").filter(|v| !v.is_null()) {
-                        reply
-                            .fields
-                            .insert("cache_expected_tokens".into(), expected);
-                    }
-                    if let Some(verdict) = cache.remove("verdict") {
-                        reply.fields.insert("cache_verdict".into(), verdict);
-                    }
-                }
-                Ok(None) => (),
+        let observation = snapshot.cache_probe.then(|| CacheObservation {
+            session_id: self.job.session_id().into(),
+            parts: cache_parts,
+            purpose: "aside:dream".into(),
+            model: reply.fields["model"]
+                .as_str()
+                .expect("model is text")
+                .into(),
+            provider,
+            prompt_tokens: reply.usage.prompt_tokens,
+            cached_tokens: reply.usage.cached_tokens,
+            advance_head: false,
+        });
+        Ok((reply, observation))
+    }
+
+    async fn observe_cache(&self, reply: &mut Reply, observation: CacheObservation) {
+        if observation.parts.is_empty() || self.job.cancel().is_cancelled() {
+            return;
+        }
+        let Ok(slot) = self.execution.cache_slots.clone().try_acquire_owned() else {
+            tracing::warn!(
+                session = self.job.session_id(),
+                request = self.request,
+                "Dream cache observation capacity reached"
+            );
+            return;
+        };
+        let ledger = self.execution.ledger.clone();
+        let cancel = self.job.cancel().child_token();
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        let request = self.request.clone();
+        let mut task = self.execution.cache_jobs.spawn(async move {
+            let _slot = slot;
+            let session = observation.session_id.clone();
+            match ledger.record(observation, &cancel).await {
+                Ok(cache) => cache,
                 Err(error) => {
-                    tracing::warn!(session = self.job.session_id(), request = self.request,
-                    kind = ?error.kind, "Dream cache observation failed")
+                    tracing::warn!(session, request, kind = ?error.kind, "Dream cache observation failed");
+                    None
                 }
             }
+        });
+        let result = tokio::select! {
+            biased;
+            () = self.job.cancel().cancelled() => return,
+            () = sleep_until(self.deadline) => return,
+            result = &mut task => result,
+        };
+        match result {
+            Ok(Some(mut cache)) => {
+                if let Some(expected) = cache.remove("expected").filter(|value| !value.is_null()) {
+                    reply
+                        .fields
+                        .insert("cache_expected_tokens".into(), expected);
+                }
+                if let Some(verdict) = cache.remove("verdict") {
+                    reply.fields.insert("cache_verdict".into(), verdict);
+                }
+            }
+            Ok(None) => (),
+            Err(error) => tracing::error!(%error, "Dream cache observation task failed"),
         }
-        Ok(reply)
+    }
+
+    fn generation_stop(&self) -> Option<BatchOutcome> {
+        if self.job.cancel().is_cancelled() {
+            return Some(BatchOutcome::Cancelled);
+        }
+        if Instant::now() >= self.deadline {
+            self.notice("warning", "记忆整理超时，未保存记录。");
+            tracing::warn!(
+                session = self.job.session_id(),
+                request = self.request,
+                "Dream generation timed out"
+            );
+            return Some(BatchOutcome::Timeout);
+        }
+        None
     }
 
     async fn save(
@@ -283,15 +321,10 @@ impl Batch<'_> {
         let total = notes.len() as u64;
         let cancel = self.job.cancel();
         for (index, note) in notes.into_iter().enumerate() {
-            if cancel.is_cancelled() {
+            let Some(_write) = self.job.reserve_write().await else {
                 break;
-            }
-            let outcome = match self
-                .execution
-                .memory
-                .create(origin.clone(), note, cancel)
-                .await
-            {
+            };
+            let outcome = match self.write(origin.clone(), note, cancel).await {
                 Ok(()) => NoteOutcome::Inserted,
                 Err(error) if error.kind == ErrorKind::Cancelled && cancel.is_cancelled() => break,
                 Err(error) => {
@@ -344,6 +377,28 @@ impl Batch<'_> {
             BatchOutcome::Saved
         } else {
             BatchOutcome::Cancelled
+        }
+    }
+
+    async fn write(
+        &self,
+        origin: Arc<DreamOrigin>,
+        note: DreamNote,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let write = self.execution.memory.create(origin, note, cancel);
+        tokio::pin!(write);
+        tokio::select! {
+            biased;
+            result = &mut write => result,
+            () = tokio::time::sleep(self.execution.write_observe) => {
+                self.notice("warning", "记忆整理保存等待超时，提交结果尚未确认。");
+                tracing::warn!(session = self.job.session_id(), request = self.request, "Dream write settlement delayed");
+                self.execution.blocked.send_replace(Some(QueueBlock::Memory));
+                let result = write.await;
+                self.execution.blocked.send_replace(None);
+                result
+            }
         }
     }
 

@@ -22,7 +22,8 @@ use crate::{
         },
         event::{Audience, Event},
         model::{
-            ContentBlock, ModelContent, ModelMessage, RequestSnapshot, ToolCall, ToolDefinition,
+            CachePart, ContentBlock, ModelContent, ModelMessage, RequestSnapshot, ToolCall,
+            ToolDefinition,
         },
         provider::{
             CacheObservation, ModelCall, ModelFrame, ModelProgress, ModelRequest, StreamSnapshot,
@@ -86,6 +87,14 @@ impl ConfigSnapshot for Config {
 }
 
 fn config(idle: Value, address: String) -> Arc<Source> {
+    config_options(
+        idle,
+        address,
+        json!({"max_retries":0, "timeout_first_chunk":2}),
+    )
+}
+
+fn config_options(idle: Value, address: String, options: Value) -> Arc<Source> {
     Arc::new(Source(Arc::new(Config {
         effective: doc(json!({"memory":{"dream_idle_seconds":idle}})),
         provider: Arc::new(ProviderConfig {
@@ -93,7 +102,7 @@ fn config(idle: Value, address: String) -> Arc<Source> {
             protocol: ProviderProtocol::OpenAi,
             base_url: address,
             api_key: "synthetic-dream-test-key".into(),
-            options: doc(json!({"max_retries":0, "timeout_first_chunk":2})),
+            options: doc(options),
         }),
     })))
 }
@@ -416,23 +425,40 @@ async fn script_worker(
     Worker,
     mpsc::UnboundedReceiver<PendingCall>,
 ) {
+    script_worker_with(
+        env,
+        database,
+        provider::cache_ledger(env.store.db.clone()),
+        deadline,
+        WRITE_OBSERVE,
+    )
+    .await
+}
+
+async fn script_worker_with(
+    env: &Env,
+    database: Arc<dyn Database>,
+    ledger: Arc<dyn CacheLedger>,
+    deadline: Duration,
+    write_observe: Duration,
+) -> (
+    Managed<dyn MemoryAccess>,
+    Worker,
+    mpsc::UnboundedReceiver<PendingCall>,
+) {
     let (memory, dream) = env.memory(database).await;
     let (send, calls) = mpsc::unbounded_channel();
-    let mut service = DreamService::new(
-        env.config.as_ref(),
-        dream,
-        Arc::new(Script(send)),
-        provider::cache_ledger(env.store.db.clone()),
-    )
-    .unwrap();
-    Arc::get_mut(&mut Arc::get_mut(&mut service).unwrap().execution)
-        .unwrap()
-        .generation_timeout = deadline;
+    let mut service =
+        DreamService::new(env.config.as_ref(), dream, Arc::new(Script(send)), ledger).unwrap();
+    let execution = Arc::get_mut(&mut Arc::get_mut(&mut service).unwrap().execution).unwrap();
+    execution.generation_timeout = deadline;
+    execution.write_observe = write_observe;
     (memory, Worker::start(service).await, calls)
 }
 
 async fn start_endpoints(
     response: String,
+    first_body: Option<String>,
 ) -> (
     String,
     mpsc::UnboundedReceiver<Value>,
@@ -443,6 +469,7 @@ async fn start_endpoints(
     struct Replies {
         requests: mpsc::UnboundedSender<Value>,
         response: String,
+        first: Arc<Mutex<Option<String>>>,
     }
     async fn chat(
         State(state): State<Replies>,
@@ -450,6 +477,9 @@ async fn start_endpoints(
     ) -> ([(header::HeaderName, &'static str); 1], String) {
         let is_dream = request["messages"].as_array().unwrap().len() == 4;
         state.requests.send(request).unwrap();
+        if let Some(body) = state.first.lock().unwrap().take() {
+            return ([(header::CONTENT_TYPE, "text/event-stream")], body);
+        }
         let content = if is_dream { &state.response } else { "main 6" };
         let events = [
             json!({"id":"test-id","model":MODEL,"choices":[{"index":0,"delta":{"reasoning_content":"one thought"}}]}),
@@ -467,7 +497,11 @@ async fn start_endpoints(
     let (requests, received) = mpsc::unbounded_channel();
     let router = Router::new()
         .route("/v1/chat/completions", post(chat))
-        .with_state(Replies { requests, response });
+        .with_state(Replies {
+            requests,
+            response,
+            first: Arc::new(Mutex::new(first_body)),
+        });
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -506,7 +540,7 @@ async fn head(db: &dyn Database) -> String {
 async fn real_provider_cache_and_sqlite_match_frozen_python_wire() {
     let base = fixture();
     let response = base["response"].as_str().unwrap();
-    let (url, mut requests, http_stop, server) = start_endpoints(response.into()).await;
+    let (url, mut requests, http_stop, server) = start_endpoints(response.into(), None).await;
     let env = Env::new(config(json!(IDLE.as_secs_f64()), url)).await;
     let provider = provider::new(env.config.clone()).unwrap();
     let ledger = provider::cache_ledger(env.store.db.clone());
@@ -997,11 +1031,7 @@ async fn cancelled_transport_pauses_other_sessions_until_real_exit_and_discards_
     turn(&second, 6);
     let interrupt = first.interrupting();
     timeout(WAIT, late.cancel.cancelled()).await.unwrap();
-    let failed = original_log.kind("aside_failed").await;
-    assert_eq!(
-        wire(&failed, &fixture()["events"][5]),
-        fixture()["events"][5]
-    );
+    assert_eq!(original_log.count("aside_failed"), 0);
     assert!(first.has_active());
     assert!(!second.has_active());
     other_log
@@ -1015,6 +1045,11 @@ async fn cancelled_transport_pauses_other_sessions_until_real_exit_and_discards_
     other_log
         .notice("前一批旁路已退出，记忆整理队列已恢复。")
         .await;
+    let failed = original_log.kind("aside_failed").await;
+    assert_eq!(
+        wire(&failed, &fixture()["events"][5]),
+        fixture()["events"][5]
+    );
     let next = next_call(&mut calls).await;
     assert_eq!(next.request.session_id.as_deref(), Some("other"));
     next.reply.send(frames("[]", "stop")).ok().unwrap();
@@ -1054,9 +1089,11 @@ async fn deadline_warns_then_shutdown_joins_a_provider_that_settles_late() {
     turn(&file, 6);
     let late = next_call(&mut calls).await;
     let warning = log.notice("记忆整理超时，未保存记录。").await;
-    let failed = log.kind("aside_failed").await;
-    assert_eq!(warning.request_id, failed.request_id);
-    assert_eq!(failed.fields["message"], "interrupted");
+    assert_eq!(log.count("aside_failed"), 0);
+    assert_eq!(
+        worker.service.metrics().aside_finished()[2],
+        ("cancelled", 0)
+    );
     wait_for_metric(
         &worker.service,
         "wing_dream_finished_total{outcome=\"timeout\"} 1",
@@ -1069,6 +1106,13 @@ async fn deadline_warns_then_shutdown_joins_a_provider_that_settles_late() {
         .send(frames(fixture()["response"].as_str().unwrap(), "stop"))
         .ok()
         .unwrap();
+    let failed = log.kind("aside_failed").await;
+    assert_eq!(warning.request_id, failed.request_id);
+    assert_eq!(failed.fields["message"], "interrupted");
+    assert_eq!(
+        worker.service.metrics().aside_finished()[2],
+        ("cancelled", 1)
+    );
     worker.finish().await;
     assert!(!file.has_active());
     assert_eq!(log.count("aside_done"), 0);
@@ -1140,7 +1184,14 @@ async fn slow_commits_settle_after_interrupt_without_stalling_another_session() 
         real: env.store.memory_db.clone(),
         actions: actions.clone(),
     });
-    let (memory, worker, mut calls) = script_worker(&env, storage, WAIT).await;
+    let (memory, worker, mut calls) = script_worker_with(
+        &env,
+        storage,
+        provider::cache_ledger(env.store.db.clone()),
+        WAIT,
+        IDLE * 3,
+    )
+    .await;
     let cancel = CancellationToken::new();
     memory.port.query(Document::new(), &cancel).await.unwrap();
     let (arrived, committed) = oneshot::channel();
@@ -1161,6 +1212,10 @@ async fn slow_commits_settle_after_interrupt_without_stalling_another_session() 
         .ok()
         .unwrap();
     timeout(WAIT, committed).await.unwrap().unwrap();
+    let other_log = Arc::new(EventLog::default());
+    let waiting = worker.session("queued", &files, &other_log);
+    turn(&waiting, 6);
+    let rewind = dreamer.begin_rewind().unwrap();
     let interrupt = dreamer.interrupting();
     assert!(dreamer.has_active());
     let t0 = Instant::now();
@@ -1185,9 +1240,26 @@ async fn slow_commits_settle_after_interrupt_without_stalling_another_session() 
         t0.elapsed()
     );
     assert!(dreamer.has_active());
-    assert_eq!(log.count("notice"), 0);
+    log.notice("记忆整理保存等待超时，提交结果尚未确认。").await;
+    other_log
+        .notice("记忆整理队列已暂停，正在等待前一批保存结果。")
+        .await;
+    assert!(metrics(&worker.service).contains("wing_dream_notes_total{outcome=\"inserted\"} 0"));
+    assert!(timeout(IDLE, rewind.drain_writes()).await.is_err());
+    no_call(&mut calls, IDLE).await;
     finish.send(()).unwrap();
+    rewind.drain_writes().await;
+    rewind.commit();
     dreamer.close().await;
+    other_log
+        .notice("前一批保存已结算，记忆整理队列已恢复。")
+        .await;
+    next_call(&mut calls)
+        .await
+        .reply
+        .send(frames("[]", "stop"))
+        .ok()
+        .unwrap();
     wait_for_metric(
         &worker.service,
         "wing_dream_finished_total{outcome=\"cancelled\"} 1",
@@ -1470,6 +1542,234 @@ async fn queue_freezes_origin_and_model_at_admission_and_worker_surfaces_a_panic
     assert_eq!(error.kind, ErrorKind::Internal);
     broken.close().await;
     assert!(!broken.has_active());
+    memory.shutdown.shutdown().await.unwrap();
+    env.store.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn real_sse_retry_keeps_tool_attempt_even_when_final_answer_is_plain_text() {
+    let attempted = json!({"id":"first","model":MODEL,"choices":[{"index":0,"delta":{"tool_calls":[
+        {"index":0,"id":"call-1","type":"function","function":{"name":"Read","arguments":"{"}}
+    ]}}]});
+    let retry = json!({"error":{"type":"overloaded_error"}});
+    let first = format!("data: {attempted}\n\ndata: {retry}\n\n");
+    let (url, mut requests, http_stop, server) =
+        start_endpoints(fixture()["response"].as_str().unwrap().into(), Some(first)).await;
+    let env = Env::new(config_options(
+        json!(IDLE.as_secs_f64()),
+        url,
+        json!({
+            "max_retries": 1, "max_retry_delay": 0, "timeout_first_chunk": 2,
+        }),
+    ))
+    .await;
+    let provider = provider::new(env.config.clone()).unwrap();
+    let (memory, dream) = env.memory(env.store.memory_db.clone()).await;
+    let ledger = provider::cache_ledger(env.store.db.clone());
+    let worker = Worker::start(
+        DreamService::new(env.config.as_ref(), dream, provider.port.clone(), ledger).unwrap(),
+    )
+    .await;
+    let (files, _) = env.file(SID).await;
+    let events = Arc::new(EventLog::default());
+    let session = worker.session(SID, &files, &events);
+    turn(&session, 6);
+    let first = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    let second = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    assert_eq!(first, second);
+    assert_eq!(
+        events.kind("aside_done").await.fields["tools_ignored"],
+        json!([])
+    );
+    events.notice("记忆整理失败，未保存记录。").await;
+    wait_for_metric(
+        &worker.service,
+        "wing_dream_finished_total{outcome=\"invalid\"} 1",
+    )
+    .await;
+    assert_eq!(events.count("aside_done"), 1);
+    assert_eq!(events.count("aside_failed"), 0);
+    assert_eq!(
+        memory
+            .port
+            .query(Document::new(), &CancellationToken::new())
+            .await
+            .unwrap()["items"],
+        json!([])
+    );
+    worker.finish().await;
+    provider.shutdown.shutdown().await.unwrap();
+    memory.shutdown.shutdown().await.unwrap();
+    env.store.shutdown.shutdown().await.unwrap();
+    http_stop.cancel();
+    timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_and_deadline_keep_answers_acquired_before_slow_cache_ack() {
+    for interrupt in [true, false] {
+        let env = Env::new(config(json!(IDLE.as_secs_f64()), String::new())).await;
+        let actions = Arc::new(Actions::default());
+        let ledger_db = Arc::new(ControlledDb {
+            real: env.store.db.clone(),
+            actions: actions.clone(),
+        });
+        let (arrived, committed) = oneshot::channel();
+        let (finish, release) = std::sync::mpsc::channel();
+        actions
+            .0
+            .lock()
+            .unwrap()
+            .push_back(DbAction::Hold { arrived, release });
+        let ledger = provider::cache_ledger(ledger_db);
+        let deadline = if interrupt { WAIT } else { IDLE * 6 };
+        let (memory, mut worker, mut calls) = script_worker_with(
+            &env,
+            env.store.memory_db.clone(),
+            ledger,
+            deadline,
+            WRITE_OBSERVE,
+        )
+        .await;
+        let (files, _) = env.file(SID).await;
+        let sessions = Arc::new(EventLog::default());
+        let first = worker.session(SID, &files, &sessions);
+        let second_log = Arc::new(EventLog::default());
+        let second = worker.session("queued", &files, &second_log);
+        turn(&first, 6);
+        let mut reply = frames(fixture()["response"].as_str().unwrap(), "stop");
+        let Ok(ModelFrame::Completed { cache_parts, .. }) = &mut reply[1] else {
+            unreachable!()
+        };
+        cache_parts.push(CachePart {
+            label: "system:wire".into(),
+            sha: "anchor".into(),
+            chars: 5,
+            source: None,
+        });
+        next_call(&mut calls).await.reply.send(reply).ok().unwrap();
+        timeout(WAIT, committed).await.unwrap().unwrap();
+        turn(&second, 6);
+        let guard = interrupt.then(|| first.interrupting());
+        let answer = sessions.kind("aside_done").await;
+        assert!(!answer.fields.contains_key("cache_expected_tokens"));
+        assert_eq!(answer.fields["cache_verdict"], "");
+        assert_eq!(sessions.count("aside_failed"), 0);
+        let outcome = if interrupt { "cancelled" } else { "timeout" };
+        wait_for_metric(
+            &worker.service,
+            &format!("wing_dream_finished_total{{outcome=\"{outcome}\"}} 1"),
+        )
+        .await;
+        let next = next_call(&mut calls).await;
+        assert_eq!(next.request.session_id.as_deref(), Some("queued"));
+        assert_eq!(second_log.count("notice"), 0);
+        next.reply.send(frames("[]", "stop")).ok().unwrap();
+        second_log.kind("aside_done").await;
+        assert_eq!(worker.service.metrics().aside_finished()[0], ("success", 2));
+        assert_eq!(
+            memory
+                .port
+                .query(Document::new(), &CancellationToken::new())
+                .await
+                .unwrap()["items"],
+            json!([])
+        );
+        drop(guard);
+        worker.stop.cancel();
+        assert!(timeout(IDLE, &mut worker.worker).await.is_err());
+        finish.send(()).unwrap();
+        worker.finish().await;
+        memory.shutdown.shutdown().await.unwrap();
+        env.store.shutdown.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn release_reservation_and_rewind_settle_against_dream_admission() {
+    let env = Env::new(config(json!(IDLE.as_secs_f64()), String::new())).await;
+    let (memory, worker, mut calls) = script_worker(&env, env.store.memory_db.clone(), WAIT).await;
+    let (files, _) = env.file(SID).await;
+    let events = Arc::new(EventLog::default());
+    let session = worker.session(SID, &files, &events);
+    let cancelled = CancellationToken::new();
+    turn(&session, 6);
+    let release = session.try_release().ok().unwrap();
+    no_call(&mut calls, IDLE * 2).await;
+    assert!(session.begin_rewind().is_err());
+    drop(release);
+    let active = next_call(&mut calls).await;
+    assert!(session.try_release().is_err());
+    let rewind = session.begin_rewind().ok().unwrap();
+    rewind.drain_writes().await;
+    active
+        .reply
+        .send(frames(fixture()["response"].as_str().unwrap(), "stop"))
+        .ok()
+        .unwrap();
+    let ended = events.kind("aside_done").await;
+    assert_eq!(
+        memory
+            .port
+            .query(Document::new(), &cancelled)
+            .await
+            .unwrap()["items"],
+        json!([])
+    );
+    rewind.commit();
+    wait_for_metric(
+        &worker.service,
+        "wing_dream_finished_total{outcome=\"cancelled\"} 1",
+    )
+    .await;
+    assert_eq!(
+        memory
+            .port
+            .query(Document::new(), &cancelled)
+            .await
+            .unwrap()["items"],
+        json!([])
+    );
+    turn(&session, 5);
+    no_call(&mut calls, IDLE * 2).await;
+    turn(&session, 1);
+    let active = next_call(&mut calls).await;
+    let rewind = session.begin_rewind().ok().unwrap();
+    rewind.drain_writes().await;
+    active
+        .reply
+        .send(frames(fixture()["response"].as_str().unwrap(), "stop"))
+        .ok()
+        .unwrap();
+    events
+        .find(|event| event.kind == "aside_done" && event.request_id != ended.request_id)
+        .await;
+    assert_eq!(
+        memory
+            .port
+            .query(Document::new(), &cancelled)
+            .await
+            .unwrap()["items"],
+        json!([])
+    );
+    drop(rewind);
+    events.notice("记忆整理已保存 2 条。").await;
+    wait_for_metric(
+        &worker.service,
+        "wing_dream_finished_total{outcome=\"saved\"} 1",
+    )
+    .await;
+    let released = worker.session("released", &files, &events);
+    turn(&released, 6);
+    released.try_release().ok().unwrap().commit();
+    turn(&released, 6);
+    no_call(&mut calls, IDLE * 2).await;
+    let uncertain = worker.session("uncertain", &files, &events);
+    turn(&uncertain, 6);
+    uncertain.begin_rewind().ok().unwrap().fence();
+    assert!(uncertain.begin_rewind().is_err());
+    no_call(&mut calls, IDLE * 2).await;
+    worker.finish().await;
     memory.shutdown.shutdown().await.unwrap();
     env.store.shutdown.shutdown().await.unwrap();
 }
