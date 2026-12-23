@@ -44,8 +44,7 @@ pub(super) struct SignalDelivery {
     content: Arc<str>,
 }
 
-enum ClaimResult<'a> {
-    Ready(Claim<'a>),
+enum ClaimUnavailable {
     Frozen,
     Skipped,
 }
@@ -329,7 +328,7 @@ impl WakeService {
                         return (true, Vec::new());
                     }
                     match self.claim(id, Some((scope, number, held)), stop).await {
-                        ClaimResult::Ready(claim) => {
+                        Ok(claim) => {
                             let message = claim
                                 .trigger
                                 .prompt
@@ -348,7 +347,7 @@ impl WakeService {
                                 return (false, Vec::new());
                             }
                         }
-                        ClaimResult::Frozen => {
+                        Err(ClaimUnavailable::Frozen) => {
                             // Keep only the undelivered suffix of this target's current page.
                             let parked = std::iter::once(id)
                                 .chain(ids)
@@ -356,8 +355,10 @@ impl WakeService {
                                 .collect();
                             return (true, parked);
                         }
-                        ClaimResult::Skipped if stop.is_cancelled() => return (false, Vec::new()),
-                        ClaimResult::Skipped => {}
+                        Err(ClaimUnavailable::Skipped) if stop.is_cancelled() => {
+                            return (false, Vec::new());
+                        }
+                        Err(ClaimUnavailable::Skipped) => {}
                     }
                 }
                 (true, Vec::new())
@@ -508,29 +509,29 @@ impl WakeService {
         id: i64,
         signal: Option<(&Scope, u64, bool)>,
         stop: &CancellationToken,
-    ) -> ClaimResult<'a> {
+    ) -> std::result::Result<Claim<'a>, ClaimUnavailable> {
         let _serial = self.mutation.lock().await;
         if stop.is_cancelled()
             || self.local().disabled
             || signal.is_some_and(|(scope, number, held)| self.scope_blocked(scope, number, held))
         {
-            return ClaimResult::Skipped;
+            return Err(ClaimUnavailable::Skipped);
         }
         let trigger = match self.store.active(id, stop).await {
             Ok(Some(trigger)) => trigger,
-            Ok(None) => return ClaimResult::Skipped,
+            Ok(None) => return Err(ClaimUnavailable::Skipped),
             Err(error) if error.kind == ErrorKind::Cancelled && stop.is_cancelled() => {
-                return ClaimResult::Skipped;
+                return Err(ClaimUnavailable::Skipped);
             }
             Err(error) => {
                 self.metrics.dispatch_failed();
                 self.stall(id, "load before delivery", &error);
-                return ClaimResult::Skipped;
+                return Err(ClaimUnavailable::Skipped);
             }
         };
         let mut local = self.local();
         if stop.is_cancelled() || local.blocks(&trigger, signal) {
-            return ClaimResult::Skipped;
+            return Err(ClaimUnavailable::Skipped);
         }
         if local.archive_preparing(&trigger.target)
             || trigger
@@ -538,7 +539,7 @@ impl WakeService {
                 .as_ref()
                 .is_some_and(|source| local.archive_preparing(source))
         {
-            return ClaimResult::Frozen;
+            return Err(ClaimUnavailable::Frozen);
         }
         let cancel = stop.child_token();
         local.in_flight.insert(
@@ -550,7 +551,7 @@ impl WakeService {
                 cancel: cancel.clone(),
             },
         );
-        ClaimResult::Ready(Claim {
+        Ok(Claim {
             service: self,
             trigger,
             cancel,
@@ -687,7 +688,7 @@ impl WakeService {
                 }
                 if busy.insert(target.clone()) {
                     work.push(Box::pin(async move {
-                        if let ClaimResult::Ready(claim) = self.claim(id, None, stop).await {
+                        if let Ok(claim) = self.claim(id, None, stop).await {
                             self.dispatch_timer(&claim, startup).await;
                         }
                         target
