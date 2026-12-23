@@ -15,7 +15,7 @@ use tokio::{
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
-        Message,
+        Error as WebSocketError, Message,
         protocol::{CloseFrame, frame::coding::CloseCode},
     },
 };
@@ -106,9 +106,13 @@ pub(super) async fn serve(
                     },
                     Some(Output::Exit(exit)) => {
                         let sent = frame(&mut send, Message::Text(json!({"type":"exit", "code":exit.code, "signal":exit.signal}).to_string().into())).await;
+                        tracing::debug!(terminal_id = %id, ?exit, sent, "terminal viewer exit frame");
                         return if sent { Close(1000, "") } else { Close(1013, "slow consumer") };
                     }
-                    None => return Close(1000, ""),
+                    None => {
+                        tracing::error!(terminal_id = %id, "terminal viewer lost its output owner");
+                        return Close(1011, "terminal output unavailable");
+                    }
                 };
                 if !sent { return Close(1013, "slow consumer"); }
             }
@@ -162,8 +166,18 @@ async fn next_input(
     terminals: &Terminals,
     receiver: &mut SplitStream<Socket>,
 ) -> std::result::Result<Option<Incoming>, Close> {
-    let Some(Ok(message)) = receiver.next().await else {
-        return Ok(None);
+    let message = match receiver.next().await {
+        Some(Ok(message)) => message,
+        Some(Err(error)) => {
+            tracing::debug!(%error, "terminal websocket receive failed");
+            return Err(match error {
+                WebSocketError::Capacity(_) => Close(1009, "terminal frame too large"),
+                WebSocketError::Protocol(_) => Close(1002, "invalid terminal frame"),
+                WebSocketError::Utf8(_) => Close(1007, "invalid terminal text"),
+                _ => Close(1011, "terminal websocket receive failed"),
+            });
+        }
+        None => return Ok(None),
     };
     match message {
         Message::Close(_) => Ok(None),

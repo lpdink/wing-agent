@@ -15,25 +15,30 @@ pub(super) struct Size {
     pub rows: u16,
 }
 
+#[cfg(target_os = "linux")]
+mod supervisor;
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix {
+    #[cfg(target_os = "linux")]
+    use super::supervisor;
     use super::*;
-    use crate::tools::process::{
-        Group, Members, exited, live_members, signal_group, verify_membership,
-    };
+    #[cfg(target_os = "macos")]
+    use crate::tools::process::exited;
+    use crate::tools::process::{Group, Members, live_members, signal_group, verify_membership};
     use nix::pty::Winsize;
     use std::{
-        os::{
-            fd::{AsRawFd, OwnedFd, RawFd},
-            unix::process::ExitStatusExt,
-        },
-        process::{ExitStatus, Stdio},
+        os::fd::{AsRawFd, OwnedFd, RawFd},
+        process::Stdio,
     };
     use tokio::{
         io::unix::AsyncFd,
         process::{Child, Command},
         time::{Instant, sleep},
     };
+
+    #[cfg(target_os = "macos")]
+    use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
 
     const GRACE: Duration = Duration::from_secs(1);
     const CHUNK: usize = 64 * 1024;
@@ -44,7 +49,12 @@ mod unix {
         pid: i32,
         reaped: bool,
         group: Group,
+        #[cfg(target_os = "macos")]
         cached_exit: Option<Exit>,
+        #[cfg(target_os = "linux")]
+        supervisor: supervisor::Supervisor,
+        #[cfg(target_os = "linux")]
+        finish_sent: bool,
         ready_to_reap: Option<Exit>,
     }
 
@@ -84,9 +94,16 @@ mod unix {
             cmd.stdin(Stdio::from(slave.try_clone()?))
                 .stdout(Stdio::from(slave.try_clone()?))
                 .stderr(Stdio::from(slave));
+            #[cfg(target_os = "linux")]
+            let launch = supervisor::Launch::new()
+                .map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error))?;
+            #[cfg(target_os = "linux")]
+            let peer = launch.peer();
             // The stdio dup is complete in pre_exec, and only async-signal-safe calls run there.
             unsafe {
-                cmd.pre_exec(|| {
+                cmd.pre_exec(move || {
+                    #[cfg(target_os = "linux")]
+                    supervisor::fork_shell(peer)?;
                     if libc::setsid() == -1
                         || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) == -1
                     {
@@ -96,6 +113,9 @@ mod unix {
                 });
             }
             let child = cmd.spawn()?;
+            #[cfg(target_os = "linux")]
+            let (pid, supervisor) = launch.started()?;
+            #[cfg(target_os = "macos")]
             let pid = child.id().expect("spawned child has a PID") as i32;
             Ok(Self {
                 master: Some(master),
@@ -103,7 +123,12 @@ mod unix {
                 pid,
                 reaped: false,
                 group: Group::new(pid),
+                #[cfg(target_os = "macos")]
                 cached_exit: None,
+                #[cfg(target_os = "linux")]
+                supervisor,
+                #[cfg(target_os = "linux")]
+                finish_sent: false,
                 ready_to_reap: None,
             })
         }
@@ -112,6 +137,12 @@ mod unix {
             self.pid as u32
         }
 
+        #[cfg(target_os = "linux")]
+        pub fn status(&self) -> io::Result<Option<Exit>> {
+            Ok(self.supervisor.progress()?.exit)
+        }
+
+        #[cfg(target_os = "macos")]
         pub fn status(&self) -> io::Result<Option<Exit>> {
             if self.cached_exit.is_some() {
                 return Ok(self.cached_exit);
@@ -156,6 +187,68 @@ mod unix {
             Ok(())
         }
 
+        #[cfg(target_os = "linux")]
+        pub async fn stop(&mut self, shutdown: bool) -> io::Result<(Exit, Option<io::Error>)> {
+            self.master.take();
+            if !self.finish_sent {
+                if shutdown {
+                    self.stop_shell().await?;
+                    self.supervisor.release()?;
+                } else {
+                    self.supervisor.close()?;
+                }
+                self.finish_sent = true;
+            }
+            let status = if shutdown {
+                tokio::time::timeout(GRACE, self.child.wait()).await??
+            } else {
+                let deadline = Instant::now() + GRACE * 3;
+                let mut confirmed = false;
+                loop {
+                    if let Some(status) = self.child.try_wait()? {
+                        break status;
+                    }
+                    let progress = self.supervisor.progress()?;
+                    if progress.census && !progress.done && !confirmed {
+                        let signal = if Instant::now() + GRACE < deadline {
+                            libc::SIGTERM
+                        } else {
+                            libc::SIGKILL
+                        };
+                        if live_members(Members::Session(self.pid), Some(signal)).await? == 0 {
+                            self.supervisor.confirm()?;
+                            confirmed = true;
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(progress.error.map_or_else(
+                            || {
+                                io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "terminal children still settling",
+                                )
+                            },
+                            io::Error::from_raw_os_error,
+                        ));
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let progress = self.supervisor.progress()?;
+            if !status.success() || !progress.done {
+                return Err(io::Error::other(
+                    "terminal supervisor lost its ownership proof",
+                ));
+            }
+            let exit = progress
+                .exit
+                .ok_or_else(|| io::Error::other("terminal shell exit status unavailable"))?;
+            self.ready_to_reap = Some(exit);
+            self.reaped = true;
+            Ok((exit, None))
+        }
+
+        #[cfg(target_os = "macos")]
         pub async fn stop(&mut self, shutdown: bool) -> io::Result<(Exit, Option<io::Error>)> {
             self.master.take();
             if self.ready_to_reap.is_none() {
@@ -187,6 +280,39 @@ mod unix {
             }
         }
 
+        #[cfg(target_os = "linux")]
+        async fn stop_shell(&self) -> io::Result<()> {
+            self.wait_for_shell().await?;
+            let mut asked_to_reap = false;
+            for signal in [libc::SIGTERM, libc::SIGKILL] {
+                self.group.signal(signal)?;
+                let deadline = Instant::now() + GRACE;
+                loop {
+                    let progress = self.supervisor.progress()?;
+                    if self.group.survives_leader_reap()
+                        && progress.exit.is_some()
+                        && !progress.reaped
+                        && !asked_to_reap
+                    {
+                        self.supervisor.reap()?;
+                        asked_to_reap = true;
+                    }
+                    if progress.exit.is_some() && self.group.is_empty().await? {
+                        return Ok(());
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    sleep(Duration::from_millis(40)).await;
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "terminal shell group still has live processes",
+            ))
+        }
+
+        #[cfg(target_os = "macos")]
         async fn stop_shell(&mut self) -> io::Result<()> {
             self.wait_for_shell().await?;
             for signal in [libc::SIGTERM, libc::SIGKILL] {
@@ -233,6 +359,7 @@ mod unix {
             Ok(true)
         }
 
+        #[cfg(target_os = "macos")]
         async fn stop_jobs(&self) -> io::Result<()> {
             for signal in [libc::SIGTERM, libc::SIGKILL] {
                 if self.wait_for_jobs(None).await? {
@@ -249,6 +376,7 @@ mod unix {
             ))
         }
 
+        #[cfg(target_os = "macos")]
         async fn wait_for_jobs(&self, signal: Option<i32>) -> io::Result<bool> {
             let deadline = Instant::now() + GRACE;
             loop {
@@ -329,6 +457,7 @@ mod unix {
         Ok((master, slave))
     }
 
+    #[cfg(target_os = "macos")]
     fn exit_status(status: ExitStatus) -> Exit {
         Exit {
             code: status.code(),

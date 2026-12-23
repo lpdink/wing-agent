@@ -2554,10 +2554,14 @@ async fn write_preserves_special_inodes_and_reports_actual_partial_fifo_bytes() 
         assert_eq!(facts[1].1["new_text"], &text[..valid]);
     }
     drop(reader);
+    // A concurrent fork can briefly inherit the first FIFO's reader before exec.
+    let unread = rig.file("no-reader");
+    mkfifo(&unread, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
     let denied = rig
-        .call("Write", json!({"path":fifo,"content":"no reader"}))
+        .call("Write", json!({"path":unread,"content":"no reader"}))
         .await;
     assert!(!denied.success && rig.ports.facts.lock().unwrap().len() == 2);
+    assert!(unread.metadata().unwrap().file_type().is_fifo());
 }
 
 #[cfg(unix)]

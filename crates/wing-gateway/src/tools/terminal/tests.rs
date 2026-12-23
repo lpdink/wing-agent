@@ -1671,3 +1671,148 @@ fn pty_input_slices_hold_byte_credit_across_viewer_replacement() {
         b"next viewer"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn explicit_close_follows_a_late_job_handoff_during_unrelated_forks() {
+    let rig = Rig::start(false).await;
+    std::fs::write(
+        rig.workspace.join("handoff.py"),
+        r#"import os, pathlib, signal, time
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+pathlib.Path('parent.pid').write_text(str(os.getpid()))
+while not pathlib.Path('handoff').exists(): time.sleep(0.005)
+if os.fork(): os._exit(0)
+os.setpgid(0, 0)
+pathlib.Path('late.pid').write_text(str(os.getpid()))
+time.sleep(30)
+"#,
+    )
+    .unwrap();
+    let mut churn = tokio::process::Command::new("/bin/sh")
+        .args(["-c", "while /bin/true; do echo fork; done"])
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut forks = BufReader::new(churn.stdout.take().unwrap()).lines();
+    assert_eq!(forks.next_line().await.unwrap().as_deref(), Some("fork"));
+
+    let terminal = rig.create().await;
+    let sid = terminal["pid"].as_i64().unwrap() as i32;
+    let mut viewer = rig
+        .open(id(&terminal), "80", "24", None, None)
+        .await
+        .unwrap();
+    attached(&mut viewer).await;
+    shell(
+        &mut viewer,
+        format!("{PYTHON} handoff.py </dev/null >/dev/null 2>&1 &\r"),
+    )
+    .await;
+    let parent = find_pid(rig.workspace.join("parent.pid")).await;
+    assert_eq!(unsafe { libc::getsid(parent) }, sid);
+    let close = rig.close(id(&terminal));
+    let handoff = async {
+        closed(&mut viewer, 1000, "terminal closed").await;
+        std::fs::write(rig.workspace.join("handoff"), b"").unwrap();
+        let late = find_pid(rig.workspace.join("late.pid")).await;
+        assert_eq!(unsafe { libc::getsid(late) }, sid);
+        assert_eq!(unsafe { libc::getpgid(late) }, late);
+        late
+    };
+    let keep_forking = async {
+        while let Some(line) = forks.next_line().await.unwrap() {
+            assert_eq!(line, "fork");
+        }
+        std::future::pending::<()>().await;
+    };
+    let (result, late) = tokio::select! {
+        result = async { tokio::join!(close, handoff) } => result,
+        () = keep_forking => unreachable!(),
+    };
+    assert_eq!(result, json!({"ok":true,"closed":true}));
+    assert!(!live_pid(late) && !live_pid(parent) && !live_pid(sid));
+    churn.kill().await.unwrap();
+    rig.finish().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn explicit_close_cleans_job_behind_a_live_parent_that_left_the_session() {
+    let rig = Rig::start(false).await;
+    std::fs::write(
+        rig.workspace.join("escaped.py"),
+        r#"import os, pathlib, signal, time
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if os.fork(): os._exit(0)
+if not os.fork():
+    pathlib.Path('stranded.pid').write_text(str(os.getpid()))
+    time.sleep(30)
+    os._exit(0)
+os.setsid()
+pathlib.Path('escaped.pid').write_text(str(os.getpid()))
+os.wait()
+time.sleep(30)
+"#,
+    )
+    .unwrap();
+    let terminal = rig.create().await;
+    let sid = terminal["pid"].as_i64().unwrap() as i32;
+    let mut viewer = rig
+        .open(id(&terminal), "80", "24", None, None)
+        .await
+        .unwrap();
+    attached(&mut viewer).await;
+    shell(
+        &mut viewer,
+        format!("{PYTHON} escaped.py </dev/null >/dev/null 2>&1 &\r"),
+    )
+    .await;
+    let escaped = find_pid(rig.workspace.join("escaped.pid")).await;
+    let stranded = find_pid(rig.workspace.join("stranded.pid")).await;
+    assert_eq!(unsafe { libc::getsid(escaped) }, escaped);
+    assert_eq!(unsafe { libc::getsid(stranded) }, sid);
+    assert_eq!(
+        rig.close(id(&terminal)).await,
+        json!({"ok":true,"closed":true})
+    );
+    closed(&mut viewer, 1000, "terminal closed").await;
+    assert!(live_pid(escaped));
+    assert!(!live_pid(stranded));
+    assert_eq!(unsafe { libc::kill(escaped, libc::SIGKILL) }, 0);
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn terminal_rejects_an_invalid_utf8_frame_with_a_protocol_reason() {
+    use tokio_tungstenite::tungstenite::protocol::frame::{
+        Frame,
+        coding::{Data, OpCode},
+    };
+
+    let rig = Rig::start(false).await;
+    let terminal = rig.create().await;
+    let mut viewer = rig
+        .open(id(&terminal), "80", "24", None, None)
+        .await
+        .unwrap();
+    attached(&mut viewer).await;
+    viewer
+        .send(Message::Frame(Frame::message(
+            Bytes::from_static(b"\xff"),
+            OpCode::Data(Data::Text),
+            true,
+        )))
+        .await
+        .unwrap();
+    closed(&mut viewer, 1007, "invalid terminal text").await;
+    assert_eq!(
+        rig.close(id(&terminal)).await,
+        json!({"ok":true,"closed":true})
+    );
+    rig.finish().await;
+}
