@@ -30,7 +30,12 @@ impl BindAddress {
         let host = self.host.as_deref().unwrap_or(DEFAULT_HOST);
         let port = self.port.unwrap_or(DEFAULT_PORT);
         TcpListener::bind((host, port)).await.map_err(|error| {
-            io::Error::new(error.kind(), format!("cannot bind {host}:{port}: {error}"))
+            let detail = if error.kind() == io::ErrorKind::AddrInUse {
+                format!("端口 {port} 已被占用，请指定其他端口或释放占用。 ({host}:{port}: {error})")
+            } else {
+                format!("cannot bind {host}:{port}: {error}")
+            };
+            io::Error::new(error.kind(), detail)
         })
     }
 }
@@ -88,7 +93,25 @@ mod tests {
         assert!(
             failed
                 .to_string()
+                .contains(&format!("端口 {port} 已被占用"))
+        );
+        assert!(
+            failed
+                .to_string()
                 .contains(&format!("{DEFAULT_HOST}:{port}"))
         );
+    }
+
+    #[tokio::test]
+    async fn other_bind_errors_do_not_report_a_port_collision() {
+        let error = BindAddress {
+            host: Some("invalid\0host".into()),
+            port: Some(0),
+        }
+        .bind()
+        .await
+        .unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::AddrInUse);
+        assert!(error.to_string().contains("cannot bind"));
     }
 }

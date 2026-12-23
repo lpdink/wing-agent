@@ -240,6 +240,10 @@ impl Snapshot {
 }
 
 impl ConfigSnapshot for Snapshot {
+    fn generation_id(&self) -> Option<u64> {
+        Some(self.generation())
+    }
+
     fn restore_recorded_model(
         &self,
         id: Option<&str>,

@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::DropGuard;
 
@@ -208,7 +208,7 @@ fn is_json(headers: &HeaderMap) -> bool {
     })
 }
 
-impl<T: DeserializeOwned + Send + 'static> FromRequest<HttpState> for Body<T> {
+impl<T: super::dto::Input + Send + 'static> FromRequest<HttpState> for Body<T> {
     type Rejection = HttpError;
 
     async fn from_request(request: Request, state: &HttpState) -> HttpResult<Self> {

@@ -1,23 +1,22 @@
 use std::{
     collections::{BTreeSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
-use chrono::Local;
+use chrono::{Local, Timelike};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Value, json};
 use tokio::{
-    sync::{Notify, Semaphore, mpsc, watch},
+    sync::{Notify, OnceCell, mpsc},
     task::JoinHandle,
 };
 
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, Result,
     agent::{
-        Agent, AgentControl, AgentSettings, SteerBatch, SteerDisposition, TurnInbox, TurnInput,
-        TurnOutcome,
+        Agent, AgentSettings, SteerBatch, SteerDisposition, TurnInbox, TurnInput, TurnOutcome,
     },
     event::{Audience, Event, EventSink},
     message::{InboundMessage, MessageSender},
@@ -30,6 +29,7 @@ use super::{
     Gate, Resolved, error,
     history::{History, ObservedLog},
     metadata::{default_usage, now, object, str_field},
+    projection::Snapshot,
     stream::Hub,
 };
 use crate::session::api::SessionListChange;
@@ -56,7 +56,8 @@ pub(super) struct State {
     pub(super) pending: IndexMap<String, (Document, usize)>,
     pending_bytes: usize,
     pub(super) preparing: Vec<String>,
-    pub(super) uncertain: IndexSet<String>,
+    admitting: IndexSet<String>,
+    pub(super) history_cut: Option<Option<String>>,
     pub(super) idle_interrupts: usize,
     pub(super) revision: u64,
     pub(super) recent: IndexSet<String>,
@@ -69,20 +70,45 @@ pub(super) struct State {
     pub(super) tools: IndexMap<String, Document>,
     pub(super) timings: Document,
     pub(super) stats: Document,
+    pub(super) draft_reset: u64,
     pub(super) usage: Document,
     pub(super) dirty: bool,
     pub(super) usage_revision: u64,
     pub(super) active: Option<Active>,
-    pub(super) compact: Option<CancellationToken>,
-    pub(super) aside: Option<CancellationToken>,
+    pub(super) compact: Option<ControlOperation>,
+    pub(super) compact_invalidated: bool,
+    pub(super) compact_tool_update: bool,
+    pub(super) asides: IndexMap<String, ControlOperation>,
     pub(super) fenced: bool,
+    pub(super) metadata_fenced: bool,
+    pub(super) apply_permission: bool,
+    pub(super) history_marker: bool,
     pub(super) closing: bool,
     pub(super) touched: Instant,
 }
 
+pub(super) const CONTROL_TIMEOUT: Duration = Duration::from_secs(18);
+
+#[derive(Clone)]
+pub(super) struct ControlOperation {
+    pub(super) cancel: CancellationToken,
+    pub(super) finished: CancellationToken,
+}
+
+impl ControlOperation {
+    pub(super) fn new(stop: &CancellationToken) -> Self {
+        Self {
+            cancel: stop.child_token(),
+            finished: CancellationToken::new(),
+        }
+    }
+}
+
 pub(super) struct Active {
     pub(super) cancel: CancellationToken,
+    pub(super) finished: CancellationToken,
     pub(super) started: String,
+    pub(super) request: String,
     pub(super) dropped: Vec<String>,
     pub(super) interrupted: bool,
 }
@@ -107,7 +133,8 @@ impl State {
             pending: IndexMap::new(),
             pending_bytes: 0,
             preparing: Vec::new(),
-            uncertain: IndexSet::new(),
+            admitting: IndexSet::new(),
+            history_cut: None,
             idle_interrupts: 0,
             revision: 0,
             recent: IndexSet::new(),
@@ -120,15 +147,54 @@ impl State {
             tools: IndexMap::new(),
             timings: Document::new(),
             stats: Document::new(),
+            draft_reset: 0,
             usage,
             dirty: false,
             usage_revision: 0,
             active: None,
             compact: None,
-            aside: None,
+            compact_invalidated: false,
+            compact_tool_update: false,
+            asides: IndexMap::new(),
             fenced: false,
+            metadata_fenced: false,
+            apply_permission: false,
+            history_marker: false,
             closing: false,
             touched: Instant::now(),
+        }
+    }
+
+    fn observe_tool(&mut self, event: &Event) {
+        let Some(id) = str_field(&event.fields, "tool_call_id") else {
+            return;
+        };
+        if !self.reserve_snapshot(document_size(&event.fields)) {
+            return;
+        }
+        let tool = self.tools.entry(id.into()).or_insert_with(|| {
+            object(json!({
+                "tool_call_id":id, "args_fragment":"",
+            }))
+        });
+        if let Some(name) = str_field(&event.fields, "tool_name") {
+            tool.insert("tool_name".into(), name.into());
+        }
+        if let Some(chunk) = str_field(&event.fields, "args_fragment")
+            && let Some(Value::String(fragment)) = tool.get_mut("args_fragment")
+        {
+            fragment.push_str(chunk);
+        }
+        if event.fields.get("is_final") == Some(&Value::Bool(true)) {
+            tool.insert("is_final".into(), true.into());
+        }
+        if let Some(args) = event
+            .fields
+            .get("tool_args")
+            .filter(|args| args.is_object())
+        {
+            tool.insert("tool_args".into(), args.clone());
+            tool.insert("is_final".into(), true.into());
         }
     }
 
@@ -156,13 +222,10 @@ impl State {
     }
 
     pub(super) fn check_request_id(&self, request_id: &str) -> Result<()> {
-        if self.uncertain.contains(request_id) {
-            return Err(error(
-                ErrorKind::WriteUncertain,
-                "this request may already have been committed",
-            ));
-        }
-        if self.recent.contains(request_id) || self.pending.contains_key(request_id) {
+        if self.recent.contains(request_id)
+            || self.pending.contains_key(request_id)
+            || self.admitting.contains(request_id)
+        {
             return Err(error(
                 ErrorKind::InvalidInput,
                 "request_id already used in this session",
@@ -174,12 +237,6 @@ impl State {
     pub(super) fn preflight(&self, message: &InboundMessage) -> Result<()> {
         self.require_open()?;
         self.check_request_id(&message.context.request_id)?;
-        if self.uncertain.len() >= RECENT_IDS {
-            return Err(error(
-                ErrorKind::WriteUncertain,
-                "session has too many unresolved input commits",
-            ));
-        }
         if self.pending.len() >= INBOX_ITEMS
             || self.pending_bytes.saturating_add(input_size(message)) > INBOX_BYTES
         {
@@ -216,6 +273,7 @@ impl State {
     }
 
     fn take_batch(&mut self) -> Vec<InboundMessage> {
+        self.draft_reset = 0;
         let messages: Vec<_> = self.queue.drain(..).collect();
         self.preparing = messages
             .iter()
@@ -229,6 +287,14 @@ impl State {
         for id in &ids {
             self.remove_pending(id);
         }
+        self.remember(ids);
+    }
+
+    pub(super) fn commit_confirmed_inputs(&mut self, ids: Vec<String>) {
+        for id in &ids {
+            self.remove_pending(id);
+        }
+        self.preparing.retain(|id| !ids.contains(id));
         self.remember(ids);
     }
 
@@ -304,6 +370,27 @@ fn input_size(message: &InboundMessage) -> usize {
             .sum::<usize>()
 }
 
+pub(super) struct InputClaim {
+    id: String,
+    state: Arc<Mutex<State>>,
+}
+
+impl InputClaim {
+    pub(super) fn register(owner: &Arc<Mutex<State>>, state: &mut State, id: &str) -> Self {
+        state.admitting.insert(id.into());
+        Self {
+            id: id.into(),
+            state: owner.clone(),
+        }
+    }
+}
+
+impl Drop for InputClaim {
+    fn drop(&mut self) {
+        self.state.lock().unwrap().admitting.shift_remove(&self.id);
+    }
+}
+
 struct Inbox(Arc<Mutex<State>>);
 struct Batch {
     state: Arc<Mutex<State>>,
@@ -311,12 +398,8 @@ struct Batch {
     settled: bool,
 }
 
-#[async_trait]
-impl TurnInbox for Inbox {
-    async fn try_reserve(
-        &mut self,
-        cancel: &CancellationToken,
-    ) -> Result<Option<Box<dyn SteerBatch>>> {
+impl Inbox {
+    fn reserve(&mut self, cancel: &CancellationToken) -> Result<Option<Box<dyn SteerBatch>>> {
         let mut state = self.0.lock().unwrap();
         if cancel.is_cancelled() {
             return Err(error(ErrorKind::Cancelled, "steer cancelled"));
@@ -339,15 +422,34 @@ impl TurnInbox for Inbox {
     }
 }
 
-#[async_trait]
-impl SteerBatch for Batch {
-    fn messages(&self) -> &[InboundMessage] {
-        &self.messages
-    }
-    async fn settle(mut self: Box<Self>, disposition: SteerDisposition) -> Result<()> {
+impl Batch {
+    fn finish(&mut self, disposition: SteerDisposition) -> Result<()> {
         let mut state = self.state.lock().unwrap();
+        let committed = self
+            .messages
+            .iter()
+            .all(|message| state.recent.contains(&message.context.request_id));
+        if committed {
+            self.settled = true;
+            return if disposition == SteerDisposition::Committed {
+                Ok(())
+            } else {
+                Err(error(
+                    ErrorKind::Conflict,
+                    "steer input is already committed",
+                ))
+            };
+        }
+        if disposition == SteerDisposition::Committed {
+            state.fenced = true;
+            self.settled = true;
+            return Err(error(
+                ErrorKind::WriteUncertain,
+                "steer input has no observed commit",
+            ));
+        }
         match disposition {
-            SteerDisposition::Committed => state.commit_preparing(),
+            SteerDisposition::Committed => unreachable!("commit must be observed in history"),
             SteerDisposition::Retry
                 if !state
                     .active
@@ -372,20 +474,74 @@ impl SteerBatch for Batch {
     }
 }
 
+#[async_trait]
+impl TurnInbox for Inbox {
+    async fn try_reserve(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Box<dyn SteerBatch>>> {
+        self.reserve(cancel)
+    }
+}
+
+#[async_trait]
+impl SteerBatch for Batch {
+    fn messages(&self) -> &[InboundMessage] {
+        &self.messages
+    }
+    async fn settle(mut self: Box<Self>, disposition: SteerDisposition) -> Result<()> {
+        self.finish(disposition)
+    }
+}
+
 impl Drop for Batch {
     fn drop(&mut self) {
         if !self.settled {
-            self.state.lock().unwrap().fenced = true;
+            let mut state = self.state.lock().unwrap();
+            if self
+                .messages
+                .iter()
+                .any(|message| !state.recent.contains(&message.context.request_id))
+            {
+                state.fenced = true;
+            }
         }
     }
 }
 
+#[derive(Clone)]
+pub(super) enum Delivery {
+    Event(Event),
+    Refresh(Arc<Refresh>),
+}
+
+impl Delivery {
+    fn size(&self) -> usize {
+        match self {
+            Self::Event(event) => document_size(&event.fields) + 128,
+            Self::Refresh(refresh) => refresh.bytes,
+        }
+    }
+}
+
+pub(super) struct Refresh {
+    pub(super) event: Event,
+    pub(super) snapshot: Arc<Snapshot>,
+    pub(super) tools: Vec<String>,
+    pub(super) frame: OnceCell<Event>,
+    bytes: usize,
+}
+
+type Control = Arc<Mutex<super::native::InstalledControl>>;
+
 pub(super) struct Bus {
-    pub(super) subscribers: Hub<Event, Filter>,
+    pub(super) subscribers: Hub<Delivery, Filter>,
     state: Arc<Mutex<State>>,
     list: Arc<ListHub>,
     id: String,
     wake: mpsc::Sender<WakeSignal>,
+    ops: Option<Arc<crate::services::ops::Ops>>,
+    control: OnceLock<Control>,
 }
 
 pub(super) fn changed(hub: &ListHub, id: &str) {
@@ -399,18 +555,60 @@ pub(super) fn changed(hub: &ListHub, id: &str) {
 impl Bus {
     pub(super) fn send(&self, audience: &Audience, event: Event) {
         let kind = event.kind.clone();
-        self.subscribers.publish(
+        self.send_delivery(audience, &kind, Delivery::Event(event));
+    }
+
+    pub(super) fn install_control(&self, control: super::native::InstalledControl) -> Control {
+        let control = Arc::new(Mutex::new(control));
+        self.control.get_or_init(|| control.clone()).clone()
+    }
+
+    pub(super) fn refresh(&self, audience: &Audience, state: &State, event: Event) {
+        if !self.subscribers.has_subscribers() {
+            return;
+        }
+        let tools = self
+            .control
+            .get()
+            .and_then(|control| control.lock().unwrap().port.request_snapshot().ok())
+            .map_or_else(
+                || state.settings.tool_refs.clone(),
+                |snapshot| {
+                    snapshot
+                        .prefix
+                        .tools
+                        .iter()
+                        .map(|tool| tool.effective_llm_name().to_owned())
+                        .collect()
+                },
+            );
+        let refresh = Arc::new(Refresh {
             event,
-            |event| document_size(&event.fields) + 128,
-            |filter| match audience {
+            snapshot: Arc::new(Snapshot::capture(state)),
+            tools,
+            frame: OnceCell::new(),
+            bytes: state
+                .pending_bytes
+                .saturating_add(state.live_bytes)
+                .saturating_add(1024),
+        });
+        self.send_delivery(
+            audience,
+            "session_history_refreshed",
+            Delivery::Refresh(refresh),
+        );
+    }
+
+    fn send_delivery(&self, audience: &Audience, kind: &str, delivery: Delivery) {
+        self.subscribers
+            .publish(delivery, Delivery::size, |filter| match audience {
                 Audience::Session => filter
                     .kinds
                     .as_ref()
-                    .is_none_or(|kinds| kinds.contains(&kind)),
+                    .is_none_or(|kinds| kinds.contains(kind)),
                 Audience::Client(id) => filter.client_id == *id,
                 Audience::Global => true,
-            },
-        );
+            });
     }
 }
 
@@ -435,6 +633,11 @@ impl EventSink for Bus {
         let mut state = self.state.lock().unwrap();
         state.touched = Instant::now();
         state.revision = state.revision.wrapping_add(1);
+        if event.kind == "session_history_refreshed" && event.fields.is_empty() {
+            state.clear_stream();
+            self.refresh(&audience, &state, event);
+            return Ok(());
+        }
         let status = state.status();
         let ask = if event.kind == "ask" {
             let id = str_field(&event.fields, "tool_call_id")
@@ -456,6 +659,29 @@ impl EventSink for Bus {
         } else {
             None
         };
+        if matches!(event.kind.as_str(), "tool_call" | "ask")
+            && state.assistant.is_none()
+            && state
+                .active
+                .as_ref()
+                .is_some_and(|active| active.request == event.request_id)
+            && let Some(control) = self.control.get()
+        {
+            let control = control.lock().unwrap().clone();
+            if let Some(draft) = terminals::tool_draft(control.port.live_snapshot().blocks)
+                && state.reserve_snapshot(document_size(&draft))
+            {
+                if let Some(blocks) = draft.get("content_blocks").and_then(Value::as_array) {
+                    for id in blocks
+                        .iter()
+                        .filter_map(|block| block.get("id").and_then(Value::as_str))
+                    {
+                        state.tools.shift_remove(id);
+                    }
+                }
+                state.assistant = Some(Arc::new(draft));
+            }
+        }
         match event.kind.as_str() {
             "ask_settled" => {
                 if let Some(id) = str_field(&event.fields, "tool_call_id") {
@@ -474,34 +700,8 @@ impl EventSink for Bus {
                     text.push_str(delta);
                 }
             }
-            "assistant_turn" if state.reserve_snapshot(document_size(&event.fields)) => {
-                let mut message = object(json!({"role":"assistant","uuid":event.uuid}));
-                for key in ["content_blocks", "ts"] {
-                    if let Some(value) = event.fields.get(key) {
-                        message.insert(key.into(), value.clone());
-                    }
-                }
-                if event
-                    .uuid
-                    .as_deref()
-                    .is_none_or(|id| state.history.get(id).is_none())
-                {
-                    state.assistant = Some(Arc::new(message));
-                }
-                state.tools.clear();
-            }
-            "tool_call_stream" if state.reserve_snapshot(document_size(&event.fields)) => {
-                if let Some(id) = str_field(&event.fields, "tool_call_id") {
-                    let mut fragment = state
-                        .tools
-                        .shift_remove(id)
-                        .and_then(|doc| str_field(&doc, "args_fragment").map(str::to_owned))
-                        .unwrap_or_default();
-                    fragment
-                        .push_str(str_field(&event.fields, "args_fragment").unwrap_or_default());
-                    state.tools.insert(id.into(), object(json!({"tool_call_id":id,"tool_name":event.fields.get("tool_name"),"args_fragment":fragment})));
-                }
-            }
+            "assistant_turn" => state.clear_stream(),
+            "tool_call_stream" | "tool_call" => state.observe_tool(&event),
             "tool_execution_timing" if state.reserve_snapshot(document_size(&event.fields)) => {
                 if let (Some(id), Some(timing)) = (
                     str_field(&event.fields, "tool_call_id"),
@@ -512,6 +712,9 @@ impl EventSink for Bus {
             }
             "context_stats" => state.stats = event.fields.clone(),
             "user_message_accepted" => {
+                if let Some(ops) = &self.ops {
+                    super::bridges::audit_accepted(ops, &self.id, &event);
+                }
                 state.count("user_messages", 1);
                 if str_field(&event.fields, "sender") == Some("user") {
                     state.count("human_messages", 1);
@@ -587,6 +790,10 @@ pub(super) fn event(
     fields: Document,
     persisted: bool,
 ) -> Event {
+    let local = Local::now().naive_local();
+    let created_at = local
+        .with_nanosecond(local.nanosecond() / 1000 * 1000)
+        .unwrap_or(local);
     Event {
         kind: kind.into(),
         session_id: Some(id.into()),
@@ -595,7 +802,7 @@ pub(super) fn event(
         } else {
             request.into()
         },
-        created_at: Local::now().naive_local(),
+        created_at,
         uuid: persisted.then(|| uuid::Uuid::new_v4().to_string()),
         fields,
     }
@@ -606,18 +813,17 @@ pub(super) struct Live {
     pub(super) state: Arc<Mutex<State>>,
     pub(super) log: Arc<ObservedLog>,
     pub(super) files: Arc<dyn SessionFiles>,
-    pub(super) control: Mutex<Arc<dyn AgentControl>>,
+    pub(super) control: Control,
     pub(super) agent: tokio::sync::Mutex<Option<Box<dyn Agent>>>,
     pub(super) gate: Arc<Gate>,
-    pub(super) feedback: Semaphore,
     pub(super) bus: Arc<Bus>,
     pub(super) stop: CancellationToken,
     pub(super) ready: Notify,
-    pub(super) settled: watch::Sender<u64>,
     pub(super) worker: Mutex<Option<JoinHandle<()>>>,
     pub(super) wake_worker: Mutex<Option<JoinHandle<Result<()>>>>,
     pub(super) wake_stop: CancellationToken,
     pub(super) wake_abort: CancellationToken,
+    pub(super) ops: Option<Arc<crate::services::ops::Ops>>,
 }
 
 impl Live {
@@ -626,6 +832,7 @@ impl Live {
         list: Arc<ListHub>,
         id: String,
         wake: mpsc::Sender<WakeSignal>,
+        ops: Option<Arc<crate::services::ops::Ops>>,
     ) -> Arc<Bus> {
         Arc::new(Bus {
             subscribers: Hub::default(),
@@ -633,6 +840,8 @@ impl Live {
             list,
             id,
             wake,
+            ops,
+            control: OnceLock::new(),
         })
     }
 
@@ -645,6 +854,23 @@ impl Live {
     }
 
     pub(super) async fn save(&self, meta: Document) -> Result<()> {
+        self.write_metadata(&meta).await?;
+        self.state.lock().unwrap().meta = Arc::new(meta);
+        self.notify_list();
+        Ok(())
+    }
+
+    pub(super) async fn write_metadata(&self, meta: &Document) -> Result<()> {
+        self.gate.check_generation(self.stored.generation())?;
+        {
+            let state = self.state.lock().unwrap();
+            if state.metadata_fenced {
+                return Err(error(
+                    ErrorKind::WriteUncertain,
+                    "session metadata requires recovery",
+                ));
+            }
+        }
         if let Err(err) = self
             .stored
             .store
@@ -652,17 +878,49 @@ impl Live {
             .await
         {
             if err.kind == ErrorKind::WriteUncertain {
-                self.state.lock().unwrap().fenced = true;
+                let dropped = {
+                    let mut state = self.state.lock().unwrap();
+                    state.fenced = true;
+                    state.metadata_fenced = true;
+                    state.dirty = true;
+                    if state.active.is_none() {
+                        state.drop_queue()
+                    } else {
+                        Vec::new()
+                    }
+                };
+                self.log.fence_metadata().await;
+                self.report_dropped("", dropped);
             }
             return Err(err);
         }
-        self.state.lock().unwrap().meta = Arc::new(meta);
-        self.notify_list();
         Ok(())
     }
 
     pub(super) async fn persist_event(&self, event: &Event) -> Result<()> {
         self.log.append_event(event).await
+    }
+
+    pub(super) async fn flush_during_turns(&self) {
+        let interval = Duration::from_secs(10);
+        let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                () = self.stop.cancelled() => return,
+                _ = timer.tick() => {}
+            }
+            if let Ok(_gate) = self.gate.serial.try_lock() {
+                let flush = {
+                    let state = self.state.lock().unwrap();
+                    state.active.is_some() && state.dirty && !state.fenced && !state.closing
+                };
+                if flush && let Err(err) = super::operations::flush(self).await {
+                    tracing::warn!(session_id=self.id(), %err, "in-flight session usage flush failed");
+                }
+            }
+        }
     }
 
     pub(super) async fn run(self: Arc<Self>) {
@@ -672,6 +930,9 @@ impl Live {
             }
             let notified = self.ready.notified();
             let mut agent_guard = self.agent.lock().await;
+            if let Some(writer) = agent_guard.as_mut() {
+                self.install_prepared_resources(writer.as_mut()).await;
+            }
             let batch = {
                 let mut state = self.state.lock().unwrap();
                 if state.fenced
@@ -679,16 +940,20 @@ impl Live {
                     || state.idle_interrupts != 0
                     || state.queue.is_empty()
                     || state.compact.is_some()
+                    || state.compact_tool_update
                 {
                     None
                 } else {
                     let messages = state.take_batch();
                     let context = messages[0].context.clone();
                     let cancel = self.stop.child_token();
+                    let finished = CancellationToken::new();
                     state.revision = state.revision.wrapping_add(1);
                     state.active = Some(Active {
                         cancel: cancel.clone(),
+                        finished: finished.clone(),
                         started: chrono::Utc::now().to_rfc3339(),
+                        request: context.request_id.clone(),
                         dropped: Vec::new(),
                         interrupted: false,
                     });
@@ -699,10 +964,11 @@ impl Live {
                             inbox: Box::new(Inbox(self.state.clone())),
                         },
                         cancel,
+                        finished,
                     ))
                 }
             };
-            let Some((input, cancel)) = batch else {
+            let Some((input, cancel, finished)) = batch else {
                 drop(agent_guard);
                 tokio::select! {
                     () = self.stop.cancelled() => break,
@@ -716,22 +982,44 @@ impl Live {
                 break;
             };
             use futures_util::FutureExt;
-            let outcome = match std::panic::AssertUnwindSafe(agent.run_turn(input, cancel))
+            use tracing::Instrument;
+            let outcome =
+                match std::panic::AssertUnwindSafe(super::native::with_owner(&self, async {
+                    let settings = {
+                        let mut state = self.state.lock().unwrap();
+                        std::mem::take(&mut state.apply_permission).then(|| state.settings.clone())
+                    };
+                    if let Some(settings) = settings {
+                        if let Err(err) = agent.configure(settings, &cancel).await {
+                            self.state.lock().unwrap().apply_permission = true;
+                            return Err(err);
+                        }
+                        self.control.lock().unwrap().port = agent.control();
+                    }
+                    agent.run_turn(input, cancel).await
+                }))
                 .catch_unwind()
+                .instrument(crate::services::ops::session_span(
+                    self.id(),
+                    Some(&request_id),
+                ))
                 .await
-            {
-                Ok(outcome) => outcome,
-                Err(_) => {
-                    self.state.lock().unwrap().fenced = true;
-                    tracing::error!(session_id = self.id(), "agent worker panicked");
-                    Err(error(
-                        ErrorKind::Internal,
-                        "the session agent stopped unexpectedly",
-                    ))
-                }
-            };
+                {
+                    Ok(outcome) => outcome,
+                    Err(_) => {
+                        self.state.lock().unwrap().fenced = true;
+                        tracing::error!(session_id = self.id(), "agent worker panicked");
+                        Err(error(
+                            ErrorKind::Internal,
+                            "the session agent stopped unexpectedly",
+                        ))
+                    }
+                };
+            self.install_prepared_resources(agent.as_mut()).await;
             drop(agent_guard);
-            if let Some(signal) = self.finish_turn(&request_id, outcome).await {
+            let signal = self.finish_turn(&request_id, outcome).await;
+            finished.cancel();
+            if let Some(signal) = signal {
                 // Both the agent guard and the session gate have been released here.
                 if self.bus.wake.send(signal).await.is_err() {
                     self.wake_failure("turn wake handoff closed before admission");
@@ -763,6 +1051,26 @@ impl Live {
             closing_result = closing_result.and(self.handoff(&*wake, signal).await);
         }
         closing_result
+    }
+
+    pub(super) async fn install_prepared_resources(&self, agent: &mut dyn Agent) {
+        if let Err(error) = agent.apply_resource_refresh(&self.stop).await {
+            self.resource_failure(&error);
+        }
+    }
+
+    pub(super) fn resource_failure(&self, error: &crate::boundary::GatewayError) {
+        tracing::warn!(session_id = self.id(), kind = ?error.kind, "session resource refresh failed");
+        self.bus.send(
+            &Audience::Session,
+            event(
+                self.id(),
+                "",
+                "notice",
+                object(json!({"message": "Could not refresh live session prompt resources"})),
+                false,
+            ),
+        );
     }
 
     fn wake_failure(&self, detail: &str) {
@@ -809,7 +1117,41 @@ impl Live {
     }
 
     async fn finish_turn(&self, request: &str, outcome: Result<TurnOutcome>) -> Option<WakeSignal> {
-        let _gate = self.gate.serial.lock().await;
+        let mut gate = self.gate.serial.lock().await;
+        let asides = {
+            let state = self.state.lock().unwrap();
+            if state
+                .active
+                .as_ref()
+                .is_some_and(|active| active.interrupted)
+            {
+                state
+                    .asides
+                    .values()
+                    .filter(|aside| aside.cancel.is_cancelled())
+                    .map(|aside| aside.finished.clone())
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            }
+        };
+        if !asides.is_empty() {
+            drop(gate);
+            let settled =
+                futures_util::future::join_all(asides.iter().map(CancellationToken::cancelled));
+            if tokio::time::timeout(CONTROL_TIMEOUT, settled)
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    session_id = self.id(),
+                    request,
+                    "interrupted aside did not settle before turn completion"
+                );
+            }
+            gate = self.gate.serial.lock().await;
+        }
+        let _gate = gate;
         let (interrupted, mut dropped) = {
             let mut state = self.state.lock().unwrap();
             if outcome
@@ -836,6 +1178,7 @@ impl Live {
             }
             (interrupted, dropped)
         };
+        self.log.fence_unproven().await;
         if interrupted {
             let mut notice = event(
                 self.id(),
@@ -851,7 +1194,10 @@ impl Live {
             }
             self.bus.send(&Audience::Session, notice);
             self.report_dropped(request, late);
-            self.signal_settled();
+            self.refresh_fenced(request);
+            if let Some(ops) = &self.ops {
+                ops.metrics.interrupted();
+            }
             return None;
         }
         if !dropped.is_empty() {
@@ -864,16 +1210,15 @@ impl Live {
             );
             self.bus.send(&Audience::Session, dropped);
         }
-        let outcome = match outcome {
-            Ok(TurnOutcome::Settled(mut fields)) => {
+        match outcome {
+            Ok(TurnOutcome::Settled(fields)) => {
                 let latest = {
                     let state = self.state.lock().unwrap();
                     state.tip.as_deref().and_then(|id| state.history.get(id))
                 };
-                let Some(record) = latest.filter(|record| {
-                    str_field(record, "type") == Some("turn_result")
-                        && str_field(record, "request_id") == Some(request)
-                }) else {
+                let Some(record) =
+                    latest.filter(|record| terminals::matches_turn(self.id(), request, record))
+                else {
                     return self
                         .failed_turn(
                             request,
@@ -881,23 +1226,26 @@ impl Live {
                         )
                         .await;
                 };
-                fields.shift_remove("uuid");
-                let mut result = event(self.id(), request, "turn_result", fields, false);
-                result.uuid = str_field(&record, "uuid").map(str::to_owned);
-                if let Some(timestamp) =
-                    str_field(&record, "created_at").and_then(|stamp| stamp.parse().ok())
-                {
-                    result.created_at = timestamp;
+                match terminals::settled(self.id(), request, &record, fields) {
+                    Ok((result, report)) => self.settle_result(result, report).await,
+                    Err(err) => self.report_failed_turn(request, err.detail, false).await,
                 }
-                result
             }
-            Err(err) => return self.failed_turn(request, err.to_string()).await,
+            Err(err) => self.failed_turn(request, err.to_string()).await,
             Ok(TurnOutcome::Interrupted) => unreachable!(),
-        };
-        self.settle_result(outcome, None).await
+        }
     }
 
     async fn failed_turn(&self, request: &str, detail: String) -> Option<WakeSignal> {
+        self.report_failed_turn(request, detail, true).await
+    }
+
+    async fn report_failed_turn(
+        &self,
+        request: &str,
+        detail: String,
+        persist: bool,
+    ) -> Option<WakeSignal> {
         let mut report = event(
             self.id(),
             request,
@@ -905,17 +1253,27 @@ impl Live {
             object(
                 json!({"subtype":"error_during_execution","is_error":true,"num_turns":0,"duration_ms":0,"errors":[detail]}),
             ),
-            true,
+            persist,
         );
-        let _ = self.persist_report(&mut report).await;
-        self.settle_result(report, Some(detail)).await
+        if persist {
+            let _ = self.persist_report(&mut report).await;
+        }
+        self.settle_result(
+            report,
+            Some(terminals::error_event(self.id(), request, detail)),
+        )
+        .await
     }
 
     async fn settle_result(
         &self,
         mut result: Event,
-        mut failure: Option<String>,
+        mut report: Option<Event>,
     ) -> Option<WakeSignal> {
+        if let Some(event) = &mut report {
+            let _ = self.persist_report(event).await;
+        }
+        let mut settlement_error = None;
         let mut done = event(self.id(), &result.request_id, "done", Document::new(), true);
         if let Err(err) = self.persist_event(&done).await {
             let detail = format!("could not commit session done: {err}");
@@ -933,11 +1291,13 @@ impl Live {
             } else {
                 *errors = json!([detail]);
             }
-            failure = Some(detail);
+            let mut diagnostic = terminals::error_event(self.id(), &result.request_id, detail);
+            diagnostic.uuid = None;
+            settlement_error = Some(diagnostic);
         }
         let end = now();
         let subtype = str_field(&result.fields, "subtype").unwrap_or("success");
-        let metadata = {
+        let (metadata, usage_revision) = {
             let mut state = self.state.lock().unwrap();
             state.count("turns", 1);
             let mut metadata = (*state.meta).clone();
@@ -945,24 +1305,50 @@ impl Live {
             metadata.insert("last_turn_subtype".into(), subtype.into());
             metadata.insert("usage".into(), Value::Object(state.usage.clone()));
             state.meta = Arc::new(metadata.clone());
-            metadata
+            (metadata, state.usage_revision)
         };
         if let Err(err) = self.save(metadata).await {
             tracing::error!(session_id = self.id(), %err, "turn metadata persistence failed");
-            let detail = format!("could not commit turn metadata: {err}");
-            failure =
-                Some(failure.map_or_else(|| detail.clone(), |prior| format!("{prior}. {detail}")));
+            self.bus.send(
+                &Audience::Session,
+                event(
+                    self.id(),
+                    &result.request_id,
+                    "notice",
+                    object(json!({"message":format!("could not commit turn metadata: {err}")})),
+                    false,
+                ),
+            );
         } else {
-            self.state.lock().unwrap().dirty = false;
+            let mut state = self.state.lock().unwrap();
+            if state.usage_revision == usage_revision {
+                state.dirty = false;
+            }
         }
         let late = self.complete_state();
         self.report_dropped(&result.request_id, late);
         self.bus.send(&Audience::Session, result.clone());
-        if let Some(message) = failure {
-            self.publish_error(&result.request_id, message);
+        if let Some(report) = report {
+            self.bus.send(&Audience::Session, report);
+        }
+        if let Some(error) = settlement_error {
+            self.bus.send(&Audience::Session, error);
         }
         self.bus.send(&Audience::Session, done);
-        self.signal_settled();
+        self.refresh_fenced(&result.request_id);
+        if let Some(ops) = &self.ops {
+            let elapsed = result
+                .fields
+                .get("duration_ms")
+                .and_then(Value::as_u64)
+                .map(Duration::from_millis);
+            let rounds = result
+                .fields
+                .get("num_turns")
+                .and_then(Value::as_u64)
+                .unwrap_or_default();
+            ops.metrics.turn_completed(subtype, elapsed, rounds);
+        }
         Some(WakeSignal::TurnResult(result))
     }
 
@@ -988,12 +1374,32 @@ impl Live {
         );
     }
 
+    fn refresh_fenced(&self, request: &str) {
+        let state = self.state.lock().unwrap();
+        if state.fenced {
+            let frame = event(
+                self.id(),
+                request,
+                "session_history_refreshed",
+                Document::new(),
+                false,
+            );
+            self.bus.refresh(&Audience::Session, &state, frame);
+        }
+    }
+
     fn complete_state(&self) -> Vec<String> {
         let mut state = self.state.lock().unwrap();
-        let dropped = state
+        let mut dropped = state
             .active
             .take()
             .map_or_else(Vec::new, |active| active.dropped);
+        if state.fenced {
+            dropped.extend(state.drop_queue());
+            for id in state.preparing.clone() {
+                state.remove_pending(&id);
+            }
+        }
         state.asks.clear();
         state.clear_stream();
         state.touched = Instant::now();
@@ -1017,12 +1423,7 @@ impl Live {
         }
     }
 
-    fn signal_settled(&self) {
-        self.settled
-            .send_modify(|version| *version = version.wrapping_add(1));
-    }
-
-    pub(super) async fn close(&self) -> Result<()> {
+    pub(super) async fn close(&self, flush_usage: bool) -> Result<()> {
         self.stop.cancel();
         let dropped = {
             let mut state = self.state.lock().unwrap();
@@ -1083,7 +1484,17 @@ impl Live {
         } else {
             Ok(())
         };
+        let flush = if flush_usage {
+            super::operations::flush(self).await
+        } else {
+            Ok(())
+        };
         let sealed = self.log.seal().await;
-        joined.and(close).and(sealed)
+        joined.and(close).and(flush).and(sealed)
     }
 }
+
+mod terminals;
+
+#[cfg(test)]
+mod tests;

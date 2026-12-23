@@ -1,0 +1,149 @@
+use super::*;
+use crate::{
+    config::ConfigService,
+    services::ops::{AuditFact, CatalogEntry, Ops},
+};
+
+/// Optional producer integrations owned by the gateway composition root.
+#[derive(Default)]
+pub struct SessionBridges {
+    pub config: Option<Arc<ConfigService>>,
+    pub ops: Option<Arc<Ops>>,
+    pub feedback: Option<Arc<dyn FeedbackDelivery>>,
+}
+
+#[async_trait]
+/// Atomically claims one active waiter before emitting the acknowledgement and resolving it.
+pub trait FeedbackDelivery: Send + Sync {
+    /// Invoke `delivered` exactly once after claiming the waiter, before releasing it to the agent.
+    async fn answer(
+        &self,
+        control: Arc<dyn crate::boundary::agent::AgentControl>,
+        answer: FeedbackAnswer,
+        delivered: &mut (dyn FnMut() + Send),
+        cancel: &CancellationToken,
+    ) -> Result<()>;
+}
+
+pub(super) fn audit_accepted(ops: &Ops, id: &str, event: &crate::boundary::event::Event) {
+    ops.metrics.user_message_accepted();
+    let sender = match str_field(&event.fields, "sender") {
+        Some("user") => Some(MessageSender::User),
+        Some("agent") => Some(MessageSender::Agent),
+        Some("wake") => Some(MessageSender::Wake),
+        Some("system") => Some(MessageSender::System),
+        Some("compaction") => Some(MessageSender::Compaction),
+        Some("mixed") => Some(MessageSender::Mixed),
+        _ => None,
+    };
+    let fact = AuditFact::UserMessage {
+        at: event.created_at,
+        session_id: id.into(),
+        origin_session_id: str_field(&event.fields, "origin_session_id").map(str::to_owned),
+        sender,
+        tool_call_id: None,
+    };
+    if let Err(err) = ops.audit.submit(fact, &CancellationToken::new()) {
+        tracing::warn!(session_id = id, %err, "committed input audit was not accepted");
+    }
+}
+
+impl Core {
+    pub(super) async fn record_creation(&self, id: &str, meta: &Document) {
+        let Some(ops) = &self.bridges.ops else {
+            return;
+        };
+        let Some(creation) = meta.get("creation").and_then(Value::as_object) else {
+            return;
+        };
+        let Some(created_at) =
+            str_field(creation, "created_at").and_then(|stamp| stamp.parse().ok())
+        else {
+            return;
+        };
+        let entry = CatalogEntry {
+            session_id: id.into(),
+            created_at,
+            parent_session_id: str_field(meta, "parent_session_id").map(str::to_owned),
+            forked_from: str_field(meta, "forked_from").map(str::to_owned),
+            workspace: str_field(creation, "workspace").map(str::to_owned),
+            template_name: str_field(creation, "template_name").map(str::to_owned),
+            model_id: str_field(creation, "model_id").map(str::to_owned),
+        };
+        if let Err(err) = ops.catalog.record(entry, &CancellationToken::new()).await {
+            tracing::warn!(session_id=id,%err,"committed session could not be registered in catalog");
+        }
+    }
+
+    pub(super) fn audit_feedback(
+        &self,
+        id: &str,
+        tool_call_id: String,
+        origin: Option<String>,
+        sender: Option<MessageSender>,
+    ) {
+        let Some(ops) = &self.bridges.ops else {
+            return;
+        };
+        let fact = AuditFact::UserMessage {
+            at: chrono::Local::now().naive_local(),
+            session_id: id.into(),
+            origin_session_id: origin,
+            sender,
+            tool_call_id: Some(tool_call_id),
+        };
+        if let Err(err) = ops.audit.submit(fact, &CancellationToken::new()) {
+            tracing::warn!(session_id=id,%err,"delivered feedback audit was not accepted");
+        }
+    }
+}
+
+impl Sessions {
+    async fn grant_session_yolo(
+        &self,
+        context: &RequestContext,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let context = context.clone();
+        self.admit(cancel, true, move |core, cancel| async move {
+            let live = core.require_live(&context.session_id, &cancel).await?;
+            let _gate = live.gate.lock(&cancel).await?;
+            {
+                let mut state = live.state.lock().unwrap();
+                state.require_open()?;
+                if !state.active.as_ref().is_some_and(|active| {
+                    active.request == context.request_id && !active.cancel.is_cancelled()
+                }) {
+                    return Err(error(
+                        ErrorKind::Conflict,
+                        "permission request does not match the active turn",
+                    ));
+                }
+                if state.settings.yolo {
+                    return Ok(());
+                }
+                state.settings.yolo = true;
+                state.apply_permission = true;
+            }
+            live.bus.send(
+                &Audience::Session,
+                event(
+                    live.id(),
+                    &context.request_id,
+                    "session_state_changed",
+                    object(json!({"yolo":true})),
+                    false,
+                ),
+            );
+            Ok(())
+        })
+        .await
+    }
+}
+
+#[async_trait]
+impl crate::tools::SessionYolo for Sessions {
+    async fn enable(&self, context: &RequestContext, cancel: &CancellationToken) -> Result<()> {
+        self.grant_session_yolo(context, cancel).await
+    }
+}

@@ -7,7 +7,10 @@ use serde_json::Value;
 use tokio::{sync::OwnedSemaphorePermit, task::JoinHandle};
 use tokio_util::sync::DropGuard;
 
-use crate::boundary::{CancellationToken, ErrorKind, GatewayError, Result, config::ConfigSnapshot};
+use crate::boundary::{
+    CancellationToken, ErrorKind, GatewayError, Result,
+    config::{ConfigSnapshot, ProviderConfig},
+};
 
 use super::{
     Provider, cancelled,
@@ -242,6 +245,12 @@ impl Provider {
             }
         });
         Ok(pending)
+    }
+
+    pub(crate) fn runtime_config(&self, name: &str) -> Result<Arc<ProviderConfig>> {
+        let mut registry = self.registry.lock().expect("provider pool lock");
+        self.check_open()?;
+        Ok(registry.transport(name)?.config.clone())
     }
 
     /// Generation validation uses the same policy as a resident transport.

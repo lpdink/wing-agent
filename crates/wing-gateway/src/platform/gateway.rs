@@ -22,10 +22,9 @@ use tokio::{sync::Mutex, task::JoinHandle};
 use tower::ServiceExt;
 
 use crate::{
-    agent,
     boundary::{
         BackgroundService, CancellationToken, ErrorKind, GatewayError, Result, Shutdown,
-        agent::AgentDependencies, services::ServiceDependencies, session::SessionDependencies,
+        agent::AgentDependencies, services::ServiceDependencies,
     },
     config::{
         self, ActiveRuntime, Boot, OperationalReload, PendingRuntime, PreparedRuntime,
@@ -119,6 +118,29 @@ struct Assembler {
     staged: SyncMutex<Weak<Runtime>>,
 }
 
+struct SessionConfig {
+    source: Arc<config::RuntimeConfigSource>,
+    provider: Arc<Provider>,
+}
+
+impl crate::boundary::config::ConfigSource for SessionConfig {
+    fn snapshot(&self) -> Result<Arc<dyn crate::boundary::config::ConfigSnapshot>> {
+        self.source.snapshot()
+    }
+
+    fn latest_snapshot(&self) -> Result<Arc<dyn crate::boundary::config::ConfigSnapshot>> {
+        self.source.latest_snapshot()
+    }
+
+    fn prompt_source(&self) -> Option<&dyn crate::boundary::config::PromptSource> {
+        self.source.prompt_source()
+    }
+
+    fn runtime_provider(&self, name: &str) -> Result<Arc<crate::boundary::config::ProviderConfig>> {
+        self.provider.runtime_config(name)
+    }
+}
+
 #[async_trait]
 impl RuntimeAssembler for Assembler {
     async fn configure_log(&self, level: &str, stop: &CancellationToken) -> Result<()> {
@@ -145,6 +167,7 @@ impl RuntimeAssembler for Assembler {
             }
         }
         .map_err(|error| assembly_failure("storage", error))?;
+        let storage = Arc::new(storage);
         scope.register_drain(Arc::new(SettledShutdown(storage.shutdown.clone())))?;
 
         let config = candidate.source.clone();
@@ -171,16 +194,6 @@ impl RuntimeAssembler for Assembler {
         let tools = tools::new(config.clone(), storage.spills.clone())
             .map_err(|error| assembly_failure("tools", error))?;
         scope.register(tools.clone())?;
-        let agents = agent::with_resources(
-            AgentDependencies {
-                config: config.clone(),
-                provider: managed.port.clone(),
-                tools: tools.clone(),
-                cache: cache.clone(),
-                spills: storage.spills,
-            },
-            config.clone(),
-        );
         let wake = services::new_wake(config.clone(), storage.db.clone())
             .map_err(|error| assembly_failure("wake", error))?;
         let audit = Worker::gated(
@@ -193,22 +206,31 @@ impl RuntimeAssembler for Assembler {
             worker: audit,
             audit: ops.audit.clone(),
         }))?;
-        let sessions = session::new(SessionDependencies {
-            file_store: storage.file.clone(),
-            memory_store: storage.memory,
-            config: config.clone(),
-            agents,
-            memory: Some(memory.port.clone()),
-            cache,
-            wake: wake.clone(),
-        })
+        let sessions = session::new_integrated(
+            storage.clone(),
+            config.clone(),
+            AgentDependencies {
+                config: Arc::new(SessionConfig {
+                    source: config.clone(),
+                    provider: provider.clone(),
+                }),
+                provider: managed.port.clone(),
+                tools: tools.clone(),
+                cache,
+                spills: storage.spills.clone(),
+            },
+            Some(memory.port.clone()),
+            wake.clone(),
+            ops.clone(),
+            tools.clone(),
+        )
         .map_err(|error| assembly_failure("sessions", error))?;
         scope.register_drain(Arc::new(SettledShutdown(sessions.clone())))?;
         let services = services::new(
             ServiceDependencies {
                 config,
-                database: storage.db,
-                history: storage.history,
+                database: storage.db.clone(),
+                history: storage.history.clone(),
                 provider: managed.port,
                 wake_sessions: sessions.clone(),
                 maintenance: sessions.clone(),
@@ -220,9 +242,11 @@ impl RuntimeAssembler for Assembler {
         services
             .bind_ops(
                 ops.clone(),
-                storage.file,
+                storage.file.clone(),
                 Arc::new(LiveMetrics {
                     websocket: self.registry.clone(),
+                    sessions: sessions.clone(),
+                    tools: tools.clone(),
                     core: self.context.paths.core.clone(),
                     database_readiness,
                     provider: provider.clone(),
@@ -419,6 +443,8 @@ impl ProviderObserver for ProviderMetrics {
 
 struct LiveMetrics {
     websocket: Arc<ws::Registry>,
+    sessions: Arc<session::Sessions>,
+    tools: Arc<tools::Tools>,
     core: PathBuf,
     database_readiness: DatabaseReadiness,
     provider: Arc<Provider>,
@@ -427,11 +453,16 @@ struct LiveMetrics {
 impl MetricsSource for LiveMetrics {
     fn snapshot(&self) -> RuntimeMetrics {
         let ws = self.websocket.metrics();
+        let (live, asks) = self.sessions.live_counts();
         RuntimeMetrics {
             ws_clients: Some(ws.visible_clients),
             ws_backlog: Some((ws.pending_bytes as u64, ws.largest_pending_bytes as u64)),
             core_path: Some(self.core.clone()),
             provider_inflight: self.provider.inflight().into_iter().collect(),
+            live_sessions: Some(live),
+            open_asks: Some(asks),
+            remote_tool_hosts: Some(self.tools.remote_tool_host_count() as u64),
+            terminals: Some(self.tools.terminals().count() as u64),
             ..RuntimeMetrics::default()
         }
     }

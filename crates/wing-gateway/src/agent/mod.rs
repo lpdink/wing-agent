@@ -1,15 +1,25 @@
 //! Session-owned agent turn execution and model request projection.
 
+pub mod aside;
+pub mod compact;
+mod configuration;
 mod control;
 mod history;
 mod prompt;
 mod spill;
 mod stream;
+mod tool_schema;
 mod tools;
+
+pub use configuration::{
+    ConfigurationCommitted, ConfigurationReceipt, ConfigurationUpdate, InstalledConfiguration,
+    InstalledResources, ToolChangeUncertain,
+};
+pub use control::{AnswerClaim, SessionControl};
 
 use std::{
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 use async_trait::async_trait;
@@ -31,7 +41,6 @@ use crate::boundary::{
 };
 
 use self::{
-    control::Control,
     history::{
         Append, Hydrated, Journal, Space, blocks_value, compute, decode_message, document_bytes,
         event, event_payload, event_record, hydrate, identified, media_value, message_record,
@@ -48,29 +57,50 @@ const MAX_INPUTS: usize = 1024;
 type PromptResources = Arc<dyn ResourceSource<Resources = crate::config::Resources>>;
 
 pub fn new(deps: AgentDependencies) -> Result<Arc<dyn AgentFactory>> {
-    Ok(factory(deps, None))
+    Ok(Arc::new(Factory::new(deps, None, Arc::default())))
 }
 
-pub(crate) fn with_resources(
+/// Wires the session owner, booted configuration service and process-wide aside metrics.
+pub fn new_integrated(
     deps: AgentDependencies,
-    resources: PromptResources,
-) -> Arc<dyn AgentFactory> {
-    factory(deps, Some(resources))
+    config: Arc<crate::config::ConfigService>,
+    owner: Arc<dyn compact::HistoryOwner>,
+    aside_metrics: Arc<aside::Metrics>,
+) -> Result<Arc<Factory>> {
+    let mut factory = Factory::new(deps, Some(config), aside_metrics);
+    factory.owner = Some(owner);
+    Ok(Arc::new(factory))
 }
 
-fn factory(deps: AgentDependencies, resources: Option<PromptResources>) -> Arc<dyn AgentFactory> {
-    Arc::new(Factory {
-        deps: Arc::new(deps),
-        workers: Arc::new(Semaphore::new(2)),
-        resources,
-    })
+pub(crate) fn new_staged(
+    deps: AgentDependencies,
+    source: Arc<crate::config::RuntimeConfigSource>,
+    owner: Arc<dyn compact::HistoryOwner>,
+) -> Arc<Factory> {
+    let mut factory = Factory::new(deps, None, Arc::default());
+    factory.resources = Some(source);
+    factory.owner = Some(owner);
+    factory.reload_resources_explicitly = true;
+    Arc::new(factory)
+}
+
+#[cfg(test)]
+fn with_resources(deps: AgentDependencies, resources: PromptResources) -> Arc<dyn AgentFactory> {
+    let mut factory = Factory::new(deps, None, Arc::default());
+    factory.resources = Some(resources);
+    Arc::new(factory)
 }
 
 #[derive(Clone)]
-struct Factory {
+pub struct Factory {
     deps: Arc<AgentDependencies>,
     workers: Arc<Semaphore>,
     resources: Option<PromptResources>,
+    reload_resources_explicitly: bool,
+    config_service: Option<Weak<crate::config::ConfigService>>,
+    owner: Option<Arc<dyn compact::HistoryOwner>>,
+    asides: Arc<aside::Admission>,
+    aside_metrics: Arc<aside::Metrics>,
 }
 
 struct ResourceRefresh {
@@ -81,7 +111,7 @@ struct ResourceRefresh {
 struct ResourceState {
     settings: AgentSettings,
     revision: u64,
-    prepared: Option<prompt::Prompt>,
+    prepared: Option<Arc<(prompt::Prompt, bool)>>,
 }
 
 impl ResourceRefresh {
@@ -109,7 +139,13 @@ impl ResourceRefresh {
             let state = self.state.lock().unwrap();
             (state.settings.clone(), state.revision)
         };
-        let prompt = self.factory.load_prompt(&settings, cancel).await?;
+        let config = self.factory.deps.config.latest_snapshot()?;
+        let generation = config.generation_id();
+        let prompt = self
+            .factory
+            .load_prompt(&settings, generation, cancel)
+            .await?;
+        self.factory.check_generation(generation)?;
         check_cancel(cancel)?;
         let mut state = self.state.lock().unwrap();
         if state.revision != revision {
@@ -118,29 +154,65 @@ impl ResourceRefresh {
                 "session settings changed during resource refresh",
             ));
         }
-        state.prepared = Some(prompt);
+        state.prepared = Some(Arc::new((prompt, prompt::steer(config.as_ref()))));
         Ok(())
     }
 
-    fn take(&self) -> Option<prompt::Prompt> {
-        self.state.lock().unwrap().prepared.take()
+    fn prepared(&self) -> Option<Arc<(prompt::Prompt, bool)>> {
+        self.state.lock().unwrap().prepared.clone()
+    }
+
+    fn finish(&self, prepared: &Arc<(prompt::Prompt, bool)>) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state
+            .prepared
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, prepared))
+        {
+            state.prepared = None;
+            return true;
+        }
+        false
     }
 }
 
-struct Runtime {
+impl Factory {
+    fn new(
+        deps: AgentDependencies,
+        config_service: Option<Arc<crate::config::ConfigService>>,
+        aside_metrics: Arc<aside::Metrics>,
+    ) -> Self {
+        Self {
+            deps: Arc::new(deps),
+            workers: Arc::new(Semaphore::new(2)),
+            resources: None,
+            reload_resources_explicitly: false,
+            config_service: config_service.as_ref().map(Arc::downgrade),
+            owner: None,
+            asides: Arc::default(),
+            aside_metrics,
+        }
+    }
+}
+
+pub struct Runtime {
     factory: Factory,
-    control: Arc<Control>,
+    control: Arc<SessionControl>,
     journal: Arc<Journal>,
-    settings: AgentSettings,
+    settings: Arc<AgentSettings>,
     files: Arc<dyn SessionFiles>,
     memory: Option<Arc<dyn MemoryAccess>>,
     tools: Arc<[ToolDefinition]>,
+    declared_tools: Arc<[ToolDefinition]>,
     prompt: prompt::Prompt,
-    history_bytes: usize,
-    prompt_tokens: Option<u64>,
     steer: bool,
     reload: bool,
     fenced: bool,
+    draft_reset: u64,
+    provider_attempt: Option<u32>,
+    request_blocked: bool,
+    window: compact::Window,
+    compaction: compact::Compaction,
 }
 
 #[async_trait]
@@ -150,22 +222,47 @@ impl AgentFactory for Factory {
         session: AgentSession,
         cancel: &CancellationToken,
     ) -> Result<Box<dyn Agent>> {
+        Ok(Box::new(self.open_controlled(session, cancel).await?))
+    }
+
+    async fn aside(&self, request: AsideRequest, cancel: CancellationToken) -> Result<Document> {
+        aside::run(self, request, cancel).await
+    }
+}
+
+impl Factory {
+    /// Opens the single writer and exposes the typed session control boundary to S3.
+    pub async fn open_controlled(
+        &self,
+        session: AgentSession,
+        cancel: &CancellationToken,
+    ) -> Result<Runtime> {
+        self.open_runtime(session, self.owner.clone(), cancel).await
+    }
+
+    async fn open_runtime(
+        &self,
+        session: AgentSession,
+        owner: Option<Arc<dyn compact::HistoryOwner>>,
+        cancel: &CancellationToken,
+    ) -> Result<Runtime> {
         check_cancel(cancel)?;
-        let config = self.deps.config.snapshot()?;
-        let steer = config
-            .effective()
-            .get("steer")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+        let (config, generation) = self.configuration()?;
+        self.check_provider(config.as_ref(), &session.settings.model.provider_name)?;
+        let steer = prompt::steer(config.as_ref());
         let tools = self.resolve_tools(&session.settings)?;
-        let prompt = self.load_prompt(&session.settings, cancel).await?;
+        let prompt = self
+            .load_prompt(&session.settings, generation, cancel)
+            .await?;
+        self.check_generation(generation)?;
+        check_cancel(cancel)?;
         let history = hydrate(session.history.as_ref(), &self.workers, cancel).await?;
         let mut runtime = Runtime {
             factory: self.clone(),
-            control: Arc::new(Control {
+            control: Arc::new(SessionControl {
                 session_id: session.session_id,
                 resources: Some(ResourceRefresh::new(self.clone(), session.settings.clone())),
-                ..Control::default()
+                ..SessionControl::default()
             }),
             journal: Arc::new(Journal::new(
                 session.history,
@@ -173,55 +270,26 @@ impl AgentFactory for Factory {
                 self.workers.clone(),
                 &history,
             )),
-            settings: session.settings,
+            settings: Arc::new(session.settings),
             files: session.files,
             memory: session.memory,
+            declared_tools: tools.clone(),
             tools,
             prompt,
-            history_bytes: 0,
-            prompt_tokens: None,
             steer,
             reload: false,
             fenced: false,
+            draft_reset: 0,
+            provider_attempt: None,
+            request_blocked: false,
+            window: compact::Window::default(),
+            compaction: compact::Compaction::with_owner(owner),
         };
         runtime.install_history(history, cancel).await?;
-        Ok(Box::new(runtime))
-    }
-
-    async fn aside(&self, _: AsideRequest, cancel: CancellationToken) -> Result<Document> {
-        check_cancel(&cancel)?;
-        Err(GatewayError::new(
-            ErrorKind::Unavailable,
-            "aside is unavailable in this agent implementation",
-        ))
-    }
-}
-
-impl Factory {
-    async fn load_prompt(
-        &self,
-        settings: &AgentSettings,
-        cancel: &CancellationToken,
-    ) -> Result<prompt::Prompt> {
-        let settings = settings.clone();
-        let resources = match &self.resources {
-            Some(source) => Some(
-                source
-                    .clone()
-                    .load_resources(
-                        settings.workspace.clone(),
-                        settings.skill_patterns.clone(),
-                        settings.rule_patterns.clone(),
-                    )
-                    .await?,
-            ),
-            None => None,
-        };
-        compute(&self.workers, cancel, move || match resources {
-            Some(resources) => prompt::from_resources(&settings, resources),
-            None => prompt::load(&settings),
-        })
-        .await
+        self.check_generation(generation)?;
+        check_cancel(cancel)?;
+        runtime.report_context_opened();
+        Ok(runtime)
     }
 
     fn resolve_tools(&self, settings: &AgentSettings) -> Result<Arc<[ToolDefinition]>> {
@@ -231,23 +299,8 @@ impl Factory {
                 "agent tool selection exceeds its limit",
             ));
         }
-        let mut tools = indexmap::IndexMap::new();
-        for reference in &settings.tool_refs {
-            let tool = self.deps.tools.resolve(reference)?;
-            let name = tool.effective_llm_name().to_owned();
-            if let Some(existing) = tools.get(&name) {
-                let existing: &ToolDefinition = existing;
-                if tool.namespace != existing.namespace || tool.name != existing.name {
-                    return Err(GatewayError::new(
-                        ErrorKind::Conflict,
-                        format!("ambiguous agent tool name: {name}"),
-                    ));
-                }
-            } else {
-                tools.insert(name, tool);
-            }
-        }
-        let mut tools: Vec<_> = tools.into_values().collect();
+        let mut tools =
+            crate::config::resolve_tools(self.deps.tools.as_ref(), &settings.tool_refs)?;
         tools.sort_by(|a, b| a.effective_llm_name().cmp(b.effective_llm_name()));
         Ok(tools.into())
     }
@@ -264,28 +317,24 @@ impl Agent for Runtime {
         settings: AgentSettings,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        self.check_not_fenced()?;
-        check_cancel(cancel)?;
-        let tools = self.factory.resolve_tools(&settings)?;
-        let request = self.control.request_snapshot()?;
-        let messages = request.prefix.messages;
-        let prompt = self.factory.load_prompt(&settings, cancel).await?;
-        let (prompt, messages) = compute(&self.factory.workers, cancel, move || {
-            let messages = std::iter::once(prompt.message())
-                .chain(messages.iter().skip(1).cloned())
-                .collect();
-            Ok((prompt, messages))
-        })
-        .await?;
-        check_cancel(cancel)?;
-        if let Some(owner) = &self.control.resources {
-            owner.reset(settings.clone());
-        }
-        self.settings = settings;
-        self.tools = tools;
-        self.prompt = prompt;
-        self.install_prefix(messages);
-        Ok(())
+        self.apply_configuration(
+            RequestContext {
+                session_id: self.control.session_id.clone(),
+                request_id: String::new(),
+                client_id: None,
+            },
+            ConfigurationUpdate::Settings {
+                settings: Box::new(settings),
+                rebind_tools: false,
+            },
+            true,
+            cancel,
+        )
+        .await
+    }
+
+    async fn apply_resource_refresh(&mut self, cancel: &CancellationToken) -> Result<()> {
+        self.apply_prepared_resources(cancel).await
     }
 
     async fn run_turn(
@@ -300,27 +349,13 @@ impl Agent for Runtime {
                 "turn session does not match agent",
             ));
         }
-        if let Some(prompt) = self
-            .control
-            .resources
-            .as_ref()
-            .and_then(ResourceRefresh::take)
-        {
-            let prefix = self.control.request_snapshot()?.prefix.messages;
-            self.prompt = prompt;
-            if !self.reload {
-                self.install_prefix(
-                    std::iter::once(self.prompt.message())
-                        .chain(prefix.iter().skip(1).cloned())
-                        .collect(),
-                );
-            }
-        }
-        if self.reload {
+        if self.reload || self.compaction.owner.is_some() || self.control.has_prepared_resources() {
             let reload = async {
                 check_cancel(&cancel)?;
-                let history = self.journal.reload(&cancel).await?;
-                self.install_history(history, &cancel).await?;
+                if self.reload || self.compaction.owner.is_some() {
+                    self.reconcile_history(&input.context, &cancel).await?;
+                }
+                self.apply_prepared_resources(&cancel).await?;
                 check_cancel(&cancel)
             }
             .await;
@@ -329,6 +364,9 @@ impl Agent for Runtime {
                     self.publish_dropped(&input.context, &input.messages);
                 }
                 if error.kind == ErrorKind::Cancelled && cancel.is_cancelled() {
+                    if let Err(error) = self.stop_compaction(&input.context, true).await {
+                        self.publish_failure(&input.context, &error);
+                    }
                     return self.interrupted();
                 }
                 self.publish_failure(&input.context, &error);
@@ -345,8 +383,17 @@ impl Agent for Runtime {
         let context = input.context.clone();
         let work = self.run(&mut input, &mut turn, &cancel).await;
         self.control.set_progress(None);
+        if cancel.is_cancelled()
+            && let Err(error) = self.stop_compaction(&context, true).await
+        {
+            self.publish_failure(&context, &error);
+        }
         match work {
             Ok(End::Interrupted) => self.interrupted(),
+            Ok(End::FailedProvider(error)) => {
+                self.settle(&context, turn, "error_during_execution", Some(error.detail))
+                    .await
+            }
             Ok(End::Success) => self.settle(&context, turn, "success", None).await,
             Ok(End::MaxTurns) => {
                 let limit = self.settings.max_turns.unwrap_or_default();
@@ -362,8 +409,7 @@ impl Agent for Runtime {
                 self.interrupted()
             }
             Err(error) if error.kind == ErrorKind::WriteUncertain => {
-                self.fenced = true;
-                self.control.set_request(None);
+                self.fence();
                 self.publish_failure(&context, &error);
                 Err(error)
             }
@@ -386,22 +432,47 @@ impl Agent for Runtime {
 
     async fn compact(
         &mut self,
-        _: RequestContext,
-        _: Option<String>,
+        context: RequestContext,
+        instruction: Option<String>,
         cancel: CancellationToken,
     ) -> Result<Document> {
-        check_cancel(&cancel)?;
-        Err(GatewayError::new(
-            ErrorKind::Unavailable,
-            "context compaction is unavailable in this agent implementation",
-        ))
+        let result = async {
+            self.apply_prepared_resources(&cancel).await?;
+            self.manual_compact(&context, instruction, &cancel).await
+        }
+        .await;
+        match result {
+            Err(error) if error.kind == ErrorKind::Cancelled => Err(GatewayError::new(
+                ErrorKind::Conflict,
+                "compaction interrupted",
+            )),
+            Err(error) if error.kind == ErrorKind::WriteUncertain => {
+                self.fence();
+                self.publish_failure(&context, &error);
+                Err(error)
+            }
+            other => other,
+        }
     }
 
-    async fn close(self: Box<Self>) -> Result<()> {
-        self.control.set_request(None);
+    async fn close(mut self: Box<Self>) -> Result<()> {
+        self.control.updates.close();
+        self.control.clear_request();
         self.control.set_progress(None);
-        // Agent's exclusive owner waits for run_turn before close can obtain the handle.
-        Ok(())
+        let context = RequestContext {
+            session_id: self.control.session_id.clone(),
+            request_id: String::new(),
+            client_id: None,
+        };
+        self.stop_compaction(&context, false).await
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.control.updates.close();
+        self.control.clear_request();
+        self.control.set_progress(None);
     }
 }
 
@@ -429,14 +500,24 @@ impl Turn {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
 enum End {
     Success,
     MaxTurns,
     Interrupted,
+    FailedProvider(GatewayError),
 }
 
 impl Runtime {
+    pub fn session_control(&self) -> Arc<SessionControl> {
+        self.control.clone()
+    }
+
+    fn fence(&mut self) {
+        self.fenced = true;
+        self.control.clear_request();
+        self.control.updates.close();
+    }
+
     fn check_not_fenced(&self) -> Result<()> {
         if self.fenced {
             return Err(GatewayError::new(
@@ -457,28 +538,28 @@ impl Runtime {
         history: Hydrated,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let system = self.prompt.message();
-        let messages = compute(&self.factory.workers, cancel, move || {
-            Ok(std::iter::once(system).chain(history.messages).collect())
-        })
-        .await?;
-        self.prompt_tokens = history.prompt_tokens;
-        self.history_bytes = history.bytes;
-        self.install_prefix(messages);
-        Ok(())
+        self.install_compaction_state(history, cancel).await
     }
 
     fn install_prefix(&self, messages: Arc<[ModelMessage]>) {
-        self.control.set_request(Some(AgentRequestSnapshot {
-            prefix: RequestSnapshot {
-                messages,
-                tools: self.tools.clone(),
-                cache_parts: self.prompt.parts.clone(),
+        self.control.set_request(
+            AgentRequestSnapshot {
+                prefix: RequestSnapshot {
+                    messages,
+                    tools: self.declared_tools.clone(),
+                    cache_parts: self.prompt.parts.clone(),
+                },
+                model: self.settings.model.clone(),
+                thinking: self.settings.thinking,
+                reasoning_effort: self.settings.reasoning_effort.clone(),
             },
-            model: self.settings.model.clone(),
-            thinking: self.settings.thinking,
-            reasoning_effort: self.settings.reasoning_effort.clone(),
-        }));
+            InstalledConfiguration {
+                settings: self.settings.clone(),
+                resources: self.prompt.resources.clone(),
+                executable_tools: self.tools.clone(),
+            },
+            self.request_blocked,
+        );
     }
 
     fn can_call(&self, turns: u64) -> bool {
@@ -493,6 +574,10 @@ impl Runtime {
         turn: &mut Turn,
         cancel: &CancellationToken,
     ) -> Result<End> {
+        if let Err(error) = self.take_configuration(false).await {
+            self.publish_dropped(&input.context, &input.messages);
+            return Err(error);
+        }
         let initial = match self
             .commit_input(&input.context, &input.messages, true, cancel)
             .await
@@ -505,20 +590,60 @@ impl Runtime {
                 return Err(error);
             }
         };
-        self.publish_input(initial)?;
+        let mut just_compacted = self.publish_input(&input.context, initial).await?;
         input.messages.clear();
         let context = input.context.clone();
+        let mut overflow_recovered = false;
         loop {
             if cancel.is_cancelled() {
                 return Ok(End::Interrupted);
             }
+            self.take_configuration(false).await?;
             if !self.can_call(turn.rounds) {
                 return Ok(End::MaxTurns);
             }
-            self.check_context_budget()?;
-            let mut generated = match self.generate_validated(&context, turn, cancel).await? {
+            let generated = match self
+                .generate_validated(&context, turn, std::mem::take(&mut just_compacted), cancel)
+                .await
+            {
+                Err(error) if !overflow_recovered && compact::is_context_overflow(&error) => {
+                    match self.recover_overflow(&context, cancel).await {
+                        Ok(true) => {
+                            overflow_recovered = true;
+                            just_compacted = true;
+                            continue;
+                        }
+                        Ok(false) => return Err(error),
+                        Err(recovery)
+                            if matches!(
+                                recovery.kind,
+                                ErrorKind::Cancelled
+                                    | ErrorKind::WriteUncertain
+                                    | ErrorKind::Lagged
+                            ) =>
+                        {
+                            return Err(recovery);
+                        }
+                        Err(recovery) => {
+                            return Err(GatewayError::new(
+                                error.kind,
+                                format!("{error}; context recovery failed: {recovery}"),
+                            ));
+                        }
+                    }
+                }
+                other => other?,
+            };
+            let generation_settings = self.settings.clone();
+            let mut generated = match generated {
                 Generation::Complete(generated) => generated,
-                Generation::Interrupted(partial) => {
+                Generation::Interrupted {
+                    partial,
+                    terminal_error,
+                } => {
+                    if terminal_error.is_some() {
+                        turn.record_usage(partial.usage.as_ref());
+                    }
                     if !partial.blocks.is_empty() {
                         let calls = partial.calls();
                         let executions = calls
@@ -530,12 +655,14 @@ impl Runtime {
                             partial,
                             calls,
                             executions,
+                            &generation_settings,
                             &CancellationToken::new(),
                         )
                         .await?;
                     }
-                    return Ok(End::Interrupted);
+                    return Ok(terminal_error.map_or(End::Interrupted, End::FailedProvider));
                 }
+                Generation::MaxTurns => return Ok(End::MaxTurns),
                 Generation::Incomplete { .. } => {
                     unreachable!("validated generation resolved incomplete stream")
                 }
@@ -547,6 +674,9 @@ impl Runtime {
             }
             turn.record_usage(generated.usage.as_ref());
             if !calls.is_empty() {
+                if !cancel.is_cancelled() {
+                    self.take_configuration(false).await?;
+                }
                 self.journal
                     .reserve_tools(Space {
                         bytes: generated
@@ -557,7 +687,9 @@ impl Runtime {
                     })
                     .await?;
             }
-            let executions = self.execute_batch(&context, &calls, cancel).await;
+            let executions = self
+                .execute_batch(&context, &calls, &generation_settings, cancel)
+                .await;
             let stopped = cancel.is_cancelled();
             if stopped {
                 generated.stop_reason = Some("interrupted".into());
@@ -569,6 +701,7 @@ impl Runtime {
                     generated,
                     calls,
                     executions,
+                    &generation_settings,
                     &CancellationToken::new(),
                 )
                 .await?;
@@ -589,8 +722,9 @@ impl Runtime {
                 return Ok(End::Interrupted);
             }
             turn.rounds += 1;
+            self.take_configuration(false).await?;
             if executed {
-                self.steer(input, turn.rounds, cancel).await?;
+                just_compacted = self.steer(input, turn.rounds, cancel).await?;
             }
             self.publish_stats(&context);
             if !used_tools {
@@ -604,12 +738,12 @@ impl Runtime {
         input: &mut TurnInput,
         rounds: u64,
         cancel: &CancellationToken,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(batch) = input
             .reserve_steer(self.steer, self.can_call(rounds), cancel)
             .await?
         else {
-            return Ok(());
+            return Ok(false);
         };
         let result = self
             .commit_input(&input.context, batch.messages(), false, cancel)
@@ -629,16 +763,14 @@ impl Runtime {
             }
             Err(_) => SteerDisposition::Retry,
         };
-        let settlement = batch.settle(disposition).await;
-        let result = match result {
-            Ok(events) => self.publish_input(events),
-            Err(error) => Err(error),
-        };
-        if let Err(error) = settlement {
-            let cause = result
-                .as_ref()
-                .err()
-                .map_or("input committed", |append| append.detail.as_str());
+        if let Err(error) = batch.settle(disposition).await {
+            let cause = match result {
+                Ok(events) => self
+                    .publish_committed(std::iter::once(events.committed).chain(events.facts))
+                    .err()
+                    .map_or_else(|| "input committed".into(), |publish| publish.detail),
+                Err(append) => append.detail,
+            };
             return Err(GatewayError::new(
                 ErrorKind::WriteUncertain,
                 format!(
@@ -647,6 +779,10 @@ impl Runtime {
                 ),
             ));
         }
+        let result = match result {
+            Ok(events) => self.publish_input(&input.context, events).await,
+            Err(error) => Err(error),
+        };
         if disposition == SteerDisposition::Uncertain {
             return result.map_err(|error| {
                 GatewayError::new(
@@ -705,19 +841,65 @@ impl Runtime {
                 sender: message.sender,
             })
             .collect::<Vec<_>>();
-        let context = context.clone();
         let workspace = self.settings.workspace.clone();
-        let (events, records) = compute(&self.factory.workers, cancel, move || {
-            prepare_input(&context, &owned, workspace.as_deref(), initial)
-        })
-        .await?;
-        self.commit_messages(records, Append::Regular, cancel)
+        let context_for_input = context.clone();
+        let (mut events, mut records, input_tokens) =
+            compute(&self.factory.workers, cancel, move || {
+                let (events, records) =
+                    prepare_input(&context_for_input, &owned, workspace.as_deref(), initial)?;
+                let (_, tokens) = compact::project(&[Arc::new(records[0].clone())], None)?;
+                Ok((events, records, tokens))
+            })
             .await?;
+        let cut = if self.can_call(0) {
+            self.pending_cut(context, input_tokens, false, cancel)
+                .await?
+        } else {
+            None
+        };
+        if let Some(cut) = cut {
+            self.apply_pending(context, cut, records, cancel).await?;
+            events.compacted = true;
+        } else {
+            records.extend(events.started.iter().map(event_record));
+            self.commit_messages(records, Append::Regular, cancel)
+                .await?;
+        }
         Ok(events)
     }
 
-    fn publish_input(&self, events: InputEvents) -> Result<()> {
-        self.publish_committed(std::iter::once(events.committed).chain(events.facts))
+    async fn publish_input(&self, context: &RequestContext, events: InputEvents) -> Result<bool> {
+        let ids = if events.compacted {
+            events.committed.fields["origin_request_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let published =
+            self.publish_committed(std::iter::once(events.committed).chain(events.facts));
+        if events.compacted {
+            self.refresh_history(context, compact::RefreshCause::Compaction, ids)
+                .await?;
+        }
+        published?;
+        if let Some(started) = events.started {
+            if events.compacted {
+                self.journal
+                    .append(
+                        vec![event_record(&started)],
+                        Append::Regular,
+                        &CancellationToken::new(),
+                    )
+                    .await?;
+            }
+            self.publish_committed([started])?;
+        }
+        Ok(events.compacted)
     }
 
     fn publish_committed(
@@ -763,39 +945,63 @@ impl Runtime {
         kind: Append,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let current = self.control.request_snapshot()?.prefix.messages;
-        let previous = self.history_bytes;
-        let (records, messages, bytes) = compute(&self.factory.workers, cancel, move || {
-            let (mut projected, mut bytes) = (Vec::new(), previous);
-            for record in &records {
-                let Some(id) = record.get("uuid").and_then(Value::as_str) else {
-                    continue;
-                };
-                if record.get("role").and_then(Value::as_str) == Some("event") {
-                    continue;
-                }
-                let message = decode_message(record, id).map_err(|()| {
-                    GatewayError::new(ErrorKind::Internal, "could not project new history message")
-                })?;
-                bytes = bytes.saturating_add(document_bytes(record)?);
-                projected.push(message);
-            }
-            if bytes > history::MAX_HISTORY_BYTES {
-                return Err(GatewayError::new(
-                    ErrorKind::HistoryTooLarge,
-                    "agent context exceeds its byte budget",
-                ));
-            }
+        let current = self.control.stored_prefix()?.messages;
+        let messages = self
+            .append_messages(current, records, kind, cancel, || Ok(()))
+            .await?;
+        self.install_prefix(messages);
+        Ok(())
+    }
+
+    async fn append_messages(
+        &mut self,
+        current: Arc<[ModelMessage]>,
+        records: Vec<Document>,
+        kind: Append,
+        cancel: &CancellationToken,
+        precommit: impl FnOnce() -> Result<()> + Send,
+    ) -> Result<Arc<[ModelMessage]>> {
+        let (records, raw, messages, estimate) =
+            compute(&self.factory.workers, cancel, move || {
+                let raw = records
+                    .iter()
+                    .filter(|row| row["role"] != "event")
+                    .cloned()
+                    .map(Arc::new)
+                    .collect::<Vec<_>>();
+                let (projected, estimate) = compact::project(&raw, None)?;
+                Ok((
+                    records,
+                    raw,
+                    current.iter().cloned().chain(projected).collect(),
+                    estimate,
+                ))
+            })
+            .await?;
+        self.journal
+            .append_checked(records, kind, cancel, precommit)
+            .await?;
+        self.window.records.extend(raw);
+        self.window.estimate = self.window.estimate.saturating_add(estimate);
+        Ok(messages)
+    }
+
+    async fn commit_rejected_text(&mut self, generated: Generated) -> Result<()> {
+        let token = CancellationToken::new();
+        let model = self.settings.model.model_name.clone();
+        let workspace = self.settings.workspace.clone();
+        let (record, tokens) = compute(&self.factory.workers, &token, move || {
             Ok((
-                records,
-                current.iter().cloned().chain(projected).collect(),
-                bytes,
+                assistant_record(&generated, &model, workspace.as_deref()),
+                prompt_tokens(&generated),
             ))
         })
         .await?;
-        self.journal.append(records, kind, cancel).await?;
-        self.history_bytes = bytes;
-        self.install_prefix(messages);
+        self.commit_messages(vec![record], Append::Pair, &token)
+            .await?;
+        if let Some(tokens) = tokens {
+            self.window.anchor = Some((self.window.records.len() - 1, tokens));
+        }
         Ok(())
     }
 
@@ -805,17 +1011,15 @@ impl Runtime {
         generated: Generated,
         calls: Vec<ToolCall>,
         executions: Vec<Execution>,
+        generation_settings: &AgentSettings,
         cancel: &CancellationToken,
     ) -> Result<Vec<Execution>> {
-        let model = self.settings.model.model_name.clone();
-        let workspace = self.settings.workspace.clone();
+        let calls_count = calls.len();
+        let model = generation_settings.model.model_name.clone();
+        let workspace = generation_settings.workspace.clone();
         let ctx = context.clone();
         let (records, events, executions, prompt_tokens) = compute(&self.factory.workers, cancel, move || {
-            let record = message_record("assistant", object(json!({
-                "content_blocks": blocks_value(&generated.blocks), "usage": generated.usage.as_ref().map(usage_document),
-                "stop_reason": generated.stop_reason, "workspace": workspace.as_deref().map(Path::to_string_lossy),
-                "model_name": generated.usage.as_ref().is_none_or(|usage| usage.model.is_empty()).then_some(&model),
-            })));
+            let record = assistant_record(&generated, &model, workspace.as_deref());
             let assistant = identified(event(&ctx, "assistant_turn", object(json!({
                 "content_blocks": generated.wire_blocks(), "ts": record.get("ts"),
                 "model": model, "stop_reason": generated.wire_stop_reason(), "usage": generated.usage_wire(),
@@ -828,7 +1032,7 @@ impl Runtime {
                 }
                 events.push(execution.committed_event(&ctx, call));
             }
-            let tokens = generated.usage.as_ref().map(|usage| usage.prompt_tokens).filter(|&n| n > 0);
+            let tokens = prompt_tokens(&generated);
             Ok((records, events, executions, tokens))
         }).await?;
         if let Err(mut error) = self.commit_messages(records, Append::Pair, cancel).await {
@@ -854,35 +1058,19 @@ impl Runtime {
             return Err(error);
         }
         self.control.set_progress(None);
-        self.prompt_tokens = prompt_tokens.or(self.prompt_tokens);
+        if let Some(tokens) = prompt_tokens {
+            self.window.anchor = Some((self.window.records.len() - 1 - calls_count, tokens));
+        }
         self.publish_committed(events)?;
         Ok(executions)
     }
 
-    fn check_context_budget(&self) -> Result<()> {
-        let limit = self.settings.model.context_window_tokens as u64;
-        if limit > 0 && self.context_tokens() >= limit {
-            return Err(GatewayError::new(
-                ErrorKind::HistoryTooLarge,
-                "context window is full; automatic compaction is unavailable",
-            ));
-        }
-        Ok(())
-    }
-
-    fn context_tokens(&self) -> u64 {
-        self.prompt_tokens
-            .unwrap_or((self.history_bytes / 4) as u64)
-    }
-
     fn publish_stats(&self, context: &RequestContext) {
-        if let Ok(snapshot) = self.control.request_snapshot() {
-            let _ = self.journal.publish(event(context, "context_stats", object(json!({
-                "message_count": snapshot.prefix.messages.len() - 1, "total_tokens": self.context_tokens(),
-                "context_window_tokens": self.settings.model.context_window_tokens,
-                "system_prompt_parts": [],
-            }))));
-        }
+        let _ = self.journal.publish(event(
+            context,
+            "context_stats",
+            self.context_stats().fields(),
+        ));
     }
 
     fn publish_failure(&self, context: &RequestContext, error: &GatewayError) {
@@ -935,8 +1123,7 @@ impl Runtime {
             .await
         {
             if failure.kind == ErrorKind::WriteUncertain {
-                self.fenced = true;
-                self.control.set_request(None);
+                self.fence();
             } else {
                 self.reload = true;
             }
@@ -958,9 +1145,32 @@ impl Runtime {
     }
 }
 
+fn assistant_record(generated: &Generated, model: &str, workspace: Option<&Path>) -> Document {
+    message_record(
+        "assistant",
+        object(json!({
+            "content_blocks": blocks_value(&generated.blocks),
+            "usage": generated.usage.as_ref().map(usage_document),
+            "stop_reason": generated.stop_reason,
+            "workspace": workspace.map(Path::to_string_lossy),
+            "model_name": generated.usage.as_ref().is_none_or(|usage| usage.model.is_empty()).then_some(model),
+        })),
+    )
+}
+
+fn prompt_tokens(generated: &Generated) -> Option<u64> {
+    generated
+        .usage
+        .as_ref()
+        .map(|usage| usage.prompt_tokens)
+        .filter(|&n| n > 0)
+}
+
 struct InputEvents {
     committed: crate::boundary::event::Event,
     facts: Vec<crate::boundary::event::Event>,
+    started: Option<crate::boundary::event::Event>,
+    compacted: bool,
 }
 
 fn prepare_input(
@@ -1019,7 +1229,7 @@ fn prepare_input(
             "content": content, "sender": sender_kind, "media": media_value(&media, false), "origin_session_id": origin,
         })),
     );
-    let mut facts: Vec<_> = messages
+    let facts: Vec<_> = messages
         .iter()
         .map(|message| {
             identified(event(
@@ -1032,13 +1242,19 @@ fn prepare_input(
             ))
         })
         .collect();
-    if initial {
-        facts.push(identified(event(context, "turn_started", Document::new())));
-    }
+    let started = initial.then(|| identified(event(context, "turn_started", Document::new())));
     let records = std::iter::once(user)
         .chain(facts.iter().map(event_record))
         .collect();
-    Ok((InputEvents { committed, facts }, records))
+    Ok((
+        InputEvents {
+            committed,
+            facts,
+            started,
+            compacted: false,
+        },
+        records,
+    ))
 }
 
 fn sender(input: &InboundMessage) -> &'static str {

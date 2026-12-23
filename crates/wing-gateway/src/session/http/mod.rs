@@ -14,6 +14,7 @@ use crate::boundary::event::ConnectionRegistry;
 mod binding;
 mod dto;
 mod list;
+mod replay;
 mod routes;
 mod wire;
 
