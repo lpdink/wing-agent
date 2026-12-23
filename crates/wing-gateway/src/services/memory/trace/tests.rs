@@ -712,13 +712,16 @@ async fn slow_read_isolation_capacity_fairness_scan_errors_and_shutdown() {
     source.release.add_permits(1);
     source.scan_failure.store(false, Ordering::Release);
     timeout(Duration::from_secs(5), async {
-        while index.metrics().scan_failed {
+        loop {
+            if !index.metrics().scan_failed && items(&fixture.search("celestine").await).len() == 1
+            {
+                break;
+            }
             tokio::task::yield_now().await;
         }
     })
     .await
     .unwrap();
-    assert_eq!(items(&fixture.search("celestine").await).len(), 1);
     timeout(Duration::from_secs(2), fixture.memory.shutdown.shutdown())
         .await
         .unwrap()
@@ -955,7 +958,7 @@ async fn paged_discovery_backfills_and_detects_growth_among_saturated_gzip_reade
 }
 
 #[tokio::test]
-async fn diagnostic_faults_are_retried_and_metrics_recount_after_lost_commit() {
+async fn lost_commit_receipt_is_rechecked_without_double_counting() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = Fixture::open(dir.path(), true).await;
     let real = fixture.storage.memory_db.clone();
