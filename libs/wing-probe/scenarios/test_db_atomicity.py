@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -72,13 +73,19 @@ async def test_audit_rollback_does_not_leave_phantom_usage(probe: Probe) -> None
             "BEGIN SELECT RAISE(ROLLBACK, 'forced audit rollback'); END"
         )
         try:
-            failed_audit = await session.chat("trigger audit rollback")
+            with probe.provider.hold_first_content(ATOMICITY_MODEL) as reached:
+                await session.send("trigger audit rollback")
+                await asyncio.wait_for(reached.wait(), 5)
+                await _assert_audit_matches_usage(
+                    probe, db_path, prompts=[], messages=1
+                )
+            failed_audit = await session.watch.expect("turn_result")
             assert failed_audit.data["subtype"] == "success", failed_audit.data
             assert failed_audit.data["usage"]["input_tokens"] == 101
             await _assert_audit_matches_usage(probe, db_path, prompts=[], messages=1)
             after = (await scrape_metrics(http)).samples[write_failed].value
-            # 单行写与块外补写各失败一次。若同批还有用户消息，整批会先回滚一次。
-            assert after - (before.value if before is not None else 0) in (2, 3)
+            # 用户消息已单独提交，单行写和块外补写各失败一次。
+            assert after - (before.value if before is not None else 0) == 2
         finally:
             conn.execute("DROP TRIGGER probe_fail_llm")
 

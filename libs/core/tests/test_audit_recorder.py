@@ -14,6 +14,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from wing.audit import install
 from wing.audit.recorder import AuditRecorder
 from wing.db import get_database
@@ -358,7 +360,9 @@ def test_writer_limits_in_flight_rows_and_recovers(tmp_path, monkeypatch):
     warning = Mock()
     monkeypatch.setattr(writer.log, "warning", warning)
     monkeypatch.setattr(writer, "record_error", errors)
-    monkeypatch.setattr(writer, "_CAPACITY", 2)
+    monkeypatch.setattr(writer, "_CAPACITY", 4)
+    monkeypatch.setattr(writer, "_BATCH_SIZE", 1)
+    second, resume = threading.Event(), threading.Event()
     started = threading.Event()
     release = threading.Event()
     write = writer.write_batch
@@ -368,6 +372,8 @@ def test_writer_limits_in_flight_rows_and_recovers(tmp_path, monkeypatch):
             started.set()
             release.wait(5)
             raise RuntimeError("injected failure")
+        second.set()
+        resume.wait(5)
         write(db, rows)
 
     monkeypatch.setattr(writer, "write_batch", block_first)
@@ -376,16 +382,25 @@ def test_writer_limits_in_flight_rows_and_recovers(tmp_path, monkeypatch):
         recorder.on_event(_llm_event())
         assert started.wait(2)
         recorder.on_event(_llm_event(prompt_tokens=2))
-        recorder.on_event(_llm_event(prompt_tokens=3))
+        for i in (3, 4, 5):
+            recorder.on_event(_llm_event(prompt_tokens=i))
         errors.assert_called_once_with("db", "audit_dropped")
         assert "usage may be incomplete" in warning.call_args.args[0]
+        release.set()
+        assert second.wait(2)
+        recorder.on_event(_llm_event(prompt_tokens=6))
+        recorder.on_event(_llm_event(prompt_tokens=7))
+        assert errors.call_count == 2 and warning.call_count == 1
     finally:
         release.set()
+        resume.set()
         recorder.stop()
-    assert "below capacity" in warning.call_args.args[0]
-    assert [row[0] for row in db.query("SELECT prompt_tokens FROM audit_llm_call")] == [
-        2
-    ]
+    assert warning.call_count == 2 and "queue recovered" in warning.call_args.args[0]
+    assert warning.call_args.args[1] == 2
+    assert [
+        row[0]
+        for row in db.query("SELECT prompt_tokens FROM audit_llm_call ORDER BY id")
+    ] == [2, 3, 4, 6]
     db.close()
 
 
@@ -436,3 +451,31 @@ def test_gateway_writer_has_its_own_connection(monkeypatch):
         recorder.stop()
     assert connections[0] is not shared and not connections[0].ready
     assert shared.ready
+
+
+def test_usage_barrier_is_bounded_and_wakes_on_writer_failure(tmp_path, monkeypatch):
+    import threading
+    from wing.audit import writer
+
+    recorder, db = _recorder(tmp_path)
+    release = threading.Event()
+
+    def fail(self):
+        release.wait(5)
+        raise RuntimeError("dequeue failed")
+
+    monkeypatch.setattr(writer.AuditWriter, "_take_batch", fail)
+    monkeypatch.setattr(writer, "_FLUSH_TIMEOUT_SECONDS", 0.01)
+    recorder.start()
+    try:
+        recorder.on_event(_llm_event())
+        with pytest.raises(writer.AuditUnavailable, match="timed out"):
+            recorder.flush()
+        monkeypatch.setattr(writer, "_FLUSH_TIMEOUT_SECONDS", 2)
+        release.set()
+        with pytest.raises(writer.AuditUnavailable, match="stopped"):
+            recorder.flush()
+    finally:
+        release.set()
+        recorder.stop()
+        db.close()

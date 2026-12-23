@@ -15,6 +15,11 @@ from wing.telemetry.errors import record_error
 _CAPACITY = 4096
 _BATCH_SIZE = 128
 _BATCH_SECONDS = 0.05
+_FLUSH_TIMEOUT_SECONDS = 5.0
+
+
+class AuditUnavailable(RuntimeError):
+    """The usage read barrier could not reach the requested audit position."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +56,7 @@ class AuditWriter:
         self._condition = threading.Condition()
         self._accepted = self._finished = self._flush_to = 0
         self._closing = False
+        self._stopped = False
         self._dropped = 0
         self._thread = threading.Thread(
             target=self._run, name="wing-audit", daemon=True
@@ -79,7 +85,15 @@ class AuditWriter:
         with self._condition:
             target = self._flush_to = self._accepted
             self._condition.notify_all()
-            self._condition.wait_for(lambda: self._finished >= target)
+            reached = self._condition.wait_for(
+                lambda: self._stopped or self._finished >= target,
+                timeout=_FLUSH_TIMEOUT_SECONDS,
+            )
+            if not reached or self._stopped:
+                record_error("db", "audit_unavailable")
+                raise AuditUnavailable(
+                    "audit writer stopped" if self._stopped else "audit flush timed out"
+                )
 
     def close(self) -> None:
         with self._condition:
@@ -122,12 +136,17 @@ class AuditWriter:
                 finally:
                     with self._condition:
                         self._finished += len(rows)
-                        dropped, self._dropped = self._dropped, 0
+                        dropped = 0
+                        if self._accepted - self._finished <= _CAPACITY // 2:
+                            dropped, self._dropped = self._dropped, 0
                         self._condition.notify_all()
                 if dropped:
-                    log.warning(
-                        "audit: queue drained below capacity, dropped %d rows", dropped
-                    )
+                    log.warning("audit: queue recovered, dropped %d rows", dropped)
+        except Exception:
+            log.exception("audit: writer stopped unexpectedly")
         finally:
+            with self._condition:
+                self._closing = self._stopped = True
+                self._condition.notify_all()
             if self._database is None and db is not None:
                 db.close()

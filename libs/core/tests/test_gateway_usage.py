@@ -48,6 +48,17 @@ class TestUsageEndpoint:
             with TestClient(server._app) as test_client:
                 yield test_client
 
+    def test_audit_barrier_failure_is_visible(self, client, monkeypatch):
+        from wing.audit import AuditUnavailable, audit_recorder
+
+        def unavailable():
+            raise AuditUnavailable("audit flush timed out")
+
+        monkeypatch.setattr(audit_recorder, "flush", unavailable)
+        response = client.get("/api/usage")
+        assert response.status_code == 503
+        assert response.json()["detail"] == "audit flush timed out"
+
     def _create(self, client: TestClient, **body: Any) -> dict[str, Any]:
         response = client.post("/api/session/create", json=body)
         assert response.status_code == 200, response.text
