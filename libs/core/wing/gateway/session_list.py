@@ -99,7 +99,7 @@ class SessionListWatch:
 
         def snapshot() -> list[SessionListRow]:
             if scan.cancelled.is_set():
-                return []
+                raise ValueError("session list snapshot invalidated")
             return [_list_row(row) for row in read_all()]
 
         # 扫描期间旧订阅照常消费增量。为新快照单独记脏，避免漏掉已 flush 的变更。

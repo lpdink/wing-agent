@@ -583,14 +583,19 @@ async def list_sessions(
     # 纯磁盘扫描（每个会话一份 metadata.json + 内容检查 + 行装配；351 会话实测 16–50 ms）挪进 worker 线程：
     # 本 handler 在事件循环上，同步跑会把整条循环按住（WS 出口 / 心跳 / 其它请求一起停摆）。线程池里只剩磁盘读
     # + 纯函数投影——内存会话的运行态与 config 都在下面这一行（loop 上）先取好。
-    sessions = await asyncio.to_thread(
-        server.runtime.list_sessions,
-        statuses=statuses,
-        tags=tags,
-        parent=parent_filter,
-        config=get_config(),
-        live=server.runtime.snapshot_live_sessions(),
-    )
+    try:
+        sessions = await asyncio.to_thread(
+            server.runtime.list_sessions,
+            statuses=statuses,
+            tags=tags,
+            parent=parent_filter,
+            config=get_config(),
+            live=server.runtime.snapshot_live_sessions(),
+        )
+    except OSError as exc:
+        raise HTTPException(
+            status_code=503, detail="session list temporarily unavailable"
+        ) from exc
     return SessionListResponse(sessions=sessions)
 
 

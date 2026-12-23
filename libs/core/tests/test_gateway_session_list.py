@@ -48,6 +48,20 @@ def test_session_list_http_contract(
                     headers=headers,
                 )
                 assert rejected.status_code == 403
+            with monkeypatch.context() as fault:
+                fault.setattr(
+                    server.runtime, "list_sessions", Mock(side_effect=OSError("I/O"))
+                )
+                assert client.get(BASE).status_code == 503
+                assert (
+                    client.post(
+                        f"{BASE}/subscribe",
+                        json={"generation": 1, "token": token},
+                        headers=headers,
+                    ).status_code
+                    == 503
+                )
+                assert not server.session_list._scans
             result = client.post(
                 f"{BASE}/subscribe",
                 json={"generation": 1, "token": token},
@@ -413,3 +427,48 @@ def test_list_metadata_stat_failure_is_not_a_removal(tmp_path, monkeypatch):
         with pytest.raises(OSError, match="injected"):
             store.read_summary("live")
     assert store.read_summary("live") is not None
+
+
+@pytest.mark.asyncio
+async def test_unreadable_history_resets_live_subscribers_without_removing_rows(
+    tmp_path, monkeypatch
+):
+    from wing.store import FileSessionStore
+
+    store = FileSessionStore(tmp_path)
+    (tmp_path / "cold").mkdir()
+    (tmp_path / "cold" / "history.jsonl").write_text(
+        '{"role":"user","content":"title"}\n'
+    )
+
+    def read(sid):
+        summary = store.read_summary(sid)
+        return SessionInfo(id=sid, name=summary.first_user_message) if summary else None
+
+    sent = asyncio.Queue()
+    watch = session_list.SessionListWatch(
+        read, lambda ws, kind, payload: sent.put_nowait((ws, kind)) or True
+    )
+    peers = [Mock(spec=WebSocket), Mock(spec=WebSocket)]
+    for ws in peers:
+        watch.attach(ws)
+        await watch.subscribe(ws, 1, lambda: [read("cold")])
+    stat = Path.stat
+
+    def deny(path, **kwargs):
+        if path.name == "history.jsonl":
+            raise PermissionError("locked history")
+        return stat(path, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(Path, "stat", deny)
+        with pytest.raises(PermissionError):
+            await watch.subscribe(peers[0], 2, lambda: [read("cold")])
+        assert not watch._scans and len(watch._active) == 2
+        watch.changed("cold")
+        frames = [await asyncio.wait_for(sent.get(), 1) for _ in peers]
+        assert set(frames) == {(ws, "session_list_reset") for ws in peers}
+        assert sent.empty()
+    for ws in peers:
+        snapshot = await watch.subscribe(ws, 3, lambda: [read("cold")])
+        assert snapshot.sessions[0].name == "title"

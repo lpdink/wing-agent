@@ -270,6 +270,9 @@ async def test_unreadable_metadata_rejects_snapshot_then_recovers(probe: Probe) 
         saved = metadata.rename(metadata.with_suffix(".saved"))
         metadata.mkdir()
         try:
+            with pytest.raises(DriverHttpError) as listing:
+                await watch.http.request("GET", BASE)
+            assert listing.value.status == 503
             with pytest.raises(DriverHttpError) as failure:
                 await watch.subscribe(2)
             assert failure.value.status == 503
