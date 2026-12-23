@@ -52,7 +52,7 @@ pub fn gateway_error(error: GatewayError) -> Response {
     } else {
         &error.detail
     };
-    error_response(status, error.code().or(code), Some(detail))
+    error_response(status, code, Some(detail))
 }
 
 pub(super) async fn not_found() -> Response {
@@ -107,15 +107,18 @@ mod tests {
                 }
             );
         }
-        let mut error = GatewayError::new(ErrorKind::InvalidInput, "inactive");
+        let detail = "no active feedback waiter for this tool_call_id";
+        let mut error = GatewayError::new(ErrorKind::InvalidInput, detail);
         error.source = Some(std::io::Error::other("private cause").into());
         let error = error.with_code("feedback_waiter_inactive");
         let src = error.source.as_ref().unwrap();
         assert!(src.downcast_ref::<std::io::Error>().is_some());
-        let body = json(gateway_error(error)).await;
+        assert_eq!(error.code(), Some("feedback_waiter_inactive"));
+        let response = gateway_error(error);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
-            body,
-            serde_json::json!({"error":"feedback_waiter_inactive","detail":"inactive"})
+            json(response).await,
+            serde_json::json!({"error":"bad_request","detail":detail})
         );
         assert_eq!(
             json(error_response(StatusCode::UNPROCESSABLE_ENTITY, None, None)).await,

@@ -187,25 +187,25 @@ pub struct PlatformContext {
     pub listen_addr: SocketAddr,
     pub policy: RequestPolicy,
     pub stop: CancellationToken,
-    startup_cleanup: Arc<StartupCleanup>,
+    attempt_stop: CancellationToken,
+    attempt_cleanup: Arc<StartupCleanup>,
+    process_cleanup: Arc<StartupCleanup>,
 }
 
 impl PlatformContext {
-    /// Registers a driver before it can start work. Successful routes can also own later handles.
+    /// Cancels on gateway shutdown or before a failed operational attempt is drained for repair.
+    pub fn assembly_stop(&self) -> CancellationToken {
+        self.attempt_stop.clone()
+    }
+
+    /// Registers a driver for the current operating attempt before it can start work.
     pub fn register_shutdown(&self, handle: Arc<dyn Shutdown>) -> boundary::Result<()> {
-        let mut handles = self
-            .startup_cleanup
-            .handles
-            .lock()
-            .expect("startup cleanup poisoned");
-        let handles = handles.as_mut().ok_or_else(|| {
-            boundary::GatewayError::new(
-                boundary::ErrorKind::Cancelled,
-                "gateway startup cleanup already began",
-            )
-        })?;
-        handles.push(handle);
-        Ok(())
+        self.attempt_cleanup.register(handle)
+    }
+
+    /// Registers a gateway-level owner that remains available in repair mode.
+    pub fn register_process_shutdown(&self, handle: Arc<dyn Shutdown>) -> boundary::Result<()> {
+        self.process_cleanup.register(handle)
     }
 }
 
@@ -218,6 +218,18 @@ impl StartupCleanup {
         Self {
             handles: Mutex::new(Some(Vec::new())),
         }
+    }
+
+    fn register(&self, handle: Arc<dyn Shutdown>) -> boundary::Result<()> {
+        let mut handles = self.handles.lock().expect("startup cleanup poisoned");
+        let handles = handles.as_mut().ok_or_else(|| {
+            boundary::GatewayError::new(
+                boundary::ErrorKind::Cancelled,
+                "gateway startup cleanup already began",
+            )
+        })?;
+        handles.push(handle);
+        Ok(())
     }
 
     fn take(&self) -> Vec<Arc<dyn Shutdown>> {
@@ -245,6 +257,19 @@ pub struct WebSocketServices {
 }
 
 impl PlatformRoutes {
+    /// Describes a recoverable assembly failure without publishing its underlying error detail.
+    pub fn repair(step: &'static str, failure: &boundary::GatewayError) -> Self {
+        let problems: Arc<[SetupProblem]> = [SetupProblem {
+            path: String::new(),
+            message: format!("配置合法但运行时装配失败：{step}: {:?}", failure.kind),
+        }]
+        .into();
+        Self {
+            access: Some(Arc::new(move || Ok(AccessMode::Setup(problems.clone())))),
+            ..Self::default()
+        }
+    }
+
     /// Mount the WebSocket route once and return the registry used by domain routes.
     /// Add the domain shutdown handles first so the registry closes before its dependencies.
     pub fn mount_websocket(
@@ -548,14 +573,18 @@ where
         return Ok(());
     }
 
-    let policy = RequestPolicy::bound(host, listen_addr);
-    let startup_cleanup = Arc::new(StartupCleanup::new());
+    let policy = RequestPolicy::pending(host);
+    let attempt_stop = stop.child_token();
+    let attempt_cleanup = Arc::new(StartupCleanup::new());
+    let process_cleanup = Arc::new(StartupCleanup::new());
     let context = PlatformContext {
         paths: boot.paths,
         listen_addr,
         policy: policy.clone(),
         stop: stop.clone(),
-        startup_cleanup: startup_cleanup.clone(),
+        attempt_stop: attempt_stop.clone(),
+        attempt_cleanup: attempt_cleanup.clone(),
+        process_cleanup: process_cleanup.clone(),
     };
     let assembled = {
         let future = assemble(context);
@@ -568,15 +597,30 @@ where
             }
         }
     };
-    let mut shutdown = startup_cleanup.take();
+    let mut attempt = attempt_cleanup.take();
+    let mut shutdown = process_cleanup.take();
     let result = match assembled {
         Ok(routes) => {
+            let selected_access = routes.access.is_some();
+            let access = routes.access.unwrap_or(boot.access);
+            let startup_access = access();
+            let drained =
+                if selected_access && let Ok(AccessMode::Setup(problems)) = &startup_access {
+                    attempt_stop.cancel();
+                    let outcome = close_services(std::mem::take(&mut attempt), Ok(())).await;
+                    eprintln!("wing-gateway: {}", policy::setup_detail(problems));
+                    outcome
+                } else {
+                    Ok(())
+                };
+            shutdown.extend(attempt);
             shutdown.extend(routes.shutdown);
-            if stop.is_cancelled() {
+            if stop.is_cancelled() || drained.is_err() {
                 drop(listener);
-                Ok(())
+                drained
             } else {
-                policy.activate(boot.origins, routes.access.unwrap_or(boot.access));
+                let operational = matches!(startup_access, Ok(AccessMode::Operational(_)));
+                policy.install(boot.origins, access, operational);
                 let router = app_router(policy, stop.clone(), routes.routers);
                 eprintln!("wing-gateway: listening on {listen_addr}");
                 serve(listener, router, stop.clone())
@@ -586,6 +630,7 @@ where
         }
         Err(error) => {
             drop(listener);
+            shutdown.extend(attempt);
             if stop.is_cancelled()
                 && matches!(&error, StartupError::Services(error) if error.kind == boundary::ErrorKind::Cancelled)
             {

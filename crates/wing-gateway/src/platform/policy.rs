@@ -14,7 +14,7 @@ use subtle::ConstantTimeEq;
 
 use crate::boundary::{self, Document, ErrorKind, GatewayError};
 
-use super::{cors, error::error_response};
+use super::{cors, error::error_response, http::ListenerAddress};
 
 const HEALTH: &str = "/api/health";
 const TOOL_REGISTER: &str = "/api/tools/register";
@@ -100,7 +100,6 @@ impl AuthPolicy {
 pub struct RequestPolicy {
     installed: Arc<OnceLock<InstalledPolicy>>,
     host: Arc<str>,
-    listener: Option<SocketAddr>,
 }
 
 struct InstalledPolicy {
@@ -149,25 +148,30 @@ impl WsDenied {
 
 impl RequestPolicy {
     pub fn new(host: String, origins: Vec<String>, source: PolicySource) -> Self {
-        let policy = Self::pending(host, None);
+        let policy = Self::pending(host);
         policy.activate(origins, source);
         policy
     }
 
-    pub(super) fn bound(host: String, listener: SocketAddr) -> Self {
-        Self::pending(host, Some(listener))
-    }
-
-    fn pending(host: String, listener: Option<SocketAddr>) -> Self {
+    pub(super) fn pending(host: String) -> Self {
         Self {
             installed: Arc::new(OnceLock::new()),
             host: host.into(),
-            listener,
         }
     }
 
-    pub(super) fn activate(&self, mut origins: Vec<String>, source: PolicySource) {
-        if !matches!(source(), Ok(AccessMode::Operational(_))) {
+    pub(super) fn activate(&self, origins: Vec<String>, source: PolicySource) {
+        let operational = matches!(source(), Ok(AccessMode::Operational(_)));
+        self.install(origins, source, operational);
+    }
+
+    pub(super) fn install(
+        &self,
+        mut origins: Vec<String>,
+        source: PolicySource,
+        operational: bool,
+    ) {
+        if !operational {
             origins.clear();
         }
         assert!(
@@ -186,11 +190,12 @@ impl RequestPolicy {
         self.installed.get().map_or(&[], |policy| &policy.origins)
     }
 
-    pub(super) fn bound_loopback(&self) -> bool {
+    pub(super) fn bound_loopback(&self, request: &Request) -> bool {
         is_loopback(&self.host)
-            && self
-                .listener
-                .is_none_or(|listener| listener.ip().is_loopback())
+            && request
+                .extensions()
+                .get::<ListenerAddress>()
+                .is_none_or(|address| address.0.ip().is_loopback())
     }
 
     pub fn ws_authorizer(&self) -> WsAuthorizer {
@@ -337,7 +342,7 @@ pub(super) async fn guard(
                     ),
                 );
             }
-            if !policy.bound_loopback() {
+            if !policy.bound_loopback(&request) {
                 let detail = "gateway is in setup mode: it is bound to a non-loopback address \
                     — keyless repair access is not offered; set gateway.host back to 127.0.0.1 \
                     and restart, or edit config.yaml directly";

@@ -258,11 +258,20 @@ impl SessionPort for Sessions {
         if let Some(gate) = &self.gate {
             gate.notified().await;
         }
-        if session == "inactive-ask" {
-            return Err(
-                GatewayError::new(ErrorKind::InvalidInput, "feedback waiter inactive")
-                    .with_code("feedback_waiter_inactive"),
+        if session == "legacy-inactive-ask" {
+            let mut error = GatewayError::new(
+                ErrorKind::InvalidInput,
+                "no active feedback waiter for this tool_call_id",
             );
+            error.source = Some(RequestErrorCode("feedback_waiter_inactive").into());
+            return Err(error);
+        }
+        if session == "inactive-ask" {
+            return Err(GatewayError::new(
+                ErrorKind::InvalidInput,
+                "no active feedback waiter for this tool_call_id",
+            )
+            .with_code("feedback_waiter_inactive"));
         }
         let kind = match session.as_str() {
             "missing" => ErrorKind::NotFound,
@@ -337,6 +346,24 @@ async fn real_requests_keep_correlation_and_recover_after_invalid_frames() {
             .unwrap()
             .sender
             .is_none()
+    );
+    assert_eq!(
+        inactive["message"],
+        "no active feedback waiter for this tool_call_id"
+    );
+    send(&mut peer, json!({"session_id":"legacy-inactive-ask","content":"","request_id":"legacy-answer","tool_call_id":"ask"})).await;
+    let legacy = value(&mut peer).await;
+    assert_eq!(legacy["status_code"], 400);
+    assert_eq!(legacy["request_id"], "legacy-answer");
+    assert_eq!(legacy["error_code"], "feedback_waiter_inactive");
+    assert_eq!(
+        timeout(WAIT, posts.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .context
+            .request_id,
+        "legacy-answer"
     );
     let mut request = fixture()["request"].clone();
     request["sender"] = "wake".into();

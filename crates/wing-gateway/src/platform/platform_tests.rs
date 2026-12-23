@@ -810,7 +810,7 @@ async fn fleet_upgrade_keeps_base_status_and_error_shape() {
 
 #[tokio::test]
 async fn final_setup_mode_discards_configured_origins_and_wildcard_keeps_vary() {
-    let setup_policy = RequestPolicy::bound(DEFAULT_HOST.into(), "127.0.0.1:3000".parse().unwrap());
+    let setup_policy = RequestPolicy::pending(DEFAULT_HOST.into());
     let state = Arc::new(RwLock::new(setup()));
     let source = state.clone();
     let callback = setup_policy.ws_authorizer();
@@ -872,40 +872,101 @@ async fn final_setup_mode_discards_configured_origins_and_wildcard_keeps_vary() 
 
 #[cfg(unix)]
 #[tokio::test]
-async fn assembly_can_select_a_repair_source_before_cors_is_frozen() {
+async fn draining_the_failed_attempt_precedes_repair_and_retains_process_resources() {
+    use crate::boundary::{self, ErrorKind, GatewayError, Shutdown, config::Paths};
+    use tokio::{
+        sync::{mpsc, oneshot},
+        time::{Duration, timeout},
+    };
+
+    struct Handle {
+        name: &'static str,
+        entered: mpsc::UnboundedSender<&'static str>,
+        stop: CancellationToken,
+        paths: Paths,
+        gate: Option<Arc<tokio::sync::Notify>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Shutdown for Handle {
+        async fn shutdown(&self) -> boundary::Result<()> {
+            assert!(self.stop.is_cancelled());
+            assert!(matches!(
+                InstanceLock::acquire(&self.paths, DEFAULT_HOST, 0),
+                Err(LockError::Occupied(_))
+            ));
+            self.entered.send(self.name).unwrap();
+            if let Some(gate) = &self.gate {
+                gate.notified().await;
+            }
+            Ok(())
+        }
+    }
+
     let tmp = tempfile::tempdir().unwrap();
-    let paths = crate::boundary::config::Paths {
+    let paths = Paths {
         core: tmp.path().join("core"),
         sessions: tmp.path().join("sessions"),
     };
     let operational = auth(false, "unused");
     let boot = PlatformBoot {
-        paths,
+        paths: paths.clone(),
         endpoint: None,
         origins: vec!["https://startup.example".into()],
         access: Arc::new(move || Ok(operational.clone())),
     };
-    let (bound, server) = tokio::sync::oneshot::channel();
+    let (bound, server) = oneshot::channel();
+    let (enter, mut closing) = mpsc::unbounded_channel();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let release = gate.clone();
     let running = tokio::spawn(run_gateway(
         BindAddress {
             host: None,
             port: Some(0),
         },
         boot,
-        |context| async move {
-            bound.send((context.listen_addr, context.stop)).unwrap();
-            Ok(PlatformRoutes {
-                access: Some(Arc::new(|| Ok(setup()))),
-                ..Default::default()
-            })
+        move |context| async move {
+            let handle = |name, stop, gate| {
+                Arc::new(Handle {
+                    name,
+                    entered: enter.clone(),
+                    stop,
+                    paths: context.paths.clone(),
+                    gate,
+                })
+            };
+            context.register_process_shutdown(handle("process", context.stop.clone(), None))?;
+            context.register_shutdown(handle("first", context.assembly_stop(), None))?;
+            context.register_shutdown(handle("second", context.assembly_stop(), Some(gate)))?;
+            bound
+                .send((context.listen_addr, context.stop.clone()))
+                .unwrap();
+            Ok(PlatformRoutes::repair(
+                "runtime",
+                &GatewayError::new(ErrorKind::Unavailable, "private failure"),
+            ))
         },
     ));
     let (address, stop) = server.await.unwrap();
+    let wait = Duration::from_secs(5);
+    assert_eq!(timeout(wait, closing.recv()).await.unwrap(), Some("second"));
     let client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(std::time::Duration::from_secs(3))
+        .timeout(wait)
         .build()
         .unwrap();
+    let health = client.get(format!("http://{address}/api/health")).send();
+    tokio::pin!(health);
+    assert!(
+        timeout(Duration::from_millis(20), &mut health)
+            .await
+            .is_err()
+    );
+    assert!(!stop.is_cancelled());
+    assert!(closing.try_recv().is_err());
+    release.notify_one();
+    assert_eq!(timeout(wait, closing.recv()).await.unwrap(), Some("first"));
+    assert_eq!(health.await.unwrap().status(), 200);
     let response = client
         .request(Method::OPTIONS, format!("http://{address}/api/health"))
         .header(header::ORIGIN, "https://startup.example")
@@ -919,26 +980,49 @@ async fn assembly_can_select_a_repair_source_before_cors_is_frozen() {
             .headers()
             .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
     );
+    let denied = client
+        .get(format!("http://{address}/api/session/list"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 503);
+    let problem = denied.json::<Value>().await.unwrap();
+    let detail = problem["detail"].as_str().unwrap();
+    assert!(detail.contains("<document>: 配置合法但运行时装配失败：runtime:"));
+    assert!(!detail.contains("private failure"));
+    assert!(closing.try_recv().is_err());
     stop.cancel();
-    running.await.unwrap().unwrap();
+    timeout(wait, running).await.unwrap().unwrap().unwrap();
+    assert_eq!(closing.recv().await, Some("process"));
+    assert!(InstanceLock::acquire(&paths, DEFAULT_HOST, 0).is_ok());
 }
 
 #[tokio::test]
-async fn named_loopback_still_requires_loopback_socket() {
-    let mode = RequestPolicy::bound("localhost".into(), "0.0.0.0:3000".parse().unwrap());
-    mode.activate(vec![], Arc::new(|| Ok(setup())));
-    let router = app_router(mode, CancellationToken::new(), vec![]);
-    let response = call(
-        &router,
-        Method::GET,
-        "/api/health",
-        &[
-            ("Origin", "http://localhost:123"),
-            ("X-Forwarded-For", "127.0.0.1"),
-        ],
-        Some("127.0.0.1:9000"),
-    )
-    .await;
+async fn public_tcp_composition_checks_actual_listener_before_granting_repair() {
+    use tokio::{
+        net::TcpListener,
+        time::{Duration, timeout},
+    };
+
+    let stop = CancellationToken::new();
+    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mode = RequestPolicy::new("localhost".into(), vec![], Arc::new(|| Ok(setup())));
+    let router = app_router(mode, stop.clone(), vec![]);
+    let running = tokio::spawn(serve(listener, router, stop.clone()));
+    let wait = Duration::from_secs(5);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(wait)
+        .build()
+        .unwrap();
+    let response = client
+        .get(format!("http://127.0.0.1:{port}/api/health"))
+        .header(header::ORIGIN, "http://localhost:123")
+        .header("X-Forwarded-For", "127.0.0.1")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(response.status(), 403);
     assert!(
         !response
@@ -946,11 +1030,13 @@ async fn named_loopback_still_requires_loopback_socket() {
             .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
     );
     assert!(
-        as_json(response).await["detail"]
+        response.json::<Value>().await.unwrap()["detail"]
             .as_str()
             .unwrap()
             .contains("non-loopback address")
     );
+    stop.cancel();
+    timeout(wait, running).await.unwrap().unwrap().unwrap();
 }
 
 #[tokio::test]
