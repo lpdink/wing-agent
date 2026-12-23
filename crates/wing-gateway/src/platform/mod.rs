@@ -33,6 +33,24 @@ impl BindAddress {
     }
 }
 
+mod cors;
+mod error;
+mod gzip;
+mod instance;
+mod policy;
+mod startup;
+
+pub use error::{error_response, gateway_error};
+pub use instance::{INSTANCE_LOCKED, InstanceLock, LockError};
+pub use policy::{AccessMode, AuthPolicy, PolicySource, RequestPolicy, SetupProblem, WsAuthorizer};
+pub use startup::{
+    Endpoint, PlatformBoot, PlatformContext, PlatformRoutes, StartupError, app_router,
+    resolve_paths, run_gateway,
+};
+
+#[cfg(test)]
+mod platform_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -18,12 +18,6 @@ struct Health {
     uptime: u64,
 }
 
-#[derive(Serialize)]
-struct RouteError {
-    error: &'static str,
-    detail: &'static str,
-}
-
 pub fn health_router() -> Router {
     Router::new()
         .route(
@@ -32,44 +26,68 @@ pub fn health_router() -> Router {
                 .head(method_not_allowed)
                 .fallback(method_not_allowed),
         )
-        .fallback(not_found)
+        .route("/api/health/", axum::routing::any(canonical_health))
+        .fallback(super::error::not_found)
         .with_state(Instant::now())
 }
 
-async fn health(State(started): State<Instant>) -> Json<Health> {
-    let version = option_env!("WING_BUILD_VERSION")
+pub(super) fn build_version() -> &'static str {
+    option_env!("WING_BUILD_VERSION")
         .filter(|version| !version.is_empty())
         .unwrap_or(match env!("CARGO_PKG_VERSION") {
             "0.0.0" => "dev",
             version => version,
-        });
+        })
+}
+
+pub(super) fn build_commit() -> Option<&'static str> {
+    option_env!("WING_COMMIT_HASH").filter(|commit| !commit.is_empty())
+}
+
+async fn health(State(started): State<Instant>) -> Json<Health> {
     Json(Health {
         service: "wing-gateway",
         status: "ok",
-        version,
-        commit: option_env!("WING_COMMIT_HASH").filter(|commit| !commit.is_empty()),
+        version: build_version(),
+        commit: build_commit(),
         uptime: started.elapsed().as_secs(),
     })
 }
 
 async fn method_not_allowed() -> impl IntoResponse {
     (
-        StatusCode::METHOD_NOT_ALLOWED,
         [(header::ALLOW, "GET")],
-        Json(RouteError {
-            error: "method_not_allowed",
-            detail: "Method Not Allowed",
-        }),
+        super::error::method_not_allowed().await,
     )
 }
 
-async fn not_found() -> impl IntoResponse {
+async fn canonical_health(
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    let mut location = String::new();
+    let authority = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|host| host.parse::<axum::http::uri::Authority>().ok())
+        .filter(|host| !host.as_str().contains('@'));
+    if let Some(host) = authority.as_ref().or_else(|| uri.authority()) {
+        let scheme = uri
+            .scheme_str()
+            .filter(|scheme| *scheme == "https")
+            .unwrap_or("http");
+        location.push_str(scheme);
+        location.push_str("://");
+        location.push_str(host.as_str());
+    }
+    location.push_str("/api/health");
+    if let Some(query) = uri.query() {
+        location.push('?');
+        location.push_str(query);
+    }
     (
-        StatusCode::NOT_FOUND,
-        Json(RouteError {
-            error: "not_found",
-            detail: "Not Found",
-        }),
+        StatusCode::TEMPORARY_REDIRECT,
+        [(header::LOCATION, location)],
     )
 }
 

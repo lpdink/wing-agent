@@ -1,35 +1,24 @@
-use std::io;
+use std::process::ExitCode;
 
 use clap::Parser;
-use tokio_util::sync::CancellationToken;
-use wing_gateway::platform::{self, BindAddress};
+use wing_gateway::platform::{
+    BindAddress, PlatformBoot, PlatformRoutes, StartupError, run_gateway,
+};
 
 #[tokio::main]
-async fn main() -> std::process::ExitCode {
+async fn main() -> ExitCode {
     let address = BindAddress::parse();
     match run(address).await {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("wing-gateway: {error}");
-            std::process::ExitCode::FAILURE
+            ExitCode::from(error.exit_code())
         }
     }
 }
 
-async fn run(address: BindAddress) -> io::Result<()> {
-    let shutdown = platform::ShutdownSignal::install()?;
-    let listener = address.bind().await?;
-    eprintln!("wing-gateway: listening on {}", listener.local_addr()?);
-    let stop = CancellationToken::new();
-    let server = platform::serve(listener, platform::health_router(), stop.clone());
-    tokio::pin!(server);
-
-    tokio::select! {
-        result = &mut server => result,
-        signal = shutdown.wait() => {
-            signal?;
-            stop.cancel();
-            server.await
-        }
-    }
+async fn run(address: BindAddress) -> Result<(), StartupError> {
+    let boot = PlatformBoot::unconfigured().await?;
+    eprintln!("wing-gateway: 配置服务尚未装配，修复访问要求可信的本机连接");
+    run_gateway(address, boot, |_| async { Ok(PlatformRoutes::default()) }).await
 }
