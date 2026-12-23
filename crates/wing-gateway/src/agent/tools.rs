@@ -24,7 +24,7 @@ use super::{
     Runtime, cancelled, check_cancel,
     control::{Control, Waiter},
     elapsed_ms,
-    history::{Journal, event, identified, media_value, message_record, object},
+    history::{Journal, event, identified, media_value, message_record, object, retryable_write},
 };
 
 const TOOL_CONCURRENCY: usize = 16;
@@ -284,11 +284,18 @@ impl Invocation {
                 "state": state, "answer": text,
             })),
         ));
-        match self
+        let token = CancellationToken::new();
+        let mut written = self
             .journal
-            .publish_fact(settled, &CancellationToken::new(), || ())
-            .await
-        {
+            .publish_fact(settled.clone(), &token, || ())
+            .await;
+        if written.as_ref().is_err_and(retryable_write) {
+            written = self
+                .journal
+                .publish_fact(settled.clone(), &token, || ())
+                .await;
+        }
+        match written {
             Ok(((), Ok(()))) => {}
             Ok(((), Err(error))) => self.remember(&GatewayError::new(
                 ErrorKind::Lagged,
@@ -299,7 +306,20 @@ impl Invocation {
             )),
             Err(error) => {
                 tracing::error!(kind = ?error.kind, "Ask settlement could not be persisted");
-                self.remember(&error);
+                if error.kind == ErrorKind::WriteUncertain {
+                    self.remember(&error);
+                }
+                let mut report = settled;
+                report.uuid = None;
+                if let Err(publish) = self.journal.publish(report) {
+                    self.remember(&GatewayError::new(
+                        ErrorKind::Lagged,
+                        format!(
+                            "Ask settlement report could not be published: {}",
+                            publish.detail
+                        ),
+                    ));
+                }
                 let _ = self.journal.publish(event(&self.context, "notice", object(json!({
                     "level": "error", "message": "Ask completed but its settlement could not be saved.",
                 }))));
@@ -447,8 +467,17 @@ impl Runtime {
         call: &ToolCall,
         cancel: &CancellationToken,
     ) -> Execution {
-        if cancel.is_cancelled() {
-            return Execution::interrupted(None);
+        if let Err(error) = self.journal.admit_tool(cancel).await {
+            return if error.kind == ErrorKind::Cancelled {
+                Execution::interrupted(None)
+            } else {
+                Execution {
+                    failure: Some(error),
+                    ..Execution::rejected(
+                        "Tool not started because history recovery is required.".into(),
+                    )
+                }
+            };
         }
         let _ = self.journal.publish(event(
             context,
@@ -462,6 +491,22 @@ impl Runtime {
             Ok((definition, prepared)) => self.invoke(context, definition, prepared, cancel).await,
             Err(reason) => Execution::rejected(reason),
         };
+        let media = &execution.output.media;
+        if media.len() > 16
+            || media.iter().any(|m| {
+                m.id.len() > 256
+                    || m.mime.len() > 256
+                    || m.name.as_ref().is_some_and(|name| name.len() > 1024)
+            })
+        {
+            execution.output.media.clear();
+            execution.failure.get_or_insert_with(|| {
+                GatewayError::new(
+                    ErrorKind::Overloaded,
+                    "tool returned too many or oversized media references",
+                )
+            });
+        }
         let content = std::mem::take(&mut execution.output.content);
         let bounded = self.limit_tool_result(context, content).await;
         execution.output.content = bounded.live;

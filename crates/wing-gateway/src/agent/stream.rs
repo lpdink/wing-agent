@@ -17,7 +17,7 @@ use super::{
     Runtime, Turn, check_cancel,
     control::FrozenProgress,
     elapsed_ms,
-    history::{event, object, usage_document},
+    history::{compute, document_bytes, event, object, usage_document},
 };
 
 const MAX_TOOL_CALLS: usize = 64;
@@ -30,6 +30,8 @@ pub(super) struct Generated {
     pub(super) usage: Option<Usage>,
     pub(super) stop_reason: Option<String>,
     attempted_tools: bool,
+    visible_draft: bool,
+    pub(super) encoded_bytes: usize,
 }
 
 impl Generated {
@@ -126,7 +128,7 @@ impl Generated {
 pub(super) enum Generation {
     Complete(Generated),
     Interrupted(Generated),
-    Incomplete,
+    Incomplete { visible_draft: bool },
 }
 
 impl Runtime {
@@ -151,7 +153,7 @@ impl Runtime {
             .filter(|delay| delay.is_finite() && *delay >= 0.0)
             .unwrap_or(180.0);
         for attempt in 0..=retries {
-            let problem = match self.generate(context, cancel).await? {
+            let (problem, visible_draft) = match self.generate(context, cancel).await? {
                 Generation::Complete(mut generated) => {
                     let has_calls = generated
                         .blocks
@@ -164,23 +166,39 @@ impl Runtime {
                         return Ok(Generation::Complete(generated));
                     }
                     turn.record_usage(generated.usage.as_ref());
+                    let visible_draft = generated.visible_draft;
                     if has_text {
                         generated
                             .blocks
                             .retain(|block| !matches!(block, ContentBlock::ToolUse(_)));
                         self.commit_assistant(context, generated, Vec::new(), Vec::new(), cancel)
                             .await?;
-                        "Model generated text with unclosed or invalid tool calls. The text was saved."
+                        (
+                            "Model generated text with unclosed or invalid tool calls. The text was saved.",
+                            visible_draft,
+                        )
                     } else {
-                        "Model generated neither text nor complete, uniquely identified tool calls."
+                        (
+                            "Model generated neither text nor complete, uniquely identified tool calls.",
+                            visible_draft,
+                        )
                     }
                 }
                 Generation::Interrupted(partial) => return Ok(Generation::Interrupted(partial)),
-                Generation::Incomplete => {
-                    "Provider stream ended without authoritative content blocks."
-                }
+                Generation::Incomplete { visible_draft } => (
+                    "Provider stream ended without authoritative content blocks.",
+                    visible_draft,
+                ),
             };
             self.control.set_progress(None);
+            if visible_draft {
+                return Err(GatewayError::new(
+                    ErrorKind::Unavailable,
+                    format!(
+                        "{problem} Live output was already published; restarting requires a session refresh."
+                    ),
+                ));
+            }
             if attempt == retries {
                 return Err(GatewayError::new(ErrorKind::Unavailable, problem));
             }
@@ -233,21 +251,21 @@ impl Runtime {
         let mut stop = None;
         let mut bytes = 0_usize;
         let mut frames = 0_usize;
+        let mut visible_draft = false;
         loop {
             let next = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return Ok(Generation::Interrupted(partial(call.progress.snapshot().blocks, latest_usage))),
+                _ = cancel.cancelled() => return self.interrupted_stream(call.progress.clone(), latest_usage).await,
                 frame = call.frames.next() => frame,
             };
             let Some(next) = next else {
-                return Ok(Generation::Incomplete);
+                return Ok(Generation::Incomplete { visible_draft });
             };
             let frame = match next {
                 Err(error) if error.kind == ErrorKind::Cancelled && cancel.is_cancelled() => {
-                    return Ok(Generation::Interrupted(partial(
-                        call.progress.snapshot().blocks,
-                        latest_usage,
-                    )));
+                    return self
+                        .interrupted_stream(call.progress.clone(), latest_usage)
+                        .await;
                 }
                 frame => frame?,
             };
@@ -267,6 +285,12 @@ impl Runtime {
             }
             match frame {
                 ModelFrame::AttemptStarted(attempt) => {
+                    if visible_draft {
+                        return Err(GatewayError::new(
+                            ErrorKind::Unavailable,
+                            "Provider restarted after publishing draft output; restarting requires a session refresh.",
+                        ));
+                    }
                     if seen_attempt.is_some() {
                         let _ = self.journal.publish(event(context, "notice", object(json!({
                             "level": "warning", "message": "Provider retried the request. Prior partial output was reset.",
@@ -276,29 +300,36 @@ impl Runtime {
                     latest_usage = None;
                     stop = None;
                 }
+                ModelFrame::Text(content) if content.is_empty() => {}
                 ModelFrame::Text(content) => {
-                    let _ = self.journal.publish(event(
-                        context,
-                        "text",
-                        object(json!({"content": content})),
-                    ));
+                    visible_draft |= self
+                        .journal
+                        .publish(event(context, "text", object(json!({"content": content}))))
+                        .is_ok();
                 }
+                ModelFrame::Reasoning(content) if content.is_empty() => {}
                 ModelFrame::Reasoning(content) => {
-                    let _ = self.journal.publish(event(
-                        context,
-                        "reasoning",
-                        object(json!({"content": content})),
-                    ));
+                    visible_draft |= self
+                        .journal
+                        .publish(event(
+                            context,
+                            "reasoning",
+                            object(json!({"content": content})),
+                        ))
+                        .is_ok();
                 }
                 ModelFrame::ToolDelta(delta) => {
-                    let _ = self.journal.publish(event(
-                        context,
-                        "tool_call_stream",
-                        object(json!({
-                            "tool_call_id": delta.id, "tool_name": delta.name,
-                            "args_fragment": delta.args_fragment, "is_final": delta.is_final,
-                        })),
-                    ));
+                    visible_draft |= self
+                        .journal
+                        .publish(event(
+                            context,
+                            "tool_call_stream",
+                            object(json!({
+                                "tool_call_id": delta.id, "tool_name": delta.name,
+                                "args_fragment": delta.args_fragment, "is_final": delta.is_final,
+                            })),
+                        ))
+                        .is_ok();
                 }
                 ModelFrame::Usage(usage) => merge_usage(&mut latest_usage, &mut stop, usage),
                 ModelFrame::Completed {
@@ -307,6 +338,27 @@ impl Runtime {
                     tool_attempted,
                     cache_parts,
                 } => {
+                    let progress = call.progress.clone();
+                    let (blocks, encoded_bytes, frozen, unfinished_tools) = compute(
+                        &self.factory.workers,
+                        &CancellationToken::new(),
+                        move || {
+                            let encoded_bytes = measure_blocks(&blocks)?;
+                            let progress = progress.snapshot();
+                            let frozen = Arc::new(FrozenProgress(StreamSnapshot {
+                                attempt: seen_attempt.or(progress.attempt),
+                                blocks: blocks.clone(),
+                                ..StreamSnapshot::default()
+                            }));
+                            Ok((
+                                blocks,
+                                encoded_bytes,
+                                frozen,
+                                progress.unfinished_tool_calls,
+                            ))
+                        },
+                    )
+                    .await?;
                     let duration = elapsed_ms(started);
                     let final_stop = usage.stop_reason.clone();
                     merge_usage(&mut latest_usage, &mut stop, usage);
@@ -367,24 +419,72 @@ impl Runtime {
                             );
                         }
                     }
-                    let progress = call.progress.snapshot();
-                    let unfinished_tools = progress.unfinished_tool_calls;
-                    self.control
-                        .set_progress(Some(Arc::new(FrozenProgress(StreamSnapshot {
-                            attempt: seen_attempt.or(progress.attempt),
-                            blocks: blocks.clone(),
-                            ..StreamSnapshot::default()
-                        }))));
+                    self.control.set_progress(Some(frozen));
                     return Ok(Generation::Complete(Generated {
                         blocks,
                         usage: latest_usage,
                         stop_reason: stop,
                         attempted_tools: tool_attempted || unfinished_tools > 0,
+                        visible_draft,
+                        encoded_bytes,
                     }));
                 }
             }
         }
     }
+    async fn interrupted_stream(
+        &self,
+        progress: Arc<dyn crate::boundary::provider::ModelProgress>,
+        usage: Option<Usage>,
+    ) -> Result<Generation> {
+        compute(
+            &self.factory.workers,
+            &CancellationToken::new(),
+            move || {
+                let blocks = progress.snapshot().blocks;
+                measure_blocks(&blocks)?;
+                Ok(Generation::Interrupted(partial(blocks, usage)))
+            },
+        )
+        .await
+    }
+}
+
+fn measure_blocks(blocks: &[ContentBlock]) -> Result<usize> {
+    if blocks.len() > 4096 {
+        return Err(GatewayError::new(
+            ErrorKind::Overloaded,
+            "model returned too many content blocks",
+        ));
+    }
+    let mut bytes = 0_usize;
+    for block in blocks {
+        bytes = bytes.saturating_add(match block {
+            ContentBlock::Text(text) => text.len(),
+            ContentBlock::Thinking {
+                text, signature, ..
+            } => text.len() + signature.as_ref().map_or(0, String::len),
+            ContentBlock::ToolUse(call) => {
+                if call.id.len() > 4096 || call.name.len() > 4096 {
+                    return Err(GatewayError::new(
+                        ErrorKind::Overloaded,
+                        "model tool call identifier exceeds its budget",
+                    ));
+                }
+                document_bytes(&call.arguments)?
+                    + call.name.len()
+                    + call.id.len()
+                    + call.arguments_error.as_ref().map_or(0, String::len)
+            }
+        });
+        if bytes > MAX_STREAM_BYTES {
+            return Err(GatewayError::new(
+                ErrorKind::Overloaded,
+                "model content blocks exceeded the agent budget",
+            ));
+        }
+    }
+    Ok(bytes.saturating_mul(6).saturating_add(blocks.len() * 128))
 }
 
 fn merge_usage(latest: &mut Option<Usage>, stop: &mut Option<String>, usage: Usage) {

@@ -10,7 +10,7 @@ use super::{
 const DEFAULT_TRIGGER: usize = 100_000;
 const DEFAULT_KEEP: usize = 200;
 const MAX_LIVE_RESULT: usize = 2 * 1024 * 1024;
-const MAX_INLINE_RESULT: usize = 1024 * 1024;
+const MAX_INLINE_RESULT: usize = 128 * 1024;
 const MARKER: &str = "... [truncated, original length: ";
 
 pub(super) struct Truncated {

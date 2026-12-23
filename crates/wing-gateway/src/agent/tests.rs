@@ -94,6 +94,8 @@ struct Disk {
     path: PathBuf,
     fault: Mutex<Option<(&'static str, Fault)>>,
     batches: Mutex<Vec<Vec<String>>>,
+    read_gate: Mutex<Option<Arc<Notify>>>,
+    additional_faults: AtomicUsize,
 }
 
 impl Disk {
@@ -121,6 +123,12 @@ impl Disk {
 impl HistoryLog for Disk {
     async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
         check_cancel(&cancel)?;
+        let gate = self.read_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.notify_one();
+            cancel.cancelled().await;
+            return Err(cancelled());
+        }
         Ok(Box::pin(stream::iter(
             Self::read(self.path.clone()).await?.into_iter().map(Ok),
         )))
@@ -146,7 +154,17 @@ impl HistoryLog for Disk {
                         .iter()
                         .any(|r| r.get("origin_request_id").is_some_and(|id| id == key))
             }) {
-                fault.take().map(|(_, fault)| fault)
+                if self
+                    .additional_faults
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok()
+                {
+                    fault.as_ref().map(|(_, fault)| *fault)
+                } else {
+                    fault.take().map(|(_, fault)| fault)
+                }
             } else {
                 None
             }
@@ -385,6 +403,34 @@ impl ToolExecutor for TestTools {
         assert!(request.yolo);
         assert_eq!(request.model.model_name, "test/full-model");
         let content = match request.call.arguments["mode"].as_str().unwrap_or_default() {
+            "bad_event" => {
+                request
+                    .events
+                    .emit(ToolEvent::Fact {
+                        kind: "done".into(),
+                        fields: Document::new(),
+                    })
+                    .await?;
+                unreachable!()
+            }
+            "bad_ask" => {
+                let answer = request
+                    .feedback
+                    .ask(
+                        Ask {
+                            tool_call_id: "wrong-id".into(),
+                            questions: Vec::new(),
+                            timeout: Duration::from_secs(1),
+                        },
+                        &cancel,
+                    )
+                    .await?;
+                return Ok(ToolOutput {
+                    content: answer,
+                    success: true,
+                    media: Vec::new(),
+                });
+            }
             "ask" | "ask_expire" => {
                 let time = if request.call.arguments["mode"] == "ask" {
                     Duration::from_secs(10)
@@ -394,12 +440,14 @@ impl ToolExecutor for TestTools {
                 match request.feedback.ask(Ask {
                     tool_call_id: request.call.id.clone(), questions: vec![object(json!({"id":"answer", "header":"Answer", "question":"Continue?", "multiSelect":false, "options":[]}))], timeout: time,
                 }, &cancel).await {
+                    Ok(answer) if answer == "__wing_ask_cancelled__" => "feedback cancelled".into(),
                     Ok(answer) => answer,
                     Err(error) if error.kind == ErrorKind::TimedOut => return Ok(ToolOutput { content: error.detail, success: false, media: Vec::new() }),
                     Err(error) => return Err(error),
                 }
             }
             "large" => "λ-body".repeat(20_000),
+            "huge" => "λ-body".repeat(320_000),
             "abandon_ask" => {
                 let mut ask = Box::pin(request.feedback.ask(
                     Ask {
@@ -414,6 +462,10 @@ impl ToolExecutor for TestTools {
                     _ = self.release.notified() => {},
                 }
                 "tool abandoned its own feedback wait".into()
+            }
+            "wait_cancel" => {
+                cancel.cancelled().await;
+                return Err(cancelled());
             }
             "block" => {
                 request
@@ -552,7 +604,7 @@ struct Pending {
     messages: Vec<InboundMessage>,
     reservations: usize,
     dispositions: Vec<SteerDisposition>,
-    error: bool,
+    error: Option<bool>,
 }
 
 struct Inbox(Arc<Mutex<Pending>>);
@@ -588,11 +640,17 @@ impl SteerBatch for Batch {
     }
     async fn settle(self: Box<Self>, disposition: SteerDisposition) -> Result<()> {
         let mut pending = self.pending.lock().unwrap();
+        if pending.error == Some(false) {
+            return Err(GatewayError::new(
+                ErrorKind::Internal,
+                "settlement failed before acknowledgement",
+            ));
+        }
         pending.dispositions.push(disposition);
         if disposition == SteerDisposition::Retry {
             pending.messages.splice(0..0, self.messages);
         }
-        if pending.error {
+        if pending.error == Some(true) {
             return Err(GatewayError::new(
                 ErrorKind::Internal,
                 "settlement failed after recording it",
@@ -630,6 +688,8 @@ impl Fixture {
             path: temp.path().join("history.jsonl"),
             fault: Mutex::new(None),
             batches: Mutex::new(Vec::new()),
+            read_gate: Mutex::new(None),
+            additional_faults: AtomicUsize::new(0),
         });
         let provider = Arc::new(FakeProvider {
             scripts: Mutex::new(scripts.into()),
@@ -671,6 +731,21 @@ impl Fixture {
             )
             .await
             .unwrap()
+    }
+
+    async fn owner_done(&self, payload: &Document) {
+        let rows = self.log.all().await;
+        let tip = rows.last().unwrap();
+        assert_eq!(tip["type"], "turn_result");
+        assert_eq!(tip["uuid"], payload["uuid"]);
+        let request = context(payload["request_id"].as_str().unwrap());
+        let mut done = event_record(&identified(event(&request, "done", Document::new())));
+        done.insert("parent_uuid".into(), tip["uuid"].clone());
+        done.insert("ts".into(), json!(history::now()));
+        self.log
+            .append(vec![done], &CancellationToken::new())
+            .await
+            .unwrap();
     }
 
     fn input(&self, id: &str) -> TurnInput {
@@ -820,11 +895,14 @@ async fn run_roundtrip(base: Option<&Path>) {
             .unwrap(),
         "real file output"
     );
+    assert_eq!(
+        fixture.log.all().await.last().unwrap()["type"],
+        "turn_result"
+    );
+    fixture.owner_done(&payload).await;
     let records = fixture.log.all().await;
     assert_chain(&records);
-    let last = records.last().unwrap();
-    assert_eq!(last["uuid"], payload["done_event"]["uuid"]);
-    assert_eq!(last["created_at"], payload["done_event"]["created_at"]);
+    assert_eq!(records.last().unwrap()["type"], "done");
     let result = &records[records.len() - 2];
     assert_eq!(result["type"], "turn_result");
     assert_eq!(result["uuid"], payload["uuid"]);
@@ -870,6 +948,7 @@ async fn run_roundtrip(base: Option<&Path>) {
             .await,
     );
     assert_eq!(payload["result"], "continued after reopening");
+    fixture.owner_done(&payload).await;
     assert_chain(&fixture.log.all().await);
     {
         let requests = fixture.provider.requests.lock().unwrap();
@@ -1017,6 +1096,7 @@ async fn interruption_waits_for_executor_and_keeps_confirmed_sibling() {
         text("after interrupt"),
     ]);
     let mut agent = fixture.open(settings()).await;
+    let control = agent.control();
     let cancel = CancellationToken::new();
     let input = fixture.input("interrupted-tool");
     let child = cancel.clone();
@@ -1025,6 +1105,8 @@ async fn interruption_waits_for_executor_and_keeps_confirmed_sibling() {
         (agent, result)
     });
     fixture.tools.hold.notified().await;
+    assert_eq!(control.live_snapshot().blocks.len(), 2);
+    assert_eq!(control.live_snapshot().attempt, Some(1));
     fixture.bus.wait_for("tool_call_result").await;
     cancel.cancel();
     fixture.tools.exited.notified().await;
@@ -1344,18 +1426,23 @@ async fn fact_failure_and_broadcast_failure_keep_real_effect_but_differ_on_disk(
         } else {
             *fixture.bus.reject.lock().unwrap() = Some("diff_content");
         }
-        let result = settled(
-            agent
-                .run_turn(fixture.input("write"), CancellationToken::new())
-                .await,
-        );
-        assert_eq!(result["subtype"], "error_during_execution");
-        let error = result["errors"][0].as_str().unwrap();
-        assert!(error.contains(if fail_storage {
-            "fact could not be saved"
+        let outcome = agent
+            .run_turn(fixture.input("write"), CancellationToken::new())
+            .await;
+        if fail_storage {
+            let result = settled(outcome);
+            assert_eq!(result["subtype"], "error_during_execution");
+            assert!(
+                result["errors"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("fact could not be saved")
+            );
         } else {
-            "publication failed after fact commit"
-        }));
+            assert!(
+                matches!(outcome, Err(error) if error.kind == ErrorKind::Lagged && error.detail.contains("publication failed after fact commit"))
+            );
+        }
         assert!(fixture.temp.path().join("written.txt").is_file());
         let rows = fixture.log.all().await;
         assert_eq!(
@@ -1445,7 +1532,7 @@ async fn exhaustion_and_provider_error_settle_without_false_success() {
         assert_eq!(payload["num_turns"], 0);
         assert_eq!(payload["error_event"]["type"], "error");
         let records = fixture.log.all().await;
-        assert_eq!(records[4]["uuid"], payload["error_event"]["uuid"]);
+        assert_eq!(records[3]["uuid"], payload["uuid"]);
         assert!(!records.iter().any(|row| row["role"] == "assistant"));
     }
 }
@@ -1649,7 +1736,6 @@ async fn provider_retry_replaces_progress_and_keeps_terminal_usage_reason() {
     }
     let fixture = Fixture::new(vec![vec![
         Step::frame(ModelFrame::AttemptStarted(1)),
-        Step::frame(ModelFrame::Text("abandoned".into())),
         Step::frame(ModelFrame::AttemptStarted(2)),
         Step::frame(ModelFrame::Reasoning("thinking delta".into())),
         Step::frame(ModelFrame::Usage(Usage {
@@ -1706,7 +1792,7 @@ async fn hydration_uses_last_leaf_and_ignores_non_history_events() {
     let active_leaf = make(&root["uuid"], "active");
     let mut foreign = history::event_record(&identified(event(
         &context("extra"),
-        "unsupported_event",
+        "diff_content",
         Document::new(),
     )));
     foreign.insert("parent_uuid".into(), inactive_leaf["uuid"].clone());
@@ -1735,4 +1821,912 @@ async fn hydration_uses_last_leaf_and_ignores_non_history_events() {
     );
     assert_eq!(result["subtype"], "success");
     assert_eq!(fixture.log.all().await[5]["parent_uuid"], active_id);
+}
+
+#[tokio::test]
+async fn uncertain_fact_fences_tools_that_have_not_started() {
+    let mut calls = vec![tool("write-first", "write")];
+    calls.extend((0..15).map(|n| tool(&format!("wait-{n}"), "wait_cancel")));
+    calls.push(tool("must-not-start", "failed"));
+    let fixture = Fixture::new(vec![call_script(calls)]);
+    *fixture.log.fault.lock().unwrap() = Some(("diff_content", Fault::Uncertain));
+    let mut agent = fixture.open(settings()).await;
+    let input = fixture.input("fence");
+    let cancel = CancellationToken::new();
+    let child = cancel.clone();
+    let task = tokio::spawn(async move { agent.run_turn(input, child).await });
+    fixture.bus.wait_for("tool_call_result").await;
+    cancel.cancel();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(outcome, Err(error) if error.kind == ErrorKind::WriteUncertain && error.detail.contains("write-first"))
+    );
+    assert!(fixture.temp.path().join("written.txt").is_file());
+    assert!(fixture.tools.invocations.load(Ordering::SeqCst) <= 16);
+    assert!(!fixture.bus.events.lock().unwrap().iter().any(|event| {
+        event
+            .fields
+            .get("tool_call_id")
+            .is_some_and(|id| id == "must-not-start")
+    }));
+}
+
+#[tokio::test]
+async fn cancellation_during_owner_tail_reload_settles_only_prepared_inputs() {
+    let fixture = Fixture::new(vec![text("first"), text("last")]);
+    let mut agent = fixture.open(settings()).await;
+    let result = settled(
+        agent
+            .run_turn(fixture.input("first"), CancellationToken::new())
+            .await,
+    );
+    fixture.owner_done(&result).await;
+    let previous_done = fixture.log.all().await.last().unwrap()["uuid"].clone();
+    let gate = Arc::new(Notify::new());
+    *fixture.log.read_gate.lock().unwrap() = Some(gate.clone());
+    let cancel = CancellationToken::new();
+    let child = cancel.clone();
+    let input = fixture.input("preparing");
+    let task = tokio::spawn(async move {
+        let outcome = agent.run_turn(input, child).await;
+        (agent, outcome)
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.notified())
+        .await
+        .unwrap();
+    fixture
+        .pending
+        .lock()
+        .unwrap()
+        .messages
+        .push(message("arrived-during-cancel"));
+    cancel.cancel();
+    let (mut agent, outcome) = task.await.unwrap();
+    assert!(matches!(outcome.unwrap(), TurnOutcome::Interrupted));
+    assert_eq!(
+        fixture.pending.lock().unwrap().messages[0]
+            .context
+            .request_id,
+        "arrived-during-cancel"
+    );
+    let dropped = fixture
+        .bus
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|event| event.kind == "user_messages_dropped")
+        .unwrap()
+        .fields["origin_request_ids"]
+        .clone();
+    assert_eq!(dropped, json!(["preparing"]));
+    assert_eq!(
+        settled(
+            agent
+                .run_turn(fixture.input("fresh"), CancellationToken::new())
+                .await
+        )["result"],
+        "last"
+    );
+    let rows = fixture.log.all().await;
+    assert_chain(&rows);
+    assert_eq!(rows[6]["parent_uuid"], previous_done);
+}
+
+#[tokio::test]
+async fn lost_steer_acknowledgement_fences_committed_and_retried_ids() {
+    for after_ack in [false, true] {
+        for rejected_append in [false, true] {
+            let fixture = Fixture::new(vec![call_script(vec![tool("first", "failed")])]);
+            {
+                let mut pending = fixture.pending.lock().unwrap();
+                pending.messages.push(message("late-ack"));
+                pending.error = Some(after_ack);
+            }
+            if rejected_append {
+                *fixture.log.fault.lock().unwrap() = Some(("late-ack", Fault::Rollback));
+            }
+            let mut agent = fixture.open(settings()).await;
+            let outcome = agent
+                .run_turn(fixture.input("start"), CancellationToken::new())
+                .await;
+            assert!(
+                matches!(outcome, Err(error) if error.kind == ErrorKind::WriteUncertain && error.detail.contains("reservation could not be confirmed"))
+            );
+            assert!(agent.control().request_snapshot().is_err());
+            let rows = fixture.log.all().await;
+            assert_eq!(
+                rows.iter()
+                    .filter(|r| r
+                        .get("origin_request_id")
+                        .is_some_and(|id| id == "late-ack"))
+                    .count(),
+                usize::from(!rejected_append)
+            );
+            assert_eq!(
+                fixture.pending.lock().unwrap().dispositions.len(),
+                usize::from(after_ack)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn ask_settlement_rollback_reports_the_accepted_answer_once() {
+    let fixture = Fixture::new(vec![
+        call_script(vec![tool("ask-report", "ask")]),
+        text("answer applied"),
+    ]);
+    *fixture.log.fault.lock().unwrap() = Some(("ask_settled", Fault::Rollback));
+    fixture.log.additional_faults.store(1, Ordering::SeqCst);
+    let mut agent = fixture.open(settings()).await;
+    let control = agent.control();
+    let input = fixture.input("ask-report");
+    let task = tokio::spawn(async move { agent.run_turn(input, CancellationToken::new()).await });
+    fixture.bus.wait_for("ask").await;
+    control
+        .answer(
+            FeedbackAnswer {
+                context: context("reply"),
+                tool_call_id: "ask-report".into(),
+                content: "yes".into(),
+                origin_session_id: None,
+            },
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled(task.await.unwrap())["subtype"], "success");
+    let rows = fixture.log.all().await;
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r.get("type").is_some_and(|kind| kind == "ask_settled"))
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r["role"] == "tool" && r["content"] == "yes")
+    );
+    let events = fixture.bus.events.lock().unwrap();
+    let reports = events
+        .iter()
+        .filter(|event| event.kind == "ask_settled")
+        .collect::<Vec<_>>();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].fields["answer"], "yes");
+    assert_eq!(reports[0].fields["tool_call_id"], "ask-report");
+    assert!(reports[0].uuid.is_none());
+}
+
+#[tokio::test]
+async fn committed_input_broadcast_rejection_exits_for_resync() {
+    let fixture = Fixture::new(vec![]);
+    *fixture.bus.reject.lock().unwrap() = Some("user_message_committed");
+    let mut agent = fixture.open(settings()).await;
+    assert!(
+        matches!(agent.run_turn(fixture.input("rejected-live"), CancellationToken::new()).await,
+        Err(error) if error.kind == ErrorKind::Lagged && error.detail.contains("refresh session history"))
+    );
+    assert_eq!(
+        fixture
+            .log
+            .all()
+            .await
+            .iter()
+            .filter(|row| row["role"] == "user")
+            .count(),
+        1
+    );
+    assert!(fixture.bus.kinds().contains(&"notice".into()));
+    assert!(fixture.provider.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn visible_abandoned_attempt_never_mixes_a_second_live_draft() {
+    let fixture = Fixture::new(vec![vec![
+        Step::frame(ModelFrame::AttemptStarted(1)),
+        Step::frame(ModelFrame::Text("abandoned".into())),
+        Step::frame(ModelFrame::AttemptStarted(2)),
+        Step::frame(ModelFrame::Text("must-not-leak".into())),
+    ]]);
+    let mut agent = fixture.open(settings()).await;
+    let result = settled(
+        agent
+            .run_turn(fixture.input("retry-live"), CancellationToken::new())
+            .await,
+    );
+    assert_eq!(result["subtype"], "error_during_execution");
+    assert!(
+        result["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("session refresh")
+    );
+    assert_eq!(
+        fixture
+            .bus
+            .kinds()
+            .iter()
+            .filter(|kind| *kind == "text")
+            .count(),
+        1
+    );
+    assert!(
+        !fixture
+            .log
+            .all()
+            .await
+            .iter()
+            .any(|record| record["role"] == "assistant")
+    );
+}
+
+#[tokio::test]
+async fn rolled_back_tool_pair_retries_storage_without_reexecuting_tool() {
+    let fixture = Fixture::new(vec![
+        call_script(vec![tool("pair", "write")]),
+        text("commit seen"),
+    ]);
+    *fixture.log.fault.lock().unwrap() = Some(("assistant", Fault::Rollback));
+    let mut agent = fixture.open(settings()).await;
+    let result = settled(
+        agent
+            .run_turn(fixture.input("pair-write"), CancellationToken::new())
+            .await,
+    );
+    assert_eq!(result["result"], "commit seen");
+    assert_eq!(fixture.tools.invocations.load(Ordering::SeqCst), 1);
+    let rows = fixture.log.all().await;
+    assert_eq!(rows.iter().filter(|r| r["role"] == "tool").count(), 1);
+    assert_chain(&rows);
+    fixture.owner_done(&result).await;
+    let snapshot = fixture
+        .open(settings())
+        .await
+        .control()
+        .request_snapshot()
+        .unwrap();
+    assert!(snapshot.prefix.messages.iter().any(|message| matches!(&message.content, ModelContent::Tool { tool_call_id, text, .. } if tool_call_id == "pair" && text == "real file output")));
+}
+
+#[tokio::test]
+async fn oversized_completion_without_deltas_cannot_start_tools() {
+    let fixture = Fixture::new(vec![call_script(vec![
+        ContentBlock::Text("x".repeat(16 * 1024 * 1024 + 1)),
+        tool("no-execute", "write"),
+    ])]);
+    let mut agent = fixture.open(settings()).await;
+    let result = settled(
+        agent
+            .run_turn(fixture.input("big"), CancellationToken::new())
+            .await,
+    );
+    assert_eq!(result["subtype"], "error_during_execution");
+    assert_eq!(fixture.tools.invocations.load(Ordering::SeqCst), 0);
+    assert!(
+        result["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("content blocks exceeded")
+    );
+}
+
+#[tokio::test]
+async fn history_budget_preserves_space_for_pairs_and_owner_terminal_records() {
+    for quota in [
+        Space {
+            bytes: history::MAX_HISTORY_BYTES - 70 * 1024,
+            rows: 0,
+        },
+        Space {
+            bytes: 0,
+            rows: history::MAX_HISTORY_RECORDS - 4,
+        },
+    ] {
+        let fixture = Fixture::new(vec![]);
+        let journal = Journal::new(
+            fixture.log.clone(),
+            fixture.bus.clone(),
+            Arc::new(Semaphore::new(1)),
+            &Hydrated {
+                space: quota,
+                ..Hydrated::default()
+            },
+        );
+        let cancel = CancellationToken::new();
+        let rejected = journal
+            .reserve_tools(Space {
+                bytes: 8 * 1024,
+                rows: 2,
+            })
+            .await;
+        assert!(matches!(rejected, Err(error) if error.kind == ErrorKind::HistoryTooLarge));
+        let capacity = journal
+            .append(
+                vec![
+                    message_record("user", object(json!({"content": "x".repeat(8 * 1024)}))),
+                    message_record("user", object(json!({"content": "second"}))),
+                ],
+                Append::Regular,
+                &cancel,
+            )
+            .await;
+        assert!(matches!(capacity, Err(error) if error.kind == ErrorKind::HistoryTooLarge));
+        let result = identified(event(
+            &context("budget"),
+            "turn_result",
+            object(json!({
+                "subtype": "error_during_execution", "is_error": true, "errors": ["history full"]
+            })),
+        ));
+        journal
+            .append(vec![event_record(&result)], Append::Result, &cancel)
+            .await
+            .unwrap();
+        let payload = event_payload(&result);
+        fixture.owner_done(&payload).await;
+        let reopened = fixture.open(settings()).await;
+        assert_eq!(
+            reopened
+                .control()
+                .request_snapshot()
+                .unwrap()
+                .prefix
+                .messages
+                .len(),
+            1
+        );
+        let rows = fixture.log.all().await;
+        assert_eq!(rows.len(), 2);
+        assert_chain(&rows);
+    }
+}
+
+#[tokio::test]
+async fn interrupt_discards_provider_snapshot_that_exceeds_the_stream_budget() {
+    let mut step = Step::frame(ModelFrame::Text("small chunk".into()));
+    step.blocks = vec![ContentBlock::Text("x".repeat(16 * 1024 * 1024 + 1))];
+    let mut hold = Step::frame(ModelFrame::Text("unreachable".into()));
+    hold.hold = true;
+    let fixture = Fixture::new(vec![vec![step, hold]]);
+    let mut agent = fixture.open(settings()).await;
+    let cancel = CancellationToken::new();
+    let child = cancel.clone();
+    let input = fixture.input("large-partial");
+    let task = tokio::spawn(async move { agent.run_turn(input, child).await });
+    fixture.bus.wait_for("text").await;
+    cancel.cancel();
+    let outcome = task.await.unwrap();
+    assert!(matches!(outcome.unwrap(), TurnOutcome::Interrupted));
+    assert!(fixture.bus.events.lock().unwrap().iter().any(|event| {
+        event.kind == "notice"
+            && event.fields["message"]
+                .as_str()
+                .unwrap()
+                .contains("content blocks exceeded")
+    }));
+    assert!(
+        !fixture
+            .log
+            .all()
+            .await
+            .iter()
+            .any(|record| record["role"] == "assistant")
+    );
+}
+
+#[tokio::test]
+async fn prompt_resource_errors_do_not_replace_a_running_snapshot() {
+    let fixture = Fixture::new(vec![]);
+    let mut agent = fixture.open(settings()).await;
+    let mut settings = settings();
+    settings.workspace = Some(fixture.temp.path().to_owned());
+    settings.rule_patterns = vec!["[invalid".into()];
+    let token = CancellationToken::new();
+    assert!(
+        matches!(agent.configure(settings.clone(), &token).await, Err(error) if error.kind == ErrorKind::InvalidInput)
+    );
+    tokio::fs::write(fixture.temp.path().join("bad.md"), b"\xff")
+        .await
+        .unwrap();
+    settings.rule_patterns = vec!["bad.md".into()];
+    assert!(
+        matches!(agent.configure(settings.clone(), &token).await, Err(error) if error.kind == ErrorKind::Unavailable)
+    );
+    settings.rule_patterns.clear();
+    settings.system_prompt = "x".repeat(4 * 1024 * 1024 + 1);
+    assert!(
+        matches!(agent.configure(settings, &token).await, Err(error) if error.kind == ErrorKind::Overloaded)
+    );
+    let snapshot = agent.control().request_snapshot().unwrap();
+    assert!(
+        matches!(&snapshot.prefix.messages[0].content, ModelContent::System(text) if text == "system\n\nappend")
+    );
+}
+
+#[tokio::test]
+async fn ordinary_turn_reloads_external_done_before_linking_the_next_user() {
+    let fixture = Fixture::new(vec![text("one"), text("two")]);
+    let mut agent = fixture.open(settings()).await;
+    let first = settled(
+        agent
+            .run_turn(fixture.input("one"), CancellationToken::new())
+            .await,
+    );
+    fixture.owner_done(&first).await;
+    let first_tip = fixture.log.all().await.last().unwrap()["uuid"].clone();
+    let second = settled(
+        agent
+            .run_turn(fixture.input("two"), CancellationToken::new())
+            .await,
+    );
+    fixture.owner_done(&second).await;
+    let rows = fixture.log.all().await;
+    assert_chain(&rows);
+    assert_eq!(rows[6]["parent_uuid"], first_tip);
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r.get("type").is_some_and(|kind| kind == "done"))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn history_event_validation_requires_base_fields_before_a_node_can_be_linked() {
+    let cases = [
+        (
+            "diff_content",
+            "path",
+            json!({"path":"a","new_text":"x","tool_call_id":"call","old_start_line":1,"new_start_line":1}),
+        ),
+        (
+            "interrupted",
+            "dropped_request_ids",
+            json!({"dropped_request_ids":[]}),
+        ),
+        (
+            "compact_done",
+            "original_tokens",
+            json!({"original_tokens":12,"compressed_tokens":2}),
+        ),
+        ("text", "content", json!({"content":"delta"})),
+        (
+            "user_message_queued",
+            "media",
+            json!({"origin_request_id":"req","media":[],"content":"x"}),
+        ),
+        (
+            "user_message_committed",
+            "message_uuid",
+            json!({"message_uuid":"u","origin_request_ids":[],"content":"x","media":[]}),
+        ),
+        (
+            "user_messages_dropped",
+            "origin_request_ids",
+            json!({"origin_request_ids":[]}),
+        ),
+        (
+            "tool_call_stream",
+            "tool_call_id",
+            json!({"tool_call_id":"call","tool_name":"Read"}),
+        ),
+        (
+            "tool_call",
+            "tool_args",
+            json!({"tool_call_id":"call","tool_name":"Read","tool_args":{}}),
+        ),
+        (
+            "tool_call_result",
+            "tool_success",
+            json!({"tool_call_id":"call","tool_name":"Read","tool_args":{},"tool_result":"x","tool_success":true,"tool_media":[]}),
+        ),
+        (
+            "tool_execution_timing",
+            "timing",
+            json!({"tool_call_id":"call","timing":{"elapsed_ms":1,"running":true}}),
+        ),
+        (
+            "tool_result_turn",
+            "tool_use_id",
+            json!({"tool_use_id":"call","tool_name":"Read","content":"x"}),
+        ),
+        (
+            "assistant_turn",
+            "content_blocks",
+            json!({"content_blocks":[]}),
+        ),
+        (
+            "llm_call_metrics",
+            "prompt_tokens",
+            json!({"prompt_tokens":1,"completion_tokens":2,"cached_tokens":0,"first_chunk_rt_ms":0.2,"tokens_per_sec":1.0}),
+        ),
+        (
+            "context_stats",
+            "total_tokens",
+            json!({"message_count":4,"total_tokens":8}),
+        ),
+        ("branch_targets", "targets", json!({"targets":[]})),
+        (
+            "session_history_refreshed",
+            "status",
+            json!({"session_id":"sid","pending_user_messages":[],"status":"idle"}),
+        ),
+        ("aside_delta", "kind", json!({"kind":"text"})),
+        (
+            "ask_settled",
+            "state",
+            json!({"questions":[],"state":"cancelled"}),
+        ),
+    ];
+    for (kind, field, fields) in cases {
+        let mut record = event_record(&identified(event(
+            &context("checking"),
+            kind,
+            object(fields),
+        )));
+        assert!(history::valid_event(&record), "{kind}");
+        record.shift_remove(field);
+        assert!(!history::valid_event(&record), "{kind}.{field}");
+    }
+}
+
+#[tokio::test]
+async fn tool_ports_reject_invalid_fact_kind_and_cross_call_ask() {
+    for mode in ["bad_event", "bad_ask"] {
+        let fixture = Fixture::new(vec![call_script(vec![tool("gated", mode)])]);
+        let mut agent = fixture.open(settings()).await;
+        let payload = settled(
+            agent
+                .run_turn(fixture.input("guard"), CancellationToken::new())
+                .await,
+        );
+        assert_eq!(payload["subtype"], "error_during_execution");
+        assert!(!fixture.bus.kinds().contains(&"ask".into()));
+        assert!(!fixture.bus.kinds().contains(&"done".into()));
+    }
+}
+
+#[tokio::test]
+async fn ask_cancel_sentinel_is_distinct_from_interrupt_and_never_persisted() {
+    let fixture = Fixture::new(vec![
+        call_script(vec![tool("cancel-ask", "ask")]),
+        text("cancel acknowledged"),
+    ]);
+    let mut agent = fixture.open(settings()).await;
+    let control = agent.control();
+    let child = fixture.input("asking");
+    let task = tokio::spawn(async move { agent.run_turn(child, CancellationToken::new()).await });
+    fixture.bus.wait_for("ask").await;
+    let answer = || FeedbackAnswer {
+        context: context("answer"),
+        tool_call_id: "cancel-ask".into(),
+        content: "__wing_ask_cancelled__".into(),
+        origin_session_id: None,
+    };
+    let token = CancellationToken::new();
+    token.cancel();
+    assert!(
+        matches!(control.answer(answer(), &token).await, Err(error) if error.kind == ErrorKind::Cancelled)
+    );
+    control
+        .answer(answer(), &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        settled(task.await.unwrap())["result"],
+        "cancel acknowledged"
+    );
+    let rows = fixture.log.all().await;
+    let report = rows
+        .iter()
+        .find(|r| r.get("type").is_some_and(|kind| kind == "ask_settled"))
+        .unwrap();
+    assert_eq!(report["state"], "cancelled");
+    assert!(!report.contains_key("answer"));
+}
+
+#[tokio::test]
+async fn empty_tool_budget_and_full_context_are_safe_terminal_errors() {
+    for reason in ["rounds", "context"] {
+        let fixture = Fixture::new(vec![]);
+        let mut settings = settings();
+        if reason == "rounds" {
+            settings.max_turns = Some(0);
+        } else {
+            settings.model.context_window_tokens = 1;
+        }
+        let mut agent = fixture.open(settings).await;
+        let payload = settled(
+            agent
+                .run_turn(fixture.input(reason), CancellationToken::new())
+                .await,
+        );
+        assert_eq!(
+            payload["subtype"],
+            if reason == "rounds" {
+                "error_max_turns"
+            } else {
+                "error_during_execution"
+            }
+        );
+        assert_eq!(payload["num_turns"], 0);
+        assert!(fixture.provider.requests.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn ask_and_ask_settled_publication_failures_keep_durable_rows() {
+    for rejected in ["ask", "ask_settled"] {
+        let fixture = Fixture::new(vec![call_script(vec![tool("ask-broadcast", "ask")])]);
+        *fixture.bus.reject.lock().unwrap() = Some(rejected);
+        let mut agent = fixture.open(settings()).await;
+        let control = agent.control();
+        let input = fixture.input("ask-events");
+        let task =
+            tokio::spawn(async move { agent.run_turn(input, CancellationToken::new()).await });
+        if rejected == "ask_settled" {
+            fixture.bus.wait_for("ask").await;
+            control
+                .answer(
+                    FeedbackAnswer {
+                        context: context("answer"),
+                        tool_call_id: "ask-broadcast".into(),
+                        content: "yes".into(),
+                        origin_session_id: None,
+                    },
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+        }
+        let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(outcome, Err(error) if error.kind == ErrorKind::Lagged));
+        let rows = fixture.log.all().await;
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.get("type").is_some_and(|kind| kind == "ask_settled"))
+                .count(),
+            1
+        );
+        let report = rows
+            .iter()
+            .find(|r| r.get("type").is_some_and(|kind| kind == "ask_settled"))
+            .unwrap();
+        assert_eq!(
+            report["state"],
+            if rejected == "ask" {
+                "interrupted"
+            } else {
+                "answered"
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn strict_tool_schema_rejects_an_unknown_argument() {
+    let mut strict = tool("strict", "write");
+    if let ContentBlock::ToolUse(call) = &mut strict {
+        call.arguments.insert("not_allowed".into(), json!(true));
+    }
+    let fixture = Fixture::new(vec![call_script(vec![strict]), text("handled")]);
+    let mut agent = fixture.open(settings()).await;
+    assert_eq!(
+        settled(
+            agent
+                .run_turn(fixture.input("strict"), CancellationToken::new())
+                .await
+        )["result"],
+        "handled"
+    );
+    assert_eq!(fixture.tools.invocations.load(Ordering::SeqCst), 0);
+    assert!(
+        fixture.log.all().await[4]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Unknown argument")
+    );
+}
+
+#[tokio::test]
+async fn malformed_duplicate_and_missing_skills_have_stable_prompt_projection() {
+    let fixture = Fixture::new(vec![]);
+    let root = fixture.temp.path();
+    for (path, content) in [
+        ("a.md", "---\nname: kept\ndescription: accepted\n---\n"),
+        ("b.md", "---\nname: kept\ndescription: duplicate\n---\n"),
+        ("c.md", "---\nname: missing-description\n---\n"),
+        ("d.md", "missing front matter"),
+    ] {
+        tokio::fs::write(root.join(path), content).await.unwrap();
+    }
+    tokio::fs::create_dir(root.join("e.md")).await.unwrap();
+    let mut settings = settings();
+    settings.skill_patterns = vec!["*.md".into()];
+    let agent = fixture.open(settings).await;
+    let snapshot = agent.control().request_snapshot().unwrap();
+    assert_eq!(snapshot.prefix.cache_parts.len(), 3);
+    assert!(
+        matches!(&snapshot.prefix.messages[0].content, ModelContent::System(text) if text.contains("kept\naccepted") && !text.contains("duplicate") && !text.contains("missing"))
+    );
+}
+
+#[tokio::test]
+async fn failed_provider_cache_report_still_keeps_assistant_result() {
+    let mut body = completed(vec![ContentBlock::Text("answer".into())], "refusal", false);
+    if let Ok(ModelFrame::Completed { cache_parts, .. }) = &mut body.frame {
+        cache_parts.push(crate::boundary::model::CachePart {
+            label: "error".into(),
+            sha: "dummy".into(),
+            chars: 3,
+            source: None,
+        });
+    }
+    let fixture = Fixture::new(vec![vec![body]]);
+    let mut agent = fixture.open(settings()).await;
+    let payload = settled(
+        agent
+            .run_turn(fixture.input("cache-error"), CancellationToken::new())
+            .await,
+    );
+    assert_eq!(payload["result"], "answer");
+    let events = fixture.bus.events.lock().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .find(|event| event.kind == "assistant_turn")
+            .unwrap()
+            .fields["stop_reason"],
+        "refusal"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .find(|event| event.kind == "llm_call_metrics")
+            .unwrap()
+            .fields["cache_verdict"],
+        ""
+    );
+}
+
+#[tokio::test]
+async fn signed_thinking_and_compact_usage_boundary_survive_reopen() {
+    let fixture = Fixture::new(vec![vec![completed(
+        vec![
+            ContentBlock::Thinking {
+                text: "reasoning".into(),
+                signature: Some("opaque signature".into()),
+                redacted: false,
+            },
+            ContentBlock::Thinking {
+                text: String::new(),
+                signature: Some("opaque redacted".into()),
+                redacted: true,
+            },
+            ContentBlock::Text("finish".into()),
+        ],
+        "stop_sequence",
+        false,
+    )]]);
+    let mut persisted = history::message_record(
+        "user",
+        object(json!({"content": "summary", "sender": "compaction"})),
+    );
+    persisted.insert("usage_boundary_uuid".into(), persisted["uuid"].clone());
+    fixture
+        .log
+        .append(vec![persisted], &CancellationToken::new())
+        .await
+        .unwrap();
+    let mut agent = fixture.open(settings()).await;
+    assert_eq!(
+        settled(
+            agent
+                .run_turn(fixture.input("reasoning"), CancellationToken::new())
+                .await
+        )["subtype"],
+        "success"
+    );
+    let mut agent = fixture.open(settings()).await;
+    let request = agent.control().request_snapshot().unwrap();
+    assert!(request.prefix.messages.iter().any(|message| matches!(&message.content, ModelContent::Assistant(blocks) if matches!(&blocks[1], ContentBlock::Thinking { signature, redacted: true, .. } if signature.as_deref() == Some("opaque redacted")))));
+    assert!(matches!(
+        agent
+            .run_turn(fixture.input("pre-cancelled"), {
+                let token = CancellationToken::new();
+                token.cancel();
+                token
+            })
+            .await
+            .unwrap(),
+        TurnOutcome::Interrupted
+    ));
+}
+
+#[tokio::test]
+async fn tool_output_beyond_live_budget_uses_same_spill_preview() {
+    let fixture = Fixture::new(vec![
+        call_script(vec![tool("huge-file", "huge")]),
+        text("done"),
+    ]);
+    let mut agent = fixture.open(settings()).await;
+    assert_eq!(
+        settled(
+            agent
+                .run_turn(fixture.input("huge"), CancellationToken::new())
+                .await
+        )["subtype"],
+        "success"
+    );
+    let rows = fixture.log.all().await;
+    let record = rows[4]["content"].as_str().unwrap();
+    let events = fixture.bus.events.lock().unwrap();
+    let receipt = events
+        .iter()
+        .find(|event| event.kind == "tool_call_result")
+        .unwrap();
+    assert_eq!(receipt.fields["tool_result"], record);
+    assert!(record.contains("... [truncated"));
+}
+
+#[tokio::test]
+async fn history_cycle_is_visible_and_a_bad_topology_cannot_become_tip() {
+    let fixture = Fixture::new(vec![]);
+    let mut bad = history::message_record("user", object(json!({"content": "bad"})));
+    bad.insert("parent_uuid".into(), json!(["invalid"]));
+    let mut orphan = history::message_record("user", object(json!({"content": "orphan"})));
+    orphan.insert("parent_uuid".into(), json!("missing"));
+    fixture
+        .log
+        .append(vec![orphan.clone(), bad], &CancellationToken::new())
+        .await
+        .unwrap();
+    let agent = fixture.open(settings()).await;
+    let messages = agent.control().request_snapshot().unwrap().prefix.messages;
+    assert!(
+        matches!(&messages.last().unwrap().content, ModelContent::User { text, .. } if text == "orphan")
+    );
+    orphan.insert("parent_uuid".into(), orphan["uuid"].clone());
+    fixture
+        .log
+        .append(vec![orphan], &CancellationToken::new())
+        .await
+        .unwrap();
+    let outcome = fixture
+        .factory
+        .open(
+            AgentSession {
+                session_id: SID.into(),
+                settings: settings(),
+                history: fixture.log.clone(),
+                files: Arc::new(Files(fixture.temp.path().to_owned())),
+                events: fixture.bus.clone(),
+                memory: None,
+            },
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(matches!(outcome, Err(error) if error.kind == ErrorKind::HistoryChanged));
+}
+
+#[tokio::test]
+async fn uncertain_conclusion_invalidates_request_snapshot() {
+    let fixture = Fixture::new(vec![text("last")]);
+    *fixture.log.fault.lock().unwrap() = Some(("turn_result", Fault::Uncertain));
+    let mut agent = fixture.open(settings()).await;
+    assert!(
+        matches!(agent.run_turn(fixture.input("fault"), CancellationToken::new()).await, Err(error) if error.kind == ErrorKind::WriteUncertain)
+    );
+    assert!(agent.control().request_snapshot().is_err());
+    assert_eq!(
+        fixture.log.all().await.last().unwrap()["type"],
+        "turn_result"
+    );
 }

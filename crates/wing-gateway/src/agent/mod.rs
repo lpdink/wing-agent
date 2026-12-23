@@ -29,9 +29,9 @@ use crate::boundary::{
 use self::{
     control::Control,
     history::{
-        Hydrated, Journal, blocks_value, compute, decode_message, document_bytes, event,
-        event_payload, event_record, hydrate, identified, media_value, message_record, object,
-        usage_document,
+        Append, Hydrated, Journal, Space, blocks_value, compute, decode_message, document_bytes,
+        event, event_payload, event_record, hydrate, identified, media_value, message_record,
+        object, usage_document,
     },
     stream::{Generated, Generation},
     tools::Execution,
@@ -97,7 +97,8 @@ impl AgentFactory for Factory {
             journal: Arc::new(Journal::new(
                 session.history,
                 session.events,
-                history.tip.clone(),
+                self.workers.clone(),
+                &history,
             )),
             settings: session.settings,
             files: session.files,
@@ -199,12 +200,23 @@ impl Agent for Runtime {
             ));
         }
         if self.reload {
-            if cancel.is_cancelled() {
-                self.publish_dropped(&input.context, &input.messages);
-                return Ok(TurnOutcome::Interrupted);
+            let reload = async {
+                check_cancel(&cancel)?;
+                let history = self.journal.reload(&cancel).await?;
+                self.install_history(history, &cancel).await?;
+                check_cancel(&cancel)
             }
-            let history = self.journal.reload(&self.factory.workers, &cancel).await?;
-            self.install_history(history, &cancel).await?;
+            .await;
+            if let Err(error) = reload {
+                if error.kind != ErrorKind::WriteUncertain {
+                    self.publish_dropped(&input.context, &input.messages);
+                }
+                if error.kind == ErrorKind::Cancelled && cancel.is_cancelled() {
+                    return self.interrupted();
+                }
+                self.publish_failure(&input.context, &error);
+                return Err(error);
+            }
             self.reload = false;
         }
         let mut turn = Turn {
@@ -239,6 +251,10 @@ impl Agent for Runtime {
                 Err(error)
             }
             Err(error) if cancel.is_cancelled() => {
+                self.publish_failure(&context, &error);
+                self.interrupted()
+            }
+            Err(error) if error.kind == ErrorKind::Lagged => {
                 self.reload = true;
                 self.publish_failure(&context, &error);
                 Err(error)
@@ -372,7 +388,7 @@ impl Runtime {
                 return Err(error);
             }
         };
-        self.publish_input(initial);
+        self.publish_input(initial)?;
         input.messages.clear();
         let context = input.context.clone();
         loop {
@@ -403,7 +419,7 @@ impl Runtime {
                     }
                     return Ok(End::Interrupted);
                 }
-                Generation::Incomplete => {
+                Generation::Incomplete { .. } => {
                     unreachable!("validated generation resolved incomplete stream")
                 }
             };
@@ -413,6 +429,17 @@ impl Runtime {
                 turn.result = text;
             }
             turn.record_usage(generated.usage.as_ref());
+            if !calls.is_empty() {
+                self.journal
+                    .reserve_tools(Space {
+                        bytes: generated
+                            .encoded_bytes
+                            .saturating_add(8192)
+                            .saturating_add(calls.len() * 1024 * 1024),
+                        rows: 1 + calls.len(),
+                    })
+                    .await?;
+            }
             let executions = self.execute_batch(&context, &calls, cancel).await;
             let stopped = cancel.is_cancelled();
             if stopped {
@@ -472,22 +499,49 @@ impl Runtime {
             .await;
         let disposition = match &result {
             Ok(_) => SteerDisposition::Committed,
-            Err(error) if error.kind == ErrorKind::WriteUncertain => SteerDisposition::Uncertain,
+            Err(error)
+                if matches!(
+                    error.kind,
+                    ErrorKind::WriteUncertain
+                        | ErrorKind::InvalidInput
+                        | ErrorKind::HistoryTooLarge
+                        | ErrorKind::Overloaded
+                ) =>
+            {
+                SteerDisposition::Uncertain
+            }
             Err(_) => SteerDisposition::Retry,
         };
         let settlement = batch.settle(disposition).await;
-        match result {
-            Ok(events) => {
-                self.publish_input(events);
-                settlement
-            }
-            Err(error) => {
-                if let Err(settlement_error) = settlement {
-                    tracing::error!(kind = ?settlement_error.kind, "steer reservation could not settle after failed append");
-                }
-                Err(error)
-            }
+        let result = match result {
+            Ok(events) => self.publish_input(events),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = settlement {
+            let cause = result
+                .as_ref()
+                .err()
+                .map_or("input committed", |append| append.detail.as_str());
+            return Err(GatewayError::new(
+                ErrorKind::WriteUncertain,
+                format!(
+                    "steer {disposition:?} reservation could not be confirmed ({cause}): {}",
+                    error.detail
+                ),
+            ));
         }
+        if disposition == SteerDisposition::Uncertain {
+            return result.map_err(|error| {
+                GatewayError::new(
+                    ErrorKind::WriteUncertain,
+                    format!(
+                        "steer request IDs isolated for owner recovery: {}",
+                        error.detail
+                    ),
+                )
+            });
+        }
+        result
     }
 
     async fn commit_input(
@@ -540,14 +594,35 @@ impl Runtime {
             prepare_input(&context, &owned, workspace.as_deref(), initial)
         })
         .await?;
-        self.commit_messages(records, cancel).await?;
+        self.commit_messages(records, Append::Regular, cancel)
+            .await?;
         Ok(events)
     }
 
-    fn publish_input(&self, events: InputEvents) {
-        for event in std::iter::once(events.committed).chain(events.facts) {
-            let _ = self.journal.publish(event);
+    fn publish_input(&self, events: InputEvents) -> Result<()> {
+        self.publish_committed(std::iter::once(events.committed).chain(events.facts))
+    }
+
+    fn publish_committed(
+        &self,
+        events: impl IntoIterator<Item = crate::boundary::event::Event>,
+    ) -> Result<()> {
+        let mut fault = None;
+        for event in events {
+            let kind = event.kind.clone();
+            if let Err(error) = self.journal.publish(event) {
+                fault.get_or_insert_with(|| {
+                    GatewayError::new(
+                        ErrorKind::Lagged,
+                        format!(
+                            "committed {kind} could not be published; refresh session history: {}",
+                            error.detail
+                        ),
+                    )
+                });
+            }
         }
+        fault.map_or(Ok(()), Err)
     }
 
     fn publish_dropped(&self, context: &RequestContext, messages: &[InboundMessage]) {
@@ -568,6 +643,7 @@ impl Runtime {
     async fn commit_messages(
         &mut self,
         records: Vec<Document>,
+        kind: Append,
         cancel: &CancellationToken,
     ) -> Result<()> {
         let current = self.control.request_snapshot()?.prefix.messages;
@@ -600,7 +676,7 @@ impl Runtime {
             ))
         })
         .await?;
-        self.journal.append(records, cancel).await?;
+        self.journal.append(records, kind, cancel).await?;
         self.history_bytes = bytes;
         self.install_prefix(messages);
         Ok(())
@@ -638,20 +714,31 @@ impl Runtime {
             let tokens = generated.usage.as_ref().map(|usage| usage.prompt_tokens).filter(|&n| n > 0);
             Ok((records, events, executions, tokens))
         }).await?;
-        if let Err(mut error) = self.commit_messages(records, cancel).await {
+        if let Err(mut error) = self.commit_messages(records, Append::Pair, cancel).await {
             if executions.iter().any(|execution| execution.executed) {
                 error.detail = format!(
                     "{}; tool execution already began and effects may have been applied",
                     error.detail
                 );
             }
+            if error.kind == ErrorKind::WriteUncertain
+                && let Some(cause) =
+                    executions
+                        .iter()
+                        .filter(|item| item.executed)
+                        .find_map(|item| {
+                            item.failure
+                                .as_ref()
+                                .filter(|cause| cause.kind == ErrorKind::WriteUncertain)
+                        })
+            {
+                error.detail = cause.detail.clone();
+            }
             return Err(error);
         }
         self.control.set_progress(None);
         self.prompt_tokens = prompt_tokens.or(self.prompt_tokens);
-        for event in events {
-            let _ = self.journal.publish(event);
-        }
+        self.publish_committed(events)?;
         Ok(executions)
     }
 
@@ -696,6 +783,10 @@ impl Runtime {
         subtype: &str,
         detail: Option<String>,
     ) -> Result<TurnOutcome> {
+        let detail = detail.map(|mut detail| {
+            detail.truncate(detail.floor_char_boundary(2048));
+            detail
+        });
         let error = detail
             .as_ref()
             .filter(|_| subtype == "error_during_execution")
@@ -717,15 +808,13 @@ impl Runtime {
                 "errors": errors,
             })),
         ));
-        let done = identified(event(context, "done", Document::new()));
-        let records = std::iter::once(&result)
-            .chain(error.iter())
-            .chain(std::iter::once(&done))
-            .map(event_record)
-            .collect();
         if let Err(mut failure) = self
             .journal
-            .append(records, &CancellationToken::new())
+            .append(
+                vec![event_record(&result)],
+                Append::Result,
+                &CancellationToken::new(),
+            )
             .await
         {
             if failure.kind == ErrorKind::WriteUncertain {
@@ -744,7 +833,7 @@ impl Runtime {
             return Err(failure);
         }
         let mut payload = event_payload(&result);
-        payload.insert("done_event".into(), Value::Object(event_payload(&done)));
+        self.reload = true;
         if let Some(error) = error {
             payload.insert("error_event".into(), Value::Object(event_payload(&error)));
         }
