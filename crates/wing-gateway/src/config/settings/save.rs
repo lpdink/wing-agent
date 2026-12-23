@@ -6,13 +6,12 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 use super::{
     super::{
         Disk, Problem, ReloadReport, catalog,
-        input::{MAX_CONFIG_BYTES, read_file, yaml},
+        input::{config_file, config_fingerprint, fingerprint, scan_config, yaml},
     },
     SavedSettings,
     document::{self, unwritable},
@@ -79,28 +78,30 @@ pub(super) enum Outcome {
 }
 
 pub(super) fn save(path: &Path, request: SetRequest) -> Result<Outcome> {
-    let prior = read(path, MAX_CONFIG_BYTES)?;
-    let before = fingerprint(prior.as_ref().map(|(bytes, _)| bytes.as_slice()));
+    let prior = config_file(path)
+        .map_err(|error| write_error("read current configuration bytes", &error))?;
+    let before = prior
+        .as_ref()
+        .map_or("absent", |file| file.fingerprint.as_str());
     if request.base.is_some_and(|base| base != before) {
-        return Err(conflict(&before));
+        return Err(conflict(before));
     }
     let mut warnings = Vec::new();
-    let old = Disk::parse(
-        prior.as_ref().map_or(b"", |(bytes, _)| bytes.as_slice()),
-        before.clone(),
-    );
-    let raw = prior.as_ref().and_then(|(bytes, _)| {
-        (old.raw.is_some())
-            .then(|| yaml(bytes).ok().map(|(value, _)| value))
-            .flatten()
-    });
+    let old = Disk::from_file(prior.as_ref());
+    let raw = prior
+        .as_ref()
+        .and_then(|file| file.bytes.as_deref())
+        .and_then(|bytes| {
+            old.raw.as_ref()?;
+            yaml(bytes).ok().map(|(value, _)| value)
+        });
     if old.raw.is_none() {
         warnings.push("原配置文件无法解析，其中的密钥无法保留，请重新填写".to_owned());
     }
     let reject = |problems, warnings| {
         Outcome::Rejected(SetResponse {
             ok: false,
-            fingerprint: before.clone(),
+            fingerprint: before.to_owned(),
             problems,
             warnings,
             changed: Vec::new(),
@@ -136,7 +137,7 @@ pub(super) fn save(path: &Path, request: SetRequest) -> Result<Outcome> {
         Ok(bytes) => bytes,
         Err(problem) => return Ok(reject(vec![problem], warnings)),
     };
-    let fp = fingerprint(Some(&bytes));
+    let fp = fingerprint(&bytes);
     let written = Disk::parse(&bytes, fp.clone());
     if written.effective.as_ref() != Some(&effective) {
         return Ok(reject(vec![unwritable()], warnings));
@@ -144,12 +145,17 @@ pub(super) fn save(path: &Path, request: SetRequest) -> Result<Outcome> {
     let changes = document::changes(root, old.raw.as_ref(), &sparse);
     let parent = path.parent().expect("absolute config path");
     let backup = path.with_file_name("config.yaml.bak");
-    let new_file = stage(parent, &bytes, prior.as_ref().map(|(_, mode)| mode.clone()))?;
-    let staged_backup = prior
-        .as_ref()
-        .map(|(bytes, _)| backup_stage(parent, &backup, bytes))
-        .transpose()?;
-    let verify = || verify_disk(path, prior.as_ref().map(|(bytes, _)| bytes.as_slice()));
+    let new_file = stage(
+        parent,
+        &bytes,
+        prior.as_ref().map(|file| file.permissions.clone()),
+    )?;
+    let staged_backup = if prior.is_some() {
+        Some(backup_stage(parent, path, &backup, before)?)
+    } else {
+        None
+    };
+    let verify = || verify_disk(path, before);
     verify()?;
     let backup_path = if let Some((next_backup, previous_backup)) = staged_backup {
         replace_with_backup(
@@ -165,10 +171,9 @@ pub(super) fn save(path: &Path, request: SetRequest) -> Result<Outcome> {
         match new_file.persist_noclobber(path) {
             Ok(_) => None,
             Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-                let now = read(path, MAX_CONFIG_BYTES)?;
-                return Err(conflict(&fingerprint(
-                    now.as_ref().map(|(bytes, _)| bytes.as_slice()),
-                )));
+                let now = config_fingerprint(path)
+                    .map_err(|error| write_error("read current configuration bytes", &error))?;
+                return Err(conflict(&now));
             }
             Err(error) => return Err(write_error("create config.yaml", &error.error)),
         }
@@ -192,21 +197,13 @@ pub(super) fn save(path: &Path, request: SetRequest) -> Result<Outcome> {
     })
 }
 
-pub(super) fn verify_disk(path: &Path, before: Option<&[u8]>) -> Result<()> {
-    let current = read(path, MAX_CONFIG_BYTES)?;
-    let bytes = current.as_ref().map(|(bytes, _)| bytes.as_slice());
-    if bytes != before {
-        return Err(conflict(&fingerprint(bytes)));
+pub(super) fn verify_disk(path: &Path, before: &str) -> Result<()> {
+    let current = config_fingerprint(path)
+        .map_err(|error| write_error("read current configuration bytes", &error))?;
+    if current != before {
+        return Err(conflict(&current));
     }
     Ok(())
-}
-
-fn read(path: &Path, limit: usize) -> Result<Option<(Vec<u8>, Permissions)>> {
-    match read_file(path, limit) {
-        Ok((bytes, metadata)) => Ok(Some((bytes, metadata.permissions()))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(write_error("read current configuration bytes", &error)),
-    }
 }
 
 fn stage(parent: &Path, data: &[u8], permissions: Option<Permissions>) -> Result<NamedTempFile> {
@@ -224,11 +221,15 @@ fn stage(parent: &Path, data: &[u8], permissions: Option<Permissions>) -> Result
 
 fn backup_stage(
     parent: &Path,
+    source: &Path,
     path: &Path,
-    data: &[u8],
+    before: &str,
 ) -> Result<(NamedTempFile, Option<NamedTempFile>)> {
     let old = match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => read(path, MAX_CONFIG_BYTES)?,
+        Ok(metadata) if metadata.is_file() => {
+            copy_to_stage(parent, path, Some(metadata.permissions()))?
+                .map(|(file, _)| (file, metadata.permissions()))
+        }
         Ok(_) => {
             return Err(write_error(
                 "replace config.yaml.bak",
@@ -238,11 +239,34 @@ fn backup_stage(
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(write_error("inspect config.yaml.bak", &error)),
     };
-    let next = stage(parent, data, old.as_ref().map(|(_, mode)| mode.clone()))?;
-    let previous = old
-        .map(|(bytes, mode)| stage(parent, &bytes, Some(mode)))
-        .transpose()?;
-    Ok((next, previous))
+    let Some((next, fingerprint)) =
+        copy_to_stage(parent, source, old.as_ref().map(|(_, mode)| mode.clone()))?
+    else {
+        return Err(conflict("absent"));
+    };
+    if fingerprint != before {
+        return Err(conflict(&fingerprint));
+    }
+    Ok((next, old.map(|(file, _)| file)))
+}
+
+fn copy_to_stage(
+    parent: &Path,
+    path: &Path,
+    mode: Option<Permissions>,
+) -> Result<Option<(NamedTempFile, String)>> {
+    let copy = || {
+        let mut staged = NamedTempFile::new_in(parent)?;
+        let Some((fingerprint, _)) = scan_config(path, |chunk| staged.write_all(chunk))? else {
+            return Ok(None);
+        };
+        if let Some(mode) = mode {
+            staged.as_file().set_permissions(mode)?;
+        }
+        staged.as_file().sync_all()?;
+        Ok(Some((staged, fingerprint)))
+    };
+    copy().map_err(|error| write_error("stage configuration backup", &error))
 }
 
 pub(super) fn replace_with_backup(
@@ -277,20 +301,6 @@ fn persist(file: NamedTempFile, path: &Path) -> Result<()> {
     file.persist(path)
         .map(|_| ())
         .map_err(|error| write_error("replace configuration file", &error.error))
-}
-
-fn fingerprint(bytes: Option<&[u8]>) -> String {
-    bytes.map_or_else(
-        || "absent".to_owned(),
-        |data| {
-            use std::fmt::Write;
-            let mut fingerprint = String::with_capacity(64);
-            for byte in Sha256::digest(data) {
-                write!(fingerprint, "{byte:02x}").expect("write to a string");
-            }
-            fingerprint
-        },
-    )
 }
 
 fn conflict(fingerprint: &str) -> GatewayError {

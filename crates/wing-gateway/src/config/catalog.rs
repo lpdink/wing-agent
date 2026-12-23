@@ -625,7 +625,7 @@ pub(super) fn mask_extensions(map: &Document, path: &str, secrets: &mut Document
             {
                 Some(value.clone())
             }
-            "temperature" | "top_p" | "top_k" | "max_tokens" if value.is_number() => {
+            "temperature" | "top_p" | "top_k" | "max_tokens" | "seed" if value.is_number() => {
                 Some(value.clone())
             }
             "thinking" if value.is_object() => {

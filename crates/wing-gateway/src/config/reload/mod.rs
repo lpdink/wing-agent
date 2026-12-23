@@ -14,6 +14,7 @@ use super::{
     BootFailure, BootMode, ConfigService, Disk, Problem, ReloadReport, Snapshot, blocking,
     create_template,
     fleet::{self, Fleet, FleetHealth},
+    input::config_fingerprint,
     io_failure, operational_warnings, reload_detail,
     resources::Commands,
     settings::SettingsFailure,
@@ -23,7 +24,7 @@ use super::{
 use crate::{
     boundary::{
         CancellationToken, Document, ErrorKind, GatewayError, Result, Shutdown,
-        config::{ConfigSnapshot, ConfigSource, PromptSource},
+        config::{ConfigSnapshot, ConfigSource, PromptSource, ProviderConfig},
         event::EventSink,
     },
     platform::{AccessMode, AuthPolicy, SetupProblem},
@@ -118,6 +119,15 @@ pub struct ActiveRuntime {
     pub snapshot: Arc<Snapshot>,
     pub auth: Arc<AuthPolicy>,
     pub router: Router,
+    providers: Arc<Snapshot>,
+}
+
+impl ActiveRuntime {
+    /// Configuration accepted by the Provider pool, without acquiring a transport.
+    /// Kept separate from the requested model directory when the Provider ticket fails.
+    pub fn active_provider_config(&self, name: &str) -> Result<Arc<ProviderConfig>> {
+        self.providers.provider(name)
+    }
 }
 
 #[derive(Clone)]
@@ -214,7 +224,10 @@ impl RuntimeScope {
                 }
                 Err(error) => {
                     if let Some(prior) = flush_error {
-                        tracing::warn!(detail = %prior, "runtime owner drained with a flush error");
+                        super::warn_in_background(format!(
+                            "runtime owner drained with a flush error: {}",
+                            prior.detail
+                        ));
                     }
                     return Err(error);
                 }
@@ -254,6 +267,7 @@ pub(super) struct State {
     pub(super) mode: BootMode,
     pub(super) settings_failure: Option<SettingsFailure>,
     auth: Option<Arc<AuthPolicy>>,
+    providers: Option<Arc<Snapshot>>,
     runtime: Option<PreparedRuntime>,
     scope: Option<RuntimeScope>,
     installed: Option<Arc<Installed>>,
@@ -271,6 +285,7 @@ impl State {
             settings_failure: None,
             runtime: None,
             auth: None,
+            providers: None,
             scope: None,
             installed: None,
             last_generation,
@@ -395,6 +410,7 @@ impl ConfigService {
                     snapshot: snapshot.clone(),
                     auth: auth.clone(),
                     router: runtime.router.clone(),
+                    providers: state.providers.as_ref().unwrap_or(snapshot).clone(),
                 }),
             ));
         }
@@ -513,7 +529,7 @@ impl ConfigService {
                 let mut report = ReloadReport::new();
                 report.step(CONFIG, Ok(None));
                 let setup_mode_exited = service
-                    .enter_setup(SetupCandidate::Boot(snapshot), &mut report)
+                    .enter_setup(SetupCandidate::Boot(snapshot), None, &mut report)
                     .await?;
                 return Ok(ActivationReport {
                     reload: report,
@@ -570,17 +586,37 @@ impl ConfigService {
             let path = service.config_path.clone();
             check_stop(&service.control.stop)?;
             let (value, fingerprint, publish_commit) = match blocking(move || write(&path)).await? {
-                SettingsWrite::Unchanged(value) => return Ok(SettingsActivation { value, activation: None, publication_error: None }),
+                SettingsWrite::Unchanged(value) => {
+                    return Ok(SettingsActivation {
+                        value,
+                        activation: None,
+                        publication_error: None,
+                    });
+                }
                 SettingsWrite::Retry { value, fingerprint } => (value, fingerprint, false),
                 SettingsWrite::Committed { value, fingerprint } => (value, fingerprint, true),
             };
-            let activation = service.activate_inner(Some(fingerprint.clone()), true).await.unwrap_or_else(|error| ActivationReport {
-                reload: ReloadReport::failed(CONFIG, error.detail), setup_mode_exited: false,
-            });
-            let publication_error = if publish_commit { invoke(publish(&value, &fingerprint, &activation)).await.err() } else { None };
-            if let Some(error) = &publication_error { tracing::error!(detail = %error, "settings change committed but event publication failed"); }
-            Ok(SettingsActivation { value, activation: Some(activation), publication_error })
-        }).await
+            let activation = service
+                .activate_inner(Some(fingerprint.clone()), true)
+                .await
+                .unwrap_or_else(|error| ActivationReport {
+                    reload: ReloadReport::failed(CONFIG, error.detail),
+                    setup_mode_exited: false,
+                });
+            let publication_error = if publish_commit {
+                invoke(publish(&value, &fingerprint, &activation))
+                    .await
+                    .err()
+            } else {
+                None
+            };
+            Ok(SettingsActivation {
+                value,
+                activation: Some(activation),
+                publication_error,
+            })
+        })
+        .await
     }
 
     async fn serial<T, F, Fut>(self: &Arc<Self>, job: F) -> Result<T>
@@ -651,10 +687,13 @@ impl ConfigService {
     ) -> Result<ActivationReport> {
         check_stop(&self.control.stop)?;
         let path = self.config_path.clone();
-        let read = blocking(move || Ok(read_effective(&path, expected.as_deref()))).await?;
+        let revision = expected.clone();
+        let read = blocking(move || Ok(read_effective(&path, revision.as_deref()))).await?;
         match read {
             Ok((effective, fingerprint)) => {
-                let activation = self.activate_document(effective).await?;
+                let activation = self
+                    .activate_document(effective, expected.as_deref())
+                    .await?;
                 if activation.reload.ok {
                     self.clear_activation_failure(&fingerprint)?;
                 }
@@ -679,8 +718,18 @@ impl ConfigService {
     pub(super) async fn activate_document(
         self: &Arc<Self>,
         effective: Document,
+        expected: Option<&str>,
     ) -> Result<ActivationReport> {
         check_stop(&self.control.stop)?;
+        let mut report = ReloadReport::new();
+        report.step(CONFIG, Ok(None));
+        if let Err(error) = self.confirm_revision(expected).await {
+            report.reject_revision(error);
+            return Ok(ActivationReport {
+                reload: report,
+                setup_mode_exited: false,
+            });
+        }
         let (setup, generation) = {
             let state = self.state.read().map_err(|_| state_error())?;
             (
@@ -691,19 +740,18 @@ impl ConfigService {
                     .ok_or_else(state_error)?,
             )
         };
-        let mut report = ReloadReport::new();
-        report.step(CONFIG, Ok(None));
         let setup_mode_exited = if setup {
             self.enter_setup(
                 SetupCandidate::Disk {
                     effective,
                     generation,
                 },
+                expected,
                 &mut report,
             )
             .await?
         } else {
-            self.update_runtime(effective, generation, &mut report)
+            self.update_runtime(effective, generation, expected, &mut report)
                 .await?;
             false
         };
@@ -713,10 +761,30 @@ impl ConfigService {
         })
     }
 
+    async fn confirm_revision(&self, expected: Option<&str>) -> Result<()> {
+        let Some(expected) = expected.map(str::to_owned) else {
+            return Ok(());
+        };
+        let path = self.config_path.clone();
+        blocking(move || {
+            let actual = config_fingerprint(&path)
+                .map_err(|error| io_failure("verify the saved configuration revision", &error))?;
+            if actual != expected {
+                return Err(GatewayError::new(
+                    ErrorKind::Conflict,
+                    "config.yaml changed after the settings write",
+                ));
+            }
+            Ok(())
+        })
+        .await
+    }
+
     async fn update_runtime(
         &self,
         effective: Document,
         generation: u64,
+        expected: Option<&str>,
         report: &mut ReloadReport,
     ) -> Result<()> {
         let auth = Arc::new(AuthPolicy::from_effective(&effective)?);
@@ -749,15 +817,28 @@ impl ConfigService {
             }
             None => Err(no_owner()),
         };
-        let (old, provider_result) = {
+        if let Err(error) = self.confirm_revision(expected).await {
+            report.reject_revision(error);
+            return Ok(());
+        }
+        let (old, old_providers, provider_result) = {
             let mut state = self.state.write().map_err(|_| state_error())?;
             check_stop(stop)?;
             let provider_result = provider.and_then(|commit| commit());
             state.last_generation = generation;
             state.auth = Some(auth);
-            (state.snapshot.replace(snapshot.clone()), provider_result)
+            let old_providers = if provider_result.is_ok() {
+                state.providers.replace(snapshot.clone())
+            } else {
+                None
+            };
+            (
+                state.snapshot.replace(snapshot.clone()),
+                old_providers,
+                provider_result,
+            )
         };
-        drop(old);
+        drop((old, old_providers));
         auth_warning(&snapshot);
         self.reconcile_fleet(Some(&snapshot), report).await?;
         if let Some(runtime) = &runtime
@@ -800,6 +881,7 @@ impl ConfigService {
     async fn enter_setup(
         self: &Arc<Self>,
         candidate: SetupCandidate,
+        expected: Option<&str>,
         report: &mut ReloadReport,
     ) -> Result<bool> {
         let Some(installed) = self.installed()? else {
@@ -814,6 +896,11 @@ impl ConfigService {
             self.finish_failed_setup(scope, report).await?;
             return Ok(false);
         };
+        if let Err(error) = self.confirm_revision(expected).await {
+            report.reject_revision(error);
+            self.finish_failed_setup(scope, report).await?;
+            return Ok(false);
+        }
         let Prepared {
             snapshot,
             source,
@@ -831,6 +918,7 @@ impl ConfigService {
                 let ready = scope.as_ref().expect("prepared scope").gate();
                 state.scope = scope.take();
                 state.snapshot = Some(snapshot.clone());
+                state.providers = Some(snapshot.clone());
                 state.auth = Some(auth);
                 state.runtime = Some(runtime.clone());
                 state.last_generation = snapshot.generation();
@@ -972,7 +1060,10 @@ impl ConfigService {
         scope: &mut RuntimeScope,
     ) -> Result<PreparedRuntime> {
         if let Some(warning) = self.close_scope().await? {
-            tracing::warn!(detail = %warning, "previous runtime drained with a flush error");
+            super::warn_in_background(format!(
+                "previous runtime drained with a flush error: {}",
+                warning.detail
+            ));
         }
         check_stop(scope.stop())?;
         invoke(async {
@@ -988,7 +1079,6 @@ impl ConfigService {
     fn record_setup_failure(&self, report: &ReloadReport) -> Result<()> {
         if let Some(step) = report.results.iter().rev().find(|item| !item.ok) {
             let detail = step.detail.as_deref().unwrap_or("failed");
-            tracing::error!(step = step.name, detail, "runtime remains in setup mode");
             self.state.write().map_err(|_| state_error())?.mode = BootMode::Setup {
                 reason: BootFailure::Invalid,
                 problems: vec![Problem::document(format!("{}: {detail}", step.name))],
@@ -1009,7 +1099,6 @@ impl ConfigService {
                 .await
         {
             let detail = format!("Fleet reconciliation failed: {}", error.detail);
-            tracing::warn!(%detail);
             report.warn(detail, true);
         }
         Ok(())
@@ -1083,7 +1172,11 @@ impl ConfigService {
                 reason: BootFailure::Invalid,
                 problems: vec![Problem::document("configuration service is stopping")],
             };
-            (state.auth.take(), state.runtime.take())
+            (
+                state.auth.take(),
+                state.runtime.take(),
+                state.providers.take(),
+            )
         };
         drop(old);
         if let Some(installed) = self.installed()?
@@ -1149,7 +1242,7 @@ fn no_owner() -> GatewayError {
 fn auth_warning(snapshot: &Snapshot) -> Option<String> {
     let warning = operational_warnings(&snapshot.effective).into_iter().next();
     if let Some(message) = &warning {
-        tracing::warn!("{message}");
+        super::warn_in_background(message.clone());
     }
     warning
 }

@@ -185,10 +185,11 @@ fn control_directory() -> io::Result<TempDir> {
     tempfile::Builder::new().prefix("wf-").tempdir_in(parent)
 }
 
-fn master_command(ssh: &Path, config: Option<&Path>, control: &Path, host: &HostSpec) -> Command {
+fn master_command(ssh: &Path, control: &Path, host: &HostSpec) -> Command {
     let mut command = Command::new(ssh);
-    if let Some(config) = config {
-        command.arg("-F").arg(config);
+    command.env("HOME", &*host.home);
+    if let Some(config) = &host.ssh_config {
+        command.arg("-F").arg(&**config);
     }
     command
         .args(["-N", "-T", "-M", "-S"])
@@ -296,7 +297,6 @@ async fn forward(
 
 pub(super) async fn open(
     ssh: &Path,
-    config: Option<&Path>,
     host: &HostSpec,
     stop: &CancellationToken,
 ) -> io::Result<Tunnel> {
@@ -306,7 +306,7 @@ pub(super) async fn open(
         .map_err(io::Error::other)??;
     let control = directory.path().join("s");
     let started = until(stop, deadline, async {
-        Process::spawn(&mut master_command(ssh, config, &control, host))
+        Process::spawn(&mut master_command(ssh, &control, host))
     })
     .await;
     let mut master = match started {

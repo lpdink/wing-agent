@@ -5,7 +5,7 @@ use serde_json::Value;
 use super::{
     super::{
         catalog::{Kind, Node, Problem},
-        input::{MAX_CONFIG_BYTES, Tag, YamlKey, YamlValue, yaml, yaml_scalar},
+        input::{MAX_DOCUMENT_BYTES, Tag, YamlKey, YamlValue, yaml, yaml_scalar},
     },
     document::{from_json, unwritable},
 };
@@ -44,7 +44,7 @@ pub(super) fn prepare(root: &Node, value: &YamlValue) -> Result<Vec<u8>, Problem
         output.output.push_str("{}\n");
     }
     let bytes = output.output.into_bytes();
-    if bytes.len() > MAX_CONFIG_BYTES
+    if bytes.len() > MAX_DOCUMENT_BYTES
         || !matches!(yaml(&bytes), Ok((parsed, false)) if parsed == *value)
     {
         return Err(unwritable());

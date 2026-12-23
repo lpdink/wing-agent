@@ -29,6 +29,7 @@ pub struct SettingsFailure {
     pub fingerprint: String,
     pub activation: Vec<Problem>,
     pub notification: Option<ErrorKind>,
+    pub(super) revision_unconfirmed: bool,
 }
 
 impl ConfigService {
@@ -64,7 +65,7 @@ impl ConfigService {
             } => (effective, change, backup_path, warnings),
         };
         let activation = self
-            .activate_document(effective)
+            .activate_document(effective, Some(&change.fingerprint))
             .await
             .unwrap_or_else(|error| reload::ActivationReport {
                 reload: ReloadReport::failed("runtime", error.detail),
@@ -105,20 +106,13 @@ impl ConfigService {
     ) {
         let activation = activation_problems(report);
         let failed = !activation.is_empty() || notification.is_some();
-        if failed {
-            let steps = report
-                .results
-                .iter()
-                .filter_map(|item| (!item.ok).then_some(item.name))
-                .collect::<Vec<_>>();
-            tracing::error!(%fingerprint, ?steps, ?notification, "settings saved with post-commit failures");
-        }
         match self.state.write() {
             Ok(mut state) => {
                 state.settings_failure = failed.then(|| SettingsFailure {
                     fingerprint: fingerprint.to_owned(),
                     activation,
                     notification,
+                    revision_unconfirmed: report.revision_unconfirmed,
                 });
             }
             Err(_) => warnings.push("could not retain settings activation diagnostics".into()),
@@ -130,9 +124,10 @@ impl ConfigService {
         if let Some(failure) = state
             .settings_failure
             .as_mut()
-            .filter(|failure| failure.fingerprint == fingerprint)
+            .filter(|failure| failure.fingerprint == fingerprint || failure.revision_unconfirmed)
         {
             failure.activation.clear();
+            failure.revision_unconfirmed = false;
             if failure.notification.is_none() {
                 state.settings_failure = None;
             }

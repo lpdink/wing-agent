@@ -651,7 +651,7 @@ async fn body_limits_and_preview_decoding_keep_existing_route_shapes() {
         "POST",
         "/api/settings/set",
         None,
-        " ".repeat(super::super::input::MAX_CONFIG_BYTES + 1),
+        " ".repeat(super::super::input::MAX_HTTP_BODY_BYTES + 1),
     )
     .await;
     assert_eq!(status, 413);
@@ -989,7 +989,8 @@ fn editor_committing_after_backup_is_detected_and_previous_backup_restored() {
         file.write_all(bytes).unwrap();
         file
     };
-    save::verify_disk(&path, Some(b"base")).unwrap();
+    let base = super::super::input::config_fingerprint(&path).unwrap();
+    save::verify_disk(&path, &base).unwrap();
     let failure = save::replace_with_backup(
         stage(b"incoming"),
         &path,
@@ -999,7 +1000,7 @@ fn editor_committing_after_backup_is_detected_and_previous_backup_restored() {
         || {
             assert_eq!(fs::read(&backup).unwrap(), b"base");
             stage(b"external editor").persist(&path).unwrap();
-            save::verify_disk(&path, Some(b"base"))
+            save::verify_disk(&path, &base)
         },
     )
     .unwrap_err();
@@ -1194,4 +1195,188 @@ async fn settings_and_preview_reject_positional_json_and_preview_matches_base_in
     let reference: Value = serde_json::from_str(WIRE).unwrap();
     assert_eq!(status, 400);
     assert_eq!(response, reference["preview_surrogate"]["response"]);
+}
+
+#[tokio::test]
+async fn settings_http_keeps_the_live_revision_when_an_editor_replaces_the_commit() {
+    let sandbox = Sandbox::new(MINIMAL);
+    let events = Arc::new(Recorder::default());
+    let trace = install(&sandbox, events.clone()).await;
+    let live = sandbox.config.active_runtime().unwrap().unwrap();
+    let router = super::super::routes(sandbox.config.clone(), Arc::new(NoTools));
+    let view = get(&router, "get").await;
+    let mut document = view["values"].clone();
+    document["agents"][0]["system_prompt"] = json!("committed A");
+    document["gateway"]["auth"] = json!({"enabled":true,"keys":[]});
+    let (entered, release) = trace.pause_at("provider");
+    let request = tokio::spawn({
+        let router = router.clone();
+        async move { set(&router, &view["fingerprint"], &document).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    let committed = fs::read(&sandbox.path).unwrap();
+    assert_eq!(
+        parsed(&sandbox.path)["agents"][0]["system_prompt"],
+        "committed A"
+    );
+    assert_eq!(fs::read(sandbox.backup()).unwrap(), MINIMAL.as_bytes());
+    let external = MINIMAL.replace("- name: one", "- name: external");
+    let editor = sandbox.path.with_extension("editor");
+    fs::write(&editor, &external).unwrap();
+    fs::rename(&editor, &sandbox.path).unwrap();
+    release.send(()).unwrap();
+    let receipt = request.await.unwrap();
+    assert_eq!(receipt["ok"], true);
+    assert_eq!(
+        receipt["fingerprint"],
+        super::super::input::fingerprint(&committed)
+    );
+    assert_eq!(receipt["reload"]["ok"], false);
+    assert_eq!(
+        receipt["reload"]["results"],
+        json!([{"name":"config.yaml","ok":false,"detail":"config.yaml changed after the settings write"}])
+    );
+    assert_eq!(fs::read_to_string(&sandbox.path).unwrap(), external);
+    assert_eq!(fs::read(sandbox.backup()).unwrap(), MINIMAL.as_bytes());
+    let current = sandbox.config.active_runtime().unwrap().unwrap();
+    assert!(Arc::ptr_eq(&current.snapshot, &live.snapshot));
+    assert!(Arc::ptr_eq(&current.auth, &live.auth));
+    assert_eq!(events.events.lock().unwrap().len(), 1);
+    assert_eq!(
+        events.events.lock().unwrap()[0].fields["fingerprint"],
+        receipt["fingerprint"]
+    );
+    let status = get(&router, "status").await;
+    assert_eq!(status["valid"], false);
+    assert_eq!(
+        status["fingerprint"],
+        super::super::input::fingerprint(external.as_bytes())
+    );
+    assert!(
+        status["problems"]
+            .to_string()
+            .contains("changed after the settings write")
+    );
+    let (code, reload) = post(&router, "/api/system/reload", json!({})).await;
+    assert_eq!(code, 200);
+    assert_eq!(reload["ok"], true);
+    let (code, resolved) = post(&router, "/api/agent/resolve", json!({})).await;
+    assert_eq!(code, 200);
+    assert_eq!(resolved["template_name"], "external");
+    assert_eq!(get(&router, "status").await["valid"], true);
+    sandbox.config.drain_runtime().await.unwrap();
+}
+
+#[tokio::test]
+async fn settings_preserve_large_legacy_values_and_stream_a_large_previous_backup() {
+    let value = "x".repeat(super::super::input::MAX_HTTP_BODY_BYTES + 1);
+    let initial = format!("{MINIMAL}legacy: '{value}'\n");
+    let sandbox = Sandbox::new(&initial);
+    let prior_backup = fs::File::create(sandbox.backup()).unwrap();
+    prior_backup
+        .set_len(super::super::input::MAX_DOCUMENT_BYTES as u64 + 1)
+        .unwrap();
+    let router = settings_routes(sandbox.config.clone());
+    let view = get(&router, "get").await;
+    assert_eq!(view["setup_mode"], false);
+    assert_eq!(view["values"].get("legacy"), None);
+    let mut document = view["values"].clone();
+    document["agents"][0]["system_prompt"] = json!("preserve the legacy value");
+    let receipt = set(&router, &view["fingerprint"], &document).await;
+    assert_eq!(receipt["ok"], true, "{receipt}");
+    assert_eq!(
+        parsed(&sandbox.path)["legacy"].as_str(),
+        Some(value.as_str())
+    );
+    assert_eq!(fs::read(sandbox.backup()).unwrap(), initial.as_bytes());
+}
+
+#[tokio::test]
+async fn settings_repair_an_unparsable_large_main_and_preserve_its_exact_bytes() {
+    use super::super::input::{MAX_DOCUMENT_BYTES, fingerprint};
+
+    let initial = format!("providers: [\n#{}", "z".repeat(MAX_DOCUMENT_BYTES));
+    let sandbox = Sandbox::new(&initial);
+    install(&sandbox, Arc::new(Recorder::default())).await;
+    let router = settings_routes(sandbox.config.clone());
+    let view = get(&router, "get").await;
+    assert_eq!(view["setup_mode"], true);
+    assert_eq!(view["fingerprint"], fingerprint(initial.as_bytes()));
+    assert!(
+        view["problems"]
+            .to_string()
+            .contains("8 MiB YAML parsing limit")
+    );
+    let (code, _) = post(
+        &router,
+        "/api/settings/set",
+        json!({"base":"absent","document":minimal()}),
+    )
+    .await;
+    assert_eq!(code, 409);
+    assert!(!sandbox.backup().exists());
+    let receipt = set(&router, &view["fingerprint"], &minimal()).await;
+    assert_eq!(receipt["setup_mode_exited"], true, "{receipt}");
+    assert_eq!(receipt["reload"]["ok"], true);
+    assert_eq!(fs::read(sandbox.backup()).unwrap(), initial.as_bytes());
+    assert_eq!(get(&router, "status").await["valid"], true);
+    sandbox.config.drain_runtime().await.unwrap();
+}
+
+#[tokio::test]
+async fn settings_delete_visible_options_and_keep_masks_until_the_url_is_edited() {
+    let original = MINIMAL.replace("/v1\n", "/v1?access_token=query-private#fragment-private\n").replace(
+        "api_key: probe-key",
+        "api_key: probe-key\n  extra_body: {seed: 7, stop: [END], access_token: extension-private}",
+    );
+    let sandbox = Sandbox::new(&original);
+    let events = Arc::new(Recorder::default());
+    install(&sandbox, events.clone()).await;
+    let router = settings_routes(sandbox.config.clone());
+    let first = get(&router, "get").await;
+    assert_eq!(
+        first["values"]["providers"][0]["extra_body"],
+        json!({"seed":7,"stop":["END"]})
+    );
+    assert!(!first.to_string().contains("private"));
+    let mut document = first["values"].clone();
+    document["providers"][0]["extra_body"] = json!({});
+    let cleared = set(&router, &first["fingerprint"], &document).await;
+    assert_eq!(cleared["changed"], json!(["providers[0].extra_body"]));
+    assert_eq!(fs::read(sandbox.backup()).unwrap(), original.as_bytes());
+    let retained = parsed(&sandbox.path);
+    assert_eq!(
+        retained["providers"][0]["extra_body"],
+        json!({"access_token":"extension-private"})
+    );
+    assert!(
+        retained["providers"][0]["base_url"]
+            .as_str()
+            .unwrap()
+            .contains("query-private")
+    );
+    let cleared_bytes = fs::read(&sandbox.path).unwrap();
+    document["providers"][0]["base_url"] = json!("http://127.0.0.1:38441/v1/");
+    let edited = set(&router, &cleared["fingerprint"], &document).await;
+    assert_eq!(edited["changed"], json!(["providers[0].base_url"]));
+    assert_eq!(fs::read(sandbox.backup()).unwrap(), cleared_bytes);
+    let after = get(&router, "get").await;
+    assert_eq!(
+        after["values"]["providers"][0]["base_url"],
+        "http://127.0.0.1:38441/v1/"
+    );
+    assert_eq!(after["values"]["providers"][0]["extra_body"], json!({}));
+    assert!(
+        !fs::read_to_string(&sandbox.path)
+            .unwrap()
+            .contains("query-private")
+    );
+    for (event, receipt) in events.events.lock().unwrap().iter().zip([cleared, edited]) {
+        assert_eq!(event.fields["fingerprint"], receipt["fingerprint"]);
+        assert_eq!(event.fields["changed"], receipt["changed"]);
+    }
+    sandbox.config.drain_runtime().await.unwrap();
 }

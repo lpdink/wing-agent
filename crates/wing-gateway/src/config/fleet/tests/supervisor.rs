@@ -88,3 +88,57 @@ async fn configuration_reaches_fleet_with_a_full_refresh_queue() {
     assert_eq!(fleet.hosts()[0].alias, "newer");
     fleet.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn cancellation_joins_pending_discovery_before_dequeueing_new_config() {
+    for stopping in [false, true] {
+        let (sender, mut commands) = mpsc::channel(1);
+        let stop = CancellationToken::new();
+        let cancel = stop.child_token();
+        let worker_cancel = cancel.clone();
+        let (begun, started) = oneshot::channel();
+        let (retired, mut finished) = oneshot::channel();
+        let job = tokio::task::spawn_blocking(move || {
+            begun.send(()).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !worker_cancel.is_cancelled() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "discovery was left running"
+                );
+                std::thread::park_timeout(Duration::from_millis(5));
+            }
+            retired.send(()).unwrap();
+            Ok(Vec::new())
+        });
+        started.await.unwrap();
+        if stopping {
+            stop.cancel();
+        } else {
+            let (reply, _) = oneshot::channel();
+            sender
+                .send(Reconcile {
+                    settings: None,
+                    reply,
+                })
+                .await
+                .ok()
+                .unwrap();
+        }
+        let mut next = None;
+        let error = finish_discovery(job, &stop, &cancel, &mut commands, &mut next)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.kind,
+            if stopping {
+                ErrorKind::Unavailable
+            } else {
+                ErrorKind::Conflict
+            }
+        );
+        assert_eq!(next.is_none(), stopping);
+        finished.try_recv().unwrap();
+    }
+}

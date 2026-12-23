@@ -287,14 +287,7 @@ async fn ssh_forward_retries_reports_errors_and_reaps_started_processes() {
         document["fleet"]["hosts"][alias] = json!({"hostname":"127.0.0.1", "user":"fixture"});
         let settings = discovery::Settings::parse(&document).unwrap();
         let specs = discovery::hosts(Some(&fixture.config), &settings).unwrap();
-        match ssh::open(
-            &fixture.ssh,
-            Some(&fixture.config),
-            &specs[0],
-            &CancellationToken::new(),
-        )
-        .await
-        {
+        match ssh::open(&fixture.ssh, &specs[0], &CancellationToken::new()).await {
             Ok(tunnel) => {
                 assert_eq!(expected, None);
                 assert!(TcpStream::connect(ssh::address(tunnel.port)).await.is_ok());
@@ -312,13 +305,10 @@ async fn ssh_forward_retries_reports_errors_and_reaps_started_processes() {
     let settings = discovery::Settings::parse(&config(5)).unwrap();
     let specs = discovery::hosts(Some(&fixture.config), &settings).unwrap();
     let stop = CancellationToken::new();
-    let (result, ()) = tokio::join!(
-        ssh::open(&fixture.ssh, Some(&fixture.config), &specs[0], &stop),
-        async {
-            eventually(|| (!fixture.attempts().is_empty()).then_some(())).await;
-            stop.cancel();
-        }
-    );
+    let (result, ()) = tokio::join!(ssh::open(&fixture.ssh, &specs[0], &stop), async {
+        eventually(|| (!fixture.attempts().is_empty()).then_some(())).await;
+        stop.cancel();
+    });
     assert_eq!(
         result.err().unwrap().kind(),
         std::io::ErrorKind::Interrupted
@@ -1164,14 +1154,9 @@ fn slow_control_directory_cleanup_is_joined_off_the_io_runtime() {
                 &discovery::Settings::parse(&config(5)).unwrap(),
             )
             .unwrap();
-            let tunnel = ssh::open(
-                &fixture.ssh,
-                Some(&fixture.config),
-                &specs.remove(0),
-                &CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+            let tunnel = ssh::open(&fixture.ssh, &specs.remove(0), &CancellationToken::new())
+                .await
+                .unwrap();
             let (occupied, waiting) = oneshot::channel();
             let (release, blocked) = std::sync::mpsc::channel();
             let blocker = tokio::task::spawn_blocking(move || {

@@ -50,6 +50,14 @@ struct StoredTemplate {
 }
 
 impl Snapshot {
+    /// Resolve session yolo while preserving explicit false at each override level.
+    pub fn effective_yolo(&self, template: Option<bool>, override_yolo: Option<bool>) -> bool {
+        override_yolo
+            .or(template)
+            .or_else(|| self.effective.get("yolo").and_then(Value::as_bool))
+            .unwrap_or(false)
+    }
+
     pub(super) fn new(effective: Document, commands: Commands, generation: u64) -> Self {
         let providers = items(effective.get("providers"))
             .map(|provider| {
@@ -253,7 +261,7 @@ impl ConfigSnapshot for Snapshot {
     ) -> Option<ModelBinding> {
         let restored = self.restore_model(id, provider, name, fallback);
         if let Some(warning) = restored.warning {
-            tracing::warn!(%warning, "restoring recorded session model");
+            super::warn_in_background(format!("restoring recorded session model: {warning}"));
         }
         Some(restored.binding)
     }
