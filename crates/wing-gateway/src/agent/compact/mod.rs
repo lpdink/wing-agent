@@ -1,5 +1,6 @@
 //! Agent-owned compaction and the session owner's ordered refresh boundary.
 
+mod aux_owner;
 mod estimate;
 mod generation;
 mod identity;
@@ -24,11 +25,12 @@ use crate::boundary::{
     message::RequestContext, model::ModelMessage, provider::Usage, storage::HistoryLog,
 };
 
+pub(super) use aux_owner::AuxOwner;
 use generation::{Compactor, Plan};
 
 use super::{
     Runtime, cancelled, check_cancel, decode_message,
-    history::{self, Append, Hydrated, Journal, compute, message_record, object},
+    history::{self, Append, Hydrated, Journal, message_record, object},
 };
 
 const AUX_KEY: &str = "pending_compact";
@@ -41,6 +43,7 @@ static BACKGROUND_SLOTS: Semaphore = Semaphore::const_new(8);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefreshCause {
     Compaction,
+    ToolPair,
     ProviderRetry { attempt: Option<u32>, reset: u64 },
 }
 
@@ -112,6 +115,8 @@ pub trait HistoryOwner: Send + Sync {
 
     fn context_opened(&self, _session_id: &str, _stats: &ContextStats) {}
 
+    fn generation_retry(&self, _exhausted: bool) {}
+
     fn compaction_observed(
         &self,
         _session_id: &str,
@@ -165,11 +170,21 @@ struct Candidate {
     timestamp: String,
     #[serde(skip)]
     cut: Option<usize>,
+    #[serde(skip)]
+    memory: Option<Arc<history::Lease>>,
 }
 
 impl Candidate {
     fn id(&self) -> Uuid {
         identity::candidate_id(&self.start_uuid, &self.end_uuid, &self.timestamp)
+    }
+
+    fn reserve_memory(&mut self) -> Result<()> {
+        if self.memory.is_none() {
+            let bytes = self.compact_content.capacity().saturating_add(1024);
+            self.memory = Some(Arc::new(history::hold_pending(bytes.saturating_mul(2))?));
+        }
+        Ok(())
     }
 
     fn stable_fields(&self) -> bool {
@@ -197,16 +212,30 @@ impl Candidate {
 
 struct Job {
     cancel: CancellationToken,
-    task: Option<JoinHandle<Result<Candidate>>>,
+    task: JoinHandle<Result<Candidate>>,
 }
 
 impl Job {
-    async fn finish(mut self) -> Result<Candidate> {
-        self.task.take().unwrap().await.map_err(|error| {
-            GatewayError::new(
+    async fn finish(&mut self, compactor: &Compactor, reported: &AtomicBool) -> Result<Candidate> {
+        let result = tokio::select! {
+            biased;
+            result = &mut self.task => result,
+            _ = self.cancel.cancelled() => tokio::select! {
+                biased;
+                result = &mut self.task => result,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                    tracing::warn!(session_id = %compactor.context.session_id, "waiting for cancelled background compact to settle");
+                    (&mut self.task).await
+                }
+            },
+        };
+        result.map_err(|error| {
+            let error = GatewayError::new(
                 ErrorKind::Internal,
                 format!("background compaction worker failed: {error}"),
-            )
+            );
+            report_background_failure(compactor, reported, &error);
+            error
         })?
     }
 }
@@ -221,9 +250,12 @@ impl Drop for Job {
 pub(super) struct Compaction {
     pub(super) owner: Option<Arc<dyn HistoryOwner>>,
     pending: Option<Candidate>,
+    deferred_pending: Option<Uuid>,
+    applied_cleanup: Option<String>,
     job: Option<Job>,
     reported_failure: Arc<AtomicBool>,
     aux_uncertain: bool,
+    epoch: Option<CancellationToken>,
 }
 
 impl Compaction {
@@ -234,48 +266,148 @@ impl Compaction {
         }
     }
 
+    pub(super) fn retired(&self) -> bool {
+        self.epoch
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    }
+
     pub(super) async fn load(
         &mut self,
         journal: &Journal,
         window: &Window,
         applied: HashSet<Uuid>,
+        incomplete: &[String],
         cancel: &CancellationToken,
     ) -> Result<()> {
+        let writes = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(cancelled()),
+            writes = journal.aux_owner.writes.lock() => writes,
+        };
+        let retired = self.retired();
+        self.epoch = Some(journal.aux_owner.advance(&writes));
         self.pending = None;
+        self.deferred_pending = None;
+        self.applied_cleanup = None;
+        if retired {
+            self.aux_uncertain = false;
+        }
         let log = journal.log();
         if let Some(guard) = log.read_aux(AUX_WRITE_GUARD, cancel).await? {
             let id = guard
                 .get("discarded")
                 .and_then(Value::as_str)
                 .unwrap_or("unconfirmed");
-            if let Err(error) = discard_guarded(log, id).await {
-                self.aux_uncertain = true;
-                tracing::warn!(%error, "unconfirmed compaction candidate remains fenced after reopen");
-            }
+            self.aux_uncertain = match discard_guarded(log, id).await {
+                Ok(()) => false,
+                Err(error) => {
+                    tracing::warn!(%error, "unconfirmed compaction candidate remains fenced after reopen");
+                    true
+                }
+            };
             return Ok(());
         }
         let Some(data) = log.read_aux(AUX_KEY, cancel).await? else {
+            self.aux_uncertain = false;
             return Ok(());
         };
         if data.get("discarded").is_some_and(|value| !value.is_null()) {
-            cleanup_aux(journal.log(), None).await;
+            self.aux_uncertain = false;
+            if let Err(error) = log.delete_aux(AUX_KEY, &CancellationToken::new()).await {
+                tracing::warn!(%error, "retired compaction marker remains after cleanup");
+            }
             return Ok(());
         }
-        let candidate = Candidate::deserialize(Value::Object(data))
-            .ok()
-            .filter(Candidate::stable_fields);
+        let candidate = decode_candidate(data, cancel).await?;
+        if let Some(candidate) = &candidate
+            && applied.contains(&candidate.id())
+        {
+            let id = candidate.id().to_string();
+            if let Err(error) = retire_applied(log, &id).await {
+                tracing::warn!(%error, "confirmed compact recovery files remain after reopen");
+                self.applied_cleanup = Some(id);
+                self.aux_uncertain = true;
+            } else {
+                self.aux_uncertain = false;
+            }
+            return Ok(());
+        }
         if let Some(mut candidate) = candidate
-            && !applied.contains(&candidate.id())
             && let Some(cut) = candidate_cut(&candidate, &window.records)
         {
-            candidate.cut = Some(cut);
-            self.pending = Some(candidate);
+            let id = candidate.id().to_string();
+            if self.aux_uncertain || incomplete.contains(&id) {
+                // The deterministic UUID may already exist in a rejected physical branch.
+                self.aux_uncertain = true;
+                if let Err(error) = log
+                    .write_aux(AUX_WRITE_GUARD, object(json!({"discarded": id})), cancel)
+                    .await
+                {
+                    tracing::warn!(%error, "pending compaction remains fenced in the recovered window");
+                }
+                check_cancel(cancel)?;
+            } else if let Err(error) = candidate.reserve_memory() {
+                self.deferred_pending = Some(candidate.id());
+                tracing::warn!(%error, "pending compaction is waiting for memory capacity");
+            } else {
+                candidate.cut = Some(cut);
+                self.pending = Some(candidate);
+            }
         } else {
             tracing::warn!("discarding invalid or consumed pending compaction");
-            invalidate_aux(journal.log(), "invalid").await?;
+            self.aux_uncertain = match invalidate_aux(log, "invalid").await {
+                Ok(()) => false,
+                Err(error) => {
+                    tracing::warn!(%error, "invalid or consumed compaction remains fenced after reopen");
+                    true
+                }
+            };
         }
         Ok(())
     }
+}
+
+async fn decode_candidate(data: Document, cancel: &CancellationToken) -> Result<Option<Candidate>> {
+    history::compute_bulk(cancel, move || {
+        Ok(Candidate::deserialize(Value::Object(data))
+            .ok()
+            .filter(Candidate::stable_fields))
+    })
+    .await
+}
+
+async fn retire_applied(log: &dyn HistoryLog, id: &str) -> Result<()> {
+    invalidate_aux(log, id).await?;
+    log.delete_aux(AUX_APPLY_GUARD, &CancellationToken::new())
+        .await
+}
+
+fn report_background_failure(compactor: &Compactor, reported: &AtomicBool, error: &GatewayError) {
+    tracing::warn!(session_id = %compactor.context.session_id, %error, "background compact failed");
+    if !reported.swap(true, Ordering::AcqRel)
+        && compactor
+            .journal
+            .publish(history::event(
+                &compactor.context,
+                "notice",
+                object(json!({
+                    "level": "warning",
+                    "message": "后台上下文压缩失败，当前上下文已保留。",
+                })),
+            ))
+            .is_err()
+    {
+        reported.store(false, Ordering::Release);
+    }
+}
+
+fn discard_conflict(error: GatewayError) -> GatewayError {
+    tracing::warn!(%error, "could not confirm pending compaction discard");
+    GatewayError::new(
+        ErrorKind::Conflict,
+        "could not confirm pending compaction discard; retry",
+    )
 }
 
 fn candidate_cut(candidate: &Candidate, records: &[Arc<Document>]) -> Option<usize> {
@@ -323,7 +455,9 @@ async fn invalidate_aux(log: &dyn HistoryLog, id: &str) -> Result<()> {
             .map_err(|error| {
                 GatewayError::new(
                     ErrorKind::WriteUncertain,
-                    format!("could not confirm pending compaction discard: {error}"),
+                    format!(
+                        "could not confirm pending compaction discard: {unlink}; marker: {error}"
+                    ),
                 )
             })?;
     }
@@ -334,17 +468,6 @@ async fn discard_guarded(log: &dyn HistoryLog, id: &str) -> Result<()> {
     invalidate_aux(log, id).await?;
     log.delete_aux(AUX_WRITE_GUARD, &CancellationToken::new())
         .await
-}
-
-async fn cleanup_aux(log: &dyn HistoryLog, id: Option<&str>) {
-    let result = if let Some(id) = id {
-        invalidate_aux(log, id).await
-    } else {
-        log.delete_aux(AUX_KEY, &CancellationToken::new()).await
-    };
-    if let Err(error) = result {
-        tracing::warn!(kind = ?error.kind, "pending compaction aux remains after cleanup");
-    }
 }
 
 struct Rewrite {
@@ -417,11 +540,7 @@ fn rewrite(
 }
 
 pub(super) fn is_context_overflow(error: &GatewayError) -> bool {
-    error.kind == ErrorKind::Unavailable
-        && error.detail.ends_with(": context length exceeded")
-        && (error.detail.starts_with("LLM API error 400 for model ")
-            || error.detail.starts_with("LLM API error 413 for model ")
-            || error.detail == "upstream model error event: context length exceeded")
+    crate::provider::is_context_overflow(error)
 }
 
 impl Runtime {
@@ -444,7 +563,7 @@ impl Runtime {
         let mut history = history;
         let records = std::mem::take(&mut history.messages);
         let system = self.prompt.message();
-        let (records, prefix, estimate) = compute(&self.factory.workers, cancel, move || {
+        let (records, prefix, estimate) = history::compute_bulk(cancel, move || {
             let (prefix, estimate) = project(&records, Some(system))?;
             Ok((records, prefix, estimate))
         })
@@ -459,6 +578,7 @@ impl Runtime {
                 &self.journal,
                 &window,
                 std::mem::take(&mut history.compactions),
+                &history.incomplete_compactions,
                 cancel,
             )
             .await?;
@@ -473,7 +593,7 @@ impl Runtime {
                 )
                 .await?;
         }
-        self.journal.install_recovered(&history).await;
+        self.journal.install_recovered(&mut history).await;
         self.window = window;
         self.declared_tools = self.tools.clone();
         self.install_prefix(prefix.into());
@@ -507,12 +627,22 @@ impl Runtime {
         context: &RequestContext,
         cancel: &CancellationToken,
     ) -> Result<()> {
+        if self.compaction.retired() {
+            self.stop_compaction(context, false).await?;
+            let history = self.journal.reload(cancel).await?;
+            self.install_history(history, cancel).await?;
+            self.report_context_opened();
+            self.reload = false;
+            return Ok(());
+        }
         match self.sync_confirmed_tail(cancel).await {
             Ok(_) => Ok(()),
             Err(error)
                 if error.kind == ErrorKind::HistoryChanged && self.compaction.owner.is_some() =>
             {
-                self.stop_compaction(context, false).await?;
+                if let Err(error) = self.stop_compaction(context, false).await {
+                    self.background_failed(context, &error);
+                }
                 let history = self.journal.reload(cancel).await?;
                 self.install_history(history, cancel).await?;
                 self.report_context_opened();
@@ -548,6 +678,9 @@ impl Runtime {
             RefreshCause::Compaction => {
                 "Context was compacted. Reconnect or resubscribe to refresh session history."
             }
+            RefreshCause::ToolPair => {
+                "Tool history changed. Reconnect or resubscribe to refresh session history."
+            }
             RefreshCause::ProviderRetry { .. } => {
                 "Provider retry requires an ordered session refresh. Reconnect or resubscribe."
             }
@@ -564,7 +697,10 @@ impl Runtime {
                     format!("could not signal the session history refresh: {error}"),
                 )
             })?;
-        if matches!(cause, RefreshCause::ProviderRetry { .. }) {
+        if matches!(
+            cause,
+            RefreshCause::ProviderRetry { .. } | RefreshCause::ToolPair
+        ) {
             return Err(GatewayError::new(ErrorKind::Unavailable, message));
         }
         Ok(())
@@ -612,8 +748,11 @@ impl Runtime {
     }
 
     fn background_failed(&self, context: &RequestContext, error: &GatewayError) {
-        self.compactor(context, "auto")
-            .background_failed(&self.compaction.reported_failure, error);
+        report_background_failure(
+            &self.compactor(context, "auto"),
+            &self.compaction.reported_failure,
+            error,
+        );
     }
 
     async fn collect_candidate(
@@ -622,41 +761,45 @@ impl Runtime {
         wait: bool,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let Some(job) = &self.compaction.job else {
+        let compactor = self.compactor(context, "auto");
+        let reported = self.compaction.reported_failure.clone();
+        let Some(job) = &mut self.compaction.job else {
             return Ok(());
         };
-        if !wait && !job.task.as_ref().unwrap().is_finished() {
+        if !wait && !job.task.is_finished() {
             return Ok(());
         }
-        let job = self.compaction.job.take().unwrap();
         let stop = job.cancel.clone();
-        let finished = job.finish();
-        tokio::pin!(finished);
-        let result = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                stop.cancel();
-                let result = finished.await;
-                if let Ok(candidate) = result {
-                    self.compaction.pending = Some(candidate);
-                    self.discard_compaction(context).await?;
-                } else if result.is_err_and(|error| error.kind == ErrorKind::WriteUncertain) {
-                    self.compaction.aux_uncertain = true;
+        let (result, cancelled_wait) = {
+            let finished = job.finish(&compactor, &reported);
+            tokio::pin!(finished);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    stop.cancel();
+                    (finished.await, true)
                 }
-                return Err(cancelled());
+                result = &mut finished => (result, false),
             }
-            result = &mut finished => result,
         };
-        match result {
-            Ok(candidate) => self.compaction.pending = Some(candidate),
-            Err(error) => {
-                self.compaction.aux_uncertain = error.kind == ErrorKind::WriteUncertain;
-                if error.kind != ErrorKind::Cancelled {
-                    self.background_failed(context, &error);
-                }
+        self.compaction.job = None;
+        if !self.compaction.retired() {
+            self.accept_background_result(result);
+            if cancelled_wait && let Err(error) = self.discard_compaction(context).await {
+                self.background_failed(context, &error);
             }
+        }
+        if cancelled_wait {
+            return Err(cancelled());
         }
         Ok(())
+    }
+
+    fn accept_background_result(&mut self, result: Result<Candidate>) {
+        match result {
+            Ok(candidate) => self.compaction.pending = Some(candidate),
+            Err(error) => self.compaction.aux_uncertain |= error.kind == ErrorKind::WriteUncertain,
+        }
     }
 
     pub(super) async fn stop_compaction(
@@ -664,23 +807,22 @@ impl Runtime {
         context: &RequestContext,
         discard: bool,
     ) -> Result<()> {
-        if let Some(job) = self.compaction.job.take() {
+        let compactor = self.compactor(context, "auto");
+        if let Some(job) = &mut self.compaction.job {
             job.cancel.cancel();
-            match job.finish().await {
-                Ok(candidate) => {
-                    self.compaction.pending = Some(candidate);
-                    if discard {
-                        self.discard_compaction(context).await?;
-                    }
-                }
-                Err(error) if error.kind == ErrorKind::Cancelled => {}
-                Err(error) => {
-                    self.compaction.aux_uncertain = error.kind == ErrorKind::WriteUncertain;
-                    self.background_failed(context, &error);
+            let result = job
+                .finish(&compactor, &self.compaction.reported_failure)
+                .await;
+            self.compaction.job = None;
+            if !self.compaction.retired() {
+                let discard_ready = discard && result.is_ok();
+                self.accept_background_result(result);
+                if discard_ready {
+                    self.discard_compaction(context).await?;
                 }
             }
         }
-        if self.compaction.aux_uncertain {
+        if self.compaction.aux_uncertain && !self.compaction.retired() {
             self.discard_compaction(context).await?;
         }
         Ok(())
@@ -691,26 +833,79 @@ impl Runtime {
             .compaction
             .pending
             .as_ref()
-            .map(|candidate| candidate.id().to_string());
-        if id.is_some() || self.compaction.aux_uncertain {
-            let log = self.journal.log();
-            let guarded = log
-                .read_aux(AUX_WRITE_GUARD, &CancellationToken::new())
+            .map(Candidate::id)
+            .or(self.compaction.deferred_pending)
+            .map(|id| id.to_string());
+        if id.is_none() && !self.compaction.aux_uncertain {
+            return Ok(());
+        }
+        let aux_owner = self.journal.aux_owner.clone();
+        let _writes = aux_owner.writes.lock().await;
+        if self.compaction.retired() {
+            return Ok(());
+        }
+        self.compaction.aux_uncertain = true;
+        let log = self.journal.log();
+        if let Some(id) = &self.compaction.applied_cleanup {
+            retire_applied(log, id).await?;
+            self.compaction.applied_cleanup = None;
+            self.compaction.aux_uncertain = false;
+            return Ok(());
+        }
+        let cancel = CancellationToken::new();
+        let guard = log.read_aux(AUX_WRITE_GUARD, &cancel).await?;
+        let id = match &guard {
+            Some(data) => data.get("discarded").and_then(Value::as_str),
+            None => id.as_deref(),
+        }
+        .unwrap_or("unconfirmed");
+        // A restart must reject this candidate even if both unlink and replacement fail.
+        if guard.is_none() {
+            log.write_aux(AUX_WRITE_GUARD, object(json!({"discarded": id})), &cancel)
                 .await?;
-            let guard_id = guarded
-                .as_ref()
-                .and_then(|data| data.get("discarded"))
-                .and_then(Value::as_str);
-            let result = if guarded.is_some() {
-                discard_guarded(log, guard_id.unwrap_or("unconfirmed")).await
-            } else {
-                invalidate_aux(log, id.as_deref().unwrap_or("unconfirmed")).await
-            };
-            self.compaction.pending = None;
-            self.compaction.aux_uncertain = result.is_err();
-            result?;
-            self.compactor(context, "auto")
-                .observe(CompactionSignal::Finished("discarded"));
+        }
+        discard_guarded(log, id).await?;
+        self.compaction.aux_uncertain = false;
+        self.compaction.pending = None;
+        self.compaction.deferred_pending = None;
+        self.compactor(context, "auto")
+            .observe(CompactionSignal::Finished("discarded"));
+        Ok(())
+    }
+
+    async fn restore_deferred_candidate(
+        &mut self,
+        context: &RequestContext,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let Some(expected) = self.compaction.deferred_pending else {
+            return Ok(());
+        };
+        let aux_owner = self.journal.aux_owner.clone();
+        let _writes = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(cancelled()),
+            writes = aux_owner.writes.lock() => writes,
+        };
+        if self.compaction.retired() {
+            return Ok(());
+        }
+        let Some(data) = self.journal.log().read_aux(AUX_KEY, cancel).await? else {
+            self.compaction.deferred_pending = None;
+            return Ok(());
+        };
+        let Some(mut candidate) = decode_candidate(data, cancel)
+            .await?
+            .filter(|candidate| candidate.id() == expected)
+        else {
+            self.compaction.deferred_pending = None;
+            return Ok(());
+        };
+        if let Err(error) = candidate.reserve_memory() {
+            self.background_failed(context, &error);
+        } else {
+            self.compaction.pending = Some(candidate);
+            self.compaction.deferred_pending = None;
         }
         Ok(())
     }
@@ -723,6 +918,10 @@ impl Runtime {
         cancel: &CancellationToken,
     ) -> Result<Option<usize>> {
         self.collect_candidate(context, forced, cancel).await?;
+        if self.compaction.aux_uncertain || self.compaction.retired() {
+            return Ok(None);
+        }
+        self.restore_deferred_candidate(context, cancel).await?;
         let Some(candidate) = &self.compaction.pending else {
             return Ok(None);
         };
@@ -761,6 +960,7 @@ impl Runtime {
         mode: &'static str,
         cancel: &CancellationToken,
     ) -> Result<()> {
+        let _admission = history::admit_rewrite()?;
         let manual = mode == "manual";
         let compactor = self.compactor(context, mode);
         let model = self.settings.model.model_name.clone();
@@ -772,10 +972,22 @@ impl Runtime {
         let id = candidate.id().to_string();
         let system = self.prompt.message();
         let retained = self.window.records[cut..].to_vec();
-        let rewrite = compute(&self.factory.workers, cancel, move || {
+        let rewrite = history::compute_bulk(cancel, move || {
             rewrite(candidate, &retained, input, system, manual)
         })
         .await?;
+        let aux_owner = self.journal.aux_owner.clone();
+        let _writes = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(cancelled()),
+            writes = aux_owner.writes.lock() => writes,
+        };
+        if self.compaction.retired() {
+            return Err(GatewayError::new(
+                ErrorKind::Conflict,
+                "compaction owner changed; retry",
+            ));
+        }
         let log = self.journal.log();
         if !manual {
             let last = &rewrite.records.last().unwrap()["uuid"];
@@ -784,7 +996,17 @@ impl Runtime {
                 object(json!({"candidate_uuid": id, "final_uuid": last})),
                 cancel,
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                if error.kind == ErrorKind::Cancelled {
+                    return error;
+                }
+                tracing::warn!(%error, "could not prepare compact apply guard");
+                GatewayError::new(
+                    ErrorKind::Conflict,
+                    "could not confirm compact apply guard; retry",
+                )
+            })?;
         }
         self.journal
             .append(rewrite.records, Append::Compact, cancel)
@@ -798,14 +1020,17 @@ impl Runtime {
         self.install_prefix(rewrite.prefix);
         if !manual {
             self.compaction.pending = None;
-            cleanup_aux(self.journal.log(), Some(&id)).await;
-            if let Err(error) = self
-                .journal
-                .log()
-                .delete_aux(AUX_APPLY_GUARD, &CancellationToken::new())
-                .await
-            {
-                tracing::warn!(kind = ?error.kind, "confirmed compact apply guard remains after cleanup");
+            if let Err(error) = retire_applied(log, &id).await {
+                self.compaction.applied_cleanup = Some(id);
+                self.compaction.aux_uncertain = true;
+                tracing::warn!(%error, "confirmed compact recovery files remain after apply");
+                self.publish_failure(
+                    context,
+                    &GatewayError::new(
+                        ErrorKind::Unavailable,
+                        "compaction completed but its recovery files could not be retired",
+                    ),
+                );
             }
         }
         compactor.observe(CompactionSignal::Finished("applied"));
@@ -818,6 +1043,17 @@ impl Runtime {
         context: &RequestContext,
         just_compacted: bool,
         cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.prepare_window_with_slots(context, just_compacted, cancel, &BACKGROUND_SLOTS)
+            .await
+    }
+
+    pub(in crate::agent) async fn prepare_window_with_slots(
+        &mut self,
+        context: &RequestContext,
+        just_compacted: bool,
+        cancel: &CancellationToken,
+        slots: &'static Semaphore,
     ) -> Result<()> {
         check_cancel(cancel)?;
         if just_compacted {
@@ -837,24 +1073,26 @@ impl Runtime {
                 "context window must exceed keep_recent_tokens",
             ));
         }
-        if self.compaction.pending.is_some()
-            || self.compaction.job.is_some()
-            || window == 0
-            || self.context_stats().total_tokens < early as u64
-        {
-            return Ok(());
-        }
         if self.compaction.aux_uncertain
             && let Err(error) = self.discard_compaction(context).await
         {
             self.background_failed(context, &error);
             return Ok(());
         }
+        if self.compaction.pending.is_some()
+            || self.compaction.deferred_pending.is_some()
+            || self.compaction.job.is_some()
+            || self.compaction.retired()
+            || window == 0
+            || self.context_stats().total_tokens < early as u64
+        {
+            return Ok(());
+        }
         let cut = self.measured_cut();
         if cut == 0 {
             return Ok(());
         }
-        let Ok(slot) = BACKGROUND_SLOTS.try_acquire() else {
+        let Ok(slot) = slots.try_acquire() else {
             self.background_failed(
                 context,
                 &GatewayError::new(
@@ -866,7 +1104,17 @@ impl Runtime {
         };
         let plan = self.plan_compaction(cut, None)?;
         let compactor = self.compactor(context, "auto");
-        let stop = CancellationToken::new();
+        let stop = self
+            .compaction
+            .epoch
+            .as_ref()
+            .map(CancellationToken::child_token)
+            .ok_or_else(|| {
+                GatewayError::new(
+                    ErrorKind::Internal,
+                    "background compact has no installed history owner",
+                )
+            })?;
         let child = stop.clone();
         let reported_failure = self.compaction.reported_failure.clone();
         use tracing::Instrument;
@@ -879,19 +1127,20 @@ impl Runtime {
                     Err(error) if error.kind == ErrorKind::Cancelled => {
                         compactor.observe(CompactionSignal::Finished("cancelled"));
                     }
-                    Err(error) => {
+                    Err(error) if child.is_cancelled() => {
+                        tracing::warn!(session_id = %compactor.context.session_id, %error, "cancelled background compact settled with an error");
                         compactor.observe(CompactionSignal::Finished("failed"));
-                        compactor.background_failed(&reported_failure, error);
+                    }
+                    Err(error) => {
+                        report_background_failure(&compactor, &reported_failure, error);
+                        compactor.observe(CompactionSignal::Finished("failed"));
                     }
                 }
                 result
             }
             .in_current_span(),
         );
-        self.compaction.job = Some(Job {
-            cancel: stop,
-            task: Some(task),
-        });
+        self.compaction.job = Some(Job { cancel: stop, task });
         Ok(())
     }
 
@@ -936,7 +1185,9 @@ impl Runtime {
             if cut == 0 {
                 return Ok(false);
             }
-            self.discard_compaction(context).await?;
+            self.discard_compaction(context)
+                .await
+                .map_err(discard_conflict)?;
             let compactor = self.compactor(context, "auto");
             let first = compactor
                 .generate(self.plan_compaction(cut, None)?, cancel)
@@ -975,10 +1226,12 @@ impl Runtime {
             ));
         }
         check_cancel(cancel)?;
-        self.stop_compaction(context, false).await?;
-        self.discard_compaction(context)
-            .await
-            .map_err(|error| GatewayError::new(ErrorKind::Conflict, error.detail))?;
+        async {
+            self.stop_compaction(context, false).await?;
+            self.discard_compaction(context).await
+        }
+        .await
+        .map_err(discard_conflict)?;
         if self.reload || self.compaction.owner.is_some() {
             self.reconcile_history(context, cancel).await?;
         }
@@ -1010,7 +1263,12 @@ impl Runtime {
             .await
             .map_err(|error| match error.kind {
                 ErrorKind::InvalidInput | ErrorKind::Cancelled | ErrorKind::TimedOut => error,
-                _ => GatewayError::new(ErrorKind::Internal, format!("compact failed: {error}")),
+                _ if error.code() == Some("agent_history_capacity") => error,
+                _ => {
+                    let mut failure = GatewayError::new(ErrorKind::Internal, "compact failed");
+                    failure.source = Some(error.into());
+                    failure.with_code("compact_generation_failed")
+                }
             })?;
         self.reload = true;
         let after = self.sync_confirmed_tail(cancel).await.map_err(|error| {
@@ -1051,3 +1309,6 @@ impl Runtime {
 
 #[cfg(test)]
 mod shape_tests;
+
+#[cfg(test)]
+mod repair_tests;

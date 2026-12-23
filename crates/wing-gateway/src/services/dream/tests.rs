@@ -313,7 +313,7 @@ impl EventLog {
 fn turn(session: &DreamSession, calls: usize) {
     session.start_turn();
     for _ in 0..calls {
-        session.main_call_committed();
+        session.main_call_committed(&CancellationToken::new());
     }
     session.enter_idle();
 }

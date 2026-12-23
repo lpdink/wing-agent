@@ -13,9 +13,8 @@ use crate::boundary::{
 };
 
 use super::{
-    Provider, cancelled,
-    observe::{FailureClass, RetryPolicy},
-    transport::{Transport, classified_error, retry_policy},
+    FailureClass, Provider, RetryPolicy, cancelled,
+    transport::{Transport, classified_error},
 };
 
 type Transports = HashMap<String, Arc<Transport>>;
@@ -265,7 +264,7 @@ impl Provider {
             .as_ref()
             .expect("explicit provider configuration initialized");
         let config = snapshot.provider(provider)?;
-        retry_policy(&config)
+        RetryPolicy::from_config(&config)
     }
 
     /// Counts logical calls including preparation, connection queueing, and retry backoff.

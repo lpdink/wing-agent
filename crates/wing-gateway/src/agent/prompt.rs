@@ -220,26 +220,29 @@ impl Runtime {
         if self.factory.reload_resources_explicitly && incoming.is_none() && !self.request_blocked {
             return Ok(());
         }
-        self.refresh_configuration(incoming, false, cancel).await
+        self.refresh_configuration(incoming, false, false, cancel)
+            .await
     }
 
     pub(super) async fn refresh_configuration(
         &mut self,
         incoming: Option<AgentSettings>,
         rebind_tools: bool,
+        reload_resources: bool,
         cancel: &CancellationToken,
     ) -> Result<()> {
         self.check_not_fenced()?;
         check_cancel(cancel)?;
         let (config, generation) = self.factory.configuration()?;
         let new_generation = self.request_blocked || self.prompt.resources.generation != generation;
-        if incoming.is_none() && !new_generation {
+        if incoming.is_none() && !new_generation && !reload_resources {
             return Ok(());
         }
         let mut enabled_steer = steer(config.as_ref());
         let mut settings = incoming.unwrap_or_else(|| self.settings.as_ref().clone());
         let changed_model = validate_model(config.as_ref(), &self.settings, &settings)?;
-        if changed_model || (new_generation && !self.factory.reload_resources_explicitly) {
+        // The resident pool may still serve an unchanged binding after rejecting a reload.
+        if changed_model {
             self.factory
                 .check_provider(config.as_ref(), &settings.model.provider_name)?;
         }
@@ -263,6 +266,7 @@ impl Runtime {
         }
         let current = self.control.stored_prefix()?.messages;
         let prompt_changed = new_generation
+            || reload_resources
             || self.settings.system_prompt != settings.system_prompt
             || self.settings.append_system_prompt != settings.append_system_prompt
             || self.settings.workspace != settings.workspace

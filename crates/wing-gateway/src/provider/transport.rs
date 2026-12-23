@@ -8,9 +8,9 @@ use reqwest::{
     Client, Response, Url,
     header::{HeaderMap, HeaderValue},
 };
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use tokio::{
-    sync::{Semaphore, mpsc, oneshot},
+    sync::{Semaphore, mpsc},
     time::{Instant as Deadline, timeout, timeout_at},
 };
 use tokio_util::task::TaskTracker;
@@ -22,15 +22,14 @@ use crate::boundary::{
 };
 
 use super::{
+    CallObservation, FailureClass, ProviderFrame, RetryDelivery, RetryNotice, RetryPolicy,
     budget::ResponseBudget,
     decode::{Attempt, Pending, Progress, anthropic_input, parse_response},
-    observe::{
-        CallObservation, FailureClass, Observation, ProviderFrame, RetryDelivery, RetryNotice,
-        RetryPolicy,
-    },
+    observe::Observation,
     wire::Payload,
 };
 
+const MAX_ERROR_BYTES: usize = 4096;
 const MAX_RESPONSE_BYTES: usize = 64 << 20;
 const MAX_EVENT_BYTES: usize = 4 << 20;
 const STREAM_IDLE: Duration = Duration::from_secs(120);
@@ -67,23 +66,6 @@ fn seconds(config: &ProviderConfig, field: &'static str, default: f64) -> Result
         .ok()
         .filter(|duration| duration.as_secs() <= i32::MAX as u64)
         .ok_or_else(|| config_error(field))
-}
-
-pub(super) fn retry_policy(config: &ProviderConfig) -> Result<RetryPolicy> {
-    let retries = config
-        .options
-        .get("max_retries")
-        .and_then(Value::as_i64)
-        .unwrap_or(10)
-        .max(0);
-    let max_retries = u32::try_from(retries)
-        .ok()
-        .filter(|&n| n < u32::MAX)
-        .ok_or_else(|| config_error("max_retries"))?;
-    Ok(RetryPolicy {
-        max_retries,
-        max_delay: seconds(config, "max_retry_delay", 180.0)?,
-    })
 }
 
 impl Transport {
@@ -151,7 +133,7 @@ impl Transport {
             keepalive: connections.min(20),
             first_chunk: seconds(&config, "timeout_first_chunk", 300.0)?,
             total: seconds(&config, "timeout_total", 600.0)?,
-            retry_policy: retry_policy(&config)?,
+            retry_policy: RetryPolicy::from_config(&config)?,
             config,
         })
     }
@@ -198,6 +180,12 @@ impl Transport {
             match self.attempt(&call, &budget).await {
                 Ok(completed) => return Ok(completed),
                 Err(failure) if failure.retry && attempt <= self.retry_policy.max_retries => {
+                    // Cancellation can win while the retry frame waits for queue space.
+                    call.progress
+                        .0
+                        .lock()
+                        .expect("model progress lock")
+                        .discarded = true;
                     let delay = self.retry_policy.delay_after(attempt);
                     let notice = RetryNotice {
                         attempt,
@@ -207,13 +195,10 @@ impl Transport {
                         detail: failure.error.detail,
                     };
                     if call.acknowledge_retry {
-                        let (delivered, accepted) = oneshot::channel();
+                        let (delivery, accepted) = RetryDelivery::new(notice.clone());
                         call.frames
                             .send(QueuedFrame {
-                                frame: ProviderFrame::Retry(RetryDelivery {
-                                    notice: notice.clone(),
-                                    delivered,
-                                }),
+                                frame: ProviderFrame::Retry(delivery),
                                 _budget: budget.clone(),
                             })
                             .await
@@ -501,6 +486,10 @@ fn has_usage(usage: &crate::boundary::provider::Usage) -> bool {
 pub(super) struct IncompleteGeneration;
 
 #[derive(Debug, thiserror::Error)]
+#[error("upstream context length exceeded")]
+pub(super) struct ContextOverflow(FailureClass);
+
+#[derive(Debug, thiserror::Error)]
 #[error("upstream provider failure: {}", .0.as_str())]
 struct Classified(FailureClass);
 
@@ -508,10 +497,14 @@ pub(super) fn failure_class(error: &GatewayError) -> FailureClass {
     if super::is_incomplete_generation(error) {
         return FailureClass::InvalidGeneration;
     }
-    error
-        .source
-        .as_ref()
-        .and_then(|source| source.downcast_ref::<Classified>())
+    let Some(source) = error.source.as_ref() else {
+        return FailureClass::Other;
+    };
+    if let Some(overflow) = source.downcast_ref::<ContextOverflow>() {
+        return overflow.0;
+    }
+    source
+        .downcast_ref::<Classified>()
         .map_or(FailureClass::Other, |class| class.0)
 }
 
@@ -606,6 +599,12 @@ impl Failure {
         error.into()
     }
 
+    fn overflow(detail: impl Into<String>, class: FailureClass) -> Self {
+        let mut error = GatewayError::new(ErrorKind::Unavailable, detail);
+        error.source = Some(ContextOverflow(class).into());
+        error.into()
+    }
+
     fn limit(detail: &'static str) -> Self {
         Self::new(ErrorKind::Unavailable, detail, false)
     }
@@ -619,8 +618,6 @@ fn known_problem(value: &str) -> Option<&'static str> {
         ("overloaded", "overloaded"),
         ("rate_limit", "rate limited"),
         ("rate limit", "rate limited"),
-        ("context_length_exceeded", "context length exceeded"),
-        ("context length", "context length exceeded"),
         ("authentication_error", "authentication rejected"),
         ("invalid_api_key", "authentication rejected"),
         ("permission_error", "permission refused"),
@@ -630,19 +627,112 @@ fn known_problem(value: &str) -> Option<&'static str> {
     .find_map(|(needle, label)| phrase.contains(needle).then_some(label))
 }
 
+fn context_overflow(payload: &Value) -> bool {
+    context_error_fields(
+        payload["code"].as_str(),
+        payload["type"].as_str(),
+        payload["message"].as_str(),
+    )
+}
+
+fn context_error_fields(code: Option<&str>, kind: Option<&str>, message: Option<&str>) -> bool {
+    [code, kind].contains(&Some("context_length_exceeded"))
+        || (kind == Some("invalid_request_error")
+            && message.is_some_and(|message| {
+                let message = message.trim_start();
+                [
+                    "prompt is too long",
+                    "maximum context length exceeded",
+                    "this model's maximum context length",
+                    "context length exceeded",
+                ]
+                .iter()
+                .any(|prefix| {
+                    message
+                        .get(..prefix.len())
+                        .is_some_and(|text| text.eq_ignore_ascii_case(prefix))
+                })
+            }))
+}
+
+fn json_fields_prefix(object: &[u8]) -> impl Iterator<Item = (String, &[u8])> {
+    let mut rest = object.trim_ascii_start().strip_prefix(b"{");
+    std::iter::from_fn(move || {
+        let object = rest.take()?;
+        let mut key = serde_json::Deserializer::from_slice(object).into_iter::<String>();
+        let name = key.next()?.ok()?;
+        let value = object[key.byte_offset()..]
+            .trim_ascii_start()
+            .strip_prefix(b":")?
+            .trim_ascii_start();
+        let mut reader = serde_json::Deserializer::from_slice(value).into_iter::<&RawValue>();
+        match reader.next()? {
+            Ok(raw) => {
+                rest = value[reader.byte_offset()..]
+                    .trim_ascii_start()
+                    .strip_prefix(b",");
+                Some((name, raw.get().as_bytes()))
+            }
+            Err(error) if error.is_eof() => Some((name, value)),
+            Err(_) => None,
+        }
+    })
+}
+
+fn context_overflow_body(body: &[u8]) -> bool {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(body) => context_overflow(&body["error"]),
+        Err(error) if body.len() == MAX_ERROR_BYTES && error.is_eof() => {
+            let Some((_, payload)) = json_fields_prefix(body)
+                .filter(|(name, _)| name == "error")
+                .last()
+            else {
+                return false;
+            };
+            let mut code = None;
+            let mut kind = None;
+            let mut message = None;
+            for (name, raw) in json_fields_prefix(payload) {
+                match name.as_str() {
+                    "code" => code = serde_json::from_slice::<String>(raw).ok(),
+                    "type" => kind = serde_json::from_slice::<String>(raw).ok(),
+                    "message" => {
+                        message = match serde_json::from_slice::<String>(raw) {
+                            Ok(text) => Some(text),
+                            Err(error) if error.is_eof() => raw
+                                .strip_prefix(b"\"")
+                                .map(|prefix| String::from_utf8_lossy(prefix).into_owned()),
+                            Err(_) => None,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            context_error_fields(code.as_deref(), kind.as_deref(), message.as_deref())
+        }
+        Err(_) => false,
+    }
+}
+
 async fn status_failure(mut response: Response, model: &str, budget: Duration) -> Failure {
     let status = response.status().as_u16();
     let body = timeout(budget, async {
         let mut text = BytesMut::new();
-        while text.len() < 4096
+        while text.len() < MAX_ERROR_BYTES
             && let Some(chunk) = response.chunk().await.ok().flatten()
         {
-            text.extend_from_slice(&chunk[..chunk.len().min(4096 - text.len())]);
+            text.extend_from_slice(&chunk[..chunk.len().min(MAX_ERROR_BYTES - text.len())]);
         }
         text
     })
     .await
     .unwrap_or_default();
+    if matches!(status, 400 | 413 | 422) && context_overflow_body(&body) {
+        return Failure::overflow(
+            format!("LLM API error {status} for model {model}: context length exceeded"),
+            FailureClass::Http4xx,
+        );
+    }
     let problem = known_problem(&String::from_utf8_lossy(&body));
     let detail = match problem {
         Some(problem) => format!("LLM API error {status} for model {model}: {problem}"),
@@ -668,6 +758,12 @@ fn event_failure(kind: &str, data: &Value) -> Option<Failure> {
         return None;
     }
     let payload = &data["error"];
+    if context_overflow(payload) {
+        return Some(Failure::overflow(
+            "upstream model error event: context length exceeded",
+            FailureClass::StreamError,
+        ));
+    }
     let problem = [
         payload["type"].as_str(),
         payload["code"].as_str(),

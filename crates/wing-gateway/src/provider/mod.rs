@@ -39,10 +39,10 @@ const MAX_MEDIA_LOADS: usize = 4;
 const REQUEST_BUDGET: usize = (512 << 20) / budget::UNIT;
 const FRAME_CAPACITY: usize = 8;
 
-pub use observe::{
-    CallIdentity, CallObservation, FailureClass, ProviderCall, ProviderFrame, ProviderObserver,
-    RetryDelivery, RetryNotice, RetryPolicy,
+pub use crate::boundary::provider::{
+    FailureClass, ProviderCall, ProviderFrame, RetryDelivery, RetryNotice, RetryPolicy,
 };
+pub use observe::{CallIdentity, CallObservation, ProviderObserver};
 pub use pool::PreparedReload;
 
 pub fn new(config: Arc<dyn ConfigSource>) -> Result<Managed<dyn ModelProvider>> {
@@ -283,6 +283,27 @@ impl ModelProvider for Provider {
         self.generate_model_frames(request, request_id.map(str::to_owned), cancel)
             .await
     }
+
+    async fn generate_observed(
+        &self,
+        request: ModelRequest,
+        request_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<ProviderCall> {
+        Provider::generate_observed(self, request, request_id, cancel).await
+    }
+
+    async fn generation_retry_policy(
+        &self,
+        configured: &crate::boundary::config::ProviderConfig,
+        cancel: &CancellationToken,
+    ) -> Result<RetryPolicy> {
+        self.follow_source(cancel).await?;
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        self.retry_policy(&configured.name)
+    }
 }
 
 impl Provider {
@@ -335,6 +356,14 @@ pub fn is_incomplete_generation(error: &GatewayError) -> bool {
         .source
         .as_ref()
         .is_some_and(|source| source.is::<transport::IncompleteGeneration>())
+}
+
+/// Identifies a protocol error explicitly reporting an exhausted context window.
+pub fn is_context_overflow(error: &GatewayError) -> bool {
+    error
+        .source
+        .as_ref()
+        .is_some_and(|source| source.is::<transport::ContextOverflow>())
 }
 
 fn cancelled() -> GatewayError {

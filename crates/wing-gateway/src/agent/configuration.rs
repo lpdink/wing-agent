@@ -156,18 +156,20 @@ impl Runtime {
     ) -> Result<()> {
         self.check_not_fenced()?;
         check_cancel(cancel)?;
-        let (incoming, rebind) = match update {
-            ConfigurationUpdate::Resources => (None, false),
+        let (incoming, rebind, reload_resources) = match update {
+            ConfigurationUpdate::Resources => (None, false, true),
             ConfigurationUpdate::Settings {
                 settings,
                 rebind_tools,
-            } => (Some(*settings), rebind_tools),
+            } => (Some(*settings), rebind_tools, false),
         };
         let result = async {
+            self.recover_tool_pair(&context, cancel).await?;
             if self.reload || (idle && self.compaction.owner.is_some()) {
                 self.reconcile_history(&context, cancel).await?;
             }
-            self.refresh_configuration(incoming, rebind, cancel).await
+            self.refresh_configuration(incoming, rebind, reload_resources, cancel)
+                .await
         }
         .await;
         if let Err(error) = &result {

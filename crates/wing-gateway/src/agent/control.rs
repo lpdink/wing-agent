@@ -92,6 +92,12 @@ impl SessionControl {
         drop(previous);
     }
 
+    pub(super) fn block_request(&self) {
+        if let Some(request) = self.request.write().unwrap().as_mut() {
+            request.blocked = true;
+        }
+    }
+
     pub(super) fn clear_request(&self) {
         let previous = self.request.write().unwrap().take();
         drop(previous);

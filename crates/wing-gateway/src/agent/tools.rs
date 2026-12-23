@@ -41,13 +41,7 @@ struct Invocation {
     lifetime: CancellationToken,
     failure: Mutex<Option<GatewayError>>,
     hint: Mutex<Option<String>>,
-    bash_timing: Option<Mutex<BashTiming>>,
-}
-
-#[derive(Default)]
-struct BashTiming {
-    running: Option<(Instant, f64)>,
-    elapsed: Option<u64>,
+    bash: bool,
 }
 
 impl Invocation {
@@ -186,7 +180,9 @@ impl Invocation {
     fn timing_notice(&self, fields: Document) -> Result<()> {
         let invalid =
             || GatewayError::new(ErrorKind::InvalidInput, "invalid Bash execution timing");
-        let state = self.bash_timing.as_ref().ok_or_else(invalid)?;
+        if !self.bash {
+            return Err(invalid());
+        }
         if fields.get("tool_call_id").and_then(Value::as_str) != Some(&self.tool_call_id) {
             return Err(invalid());
         }
@@ -197,14 +193,10 @@ impl Invocation {
             .as_f64()
             .filter(|value| *value > 0.0)
             .ok_or_else(invalid)?;
-        let mut state = state.lock().unwrap();
-        self.publish_timing(running, elapsed, Some(timeout))?;
-        state.running = running.then(|| (Instant::now(), timeout));
-        state.elapsed = Some(elapsed);
-        Ok(())
+        self.publish_timing(running, elapsed, timeout)
     }
 
-    fn publish_timing(&self, running: bool, elapsed: u64, timeout: Option<f64>) -> Result<()> {
+    fn publish_timing(&self, running: bool, elapsed: u64, timeout: f64) -> Result<()> {
         self.journal.publish(event(
             &self.context,
             "tool_execution_timing",
@@ -213,21 +205,6 @@ impl Invocation {
                 "timing": {"running": running, "elapsed_ms": elapsed, "timeout_secs": timeout},
             })),
         ))
-    }
-
-    fn finish_timing(&self, started: Instant) -> Option<u64> {
-        let Some(state) = &self.bash_timing else {
-            let elapsed = elapsed_ms(started);
-            let _ = self.publish_timing(false, elapsed, None);
-            return Some(elapsed);
-        };
-        let mut state = state.lock().unwrap();
-        if let Some((started, timeout)) = state.running.take() {
-            let elapsed = elapsed_ms(started);
-            let _ = self.publish_timing(false, elapsed, Some(timeout));
-            state.elapsed = Some(elapsed);
-        }
-        state.elapsed
     }
 
     async fn ask(&self, request: Ask, cancel: CancellationToken) -> Result<String> {
@@ -435,6 +412,7 @@ pub(super) struct Execution {
     pub(super) interrupted: bool,
     pub(super) elapsed: Option<u64>,
     pub(super) executed: bool,
+    pub(super) notified: bool,
 }
 
 impl Execution {
@@ -450,6 +428,7 @@ impl Execution {
             interrupted: false,
             elapsed: None,
             executed: false,
+            notified: false,
         }
     }
 
@@ -492,7 +471,7 @@ impl Execution {
         )
     }
 
-    pub(super) fn committed_event(
+    pub(super) fn turn_event(
         &self,
         context: &RequestContext,
         call: &ToolCall,
@@ -516,7 +495,7 @@ impl Runtime {
         generation: &AgentSettings,
         cancel: &CancellationToken,
     ) -> Vec<Execution> {
-        let mut executions = stream::iter((0..calls.len()).map(|index| async move {
+        let mut executions: Vec<_> = stream::iter((0..calls.len()).map(|index| async move {
             (
                 index,
                 self.execute_tool(context, &calls[index], generation, cancel)
@@ -524,7 +503,7 @@ impl Runtime {
             )
         }))
         .buffer_unordered(TOOL_CONCURRENCY)
-        .collect::<Vec<_>>()
+        .collect()
         .await;
         executions.sort_unstable_by_key(|(index, _)| *index);
         executions
@@ -587,9 +566,23 @@ impl Runtime {
         let bounded = self.limit_tool_result(context, content).await;
         execution.output.content = bounded.live;
         execution.record_content = bounded.record;
-        let _ = self
-            .journal
-            .publish(execution.result_event(context, model, call));
+        for event in [
+            execution.result_event(context, model, call),
+            execution.turn_event(context, call),
+        ] {
+            if let Err(error) = self.journal.publish(event) {
+                execution.failure.get_or_insert_with(|| {
+                    GatewayError::new(
+                        ErrorKind::Lagged,
+                        format!(
+                            "tool {} result publication failed: {}",
+                            call.id, error.detail
+                        ),
+                    )
+                });
+            }
+        }
+        execution.notified = true;
         execution
     }
 
@@ -646,7 +639,9 @@ impl Runtime {
         generation: &AgentSettings,
         cancel: &CancellationToken,
     ) -> Execution {
-        let bash = definition.namespace == "default" && definition.name == "Bash";
+        let builtin = definition.namespace == "default";
+        let bash = builtin && definition.name == "Bash";
+        let file_mutation = builtin && matches!(definition.name.as_str(), "Write" | "Edit");
         let invocation = Arc::new(Invocation {
             journal: self.journal.clone(),
             control: self.control.clone(),
@@ -656,12 +651,9 @@ impl Runtime {
             lifetime: cancel.child_token(),
             failure: Mutex::new(None),
             hint: Mutex::new(None),
-            bash_timing: bash.then(Mutex::default),
+            bash,
         });
         let started = Instant::now();
-        if !bash {
-            let _ = invocation.publish_timing(true, 0, None);
-        }
         let channel = Arc::new(ToolChannel(invocation.clone()));
         let result = AssertUnwindSafe(self.factory.deps.tools.execute(
             ToolRequest {
@@ -687,7 +679,8 @@ impl Runtime {
             ))
         });
         let failure = invocation.close().await;
-        let elapsed = invocation.finish_timing(started);
+        let elapsed = elapsed_ms(started);
+        let elapsed = Some(elapsed);
         let hint = invocation.hint.lock().unwrap().take();
         match result {
             Ok(output) => Execution {
@@ -697,6 +690,7 @@ impl Runtime {
                 interrupted: false,
                 elapsed,
                 executed: true,
+                notified: false,
             },
             Err(error) if error.kind == ErrorKind::Cancelled && cancel.is_cancelled() => {
                 Execution {
@@ -705,7 +699,25 @@ impl Runtime {
                     ..Execution::interrupted(hint)
                 }
             }
-            Err(error) => {
+            Err(mut error) => {
+                if file_mutation
+                    && hint.is_some()
+                    && error.kind == ErrorKind::WriteUncertain
+                    && let Some(cause) = error
+                        .source
+                        .as_ref()
+                        .and_then(|source| source.downcast_ref::<GatewayError>())
+                    && failure
+                        .as_ref()
+                        .is_none_or(|failure| failure.kind != ErrorKind::WriteUncertain)
+                {
+                    return Execution {
+                        executed: true,
+                        elapsed,
+                        failure: Some(GatewayError::new(cause.kind, &error.detail)),
+                        ..Execution::rejected(std::mem::take(&mut error.detail))
+                    };
+                }
                 let error = if error.kind == ErrorKind::WriteUncertain {
                     error
                 } else {

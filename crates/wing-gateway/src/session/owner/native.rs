@@ -394,6 +394,14 @@ impl HistoryOwner for Owner {
         }
     }
 
+    fn generation_retry(&self, exhausted: bool) {
+        if exhausted {
+            self.ops.metrics.llm_failed("invalid_generation");
+        } else {
+            self.ops.metrics.llm_retry("generation");
+        }
+    }
+
     fn compaction_observed(&self, id: &str, mode: &'static str, signal: CompactionSignal<'_>) {
         let automatic = mode != "manual";
         let metrics = &self.ops.metrics;
@@ -410,7 +418,7 @@ impl HistoryOwner for Owner {
                 model,
                 original_tokens: Some(original_tokens),
                 compressed_tokens: Some(compressed_tokens),
-            } => {
+            } if !automatic => {
                 let fact = AuditFact::Compaction {
                     at: chrono::Local::now().naive_local(),
                     session_id: id.into(),

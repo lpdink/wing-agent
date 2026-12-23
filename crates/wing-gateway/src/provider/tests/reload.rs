@@ -78,9 +78,20 @@ async fn retry_is_offered_before_backoff_and_retired_pool_keeps_the_same_call() 
         Protocol::OpenAi,
         json!({"max_retries":2,"max_retry_delay":0.8,"max_connections":1}),
     );
+    let configured = initial.config.clone();
     let receiver = Arc::new(ObservationLog::default());
     let provider = new_with_admin(initial, 1, Some(receiver.clone()));
     let cancel = CancellationToken::new();
+    let managed = provider.managed();
+    assert_eq!(
+        managed
+            .port
+            .generation_retry_policy(&configured, &cancel)
+            .await
+            .unwrap()
+            .max_retries,
+        2
+    );
     let mut call = observed(&provider, "old-request", cancel.child_token()).await;
     assert!(matches!(
         next_observed(&mut call).await.unwrap().unwrap(),
@@ -129,6 +140,16 @@ async fn retry_is_offered_before_backoff_and_retired_pool_keeps_the_same_call() 
         .await
         .unwrap();
     assert_eq!(ticket.commit().unwrap(), 1);
+    assert_eq!(
+        managed
+            .port
+            .generation_retry_policy(&configured, &cancel)
+            .await
+            .unwrap()
+            .max_retries,
+        0
+    );
+
     assert_eq!(provider.inflight()["test-provider"], 1);
     assert!(retired.upgrade().is_some());
     let mut next = observed(&provider, "fresh-request", cancel).await;

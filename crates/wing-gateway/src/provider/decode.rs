@@ -23,6 +23,7 @@ pub(super) struct Progress(pub(super) Mutex<Attempt>);
 pub(super) struct Attempt {
     pub(super) number: Option<u32>,
     pub(super) budget: Option<Arc<ResponseBudget>>,
+    pub(super) discarded: bool,
     sealed: Option<Arc<Attempt>>,
     reasoning: String,
     text: String,
@@ -332,6 +333,12 @@ impl ModelProgress for Progress {
         } else {
             state.snapshot()
         }
+    }
+
+    fn discarded_attempt(&self) -> Option<u32> {
+        let state = self.0.lock().expect("model progress lock");
+        let attempt = state.sealed.as_deref().unwrap_or(&state);
+        attempt.number.filter(|_| attempt.discarded)
     }
 }
 
