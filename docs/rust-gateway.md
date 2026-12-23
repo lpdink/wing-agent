@@ -171,12 +171,21 @@ verify_rust() {
 }
 
 verify_python() {
-  local shebang interpreter
+  local shebang interpreter image
   IFS= read -r shebang < "$PY_GATEWAY" || return 1
   [[ "$shebang" == '#!/'* ]] || return 1
   interpreter=${shebang:2}
-  test "$(readlink -f -- "/proc/$PID/exe")" = "$(realpath -e -- "$interpreter")" || return 1
-  tr '\0' '\n' < "/proc/$PID/cmdline" | grep -Fx -- "$PY_GATEWAY"
+  image=$(readlink -f -- "/proc/$PID/exe") || return 1
+  test "$image" = "$(realpath -e -- "$interpreter")" || return 1
+  tr '\0' '\n' < "/proc/$PID/cmdline" | grep -Fx -- "$PY_GATEWAY" || return 1
+  printf 'Python PID=%s EXE=%s\n' "$PID" "$image"
+}
+
+live_wing() {
+  test "$(listener_pid)" = "$PID" || return 1
+  # 当前命令只能连接，不能自动拉起未经核对的进程。
+  WING_GATEWAY_CMD=/dev/null "$WING" "$@" || return 1
+  test "$(listener_pid)" = "$PID"
 }
 
 check_history() {
@@ -184,39 +193,101 @@ check_history() {
 import json
 import sys
 
-with open(sys.argv[1], encoding="utf-8") as log:
-    rows = json.load(log)
-if not isinstance(rows, list) or not rows or sys.argv[2] not in json.dumps(rows, ensure_ascii=False):
-    sys.exit("缺少预期历史或标记，停止发送并保留现场")
-if len(sys.argv) == 4:
-    with open(sys.argv[3], encoding="utf-8") as reference:
-        if rows != json.load(reference):
-            sys.exit("历史与切换前不一致，停止发送并保留现场")
+
+def read(path):
+    with open(path, encoding="utf-8") as log:
+        rows = json.load(log)
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        sys.exit("历史格式异常，停止发送并保留现场")
+    return rows
+
+
+def answered(row, marker):
+    return (row.get("role") == "assistant" and row.get("content") == marker
+            and isinstance(row.get("turn_result"), dict)
+            and row["turn_result"].get("is_error") is False)
+
+
+mode, path, marker, *args = sys.argv[1:]
+rows = read(path)
+if mode == "anchor":
+    if not any(answered(row, marker) for row in rows):
+        sys.exit("缺少含精确标记的成功助手消息，停止发送并保留现场")
+    if args and rows != read(args[0]):
+        sys.exit("历史与切换前不一致，停止发送并保留现场")
+elif mode == "appended":
+    before, prompt, *tool = args
+    old = read(before)
+    added = rows[len(old):]
+    if (added and added[0].get("role") == "user" and added[0].get("sender") == "system"
+            and str(added[0].get("content", "")).startswith("[System Reminder] Your available tools have changed.\n")):
+        added = added[1:]
+    roles = ["user", "assistant", "tool", "assistant"] if tool else ["user", "assistant"]
+    if (rows[:len(old)] != old or [row.get("role") for row in added] != roles
+            or added[0].get("sender") != "user" or added[0].get("content") != prompt
+            or not answered(added[-1], marker)):
+        sys.exit("历史前缀、新用户消息或最终助手标记不符，停止并保留现场")
+    if tool:
+        [call_id] = tool
+        if (added[1].get("tool_calls") != [{"id": call_id, "name": "Write", "arguments": {
+                "path": "wing-poc.txt", "content": marker + "\n"}}]
+                or added[2].get("tool_call_id") != call_id or added[2].get("tool_success") is not True):
+            sys.exit("历史未保存配对的成功 Write，停止并保留现场")
+else:
+    sys.exit("未知历史检查模式")
 PYTHON
 }
 
 check_turn() {
-  python3 - "$SID" "$@" <<'PYTHON'
+  python3 - "$SID" "$TRIAL/workspace" "$@" <<'PYTHON'
 import json
+import re
 import sys
 
-with open(sys.argv[2], encoding="utf-8") as log:
+sid, workspace, path, marker, mode = sys.argv[1:]
+with open(path, encoding="utf-8") as log:
     frames = [json.loads(line) for line in log]
 results = [frame for frame in frames if frame.get("type") == "result"]
-if len(results) != 1:
-    sys.exit("没有收到唯一的轮次回执，请停止写入并核对现场")
+init = [frame for frame in frames if (frame.get("type"), frame.get("subtype")) == ("system", "init")]
+if len(results) != 1 or len(init) != 1 or frames[-1] is not results[0]:
+    sys.exit("缺少唯一初始化或终态回执，请停止写入并核对现场")
 result = results[0]
-if (result.get("session_id"), result.get("subtype"), result.get("is_error")) != (sys.argv[1], "success", False):
-    sys.exit("轮次未成功或会话 ID 不符，请停止写入并核对现场")
-if len(sys.argv) == 4:
-    init = [frame.get("tools") for frame in frames if frame.get("subtype") == "init"]
-    blocks = (block for frame in frames for block in frame.get("message", {}).get("content", [])
-              if isinstance(block, dict))
-    if init != [[]] or any(block.get("type") in {"tool_use", "tool_result"} for block in blocks):
-        sys.exit("续聊仍有工具启用或调用，请停止并核对副作用")
-    if str(result.get("result", "")).strip() != sys.argv[3]:
-        sys.exit("续聊未返回预期标记，请停止并核对历史")
+actual_sid = result.get("session_id")
+if (not isinstance(actual_sid, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", actual_sid)
+        or (sid and actual_sid != sid) or init[0].get("session_id") != actual_sid
+        or init[0].get("cwd") != workspace or result.get("subtype") != "success"
+        or result.get("is_error") is not False or result.get("result") != marker):
+    sys.exit("回执的会话、工作区、结果或标记不符，请停止并核对现场")
+blocks = [block for frame in frames for block in frame.get("message", {}).get("content", [])
+          if isinstance(block, dict)]
+calls = [block for block in blocks if block.get("type") == "tool_use"]
+receipts = [block for block in blocks if block.get("type") == "tool_result"]
+if mode == "text":
+    if init[0].get("tools") != [] or calls or receipts:
+        sys.exit("仍有工具启用或调用，请停止并核对副作用")
+    print(actual_sid)
+elif mode == "write":
+    if len(calls) != 1 or len(receipts) != 1 or calls[0].get("name") != "Write":
+        sys.exit("没有得到唯一 Write 调用和工具回执，请停止并核对现场")
+    call, receipt = calls[0], receipts[0]
+    call_id = call.get("id")
+    if (not isinstance(call_id, str) or not call_id or init[0].get("tools") != ["Write"]
+            or call.get("input") != {"path": "wing-poc.txt", "content": marker + "\n"}
+            or receipt.get("tool_use_id") != call_id or receipt.get("is_error") is not False):
+        sys.exit("Write 路径、内容或成功回执不符，请停止并核对现场")
+    print(call_id)
+else:
+    sys.exit("未知轮次检查模式")
 PYTHON
+}
+
+snapshot_tar() {
+  test -d "$1" && test ! -L "$1" || return 1
+  tar --sort=name --format=gnu --numeric-owner -C "$1" -cf - .
+}
+
+verify_snapshot() {
+  snapshot_tar "$1" | sha256sum -c "$EVIDENCE/baseline.sha256"
 }
 
 wait_trial_exit() {
@@ -243,57 +314,74 @@ stop_trial() {
 
 ## 4. 验证会话、写入和重启
 
-先用 Python 验证所选的普通、未归档会话，记下同一个 `SID` 的历史。若需要创建合成会话，可先用原版 `wing -p '记录试验标记 WING-POC-SEED' --output-format stream-json`，从成功 `result` 的 `session_id` 取值。`SID` 必须属于已检查的工作区，保留的命令输出只放在私有证据目录。
+选择已审计工作区中的普通短会话，或把 `SID` 留空新建合成会话。已有会话应在最近 100 条中有一条成功助手消息，其完整正文等于 `BASELINE_MARKER`；选足够短的会话，使本次追加后仍能比较完整的已采样前缀。下面先启动并确认 Python 进程，随后才允许新建会话。`live_wing` 只连接已核对的监听 PID，禁止单条命令隐式启动网关。
 
 ```bash
 export WING_GATEWAY_CMD="$PY_GATEWAY"
 start_trial python-before
-verify_python
-SID='替换为试验会话的 session_id'
+verify_python | tee "$EVIDENCE/python-before.image"
+cd "$TRIAL/workspace"
+SID='' # 已有会话把其实际 session_id 填入引号
 BASELINE_MARKER='WING-POC-SEED'
-"$WING" tail "$SID" --json > "$EVIDENCE/python-before.history.json"
-check_history "$EVIDENCE/python-before.history.json" "$BASELINE_MARKER"
+if [ -z "$SID" ]; then
+  SEED_PROMPT='请只回答 WING-POC-SEED。'
+  live_wing --tools , -p "$SEED_PROMPT" --output-format stream-json </dev/null | tee "$EVIDENCE/python-seed.ndjson"
+  SID=$(check_turn "$EVIDENCE/python-seed.ndjson" "$BASELINE_MARKER" text)
+else
+  SEED_PROMPT=''
+fi
+[[ "$SID" =~ ^[A-Za-z0-9_-]+$ ]]
+live_wing tail "$SID" -n 100 --json > "$EVIDENCE/python-before.history.json"
+check_history anchor "$EVIDENCE/python-before.history.json" "$BASELINE_MARKER"
+if [ -n "$SEED_PROMPT" ]; then
+  printf '[]\n' > "$EVIDENCE/python-empty.history.json"
+  check_history appended "$EVIDENCE/python-before.history.json" "$BASELINE_MARKER" \
+    "$EVIDENCE/python-empty.history.json" "$SEED_PROMPT"
+fi
 printf '%s\n' "$SID" > "$EVIDENCE/session-id"
 printf '%s\n' "$BASELINE_MARKER" > "$EVIDENCE/baseline-marker"
 stop_trial
 test ! -e "$ROOT/baseline"
+test ! -L "$ROOT/baseline"
+snapshot_tar "$TRIAL" | sha256sum > "$EVIDENCE/baseline.sha256"
 cp -a -- "$TRIAL" "$ROOT/baseline"
-diff -qr --no-dereference -- "$ROOT/baseline" "$TRIAL"
-tar --sort=name --format=gnu --numeric-owner -C "$ROOT/baseline" -cf - . | sha256sum > "$EVIDENCE/baseline.sha256"
+verify_snapshot "$ROOT/baseline"
 ```
 
-`baseline` 是已校验且停写的试验备份。保持它和摘要文件只供读取。若使用自己准备的会话，把 `BASELINE_MARKER` 换成该会话最近十条消息里已知的文本。切换前后的最近十条历史须一致。用试验模板允许的本地写文件工具执行下面一轮。先确保目标文件从未存在，再核对 `result` 成功、SID 相同、会话历史及文件内容。若模板需要授权，仅允许这次试验文件写入。
+`baseline` 是已校验且停写的试验备份。将它与摘要留作只读。切换后先比较历史，再用明确的 `Write` 工具完成一次试验文件写入。目标须原先不存在，回执、历史和磁盘上的内容都应一致。
 
 ```bash
 export WING_GATEWAY_CMD="$RUST_GATEWAY"
 start_trial rust-first
 verify_rust
-"$WING" tail "$SID" --json > "$EVIDENCE/rust-before.history.json"
-check_history "$EVIDENCE/rust-before.history.json" "$BASELINE_MARKER" "$EVIDENCE/python-before.history.json"
+live_wing tail "$SID" -n 100 --json > "$EVIDENCE/rust-before.history.json"
+check_history anchor "$EVIDENCE/rust-before.history.json" "$BASELINE_MARKER" "$EVIDENCE/python-before.history.json"
 test ! -e wing-poc.txt
 test ! -L wing-poc.txt
-"$WING" -r "$SID" -p '在当前试验工作区新建 wing-poc.txt，只写入 WING-POC-RUST 和换行，完成后报告结果。' \
-  --output-format stream-json </dev/null | tee "$EVIDENCE/rust-write.ndjson"
-check_turn "$EVIDENCE/rust-write.ndjson"
+WRITE_PROMPT='用 Write 新建 wing-poc.txt，只写入 WING-POC-RUST 和换行，成功后只回答 WING-POC-RUST。'
+live_wing -r "$SID" --tools Write -p "$WRITE_PROMPT" --output-format stream-json </dev/null | tee "$EVIDENCE/rust-write.ndjson"
+WRITE_ID=$(check_turn "$EVIDENCE/rust-write.ndjson" 'WING-POC-RUST' write)
 printf 'WING-POC-RUST\n' | cmp - wing-poc.txt
-"$WING" tail "$SID" --json > "$EVIDENCE/rust-after.history.json"
-check_history "$EVIDENCE/rust-after.history.json" 'WING-POC-RUST'
+live_wing tail "$SID" -n 100 --json > "$EVIDENCE/rust-after.history.json"
+check_history appended "$EVIDENCE/rust-after.history.json" 'WING-POC-RUST' \
+  "$EVIDENCE/rust-before.history.json" "$WRITE_PROMPT" "$WRITE_ID"
 ```
 
-分两步重启，每一步都核对身份与退出。两次续聊都用原 SID。`--tools ,` 为原版 CLI 明确传入空工具列表，会更新试验会话的工具配置。核对回执中无工具调用、模型给出预期标记、试验文件内容保持一致。
+分两步重启，每一步都核对身份与退出。两次续聊都用原 SID。`--tools ,` 为原版 CLI 明确传入空工具列表，会更新试验会话的工具配置。核对回执及历史中的新助手消息都给出预期标记，试验文件内容保持一致。网关可能在轮次前记录一条工具列表变更通知，该通知随历史保存。模型请求可能保留旧工具声明，以下检查以本轮实际工具集、回执和文件为准。
 
 ```bash
 stop_trial
 start_trial rust-restarted
 verify_rust
-"$WING" tail "$SID" --json > "$EVIDENCE/rust-restarted.history.json"
-check_history "$EVIDENCE/rust-restarted.history.json" 'WING-POC-RUST' "$EVIDENCE/rust-after.history.json"
-"$WING" -r "$SID" --tools , -p '上一轮写入的试验标记是什么？请只回答标记，不要再写文件。' \
-  --output-format stream-json </dev/null | tee "$EVIDENCE/rust-resume.ndjson"
-check_turn "$EVIDENCE/rust-resume.ndjson" 'WING-POC-RUST'
+live_wing tail "$SID" -n 100 --json > "$EVIDENCE/rust-restarted.history.json"
+check_history anchor "$EVIDENCE/rust-restarted.history.json" 'WING-POC-RUST' "$EVIDENCE/rust-after.history.json"
+RESUME_PROMPT='上一轮写入的试验标记是什么？请只回答标记。'
+live_wing -r "$SID" --tools , -p "$RESUME_PROMPT" --output-format stream-json </dev/null | tee "$EVIDENCE/rust-resume.ndjson"
+check_turn "$EVIDENCE/rust-resume.ndjson" 'WING-POC-RUST' text
 printf 'WING-POC-RUST\n' | cmp - wing-poc.txt
-"$WING" tail "$SID" --json > "$EVIDENCE/rust-resumed.history.json"
-check_history "$EVIDENCE/rust-resumed.history.json" '上一轮写入的试验标记是什么？'
+live_wing tail "$SID" -n 100 --json > "$EVIDENCE/rust-resumed.history.json"
+check_history appended "$EVIDENCE/rust-resumed.history.json" 'WING-POC-RUST' \
+  "$EVIDENCE/rust-restarted.history.json" "$RESUME_PROMPT"
 stop_trial
 ```
 
@@ -305,14 +393,15 @@ stop_trial
 export WING_GATEWAY_CMD="$PY_GATEWAY"
 start_trial python-return
 verify_python
-"$WING" tail "$SID" --json > "$EVIDENCE/python-return.history.json"
-check_history "$EVIDENCE/python-return.history.json" 'WING-POC-RUST' "$EVIDENCE/rust-resumed.history.json"
-"$WING" -r "$SID" --tools , -p '读出上一轮的试验标记，不要调用工具或写文件。' \
-  --output-format stream-json </dev/null | tee "$EVIDENCE/python-resume.ndjson"
-check_turn "$EVIDENCE/python-resume.ndjson" 'WING-POC-RUST'
+live_wing tail "$SID" -n 100 --json > "$EVIDENCE/python-return.history.json"
+check_history anchor "$EVIDENCE/python-return.history.json" 'WING-POC-RUST' "$EVIDENCE/rust-resumed.history.json"
+RETURN_PROMPT='回切后，请只回答上一轮的试验标记。'
+live_wing -r "$SID" --tools , -p "$RETURN_PROMPT" --output-format stream-json </dev/null | tee "$EVIDENCE/python-resume.ndjson"
+check_turn "$EVIDENCE/python-resume.ndjson" 'WING-POC-RUST' text
 printf 'WING-POC-RUST\n' | cmp - wing-poc.txt
-"$WING" tail "$SID" --json > "$EVIDENCE/python-resumed.history.json"
-check_history "$EVIDENCE/python-resumed.history.json" '读出上一轮的试验标记'
+live_wing tail "$SID" -n 100 --json > "$EVIDENCE/python-resumed.history.json"
+check_history appended "$EVIDENCE/python-resumed.history.json" 'WING-POC-RUST' \
+  "$EVIDENCE/python-return.history.json" "$RETURN_PROMPT"
 stop_trial
 ```
 
@@ -337,42 +426,50 @@ wait_trial_exit
 
 ### 从已核验的试验备份恢复
 
-停止所有写入者并确认旧 PID 已退出，再执行下面的命令。先保留试验结果，然后把备份副本换回原试验路径，保持已经审计的绝对引用有效。若在两次移动之间中断，重新进入试验环境并执行同一段，它会继续换入已复制的暂存副本。若 `result` 和 `trial` 都在，移动分支会停止，请先核对是否已完成换入；已经换入可直接执行最后的 Python 验证。
+停止所有写入者并确认旧 PID 已退出。下面先验证原基线，再验证暂存树，之后才移动目录。正常恢复会先把 `trial` 保留为 `result`，再把暂存副本换回试验路径。两次移动之间中断时，重新进入试验环境后运行同一段。若 `result` 和 `trial` 都在，本段只确认 `trial` 仍是已换入的快照。任一摘要不符时保持停机，将现有目录、摘要和日志原样留存供审计，避免覆盖或启动 Python。
 
 ```bash
 cd "$ROOT"
 require_free
-tar --sort=name --format=gnu --numeric-owner -C "$ROOT/baseline" -cf - . | sha256sum -c "$EVIDENCE/baseline.sha256"
+verify_snapshot "$ROOT/baseline"
+test ! -L "$TRIAL"
 test ! -L "$ROOT/result"
 test ! -L "$ROOT/restore"
 test ! -L "$ROOT/restore/trial"
-if [ -d "$ROOT/result" ]; then
-  test ! -e "$TRIAL"
-  test ! -L "$TRIAL"
+if [ -d "$ROOT/result" ] && [ -d "$TRIAL" ]; then
+  verify_snapshot "$TRIAL"
 else
-  test ! -e "$ROOT/result"
-  test -d "$TRIAL"
+  if [ -d "$ROOT/result" ]; then
+    test ! -e "$TRIAL"
+  else
+    test ! -e "$ROOT/result"
+    test -d "$TRIAL"
+  fi
   mkdir -p -- "$ROOT/restore"
   if [ ! -e "$ROOT/restore/trial" ]; then
     cp -a -- "$ROOT/baseline" "$ROOT/restore/trial"
   fi
-  diff -qr --no-dereference -- "$ROOT/baseline" "$ROOT/restore/trial"
-  mv -T -- "$TRIAL" "$ROOT/result"
+  verify_snapshot "$ROOT/restore/trial"
+  if [ -d "$TRIAL" ]; then mv -T -- "$TRIAL" "$ROOT/result"; fi
+  mv -T -- "$ROOT/restore/trial" "$TRIAL"
+  verify_snapshot "$TRIAL"
 fi
-diff -qr --no-dereference -- "$ROOT/baseline" "$ROOT/restore/trial"
-mv -T -- "$ROOT/restore/trial" "$TRIAL"
-diff -qr --no-dereference -- "$ROOT/baseline" "$TRIAL"
 ```
 
 ```bash
+require_free
+test -d "$ROOT/result"
+test ! -L "$ROOT/result"
+verify_snapshot "$ROOT/baseline"
+verify_snapshot "$TRIAL"
 SID=$(cat -- "$EVIDENCE/session-id")
 BASELINE_MARKER=$(cat -- "$EVIDENCE/baseline-marker")
 cd "$TRIAL/workspace"
 export WING_GATEWAY_CMD="$PY_GATEWAY"
 start_trial python-restored
 verify_python
-"$WING" tail "$SID" --json > "$EVIDENCE/python-restored.history.json"
-check_history "$EVIDENCE/python-restored.history.json" "$BASELINE_MARKER" "$EVIDENCE/python-before.history.json"
+live_wing tail "$SID" -n 100 --json > "$EVIDENCE/python-restored.history.json"
+check_history anchor "$EVIDENCE/python-restored.history.json" "$BASELINE_MARKER" "$EVIDENCE/python-before.history.json"
 stop_trial
 ```
 
