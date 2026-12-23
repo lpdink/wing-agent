@@ -1,0 +1,1132 @@
+[
+  {
+    "text": "CamelCase XMLParser ẞ é créme C++ C# .hidden ../src/Foo-Bar::x --flag 1.2.3",
+    "terms": [
+      "acamelcase axmlparser ass ae u6372c3a96d65 u632b2b u6323 u2e68696464656e u2e2e2f7372632f666f6f2d6261723a3a78 u2d2d666c6167 u312e322e33",
+      "acamel acase axml aparser ac ac ahidden asrc afoo abar ax aflag a1 a2 a3"
+    ],
+    "stages": [
+      "exact:\"acamelcase\" AND exact:\"axmlparser\" AND exact:\"u2d2d666c6167\" AND exact:\"u2e2e2f7372632f666f6f2d6261723a3a78\" AND exact:\"u2e68696464656e\" AND exact:\"u312e322e33\" AND exact:\"u6323\" AND exact:\"u632b2b\" AND \"ae\" AND \"ass\" AND \"u6372c3a96d65\"",
+      "\"a1\" AND \"a2\" AND \"a3\" AND \"abar\" AND \"ac\" AND \"acamel\" AND \"acase\" AND \"ae\" AND \"aflag\" AND \"afoo\" AND \"ahidden\" AND \"aparser\" AND \"asrc\" AND \"ass\" AND \"ax\" AND \"axml\" AND \"u6372c3a96d65\"",
+      "\"a1\" OR \"a2\" OR \"a3\" OR \"abar\" OR \"ac\" OR \"acamel\" OR \"acase\" OR \"ae\" OR \"aflag\" OR \"afoo\" OR \"ahidden\" OR \"aparser\" OR \"asrc\" OR \"ass\" OR \"ax\" OR \"axml\" OR \"u6372c3a96d65\""
+    ]
+  },
+  {
+    "text": "中文 CamelCase北京 関西 𝔘𝕟𝕚𝕔𝕠𝕕𝕖 ௧௯a٢Բ",
+    "terms": [
+      "acamelcase uf09d9498f09d959ff09d959af09d9594f09d95a0f09d9595f09d9596 ue0afa7e0afaf61d9a2d5a2",
+      "ue4b8ade69687 acamel acase ue58c97e4baac ue996a2e8a5bf ue0afa7e0afaf aa ud9a2 ud5a2"
+    ],
+    "stages": [
+      "exact:\"acamelcase\" AND exact:\"ue0afa7e0afaf61d9a2d5a2\" AND \"ue4b8ade69687\" AND \"ue58c97e4baac\" AND \"ue996a2e8a5bf\" AND \"uf09d9498f09d959ff09d959af09d9594f09d95a0f09d9595f09d9596\"",
+      "\"aa\" AND \"acamel\" AND \"acase\" AND \"ud5a2\" AND \"ud9a2\" AND \"ue0afa7e0afaf\" AND \"ue4b8ade69687\" AND \"ue58c97e4baac\" AND \"ue996a2e8a5bf\" AND \"uf09d9498f09d959ff09d959af09d9594f09d95a0f09d9595f09d9596\"",
+      "\"aa\" OR \"acamel\" OR \"acase\" OR \"ud5a2\" OR \"ud9a2\" OR \"ue0afa7e0afaf\" OR \"ue4b8ade69687\" OR \"ue58c97e4baac\" OR \"ue996a2e8a5bf\" OR \"uf09d9498f09d959ff09d959af09d9594f09d95a0f09d9595f09d9596\""
+    ]
+  },
+  {
+    "text": "ʰ ſ Straße Kelvin ǅung ΑΒΓδ ᾈευκ",
+    "terms": [
+      "ucab0 as astrasse akelvin uc786756e67 uceb1ceb2ceb3ceb4 ue1bc80ceb9ceb5cf85ceba",
+      "uceb1ceb2 uceb3ceb4"
+    ],
+    "stages": [
+      "exact:\"uceb1ceb2ceb3ceb4\" AND \"akelvin\" AND \"as\" AND \"astrasse\" AND \"uc786756e67\" AND \"ucab0\" AND \"ue1bc80ceb9ceb5cf85ceba\"",
+      "\"akelvin\" AND \"as\" AND \"astrasse\" AND \"uc786756e67\" AND \"ucab0\" AND \"uceb1ceb2\" AND \"uceb3ceb4\" AND \"ue1bc80ceb9ceb5cf85ceba\"",
+      "\"akelvin\" OR \"as\" OR \"astrasse\" OR \"uc786756e67\" OR \"ucab0\" OR \"uceb1ceb2\" OR \"uceb3ceb4\" OR \"ue1bc80ceb9ceb5cf85ceba\""
+    ]
+  },
+  {
+    "text": "alpha --foo +++ // --flag ▁mixed_κόσμε Łódź Აა𰀀𰀁𱊰\u001cX",
+    "terms": [
+      "aalpha u2d2d666f6f u2d2d666c6167 u6d697865645fcebae1bdb9cf83cebcceb5 uc582c3b364c5ba ue18390e18390 ax",
+      "afoo aflag amixed ucebae1bdb9cf83cebcceb5 uf0b08080f0b08081 uf0b08081f0b18ab0"
+    ],
+    "stages": [
+      "exact:\"u2d2d666c6167\" AND exact:\"u2d2d666f6f\" AND exact:\"u6d697865645fcebae1bdb9cf83cebcceb5\" AND \"aalpha\" AND \"ax\" AND \"uc582c3b364c5ba\" AND \"ue18390e18390\" AND \"uf0b08080f0b08081\" AND \"uf0b08081f0b18ab0\"",
+      "\"aalpha\" AND \"aflag\" AND \"afoo\" AND \"amixed\" AND \"ax\" AND \"uc582c3b364c5ba\" AND \"ucebae1bdb9cf83cebcceb5\" AND \"ue18390e18390\" AND \"uf0b08080f0b08081\" AND \"uf0b08081f0b18ab0\"",
+      "\"aalpha\" OR \"aflag\" OR \"afoo\" OR \"amixed\" OR \"ax\" OR \"uc582c3b364c5ba\" OR \"ucebae1bdb9cf83cebcceb5\" OR \"ue18390e18390\" OR \"uf0b08080f0b08081\" OR \"uf0b08081f0b18ab0\""
+    ]
+  },
+  {
+    "text": "x",
+    "terms": [
+      "ax",
+      ""
+    ],
+    "stages": [
+      "\"ax\""
+    ]
+  },
+  {
+    "text": "北",
+    "terms": [
+      "",
+      ""
+    ],
+    "stages": null
+  },
+  {
+    "text": "!",
+    "terms": [
+      "",
+      ""
+    ],
+    "stages": null
+  },
+  {
+    "text": "left򣠝Right ǅ򣠝 ß򣠝 一򣠝",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left텛Right ǅ텛 ß텛 一텛",
+    "terms": [
+      "u6c656674ed859b7269676874 uc786ed859b u7373ed859b ued859b",
+      ""
+    ],
+    "stages": [
+      "\"u6c656674ed859b7269676874\" AND \"u7373ed859b\" AND \"uc786ed859b\" AND \"ued859b\"",
+      "\"u6c656674ed859b7269676874\" OR \"u7373ed859b\" OR \"uc786ed859b\" OR \"ued859b\""
+    ]
+  },
+  {
+    "text": "left񀦃Right ǅ񀦃 ß񀦃 一񀦃",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left󇆛Right ǅ󇆛 ß󇆛 一󇆛",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left𸍣Right ǅ𸍣 ß𸍣 一𸍣",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left𽞰Right ǅ𽞰 ß𽞰 一𽞰",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left򼚢Right ǅ򼚢 ß򼚢 一򼚢",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left𨙊Right ǅ𨙊 ß𨙊 一𨙊",
+    "terms": [
+      "aleft aright uc786 ass",
+      "ue4b880f0a8998a"
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\" AND \"ue4b880f0a8998a\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\" OR \"ue4b880f0a8998a\""
+    ]
+  },
+  {
+    "text": "left񞋷Right ǅ񞋷 ß񞋷 一񞋷",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left􁍉Right ǅ􁍉 ß􁍉 一􁍉",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left󊋸Right ǅ󊋸 ß󊋸 一󊋸",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left󗚶Right ǅ󗚶 ß󗚶 一󗚶",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left􇦕Right ǅ􇦕 ß􇦕 一􇦕",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left񮪭Right ǅ񮪭 ß񮪭 一񮪭",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left򙌤Right ǅ򙌤 ß򙌤 一򙌤",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left񅕔Right ǅ񅕔 ß񅕔 一񅕔",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left򫸊Right ǅ򫸊 ß򫸊 一򫸊",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left󊥥Right ǅ󊥥 ß󊥥 一󊥥",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left􀼿Right ǅ􀼿 ß􀼿 一􀼿",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left򷜾Right ǅ򷜾 ß򷜾 一򷜾",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left򼲒Right ǅ򼲒 ß򼲒 一򼲒",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left򱦧Right ǅ򱦧 ß򱦧 一򱦧",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left쓇Right ǅ쓇 ß쓇 一쓇",
+    "terms": [
+      "u6c656674ec93877269676874 uc786ec9387 u7373ec9387 uec9387",
+      ""
+    ],
+    "stages": [
+      "\"u6c656674ec93877269676874\" AND \"u7373ec9387\" AND \"uc786ec9387\" AND \"uec9387\"",
+      "\"u6c656674ec93877269676874\" OR \"u7373ec9387\" OR \"uc786ec9387\" OR \"uec9387\""
+    ]
+  },
+  {
+    "text": "left򒢑Right ǅ򒢑 ß򒢑 一򒢑",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left񬧺Right ǅ񬧺 ß񬧺 一񬧺",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left󆛹Right ǅ󆛹 ß󆛹 一󆛹",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left󳕏Right ǅ󳕏 ß󳕏 一󳕏",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left񈱍Right ǅ񈱍 ß񈱍 一񈱍",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left񲿺Right ǅ񲿺 ß񲿺 一񲿺",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left󧏿Right ǅ󧏿 ß󧏿 一󧏿",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left󥐢Right ǅ󥐢 ß󥐢 一󥐢",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left򬱿Right ǅ򬱿 ß򬱿 一򬱿",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left򓀚Right ǅ򓀚 ß򓀚 一򓀚",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left񵋽Right ǅ񵋽 ß񵋽 一񵋽",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left󈭅Right ǅ󈭅 ß󈭅 一󈭅",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left򜖰Right ǅ򜖰 ß򜖰 一򜖰",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left񤷾Right ǅ񤷾 ß񤷾 一񤷾",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left󓉅Right ǅ󓉅 ß󓉅 一󓉅",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left𝍻Right ǅ𝍻 ß𝍻 一𝍻",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left򓋑Right ǅ򓋑 ß򓋑 一򓋑",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left񏍸Right ǅ񏍸 ß񏍸 一񏍸",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left𲚇Right ǅ𲚇 ß𲚇 一𲚇",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left눆Right ǅ눆 ß눆 一눆",
+    "terms": [
+      "u6c656674eb88867269676874 uc786eb8886 u7373eb8886 ueb8886",
+      ""
+    ],
+    "stages": [
+      "\"u6c656674eb88867269676874\" AND \"u7373eb8886\" AND \"uc786eb8886\" AND \"ueb8886\"",
+      "\"u6c656674eb88867269676874\" OR \"u7373eb8886\" OR \"uc786eb8886\" OR \"ueb8886\""
+    ]
+  },
+  {
+    "text": "left񽏫Right ǅ񽏫 ß񽏫 一񽏫",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left悾Right ǅ悾 ß悾 一悾",
+    "terms": [
+      "aleft aright uc786 ass",
+      "ue4b880e682be"
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\" AND \"ue4b880e682be\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\" OR \"ue4b880e682be\""
+    ]
+  },
+  {
+    "text": "left𓧈Right ǅ𓧈 ß𓧈 一𓧈",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left𥷒Right ǅ𥷒 ß𥷒 一𥷒",
+    "terms": [
+      "aleft aright uc786 ass",
+      "ue4b880f0a5b792"
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\" AND \"ue4b880f0a5b792\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\" OR \"ue4b880f0a5b792\""
+    ]
+  },
+  {
+    "text": "left񎷮Right ǅ񎷮 ß񎷮 一񎷮",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left򴳽Right ǅ򴳽 ß򴳽 一򴳽",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left렫Right ǅ렫 ß렫 一렫",
+    "terms": [
+      "u6c656674eba0ab7269676874 uc786eba0ab u7373eba0ab ueba0ab",
+      ""
+    ],
+    "stages": [
+      "\"u6c656674eba0ab7269676874\" AND \"u7373eba0ab\" AND \"uc786eba0ab\" AND \"ueba0ab\"",
+      "\"u6c656674eba0ab7269676874\" OR \"u7373eba0ab\" OR \"uc786eba0ab\" OR \"ueba0ab\""
+    ]
+  },
+  {
+    "text": "left樂Right ǅ樂 ß樂 一樂",
+    "terms": [
+      "aleft aright uc786 ass",
+      "ue4b880e6a882"
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\" AND \"ue4b880e6a882\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\" OR \"ue4b880e6a882\""
+    ]
+  },
+  {
+    "text": "left𦂠Right ǅ𦂠 ß𦂠 一𦂠",
+    "terms": [
+      "aleft aright uc786 ass",
+      "ue4b880f0a682a0"
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\" AND \"ue4b880f0a682a0\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\" OR \"ue4b880f0a682a0\""
+    ]
+  },
+  {
+    "text": "left񠋕Right ǅ񠋕 ß񠋕 一񠋕",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left򡭪Right ǅ򡭪 ß򡭪 一򡭪",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left𬦀Right ǅ𬦀 ß𬦀 一𬦀",
+    "terms": [
+      "aleft aright uc786 ass",
+      "ue4b880f0aca680"
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\" AND \"ue4b880f0aca680\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\" OR \"ue4b880f0aca680\""
+    ]
+  },
+  {
+    "text": "left񟱐Right ǅ񟱐 ß񟱐 一񟱐",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left񟋚Right ǅ񟋚 ß񟋚 一񟋚",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left󲁿Right ǅ󲁿 ß󲁿 一󲁿",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left򼫇Right ǅ򼫇 ß򼫇 一򼫇",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left𒻚Right ǅ𒻚 ß𒻚 一𒻚",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left󾗵Right ǅ󾗵 ß󾗵 一󾗵",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left򘳶Right ǅ򘳶 ß򘳶 一򘳶",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left𦠲Right ǅ𦠲 ß𦠲 一𦠲",
+    "terms": [
+      "aleft aright uc786 ass",
+      "ue4b880f0a6a0b2"
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\" AND \"ue4b880f0a6a0b2\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\" OR \"ue4b880f0a6a0b2\""
+    ]
+  },
+  {
+    "text": "left󝻍Right ǅ󝻍 ß󝻍 一󝻍",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left񌀶Right ǅ񌀶 ß񌀶 一񌀶",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left𙙜Right ǅ𙙜 ß𙙜 一𙙜",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left򾡿Right ǅ򾡿 ß򾡿 一򾡿",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left񻬔Right ǅ񻬔 ß񻬔 一񻬔",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left󱡛Right ǅ󱡛 ß󱡛 一󱡛",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left𺧌Right ǅ𺧌 ß𺧌 一𺧌",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left􍋷Right ǅ􍋷 ß􍋷 一􍋷",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left𫼶Right ǅ𫼶 ß𫼶 一𫼶",
+    "terms": [
+      "aleft aright uc786 ass",
+      "ue4b880f0abbcb6"
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\" AND \"ue4b880f0abbcb6\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\" OR \"ue4b880f0abbcb6\""
+    ]
+  },
+  {
+    "text": "left򹶧Right ǅ򹶧 ß򹶧 一򹶧",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left􅿒Right ǅ􅿒 ß􅿒 一􅿒",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left񍚽Right ǅ񍚽 ß񍚽 一񍚽",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left񉍥Right ǅ񉍥 ß񉍥 一񉍥",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left򟌵Right ǅ򟌵 ß򟌵 一򟌵",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left񜣥Right ǅ񜣥 ß񜣥 一񜣥",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left򋮬Right ǅ򋮬 ß򋮬 一򋮬",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left񈷕Right ǅ񈷕 ß񈷕 一񈷕",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left󙉨Right ǅ󙉨 ß󙉨 一󙉨",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left嫟Right ǅ嫟 ß嫟 一嫟",
+    "terms": [
+      "aleft aright uc786 ass",
+      "ue4b880e5ab9f"
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\" AND \"ue4b880e5ab9f\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\" OR \"ue4b880e5ab9f\""
+    ]
+  },
+  {
+    "text": "left􊴚Right ǅ􊴚 ß􊴚 一􊴚",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left󂟜Right ǅ󂟜 ß󂟜 一󂟜",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left򾌔Right ǅ򾌔 ß򾌔 一򾌔",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left󮔋Right ǅ󮔋 ß󮔋 一󮔋",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left򸗤Right ǅ򸗤 ß򸗤 一򸗤",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left󰽣Right ǅ󰽣 ß󰽣 一󰽣",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left󒏤Right ǅ󒏤 ß󒏤 一󒏤",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left񠵠Right ǅ񠵠 ß񠵠 一񠵠",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left򧴌Right ǅ򧴌 ß򧴌 一򧴌",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left󦪲Right ǅ󦪲 ß󦪲 一󦪲",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left򐻹Right ǅ򐻹 ß򐻹 一򐻹",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left򽕐Right ǅ򽕐 ß򽕐 一򽕐",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left񴝤Right ǅ񴝤 ß񴝤 一񴝤",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  },
+  {
+    "text": "left򜕈Right ǅ򜕈 ß򜕈 一򜕈",
+    "terms": [
+      "aleft aright uc786 ass",
+      ""
+    ],
+    "stages": [
+      "\"aleft\" AND \"aright\" AND \"ass\" AND \"uc786\"",
+      "\"aleft\" OR \"aright\" OR \"ass\" OR \"uc786\""
+    ]
+  }
+]
