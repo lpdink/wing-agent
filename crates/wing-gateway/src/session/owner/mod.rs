@@ -245,16 +245,6 @@ impl Sessions {
         (counts, asks)
     }
 
-    /// Counts active subscriptions at their actual session and list queues for the runtime scrape.
-    pub fn event_subscribers(&self) -> u64 {
-        let live: Vec<_> = self.core.live.lock().unwrap().values().cloned().collect();
-        let sessions: usize = live
-            .iter()
-            .map(|live| live.bus.subscribers.subscriber_count())
-            .sum();
-        (sessions + self.core.list.subscriber_count()) as u64
-    }
-
     pub(crate) async fn drain_archives(&self) {
         {
             let _admission = self.core.admission.lock().unwrap();

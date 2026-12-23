@@ -5,7 +5,7 @@ use crate::{
     boundary::{
         agent::AgentDependencies,
         config::{AgentOverrides, Paths},
-        model::{ContentBlock, ToolCall},
+        model::{ContentBlock, ModelContent, ToolCall},
         provider::{
             ModelCall, ModelFrame, ModelProgress, ModelProvider, ModelRequest, ToolDelta, Usage,
         },
@@ -23,6 +23,12 @@ struct Provider(Mutex<VecDeque<Script>>);
 enum Script {
     Fail,
     Text(&'static str),
+    WaitText {
+        text: &'static str,
+        started: Arc<Notify>,
+        resume: Arc<Notify>,
+    },
+    CheckText(&'static str, Vec<String>),
     Ask,
     Hold,
 }
@@ -40,24 +46,54 @@ impl ModelProgress for Progress {
 
 #[async_trait]
 impl ModelProvider for Provider {
-    async fn generate(&self, _: ModelRequest, cancel: CancellationToken) -> Result<ModelCall> {
+    async fn generate(
+        &self,
+        request: ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<ModelCall> {
         let script = self
             .0
             .lock()
             .unwrap()
             .pop_front()
             .expect("unexpected model call");
+        if let Script::WaitText {
+            started, resume, ..
+        } = &script
+        {
+            started.notify_one();
+            tokio::select! {
+                () = resume.notified() => {}
+                () = cancel.cancelled() => return Err(error(ErrorKind::Cancelled, "model stream cancelled")),
+            }
+        }
         let (text, blocks, stop, hold) = match script {
             Script::Fail => {
                 return Err(error(ErrorKind::Unavailable, "controlled Provider failure"));
             }
-            Script::Text(text) => (text, vec![ContentBlock::Text(text.into())], "stop", false),
+            Script::Text(text) | Script::WaitText { text, .. } => {
+                (text, vec![ContentBlock::Text(text.into())], "stop", false)
+            }
             Script::Hold => (
                 "partial",
                 vec![ContentBlock::Text("partial".into())],
                 "stop",
                 true,
             ),
+            Script::CheckText(text, expected) => {
+                let actual: Vec<_> = request
+                    .snapshot
+                    .messages
+                    .iter()
+                    .chain(request.tail.iter())
+                    .filter_map(|message| match &message.content {
+                        ModelContent::User { text, .. } => Some(text),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(actual, expected.iter().collect::<Vec<_>>());
+                (text, vec![ContentBlock::Text(text.into())], "stop", false)
+            }
             Script::Ask => (
                 "tool prelude",
                 vec![
@@ -860,9 +896,34 @@ async fn native_request_ids_share_http_and_ws_admission_during_fsync(
     let id = "request-ledger";
     owner.create(create(id), cancel).await.unwrap();
     owner.create(create("peer-ledger"), cancel).await.unwrap();
+    let mut seed_events = owner
+        .subscribe(
+            SessionSubscription {
+                session_id: id.into(),
+                client_id: "native-seed".into(),
+                replay: false,
+                kinds: None,
+            },
+            cancel.child_token(),
+        )
+        .await
+        .unwrap();
+    provider.0.lock().unwrap().push_back(Script::Text("seeded"));
+    owner.post(input(id, "seed", "seed"), cancel).await.unwrap();
+    take(&mut seed_events, "done").await;
+    drop(seed_events);
+    let first = "p".repeat(64);
+    let complete_first = Arc::new(Notify::new());
     provider.0.lock().unwrap().extend([
-        Script::Text("first"),
-        Script::Text("second"),
+        Script::WaitText {
+            text: "first",
+            started: Arc::new(Notify::new()),
+            resume: complete_first.clone(),
+        },
+        Script::CheckText(
+            "second",
+            vec!["seed".into(), first.clone(), "queued".into()],
+        ),
         Script::Text("other session"),
     ]);
     let gateway = Gateway::start(owner).await;
@@ -873,7 +934,13 @@ async fn native_request_ids_share_http_and_ws_admission_during_fsync(
             "observer",
             id,
             false,
-            json!(["delivered", "user_message_queued", "turn_result", "done"]),
+            json!([
+                "delivered",
+                "user_message_queued",
+                "turn_result",
+                "done",
+                "error"
+            ]),
         )
         .await;
     frame(&mut observer, "session_init").await;
@@ -881,7 +948,6 @@ async fn native_request_ids_share_http_and_ws_admission_during_fsync(
     let mut peer = gateway.connect("sender", ADMIN).await.unwrap();
     frame(&mut peer, "connected").await;
     let send = |request: &str| json!({"session_id":id,"request_id":request,"content":request});
-    let first = "p".repeat(64);
     for id in [
         "",
         "non/ascii",
@@ -906,8 +972,7 @@ async fn native_request_ids_share_http_and_ws_admission_during_fsync(
         );
     }
     let history = sessions.join(id).join("history.jsonl");
-    std::fs::File::create_new(&history).unwrap();
-    std::fs::hard_link(&history, "append-target").unwrap();
+    std::fs::hard_link(&history, "append-hold-target").unwrap();
     std::fs::write("append-sync-hold", []).unwrap();
     assert!(
         gateway
@@ -916,17 +981,42 @@ async fn native_request_ids_share_http_and_ws_admission_during_fsync(
             .0
             .is_success()
     );
-    bounded(async {
+    tokio::time::timeout(Duration::from_secs(3), async {
         while !Path::new("append-sync-entered").is_file() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
-    .await;
+    .await
+    .expect("tracked history append did not reach fsync");
     assert_eq!(frame(&mut observer, "delivered").await["request_id"], first);
     assert_eq!(
         frame(&mut observer, "user_message_queued").await["origin_request_id"],
         first
     );
+    let assert_duplicate_http = |request: &str| {
+        let call = gateway.post("send", send(request), "sender");
+        async move {
+            let (status, body) = call.await;
+            assert_eq!(status.as_u16(), 400);
+            assert_eq!(body["detail"], "request_id already used in this session");
+        }
+    };
+    let assert_duplicate_ws = async |peer: &mut super::composed::wire::Peer, request: &str| {
+        peer.send(Message::text(send(request).to_string()))
+            .await
+            .unwrap();
+        let rejected = frame(peer, "error").await;
+        assert_eq!(rejected["request_id"], request);
+        assert_eq!(
+            rejected["message"],
+            "request_id already used in this session"
+        );
+    };
+    assert_duplicate_http(&first).await;
+    assert_duplicate_ws(&mut peer, &first).await;
+    let live = owner.core.live(id).unwrap();
+    assert_eq!(live.state.lock().unwrap().preparing, [first.as_str()]);
+    std::fs::remove_file("append-sync-hold").unwrap();
     peer.send(Message::text(send("queued").to_string()))
         .await
         .unwrap();
@@ -938,27 +1028,9 @@ async fn native_request_ids_share_http_and_ws_admission_during_fsync(
         frame(&mut observer, "user_message_queued").await["origin_request_id"],
         "queued"
     );
-    let assert_duplicate_http = |request: &str| {
-        let call = gateway.post("send", send(request), "sender");
-        async move {
-            let (status, body) = call.await;
-            assert_eq!(status.as_u16(), 400);
-            assert_eq!(body["detail"], "request_id already used in this session");
-        }
-    };
-    for request in [&first[..], "queued"] {
-        assert_duplicate_http(request).await;
-        peer.send(Message::text(send(request).to_string()))
-            .await
-            .unwrap();
-        let rejected = frame(&mut peer, "error").await;
-        assert_eq!(rejected["request_id"], request);
-        assert_eq!(
-            rejected["message"],
-            "request_id already used in this session"
-        );
-    }
-    std::fs::remove_file("append-sync-hold").unwrap();
+    assert_duplicate_http("queued").await;
+    assert_duplicate_ws(&mut peer, "queued").await;
+    complete_first.notify_one();
     assert_eq!(frame(&mut observer, "turn_result").await["result"], "first");
     assert_eq!(frame(&mut observer, "done").await["request_id"], first);
     assert_eq!(
@@ -976,7 +1048,7 @@ async fn native_request_ids_share_http_and_ws_admission_during_fsync(
             .filter(|row| row["role"] == "user")
             .map(|row| row["content"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        [first.as_str(), "queued"]
+        ["seed", first.as_str(), "queued"]
     );
     assert!(
         gateway
@@ -991,10 +1063,7 @@ async fn native_request_ids_share_http_and_ws_admission_during_fsync(
     );
     for request in [first.as_str(), "queued"] {
         assert_duplicate_http(request).await;
-        peer.send(Message::text(send(request).to_string()))
-            .await
-            .unwrap();
-        assert_eq!(frame(&mut peer, "error").await["request_id"], request);
+        assert_duplicate_ws(&mut peer, request).await;
     }
     gateway
         .bind(
@@ -1022,7 +1091,7 @@ async fn native_request_ids_share_http_and_ws_admission_during_fsync(
     drop(peer);
     drop(observer);
     gateway.end().await;
-    std::fs::remove_file("append-target").unwrap();
+    std::fs::remove_file("append-hold-target").unwrap();
     std::fs::remove_file("append-sync-entered").unwrap();
 }
 
@@ -1039,6 +1108,7 @@ struct DreamObserver {
     snapshot: Mutex<Option<crate::session::DreamSnapshotSource>>,
     drain: Arc<Mutex<Option<Arc<Notify>>>>,
     draining: Arc<Notify>,
+    release_block: Arc<Mutex<Option<InterruptBlock>>>,
 }
 
 impl crate::session::DreamBridge for DreamObserver {
@@ -1056,6 +1126,8 @@ impl crate::session::DreamBridge for DreamObserver {
             interrupt_block: self.interrupt_block.clone(),
             drain: self.drain.clone(),
             draining: self.draining.clone(),
+            release_block: self.release_block.clone(),
+            closed: AtomicBool::new(false),
         }))
     }
 }
@@ -1066,6 +1138,8 @@ struct DreamWatch {
     interrupt_block: Arc<Mutex<Option<InterruptBlock>>>,
     drain: Arc<Mutex<Option<Arc<Notify>>>>,
     draining: Arc<Notify>,
+    release_block: Arc<Mutex<Option<InterruptBlock>>>,
+    closed: AtomicBool,
 }
 
 struct ObservedDreamTransition<'a> {
@@ -1092,7 +1166,8 @@ impl crate::session::DreamGuard for ObservedDreamTransition<'_> {
     }
 
     fn fence(mut self: Box<Self>) {
-        self.owner.calls.lock().unwrap().push("rewind-fenced");
+        self.owner.closed.store(true, Ordering::Release);
+        self.owner.calls.lock().unwrap().push("fenced");
         self.finished = true;
     }
 }
@@ -1152,6 +1227,13 @@ impl crate::session::SessionDream for DreamWatch {
         unreachable!()
     }
     fn try_release(&self) -> Result<Box<dyn crate::session::DreamGuard + '_>> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(error(ErrorKind::Conflict, "Dream attachment is closed"));
+        }
+        if let Some((entered, resume)) = self.release_block.lock().unwrap().take() {
+            entered.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
         self.calls.lock().unwrap().push("release-reserve");
         Ok(Box::new(ObservedDreamTransition {
             owner: self,
@@ -1175,6 +1257,7 @@ impl crate::session::SessionDream for DreamWatch {
         false
     }
     async fn close(&self) {
+        self.closed.store(true, Ordering::Release);
         self.calls.lock().unwrap().push("closed");
     }
 }
@@ -1528,18 +1611,11 @@ async fn integrated_owner_case() {
         ops.clone(),
     )
     .unwrap();
-    #[cfg(target_os = "linux")]
-    native_request_ids_share_http_and_ws_admission_during_fsync(
-        &owner,
-        &provider,
-        &boot.paths.sessions,
-        &token,
-    )
-    .await;
+    let dream = Arc::new(DreamObserver::default());
+    owner.install_dream(dream.clone()).unwrap();
     let id = "tracked-owner";
     owner.create(create(id), &token).await.unwrap();
     assert_eq!(owner.live_counts(), ([1, 0, 0], 0));
-    assert_eq!(owner.event_subscribers(), 0);
     let mut watch = owner
         .subscribe(
             SessionSubscription {
@@ -1552,7 +1628,6 @@ async fn integrated_owner_case() {
         )
         .await
         .unwrap();
-    assert_eq!(owner.event_subscribers(), 1);
     provider
         .0
         .lock()
@@ -1577,6 +1652,18 @@ async fn integrated_owner_case() {
         "settled"
     );
     take(&mut watch, "done").await;
+    let counters = scrape_owner_metrics(ops.clone()).await;
+    assert!(
+        counters
+            .lines()
+            .any(|line| line == r#"wing_asks_settled_total{state="answered"} 1"#)
+    );
+    assert!(
+        counters
+            .lines()
+            .any(|line| line == r#"wing_event_bus_events_total{type="ask_settled"} 1"#)
+    );
+
     assert_eq!(
         owner
             .post(input(id, "turn", "duplicate"), &token)
@@ -1738,6 +1825,8 @@ async fn integrated_owner_case() {
     );
     #[cfg(target_os = "linux")]
     integrated_append_faults(&owner, &provider, &boot.paths.sessions, id, &token).await;
+    #[cfg(target_os = "linux")]
+    integrated_uncertain_rewind_retires_dream(&owner, &dream, id, &token).await;
     ops.audit.flush(&token).await.unwrap();
     storage.db.execute(Box::new(|db| {
         let count: i64=db.query_row("SELECT count(*) FROM audit_user_message WHERE session_id='tracked-owner' AND origin_session_id='peer-origin' AND sender_kind='agent' AND tool_call_id IS NULL",[],|row|row.get(0)).unwrap();
@@ -1746,6 +1835,16 @@ async fn integrated_owner_case() {
         assert_eq!(count,1);
         Ok(())
     }),&token).await.unwrap();
+    #[cfg(target_os = "linux")]
+    native_request_ids_share_http_and_ws_admission_during_fsync(
+        &owner,
+        &provider,
+        &boot.paths.sessions,
+        &token,
+    )
+    .await;
+    #[cfg(target_os = "linux")]
+    native_release_waits_for_terminal_append(&owner, &provider, &boot.paths.sessions, &token).await;
     owner.shutdown().await.unwrap();
     ops.audit.shutdown().await.unwrap();
     audit.await.unwrap().unwrap();
@@ -1914,6 +2013,45 @@ async fn dream_transitions_follow_committed_session_lifecycle() {
         .join(id)
         .join("metadata.json");
     let saved = metadata.with_extension("saved");
+    let before_update = hook.snapshot.lock().unwrap().as_ref().unwrap().clone();
+    let calls_before_update = hook.calls.lock().unwrap().len();
+    let settings = || crate::session::api::SessionUpdate {
+        thinking: Some(true),
+        ..Default::default()
+    };
+    std::fs::rename(&metadata, &saved).unwrap();
+    std::fs::create_dir(&metadata).unwrap();
+    owner
+        .update(context(id, "failed-configure"), settings(), &f.cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(hook.calls.lock().unwrap().len(), calls_before_update);
+    assert_eq!(before_update().err().unwrap().kind, ErrorKind::Unavailable);
+    std::fs::remove_dir(&metadata).unwrap();
+    std::fs::rename(&saved, &metadata).unwrap();
+
+    owner
+        .update(context(id, "configure"), settings(), &f.cancel)
+        .await
+        .unwrap();
+    assert_eq!(hook.calls.lock().unwrap().last(), Some(&"admitted"));
+    owner
+        .update(
+            context(id, "replace"),
+            crate::session::api::SessionUpdate {
+                agent: Some("default".into()),
+                ..Default::default()
+            },
+            &f.cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        before_update().err().unwrap().kind,
+        ErrorKind::HistoryChanged
+    );
+    assert!(hook.calls.lock().unwrap().ends_with(&["closed", "attach"]));
+
     std::fs::rename(&metadata, &saved).unwrap();
     std::fs::create_dir(&metadata).unwrap();
     owner.release(id, &f.cancel).await.unwrap_err();
@@ -1946,4 +2084,195 @@ async fn dream_transitions_follow_committed_session_lifecycle() {
     }
     owner.shutdown().await.unwrap();
     f.close().await;
+}
+
+async fn scrape_owner_metrics(ops: Arc<crate::services::ops::Ops>) -> String {
+    use crate::services::ops::{MetricsSource, RuntimeMetrics, routes};
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    struct Runtime;
+    impl MetricsSource for Runtime {
+        fn snapshot(&self) -> RuntimeMetrics {
+            RuntimeMetrics::default()
+        }
+        fn in_setup_mode(&self) -> bool {
+            false
+        }
+        fn database_ready(&self) -> Option<bool> {
+            None
+        }
+    }
+
+    let response = routes(ops, Arc::new(Runtime))
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    String::from_utf8(body.to_vec()).unwrap()
+}
+
+#[cfg(target_os = "linux")]
+async fn integrated_uncertain_rewind_retires_dream(
+    owner: &Arc<Sessions>,
+    hook: &DreamObserver,
+    id: &str,
+    cancel: &CancellationToken,
+) {
+    let live = owner.core.live(id).unwrap();
+    let before = owner.get(id, cancel).await.unwrap();
+    let target = before["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["role"] == "user")
+        .unwrap()["uuid"]
+        .as_str()
+        .unwrap();
+    assert!(live.dream_session().is_some());
+    let first = hook.calls.lock().unwrap().len();
+    std::fs::write("append-sync-error", []).unwrap();
+    std::fs::write("append-truncate-error", []).unwrap();
+    std::fs::remove_file("append-truncate-hit").unwrap();
+    let failed = owner
+        .rewind(context(id, "unknown-rewind"), target, cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(failed.kind, ErrorKind::WriteUncertain);
+    assert!(Path::new("append-sync-hit").is_file());
+    assert!(Path::new("append-truncate-hit").is_file());
+    assert!(live.state.lock().unwrap().fenced);
+    assert!(live.dream_session().is_none());
+    assert_eq!(
+        &hook.calls.lock().unwrap()[first..],
+        ["rewind-reserve", "rewind-drain", "fenced", "closed"]
+    );
+    assert_eq!(
+        owner.get(id, cancel).await.unwrap()["messages"],
+        before["messages"]
+    );
+    assert!(owner.release(id, cancel).await.unwrap().0);
+    assert!(owner.core.live(id).is_none());
+    std::fs::remove_file("append-truncate-error").unwrap();
+    owner.resume(id, None, cancel).await.unwrap();
+    let recovered = owner.core.live(id).unwrap();
+    assert!(!Arc::ptr_eq(&recovered, &live));
+    assert!(recovered.dream_session().is_some());
+    assert_eq!(
+        owner.get(id, cancel).await.unwrap()["messages"],
+        before["messages"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dream_release_rechecks_a_concurrent_interrupt_before_closing() {
+    let f = Real::open().await;
+    let owner = f.owner(f.agents.clone());
+    let hook = Arc::new(DreamObserver::default());
+    owner.install_dream(hook.clone()).unwrap();
+    let id = "dream-release-race";
+    owner.create(create(id), &f.cancel).await.unwrap();
+    let live = owner.core.live(id).unwrap();
+    let (entered, ready) = tokio::sync::oneshot::channel();
+    let (resume, resume_call) = std::sync::mpsc::channel();
+    *hook.release_block.lock().unwrap() = Some((entered, resume_call));
+    let release = tokio::spawn({
+        let owner = owner.clone();
+        let cancel = f.cancel.clone();
+        async move { owner.release(id, &cancel).await }
+    });
+    bounded(ready).await.unwrap();
+    let interrupt = tokio::spawn({
+        let owner = owner.clone();
+        let cancel = f.cancel.clone();
+        async move { owner.interrupt(id, &cancel).await }
+    });
+    bounded(async {
+        while live.state.lock().unwrap().idle_interrupts == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    resume.send(()).unwrap();
+    assert_eq!(
+        bounded(release).await.unwrap().unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+    bounded(interrupt).await.unwrap().unwrap();
+    assert!(!live.state.lock().unwrap().closing);
+    assert!(hook.calls.lock().unwrap().contains(&"release-rollback"));
+    assert!(owner.release(id, &f.cancel).await.unwrap().0);
+    owner.shutdown().await.unwrap();
+    f.close().await;
+}
+
+#[cfg(target_os = "linux")]
+async fn native_release_waits_for_terminal_append(
+    owner: &Arc<Sessions>,
+    provider: &Provider,
+    sessions: &Path,
+    cancel: &CancellationToken,
+) {
+    let id = "wake-cold-target";
+    owner.create(create(id), cancel).await.unwrap();
+    let started = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    provider.0.lock().unwrap().push_back(Script::WaitText {
+        text: "terminal",
+        started: started.clone(),
+        resume: resume.clone(),
+    });
+    owner
+        .post(input(id, "final", "cold target"), cancel)
+        .await
+        .unwrap();
+    bounded(started.notified()).await;
+    assert_eq!(
+        owner.release(id, cancel).await.unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+
+    let history = sessions.join(id).join("history.jsonl");
+    std::fs::hard_link(&history, "append-hold-target").unwrap();
+    std::fs::write("append-sync-hold", []).unwrap();
+    resume.notify_one();
+    bounded(async {
+        while !Path::new("append-sync-entered").is_file() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        std::fs::read_to_string(history)
+            .unwrap()
+            .contains("terminal")
+    );
+    assert!(
+        owner
+            .core
+            .live(id)
+            .unwrap()
+            .state
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .finishing
+    );
+    let mut release = Box::pin(owner.release(id, cancel));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut release)
+            .await
+            .is_err()
+    );
+    std::fs::remove_file("append-sync-hold").unwrap();
+    assert!(bounded(release).await.unwrap().0);
+    assert!(owner.core.live(id).is_none());
+    std::fs::remove_file("append-hold-target").unwrap();
+    std::fs::remove_file("append-sync-entered").unwrap();
 }

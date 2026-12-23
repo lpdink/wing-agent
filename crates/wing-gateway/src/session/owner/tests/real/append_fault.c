@@ -5,14 +5,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static int target(int fd) {
+static int target(int fd, const char *path) {
     struct stat expected, actual;
-    return stat("append-target", &expected) == 0 && fstat(fd, &actual) == 0 &&
+    return stat(path, &expected) == 0 && fstat(fd, &actual) == 0 &&
            expected.st_dev == actual.st_dev && expected.st_ino == actual.st_ino;
 }
 
 static int fail(int fd, const char *flag, const char *marker, int once) {
-    if (!target(fd) || (once ? unlink(flag) : access(flag, F_OK)) != 0) return 0;
+    if (!target(fd, "append-target") || (once ? unlink(flag) : access(flag, F_OK)) != 0) return 0;
     int mark = open(marker, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
     if (mark >= 0) close(mark);
     errno = EIO;
@@ -20,7 +20,7 @@ static int fail(int fd, const char *flag, const char *marker, int once) {
 }
 
 static void hold_sync(int fd) {
-    if (!target(fd) || access("append-sync-hold", F_OK) != 0) return;
+    if (!target(fd, "append-hold-target") || access("append-sync-hold", F_OK) != 0) return;
     int mark = open("append-sync-entered", O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
     if (mark < 0) return;
     close(mark);

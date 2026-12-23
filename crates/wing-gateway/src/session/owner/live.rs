@@ -740,27 +740,7 @@ impl EventSink for Bus {
                     text.push_str(delta);
                 }
             }
-            "assistant_turn" => {
-                let terminal_text = matches!(
-                    str_field(&event.fields, "stop_reason"),
-                    Some("stop" | "end_turn" | "stop_sequence")
-                ) && event
-                    .fields
-                    .get("content_blocks")
-                    .and_then(Value::as_array)
-                    .is_some_and(|blocks| {
-                        !blocks.iter().any(|block| {
-                            block.get("type").and_then(Value::as_str) == Some("tool_use")
-                        })
-                    });
-                if terminal_text
-                    && let Some(active) = &mut state.active
-                    && active.request == event.request_id
-                {
-                    active.finishing = true;
-                }
-                state.clear_stream();
-            }
+            "assistant_turn" => state.clear_stream(),
             "tool_call_stream" | "tool_call" => state.observe_tool(&event),
             "tool_execution_timing" if state.reserve_snapshot(document_size(&event.fields)) => {
                 if let (Some(id), Some(timing)) = (

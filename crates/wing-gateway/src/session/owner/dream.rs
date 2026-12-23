@@ -44,6 +44,7 @@ pub trait SessionDream: Send + Sync {
     fn start_turn(&self);
     fn main_call_committed(&self);
     fn enter_idle(&self);
+    /// Invalidates queued Dream work at compaction admission without calling the event sink.
     fn pause_idle_for_compaction(&self);
     fn resume_idle_after_compaction(&self);
     fn interrupting(&self) -> Box<dyn Send + '_>;

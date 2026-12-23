@@ -600,6 +600,13 @@ impl ObservedLog {
                 "session chain changed during compaction; retry",
             ));
         }
+        // The reader can see a terminal assistant row before its append returns to the worker.
+        if let [reply] = mirror.as_slice()
+            && is_terminal_reply(reply)
+            && let Some(active) = &mut state.lock().unwrap().active
+        {
+            active.finishing = true;
+        }
         let (outcome, storage_fenced) = if let Some(tracked) = &self.tracked {
             match tracked.verify_physical(cancel).await {
                 Ok(()) => {
@@ -676,6 +683,22 @@ impl ObservedLog {
         }
         Ok(())
     }
+}
+
+fn is_terminal_reply(record: &Document) -> bool {
+    str_field(record, "role") == Some("assistant")
+        && matches!(
+            str_field(record, "stop_reason"),
+            Some("stop" | "end_turn" | "stop_sequence")
+        )
+        && record
+            .get("content_blocks")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| {
+                !blocks
+                    .iter()
+                    .any(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
+            })
 }
 
 fn is_input(record: &Document) -> bool {

@@ -30,7 +30,7 @@ use super::{
     Core, ForkOpening, Gate, Live, PendingMove, Resolved, Sessions, error,
     history::{self, ObservedLog},
     invalid,
-    live::{ControlOperation, changed, event},
+    live::{ControlOperation, State, changed, event},
     metadata::{self, new_id, now, object, put, str_field},
     missing,
     projection::{self, Snapshot},
@@ -904,7 +904,8 @@ impl Core {
                     return Err(error(ErrorKind::Conflict, "session agent is in use"));
                 }
             }
-            let retired = if update.agent.is_some() {
+            let replacing = update.agent.is_some();
+            let (retired, configured_control) = if replacing {
                 let replacement = self
                     .open_replacement(live, settings.clone(), live.log.clone(), cancel)
                     .await?;
@@ -913,16 +914,21 @@ impl Core {
                     return Err(err);
                 }
                 live.close_dream().await;
-                install_agent(live, &mut owner, replacement)
+                (install_agent(live, &mut owner, replacement), None)
             } else {
                 let agent = owner.as_mut().ok_or_else(missing)?;
                 configure_installed(live, agent.as_mut(), &settings, previous, &meta, cancel)
                     .await?;
-                live.control.lock().unwrap().port = agent.control();
-                None
+                (None, Some(agent.control()))
             };
             {
                 let mut state = live.state.lock().unwrap();
+                if let Some(control) = configured_control {
+                    if let Some(dream) = live.dream_session_at(state.dream_generation) {
+                        dream.leave_idle();
+                    }
+                    live.control.lock().unwrap().port = control;
+                }
                 state.meta = Arc::new(meta);
                 state.settings = settings;
                 state.apply_permission = false;
@@ -930,9 +936,9 @@ impl Core {
             }
             if let Some(retired) = retired {
                 close_replaced(live, retired).await;
+            }
+            if replacing {
                 live.attach_dream(self.dream.get());
-            } else if let Some(dream) = live.dream_session() {
-                dream.leave_idle();
             }
             live.notify_list();
         } else {
@@ -1035,52 +1041,26 @@ impl Core {
             ));
         }
         live.gate.check_generation(live.stored.generation())?;
-        {
-            let state = live.state.lock().unwrap();
-            if state.metadata_fenced {
-                return Err(error(
-                    ErrorKind::WriteUncertain,
-                    "session metadata requires recovery",
-                ));
-            }
-            if state.compact.is_some() || state.compact_tool_update {
-                return Err(error(
-                    ErrorKind::Conflict,
-                    "session cannot be released: compacting",
-                ));
-            }
-            if !state.asides.is_empty() {
-                return Err(error(
-                    ErrorKind::Conflict,
-                    "session cannot be released while an aside is running",
-                ));
-            }
-            if live.bus.subscribers.has_subscribers() {
-                return Err(error(
-                    ErrorKind::Conflict,
-                    "session cannot be released while subscribed",
-                ));
-            }
-            if live.stored.backend != "file"
-                || state.active.is_some()
-                || !state.queue.is_empty()
-                || state.idle_interrupts != 0
-            {
-                return Err(error(
-                    ErrorKind::Conflict,
-                    "session cannot be released while pinned",
-                ));
-            }
-        }
+        check_evictable(&live, &live.state.lock().unwrap())?;
         let dream = live.dream_session();
         let guard = dream
             .as_ref()
             .map(|dream| dream.try_release())
             .transpose()?;
-        live.state.lock().unwrap().closing = true;
-        let fenced = live.state.lock().unwrap().fenced;
+        let fenced = {
+            let mut state = live.state.lock().unwrap();
+            check_evictable(&live, &state)?;
+            state.closing = true;
+            state.fenced
+        };
         if !fenced && let Err(err) = flush(&live).await {
             live.state.lock().unwrap().closing = false;
+            if err.kind == ErrorKind::WriteUncertain {
+                if let Some(guard) = guard {
+                    guard.fence();
+                }
+                live.close_dream().await;
+            }
             live.ready.notify_one();
             return Err(err);
         }
@@ -1622,10 +1602,11 @@ impl Core {
                     cleanup
                 }
                 Err(err) => {
-                    if let Some(guard) = guard
-                        && err.kind == ErrorKind::WriteUncertain
-                    {
-                        guard.fence();
+                    if err.kind == ErrorKind::WriteUncertain {
+                        if let Some(guard) = guard {
+                            guard.fence();
+                        }
+                        live.close_dream().await;
                     }
                     if let Err(close) = replacement.agent.close().await {
                         tracing::error!(session_id=live.id(), %close, "uncommitted rewind agent did not close cleanly");
@@ -1708,12 +1689,12 @@ impl Core {
         let mut agent = live
             .agent
             .try_lock()
-            .map_err(|_| error(ErrorKind::Conflict, "session agent is in use"))?;
+            .map_err(|_| error(ErrorKind::Conflict, "session must be idle to compact"))?;
         let agent = agent.as_mut().ok_or_else(missing)?;
         let operation = ControlOperation::new(&live.stop);
         let token = operation.cancel.clone();
         check_cancel(cancel)?;
-        {
+        let dream = {
             let mut state = live.state.lock().unwrap();
             state.require_open()?;
             if state.compact.is_some()
@@ -1723,15 +1704,19 @@ impl Core {
                 || !state.queue.is_empty()
                 || state.idle_interrupts != 0
             {
-                return Err(error(ErrorKind::Conflict, "session is busy"));
+                return Err(error(
+                    ErrorKind::Conflict,
+                    "session must be idle to compact",
+                ));
+            }
+            let dream = live.dream_session_at(state.dream_generation);
+            if let Some(dream) = &dream {
+                dream.pause_idle_for_compaction();
             }
             state.compact = Some(operation.clone());
             state.compact_invalidated = false;
-        }
-        let dream = live.dream_session();
-        if let Some(dream) = &dream {
-            dream.pause_idle_for_compaction();
-        }
+            dream
+        };
         drop(gate);
         context.session_id = live.id().into();
         let outcome = forward_cancel(
@@ -2143,6 +2128,44 @@ pub(super) async fn configure_installed(
     Ok(())
 }
 
+fn check_evictable(live: &Live, state: &State) -> Result<()> {
+    if state.metadata_fenced {
+        return Err(error(
+            ErrorKind::WriteUncertain,
+            "session metadata requires recovery",
+        ));
+    }
+    if state.compact.is_some() || state.compact_tool_update {
+        return Err(error(
+            ErrorKind::Conflict,
+            "session cannot be released: compacting",
+        ));
+    }
+    if !state.asides.is_empty() {
+        return Err(error(
+            ErrorKind::Conflict,
+            "session cannot be released while an aside is running",
+        ));
+    }
+    if live.bus.subscribers.has_subscribers() {
+        return Err(error(
+            ErrorKind::Conflict,
+            "session cannot be released while subscribed",
+        ));
+    }
+    if live.stored.backend != "file"
+        || state.active.is_some()
+        || !state.queue.is_empty()
+        || state.idle_interrupts != 0
+    {
+        return Err(error(
+            ErrorKind::Conflict,
+            "session cannot be released while pinned",
+        ));
+    }
+    Ok(())
+}
+
 async fn commit_settings(live: &Live, meta: &Document, cancel: &CancellationToken) -> Result<()> {
     check_cancel(cancel)?;
     live.write_metadata(meta).await
@@ -2540,7 +2563,7 @@ impl SessionMaintenance for Sessions {
                     Ok(_) => {}
                     Err(err) if err.kind == ErrorKind::Cancelled => return Err(err),
                     Err(err) if matches!(err.kind, ErrorKind::Conflict | ErrorKind::NotFound) => {
-                        tracing::warn!(session_id=id,%err,"stale session archival skipped");
+                        tracing::warn!(session_id=id,%err,"Archive sweep: skipping");
                     }
                     Err(err) => tracing::error!(session_id=id,%err,"session archival failed"),
                 }

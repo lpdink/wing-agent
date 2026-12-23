@@ -17,7 +17,7 @@ use super::*;
 const WAIT: Duration = Duration::from_secs(8);
 pub(in crate::session::owner::tests) const ADMIN: &str = "batch3-test-admin";
 const TOOL: &str = "batch3-test-tool";
-type Peer = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub(in crate::session::owner::tests) type Peer = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 pub(in crate::session::owner::tests) struct Gateway {
     address: SocketAddr,
