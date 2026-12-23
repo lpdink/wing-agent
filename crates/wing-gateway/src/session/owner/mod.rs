@@ -822,7 +822,10 @@ impl Core {
             .stores()
             .into_iter()
             .find(|(name, _)| *name == backend)
-            .ok_or_else(|| invalid("unknown session storage backend"))?;
+            .ok_or_else(|| {
+                let backend: String = backend.chars().take(128).collect();
+                invalid(format!("Unknown storage backend '{backend}'"))
+            })?;
         config.template(request.template_name.as_deref())?;
         if let Some(agent) = request.agent.clone() {
             overrides(&*config, &mut meta, agent, true)?;

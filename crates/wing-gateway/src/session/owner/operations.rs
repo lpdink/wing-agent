@@ -2046,7 +2046,7 @@ fn remap(mut records: Vec<Document>) -> (Vec<Document>, HashSet<String>) {
 fn rewind_node(history: &history::History, target: &str) -> Result<(Document, String)> {
     let target = history
         .get(target)
-        .ok_or_else(|| invalid(&format!("rewind target {target:?} not found")))?;
+        .ok_or_else(|| invalid(format!("rewind target {target:?} not found")))?;
     if str_field(&target, "role") == Some("event") {
         return Err(invalid("rewind target is not a message"));
     }
