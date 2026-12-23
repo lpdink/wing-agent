@@ -10,7 +10,13 @@ mod unicode15;
 
 pub use routes::routes;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use rusqlite::Connection;
@@ -122,10 +128,20 @@ fn public_error(error: GatewayError, operation: &'static str, writing: bool) -> 
                 "Memory operation timed out.".into()
             },
         ),
-        _ => {
-            tracing::warn!(operation, kind = ?error.kind, "shared memory operation failed");
-            unavailable()
-        }
+        _ => unavailable(),
+    }
+}
+
+fn report_failure(operation: &'static str, phase: &'static str, error: &GatewayError) {
+    if matches!(
+        error.kind,
+        ErrorKind::Unavailable
+            | ErrorKind::Internal
+            | ErrorKind::WriteUncertain
+            | ErrorKind::TimedOut
+    ) && !matches!(failure(error), Some(StorageFailure::Busy))
+    {
+        tracing::warn!(operation, phase, kind = ?error.kind, "shared memory operation failed");
     }
 }
 
@@ -193,6 +209,8 @@ impl Memory {
         }
         let (send, receive) = oneshot::channel();
         let before_start = cancel.clone();
+        let started = Arc::new(AtomicBool::new(false));
+        let job_started = Arc::clone(&started);
         // The dedicated worker owns accepted jobs through COMMIT, even after the caller goes away.
         self.db
             .execute(
@@ -200,13 +218,26 @@ impl Memory {
                     if before_start.is_cancelled() {
                         return Err(cancelled());
                     }
+                    job_started.store(true, Ordering::Release);
                     let value = job(conn)?;
                     let _ = send.send(value);
                     Ok(())
                 }),
                 &CancellationToken::new(),
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                if !started.load(Ordering::Acquire)
+                    && error
+                        .source
+                        .as_ref()
+                        .and_then(|cause| cause.downcast_ref())
+                        .is_some_and(sql::is_busy)
+                {
+                    return busy();
+                }
+                error
+            })?;
         receive.await.map_err(|_| unconfirmed())
     }
 
@@ -242,6 +273,7 @@ impl Memory {
                 let _slot = slot;
                 // Initialization can finish after a request times out, or stop between batches at shutdown.
                 owner.ensure_ready(&job_cancel).await.map_err(|error| {
+                    report_failure(operation, "schema", &error);
                     if error.kind == ErrorKind::WriteUncertain {
                         unavailable()
                     } else {
@@ -252,6 +284,7 @@ impl Memory {
                 owner
                     .execute(&job_cancel, move |conn| work(conn, in_sql))
                     .await
+                    .inspect_err(|error| report_failure(operation, "execute", error))
             })
         };
         let outcome = tokio::select! {

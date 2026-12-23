@@ -97,7 +97,12 @@ fn inspect(db: &Connection) -> Result<Option<Versions>> {
     Ok(Some(version))
 }
 
-fn prepare(db: &mut Connection) -> Result<Option<Versions>> {
+const REBUILDING: Versions = Versions {
+    index: 0,
+    trace: TRACE_PROJECTION,
+};
+
+fn prepare(db: &mut Connection) -> Result<bool> {
     let previous = transaction(db, false, inspect)?;
     let journal: String = db
         .pragma_query_value(None, "journal_mode", |row| row.get(0))
@@ -111,17 +116,20 @@ fn prepare(db: &mut Connection) -> Result<Option<Versions>> {
         }
     }
     if previous == Some(CURRENT) {
-        return Ok(None);
+        return Ok(false);
     }
     transaction(db, true, |tx| match inspect(tx)? {
-        Some(CURRENT) => Ok(None),
-        Some(previous) => {
+        Some(CURRENT) => Ok(false),
+        Some(_) => {
             tx.execute(
                 "INSERT INTO memory_fts(memory_fts) VALUES ('delete-all')",
                 [],
             )
             .map_err(sqlite)?;
-            Ok(Some(previous))
+            // Publish the dirty marker with the reset so every BASE runtime rebuilds after interruption.
+            tx.pragma_update(None, "user_version", REBUILDING.index)
+                .map_err(sqlite)?;
+            Ok(true)
         }
         None => {
             for &(_, _, definition) in SCHEMA {
@@ -134,14 +142,14 @@ fn prepare(db: &mut Connection) -> Result<Option<Versions>> {
             .map_err(sqlite)?;
             tx.pragma_update(None, "user_version", INDEX_VERSION)
                 .map_err(sqlite)?;
-            Ok(None)
+            Ok(false)
         }
     })
 }
 
-fn rebuild(db: &mut Connection, expected: Versions, after: i64) -> Result<Option<i64>> {
+fn rebuild(db: &mut Connection, after: i64) -> Result<Option<i64>> {
     transaction(db, true, |tx| {
-        if versions(tx)? != expected {
+        if versions(tx)? != REBUILDING {
             return Err(schema_error());
         }
         let mut statement = tx.prepare(
@@ -171,13 +179,12 @@ pub(super) async fn initialize(
     memory: &Memory,
     cancel: &crate::boundary::CancellationToken,
 ) -> Result<()> {
-    let Some(expected) = memory.execute(cancel, prepare).await? else {
+    if !memory.execute(cancel, prepare).await? {
         return Ok(());
-    };
-    // Until the final commit, the old version fences clients and lets the next owner restart the rebuild.
+    }
     let mut cursor = 0;
     while let Some(last) = memory
-        .execute(cancel, move |db| rebuild(db, expected, cursor))
+        .execute(cancel, move |db| rebuild(db, cursor))
         .await?
     {
         cursor = last;

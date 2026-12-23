@@ -27,14 +27,14 @@ pub fn routes(memory: Arc<dyn MemoryAccess>) -> Router<()> {
             "/api/memory/list",
             post(list)
                 .get(invalid_static_id)
-                .patch(invalid_static_id)
+                .patch(invalid_static_patch)
                 .delete(invalid_static_id),
         )
         .route(
             "/api/memory/search",
             post(search)
                 .get(invalid_static_id)
-                .patch(invalid_static_id)
+                .patch(invalid_static_patch)
                 .delete(invalid_static_id),
         )
         .route(
@@ -87,9 +87,7 @@ impl From<GatewayError> for HttpError {
 fn id_field(id: &str) -> Result<i64, HttpError> {
     let unsigned = id.strip_prefix('-').unwrap_or(id);
     if unsigned.is_empty() || !unsigned.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(HttpError::validation(
-            "Value error, use a decimal integer memory ID",
-        ));
+        return Err(invalid_decimal_id());
     }
     id.parse::<i64>()
         .ok()
@@ -244,8 +242,19 @@ async fn search(
     ))
 }
 
-async fn invalid_static_id() -> HttpError {
+fn invalid_decimal_id() -> HttpError {
     HttpError::validation("Value error, use a decimal integer memory ID")
+}
+
+async fn invalid_static_id() -> HttpError {
+    invalid_decimal_id()
+}
+
+async fn invalid_static_patch(request: Request) -> HttpError {
+    patch_error(
+        invalid_decimal_id(),
+        body(request, Body::Update).await.err(),
+    )
 }
 
 async fn get_one(
@@ -258,14 +267,33 @@ async fn get_one(
     ))
 }
 
+fn patch_error(path: HttpError, body: Option<HttpError>) -> HttpError {
+    match body {
+        Some(body)
+            if path.0 == StatusCode::UNPROCESSABLE_ENTITY
+                && body.0 == StatusCode::UNPROCESSABLE_ENTITY =>
+        {
+            HttpError::validation(format!("{}; {}", path.2, body.2))
+        }
+        Some(body) => body,
+        None => path,
+    }
+}
+
 async fn update(
     State(memory): State<Arc<dyn MemoryAccess>>,
     Path(id): Path<String>,
     request: Request,
 ) -> Result<Json<Value>, HttpError> {
-    let id = id_field(&id)?;
-    let mut options = body(request, Body::Update).await?;
-    options.insert("id".into(), id.into());
+    let options = body(request, Body::Update).await;
+    let options = match id_field(&id) {
+        Ok(id) => {
+            let mut options = options?;
+            options.insert("id".into(), id.into());
+            options
+        }
+        Err(path) => return Err(patch_error(path, options.err())),
+    };
     Ok(Json(
         memory
             .write("update", options, &CancellationToken::new())

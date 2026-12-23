@@ -675,5 +675,29 @@
       "error": "not_found",
       "detail": "Memory not found."
     }
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/memory/0",
+    "request": {
+      "content": null
+    },
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Value error, omit unused fields"
+    }
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/memory/list",
+    "request": {
+      "content": null
+    },
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Value error, use a decimal integer memory ID; Value error, omit unused fields"
+    }
   }
 ]

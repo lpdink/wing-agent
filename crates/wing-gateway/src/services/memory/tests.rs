@@ -89,6 +89,7 @@ struct FileDb {
     before: StdMutex<Option<Arc<Gate>>>,
     after: StdMutex<Option<Arc<Gate>>>,
     fail_confirmation: AtomicBool,
+    cold_wal: AtomicBool,
     calls: AtomicUsize,
 }
 
@@ -101,6 +102,7 @@ impl FileDb {
             before: StdMutex::new(None),
             after: StdMutex::new(None),
             fail_confirmation: AtomicBool::new(false),
+            cold_wal: AtomicBool::new(false),
             calls: AtomicUsize::new(0),
         })
     }
@@ -115,9 +117,27 @@ impl Database for FileDb {
             gate.hold().await;
         }
         let conn = Arc::clone(&self.conn);
-        let result = tokio::task::spawn_blocking(move || job(&mut conn.lock().unwrap()))
-            .await
-            .unwrap();
+        let cold_wal = self.cold_wal.load(Ordering::Relaxed);
+        let result = tokio::task::spawn_blocking(move || {
+            let mut conn = conn.lock().unwrap();
+            if cold_wal {
+                conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
+                    .map_err(|error| {
+                        if sql::is_busy(&error) {
+                            GatewayError {
+                                kind: ErrorKind::TimedOut,
+                                detail: "Private test adapter path".into(),
+                                source: Some(error.into()),
+                            }
+                        } else {
+                            sql::sqlite(error)
+                        }
+                    })?;
+            }
+            job(&mut conn)
+        })
+        .await
+        .unwrap();
         let after = self.after.lock().unwrap().clone();
         if let Some(gate) = after.filter(|_| result.is_ok()) {
             gate.hold().await;
@@ -604,5 +624,182 @@ async fn capacity_is_bounded_and_confirmation_failure_is_uncertain() {
     );
     let page = managed.port.query(Document::new(), &cancel).await.unwrap();
     assert_eq!(page["items"][0]["summary"], "confirmed later");
+    managed.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn interrupted_rebuild_marks_even_the_empty_index_dirty_for_base_python() {
+    let tmp = tempfile::tempdir().unwrap();
+    for completed_batches in [0, 1] {
+        let path = tmp.path().join(format!("memory-{completed_batches}.db"));
+        fixture(&path);
+        let seeded = open(FileDb::open(&path), false).await;
+        let cancel = CancellationToken::new();
+        for index in 0..37 {
+            seeded
+                .port
+                .write(
+                    "create",
+                    doc(json!({"summary":format!("Migration fixture {index}"),
+                "content":format!("--migration-fixture-{index}")})),
+                    &cancel,
+                )
+                .await
+                .unwrap();
+        }
+        seeded.shutdown.shutdown().await.unwrap();
+        drop(seeded);
+        let old_version = 0x0110_0000;
+        let external = Connection::open(&path).unwrap();
+        external
+            .pragma_update(None, "user_version", old_version)
+            .unwrap();
+        drop(external);
+
+        let db = FileDb::open(&path);
+        let interrupted = open(Arc::clone(&db), false).await;
+        let after = Gate::new();
+        db.after.lock().unwrap().replace(Arc::clone(&after));
+        let task = tokio::spawn({
+            let port = Arc::clone(&interrupted.port);
+            async move { port.query(Document::new(), &CancellationToken::new()).await }
+        });
+        for _ in 0..completed_batches {
+            after.arrived(1).await;
+            after.release.add_permits(1);
+        }
+        after.arrived(1).await;
+        {
+            let mut shutdown = std::pin::pin!(interrupted.shutdown.shutdown());
+            assert!(futures_util::poll!(&mut shutdown).is_pending());
+            after.release.add_permits(1);
+            tokio::time::timeout(Duration::from_secs(5), shutdown)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(task.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
+        drop(interrupted);
+        drop(db);
+        let external = Connection::open(&path).unwrap();
+        let count = |sql| {
+            external
+                .query_row(sql, [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(count("PRAGMA user_version"), 0);
+        assert_eq!(
+            count("SELECT count(*) FROM memory_fts"),
+            32 * completed_batches
+        );
+        assert_eq!(count("SELECT count(*) FROM memory_documents"), 42);
+        assert_eq!(
+            count("SELECT seq FROM sqlite_sequence WHERE name='memory_documents'"),
+            42
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM trace_cursors WHERE paused = 1"),
+            1
+        );
+        drop(external);
+        if let Some(output) = std::env::var_os("MEMORY_INTERRUPTED_OUTPUT") {
+            fs::copy(
+                &path,
+                Path::new(&output).join(format!("interrupted-{completed_batches}.db")),
+            )
+            .unwrap();
+        }
+        let reopened = open(FileDb::open(&path), false).await;
+        for (query, id) in [("STRASSEN", 1), ("--migration-fixture-36", 42)] {
+            let page = reopened
+                .port
+                .query(doc(json!({"text":query})), &cancel)
+                .await
+                .unwrap();
+            assert_eq!(page["items"][0]["id"], id);
+        }
+        reopened.shutdown.shutdown().await.unwrap();
+        drop(reopened);
+        let external = Connection::open(path).unwrap();
+        assert_eq!(
+            external
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            schema_sql::INDEX_VERSION
+        );
+        assert_eq!(
+            external
+                .query_row("SELECT count(*) FROM memory_fts", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            42
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejected_delete_mode_legacy_database_keeps_its_storage_mode_and_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("memory.db");
+    let external = Connection::open(&path).unwrap();
+    external
+        .execute_batch(
+            "CREATE TABLE legacy(content TEXT); INSERT INTO legacy VALUES ('preserve me');",
+        )
+        .unwrap();
+    drop(external);
+    let before = fs::read(&path).unwrap();
+    let managed = open(FileDb::open(&path), false).await;
+    let router = routes(Arc::clone(&managed.port));
+    let (status, response) = send(&router, "POST", "/api/memory/list", Some(json!({}))).await;
+    assert_eq!(status, 503);
+    assert_eq!(response["error"], "memory_schema_error");
+    managed.shutdown.shutdown().await.unwrap();
+    drop(router);
+    drop(managed);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let external = Connection::open(path).unwrap();
+    let mode: String = external
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+}
+
+#[tokio::test]
+async fn first_write_with_sqlite_busy_before_job_start_is_safe_to_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("memory.db");
+    let external = Connection::open(&path).unwrap();
+    external.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let db = FileDb::open(&path);
+    db.cold_wal.store(true, Ordering::Relaxed);
+    let managed = open(Arc::clone(&db), false).await;
+    let router = routes(Arc::clone(&managed.port));
+    let note = json!({"summary":"Try again", "content":"One confirmed note"});
+    let (status, response) = send(&router, "POST", "/api/memory", Some(note.clone())).await;
+    assert_eq!(status, 503);
+    assert_eq!(
+        response,
+        json!({"error":"memory_busy","detail":"Memory storage is busy. This write did not commit. Retry shortly."})
+    );
+    assert_eq!(
+        external
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    external.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(
+        send(&router, "POST", "/api/memory", Some(note)).await.0,
+        201
+    );
+    assert_eq!(
+        external
+            .query_row("SELECT count(*) FROM memory_documents", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
     managed.shutdown.shutdown().await.unwrap();
 }

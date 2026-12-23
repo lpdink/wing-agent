@@ -24,6 +24,13 @@ const TRACE_LAGGING: &str = "轨迹索引尚未追平";
 const TRACE_STATUS_UNAVAILABLE: &str = "轨迹索引状态暂不可用。";
 const PAUSED_ID_LIMIT: i64 = 64;
 
+pub(super) fn is_busy(error: &SqlError) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
 pub(super) fn sqlite(error: SqlError) -> GatewayError {
     let mut failure = match error.sqlite_error_code() {
         Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => busy(),
