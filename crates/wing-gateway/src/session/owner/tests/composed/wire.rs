@@ -41,11 +41,8 @@ impl Gateway {
             tool_hosts: None,
         });
         let stop = CancellationToken::new();
-        let app = platform::app_router(
-            policy,
-            stop.clone(),
-            vec![routes(owner.clone(), registry.clone()), socket],
-        );
+        let http = crate::session::http::owner_routes(owner.clone(), registry.clone());
+        let app = platform::app_router(policy, stop.clone(), vec![http, socket]);
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let serving = tokio::spawn(platform::serve(listener, app, stop.clone()));
@@ -327,6 +324,47 @@ async fn composed_real_registry_list_auth_generation_and_reconnect() {
         .await;
     assert_eq!(view.0, StatusCode::OK);
     assert_eq!(view.1["sessions"][0]["name"], "Second");
+    let failure = owner.publish_list_reload(|| Err::<(), _>("configuration publish failed"));
+    assert_eq!(failure, Err("configuration publish failed"));
+    let changed = gateway
+        .post(
+            "update",
+            json!({"session_id":"wire-list","title":"After failed reload"}),
+            "observer",
+        )
+        .await;
+    assert_eq!(changed.0, StatusCode::OK);
+    let delta = frame(&mut replacement, "session_list_changed").await;
+    assert_eq!(delta["generation"], 1);
+    assert_eq!(delta["seq"], 1);
+    assert_eq!(delta["upsert"][0]["name"], "After failed reload");
+    assert_eq!(
+        owner.publish_list_reload(|| Ok::<_, ()>("committed")),
+        Ok("committed")
+    );
+    let reset = frame(&mut replacement, "session_list_reset").await;
+    assert_eq!(reset["generation"], 1);
+    assert_eq!(reset["seq"], 2);
+    assert_eq!(
+        gateway
+            .post(
+                "list/subscribe",
+                json!({"generation":1,"token":next_hello["session_list_token"]}),
+                "observer"
+            )
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    let resumed = gateway
+        .post(
+            "list/subscribe",
+            json!({"generation":2,"token":next_hello["session_list_token"]}),
+            "observer",
+        )
+        .await;
+    assert_eq!(resumed.0, StatusCode::OK);
+    assert_eq!(resumed.1["sessions"][0]["name"], "After failed reload");
     gateway.end().await;
     owner.shutdown().await.unwrap();
 }
@@ -643,62 +681,284 @@ async fn composed_real_registry_matches_base_validation_responses() {
     let gateway = Gateway::start(&owner).await;
     let mut peer = gateway.connect("observer", ADMIN).await.unwrap();
     frame(&mut peer, "connected").await;
-    if let Some(path) = std::env::var_os("S3_BATCH3_WIRE") {
-        let cases: Vec<Value> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        for case in &cases {
-            let (status, response) = gateway
-                .call(
-                    case["method"].as_str().unwrap().parse().unwrap(),
-                    case["path"].as_str().unwrap(),
-                    case["request"].as_str(),
+    let (status, response) = gateway.post("send", json!({}), "observer").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(response["detail"], "Field required; Field required");
+    let cases: Vec<Value> = serde_json::from_str(include_str!("base-wire.json")).unwrap();
+    for case in &cases {
+        let (status, response) = gateway
+            .call(
+                case["method"].as_str().unwrap().parse().unwrap(),
+                case["path"].as_str().unwrap(),
+                case["request"].as_str(),
+                "observer",
+            )
+            .await;
+        assert_eq!(
+            u64::from(status.as_u16()),
+            case["status"].as_u64().unwrap(),
+            "{case}"
+        );
+        assert_eq!(response, case["response"], "{}", case["case"]);
+        if case["case"] == "duplicate-nested" {
+            gateway
+                .bind(
                     "observer",
+                    "wire-review",
+                    false,
+                    json!(["delivered", "done"]),
                 )
                 .await;
-            assert_eq!(
-                u64::from(status.as_u16()),
-                case["status"].as_u64().unwrap(),
-                "{case}"
-            );
-            assert_eq!(response, case["response"], "{}", case["case"]);
-            if case["case"] == "duplicate-nested" {
-                gateway
-                    .bind(
-                        "observer",
-                        "wire-review",
-                        false,
-                        json!(["delivered", "done"]),
-                    )
-                    .await;
-                frame(&mut peer, "session_init").await;
-                frame(&mut peer, "context_stats").await;
-            }
+            frame(&mut peer, "session_init").await;
+            frame(&mut peer, "context_stats").await;
         }
-        println!(
-            "Compared {} additional real BASE HTTP responses",
-            cases.len()
-        );
-        assert_eq!(
-            frame(&mut peer, "delivered").await["request_id"],
-            "dup-case"
-        );
-        assert_eq!(frame(&mut peer, "done").await["request_id"], "dup-case");
-        let (_, session) = gateway
-            .call(Method::GET, "get?session_id=wire-review", None, "observer")
-            .await;
-        assert_eq!(session["messages"][0]["content"], "keep");
-        assert_eq!(
-            session["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|row| row["role"] == "user")
-                .count(),
-            1
-        );
-    } else {
-        let (_, response) = gateway.post("send", json!({}), "observer").await;
-        assert_eq!(response["detail"], "Field required; Field required");
     }
+    println!(
+        "Compared {} additional real BASE HTTP responses",
+        cases.len()
+    );
+    assert_eq!(
+        frame(&mut peer, "delivered").await["request_id"],
+        "dup-case"
+    );
+    assert_eq!(frame(&mut peer, "done").await["request_id"], "dup-case");
+    let (_, session) = gateway
+        .call(Method::GET, "get?session_id=wire-review", None, "observer")
+        .await;
+    assert_eq!(session["messages"][0]["content"], "keep");
+    assert_eq!(
+        session["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["role"] == "user")
+            .count(),
+        1
+    );
     gateway.end().await;
     owner.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn composed_native_resources_and_list_io_recovery() {
+    const CHILD_ROOT: &str = "WING_S3_HTTP_TEST_ROOT";
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        native_resources_and_list_io_recovery(PathBuf::from(root)).await;
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let result = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "session::owner::tests::composed::wire::composed_native_resources_and_list_io_recovery",
+            "--nocapture",
+        ])
+        .env(CHILD_ROOT, root.path())
+        .env("HOME", root.path())
+        .env("WING_HOME", root.path().join("wing"))
+        .env("WING_SESSIONS_PATH", root.path().join("sessions"))
+        .env_remove("WING_SESSION_ID")
+        .env_remove("WING_MODEL_NAME")
+        .env_remove("WING_WORKSPACE")
+        .current_dir(root.path())
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+async fn native_resources_and_list_io_recovery(root: PathBuf) {
+    let config_path = root.join("wing/core/config.yaml");
+    std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    std::fs::write(&config_path, concat!(
+        "providers:\n- name: test\n  base_url: http://127.0.0.1:1/v1\n  api_key: unused\n  models:\n  - name: test-model\n",
+        "agents:\n- name: default\n  model: test-model\n  system_prompt: Base\n  tools: ['Read']\n  skills: ['SKILL.md']\n  rules: ['rules.md']\n",
+    )).unwrap();
+    let rule = root.join("rules.md");
+    std::fs::write(&rule, "Read the project notes.").unwrap();
+    std::fs::write(
+        root.join("SKILL.md"),
+        "---\nname: test-skill\ndescription: Loaded summary\n---\n",
+    )
+    .unwrap();
+    let boot = crate::config::boot().await.unwrap();
+    let stop = CancellationToken::new();
+    let storage = Arc::new(
+        crate::storage::open(boot.paths, stop.clone())
+            .await
+            .unwrap(),
+    );
+    let ops = crate::services::ops::Ops::new(
+        boot.source.clone(),
+        storage.db.clone(),
+        storage.usage_reads.clone(),
+    )
+    .unwrap();
+    let tools = crate::tools::new(boot.source.clone(), storage.spills.clone()).unwrap();
+    let provider = crate::provider::new(boot.source.clone()).unwrap();
+    let fixture = Fixture::new();
+    let owner = crate::session::new_integrated(
+        storage.clone(),
+        boot.service,
+        crate::boundary::agent::AgentDependencies {
+            config: boot.source,
+            provider: provider.port,
+            tools,
+            cache: Arc::new(Cache),
+            spills: storage.spills.clone(),
+        },
+        None,
+        fixture.wake.clone(),
+        ops,
+    )
+    .unwrap();
+    let gateway = Gateway::start(&owner).await;
+    let client = "observer";
+    let mut peer = gateway.connect(client, ADMIN).await.unwrap();
+    let hello = frame(&mut peer, "connected").await;
+    let link = root.join("sessions/loop");
+    std::os::unix::fs::symlink("loop", &link).unwrap();
+    let result = gateway
+        .post("create", json!({"session_id":"loop"}), client)
+        .await;
+    assert_eq!(
+        result,
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error":"internal_error","detail":"Internal Server Error"})
+        )
+    );
+    for route in ["get", "info", "status"] {
+        let result = gateway
+            .call(
+                Method::GET,
+                &format!("{route}?session_id=loop"),
+                None,
+                client,
+            )
+            .await;
+        assert_eq!(
+            result,
+            (
+                StatusCode::NOT_FOUND,
+                json!({"error":"not_found","detail":"session not found"})
+            )
+        );
+    }
+    assert!(link.is_symlink());
+    let (status, empty) = gateway
+        .post(
+            "create",
+            json!({
+                "session_id":"blank-append", "agent":{"append_system_prompt":" \n\u{1e}"}
+            }),
+            client,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    let absent: Value = serde_json::from_slice(
+        &std::fs::read(root.join("sessions/blank-append/metadata.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(absent.get("append_system_prompt").is_none(), "{absent}");
+    let (status, create) = gateway
+        .post(
+            "create",
+            json!({
+                "session_id":"resources", "title":"Resources", "workspace":root,
+                "agent":{"append_system_prompt":"\u{1c}  Extra direction  \n\u{1f}"}
+            }),
+            client,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{create}");
+    let (status, info) = gateway
+        .call(Method::GET, "info?session_id=resources", None, client)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let prompt = info["system_prompt"].as_str().unwrap();
+    assert!(
+        prompt.starts_with(&format!(
+            "Base\n\nExtra direction\n\n{}\n\nRead the project notes.",
+            rule.display()
+        )),
+        "{prompt}"
+    );
+    assert!(prompt.contains("Loaded summary"));
+    assert_eq!(info["tools"], json!(["Read"]));
+    assert_eq!(info["skills"], json!(["test-skill"]));
+    assert_eq!(info["rules"], json!([rule]));
+    assert!(
+        info["skills_info"]
+            .as_str()
+            .unwrap()
+            .contains("Loaded summary")
+    );
+    std::fs::write(&rule, "A change outside the installed request.").unwrap();
+    std::fs::remove_file(root.join("SKILL.md")).unwrap();
+    gateway.bind(client, "resources", true, json!([])).await;
+    let sync = frame(&mut peer, "sync_session").await;
+    assert_eq!(sync["agent"]["system_prompt"], info["system_prompt"]);
+    assert_eq!(sync["agent"]["skills"], info["skills"]);
+    assert_eq!(sync["agent"]["rules"], info["rules"]);
+    frame(&mut peer, "session_init").await;
+    frame(&mut peer, "context_stats").await;
+    gateway
+        .post("release", json!({"session_id":"resources"}), client)
+        .await;
+    let result = gateway
+        .post(
+            "list/subscribe",
+            json!({"generation":1,"token":hello["session_list_token"]}),
+            client,
+        )
+        .await;
+    assert_eq!(result.0, StatusCode::OK, "{}", result.1);
+    assert_eq!(result.1["sessions"][0]["name"], "Resources");
+    let metadata = root.join("sessions/resources/metadata.json");
+    let saved = metadata.with_extension("bak");
+    std::fs::rename(&metadata, &saved).unwrap();
+    std::fs::create_dir(&metadata).unwrap();
+    let expected = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"error":"service_unavailable","detail":"session list temporarily unavailable"}),
+    );
+    assert_eq!(
+        gateway.call(Method::GET, "list", None, client).await,
+        expected
+    );
+    assert_eq!(
+        gateway
+            .post(
+                "list/subscribe",
+                json!({"generation":2,"token":hello["session_list_token"]}),
+                client
+            )
+            .await,
+        expected
+    );
+    std::fs::remove_dir(&metadata).unwrap();
+    std::fs::rename(saved, metadata).unwrap();
+    owner.reset_list_watchers();
+    let event = frame(&mut peer, "session_list_reset").await;
+    assert_eq!(event["generation"], 1);
+    assert_eq!(event["seq"], 1);
+    let result = gateway
+        .post(
+            "list/subscribe",
+            json!({"generation":2,"token":hello["session_list_token"]}),
+            client,
+        )
+        .await;
+    assert_eq!(result.0, StatusCode::OK);
+    assert_eq!(result.1["sessions"][0]["name"], "Resources");
+    gateway.end().await;
+    owner.shutdown().await.unwrap();
+    provider.shutdown.shutdown().await.unwrap();
+    storage.shutdown.shutdown().await.unwrap();
 }

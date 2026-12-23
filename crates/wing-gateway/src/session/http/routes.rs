@@ -29,18 +29,7 @@ pub(super) async fn create(
         .sessions
         .create(body, &request.token)
         .await
-        .map_err(|error| {
-            if error.kind == ErrorKind::Unavailable
-                && error
-                    .source
-                    .as_ref()
-                    .and_then(|source| source.downcast_ref::<std::io::Error>())
-                    .is_some_and(|cause| cause.kind() == std::io::ErrorKind::PermissionDenied)
-            {
-                return HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error");
-            }
-            error.into()
-        })?;
+        .map_err(HttpError::create)?;
     Ok(Json(json!({
         "session_id": identity.session_id,
         "template_name": identity.template_name.unwrap_or_default(),
@@ -292,7 +281,7 @@ pub(super) async fn get_session(
         .sessions
         .get(&dto::query_sid(&uri)?, &request.token)
         .await
-        .map_err(HttpError::missing_session)?;
+        .map_err(HttpError::session_read)?;
     state.encoder.json(result).await
 }
 
@@ -305,7 +294,7 @@ pub(super) async fn info(
         .sessions
         .info(&dto::query_sid(&uri)?, &request.token)
         .await
-        .map_err(HttpError::missing_session)?;
+        .map_err(HttpError::session_read)?;
     state.encoder.json(result).await
 }
 
@@ -318,7 +307,7 @@ pub(super) async fn status(
         .sessions
         .status(&dto::query_sid(&uri)?, &request.token)
         .await
-        .map_err(HttpError::missing_session)?;
+        .map_err(HttpError::session_read)?;
     if result.status == SessionStatus::Inactive {
         return Err(HttpError::new(StatusCode::NOT_FOUND, "session not found"));
     }

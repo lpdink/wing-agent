@@ -71,19 +71,7 @@ impl Harness {
     }
 
     async fn serve(&self) -> LiveServer {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let stop = CancellationToken::new();
-        let task = tokio::spawn(crate::platform::serve(
-            listener,
-            self.router.clone(),
-            stop.clone(),
-        ));
-        LiveServer {
-            address,
-            stop,
-            task: Some(task),
-        }
+        LiveServer::start(self.router.clone()).await
     }
 }
 
@@ -94,6 +82,17 @@ struct LiveServer {
 }
 
 impl LiveServer {
+    async fn start(router: Router) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(crate::platform::serve(listener, router, stop.clone()));
+        Self {
+            address,
+            stop,
+            task: Some(task),
+        }
+    }
     async fn close(mut self) {
         self.stop.cancel();
         timeout(LIMIT, self.task.as_mut().unwrap())
@@ -200,7 +199,7 @@ async fn next<T>(stream: &mut crate::boundary::ResultStream<T>) -> T {
 #[tokio::test]
 async fn session_http_business_success_and_optionals() {
     let harness = Harness::new();
-    let result = harness.post("create", json!({"session_id":"without-template", "thinking":"true", "workspace":"/work", "backend":"preserved", "parent_session_id":"parent", "title":"title", "agent":{"max_turns":"5", "yolo":false, "tools":[]}})).await;
+    let result = harness.post("create", json!({"session_id":"without-template", "thinking":"true", "workspace":"/work", "backend":"preserved", "parent_session_id":"parent", "title":"title", "agent":{"max_turns":"5", "yolo":false, "tools":[], "append_system_prompt":"  first\nsecond  \n"}})).await;
     assert_eq!(
         result,
         (
@@ -222,6 +221,7 @@ async fn session_http_business_success_and_optionals() {
         assert_eq!(supplied.backend.as_deref(), Some("preserved"));
         let agent = supplied.agent.as_ref().unwrap();
         assert_eq!(agent.max_turns, Some(5));
+        assert_eq!(agent.append_system_prompt.as_deref(), Some("first\nsecond"));
         assert_eq!(agent.yolo, Some(false));
         assert_eq!(agent.tools.as_deref(), Some([].as_slice()));
         assert!(creates[1].tags.is_empty());
@@ -893,8 +893,7 @@ async fn session_http_real_tcp_disconnect_cancels_only_unadmitted_request() {
 async fn session_http_base_wire_differential() {
     let harness = Harness::new();
     let live = harness.serve().await;
-    let optional_capture = std::env::var_os("S3_HTTP_BASE_WIRE")
-        .map(|path| serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap());
+    let base: Value = serde_json::from_str(include_str!("base-wire.json")).unwrap();
     let cases = [
         (
             "create",
@@ -1154,15 +1153,7 @@ async fn session_http_base_wire_differential() {
     for (name, method, path, body, client, status) in cases {
         let (actual, value) = live.call(method.parse().unwrap(), path, body, client).await;
         assert_eq!(actual, status, "{name}: {value}");
-        if let Some(base) = &optional_capture {
-            assert_eq!(json!({"status":actual,"body":value}), base[name], "{name}");
-        }
-    }
-    if optional_capture.is_some() {
-        println!(
-            "Compared {} loopback Rust responses to real BASE",
-            cases.len()
-        );
+        assert_eq!(json!({"status":actual,"body":value}), base[name], "{name}");
     }
     live.close().await;
 }
@@ -1354,6 +1345,7 @@ async fn session_http_mutating_routes_reserve_response_before_owner_calls() {
         connections: harness.connections.clone(),
         bindings: super::binding::Connections::default(),
         encoder: Encoder::default(),
+        list_reset: Arc::default(),
     };
     let permits: Vec<_> = (0..4)
         .map(|_| state.encoder.reserve_mutation().unwrap())
@@ -1485,4 +1477,87 @@ async fn session_http_uses_last_duplicate_and_aggregates_validation_in_field_ord
             .unwrap()
             .ends_with("additional validation errors omitted")
     );
+}
+
+#[tokio::test]
+async fn session_http_reload_cancels_blocked_scan_and_resets_only_the_bound_generation() {
+    let owner = Arc::new(Owner::default());
+    let (ws, registry) = crate::platform::ws::new(crate::platform::ws::Dependencies {
+        authenticate: Arc::new(|_, _| Ok(false)),
+        sessions: Some(owner.clone()),
+        tool_hosts: None,
+    });
+    let epoch = Arc::new(std::sync::Mutex::new(CancellationToken::new()));
+    let http = super::routes_with_list_reset(owner.clone(), registry, epoch.clone());
+    let live = Arc::new(LiveServer::start(http.merge(ws)).await);
+    let (mut peer, _) =
+        tokio_tungstenite::connect_async(format!("ws://{}/ws?client_id=client", live.address))
+            .await
+            .unwrap();
+    let next_frame = |message: tokio_tungstenite::tungstenite::Message| -> Value {
+        serde_json::from_str(message.to_text().unwrap()).unwrap()
+    };
+    let hello = next_frame(timeout(LIMIT, peer.next()).await.unwrap().unwrap().unwrap());
+    assert_eq!(hello["type"], "connected");
+    let token = hello["session_list_token"].as_str().unwrap();
+    let first = json!({"generation":1,"token":token}).to_string();
+    let replacement = json!({"generation":2,"token":token}).to_string();
+    owner.rows.lock().unwrap().insert("old".into(), 1.0);
+    let original = live
+        .call(Method::POST, "list/subscribe", Some(&first), Some("client"))
+        .await;
+    assert_eq!(original.0, 200);
+    assert_eq!(original.1["sessions"][0]["id"], "old");
+    let gate = Arc::new(Gate::default());
+    owner.watch_gates.lock().unwrap().push_back(gate.clone());
+    let pending = tokio::spawn({
+        let live = live.clone();
+        let replacement = replacement.clone();
+        async move {
+            live.call(
+                Method::POST,
+                "list/subscribe",
+                Some(&replacement),
+                Some("client"),
+            )
+            .await
+        }
+    });
+    timeout(LIMIT, gate.entered.notified()).await.unwrap();
+    {
+        let mut rows = owner.rows.lock().unwrap();
+        rows.clear();
+        rows.insert("new".into(), 2.0);
+    }
+    std::mem::take(&mut *epoch.lock().unwrap()).cancel();
+    assert_eq!(
+        timeout(LIMIT, pending).await.unwrap().unwrap(),
+        (
+            409,
+            json!({"error":"error","detail":"session list snapshot invalidated"}),
+        )
+    );
+    assert_eq!(
+        next_frame(timeout(LIMIT, peer.next()).await.unwrap().unwrap().unwrap()),
+        json!({"type":"session_list_reset","generation":1,"seq":1})
+    );
+    let resumed = live
+        .call(
+            Method::POST,
+            "list/subscribe",
+            Some(&replacement),
+            Some("client"),
+        )
+        .await;
+    assert_eq!(resumed.0, 200);
+    assert_eq!(resumed.1["sessions"][0]["id"], "new");
+    assert_eq!(resumed.1["seq"], 0);
+    owner.list_changes.send(Notice::Archive).unwrap();
+    let delta = next_frame(timeout(LIMIT, peer.next()).await.unwrap().unwrap().unwrap());
+    assert_eq!(delta["type"], "session_list_changed");
+    assert_eq!(delta["generation"], 2);
+    assert_eq!(delta["seq"], 1);
+    assert_eq!(delta["archive_changed"], true);
+    peer.close(None).await.unwrap();
+    Arc::try_unwrap(live).ok().unwrap().close().await;
 }

@@ -1,7 +1,8 @@
-use std::{collections::BTreeSet, sync::Arc};
+use std::{borrow::Cow, collections::BTreeSet, sync::Arc};
 
 use serde_json::{Value, json};
 
+use crate::agent::InstalledResources;
 use crate::boundary::{
     Document, Result, agent::AgentSettings, event::Event, session::SessionStatus,
 };
@@ -12,6 +13,7 @@ use super::{
     invalid,
     live::{Live, State, event},
     metadata::{object, sort_time, status_name, str_field, tag_meta, tags},
+    native::InstalledControl,
 };
 
 pub(super) fn validate_kinds(kinds: Option<&BTreeSet<String>>) -> Result<()> {
@@ -69,19 +71,90 @@ pub(super) fn validate_kinds(kinds: Option<&BTreeSet<String>>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn tools(live: &Live, settings: &AgentSettings) -> Vec<String> {
-    let control = live.control.lock().unwrap().port.clone();
-    control.request_snapshot().map_or_else(
-        |_| settings.tool_refs.clone(),
-        |snapshot| {
-            snapshot
-                .prefix
-                .tools
-                .iter()
-                .map(|tool| tool.effective_llm_name().to_owned())
-                .collect()
-        },
-    )
+#[derive(Clone, Default)]
+pub(super) struct AgentView {
+    pub(super) tools: Vec<String>,
+    pub(super) resources: Option<InstalledResources>,
+}
+
+impl From<Vec<String>> for AgentView {
+    fn from(tools: Vec<String>) -> Self {
+        Self {
+            tools,
+            resources: None,
+        }
+    }
+}
+
+impl AgentView {
+    pub(super) fn capture(control: &InstalledControl, settings: &AgentSettings) -> Self {
+        if let Some(native) = &control.native {
+            if let Ok(installed) = native.installed_configuration()
+                && same_resource_scope(settings, &installed.settings)
+            {
+                return Self {
+                    tools: installed
+                        .executable_tools
+                        .iter()
+                        .map(|tool| tool.effective_llm_name().to_owned())
+                        .collect(),
+                    resources: Some(installed.resources),
+                };
+            }
+            return Self::from(settings.tool_refs.clone());
+        }
+        let tools = control.port.request_snapshot().map_or_else(
+            |_| settings.tool_refs.clone(),
+            |snapshot| {
+                snapshot
+                    .prefix
+                    .tools
+                    .iter()
+                    .map(|tool| tool.effective_llm_name().to_owned())
+                    .collect()
+            },
+        );
+        Self::from(tools)
+    }
+
+    fn skills(&self) -> &[String] {
+        self.resources
+            .as_ref()
+            .map_or(&[], |resources| resources.skills.as_ref())
+    }
+
+    fn rules(&self) -> &[String] {
+        self.resources
+            .as_ref()
+            .map_or(&[], |resources| resources.rules.as_ref())
+    }
+
+    fn skills_info(&self, settings: &AgentSettings) -> &str {
+        if let Some(resources) = &self.resources {
+            &resources.skills_info
+        } else if settings.skill_patterns.is_empty() && settings.rule_patterns.is_empty() {
+            "暂无已加载的 Skills"
+        } else {
+            ""
+        }
+    }
+}
+
+fn same_resource_scope(cut: &AgentSettings, installed: &AgentSettings) -> bool {
+    cut.model.model_id == installed.model.model_id
+        && cut.model.provider_name == installed.model.provider_name
+        && cut.model.model_name == installed.model.model_name
+        && cut.workspace == installed.workspace
+        && cut.system_prompt == installed.system_prompt
+        && cut.append_system_prompt == installed.append_system_prompt
+        && cut.skill_patterns == installed.skill_patterns
+        && cut.rule_patterns == installed.rule_patterns
+        && cut.tool_refs == installed.tool_refs
+}
+
+pub(super) fn tools(live: &Live, settings: &AgentSettings) -> AgentView {
+    let control = live.control.lock().unwrap().clone();
+    AgentView::capture(&control, settings)
 }
 
 pub(super) fn identity(live: &Live) -> SessionIdentity {
@@ -169,40 +242,45 @@ impl Snapshot {
         )
     }
 
-    fn system_prompt(&self) -> String {
-        [
-            self.settings.system_prompt.as_str(),
-            self.settings
-                .append_system_prompt
-                .as_deref()
-                .unwrap_or_default(),
-        ]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
-    }
-
-    fn agent(&self, tools: &[String]) -> Document {
-        let model = &self.settings.model;
-        object(
-            json!({"model_name":model.model_name,"model_id":model.model_id,"provider_name":model.provider_name,
-            "model_display_name":model.display_name,"system_prompt":self.system_prompt(),"tools":tools,
-            "skills":[],"rules":[],"workspace":self.settings.workspace}),
+    fn system_prompt<'a>(&self, agent: &'a AgentView) -> Cow<'a, str> {
+        if let Some(resources) = &agent.resources {
+            return Cow::Borrowed(&resources.system_prompt);
+        }
+        Cow::Owned(
+            [
+                self.settings.system_prompt.as_str(),
+                self.settings
+                    .append_system_prompt
+                    .as_deref()
+                    .unwrap_or_default(),
+            ]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n"),
         )
     }
 
-    pub(super) fn get(&self, id: &str, tools: &[String]) -> Document {
+    fn agent(&self, agent: &AgentView) -> Document {
+        let model = &self.settings.model;
+        object(
+            json!({"model_name":model.model_name,"model_id":model.model_id,"provider_name":model.provider_name,
+            "model_display_name":model.display_name,"system_prompt":self.system_prompt(agent),"tools":agent.tools,
+            "skills":agent.skills(),"rules":agent.rules(),"workspace":self.settings.workspace}),
+        )
+    }
+
+    pub(super) fn get(&self, id: &str, agent: &AgentView) -> Document {
         let chain = self.history.chain(self.tip.clone(), false);
         object(
             json!({"session_id":id,"name":self.meta.get("session_name"),"template_name":self.meta.get("template_name"),
-            "workspace":self.settings.workspace,"status":status_name(self.status),"messages":history::messages(&chain),"agent":self.agent(tools)}),
+            "workspace":self.settings.workspace,"status":status_name(self.status),"messages":history::messages(&chain),"agent":self.agent(agent)}),
         )
     }
 
     pub(super) fn info(
         &self,
-        tools: &[String],
+        agent: &AgentView,
         url: &str,
         thinking: bool,
         effort: Option<&str>,
@@ -213,9 +291,9 @@ impl Snapshot {
         let tags = tags(&self.meta);
         object(
             json!({"model":model.model_name,"model_id":model.model_id,"provider_name":model.provider_name,"model_display_name":model.display_name,
-            "thinking":thinking,"reasoning_effort":effort,"api_url":url,"yolo":self.settings.yolo,"tools":tools,
-            "context_window_tokens":model.context_window_tokens,"keep_recent_tokens":model.keep_recent_tokens,"system_prompt":self.system_prompt(),
-            "skills_info":if self.settings.skill_patterns.is_empty() && self.settings.rule_patterns.is_empty() { "暂无已加载的 Skills" } else { "" },"skills":[],"rules":[],"context_stats":{"message_count":stats.get("message_count"),"total_tokens":stats.get("total_tokens")},"total_tokens":stats.get("total_tokens"),
+            "thinking":thinking,"reasoning_effort":effort,"api_url":url,"yolo":self.settings.yolo,"tools":agent.tools,
+            "context_window_tokens":model.context_window_tokens,"keep_recent_tokens":model.keep_recent_tokens,"system_prompt":self.system_prompt(agent),
+            "skills_info":agent.skills_info(&self.settings),"skills":agent.skills(),"rules":agent.rules(),"context_stats":{"message_count":stats.get("message_count"),"total_tokens":stats.get("total_tokens")},"total_tokens":stats.get("total_tokens"),
             "template_name":self.meta.get("template_name"),"session_name":self.meta.get("session_name"),"workdir":self.settings.workspace,
             "parent_session_id":self.meta.get("parent_session_id"),"status":status_name(self.status),"last_turn_end":self.meta.get("last_turn_end"),
             "last_turn_subtype":self.meta.get("last_turn_subtype"),"tags":tags,"tag_meta":tag_meta(&self.meta,&tags),"usage":self.usage}),
@@ -243,7 +321,7 @@ impl Snapshot {
         &self,
         id: &str,
         request: &str,
-        tools: &[String],
+        view: &AgentView,
         chain: &[Arc<Document>],
         agent: bool,
         draft: Option<String>,
@@ -255,7 +333,7 @@ impl Snapshot {
             "status":status_name(self.status),"turn_started_at":self.started,"usage":self.usage,"draft":draft}),
         );
         if agent {
-            fields.insert("agent".into(), Value::Object(self.agent(tools)));
+            fields.insert("agent".into(), Value::Object(self.agent(view)));
             if let Some(name) = self.meta.get("session_name") {
                 fields.insert("name".into(), name.clone());
             }
@@ -323,20 +401,23 @@ impl Snapshot {
         (message, pending)
     }
 
-    pub(super) fn initial(&self, id: &str, tools: Vec<String>, replay: bool) -> Vec<Event> {
+    pub(super) fn initial(&self, id: &str, view: impl Into<AgentView>, replay: bool) -> Vec<Event> {
+        let view = view.into();
         let request = uuid::Uuid::new_v4().simple().to_string();
         let chain = replay.then(|| self.history.chain(self.tip.clone(), false));
         let mut events = Vec::new();
         if let Some(chain) = &chain {
-            events.push(self.sync(id, &request, &tools, chain, true, None));
+            events.push(self.sync(id, &request, &view, chain, true, None));
         }
         events.push(event(
             id,
             &request,
             "session_init",
-            object(json!({"tools":tools,"model":self.settings.model.model_name,
+            object(
+                json!({"tools":view.tools,"model":self.settings.model.model_name,
             "permission_mode":if self.settings.yolo { "bypassPermissions" } else { "default" },
-            "cwd":self.settings.workspace.as_deref().unwrap_or(std::path::Path::new(""))})),
+            "cwd":self.settings.workspace.as_deref().unwrap_or(std::path::Path::new(""))}),
+            ),
             true,
         ));
         events.push(event(
@@ -364,7 +445,7 @@ impl Snapshot {
                 self.stats(Some(&chain)),
                 false,
             ),
-            self.sync(id, request, &[], &chain, false, draft),
+            self.sync(id, request, &AgentView::default(), &chain, false, draft),
             event(id, request, "branch_targets", self.branches(), false),
         ]
     }

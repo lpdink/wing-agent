@@ -1,0 +1,197 @@
+[
+  {
+    "case": "missing-two",
+    "method": "POST",
+    "path": "send",
+    "request": "{}",
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Field required; Field required"
+    }
+  },
+  {
+    "case": "invalid-mixed",
+    "method": "POST",
+    "path": "send",
+    "request": "{\"session_id\":0,\"content\":false,\"media\":[{\"id\":0,\"mime\":1,\"bytes\":2.5,\"height\":\"z\",\"name\":42}]}",
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Input should be a valid string; Input should be a valid string; Input should be a valid string; Input should be a valid string; Input should be a valid integer, got a number with a fractional part; Field required; Input should be a valid integer, unable to parse string as an integer; Input should be a valid string"
+    }
+  },
+  {
+    "case": "negative-generation",
+    "method": "POST",
+    "path": "list/subscribe",
+    "request": "{\"generation\":-1,\"token\":\"short\"}",
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Input should be greater than or equal to 1; String should match pattern '^[a-f0-9]{32}$'"
+    }
+  },
+  {
+    "case": "wide-generation",
+    "method": "POST",
+    "path": "list/subscribe",
+    "request": "{\"generation\":123456789012345678901234567890,\"token\":false}",
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Input should be less than or equal to 9007199254740991; Input should be a valid string"
+    }
+  },
+  {
+    "case": "float-generation",
+    "method": "POST",
+    "path": "list/subscribe",
+    "request": "{\"generation\":1.0}",
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Input should be a valid integer; Field required"
+    }
+  },
+  {
+    "case": "bool-generation",
+    "method": "POST",
+    "path": "list/unsubscribe",
+    "request": "{\"generation\":false,\"token\":\"short\"}",
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Input should be a valid integer; String should match pattern '^[a-f0-9]{32}$'"
+    }
+  },
+  {
+    "case": "wrong-nested-shape",
+    "method": "POST",
+    "path": "create",
+    "request": "{\"agent\":[],\"thinking\":\"wat\",\"tags\":false}",
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Input should be a valid dictionary or object to extract fields from; Input should be a valid boolean, unable to interpret input; Input should be a valid list"
+    }
+  },
+  {
+    "case": "bool-number",
+    "method": "POST",
+    "path": "create",
+    "request": "{\"thinking\":2,\"agent\":{\"yolo\":2.5}}",
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Input should be a valid boolean; Input should be a valid boolean, unable to interpret input"
+    }
+  },
+  {
+    "case": "surrogate-with-typing",
+    "method": "POST",
+    "path": "send",
+    "request": "{\"session_id\":\"bad\",\"content\":\"\\ud800\",\"media\":17}",
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Input should be a valid list"
+    }
+  },
+  {
+    "case": "cache-query-aggregate",
+    "method": "GET",
+    "path": "cache?limit=nope",
+    "request": null,
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Field required; Input should be a valid integer, unable to parse string as an integer"
+    }
+  },
+  {
+    "case": "literal-kind",
+    "method": "POST",
+    "path": "subscribe",
+    "request": "{\"session_id\":\"wire-review\",\"kinds\":[\"bad-two\",\"bad-one\"]}",
+    "status": 400,
+    "response": {
+      "error": "bad_request",
+      "detail": "unknown event kind(s): bad-one, bad-two (known: aside_delta, aside_done, aside_failed, aside_started, ask, ask_settled, assistant_turn, branch_targets, compact_done, context_stats, delivered, diff_content, done, error, interrupted, llm_call_finished, llm_call_metrics, notice, reasoning, session_history_refreshed, session_init, session_state_changed, settings_changed, sync_session, text, tool_call, tool_call_result, tool_call_stream, tool_execution_timing, tool_result_turn, turn_result, turn_started, user_message_accepted, user_message_committed, user_message_queued, user_messages_dropped)"
+    }
+  },
+  {
+    "case": "duplicate-nested",
+    "method": "POST",
+    "path": "create",
+    "request": "{\"session_id\":\"wire-review\",\"agent\":{\"yolo\":[1],\"yolo\":false},\"tags\":[\"\\ud800\"],\"tags\":null}",
+    "status": 200,
+    "response": {
+      "session_id": "wire-review",
+      "template_name": "default",
+      "workspace": null,
+      "backend": "file",
+      "parent_session_id": null,
+      "title": null
+    }
+  },
+  {
+    "case": "known-surrogate-content",
+    "method": "POST",
+    "path": "send",
+    "request": "{\"session_id\":\"wire-review\",\"content\":\"\\ud800\",\"request_id\":\"reject-scalar\"}",
+    "status": 400,
+    "response": {
+      "error": "bad_request",
+      "detail": "message content must be UTF-8 encodable (lone surrogates are not valid UTF-8)"
+    }
+  },
+  {
+    "case": "ghost-surrogate-content",
+    "method": "POST",
+    "path": "send",
+    "request": "{\"session_id\":\"ghost-wire\",\"content\":\"\\ud800\",\"request_id\":\"reject-ghost\"}",
+    "status": 404,
+    "response": {
+      "error": "not_found",
+      "detail": "session not found"
+    }
+  },
+  {
+    "case": "unknown-surrogate-key",
+    "method": "POST",
+    "path": "create",
+    "request": "{\"session_id\":\"ignore-unencodable-key\",\"\\ud800\": true}",
+    "status": 200,
+    "response": {
+      "session_id": "ignore-unencodable-key",
+      "template_name": "default",
+      "workspace": null,
+      "backend": "file",
+      "parent_session_id": null,
+      "title": null
+    }
+  },
+  {
+    "case": "duplicate-last-invalid",
+    "method": "POST",
+    "path": "send",
+    "request": "{\"session_id\":\"wire-review\",\"content\":\"discard\",\"content\":null}",
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Input should be a valid string"
+    }
+  },
+  {
+    "case": "duplicate-content",
+    "method": "POST",
+    "path": "send",
+    "request": "{\"session_id\":\"wire-review\",\"content\":\"discard\",\"content\":\"keep\",\"request_id\":\"dup-case\"}",
+    "status": 200,
+    "response": {
+      "ok": true,
+      "request_id": "dup-case"
+    }
+  }
+]
