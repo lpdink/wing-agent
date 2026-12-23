@@ -395,7 +395,15 @@ impl Store {
             );
         }
         for area in [StorageArea::Live, StorageArea::Archived] {
-            if let Some((path, metadata)) = self.owned_dir(id, area)?
+            let Some(parent) = self.area(area) else {
+                continue;
+            };
+            if !disk::optional(fs::symlink_metadata(&parent))?.is_some_and(|info| info.is_dir()) {
+                continue;
+            }
+            let path = parent.join(id);
+            if let Some(metadata) =
+                disk::optional(fs::symlink_metadata(&path))?.filter(Metadata::is_dir)
                 && (disk::regular(&path.join(METADATA), false)?.is_some()
                     || disk::regular(&path.join(HISTORY), false)?.is_some()
                     || disk::regular(&path.join(GZIP), false)?.is_some())
@@ -434,14 +442,24 @@ impl Store {
         let Some(root) = &self.root else {
             return Err(disk::changed("memory sessions cannot be archived"));
         };
-        let existing = self.owned_dir(id, from)?;
-        let destination = self.owned_dir(id, to)?;
-        match (&existing, &destination) {
-            (Some(_), Some(_)) => {
-                return Err(disk::changed(
-                    "session exists in both live and archive dirs",
-                ));
+        let existing = self
+            .owned_dir(id, from)
+            .map_err(|error| archive_move_error(id, from, error))?;
+        let target_parent = self.area(to).expect("file store");
+        let destination = (|| {
+            if disk::directory(&target_parent)?.is_none() {
+                return Ok(None);
             }
+            disk::optional(fs::symlink_metadata(target_parent.join(id)))
+        })()
+        .map_err(|error| archive_move_error(id, from, error))?;
+        if existing.is_some() && destination.is_some() {
+            return Err(disk::changed(&format!(
+                "session '{id}' exists in both live and archive dirs"
+            )));
+        }
+        let destination = destination.filter(Metadata::is_dir);
+        match (&existing, &destination) {
             (None, Some(_)) => {
                 if state.move_sync {
                     self.sync_move(root)?;
@@ -468,7 +486,7 @@ impl Store {
             if !content_on_disk(&path, Some(&metadata))? {
                 return Ok(None);
             }
-            disk::mkdir(&archive)?;
+            disk::mkdir(&archive).map_err(|error| archive_move_error(id, from, error))?;
             let title = if metadata
                 .get("session_name")
                 .and_then(Value::as_str)
@@ -492,11 +510,12 @@ impl Store {
             };
             Some((metadata, title))
         } else {
-            archive::unpack(&path, &self.jobs.stop, cancel)?;
+            archive::unpack(&path, &self.jobs.stop, cancel)
+                .map_err(|error| archive_move_error(id, from, error))?;
             None
         };
         self.jobs.check(cancel)?;
-        let target = self.area(to).expect("file store").join(id);
+        let target = target_parent.join(id);
         let entry = if let Some((metadata, title)) = info {
             let timestamp = chrono::Local::now()
                 .format("%Y-%m-%dT%H:%M:%S%.6f")
@@ -512,7 +531,9 @@ impl Store {
                 return Err(disk::changed("live destination has a different owner"));
             }
             self.jobs.check(cancel)?;
-            self.moves.rename_locked(&path, &target)?;
+            self.moves
+                .rename_locked(&path, &target)
+                .map_err(|error| archive_move_error(id, from, error))?;
         }
         state.entries = [None, None];
         state.lineage = None;
@@ -644,11 +665,36 @@ fn canonical_on_disk(root: &Path, id: &str) -> Result<Option<String>> {
             continue;
         }
         let path = parent.join(id);
-        if let Some(metadata) = disk::directory(&path)? {
-            return disk::actual_name(&path, &metadata).map(Some);
+        if let Some(metadata) = disk::optional(fs::symlink_metadata(&path))? {
+            if metadata.is_dir() {
+                return disk::actual_name(&path, &metadata).map(Some);
+            }
+            if metadata.is_symlink() {
+                return Err(disk::changed(
+                    "storage directory is occupied by a symbolic link",
+                ));
+            }
         }
     }
     Ok(None)
+}
+
+fn archive_move_error(id: &str, from: StorageArea, error: GatewayError) -> GatewayError {
+    if !matches!(error.kind, ErrorKind::Conflict | ErrorKind::Unavailable) {
+        return error;
+    }
+    let movement = match from {
+        StorageArea::Live => "to the archive",
+        StorageArea::Archived => "back from the archive",
+    };
+    GatewayError {
+        kind: ErrorKind::Conflict,
+        detail: format!(
+            "session '{id}' could not be moved {movement}: {}",
+            error.detail
+        ),
+        source: Some(error.into()),
+    }
 }
 
 fn archive_title<T>(result: Result<Option<T>>, area: StorageArea, id: &str) -> Result<Option<T>> {
@@ -801,6 +847,9 @@ impl SessionStore for Store {
         area: StorageArea,
         cancel: CancellationToken,
     ) -> Result<ResultStream<StoredSummary>> {
+        if area == StorageArea::Archived && self.root.is_some() {
+            return self.archived_summaries(cancel).await;
+        }
         let store = self.clone();
         let mut names = if let Some(path) = self.area(area) {
             scan::directories(self.jobs.clone(), path, cancel.clone()).await?

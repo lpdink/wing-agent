@@ -1580,6 +1580,21 @@ async fn broken_archive_titles_do_not_hide_healthy_sessions() {
         fs::remove_file(path.join(HISTORY)).unwrap();
         fs::write(path.join(disk::GZIP), contents).unwrap();
     }
+    let indexed: Vec<_> = storage
+        .file
+        .summaries(StorageArea::Archived, cancel.clone())
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(indexed.len(), 4);
+    assert!(
+        indexed
+            .iter()
+            .all(|summary| summary.first_user_message.as_deref() == Some("recoverable title"))
+    );
+    fs::remove_file(paths.sessions.join(".archive/index.json")).unwrap();
     let results: Vec<_> = storage
         .file
         .summaries(StorageArea::Archived, cancel.clone())
