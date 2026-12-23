@@ -1,0 +1,221 @@
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread::{self, JoinHandle},
+};
+
+use async_trait::async_trait;
+use futures_util::future::{BoxFuture, FutureExt, Shared};
+use rusqlite::Connection;
+use tokio::{
+    runtime::Handle,
+    sync::{mpsc, oneshot},
+};
+
+use super::{
+    check_cancelled,
+    connection::{self, Kind, STEADY_BUSY},
+    rollback, sqlite_error, unavailable,
+};
+use crate::boundary::{
+    CancellationToken, ErrorKind, GatewayError, Result, Shutdown,
+    storage::{Database, SqliteJob},
+};
+
+pub(super) const QUEUE_CAPACITY: usize = 64;
+
+type Thread = JoinHandle<Result<()>>;
+
+struct Work {
+    job: SqliteJob,
+    reply: oneshot::Sender<Result<()>>,
+}
+
+pub(super) struct Port {
+    tx: mpsc::Sender<Work>,
+    stop: CancellationToken,
+}
+
+#[async_trait]
+impl Database for Port {
+    async fn execute(&self, job: SqliteJob, cancel: &CancellationToken) -> Result<()> {
+        check_cancelled(cancel)?;
+        if self.stop.is_cancelled() {
+            return Err(closed());
+        }
+        let (reply, result) = oneshot::channel();
+        self.tx
+            .try_send(Work { job, reply })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => {
+                    GatewayError::new(ErrorKind::Overloaded, "SQLite queue is full")
+                }
+                mpsc::error::TrySendError::Closed(_) => closed(),
+            })?;
+        result.await.map_err(|_| {
+            GatewayError::new(
+                ErrorKind::WriteUncertain,
+                "SQLite owner exited without settling an accepted job",
+            )
+        })?
+    }
+}
+
+fn closed() -> GatewayError {
+    GatewayError::new(ErrorKind::Unavailable, "SQLite owner is closed")
+}
+
+pub(super) fn start(
+    path: PathBuf,
+    kind: Kind,
+    stop: CancellationToken,
+) -> Result<(Arc<Port>, Thread, oneshot::Receiver<()>)> {
+    let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
+    let (ready, started) = oneshot::channel();
+    let port = Arc::new(Port {
+        tx,
+        stop: stop.clone(),
+    });
+    let runtime = Handle::current();
+    let worker = thread::Builder::new()
+        .name(kind.name().into())
+        .spawn(move || run(runtime, path, kind, rx, stop, ready))
+        .map_err(|error| unavailable("Cannot start SQLite owner", error))?;
+    Ok((port, worker, started))
+}
+
+enum State {
+    Active(Option<Connection>),
+    Disabled(Arc<GatewayError>),
+}
+
+impl State {
+    fn execute(&mut self, path: &Path, job: SqliteJob) -> Result<()> {
+        let slot = match self {
+            Self::Active(slot) => slot,
+            Self::Disabled(error) => return Err(unavailable(error.detail.clone(), error.clone())),
+        };
+        let conn = match slot {
+            Some(conn) => conn,
+            None => slot.insert(connection::connect(
+                path,
+                Kind::Memory,
+                &CancellationToken::new(),
+            )?),
+        };
+        let mut result = catch_unwind(AssertUnwindSafe(|| job(conn))).unwrap_or_else(|_| {
+            Err(GatewayError::new(
+                ErrorKind::WriteUncertain,
+                "SQLite job panicked; verify its effects before retrying",
+            ))
+        });
+        if !conn.is_autocommit() {
+            if let Err(error) = rollback(conn) {
+                self.disable(path, error);
+                return Err(GatewayError::new(
+                    ErrorKind::WriteUncertain,
+                    "SQLite rollback failed; connection disabled",
+                ));
+            }
+            if result.is_ok() {
+                result = Err(GatewayError::new(
+                    ErrorKind::Internal,
+                    "SQLite job returned with an uncommitted transaction",
+                ));
+            }
+        }
+        if let Err(error) = conn.busy_timeout(STEADY_BUSY) {
+            self.disable(path, sqlite_error(error));
+        }
+        result
+    }
+
+    fn disable(&mut self, path: &Path, error: GatewayError) {
+        tracing::error!(path = %path.display(), cause = ?error, "SQLite connection disabled");
+        *self = Self::Disabled(Arc::new(error));
+    }
+}
+
+fn run(
+    runtime: Handle,
+    path: PathBuf,
+    kind: Kind,
+    mut rx: mpsc::Receiver<Work>,
+    stop: CancellationToken,
+    ready: oneshot::Sender<()>,
+) -> Result<()> {
+    let mut state = State::Active(None);
+    if kind == Kind::Main {
+        match connection::connect(&path, kind, &stop) {
+            Ok(conn) => state = State::Active(Some(conn)),
+            Err(error) if error.kind == ErrorKind::Cancelled => return Ok(()),
+            Err(error) => state.disable(&path, error),
+        }
+    }
+    let _ = ready.send(());
+
+    loop {
+        let work = runtime.block_on(async {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => rx.close(),
+                work = rx.recv() => return work,
+            }
+            rx.recv().await
+        });
+        let Some(work) = work else { break };
+        let result = state.execute(&path, work.job);
+        if let Err(Err(error)) = work.reply.send(result) {
+            tracing::warn!(database = kind.name(), cause = %error, "SQLite job failed after the waiter dropped");
+        }
+    }
+    if let State::Active(Some(conn)) = state {
+        conn.close()
+            .map_err(|(_, error)| unavailable("Cannot close SQLite connection", error))?;
+    }
+    Ok(())
+}
+
+type Joined = Shared<BoxFuture<'static, std::result::Result<(), Arc<GatewayError>>>>;
+
+pub(super) struct Owners {
+    stop: CancellationToken,
+    joined: Joined,
+}
+
+impl Owners {
+    pub(super) fn new(stop: CancellationToken, main: Thread, memory: Thread) -> Self {
+        let joined = async move {
+            tokio::task::spawn_blocking(move || {
+                let main = join(main);
+                let memory = join(memory);
+                main.and(memory)
+            })
+            .await
+            .map_err(|error| unavailable("SQLite join task failed", error))?
+            .map_err(Arc::new)
+        }
+        .boxed()
+        .shared();
+        Self { stop, joined }
+    }
+}
+
+fn join(thread: Thread) -> Result<()> {
+    thread
+        .join()
+        .map_err(|_| GatewayError::new(ErrorKind::Internal, "SQLite owner panicked"))?
+}
+
+#[async_trait]
+impl Shutdown for Owners {
+    async fn shutdown(&self) -> Result<()> {
+        self.stop.cancel();
+        self.joined.clone().await.map_err(|error| GatewayError {
+            kind: error.kind,
+            detail: error.detail.clone(),
+            source: Some(anyhow::Error::new(error)),
+        })
+    }
+}

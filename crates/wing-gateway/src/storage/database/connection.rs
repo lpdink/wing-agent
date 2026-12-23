@@ -1,0 +1,248 @@
+use std::{
+    fs,
+    io::{self, ErrorKind as IoErrorKind},
+    path::Path,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+
+use super::{check_cancelled, is_busy, sqlite_error, unavailable};
+use crate::boundary::{CancellationToken, ErrorKind, GatewayError, Result};
+
+const MIGRATIONS: [&str; 8] = [
+    include_str!("v1.sql"),
+    include_str!("v2.sql"),
+    include_str!("v3.sql"),
+    include_str!("v4.sql"),
+    include_str!("v5.sql"),
+    include_str!("v6.sql"),
+    include_str!("v7.sql"),
+    include_str!("v8.sql"),
+];
+const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
+const MAIN_OPEN_BUDGET: Duration = Duration::from_secs(2);
+const OPEN_BUSY: Duration = Duration::from_millis(200);
+pub(super) const STEADY_BUSY: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Main,
+    Memory,
+}
+
+impl Kind {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Main => "wing.db",
+            Self::Memory => "memory.db",
+        }
+    }
+}
+
+pub(super) fn connect(path: &Path, kind: Kind, cancel: &CancellationToken) -> Result<Connection> {
+    let budget = match kind {
+        Kind::Main => MAIN_OPEN_BUDGET,
+        Kind::Memory => STEADY_BUSY,
+    };
+    let deadline = Instant::now() + budget;
+    let mut backoff = Duration::from_millis(50);
+    loop {
+        check_cancelled(cancel)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match connect_once(path, kind, OPEN_BUSY.min(remaining), cancel) {
+            Err(error) if retryable(&error) && Instant::now() < deadline => {
+                std::thread::sleep(backoff.min(deadline.saturating_duration_since(Instant::now())));
+                backoff = (backoff + Duration::from_millis(50)).min(OPEN_BUSY);
+            }
+            result => return result,
+        }
+    }
+}
+
+fn retryable(error: &GatewayError) -> bool {
+    error
+        .source
+        .as_ref()
+        .and_then(|cause| cause.downcast_ref())
+        .is_some_and(is_busy)
+}
+
+fn connect_once(
+    path: &Path,
+    kind: Kind,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<Connection> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let memory_path;
+    let (path, flags) = if kind == Kind::Memory {
+        prepare_memory(path, parent)
+            .map_err(|error| unavailable("Cannot prepare Memory database files", error))?;
+        memory_path = fs::canonicalize(parent)
+            .map_err(|error| unavailable("Cannot resolve Memory database directory", error))?
+            .join("memory.db");
+        (
+            memory_path.as_path(),
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+    } else {
+        fs::create_dir_all(parent)
+            .map_err(|error| unavailable("Cannot create SQLite directory", error))?;
+        (
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+    };
+    let mut conn = Connection::open_with_flags(path, flags).map_err(sqlite_error)?;
+    conn.busy_timeout(timeout).map_err(sqlite_error)?;
+    let version = if kind == Kind::Main {
+        checked_version(&conn)?
+    } else {
+        0
+    };
+    if conn.is_readonly("main").map_err(sqlite_error)? {
+        return Err(GatewayError::new(
+            ErrorKind::Unavailable,
+            "SQLite database is read-only",
+        ));
+    }
+    let mode: String = conn
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .map_err(sqlite_error)?;
+    if mode != "wal" {
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+            .map_err(sqlite_error)?;
+        if mode != "wal" {
+            return Err(GatewayError::new(
+                ErrorKind::Unavailable,
+                "SQLite could not enable WAL",
+            ));
+        }
+    }
+    let synchronous = if kind == Kind::Main { "NORMAL" } else { "FULL" };
+    conn.pragma_update(None, "synchronous", synchronous)
+        .map_err(sqlite_error)?;
+    if kind == Kind::Main {
+        migrate(&mut conn, version, cancel)?;
+    }
+    conn.busy_timeout(STEADY_BUSY).map_err(sqlite_error)?;
+    Ok(conn)
+}
+
+fn checked_version(conn: &Connection) -> Result<i64> {
+    let version = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(sqlite_error)?;
+    if !(0..=SCHEMA_VERSION).contains(&version) {
+        return Err(GatewayError::new(
+            ErrorKind::Unavailable,
+            format!("Unsupported wing.db schema version {version} (supports 0–{SCHEMA_VERSION})"),
+        ));
+    }
+    Ok(version)
+}
+
+fn migrate(conn: &mut Connection, current: i64, cancel: &CancellationToken) -> Result<()> {
+    for (index, script) in MIGRATIONS.iter().enumerate().skip(current as usize) {
+        check_cancelled(cancel)?;
+        let version = index as i64 + 1;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_error)?;
+        if checked_version(&tx)? < version {
+            tx.execute_batch(script)
+                .map_err(|error| migration_error(version, error))?;
+            tx.pragma_update(None, "user_version", version)
+                .map_err(|error| migration_error(version, error))?;
+        }
+        tx.commit()
+            .map_err(|error| migration_error(version, error))?;
+    }
+    Ok(())
+}
+
+fn migration_error(version: i64, error: rusqlite::Error) -> GatewayError {
+    let mut error = sqlite_error(error);
+    error.detail = format!("wing.db migration {version}: {}", error.detail);
+    error
+}
+
+fn prepare_memory(path: &Path, parent: &Path) -> io::Result<()> {
+    static CREATE_FILE: Mutex<()> = Mutex::new(());
+    let mut dir = fs::DirBuilder::new();
+    dir.recursive(true);
+    let mut file = fs::OpenOptions::new();
+    file.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        dir.mode(0o700);
+        file.mode(0o600);
+    }
+    dir.create(parent)?;
+    {
+        // Closing a raw fd for an existing SQLite inode can release this process's locks.
+        let _create = CREATE_FILE.lock().unwrap();
+        match file.open(path) {
+            Ok(_) => (),
+            Err(error) if error.kind() == IoErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error),
+        }
+    }
+    for name in [
+        "memory.db",
+        "memory.db-wal",
+        "memory.db-shm",
+        "memory.db-journal",
+    ] {
+        let file = parent.join(name);
+        match file.symlink_metadata() {
+            Ok(metadata) if metadata.is_file() => restrict_mode(&file, &metadata)?,
+            Ok(_) => {
+                return Err(io::Error::new(
+                    IoErrorKind::InvalidData,
+                    "Memory database files must be regular files",
+                ));
+            }
+            Err(error) if error.kind() == IoErrorKind::NotFound && name != "memory.db" => (),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restrict_mode(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
+    use nix::{
+        fcntl::AT_FDCWD,
+        sys::stat::{FchmodatFlags, Mode, fchmodat},
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = metadata.permissions().mode() & 0o7777;
+    let private = mode & 0o600;
+    if mode != private {
+        fchmodat(
+            AT_FDCWD,
+            path,
+            Mode::from_bits_truncate(private),
+            FchmodatFlags::NoFollowSymlink,
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn restrict_mode(_path: &Path, _metadata: &fs::Metadata) -> io::Result<()> {
+    Ok(())
+}
