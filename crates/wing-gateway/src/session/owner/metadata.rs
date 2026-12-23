@@ -307,18 +307,26 @@ pub(super) fn record_model(meta: &mut Document, binding: &ModelBinding) {
     put(meta, "provider_name", json!(binding.provider_name));
 }
 
+pub(super) fn resolve_template(
+    config: &dyn ConfigSnapshot,
+    template: Option<&str>,
+    fallback: bool,
+) -> Result<crate::boundary::config::AgentTemplate> {
+    match config.template(template) {
+        Err(e) if fallback && matches!(e.kind, ErrorKind::NotFound | ErrorKind::InvalidInput) => {
+            config.template(None)
+        }
+        result => result,
+    }
+}
+
 pub(super) fn template_settings(
     config: &dyn ConfigSnapshot,
     template: Option<&str>,
     meta: &Document,
     fallback: bool,
 ) -> Result<(String, AgentSettings)> {
-    let template = match config.template(template) {
-        Err(e) if fallback && matches!(e.kind, ErrorKind::NotFound | ErrorKind::InvalidInput) => {
-            config.template(None)?
-        }
-        result => result?,
-    };
+    let template = resolve_template(config, template, fallback)?;
     let model = recorded_model(config, meta)?.unwrap_or(template.model);
     let settings = AgentSettings {
         model,
