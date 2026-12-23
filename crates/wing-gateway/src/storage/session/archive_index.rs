@@ -56,6 +56,13 @@ struct Index {
 
 fn read(root: &Path) -> Result<Index> {
     use std::io::Read;
+    if disk::directory(root)?.is_none() {
+        return Ok(Index {
+            entries: Vec::new(),
+            bytes: None,
+            dirty: false,
+        });
+    }
     let Some(file) = disk::regular(&root.join("index.json"), false)? else {
         return Ok(Index {
             entries: Vec::new(),
@@ -99,6 +106,49 @@ fn read(root: &Path) -> Result<Index> {
     })
 }
 
+pub(super) struct CreationHints {
+    entries: HashMap<String, ArchiveEntry>,
+    modified: Option<std::time::SystemTime>,
+}
+
+pub(super) fn creation_hints(root: &Path) -> Result<CreationHints> {
+    if disk::directory(root)?.is_none() {
+        return Ok(CreationHints {
+            entries: HashMap::new(),
+            modified: None,
+        });
+    }
+    let path = root.join("index.json");
+    let before = disk::optional(fs::symlink_metadata(&path))?.filter(|info| info.is_file());
+    let index = read(root)?;
+    let after = disk::optional(fs::symlink_metadata(&path))?.filter(|info| info.is_file());
+    let stable = before.as_ref().map(disk::file_key) == after.as_ref().map(disk::file_key);
+    let modified = if stable {
+        after.and_then(|info| info.modified().ok())
+    } else {
+        None
+    };
+    Ok(CreationHints {
+        entries: index
+            .entries
+            .into_iter()
+            .map(|entry| (entry.id.clone(), entry))
+            .collect(),
+        modified,
+    })
+}
+
+impl CreationHints {
+    pub(super) fn get(&self, id: &str, directory: &fs::Metadata) -> Option<ArchiveEntry> {
+        let indexed = self.modified?;
+        let birth = directory.created().or_else(|_| directory.modified()).ok()?;
+        if birth > indexed || disk::changed_at(directory).is_some_and(|changed| changed > indexed) {
+            return None;
+        }
+        self.entries.get(id).cloned()
+    }
+}
+
 fn read_for_listing(root: &Path) -> Option<Index> {
     match read(root) {
         Ok(index) => Some(index),
@@ -129,7 +179,7 @@ fn write(root: &Path, rows: &[ArchiveEntry]) -> Result<()> {
             "archive index exceeds write budget",
         ));
     }
-    disk::atomic(&root.join("index.json"), &data)
+    disk::atomic_visible(&root.join("index.json"), &data)
 }
 
 fn names(root: &Path) -> Result<Vec<String>> {
@@ -602,64 +652,37 @@ impl Store {
         };
         let name = id.clone();
         let owner = self.clone();
-        let mut presence = self
-            .at(&id, cancel, move |state| {
-                let mut presence = absent;
-                if state.stage.is_some() {
-                    return Ok(presence);
-                }
-                if owner.root.is_none() {
-                    presence.live = owner.resolved_at(state, &name)?;
-                    return Ok(presence);
-                }
-                let path = owner
-                    .area(StorageArea::Live)
-                    .expect("file store")
-                    .join(&name);
-                if let Some(info) =
-                    disk::optional(fs::symlink_metadata(&path))?.filter(std::fs::Metadata::is_dir)
-                {
-                    let metadata = disk::json_object(&path.join(disk::METADATA))?;
-                    presence.archivable = content_on_disk(&path, metadata.as_ref())?;
-                    presence.live =
-                        Some(owner.stamp(state, &name, StorageArea::Live, disk::entry_id(&info)));
-                }
-                Ok(presence)
-            })
-            .await?;
-        if let Some(root) = self.area(StorageArea::Archived) {
-            let requested = id.to_owned();
-            if let Some(name) = self
-                .jobs
-                .background(cancel, move || {
-                    if disk::optional(fs::symlink_metadata(&root))?
-                        .is_some_and(|info| info.is_file())
-                    {
-                        return Ok(None);
-                    }
-                    canonical(&root, &requested)
-                })
-                .await?
-            {
-                let owner = self.clone();
-                let actual = name.clone();
-                presence.archived = self
-                    .at(&name, cancel, move |state| {
-                        Ok(owner
-                            .owned_dir(&actual, StorageArea::Archived)?
-                            .map(|(_, info)| {
-                                owner.stamp(
-                                    state,
-                                    &actual,
-                                    StorageArea::Archived,
-                                    disk::entry_id(&info),
-                                )
-                            }))
-                    })
-                    .await?;
+        self.at(&id, cancel, move |state| {
+            let mut presence = absent;
+            if state.stage.is_some() {
+                return Ok(presence);
             }
-        }
-        Ok(presence)
+            if owner.root.is_none() {
+                presence.live = owner.resolved_at(state, &name)?;
+                return Ok(presence);
+            }
+            if let Some((path, info)) = owner.owned_dir(&name, StorageArea::Live)? {
+                let metadata = disk::json_object(&path.join(disk::METADATA))?;
+                presence.archivable = content_on_disk(&path, metadata.as_ref())?;
+                presence.live =
+                    Some(owner.stamp(state, &name, StorageArea::Live, disk::entry_id(&info)));
+            }
+            let root = owner.area(StorageArea::Archived).expect("file store");
+            if disk::optional(fs::symlink_metadata(&root))?.is_some_and(|info| info.is_dir())
+                && let Some((path, info)) = owner.owned_dir(&name, StorageArea::Archived)?
+            {
+                let actual = disk::actual_name(&path, &info)?;
+                if actual != name {
+                    return Err(disk::changed(
+                        "archive alias has a different directory owner",
+                    ));
+                }
+                presence.archived =
+                    Some(owner.stamp(state, &actual, StorageArea::Archived, disk::entry_id(&info)));
+            }
+            Ok(presence)
+        })
+        .await
     }
 
     pub async fn summary(

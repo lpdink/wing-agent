@@ -10,6 +10,8 @@ use crate::boundary::{CancellationToken, Document, Result, ResultStream};
 use super::{Generation, State, Store, append, disk, index, scan, write_uncertain};
 
 const MARKER: &str = ".wing-publication.json";
+const SETTLED: &str = ".wing-publication-settled.json";
+const ABORTED: &str = ".wing-publication-aborted.json";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,6 +27,14 @@ pub struct PublicationReceipt {
     kind: PublicationKind,
     identity: String,
     metadata_digest: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicationEvidence {
+    version: u8,
+    digest: [u8; 32],
+    receipt: Box<serde_json::value::RawValue>,
 }
 
 impl PublicationReceipt {
@@ -56,8 +66,15 @@ impl PublicationReceipt {
     }
 
     pub(super) fn install(&self, path: &Path) -> Result<()> {
-        let bytes =
-            serde_json::to_vec(self).map_err(|_| disk::invalid("invalid storage publication"))?;
+        let receipt = serde_json::value::to_raw_value(self)
+            .map_err(|_| disk::invalid("invalid storage publication"))?;
+        let evidence = PublicationEvidence {
+            version: 1,
+            digest: Sha256::digest(receipt.get()).into(),
+            receipt,
+        };
+        let bytes = serde_json::to_vec(&evidence)
+            .map_err(|_| disk::invalid("invalid storage publication"))?;
         disk::atomic(&path.join(MARKER), &bytes)
     }
 
@@ -73,8 +90,12 @@ impl PublicationReceipt {
 }
 
 pub(super) fn read(path: &Path, id: &str) -> Result<Option<PublicationReceipt>> {
+    read_receipt(path, id, MARKER)
+}
+
+fn read_receipt(path: &Path, id: &str, name: &str) -> Result<Option<PublicationReceipt>> {
     let read = (|| {
-        let Some(mut file) = disk::regular(&path.join(MARKER), false)? else {
+        let Some(mut file) = disk::regular(&path.join(name), false)? else {
             return Ok(None);
         };
         let mut bytes = Vec::new();
@@ -82,7 +103,14 @@ pub(super) fn read(path: &Path, id: &str) -> Result<Option<PublicationReceipt>> 
             .take(4097)
             .read_to_end(&mut bytes)
             .map_err(disk::io)?;
-        let receipt: PublicationReceipt = serde_json::from_slice(&bytes)
+        let evidence: PublicationEvidence = serde_json::from_slice(&bytes)
+            .map_err(|_| disk::invalid("invalid storage publication evidence"))?;
+        if evidence.version != 1
+            || <[u8; 32]>::from(Sha256::digest(evidence.receipt.get())) != evidence.digest
+        {
+            return Err(disk::invalid("storage publication integrity check failed"));
+        }
+        let receipt: PublicationReceipt = serde_json::from_str(evidence.receipt.get())
             .map_err(|_| disk::invalid("invalid storage publication receipt"))?;
         if receipt.id != id || bytes.len() > 4096 {
             return Err(disk::invalid("invalid storage publication identity"));
@@ -121,19 +149,58 @@ pub(super) fn finish(
         disk::sync_directory(root).map_err(write_uncertain)?;
     }
     disk::sync_directory(path).map_err(write_uncertain)?;
-    disk::optional(fs::remove_file(path.join(MARKER))).map_err(write_uncertain)?;
-    disk::sync_directory(path).map_err(write_uncertain)?;
+    install_outcome(path, receipt, SETTLED)?;
     state.publication = None;
     state.fork_sync = None;
-    state.entries[index(StorageArea::Live)] = Some(Generation {
-        identity: disk::entry_id(&directory),
-        number: receipt.generation,
-    });
-    Ok(StoredSession {
+    store.moves.revision.fetch_add(1, super::Ordering::SeqCst);
+    Ok(published(state, receipt, &directory))
+}
+
+pub(super) fn has_outcome(path: &Path) -> Result<bool> {
+    Ok(disk::regular(&path.join(SETTLED), false)?.is_some()
+        || disk::regular(&path.join(ABORTED), false)?.is_some())
+}
+
+pub(super) fn invalidate_outcomes(path: &Path) -> Result<()> {
+    for name in [SETTLED, ABORTED] {
+        disk::optional(fs::remove_file(path.join(name))).map_err(write_uncertain)?;
+    }
+    disk::sync_directory(path).map_err(write_uncertain)
+}
+
+fn install_outcome(path: &Path, receipt: &PublicationReceipt, name: &str) -> Result<()> {
+    if read(path, &receipt.id)?.is_some() {
+        fs::rename(path.join(MARKER), path.join(name))
+            .map_err(disk::io)
+            .map_err(write_uncertain)?;
+    } else if read_receipt(path, &receipt.id, name)?.as_ref() != Some(receipt) {
+        return Err(append::fenced(
+            "publication outcome changed before confirmation",
+        ));
+    }
+    disk::sync_directory(path).map_err(write_uncertain)
+}
+
+fn published(
+    state: &mut State,
+    receipt: &PublicationReceipt,
+    directory: &fs::Metadata,
+) -> StoredSession {
+    let area = StorageArea::Live;
+    let identity = disk::entry_id(directory);
+    let slot = &mut state.entries[index(area)];
+    if slot.as_ref().is_none_or(|entry| entry.identity != identity) {
+        *slot = Some(Generation {
+            identity,
+            number: receipt.generation,
+        });
+    }
+    let entry = slot.as_ref().expect("published directory generation");
+    StoredSession {
         id: receipt.id.clone(),
-        area: StorageArea::Live,
-        generation: receipt.generation,
-    })
+        area,
+        generation: entry.number,
+    }
 }
 
 pub(super) fn save_first(
@@ -151,7 +218,7 @@ pub(super) fn save_first(
     receipt.install(path)?;
     state.publication = Some(receipt.clone());
     disk::sync_directory(path).map_err(write_uncertain)?;
-    disk::atomic(&path.join(disk::METADATA), &bytes).map_err(write_uncertain)?;
+    disk::atomic_visible(&path.join(disk::METADATA), &bytes).map_err(write_uncertain)?;
     finish(store, state, path, &receipt)?;
     Ok(())
 }
@@ -186,9 +253,12 @@ impl Store {
         if !disk::valid_id(id) {
             return Err(disk::invalid("invalid publication session id"));
         }
+        let Some(name) = self.canonical(id, cancel).await? else {
+            return Ok(None);
+        };
         let owner = self.clone();
-        let name = id.to_owned();
-        self.at(id, cancel, move |state| {
+        let scope = name.clone();
+        self.at(&scope, cancel, move |state| {
             let Some((path, _)) = owner.owned_dir(&name, StorageArea::Live)? else {
                 return Ok(None);
             };
@@ -234,27 +304,38 @@ impl Store {
         let owner = self.clone();
         let expected = receipt.clone();
         self.at(&receipt.id, cancel, move |state| {
+            owner.check_move_write(state, &expected.id)?;
             let Some((path, _)) = owner.owned_dir(&expected.id, StorageArea::Live)? else {
-                return Ok(None);
+                return Err(disk::changed("publication target no longer exists"));
             };
-            let Some(actual) = read(&path, &expected.id)?.or_else(|| state.publication.clone())
-            else {
-                return Ok(None);
-            };
-            if actual != expected {
-                return Err(disk::changed("publication receipt has been superseded"));
+            let directory = expected.check_directory(&path).map_err(write_uncertain)?;
+            let active = read(&path, &expected.id)?.or_else(|| state.publication.clone());
+            if let Some(actual) = active {
+                if actual != expected {
+                    return Err(disk::changed("publication receipt has been superseded"));
+                }
+                state.publication = Some(expected.clone());
+                if expected.kind == PublicationKind::Creation
+                    && disk::regular(&path.join(disk::METADATA), false)?.is_none()
+                {
+                    install_outcome(&path, &expected, ABORTED)?;
+                    state.publication = None;
+                    return Ok(None);
+                }
+                return finish(&owner, state, &path, &expected).map(Some);
             }
-            if expected.kind == PublicationKind::Creation
-                && disk::regular(&path.join(disk::METADATA), false)?.is_none()
-            {
-                expected.check_directory(&path)?;
-                disk::optional(fs::remove_file(path.join(MARKER))).map_err(write_uncertain)?;
+            if let Some(done) = read_receipt(&path, &expected.id, SETTLED)? {
+                if done != expected {
+                    return Err(disk::changed("publication receipt has been superseded"));
+                }
                 disk::sync_directory(&path).map_err(write_uncertain)?;
-                state.publication = None;
+                return Ok(Some(published(state, &expected, &directory)));
+            }
+            if read_receipt(&path, &expected.id, ABORTED)?.as_ref() == Some(&expected) {
+                disk::sync_directory(&path).map_err(write_uncertain)?;
                 return Ok(None);
             }
-            state.publication = Some(expected.clone());
-            finish(&owner, state, &path, &expected).map(Some)
+            Err(disk::changed("publication outcome is unavailable"))
         })
         .await
     }
@@ -278,46 +359,43 @@ impl Store {
             };
             Box::pin(futures_util::stream::iter(ids.into_iter().map(Ok)))
         };
-        let (mut archived_hints, revision) = if area == StorageArea::Archived && self.root.is_some()
-        {
-            let (entries, revision) = self.archive_snapshot(&cancel).await?;
-            (
-                entries
-                    .into_iter()
-                    .map(|entry| (entry.id.clone(), entry))
-                    .collect(),
-                revision,
-            )
-        } else {
-            (std::collections::HashMap::new(), 0)
-        };
+        let hints = std::sync::Arc::new(std::sync::Mutex::new(None));
         let store = self.clone();
         Ok(Box::pin(async_stream::stream! {
             while let Some(next) = ids.next().await {
                 let id = match next { Ok(id) => id, Err(error) => { yield Err(error); continue; } };
                 let owner = store.clone();
                 let name = id.clone();
-                let hint = archived_hints.remove(&id);
+                let hints = hints.clone();
                 let result = store.at(&id, &cancel, move |state| {
                     if state.stage.is_some() || !owner.move_catalog_visible(state, &name)? { return Ok(None); }
-                    let hint = hint.filter(|_| owner.moves.unchanged(revision));
+                    let mut hint = None;
                     let (identity, metadata) = if let Some((path, info)) = owner.owned_dir(&name, area)? {
                         if incomplete(state, &path, &name)? { return Ok(None); }
+                        if append::initial_hidden(&path)? { return Ok(None); }
                         let metadata = match disk::read_bytes(&path.join(disk::METADATA))? {
                             Some(bytes) => match crate::storage::json::decode(&bytes) {
                                 Ok(Some(metadata)) => Some(metadata),
                                 _ => {
                                     tracing::warn!(session_id = %name, "legacy creation has invalid metadata; using available disk evidence");
-                                    hint.is_none().then(Document::new)
+                                    (area == StorageArea::Live).then(Document::new)
                                 }
                             },
                             None => None,
                         };
-                        if metadata.is_none() && hint.is_none()
-                            && (append::confirmed_limit(state, &path)?.or(state.confirmed) == Some(0)
+                        if metadata.is_none() {
+                            if area == StorageArea::Archived {
+                                let mut cache = super::lock(&hints)?;
+                                if cache.is_none() {
+                                    *cache = Some(super::archive_index::creation_hints(path.parent().expect("archive parent"))?);
+                                }
+                                hint = cache.as_ref().and_then(|index| index.get(&name, &info));
+                            }
+                            if hint.is_none() && (append::confirmed_limit(state, &path)?.or(state.confirmed) == Some(0)
                                 || (disk::regular(&path.join(disk::HISTORY), false)?.is_none()
                                     && disk::regular(&path.join(disk::GZIP), false)?.is_none()))
-                        { return Ok(None); }
+                            { return Ok(None); }
+                        }
                         (disk::entry_id(&info), metadata)
                     } else if owner.root.is_none() && (state.memory.metadata.is_some() || !state.memory.log.is_empty()) {
                         (String::new(), state.memory.metadata.clone())
