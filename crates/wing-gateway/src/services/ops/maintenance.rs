@@ -30,6 +30,7 @@ const RECLAIM_START: Duration = Duration::from_secs(15);
 const TERMINAL_INTERVAL: Duration = Duration::from_secs(60);
 const TERMINAL_IDLE: Duration = Duration::from_secs(30 * 60);
 const MIN_TICK: Duration = Duration::from_millis(10);
+const CATALOG_RETRIES: u32 = 6;
 
 #[async_trait]
 pub trait TerminalReaper: Send + Sync {
@@ -212,23 +213,23 @@ impl Maintenance {
         let _running = Running(&self.running);
         let metrics = &self.ops.metrics;
         tokio::join!(
-            periodic_with_request(
+            periodic_job(
                 metrics,
                 &stop,
                 "session-eviction",
                 self.eviction_interval,
                 self.eviction_interval,
                 || self.sessions.evict_idle(&stop),
-                None,
+                FollowUp::Regular,
             ),
-            periodic_with_request(
+            periodic_job(
                 metrics,
                 &stop,
                 "session-archive",
                 self.archive_start,
                 self.archive_interval,
                 || self.sessions.archive_stale(&stop),
-                None,
+                FollowUp::Regular,
             ),
             periodic(
                 metrics,
@@ -238,25 +239,26 @@ impl Maintenance {
                 Duration::from_secs(60),
                 || self.sessions.compress_archived(&stop)
             ),
-            periodic(
+            periodic_job(
                 metrics,
                 &stop,
                 "session-catalog",
-                Duration::ZERO,
-                DAY,
+                0.,
+                DAY.as_secs_f64(),
                 || self
                     .ops
                     .catalog
-                    .backfill(&self.stores, self.history.as_ref(), &stop)
+                    .backfill(&self.stores, self.history.as_ref(), &stop),
+                FollowUp::CatalogRetry,
             ),
-            periodic_with_request(
+            periodic_job(
                 metrics,
                 &stop,
                 "usage-rollup",
                 15.,
                 DAY.as_secs_f64(),
                 || self.advance_rollup(&stop),
-                Some(&self.ops.rollup.requested),
+                FollowUp::Requested(&self.ops.rollup.requested),
             ),
             periodic(metrics, &stop, "db-reclaim", RECLAIM_START, DAY, || {
                 self.reclaim(&stop)
@@ -291,38 +293,45 @@ pub(super) async fn periodic<T, F: Future<Output = Result<T>>>(
     interval: Duration,
     run: impl Fn() -> F,
 ) {
-    periodic_with_request(
+    periodic_job(
         metrics,
         stop,
         name,
         initial.as_secs_f64(),
         interval.as_secs_f64(),
         run,
-        None,
+        FollowUp::Regular,
     )
     .await;
 }
 
-async fn periodic_with_request<T, F: Future<Output = Result<T>>>(
+enum FollowUp<'a> {
+    Regular,
+    Requested(&'a Notify),
+    CatalogRetry,
+}
+
+async fn periodic_job<T, F: Future<Output = Result<T>>>(
     metrics: &Metrics,
     stop: &CancellationToken,
     name: &'static str,
     initial: f64,
     interval: f64,
     run: impl Fn() -> F,
-    request: Option<&Notify>,
+    follow_up: FollowUp<'_>,
 ) {
     let minimum = MIN_TICK.as_secs_f64();
     let mut scheduled = Instant::now();
     let mut delay = initial.max(minimum);
     let mut request_after = scheduled;
+    let mut failed_attempts = 0;
     loop {
         tokio::select! {
             biased;
             _ = stop.cancelled() => return,
             _ = wait_delay(scheduled, delay) => {},
             _ = async {
-                if let Some(request) = request {
+                if let FollowUp::Requested(request) = follow_up {
                     sleep_until(request_after).await;
                     request.notified().await;
                 } else {
@@ -333,6 +342,7 @@ async fn periodic_with_request<T, F: Future<Output = Result<T>>>(
         let began = Instant::now();
         let outcome = run().await;
         let elapsed = began.elapsed();
+        let succeeded = outcome.is_ok();
         match outcome {
             Ok(_) => metrics.job_finished(name, elapsed, true),
             Err(error) if stop.is_cancelled() && error.kind == ErrorKind::Cancelled => return,
@@ -343,7 +353,16 @@ async fn periodic_with_request<T, F: Future<Output = Result<T>>>(
         }
         scheduled = Instant::now();
         request_after = scheduled + SECOND;
-        delay = (interval - scheduled.duration_since(began).as_secs_f64()).max(minimum);
+        if !succeeded
+            && matches!(follow_up, FollowUp::CatalogRetry)
+            && failed_attempts < CATALOG_RETRIES
+        {
+            delay = f64::from(1_u32 << failed_attempts);
+            failed_attempts += 1;
+        } else {
+            failed_attempts = 0;
+            delay = (interval - scheduled.duration_since(began).as_secs_f64()).max(minimum);
+        }
     }
 }
 
@@ -379,7 +398,7 @@ mod tests {
     async fn huge_first_delay_stays_pending_until_cancelled() {
         let metrics = Metrics::new(config(true));
         let stop = CancellationToken::new();
-        let work = periodic_with_request(
+        let work = periodic_job(
             &metrics,
             &stop,
             "archive",
@@ -390,7 +409,7 @@ mod tests {
                 #[allow(unreachable_code)]
                 Ok(())
             },
-            None,
+            FollowUp::Regular,
         );
         tokio::pin!(work);
         assert!(

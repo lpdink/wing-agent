@@ -17,9 +17,9 @@ use crate::boundary::{
 use super::{cancelled, query, sql, stamp};
 
 const BATCH: usize = 128;
-const INSERT: &str = "INSERT OR IGNORE INTO session_catalog (session_id, created_at_ms, created_ts,
+const INSERT: &str = "INSERT INTO session_catalog (session_id, created_at_ms, created_ts,
     created_source, parent_session_id, forked_from, workspace, template_name, model_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (session_id) DO NOTHING";
 
 #[derive(Debug)]
 pub struct CatalogEntry {
@@ -277,7 +277,7 @@ impl Catalog {
                 } in entries
                 {
                     let (epoch, time) = time.stamp();
-                    added += stmt.execute(params![
+                    let changed = stmt.execute(params![
                         entry.session_id,
                         epoch,
                         time,
@@ -288,6 +288,17 @@ impl Catalog {
                         entry.template_name,
                         entry.model_id
                     ])?;
+                    if changed == 0 {
+                        let present: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM session_catalog WHERE session_id = ?)",
+                            [&entry.session_id],
+                            |row| row.get(0),
+                        )?;
+                        if !present {
+                            return Err(rusqlite::Error::StatementChangedRows(changed));
+                        }
+                    }
+                    added += changed;
                 }
                 Ok(added)
             };

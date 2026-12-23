@@ -165,6 +165,14 @@ fn step(conn: &mut rusqlite::Connection, cursor: Cursor) -> Result<Cursor> {
                 )
                 .map_err(sql)?;
             if deleted == 0 {
+                let remaining: bool = tx
+                    .query_row("SELECT EXISTS(SELECT 1 FROM usage_rollup)", [], |row| {
+                        row.get(0)
+                    })
+                    .map_err(sql)?;
+                if remaining {
+                    return Err(sql(rusqlite::Error::StatementChangedRows(deleted)));
+                }
                 Cursor::Replay(Default::default())
             } else {
                 Cursor::Clear
@@ -178,11 +186,15 @@ fn step(conn: &mut rusqlite::Connection, cursor: Cursor) -> Result<Cursor> {
             if advanced {
                 Cursor::Replay(offsets)
             } else {
-                tx.execute(
-                    "INSERT OR REPLACE INTO usage_rollup_meta (id, built) VALUES (1, 1)",
-                    [],
-                )
-                .map_err(sql)?;
+                let changed = tx
+                    .execute(
+                        "INSERT OR REPLACE INTO usage_rollup_meta (id, built) VALUES (1, 1)",
+                        [],
+                    )
+                    .map_err(sql)?;
+                if changed != 1 || !built(&tx).map_err(sql)? {
+                    return Err(sql(rusqlite::Error::StatementChangedRows(changed)));
+                }
                 Cursor::Ready
             }
         }
