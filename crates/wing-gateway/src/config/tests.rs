@@ -1241,7 +1241,7 @@ struct ReloadTrace {
     failures: std::sync::Mutex<std::collections::HashSet<&'static str>>,
     panics: std::sync::Mutex<std::collections::HashSet<&'static str>>,
     pause: std::sync::Mutex<Option<ReloadPause>>,
-    sources: std::sync::Mutex<Vec<Arc<dyn ConfigSource>>>,
+    sources: std::sync::Mutex<Vec<Arc<RuntimeConfigSource>>>,
 }
 
 struct ReloadPause {
@@ -1320,7 +1320,7 @@ impl crate::boundary::Shutdown for TraceHandle {
 #[async_trait::async_trait]
 impl RuntimeAssembler for TraceOwner {
     async fn configure_log(&self, level: &str, _stop: &CancellationToken) -> Result<()> {
-        assert!(matches!(level, "WARNING" | "INFO" | "ERROR"));
+        assert!(matches!(level, "WARNING" | "INFO" | "ERROR" | "CRITICAL"));
         self.0.execute("log level").await
     }
 
@@ -1355,7 +1355,7 @@ impl RuntimeAssembler for TraceOwner {
         })
     }
 
-    async fn start_background(
+    async fn prepare_background(
         &self,
         candidate: &PendingRuntime,
         _runtime: &PreparedRuntime,
@@ -1876,7 +1876,7 @@ async fn resource_discovery_supports_base_delimiters_and_current_invalid_metadat
     sandbox.config(MINIMAL.to_owned() + "commands: {paths: ['commands/*.md']}\n");
     sandbox.write(
         "commands/yaml.md",
-        "----  \nname: 17\naliases: [yes, 2]\n---\nPrompt\n",
+        "----  \nname: 17\naliases: [yes, 2, [one, two], {dir: 'quoted'}]\n---\nPrompt\n",
     );
     sandbox.write(
         "commands/json.md",
@@ -1899,6 +1899,16 @@ async fn resource_discovery_supports_base_delimiters_and_current_invalid_metadat
             .as_deref(),
         Some("JSON body")
     );
+    for alias in ["['one', 'two']", "{'dir': 'quoted'}"] {
+        assert_eq!(
+            boot.service
+                .expand_prompt(alias.into(), String::new())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Prompt")
+        );
+    }
     sandbox.write(
         "commands/json.md",
         "---\nheader without a closing delimiter\n",
@@ -2018,4 +2028,468 @@ async fn cancelled_shutdown_retains_the_unfinished_scope_for_a_retry() {
         trace.take_events(),
         ["close jobs", "close jobs", "close runtime"]
     );
+}
+
+#[tokio::test]
+async fn teardown_preserves_dependencies_until_a_failed_owner_is_joined() {
+    let sandbox = Sandbox::new();
+    sandbox.config(MINIMAL);
+    let service = sandbox.boot().await.service;
+    let trace = Arc::new(ReloadTrace::default());
+    service
+        .install_runtime(Arc::new(TraceOwner(trace.clone())))
+        .await
+        .unwrap();
+    trace.take_events();
+    trace.configure_failures(&["close jobs"]);
+    let result = service.drain_runtime().await;
+    assert!(matches!(result, Err(error) if error.detail.contains("close jobs")));
+    assert_eq!(trace.take_events(), ["close jobs"]);
+    assert!(service.active_runtime().unwrap().is_none());
+    trace.configure_failures(&[]);
+    assert!(service.drain_runtime().await.unwrap().is_none());
+    assert_eq!(trace.take_events(), ["close jobs", "close runtime"]);
+}
+
+struct FlushAfterJoin(Arc<ReloadTrace>);
+struct DrainedJobs(Arc<ReloadTrace>);
+
+#[async_trait::async_trait]
+impl RuntimeDrain for DrainedJobs {
+    async fn drain(&self) -> Result<Option<GatewayError>> {
+        self.0.execute("joined jobs").await?;
+        Ok(Some(GatewayError::new(
+            ErrorKind::Unavailable,
+            "late fsync failed",
+        )))
+    }
+}
+
+#[async_trait::async_trait]
+impl RuntimeAssembler for FlushAfterJoin {
+    async fn configure_log(&self, level: &str, stop: &CancellationToken) -> Result<()> {
+        TraceOwner(self.0.clone()).configure_log(level, stop).await
+    }
+    async fn assemble(
+        &self,
+        candidate: &PendingRuntime,
+        scope: &mut RuntimeScope,
+    ) -> Result<PreparedRuntime> {
+        TraceOwner(self.0.clone()).assemble(candidate, scope).await
+    }
+    async fn prepare_background(
+        &self,
+        _: &PendingRuntime,
+        _: &PreparedRuntime,
+        scope: &mut RuntimeScope,
+    ) -> Result<()> {
+        scope.register_drain(Arc::new(DrainedJobs(self.0.clone())))
+    }
+}
+
+#[tokio::test]
+async fn drained_flush_failure_is_visible_and_does_not_retain_dependencies() {
+    let sandbox = Sandbox::new();
+    sandbox.config(MINIMAL);
+    let service = sandbox.boot().await.service;
+    let trace = Arc::new(ReloadTrace::default());
+    service
+        .install_runtime(Arc::new(FlushAfterJoin(trace.clone())))
+        .await
+        .unwrap();
+    trace.take_events();
+    let warning = service.drain_runtime().await.unwrap().unwrap();
+    assert!(warning.detail.contains("late fsync failed"));
+    assert_eq!(trace.take_events(), ["joined jobs", "close runtime"]);
+    assert!(service.drain_runtime().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn cancellation_between_assembly_and_background_skips_preparation() {
+    let sandbox = Sandbox::new();
+    sandbox.config(MINIMAL);
+    let service = sandbox.boot().await.service;
+    let trace = Arc::new(ReloadTrace::default());
+    let (entered, release) = trace.pause_at("runtime");
+    let install = tokio::spawn({
+        let service = service.clone();
+        let trace = trace.clone();
+        async move {
+            service
+                .install_runtime(Arc::new(TraceOwner(trace)))
+                .await
+                .unwrap()
+        }
+    });
+    entered.await.unwrap();
+    let shutdown = service.drain_runtime();
+    tokio::pin!(shutdown);
+    assert!(futures_util::poll!(&mut shutdown).is_pending());
+    release.send(()).unwrap();
+    let activation = install.await.unwrap();
+    assert!(!activation.setup_mode_exited);
+    assert_eq!(
+        activation.reload.results.last().unwrap().name,
+        "background jobs"
+    );
+    assert!(!activation.reload.results.last().unwrap().ok);
+    assert_eq!(
+        trace.take_events(),
+        ["log level", "runtime", "close runtime"]
+    );
+    shutdown.await.unwrap();
+}
+
+struct GatedOwner {
+    trace: Arc<ReloadTrace>,
+    service: std::sync::Weak<ConfigService>,
+    path: PathBuf,
+    started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    written: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+#[derive(Default)]
+struct JoinFixture(tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>);
+
+#[async_trait::async_trait]
+impl crate::boundary::Shutdown for JoinFixture {
+    async fn shutdown(&self) -> Result<()> {
+        if let Some(task) = self.0.lock().await.take() {
+            task.await.unwrap();
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl RuntimeAssembler for GatedOwner {
+    async fn configure_log(&self, level: &str, stop: &CancellationToken) -> Result<()> {
+        TraceOwner(self.trace.clone())
+            .configure_log(level, stop)
+            .await
+    }
+    async fn assemble(
+        &self,
+        candidate: &PendingRuntime,
+        scope: &mut RuntimeScope,
+    ) -> Result<PreparedRuntime> {
+        TraceOwner(self.trace.clone())
+            .assemble(candidate, scope)
+            .await
+    }
+    async fn prepare_background(
+        &self,
+        _: &PendingRuntime,
+        _: &PreparedRuntime,
+        scope: &mut RuntimeScope,
+    ) -> Result<()> {
+        let join = Arc::new(JoinFixture::default());
+        scope.register(join.clone())?;
+        let (gate, service, path) = (scope.gate(), self.service.clone(), self.path.clone());
+        let started = self.started.lock().unwrap().take().unwrap();
+        let written = self.written.lock().unwrap().take().unwrap();
+        *join.0.lock().await = Some(tokio::spawn(async move {
+            started.send(()).unwrap();
+            if gate.wait().await.is_ok() {
+                let service = service.upgrade().unwrap();
+                let view = service.active_runtime().unwrap().unwrap();
+                assert_eq!(
+                    view.snapshot.effective()["gateway"]["auth"]["enabled"],
+                    true
+                );
+                assert!(matches!(
+                    service.access_mode().unwrap(),
+                    crate::platform::AccessMode::Operational(_)
+                ));
+                tokio::fs::write(path, b"published").await.unwrap();
+                written.send(()).unwrap();
+            }
+        }));
+        self.trace.execute("background jobs").await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn staged_background_can_do_real_work_only_after_publication() {
+    for fail in [true, false] {
+        let sandbox = Sandbox::new();
+        sandbox.config(MINIMAL.to_owned() + "gateway: {auth: {enabled: true}}\n");
+        let service = sandbox.boot().await.service;
+        let trace = Arc::new(ReloadTrace::default());
+        if fail {
+            trace.configure_failures(&["background jobs"]);
+        }
+        let marker = sandbox.root.path().join("first-job-marker");
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let (written, finished) = tokio::sync::oneshot::channel();
+        let owner = Arc::new(GatedOwner {
+            trace: trace.clone(),
+            service: Arc::downgrade(&service),
+            path: marker.clone(),
+            started: std::sync::Mutex::new(Some(started)),
+            written: std::sync::Mutex::new(Some(written)),
+        });
+        let (entered, release) = trace.pause_at("background jobs");
+        let install = tokio::spawn({
+            let service = service.clone();
+            async move { service.install_runtime(owner).await.unwrap() }
+        });
+        entered.await.unwrap();
+        waiting.await.unwrap();
+        assert!(!marker.exists());
+        assert!(service.active_runtime().unwrap().is_none());
+        release.send(()).unwrap();
+        let activated = install.await.unwrap();
+        assert_eq!(activated.setup_mode_exited, !fail);
+        if fail {
+            assert!(finished.await.is_err());
+            assert!(!marker.exists());
+        } else {
+            finished.await.unwrap();
+            assert_eq!(fs::read(&marker).unwrap(), b"published");
+        }
+        service.drain_runtime().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn settings_event_completes_after_disconnect_and_before_a_later_commit() {
+    let sandbox = Sandbox::new();
+    sandbox.config(MINIMAL);
+    let service = sandbox.boot().await.service;
+    let trace = Arc::new(ReloadTrace::default());
+    service
+        .install_runtime(Arc::new(TraceOwner(trace.clone())))
+        .await
+        .unwrap();
+    trace.configure_failures(&["provider"]);
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (entered, observed) = tokio::sync::oneshot::channel();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let first = tokio::spawn({
+        let service = service.clone();
+        let events = events.clone();
+        async move {
+            service
+                .save_and_activate_with(
+                    |path| commit_test_config(path, &(MINIMAL.to_owned() + "yolo: true\n")),
+                    move |_, fingerprint, activation| {
+                        Box::pin(async move {
+                            assert!(!activation.reload.ok);
+                            entered.send(()).unwrap();
+                            wait.await.unwrap();
+                            events.lock().unwrap().push(fingerprint.to_owned());
+                            Ok(())
+                        })
+                    },
+                )
+                .await
+        }
+    });
+    observed.await.unwrap();
+    let first_fingerprint = Disk::read(service.config_path()).fingerprint;
+    assert!(matches!(service.save_and_activate_with(
+        |_| -> Result<SettingsWrite<()>> { panic!("second write cannot cross publication") },
+        |_, _, _| Box::pin(async { panic!("second event cannot cross publication") }),
+    ).await, Err(error) if error.kind == ErrorKind::Overloaded));
+    first.abort();
+    assert!(matches!(first.await, Err(error) if error.is_cancelled()));
+    release.send(()).unwrap();
+    drop(service.control.admission.acquire().await.unwrap());
+    trace.configure_failures(&[]);
+    let approval = events.clone();
+    let second = service
+        .save_and_activate_with(
+            |path| commit_test_config(path, &(MINIMAL.to_owned() + "steer: false\n")),
+            move |_, fingerprint, activation| {
+                Box::pin(async move {
+                    assert!(activation.reload.ok);
+                    approval.lock().unwrap().push(fingerprint.to_owned());
+                    Ok(())
+                })
+            },
+        )
+        .await
+        .unwrap();
+    assert!(second.publication_error.is_none());
+    let second_fingerprint = Disk::read(service.config_path()).fingerprint;
+    assert_eq!(
+        *events.lock().unwrap(),
+        [first_fingerprint, second_fingerprint]
+    );
+    let failed_event = service
+        .save_and_activate_with(
+            |path| commit_test_config(path, MINIMAL),
+            |_, _, _| {
+                Box::pin(async {
+                    Err(GatewayError::new(ErrorKind::Overloaded, "event inbox full"))
+                })
+            },
+        )
+        .await
+        .unwrap();
+    assert!(failed_event.activation.unwrap().reload.ok);
+    assert!(
+        failed_event
+            .publication_error
+            .unwrap()
+            .detail
+            .contains("event inbox full")
+    );
+    service.drain_runtime().await.unwrap();
+}
+
+#[tokio::test]
+async fn unchanged_disk_can_retry_setup_without_emitting_a_commit_event() {
+    let sandbox = Sandbox::new();
+    sandbox.config(MINIMAL);
+    let service = sandbox.boot().await.service;
+    let trace = Arc::new(ReloadTrace::default());
+    trace.configure_failures(&["runtime"]);
+    let denied = service
+        .install_runtime(Arc::new(TraceOwner(trace.clone())))
+        .await
+        .unwrap();
+    assert!(!denied.setup_mode_exited);
+    trace.configure_failures(&[]);
+    let first = Disk::read(service.config_path()).fingerprint;
+    let retry = service
+        .save_and_activate_with(
+            move |_| {
+                Ok(SettingsWrite::Retry {
+                    value: 7,
+                    fingerprint: first,
+                })
+            },
+            |_, _, _| Box::pin(async { panic!("no write requires no commit event") }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.value, 7);
+    assert!(retry.activation.unwrap().setup_mode_exited);
+    service.drain_runtime().await.unwrap();
+}
+
+#[tokio::test]
+async fn startup_consumes_the_parsed_boot_configuration_and_source_follows_reload() {
+    let sandbox = Sandbox::new();
+    sandbox.config(PROBE);
+    let boot = sandbox.boot().await;
+    let startup = boot.bind_endpoint(None, None).unwrap();
+    let original = boot.service.current().unwrap();
+    sandbox.config("gateway: []\n");
+    let trace = Arc::new(ReloadTrace::default());
+    let service = boot.service;
+    assert!(
+        service
+            .install_runtime(Arc::new(TraceOwner(trace.clone())))
+            .await
+            .unwrap()
+            .reload
+            .ok
+    );
+    assert!(Arc::ptr_eq(&original, &service.current().unwrap()));
+    assert_eq!(
+        service.current().unwrap().effective()["gateway"]["port"],
+        startup.port
+    );
+    let source = trace.sources.lock().unwrap().last().unwrap().clone();
+    let resumed = source.current().unwrap();
+    let fallback = resumed.select_template(None, None).unwrap().model;
+    assert_eq!(
+        resumed
+            .restore_model(Some("preview-alt"), None, None, &fallback)
+            .binding
+            .provider_name,
+        "alt"
+    );
+    sandbox.config(MINIMAL);
+    assert!(service.reload().await.unwrap().ok);
+    let reloaded = source.current().unwrap();
+    assert!(Arc::ptr_eq(&reloaded, &service.current().unwrap()));
+    assert!(reloaded.model("preview-alt").is_err());
+    assert_eq!(
+        reloaded
+            .restore_model(
+                Some("preview-alt"),
+                Some("alt"),
+                Some("upstream-alt"),
+                &fallback
+            )
+            .origin,
+        ModelOrigin::Template
+    );
+    service.drain_runtime().await.unwrap();
+    assert!(source.current().is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dangling_workspace_symlink_is_followed_before_parent_components() {
+    use std::os::unix::fs::symlink;
+    let sandbox = Sandbox::new();
+    sandbox.config(MINIMAL);
+    sandbox.write("target/rules.md", "target rule");
+    sandbox.write("rules.md", "different rule");
+    symlink("target/absent", sandbox.root.path().join("alias")).unwrap();
+    let service = sandbox.boot().await.service;
+    for workspace in [
+        PathBuf::from("alias/.."),
+        sandbox.root.path().join("alias/.."),
+    ] {
+        let resources = service
+            .load_resources(Some(workspace), vec![], vec!["rules.md".into()])
+            .await
+            .unwrap();
+        let path = sandbox.root.path().join("target/rules.md");
+        assert_eq!(resources.rules[0].source.path, path.to_str().unwrap());
+        assert_eq!(
+            resources.system_prompt("base", "append"),
+            format!("base\n\nappend\n\n{}\n\ntarget rule", path.display())
+        );
+    }
+    symlink("cycle", sandbox.root.path().join("cycle")).unwrap();
+    assert!(
+        service
+            .load_resources(Some("cycle".into()), vec![], vec![])
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn normal_and_setup_auth_warning_wire_matches_actual_base() {
+    let expected: Value = serde_json::from_str(RELOAD_WIRE).unwrap();
+    for setup in [true, false] {
+        let sandbox = Sandbox::new();
+        sandbox.config(if setup { "gateway: []\n" } else { MINIMAL });
+        let service = sandbox.boot().await.service;
+        let trace = Arc::new(ReloadTrace::default());
+        service
+            .install_runtime(Arc::new(TraceOwner(trace)))
+            .await
+            .unwrap();
+        let saved = service
+            .save_and_activate(|path| {
+                commit_test_config(
+                    path,
+                    &(MINIMAL.to_owned()
+                        + "gateway: {auth: {enabled: true, keys: []}}\nlog: {level: CRITICAL}\n"),
+                )
+            })
+            .await
+            .unwrap();
+        let applied = saved.activation.unwrap();
+        let key = if setup {
+            "setup_auth_lockout_settings"
+        } else {
+            "normal_auth_lockout_settings"
+        };
+        assert_eq!(
+            json!({"reload": applied.reload, "warnings": applied.reload.warnings}),
+            expected[key]
+        );
+        assert_eq!(applied.setup_mode_exited, setup);
+        service.drain_runtime().await.unwrap();
+    }
 }

@@ -29,7 +29,8 @@ use crate::{
 pub use catalog::Problem;
 pub use reload::{
     ActivationReport, ActiveRuntime, OperationalReload, PendingRuntime, PreparedRuntime,
-    RuntimeAssembler, RuntimeScope, SettingsActivation, SettingsWrite,
+    RuntimeAssembler, RuntimeConfigSource, RuntimeDrain, RuntimeGate, RuntimeScope,
+    SettingsActivation, SettingsWrite,
 };
 pub use resources::{Resources, RuleFile, Skill};
 pub use routes::{configured_thinking, resolve_template_tools, resolve_tools, routes};

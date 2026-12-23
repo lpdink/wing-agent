@@ -405,15 +405,43 @@ fn source(path: &Path, metadata: &fs::Metadata) -> CacheSource {
 
 fn resolve_workspace(path: &Path) -> io::Result<PathBuf> {
     let mut resolved = PathBuf::new();
+    let mut remaining_links = MAX_DEPTH;
+    let mut remaining_parts = 1024_usize;
+    follow_workspace(
+        path,
+        &mut resolved,
+        &mut remaining_links,
+        &mut remaining_parts,
+    )?;
+    Ok(resolved)
+}
+
+fn follow_workspace(
+    path: &Path,
+    resolved: &mut PathBuf,
+    links: &mut usize,
+    parts: &mut usize,
+) -> io::Result<()> {
     for component in path.components() {
+        *parts = parts
+            .checked_sub(1)
+            .ok_or_else(|| io::Error::other("workspace component limit exceeded"))?;
         match component {
             std::path::Component::ParentDir => {
                 resolved.pop();
             }
             std::path::Component::Normal(_) => {
                 resolved.push(component);
-                match resolved.canonicalize() {
-                    Ok(path) => resolved = path,
+                match fs::symlink_metadata(&resolved) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        *links = links.checked_sub(1).ok_or_else(|| {
+                            io::Error::other("workspace symbolic link limit exceeded")
+                        })?;
+                        let target = fs::read_link(&resolved)?;
+                        resolved.pop();
+                        follow_workspace(&target, resolved, links, parts)?;
+                    }
+                    Ok(_) => {}
                     Err(error) if absent(&error) => {}
                     Err(error) => return Err(error),
                 }
@@ -421,7 +449,7 @@ fn resolve_workspace(path: &Path) -> io::Result<PathBuf> {
             _ => resolved.push(component),
         }
     }
-    Ok(resolved)
+    Ok(())
 }
 
 fn frontmatter(input: &str) -> std::result::Result<(Value, &str), ()> {
@@ -473,8 +501,59 @@ fn scalar_text(value: &Value) -> String {
         Value::Null => "None".into(),
         Value::Bool(true) => "True".into(),
         Value::Bool(false) => "False".into(),
-        _ => value.to_string(),
+        Value::Number(number) => number.to_string(),
+        Value::Array(values) => format!(
+            "[{}]",
+            values
+                .iter()
+                .map(metadata_repr)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Value::Object(map) => format!(
+            "{{{}}}",
+            map.iter()
+                .map(|(key, value)| {
+                    format!("{}: {}", quote_metadata(key), metadata_repr(value))
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
+}
+
+fn metadata_repr(value: &Value) -> String {
+    match value {
+        Value::String(value) => quote_metadata(value),
+        _ => scalar_text(value),
+    }
+}
+
+fn quote_metadata(text: &str) -> String {
+    use std::fmt::Write;
+    let quote = if text.contains('\'') && !text.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut result = String::new();
+    result.push(quote);
+    for ch in text.chars() {
+        match ch {
+            '\n' => result.push_str("\\n"),
+            '\r' => result.push_str("\\r"),
+            '\t' => result.push_str("\\t"),
+            '\\' => result.push_str("\\\\"),
+            c if c == quote => {
+                result.push('\\');
+                result.push(c);
+            }
+            c if c.is_control() => write!(result, "\\x{:02x}", c as u32).expect("writing a string"),
+            c => result.push(c),
+        }
+    }
+    result.push(quote);
+    result
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

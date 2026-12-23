@@ -123,5 +123,76 @@
         "detail": null
       }
     ]
+  },
+  "normal_auth_lockout_settings": {
+    "reload": {
+      "ok": true,
+      "results": [
+        {
+          "name": "config.yaml",
+          "ok": true,
+          "detail": null
+        },
+        {
+          "name": "prompt commands",
+          "ok": true,
+          "detail": null
+        },
+        {
+          "name": "provider",
+          "ok": true,
+          "detail": "rebuilt 1 provider(s)"
+        },
+        {
+          "name": "skills & rules",
+          "ok": true,
+          "detail": null
+        },
+        {
+          "name": "log level",
+          "ok": true,
+          "detail": null
+        }
+      ]
+    },
+    "warnings": []
+  },
+  "setup_auth_lockout_settings": {
+    "reload": {
+      "ok": true,
+      "results": [
+        {
+          "name": "config.yaml",
+          "ok": true,
+          "detail": null
+        },
+        {
+          "name": "log level",
+          "ok": true,
+          "detail": null
+        },
+        {
+          "name": "prompt commands",
+          "ok": true,
+          "detail": null
+        },
+        {
+          "name": "runtime",
+          "ok": true,
+          "detail": null
+        },
+        {
+          "name": "background jobs",
+          "ok": true,
+          "detail": null
+        },
+        {
+          "name": "auth",
+          "ok": true,
+          "detail": "gateway.auth.enabled=true but keys list is empty — ALL requests (including /api/system/reload) will be rejected with 401. Edit config.yaml and restart to fix."
+        }
+      ]
+    },
+    "warnings": []
   }
 }
