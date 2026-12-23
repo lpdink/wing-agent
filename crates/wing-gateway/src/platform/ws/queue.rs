@@ -1,0 +1,162 @@
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::{mpsc, oneshot};
+
+use crate::boundary::{CancellationToken, ErrorKind, GatewayError, Result};
+
+use super::wire::Payload;
+
+#[derive(Default)]
+struct Usage {
+    slots: usize,
+    bytes: usize,
+}
+
+pub(super) struct Budget {
+    used: Mutex<Usage>,
+    max_slots: usize,
+    max_bytes: usize,
+}
+
+impl Budget {
+    pub(super) fn new(max_slots: usize, max_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            used: Mutex::default(),
+            max_slots,
+            max_bytes,
+        })
+    }
+
+    pub(super) fn reserve(self: &Arc<Self>, bytes: usize) -> Result<Charge> {
+        let mut charge = Charge {
+            budget: self.clone(),
+            slots: 0,
+            bytes: 0,
+        };
+        charge.resize(1, bytes)?;
+        Ok(charge)
+    }
+}
+
+pub(super) struct Charge {
+    budget: Arc<Budget>,
+    slots: usize,
+    bytes: usize,
+}
+
+impl Charge {
+    pub(super) fn resize(&mut self, slots: usize, bytes: usize) -> Result<()> {
+        let mut used = self.budget.used.lock().unwrap();
+        let next_slots = used.slots - self.slots + slots;
+        let next_bytes = used.bytes - self.bytes + bytes;
+        if next_slots > self.budget.max_slots || next_bytes > self.budget.max_bytes {
+            return Err(GatewayError::new(
+                ErrorKind::Overloaded,
+                "WebSocket queue exceeds frame or byte limit",
+            ));
+        }
+        *used = Usage {
+            slots: next_slots,
+            bytes: next_bytes,
+        };
+        (self.slots, self.bytes) = (slots, bytes);
+        Ok(())
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        let mut used = self.budget.used.lock().unwrap();
+        used.slots -= self.slots;
+        used.bytes -= self.bytes;
+    }
+}
+
+pub(super) struct Receipt {
+    pub(super) deadline: tokio::time::Instant,
+    pub(super) cancel: CancellationToken,
+    complete: Option<oneshot::Sender<Result<()>>>,
+}
+
+impl Receipt {
+    pub(super) fn new(
+        deadline: tokio::time::Instant,
+        cancel: CancellationToken,
+    ) -> (Self, oneshot::Receiver<Result<()>>) {
+        let (complete, receiver) = oneshot::channel();
+        (
+            Self {
+                deadline,
+                cancel,
+                complete: Some(complete),
+            },
+            receiver,
+        )
+    }
+
+    pub(super) fn finish(&mut self, result: Result<()>) {
+        if let Some(complete) = self.complete.take() {
+            let _ = complete.send(result);
+        }
+    }
+}
+
+impl Drop for Receipt {
+    fn drop(&mut self) {
+        self.finish(Err(GatewayError::new(
+            ErrorKind::Unavailable,
+            "WebSocket closed before tool call was written",
+        )));
+    }
+}
+
+pub(super) struct Pending {
+    pub(super) payload: Arc<Payload>,
+    pub(super) charge: Charge,
+    pub(super) receipt: Option<Receipt>,
+}
+
+pub(super) struct Outbox {
+    budget: Arc<Budget>,
+    sender: mpsc::Sender<Pending>,
+}
+
+impl Outbox {
+    pub(super) fn new(slots: usize, bytes: usize) -> (Self, mpsc::Receiver<Pending>) {
+        let (sender, receiver) = mpsc::channel(slots);
+        (
+            Self {
+                budget: Budget::new(slots, bytes),
+                sender,
+            },
+            receiver,
+        )
+    }
+
+    pub(super) fn pending_bytes(&self) -> usize {
+        self.budget.used.lock().unwrap().bytes
+    }
+
+    pub(super) fn push(
+        &self,
+        payload: Arc<Payload>,
+        bytes: usize,
+        receipt: Option<Receipt>,
+    ) -> Result<()> {
+        let charge = self.budget.reserve(bytes)?;
+        self.sender
+            .try_send(Pending {
+                payload,
+                charge,
+                receipt,
+            })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => {
+                    GatewayError::new(ErrorKind::Overloaded, "WebSocket output queue full")
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    GatewayError::new(ErrorKind::Unavailable, "WebSocket disconnected")
+                }
+            })
+    }
+}
