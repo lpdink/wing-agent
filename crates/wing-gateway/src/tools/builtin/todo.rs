@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use super::{
     Arguments, CancellationToken, State, ToolOutput, ToolRequest, ToolResult, check_cancel, output,
-    python_string, rejected,
+    python_space, python_string, python_text, python_truthy, rejected,
 };
 
 pub(super) type Sessions = IndexMap<String, Vec<Item>>;
@@ -43,16 +43,13 @@ pub(super) fn execute(
             .get("content")
             .and_then(Value::as_str)
             .unwrap_or_default()
-            .trim();
+            .trim_matches(python_space);
         if content.is_empty() {
             warnings.push(format!("Item {i}: missing or empty 'content', skipped."));
             continue;
         }
-        let raw_status = item
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let status = match raw_status {
+        let raw_status = item.get("status").map(python_text).unwrap_or_default();
+        let status = match raw_status.as_ref() {
             "pending" => Status::Pending,
             "in_progress" => Status::Active,
             "completed" => Status::Completed,
@@ -63,9 +60,12 @@ pub(super) fn execute(
         };
         let active = item
             .get("activeForm")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|active| !active.is_empty())
+            .filter(|value| python_truthy(value))
+            .map(python_text);
+        let active = active
+            .as_deref()
+            .map(|text| text.trim_matches(python_space))
+            .filter(|text| !text.is_empty())
             .unwrap_or(content);
         if content.len() > MAX_TEXT || active.len() > MAX_TEXT {
             return Err(rejected("TodoWrite item text exceeds 1024 bytes"));

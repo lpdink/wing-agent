@@ -45,15 +45,29 @@ pub struct Tools {
 
 pub fn new(config: Arc<dyn ConfigSource>, spills: Arc<dyn SpillStore>) -> Result<Arc<Tools>> {
     let builtins = builtin::Builtins::new(config.clone(), spills);
+    Ok(assemble(config, builtins))
+}
+
+/// Install when the agent forwards `tool_execution_timing` from `ToolEvents`
+/// and delegates Bash timing to the process owner.
+pub fn new_with_bash_timing(
+    config: Arc<dyn ConfigSource>,
+    spills: Arc<dyn SpillStore>,
+) -> Result<Arc<Tools>> {
+    let builtins = builtin::Builtins::new_with_bash_timing(config.clone(), spills);
+    Ok(assemble(config, builtins))
+}
+
+fn assemble(config: Arc<dyn ConfigSource>, builtins: builtin::Builtins) -> Arc<Tools> {
     let builtin_definitions = builtins.definitions().cloned().collect();
-    Ok(Arc::new(Tools {
+    Arc::new(Tools {
         builtins,
         builtin_definitions,
         host: host::Host::new(config.clone()),
         terminals: terminal::Terminals::new(),
         config,
         closed: AtomicBool::new(false),
-    }))
+    })
 }
 
 /// Mount under the gateway's authentication, setup-mode and connection-role middleware.

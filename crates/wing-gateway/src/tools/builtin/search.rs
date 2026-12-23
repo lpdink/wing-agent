@@ -170,7 +170,14 @@ pub(super) async fn execute(
     }
     let mut result = lines.join("\n");
     if truncated {
-        result.push_str(&format!("\n[... truncated at {} results]", lines.len()));
+        let kept = lines.len();
+        if kept == limit {
+            result.push_str(&format!("\n[... truncated at {limit} results]"));
+        } else {
+            result.push_str(&format!(
+                "\n[... truncated at {kept} results (output byte limit)]"
+            ));
+        }
     }
     Ok(output(result, true))
 }

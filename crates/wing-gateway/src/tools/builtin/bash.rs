@@ -1,10 +1,11 @@
-use std::{future::Future, path::PathBuf, time::Duration};
+use std::{future::Future, path::PathBuf, sync::Arc, time::Duration};
 
 use regex::RegexBuilder;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
+    sync::oneshot,
     time::{self, Instant},
 };
 
@@ -17,7 +18,7 @@ use super::{
     Arguments, CancellationToken, Completion, ErrorKind, GatewayError, Result, SessionYolo, State,
     ToolRequest, ToolResult, admitted, ask, cancelled, check_cancel, output,
     process::{self, End, Process},
-    rejected,
+    python_lines, python_space, rejected, warning,
 };
 
 const HEADER: &str = "Dangerous command";
@@ -26,7 +27,7 @@ const DRAIN_GRACE: Duration = Duration::from_millis(500);
 const SPILL_BUDGET: Duration = Duration::from_secs(1);
 
 pub(super) async fn execute(
-    state: &State,
+    state: &Arc<State>,
     request: &ToolRequest,
     args: &Arguments,
     session: Option<&dyn SessionYolo>,
@@ -41,12 +42,21 @@ pub(super) async fn execute(
         ));
     }
     let config = state.config.snapshot()?;
-    let effective = config.effective();
-    if !request.yolo
-        && !command.trim().is_empty()
-        && !allowed(command.trim(), effective.get("safe_command_patterns"))
-    {
-        confirm(request, command, session, cancel).await?;
+    let command_for_check = command.trim_matches(python_space);
+    if !request.yolo && !command_for_check.is_empty() {
+        let command_for_check = command_for_check.to_owned();
+        let config = config.clone();
+        let safe = state
+            .blocking(cancel, move || {
+                Ok(allowed(
+                    &command_for_check,
+                    config.effective().get("safe_command_patterns"),
+                ))
+            })
+            .await?;
+        if !safe {
+            confirm(request, command, session, cancel).await?;
+        }
     }
     check_cancel(cancel)?;
     let _permit = admitted(&state.processes, cancel).await?;
@@ -69,24 +79,16 @@ pub(super) async fn execute(
             .current_dir(workspace)
             .env("WING_WORKSPACE", workspace);
     }
-    timing(request, 0, seconds, true, cancel).await?;
     check_cancel(cancel)?;
     let start = Instant::now();
     let deadline = start
         .checked_add(start_budget)
         .ok_or_else(|| rejected("Bash: timeout is out of range"))?;
-    let mut child = match Process::spawn(&mut shell) {
-        Ok(child) => child,
-        Err(error) => {
-            timing(request, start.elapsed().as_millis(), seconds, false, cancel).await?;
-            return Err(rejected(format!(
-                "[exit code: -1]\nError executing command: {error}"
-            )));
-        }
-    };
+    let mut child = Process::spawn(&mut shell)
+        .map_err(|error| rejected(format!("[exit code: -1]\nError executing command: {error}")))?;
     let stdout = child.child().stdout.take().expect("piped stdout");
     let stderr = child.child().stderr.take().expect("piped stderr");
-    let limits = Limits::from_config(effective.get("tool_result_truncate"));
+    let limits = Limits::from_config(config.effective().get("tool_result_truncate"));
     let stop = CancellationToken::new();
     let cut = cancel.child_token();
     let drains = async {
@@ -95,21 +97,38 @@ pub(super) async fn execute(
             pump(stderr, limits, &*state.spills, &cut),
         )
     };
-    let settle = child.settle(deadline, cancel, &stop);
-    tokio::pin!(drains, settle);
-    let (settled, (mut out, mut err)) = tokio::select! {
-        first = &mut drains => (settle.await, first),
-        settled = &mut settle => {
-            let drained = match time::timeout(DRAIN_GRACE, &mut drains).await {
-                Ok(drained) => drained,
-                Err(_) => {
-                    cut.cancel();
-                    drains.await
-                }
-            };
-            (settled, drained)
+    let (finished, measured) = oneshot::channel();
+    let settle = async {
+        let result = child.settle(deadline, cancel, &stop).await;
+        let elapsed = start.elapsed();
+        let publish = matches!(result, Ok((End::Exited | End::TimedOut, _)));
+        let _ = finished.send(publish.then_some(elapsed));
+        (result, elapsed)
+    };
+    let execution = async {
+        tokio::pin!(drains, settle);
+        tokio::select! {
+            first = &mut drains => (settle.await, first),
+            settled = &mut settle => {
+                let drained = match time::timeout(DRAIN_GRACE, &mut drains).await {
+                    Ok(drained) => drained,
+                    Err(_) => {
+                        cut.cancel();
+                        drains.await
+                    }
+                };
+                (settled, drained)
+            }
         }
     };
+    let telemetry = report_timing(
+        state.bash_timing && !start_budget.is_zero(),
+        request,
+        seconds,
+        measured,
+        cancel,
+    );
+    let (((settled, elapsed), (mut out, mut err)), ()) = tokio::join!(execution, telemetry);
     let (end, status) = match settled {
         Ok(settled) => settled,
         Err(error) => {
@@ -119,18 +138,6 @@ pub(super) async fn execute(
         }
     };
     if matches!(end, End::Cancelled) || cancel.is_cancelled() {
-        out.discard().await;
-        err.discard().await;
-        return Err(cancelled().into());
-    }
-    let elapsed = start.elapsed();
-    let timing_result = timing(request, elapsed.as_millis(), seconds, false, cancel).await;
-    if let Err(error) = timing_result {
-        out.discard().await;
-        err.discard().await;
-        return Err(error.into());
-    }
-    if cancel.is_cancelled() {
         out.discard().await;
         err.discard().await;
         return Err(cancelled().into());
@@ -163,16 +170,29 @@ pub(super) async fn execute(
 }
 
 fn allowed(command: &str, patterns: Option<&Value>) -> bool {
-    if !command.is_ascii() || command.bytes().any(|byte| (0x1c..=0x1f).contains(&byte)) {
-        return false;
-    }
     patterns.and_then(Value::as_array).into_iter().flatten().any(|value| {
         let Some(pattern) = value.as_str() else { return false; };
-        if !supported_pattern(pattern) {
+        if pattern.len() > 4096 { return false; }
+        if !pattern.contains(['.', '^', '$', '*', '+', '?', '{', '}', '[', ']', '\\', '|', '(', ')']) {
+            return command.contains(pattern);
+        }
+        if command.bytes().any(|byte| (0x1c..=0x1f).contains(&byte)) {
+            return false;
+        }
+        let (flags, body) = global_flags(pattern);
+        let ascii = command.is_ascii() && body.is_ascii();
+        if (!ascii && flags.contains('i')) || !supported_pattern(body, ascii) {
             tracing::warn!("safe_command_patterns entry is outside the supported Python regex subset");
             return false;
         }
-        match RegexBuilder::new(pattern).size_limit(256 * 1024).build() {
+        let body = end_anchor(body);
+        match RegexBuilder::new(&body)
+            .case_insensitive(flags.contains('i'))
+            .multi_line(flags.contains('m'))
+            .dot_matches_new_line(flags.contains('s'))
+            .size_limit(256 * 1024)
+            .build()
+        {
             Ok(regex) => regex.is_match(command),
             Err(_) => {
                 tracing::warn!("unsupported safe_command_patterns entry, requiring confirmation unless another pattern matches");
@@ -182,17 +202,29 @@ fn allowed(command: &str, patterns: Option<&Value>) -> bool {
     })
 }
 
-fn supported_pattern(pattern: &str) -> bool {
-    if pattern.len() > 4096 || !pattern.is_ascii() {
-        return false;
+fn global_flags(pattern: &str) -> (&str, &str) {
+    if let Some((flags, body)) = pattern
+        .strip_prefix("(?")
+        .and_then(|rest| rest.split_once(')'))
+        && !flags.is_empty()
+        && flags
+            .bytes()
+            .all(|flag| matches!(flag, b'a' | b'i' | b'm' | b's'))
+    {
+        (flags, body)
+    } else {
+        ("", pattern)
     }
+}
+
+fn supported_pattern(pattern: &str, ascii: bool) -> bool {
     let mut chars = pattern.bytes().peekable();
     let mut repeat = false;
     while let Some(ch) = chars.next() {
         match ch {
-            b'\\' if !valid_escape(chars.next(), false) => return false,
-            b'[' if !valid_class(&mut chars) => return false,
-            b'(' if chars.next_if_eq(&b'?').is_some() && chars.next() != Some(b':') => {
+            b'\\' if !valid_escape(chars.next(), false, ascii) => return false,
+            b'[' if !valid_class(&mut chars, ascii) => return false,
+            b'(' if chars.next_if_eq(&b'?').is_some() && !valid_group(&mut chars, ascii) => {
                 return false;
             }
             b'*' | b'+' | b'?' | b'{' if repeat => return false,
@@ -205,26 +237,53 @@ fn supported_pattern(pattern: &str) -> bool {
     true
 }
 
-fn valid_escape(escaped: Option<u8>, in_class: bool) -> bool {
+fn end_anchor(pattern: &str) -> std::borrow::Cow<'_, str> {
+    if !pattern.contains(r"\Z") {
+        return pattern.into();
+    }
+    let mut translated = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        translated.push(ch);
+        if ch == '\\'
+            && let Some(escape) = chars.next()
+        {
+            translated.push(if escape == 'Z' { 'z' } else { escape });
+        }
+    }
+    translated.into()
+}
+
+fn valid_group(chars: &mut std::iter::Peekable<impl Iterator<Item = u8>>, ascii: bool) -> bool {
+    while let Some(flag) = chars.next_if(|flag| matches!(flag, b'i' | b'm' | b's')) {
+        if flag == b'i' && !ascii {
+            return false;
+        }
+    }
+    chars.next() == Some(b':')
+}
+
+fn valid_escape(escaped: Option<u8>, in_class: bool, ascii: bool) -> bool {
     match escaped {
-        Some(b'b' | b'B' | b'A') => !in_class,
+        Some(b'b' | b'B') => ascii && !in_class,
+        Some(b'A' | b'Z') => !in_class,
+        Some(b'd' | b'D' | b's' | b'S' | b'w' | b'W') => ascii,
         Some(
-            b'd' | b'D' | b's' | b'S' | b'w' | b'W' | b'n' | b'r' | b't' | b'f' | b'v' | b'\\'
-            | b'.' | b'^' | b'$' | b'*' | b'+' | b'?' | b'{' | b'}' | b'[' | b']' | b'(' | b')'
-            | b'|' | b'-',
+            b'n' | b'r' | b't' | b'f' | b'v' | b'\\' | b'.' | b'^' | b'$' | b'*' | b'+' | b'?'
+            | b'{' | b'}' | b'[' | b']' | b'(' | b')' | b'|' | b'-',
         ) => true,
         _ => false,
     }
 }
 
-fn valid_class(chars: &mut std::iter::Peekable<impl Iterator<Item = u8>>) -> bool {
+fn valid_class(chars: &mut std::iter::Peekable<impl Iterator<Item = u8>>, ascii: bool) -> bool {
     chars.next_if_eq(&b'^');
     let mut nonempty = false;
     while let Some(ch) = chars.next() {
         match ch {
             b']' => return nonempty,
             b'[' => return false,
-            b'\\' if !valid_escape(chars.next(), true) => return false,
+            b'\\' if !valid_escape(chars.next(), true, ascii) => return false,
             b'&' | b'-' | b'~' if chars.peek() == Some(&ch) => return false,
             _ => {}
         }
@@ -285,10 +344,9 @@ async fn confirm(
 }
 
 fn approval(answer: &str) -> Option<String> {
-    let answer = answer.trim();
-    let mut lines = answer
-        .lines()
-        .map(str::trim)
+    let answer = answer.trim_matches(python_space);
+    let mut lines = python_lines(answer)
+        .map(|line| line.trim_matches(python_space))
         .filter(|line| !line.is_empty())
         .peekable();
     if answer == ask::CANCEL_TOKEN
@@ -296,7 +354,7 @@ fn approval(answer: &str) -> Option<String> {
             && lines.clone().all(|line| {
                 line.strip_prefix("Dangerous command: ")
                     .unwrap_or(line)
-                    .trim()
+                    .trim_matches(python_space)
                     == ask::UNANSWERED
             }))
     {
@@ -305,7 +363,50 @@ fn approval(answer: &str) -> Option<String> {
     lines
         .last()
         .and_then(|line| line.strip_prefix("Dangerous command: "))
-        .map(|value| value.trim().to_ascii_lowercase())
+        .map(|value| value.trim_matches(python_space).to_ascii_lowercase())
+}
+
+async fn report_timing(
+    enabled: bool,
+    request: &ToolRequest,
+    seconds: i64,
+    measured: oneshot::Receiver<Option<Duration>>,
+    cancel: &CancellationToken,
+) {
+    if !enabled || !publish_timing(request, 0, seconds, true, cancel).await {
+        return;
+    }
+    if let Ok(Some(duration)) = measured.await {
+        publish_timing(request, duration.as_millis(), seconds, false, cancel).await;
+    }
+}
+
+async fn publish_timing(
+    request: &ToolRequest,
+    elapsed_ms: u128,
+    seconds: i64,
+    running: bool,
+    cancel: &CancellationToken,
+) -> bool {
+    let detail = match time::timeout(
+        SPILL_BUDGET,
+        timing(request, elapsed_ms, seconds, running, cancel),
+    )
+    .await
+    {
+        Ok(Ok(())) => return true,
+        Ok(Err(error)) if error.kind == ErrorKind::Cancelled => return false,
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => "timing notice timed out".into(),
+    };
+    tracing::warn!(tool_call_id = %request.call.id, %detail, "Bash timing notice publication failed");
+    let message = format!("Bash timing could not be published: {detail}");
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {},
+        _ = time::timeout(SPILL_BUDGET, warning(request, &message)) => {},
+    }
+    false
 }
 
 async fn timing(

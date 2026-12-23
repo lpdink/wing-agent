@@ -132,6 +132,8 @@ async fn shared_registry_routes_and_real_workspace_tools() {
             "Edit",
             "Glob",
             "Grep",
+            "MemoryQuery",
+            "MemoryWrite",
             "Read",
             "ReadImage",
             "TodoWrite",
@@ -518,4 +520,212 @@ async fn session_yolo_requires_owner_confirmation_through_same_dispatch_checks()
             .unwrap(),
         b"authorized"
     );
+}
+
+#[cfg(unix)]
+struct BashPorts {
+    supports_timing: bool,
+    answer: &'static str,
+    entered_ask: Notify,
+    approval: Semaphore,
+    notices: Mutex<Vec<Document>>,
+    started: Notify,
+}
+
+#[cfg(unix)]
+impl BashPorts {
+    fn new(supports_timing: bool, answer: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            supports_timing,
+            answer,
+            entered_ask: Notify::new(),
+            approval: Semaphore::new(0),
+            notices: Mutex::default(),
+            started: Notify::new(),
+        })
+    }
+}
+
+#[cfg(unix)]
+#[async_trait]
+impl ToolFeedback for BashPorts {
+    async fn ask(&self, ask: Ask, cancel: &CancellationToken) -> Result<String> {
+        assert_eq!(ask.tool_call_id, "model-call");
+        self.entered_ask.notify_one();
+        tokio::select! {
+            () = cancel.cancelled() => Err(GatewayError::new(ErrorKind::Cancelled, "feedback cancelled")),
+            permit = self.approval.acquire() => {
+                permit.unwrap().forget();
+                Ok(self.answer.into())
+            }
+        }
+    }
+
+    fn interruption_hint(&self, _: &str, _: String) {}
+}
+
+#[cfg(unix)]
+#[async_trait]
+impl ToolEvents for BashPorts {
+    async fn emit(&self, event: ToolEvent) -> Result<()> {
+        let ToolEvent::Notice { kind, fields } = event else {
+            panic!("unexpected Bash fact");
+        };
+        if kind == "notice" {
+            return Ok(());
+        }
+        assert_eq!(kind, "tool_execution_timing");
+        let running = fields["timing"]["running"] == true;
+        self.notices.lock().unwrap().push(fields);
+        if !self.supports_timing {
+            return Err(GatewayError::new(
+                ErrorKind::InvalidInput,
+                "unsupported tool event",
+            ));
+        }
+        if running {
+            self.started.notify_one();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn timed_bash(tools: &Tools, f: &Fixture, ports: &Arc<BashPorts>, command: &str) -> ToolRequest {
+    let mut request = bound_request(tools, "Bash", json!({"command": command, "timeout": 30}));
+    request.workspace = Some(f.workspace().into());
+    request.yolo = false;
+    request.feedback = ports.clone();
+    request.events = ports.clone();
+    request
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_timing_constructor_preserves_approval_and_process_results() {
+    for enabled in [false, true] {
+        let (f, tools) = Fixture::integrated_with(if enabled { new_with_bash_timing } else { new });
+        let deny = BashPorts::new(enabled, "Dangerous command: n");
+        let blocked = timed_bash(&tools, &f, &deny, "printf denied > rejected.txt");
+        let denied = launch(&tools, blocked, CancellationToken::new());
+        timeout(WAIT, deny.entered_ask.notified()).await.unwrap();
+        assert!(deny.notices.lock().unwrap().is_empty());
+        deny.approval.add_permits(1);
+        let denied = finish(denied).await.unwrap();
+        assert!(!denied.success && denied.content.contains("rejected by user"));
+        assert!(!f.workspace().join("rejected.txt").exists());
+        assert!(deny.notices.lock().unwrap().is_empty());
+
+        let allow = BashPorts::new(enabled, "Dangerous command: y");
+        let approved = timed_bash(
+            &tools,
+            &f,
+            &allow,
+            "printf spawned > approved.txt; sleep 0.06; printf actual-output; exit 7",
+        );
+        let run = launch(&tools, approved, CancellationToken::new());
+        timeout(WAIT, allow.entered_ask.notified()).await.unwrap();
+        assert!(!f.workspace().join("approved.txt").exists());
+        assert!(allow.notices.lock().unwrap().is_empty());
+        allow.approval.add_permits(1);
+        let output = finish(run).await.unwrap();
+        assert!(!output.success && output.content.contains("[exit code: 7 |"));
+        assert!(output.content.contains("actual-output"));
+        assert_eq!(
+            std::fs::read(f.workspace().join("approved.txt")).unwrap(),
+            b"spawned"
+        );
+        {
+            let notices = allow.notices.lock().unwrap();
+            if enabled {
+                let [started, ended] = notices.as_slice() else {
+                    panic!("expected start and settlement")
+                };
+                assert_eq!(started["tool_call_id"], "model-call");
+                assert_eq!(ended["tool_call_id"], started["tool_call_id"]);
+                assert_eq!(
+                    started["timing"],
+                    json!({"running":true,"elapsed_ms":0,"timeout_secs":30.0})
+                );
+                assert_eq!(ended["timing"]["running"], false);
+                assert_eq!(ended["timing"]["timeout_secs"], 30.0);
+                assert!(ended["timing"]["elapsed_ms"].as_u64().unwrap() >= 50);
+            } else {
+                assert!(notices.is_empty());
+            }
+        }
+        tools.shutdown().await.unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_timing_cancellation_waits_for_real_process_cleanup() {
+    let (f, tools) = Fixture::integrated_with(new_with_bash_timing);
+    let ports = BashPorts::new(true, "Dangerous command: y");
+    let request = timed_bash(
+        &tools,
+        &f,
+        &ports,
+        "printf '%s\\n' \"$$\" > shell.pid; exec sleep 20",
+    );
+    let cancel = CancellationToken::new();
+    let run = launch(&tools, request, cancel.clone());
+    timeout(WAIT, ports.entered_ask.notified()).await.unwrap();
+    ports.approval.add_permits(1);
+    timeout(WAIT, ports.started.notified()).await.unwrap();
+    let pid = timeout(WAIT, async {
+        loop {
+            if let Ok(text) = tokio::fs::read_to_string(f.workspace().join("shell.pid")).await
+                && let Ok(pid) = text.trim().parse::<i32>()
+            {
+                break pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    cancel.cancel();
+    assert_eq!(finish(run).await.err().unwrap().kind, ErrorKind::Cancelled);
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    assert_eq!(ports.notices.lock().unwrap().len(), 1);
+    tools.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_timing_respects_safe_pattern_fallback_and_preserves_signal_failure() {
+    let (f, tools) = Fixture::integrated_with(new_with_bash_timing);
+    let deny = BashPorts::new(true, "Dangerous command: n");
+    let request = timed_bash(&tools, &f, &deny, "printf blocked > blocked.txt");
+    f.configure(json!({"safe_command_patterns": [
+        r"\bnever", r"^[[]", r"^[\b]", "^[abc", "^printf{,2}", "^printf{3,1}$", "^printf]"
+    ]}));
+    let pending = launch(&tools, request, CancellationToken::new());
+    timeout(WAIT, deny.entered_ask.notified()).await.unwrap();
+    deny.approval.add_permits(1);
+    let output = finish(pending).await.unwrap();
+    assert!(!output.success && output.content.contains("rejected by user"));
+    assert!(!f.workspace().join("blocked.txt").exists());
+    assert!(deny.notices.lock().unwrap().is_empty());
+
+    f.configure(json!({"safe_command_patterns": [r"\bprintf"]}));
+    let ports = BashPorts::new(true, "Dangerous command: n");
+    let request = timed_bash(&tools, &f, &ports, "printf '\\342\\202'; kill -TERM \"$$\"");
+    let output = finish(launch(&tools, request, CancellationToken::new()))
+        .await
+        .unwrap();
+    assert!(!output.success && output.content.contains("[exit code: -15 |"));
+    assert!(output.content.contains('\u{fffd}'));
+    let notices = ports.notices.lock().unwrap();
+    let [start, end] = notices.as_slice() else {
+        panic!("expected real process start and settlement for a signalled process");
+    };
+    assert_eq!(start["timing"]["running"], true);
+    assert_eq!(end["timing"]["running"], false);
 }

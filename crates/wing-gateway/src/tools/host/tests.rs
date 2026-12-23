@@ -258,10 +258,16 @@ impl Fixture {
     }
 
     pub(in crate::tools) fn integrated() -> (Self, Arc<Tools>) {
+        Self::integrated_with(tools::new)
+    }
+
+    pub(in crate::tools) fn integrated_with(
+        construct: impl FnOnce(Arc<dyn ConfigSource>, Arc<dyn SpillStore>) -> Result<Arc<Tools>>,
+    ) -> (Self, Arc<Tools>) {
         let dir = tempfile::tempdir().unwrap();
         let sessions = Arc::new(Sessions::new(dir.path().to_owned()));
         let settings = Arc::new(Settings::default());
-        let tools = tools::new(settings.clone(), Arc::new(NoSpillStore)).unwrap();
+        let tools = construct(settings.clone(), Arc::new(NoSpillStore)).unwrap();
         let router = tools::routes(tools.clone(), sessions.clone());
         (
             Self {
@@ -273,6 +279,10 @@ impl Fixture {
             },
             tools,
         )
+    }
+
+    pub(in crate::tools) fn configure(&self, value: Value) {
+        self.settings.set(value);
     }
 
     pub(in crate::tools) fn workspace(&self) -> &std::path::Path {
@@ -1713,33 +1723,7 @@ async fn compare_python_serialization_and_observed_route_responses() {
     let definition = tools.resolve("org.team.Echo").unwrap();
     assert_eq!(json!(definition.params), base["python_params"]);
     let list = json_response(&f.router, request("GET", "/api/tools", Body::empty()), 200).await;
-    let remote_info = |list: &Value| {
-        list["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|info| info["ref"] == "org.team.Echo")
-            .unwrap()
-            .clone()
-    };
-    assert_eq!(remote_info(&list), remote_info(&base["tool_list"]["body"]));
-    let default_entries = |list: &Value| {
-        list["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|tool| {
-                tool["namespace"] == "default"
-                    && !matches!(tool["name"].as_str(), Some("MemoryQuery" | "MemoryWrite"))
-            })
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        default_entries(&list),
-        default_entries(&base["tool_list"]["body"])
-    );
-
+    assert_eq!(list, base["tool_list"]["body"]);
     let call = invoke_integrated(&tools, "org.team.Echo", CancellationToken::new());
     let (write, receipt) = queued(&mut rx).await;
     assert_eq!(
