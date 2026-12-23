@@ -206,6 +206,15 @@ impl Storage {
         self.file_backend.pending_moves(cancel).await
     }
 
+    /// Revokes a prepared move while its original entity is still in the source area.
+    pub async fn cancel_move(
+        &self,
+        receipt: &MoveReceipt,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.file_backend.cancel_move(receipt, cancel).await
+    }
+
     pub async fn settle_move(
         &self,
         receipt: &MoveReceipt,
@@ -354,19 +363,26 @@ async fn open_owned(paths: Paths, lifetime: CancellationToken) -> Result<Storage
 
 async fn open_files(paths: Paths, stop: CancellationToken) -> Result<FileStorage> {
     let jobs = Arc::new(executor::Jobs::new(stop.child_token()));
-    let (sessions, spills) = jobs
+    let (sessions, spills, orphaned_spills) = jobs
         .run(&stop, move || {
             fs::create_dir_all(&paths.sessions).map_err(disk::io)?;
             let sessions = paths.sessions.canonicalize().map_err(disk::io)?;
             session::clean_startup(&sessions);
             fs::create_dir_all(&paths.core).map_err(disk::io)?;
             let spills = paths.core.canonicalize().map_err(disk::io)?.join("tmp");
-            Ok((sessions, spills))
+            let orphaned_spills = match spill::clean_startup(&spills) {
+                Ok(orphaned) => orphaned,
+                Err(error) => {
+                    tracing::warn!(%error, "could not inspect private spill staging at startup");
+                    Default::default()
+                }
+            };
+            Ok((sessions, spills, orphaned_spills))
         })
         .await?;
     let file = Arc::new(session::Store::new(Some(sessions), jobs.clone()));
     let memory = Arc::new(file.memory_peer());
-    let spills = Arc::new(spill::Spills::new(spills, jobs.clone()));
+    let spills = Arc::new(spill::Spills::new(spills, jobs.clone(), orphaned_spills));
     Ok(FileStorage {
         history: file.clone(),
         file,

@@ -16,7 +16,7 @@ use crate::boundary::{CancellationToken, GatewayError, Result, ResultStream};
 
 use super::{
     ArchiveEntry, State, Store, append, archive, archive_index, archive_move_error, archive_title,
-    content_on_disk, disk, lock, missing, scan, write_uncertain,
+    content_on_disk, disk, missing, scan, write_uncertain,
 };
 
 const JOURNAL: &str = ".wing-moves";
@@ -25,6 +25,10 @@ const FORMAT: &str = "wing-move-v1:";
 
 fn confirmation(digest: &str) -> String {
     format!("\ncommitted:{digest}\n")
+}
+
+fn abortion(digest: &str) -> String {
+    format!("\naborted:{digest}\n")
 }
 
 fn checksum(payload: &[u8]) -> String {
@@ -66,6 +70,8 @@ pub struct MoveReceipt {
     source_generation: u64,
     identity: String,
     legacy: bool,
+    #[serde(default)]
+    had_publication: bool,
     index: Option<ArchiveEntry>,
 }
 
@@ -92,6 +98,8 @@ pub(super) struct Record {
     receipt: MoveReceipt,
     #[serde(skip)]
     pub(super) committed: bool,
+    #[serde(skip)]
+    abort_started: bool,
     #[serde(skip)]
     receipt_bytes: usize,
     #[serde(skip)]
@@ -143,14 +151,17 @@ impl Store {
                 return Err(disk::invalid("archive move receipt checksum differs"));
             }
             let confirmation = confirmation(header);
+            let abortion = abortion(header);
             let mut record: Record = serde_json::from_slice(payload)
                 .map_err(|_| disk::invalid("invalid move journal"))?;
             record.committed = suffix == confirmation.as_bytes();
+            record.abort_started = suffix.len() > 1 && abortion.as_bytes().starts_with(suffix);
             record.receipt_bytes = header_end + 1 + boundary;
             record.partial_confirmation = !suffix.is_empty() && !record.committed;
             record.digest = header.into();
             if bytes.len() as u64 > MAX_RECEIPT
-                || !confirmation.as_bytes().starts_with(suffix)
+                || (!confirmation.as_bytes().starts_with(suffix)
+                    && !abortion.as_bytes().starts_with(suffix))
                 || record.receipt.id != id
                 || record.receipt.identity.is_empty()
                 || record.receipt.operation.is_nil()
@@ -240,8 +251,11 @@ impl Store {
         }
         let owner = self.clone();
         let name = id.to_owned();
-        self.at(id, cancel, move |_| {
-            Ok(owner.read_move(&name)?.map(|record| record.receipt))
+        self.at(id, cancel, move |state| {
+            Ok(owner
+                .read_move(&name)?
+                .map(|record| record.receipt)
+                .or_else(|| state.aborting_move.clone()))
         })
         .await
     }
@@ -297,8 +311,17 @@ impl Store {
             return Err(disk::changed("memory sessions cannot be archived"));
         };
         let from = direction.from();
+        if let Some(aborted) = state.aborting_move.clone() {
+            self.finish_abort(&aborted, state, disk::sync_directory)?;
+        }
         if let Some(record) = self.read_move(id)? {
             let receipt = record.receipt;
+            if record.abort_started {
+                self.finish_abort(&receipt, state, disk::sync_directory)?;
+                return Err(disk::changed(
+                    "previous archive move was revoked; retry the request",
+                ));
+            }
             let same_direction = receipt.direction == direction;
             if same_direction && (!record.committed || state.move_sync) {
                 if generation.is_none() || generation == Some(receipt.source_generation) {
@@ -400,12 +423,14 @@ impl Store {
             source_generation: origin.generation,
             identity,
             legacy: generation.is_none(),
+            had_publication: super::publication::has_outcome(&path)?,
             index: entry,
         };
         self.write_move(
             &Record {
                 receipt: receipt.clone(),
                 committed: false,
+                abort_started: false,
                 receipt_bytes: 0,
                 partial_confirmation: false,
                 digest: String::new(),
@@ -444,6 +469,87 @@ impl Store {
             .ok_or_else(|| disk::changed("move receipt is stale or already acknowledged"))
     }
 
+    pub async fn cancel_move(
+        &self,
+        receipt: &MoveReceipt,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        if !disk::valid_id(&receipt.id) {
+            return Err(disk::invalid("invalid move session id"));
+        }
+        let owner = self.clone();
+        let ticket = receipt.clone();
+        self.at(&receipt.id, cancel, move |state| {
+            owner.finish_abort(&ticket, state, disk::sync_directory)
+        })
+        .await
+    }
+
+    fn finish_abort(
+        &self,
+        receipt: &MoveReceipt,
+        state: &mut State,
+        sync: impl Fn(&Path) -> Result<()>,
+    ) -> Result<()> {
+        let directory = self.journal_dir().expect("file move journal");
+        let journal = directory.join(&receipt.id);
+        if self.current_move_path(receipt)?.2 {
+            return Err(append::fenced(
+                "an installed archive move cannot be revoked",
+            ));
+        }
+        if let Some(record) = self.read_move(&receipt.id)? {
+            if record.receipt != *receipt || record.committed {
+                return Err(disk::changed(
+                    "archive move cannot be revoked with this ticket",
+                ));
+            }
+            state.move_sync = true;
+            state.aborting_move = Some(receipt.clone());
+            let Some(mut file) = disk::append_at(&journal, false).map_err(write_uncertain)? else {
+                return Err(append::fenced("move journal disappeared during revocation"));
+            };
+            let written = file
+                .metadata()
+                .map_err(disk::io)
+                .map_err(write_uncertain)?
+                .len()
+                .checked_sub(record.receipt_bytes as u64)
+                .ok_or_else(|| append::fenced("move revoke record shortened"))?
+                as usize;
+            if written > 1 && !record.abort_started {
+                return Err(append::fenced(
+                    "a confirming archive move cannot be revoked",
+                ));
+            }
+            let aborted = abortion(&record.digest);
+            file.write_all(&aborted.as_bytes()[written..])
+                .map_err(disk::io)
+                .map_err(write_uncertain)?;
+            sync_file(&file)?;
+            fs::remove_file(&journal)
+                .map_err(disk::io)
+                .map_err(write_uncertain)?;
+        } else if state
+            .aborting_move
+            .as_ref()
+            .is_some_and(|active| active != receipt)
+        {
+            return Err(disk::changed(
+                "archive move revocation belongs to another ticket",
+            ));
+        }
+        if disk::directory(&directory)?.is_some() {
+            sync(&directory).map_err(write_uncertain)?;
+        }
+        state.aborting_move = None;
+        state.move_sync = false;
+        state.prepared_move = None;
+        state.move_read_checked = false;
+        self.moves.revision.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
     fn settle_disk(
         &self,
         receipt: &MoveReceipt,
@@ -460,7 +566,15 @@ impl Store {
         cancel: &CancellationToken,
         sync: impl Fn(&Path) -> Result<()>,
     ) -> Result<StoredSession> {
+        if state.aborting_move.as_ref() == Some(receipt) {
+            self.finish_abort(receipt, state, &sync)?;
+            return Err(disk::changed("archive move was revoked"));
+        }
         let record = self.require_move(receipt)?;
+        if record.abort_started {
+            self.finish_abort(receipt, state, &sync)?;
+            return Err(disk::changed("archive move was revoked"));
+        }
         let (path, _, installed) = self.current_move_path(receipt)?;
         if record.committed && !installed {
             return Err(disk::changed(
@@ -478,16 +592,31 @@ impl Store {
                 sync(&root.join(JOURNAL)).map_err(write_uncertain)?;
                 state.prepared_move = Some(receipt.operation);
             }
-            let memory = lock(&self.namespace.gate)?;
             if receipt.direction == MoveDirection::Restore
-                && (memory.contains(&receipt.id) || self.namespace.reserved(&receipt.id)?)
+                && (self.namespace.memory_contains(&receipt.id)?
+                    || self.namespace.reserved(&receipt.id)?)
             {
                 return Err(disk::changed("live destination has a different owner"));
             }
-            self.jobs.check(cancel)?;
-            self.moves
-                .rename_locked(&path, &destination)
-                .map_err(write_uncertain)?;
+            if let Err(error) = self.jobs.check(cancel) {
+                self.finish_abort(receipt, state, &sync)?;
+                return Err(error);
+            }
+            if let Err(error) = self.moves.rename_locked(&path, &destination) {
+                if known_rename_failure(&error)
+                    && self
+                        .current_move_path(receipt)
+                        .is_ok_and(|(_, _, installed)| !installed)
+                {
+                    self.finish_abort(receipt, state, &sync)?;
+                    return Err(archive_move_error(
+                        &receipt.id,
+                        receipt.direction.from(),
+                        error,
+                    ));
+                }
+                return Err(write_uncertain(error));
+            }
             state.entries = [None, None];
             state.lineage = None;
         }
@@ -505,6 +634,9 @@ impl Store {
             ));
         }
         if confirming {
+            if receipt.had_publication {
+                super::publication::invalidate_outcomes(&destination)?;
+            }
             let journal = root.join(JOURNAL).join(&receipt.id);
             let mut file = disk::append_at(&journal, false)
                 .map_err(write_uncertain)?
@@ -668,6 +800,25 @@ impl Store {
         }
         Ok(())
     }
+}
+
+fn known_rename_failure(error: &GatewayError) -> bool {
+    error
+        .source
+        .as_ref()
+        .and_then(|cause| cause.downcast_ref::<std::io::Error>())
+        .and_then(std::io::Error::raw_os_error)
+        .is_some_and(|code| {
+            matches!(
+                code,
+                libc::EACCES
+                    | libc::EPERM
+                    | libc::EXDEV
+                    | libc::ENOSPC
+                    | libc::EROFS
+                    | libc::EINVAL
+            )
+        })
 }
 
 fn sync_file(file: &fs::File) -> Result<()> {

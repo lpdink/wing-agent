@@ -38,7 +38,8 @@ pub(in crate::storage) fn clean_startup(root: &Path) {
     let archive = disk::archive_root(root);
     for path in [root.join(STAGING), archive.join(".compress")] {
         let clean = (|| -> Result<()> {
-            if disk::directory(&path)?.is_some() {
+            let parent = path.parent().expect("staging directory parent");
+            if disk::directory(parent)?.is_some() && disk::directory(&path)?.is_some() {
                 fs::remove_dir_all(&path).map_err(disk::io)?;
                 disk::sync_directory(path.parent().expect("staging directory parent"))?;
             }
@@ -46,6 +47,11 @@ pub(in crate::storage) fn clean_startup(root: &Path) {
         })();
         if let Err(error) = clean {
             tracing::warn!(?path, %error, "could not clean private storage staging at startup");
+        }
+    }
+    for directory in [archive, root.join(".wing-moves")] {
+        if let Err(error) = disk::clean_atomic_temps(&directory) {
+            tracing::warn!(?directory, %error, "could not clean interrupted storage writes");
         }
     }
 }
@@ -111,8 +117,7 @@ impl Store {
         let name = id.to_owned();
         let generation = self
             .at(id, cancel, move |state| {
-                let memory = lock(&store.namespace.gate)?;
-                check_free(&store, state, &name, &memory)?;
+                check_free(&store, state, &name)?;
                 let directory = match &store.root {
                     Some(root) => {
                         let staging = root.join(STAGING);
@@ -169,10 +174,7 @@ impl Store {
                 return Ok(());
             }
             let stage = state.stage.take().expect("same staged generation");
-            let release = {
-                let _namespace = lock(&cap.store.namespace.gate)?;
-                release_reservation(&cap.store, &cap.id)
-            };
+            let release = release_reservation(&cap.store, &cap.id);
             state.memory = Memory::default();
             state.confirmed = None;
             lease
@@ -193,12 +195,7 @@ impl Store {
     }
 }
 
-fn check_free(
-    store: &Store,
-    state: &State,
-    id: &str,
-    memory: &std::collections::HashSet<String>,
-) -> Result<()> {
+fn check_free(store: &Store, state: &State, id: &str) -> Result<()> {
     store.check_move_write(state, id)?;
     if store.namespace.archive_exists(id)? {
         return Err(archived());
@@ -214,7 +211,7 @@ fn check_free(
     if state.stage.is_some()
         || state.entries.iter().any(Option::is_some)
         || on_disk
-        || memory.contains(id)
+        || store.namespace.memory_contains(id)?
         || store.namespace.reserved(id)?
     {
         return Err(disk::changed(
@@ -357,7 +354,6 @@ impl ForkStage {
                     }
                     disk::sync_directory(path)?;
                     {
-                        let _namespace = lock(&owner.namespace.gate)?;
                         if owner.namespace.archive_exists(&id)? {
                             return Err(archived());
                         }
@@ -373,13 +369,12 @@ impl ForkStage {
                     if state.memory.metadata.is_none() {
                         return Err(disk::invalid("fork metadata is required before publish"));
                     }
-                    let mut memory = lock(&owner.namespace.gate)?;
                     owner.jobs.check(&lifetime)?;
                     owner.jobs.check(&request)?;
                     if let Err(error) = release_reservation(&owner, &id) {
                         tracing::warn!(%error, session_id = %id, "could not release published fork reservation");
                     }
-                    memory.insert(id.clone());
+                    owner.namespace.claim_memory(&id)?;
                     String::new()
                 };
                 if let Some(directory) = state.stage.take().and_then(|stage| stage.directory) {

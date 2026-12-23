@@ -39,18 +39,41 @@ impl HistoryBoundary {
     pub(super) fn open_checked(&self, path: &Path) -> Result<File> {
         let history = path.join(disk::HISTORY);
         let expected = &self.version;
-        if &version_on_disk(path)? != expected {
+        if &logical_version(path)? != expected {
             return Err(changed());
         }
         let new = *expected == Version::Absent;
-        let file = match disk::append_at(&history, new) {
+        if new {
+            let captured = version_on_disk(path)?;
+            let file = match captured {
+                Version::Absent => match append::create_initial(path) {
+                    Ok(file) => file,
+                    Err(_) if version_on_disk(path)? != Version::Absent => return Err(changed()),
+                    Err(error) => return Err(error),
+                },
+                Version::File { size: 0, .. } if append::initial_hidden(path)? => {
+                    let file = disk::append_at(&history, false)?.ok_or_else(changed)?;
+                    if version_for(&file.metadata().map_err(disk::io)?)? != captured {
+                        return Err(changed());
+                    }
+                    file
+                }
+                _ => return Err(changed()),
+            };
+            let opened = version_for(&file.metadata().map_err(disk::io)?)?;
+            if !matches!(opened, Version::File { size: 0, .. }) || version_on_disk(path)? != opened
+            {
+                return Err(changed());
+            }
+            return Ok(file);
+        }
+        let file = match disk::append_at(&history, false) {
             Ok(Some(file)) => file,
             Ok(None) => return Err(changed()),
-            Err(_) if new && version_on_disk(path)? != Version::Absent => return Err(changed()),
             Err(error) => return Err(error),
         };
         let opened = version_for(&file.metadata().map_err(disk::io)?)?;
-        if (!new && &opened != expected) || version_on_disk(path)? != opened {
+        if &opened != expected || version_on_disk(path)? != opened {
             return Err(changed());
         }
         Ok(file)
@@ -96,6 +119,14 @@ fn version_on_disk(path: &Path) -> Result<Version> {
     Ok(Version::Absent)
 }
 
+fn logical_version(path: &Path) -> Result<Version> {
+    if append::initial_hidden(path)? {
+        Ok(Version::Absent)
+    } else {
+        version_on_disk(path)
+    }
+}
+
 fn changed() -> GatewayError {
     GatewayError::new(
         ErrorKind::HistoryChanged,
@@ -136,7 +167,10 @@ impl Store {
         let cap = self.cap(entry)?;
         expected.check_scope(&cap)?;
         let expected = expected.clone();
+        let jobs = self.jobs.clone();
+        let admission = jobs.charge_history(&records, cancel).await?;
         cap.run(cancel, true, move |state, path| {
+            let _bytes = admission;
             check_available(state, path)?;
             if records.is_empty() {
                 return Err(disk::invalid(
@@ -147,12 +181,12 @@ impl Store {
                 super::super::json::check_depth(record)?;
             }
             if let Some(path) = path {
-                let bytes = disk::history_payload(&records)?;
+                let bytes = disk::encode_history(&records, Some(jobs.append_bytes.clone()))?;
                 let mut file = expected.open_checked(path)?;
-                append::write_live(state, path, &records, &bytes, &mut file)?;
+                append::write_live(state, path, &records, bytes, &mut file)?;
             } else {
                 expected.check_memory(state)?;
-                state.memory.log.extend(records.into_iter().map(Arc::new));
+                state.memory.append(records, &jobs)?;
             }
             Ok(())
         })

@@ -39,6 +39,8 @@ pub(super) fn version_key(compressed: bool, frozen: bool, info: &Metadata) -> St
 pub(super) struct Snapshot {
     input: Input,
     pub version: HistoryVersion,
+    _descriptor: Option<tokio::sync::OwnedSemaphorePermit>,
+    line_budget: super::executor::ByteLease,
     frozen: bool,
     plain_snapshot: Option<(u64, Option<std::time::SystemTime>)>,
 }
@@ -84,6 +86,8 @@ impl Snapshot {
             }
             return Ok(Some(Self {
                 input: Input::Plain(BufReader::new(file)),
+                _descriptor: None,
+                line_budget: super::executor::ByteLease::new(None),
                 frozen,
                 plain_snapshot: Some((info.len(), info.modified().ok())),
                 version: HistoryVersion {
@@ -108,6 +112,8 @@ impl Snapshot {
         }
         Ok(Some(Self {
             input: Input::Gzip(BufReader::new(MultiGzDecoder::new(file))),
+            _descriptor: None,
+            line_budget: super::executor::ByteLease::new(None),
             frozen: true,
             plain_snapshot: None,
             version: HistoryVersion {
@@ -117,6 +123,17 @@ impl Snapshot {
                 compressed: true,
             },
         }))
+    }
+
+    pub fn admit(mut self, jobs: &Jobs) -> Result<Self> {
+        self._descriptor = Some(
+            jobs.readers
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| super::executor::overloaded())?,
+        );
+        self.line_budget = super::executor::ByteLease::new(Some(jobs.read_bytes.clone()));
+        Ok(self)
     }
 
     fn check_plain(&self) -> Result<()> {
@@ -190,6 +207,7 @@ fn take_piece(
     remaining: usize,
     line: &mut Vec<u8>,
     prefix: Option<&mut Prefix>,
+    budget: &mut super::executor::ByteLease,
 ) -> Result<(usize, bool)> {
     let chunk = reader.fill_buf().map_err(disk::io)?;
     let end = chunk.len().min(remaining);
@@ -200,6 +218,12 @@ fn take_piece(
             ErrorKind::HistoryTooLarge,
             "JSONL record exceeds history reader limit",
         ));
+    }
+    budget.reserve(line.len().saturating_add(count))?;
+    let size = line.len() + count;
+    if size > line.capacity() {
+        line.try_reserve_exact(size.div_ceil(STEP) * STEP - line.len())
+            .map_err(|_| super::executor::overloaded())?;
     }
     line.extend_from_slice(&chunk[..count]);
     if let Some(prefix) = prefix {
@@ -242,6 +266,7 @@ impl RecordCursor {
                     available,
                     &mut self.line,
                     None,
+                    &mut self.snapshot.line_budget,
                 )?
             };
             if count == 0
@@ -415,7 +440,8 @@ impl Cursor {
     }
 
     fn begin(&mut self, checkpoint: HistoryCheckpoint) -> Result<()> {
-        self.line.clear();
+        self.line = Vec::new();
+        self.snapshot.line_budget.release();
         self.prefix = Prefix::default();
         self.position = 0;
         self.verified = false;
@@ -529,6 +555,7 @@ impl Cursor {
                 remaining,
                 &mut self.line,
                 Some(&mut self.prefix),
+                &mut self.snapshot.line_budget,
             )?;
             if size == 0 {
                 return Err(shrank());
@@ -690,9 +717,12 @@ impl HistorySource for Store {
         let Some(path) = self.area(area) else {
             return Ok(None);
         };
+        let owner = self.clone();
         self.jobs
             .run(cancel, move || {
-                Ok(disk::directory(&path)?.as_ref().map(disk::file_key))
+                Ok(disk::directory(&path)?
+                    .as_ref()
+                    .map(|metadata| owner.visibility_key(metadata)))
             })
             .await
     }
