@@ -260,7 +260,7 @@ pub fn write_object(path: &Path, data: &Document) -> Result<()> {
     atomic(path, &bytes)
 }
 
-/// Persists a checkpoint directory entry before an append is allowed to modify history.
+/// Persists directory entries after an atomic write or a move.
 pub fn sync_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
     File::open(path)
@@ -404,10 +404,6 @@ pub fn uncertain(error: io::Error) -> GatewayError {
 
 pub fn archive_root(root: &Path) -> PathBuf {
     root.join(".archive")
-}
-
-pub(super) fn sync_directory(path: &Path) -> Result<()> {
-    File::open(path).and_then(|dir| dir.sync_all()).map_err(io)
 }
 
 pub(super) fn rename_new(source: &Path, target: &Path) -> Result<()> {
