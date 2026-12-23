@@ -27,10 +27,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import queue
 import re
 import sys
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
+from logging.handlers import QueueHandler, QueueListener
 from pathlib import Path
 from typing import IO, Any, Protocol
 
@@ -55,8 +57,7 @@ class LogContext(Protocol):
     实现方是 ``wing.request_context.RequestContext``——logger 住 L0、request
     上下文住 L2，分层规则不允许反向 import（`test_layering.py`），因此这里只声明
     **结构化契约**，接线由组合根完成：``gateway/cli.py`` 把 ``get_request_context``
-    交给 :func:`setup_logger`，formatter 在**每条
-    记录格式化时**（= 调用方协程上下文里）读取，无需把 id 传过来传过去。
+    交给 :func:`setup_logger`，日志入队前在调用方协程里读取。
     """
 
     session_id: str | None
@@ -117,6 +118,25 @@ def source_path(pathname: str, *, root: Path = SOURCE_ROOT) -> str:
         return str(abs_path)
 
 
+def _correlation(provider: LogContextProvider | None, record: logging.LogRecord) -> str:
+    """当前协程关联上下文的渲染段（无值 / 被显式抑制 = 空串，省略整段）。"""
+    if provider is None or getattr(record, NO_CORRELATION, False):
+        return ""
+    try:
+        ctx = provider()
+        ids = [
+            value
+            for value in (
+                getattr(ctx, "session_id", None),
+                getattr(ctx, "request_id", None),
+            )
+            if value
+        ]
+    except Exception:  # noqa: BLE001 - 日志格式化不得外溢（含坏 provider 的属性访问）
+        return ""
+    return f"[{' '.join(ids)}] - " if ids else ""
+
+
 class _PathFormatter(logging.Formatter):
     """行格式：``时间 - 级别 - [关联] - 路径:行号 - 消息``。
 
@@ -154,28 +174,12 @@ class _PathFormatter(logging.Formatter):
         self._rel_paths[pathname] = rel
         return rel
 
-    def _correlation(self, record: logging.LogRecord) -> str:
-        """当前协程关联上下文的渲染段（无值 / 被显式抑制 = 空串，省略整段）。"""
-        provider = self._context
-        if provider is None or getattr(record, NO_CORRELATION, False):
-            return ""
-        try:
-            ctx = provider()
-            ids = [
-                value
-                for value in (
-                    getattr(ctx, "session_id", None),
-                    getattr(ctx, "request_id", None),
-                )
-                if value
-            ]
-        except Exception:  # noqa: BLE001 - 日志格式化不得外溢（含坏 provider 的属性访问）
-            return ""
-        return f"[{' '.join(ids)}] - " if ids else ""
-
     def format(self, record: logging.LogRecord) -> str:
         record.relpath = f"{self._rel_path(record.pathname)}:{record.lineno}"
-        record.correlation = self._correlation(record)
+        if not hasattr(record, "wing_correlation"):
+            record.correlation = _correlation(self._context, record)
+        else:
+            record.correlation = record.wing_correlation
 
         msg = utf8_safe(super().format(record))
         if self._use_color and record.levelname in _COLORS:
@@ -245,7 +249,7 @@ class _DailyFileHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            day = self._now().date()
+            day = getattr(record, "wing_day", None) or self._now().date()
             if day != self._day:
                 self._rotate(day)
             stream = self._stream
@@ -342,6 +346,51 @@ def install_loop_exception_logger() -> None:
     loop.set_exception_handler(_LoopExceptionLogger(previous))
 
 
+class _LogQueue(QueueHandler):
+    """Capture coroutine-local fields before handing both outputs to one listener."""
+
+    def __init__(
+        self,
+        context: LogContextProvider | None,
+        now: Callable[[], datetime],
+        *outputs: logging.Handler,
+    ) -> None:
+        self._records: queue.Queue[logging.LogRecord] = queue.Queue()
+        super().__init__(self._records)
+        self._context = context
+        self._now = now
+        self.listener = QueueListener(
+            self._records, *outputs, respect_handler_level=True
+        )
+        self.listener.start()
+
+    def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
+        prepared = super().prepare(record)
+        prepared.wing_correlation = _correlation(self._context, record)
+        prepared.wing_day = self._now().date()
+        return prepared
+
+    def enqueue(self, record: logging.LogRecord) -> None:
+        if self.listener is not None:
+            super().enqueue(record)
+
+    def flush(self) -> None:
+        self._records.join()
+
+    def close(self) -> None:
+        # logging.shutdown 逆序关闭 handler，先排空队列，再关两路输出。热重载也走这里。
+        self.acquire()
+        try:
+            listener, self.listener = self.listener, None
+        finally:
+            self.release()
+        if listener is not None:
+            listener.stop()
+            for output in listener.handlers:
+                output.close()
+        super().close()
+
+
 def setup_logger(
     level: str = "WARNING",
     log_dir: str | Path | None = None,
@@ -363,7 +412,10 @@ def setup_logger(
         now: Clock override for tests.
     """
     logger = logging.getLogger(_LOGGER_NAME)
-    logger.handlers.clear()
+    for handler in logger.handlers[:]:
+        logger.removeHandler(handler)
+        if isinstance(handler, _LogQueue):
+            handler.close()
     logger.setLevel(logging.DEBUG)  # Logger captures all, handlers filter
     logger.propagate = False
 
@@ -380,10 +432,8 @@ def setup_logger(
         _PathFormatter(
             root,
             use_color=sys.stdout is not None and sys.stdout.isatty(),
-            context=context,
         )
     )
-    logger.addHandler(console)
 
     # File handler - always DEBUG level, one file per local day
     if log_dir is None:
@@ -394,13 +444,13 @@ def setup_logger(
 
     file_handler = _DailyFileHandler(log_dir, now=now)
     file_handler.setLevel(logging.DEBUG)
-    file_handler.setFormatter(_PathFormatter(root, context=context))
-    logger.addHandler(file_handler)
+    file_handler.setFormatter(_PathFormatter(root))
 
     # Prune stale files at startup, even before the first record.
     log_dir.mkdir(parents=True, exist_ok=True)
     _prune_old_logs(log_dir, now().date())
 
+    logger.addHandler(_LogQueue(context, now, console, file_handler))
     return logger
 
 
