@@ -1918,7 +1918,7 @@ async fn archive_with_lost_committed_receipt_allows_registration_after_restore()
 }
 
 #[tokio::test]
-async fn rolled_back_archive_replays_before_dispatch_and_respects_the_registration_cutoff() {
+async fn cold_archive_receipt_fences_only_affected_wakes_without_consuming_unverified_work() {
     let (directory, db) = empty_db().await;
     let sessions = Sessions::standard();
     let first = Running::launch(db.clone(), &sessions).await;
@@ -1929,6 +1929,7 @@ async fn rolled_back_archive_replays_before_dispatch_and_respects_the_registrati
         json!({"kind":"timer","target_session_id":"target","spec":"in:1d","prompt":"old"}),
     )
     .await;
+    let sibling = create(&first.service, session("source", "other")).await;
     db.sql(
         "CREATE TRIGGER rollback_archive BEFORE UPDATE OF state ON wake_trigger
         WHEN NEW.state='canceled' BEGIN SELECT RAISE(ROLLBACK, 'archive rollback'); END",
@@ -1936,68 +1937,46 @@ async fn rolled_back_archive_replays_before_dispatch_and_respects_the_registrati
     .await;
     sessions.set("target", WakeSessionState::Archived);
     assert!(first.service.cancel_session_wakes("target").await.is_err());
+    first.stop().await;
+    drop(db);
+
+    let db = FileDb::open(&directory.path().join("wing.db"));
+    db.sql("DROP TRIGGER rollback_archive; UPDATE wake_trigger SET next_fire_at_ms=0 WHERE kind='timer'").await;
+    let restarted = Running::launch(db.clone(), &sessions).await;
+    assert!(!restarted.service.local().disabled);
+    assert!(matches!(
+        restarted.service.local().archives.get("target"),
+        Some(ArchiveFence::Unverified)
+    ));
+    assert_eq!(restarted.service.error_counts()[1], ("dispatch_failed", 1));
+    emit(&restarted.service, "done", "source").await;
+    until_row(&restarted.service, id(&sibling), |value| {
+        value["state"] == "done"
+    })
+    .await;
+    for wake in [incoming, outgoing, timer] {
+        let pending = row(&restarted.service, id(&wake)).await;
+        assert_eq!(pending["state"], "active");
+        assert_eq!(pending["fire_count"], 0);
+    }
+    assert!(
+        restarted
+            .service
+            .cancel_session_wakes("target")
+            .await
+            .is_err()
+    );
     assert_eq!(
         db.number("SELECT count(*) FROM wake_archive_cancellation")
             .await,
         1
     );
-    assert_eq!(
-        db.number("SELECT count(*) FROM wake_trigger WHERE state='active'")
-            .await,
-        3
-    );
-    first.stop().await;
-    drop(db);
-
-    let db = FileDb::open(&directory.path().join("wing.db"));
-    db.sql(
-        "DROP TRIGGER rollback_archive;
-        UPDATE wake_trigger SET next_fire_at_ms=0 WHERE kind='timer';
-        INSERT INTO wake_trigger (kind,target_session_id,source_session_id,created_at_ms)
-        VALUES ('session','target','source',123)",
-    )
-    .await;
-    let newer = db.number("SELECT max(id) FROM wake_trigger").await;
-    let gate = Gate::new("target", false);
-    *sessions.state_gate.lock().unwrap() = Some(gate.clone());
-    let boot = tokio::spawn({
-        let sessions = sessions.clone();
-        let db = db.clone();
-        async move { Running::launch(db, &sessions).await }
-    });
-    tokio::time::timeout(TIMEOUT, gate.entered.notified())
-        .await
-        .unwrap();
-    assert!(!boot.is_finished());
-    assert!(sessions.contents().is_empty());
-    gate.release.add_permits(1);
-    let restarted = boot.await.unwrap();
-    assert!(!restarted.service.local().disabled);
-    for wake in [incoming, outgoing, timer] {
-        let canceled = row(&restarted.service, id(&wake)).await;
-        assert_eq!(canceled["state"], "canceled");
-        assert_eq!(canceled["fire_count"], 0);
-        assert!(canceled["next_fire_at"].is_null());
-    }
-    assert_eq!(row(&restarted.service, newer).await["state"], "active");
-    assert!(sessions.contents().is_empty());
-    assert_eq!(
-        db.number("SELECT count(*) FROM wake_archive_cancellation")
-            .await,
-        0
-    );
+    assert_eq!(sessions.contents().len(), 1);
     restarted.stop().await;
-
-    let restarted_again = Running::launch(db, &sessions).await;
-    assert_eq!(
-        row(&restarted_again.service, newer).await["state"],
-        "active"
-    );
-    restarted_again.stop().await;
 }
 
 #[tokio::test]
-async fn startup_keeps_receipt_when_archive_is_missing_restored_or_unreadable() {
+async fn corrupted_archive_cutoff_disarms_wake_and_preserves_the_receipt() {
     let (_directory, db) = empty_db().await;
     let sessions = Sessions::standard();
     let first = Running::launch(db.clone(), &sessions).await;
@@ -2008,32 +1987,21 @@ async fn startup_keeps_receipt_when_archive_is_missing_restored_or_unreadable() 
         .remember_archive(&ArchiveCancellation::new("target", Uuid::new_v4()))
         .await
         .unwrap();
-
-    for (state, unavailable_state) in [
-        (WakeSessionState::Missing, false),
-        (
-            WakeSessionState::Live {
-                will_run_again: false,
-            },
-            false,
-        ),
-        (WakeSessionState::Archived, true),
-    ] {
-        sessions.set("target", state);
-        sessions
-            .fail_states
-            .store(unavailable_state, Ordering::Release);
-        let restarted = Running::launch(db.clone(), &sessions).await;
-        assert!(restarted.service.local().startup_disabled);
-        assert_eq!(restarted.service.error_counts()[1], ("dispatch_failed", 1));
-        assert_eq!(row(&restarted.service, id(&wake)).await["state"], "active");
-        assert_eq!(
-            db.number("SELECT count(*) FROM wake_archive_cancellation")
-                .await,
-            1
-        );
-        restarted.stop().await;
-    }
+    db.sql(
+        "PRAGMA ignore_check_constraints=ON;
+        UPDATE wake_archive_cancellation SET through_id=-1;
+        PRAGMA ignore_check_constraints=OFF",
+    )
+    .await;
+    let restarted = Running::launch(db.clone(), &sessions).await;
+    assert!(restarted.service.local().startup_disabled);
+    assert_eq!(row(&restarted.service, id(&wake)).await["state"], "active");
+    assert_eq!(
+        db.number("SELECT count(*) FROM wake_archive_cancellation")
+            .await,
+        1
+    );
+    restarted.stop().await;
 }
 
 #[tokio::test]
@@ -2066,7 +2034,7 @@ async fn stale_archive_command_does_not_touch_a_later_registration() {
     run.service
         .local()
         .archives
-        .insert("target".into(), generation);
+        .insert("target".into(), ArchiveFence::Confirmed(generation));
     assert_eq!(
         run.service
             .commit_archive("target".into(), generation)
@@ -2105,5 +2073,77 @@ async fn ignored_cancellation_update_does_not_remove_durable_receipt() {
             .await,
         1
     );
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn ignored_receipt_insert_or_delete_keeps_the_archive_fenced() {
+    let (_directory, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    let run = Running::launch(db.clone(), &sessions).await;
+    let wake = create(&run.service, session("source", "target")).await;
+    let store = Store(db.clone());
+    store
+        .remember_archive(&ArchiveCancellation::new("other", Uuid::new_v4()))
+        .await
+        .unwrap();
+    db.sql(
+        "CREATE TRIGGER ignore_archive_insert BEFORE INSERT ON wake_archive_cancellation
+        BEGIN SELECT RAISE(IGNORE); END",
+    )
+    .await;
+    assert!(run.service.cancel_session_wakes("target").await.is_err());
+    assert_eq!(
+        db.number("SELECT count(*) FROM wake_archive_cancellation WHERE session_id='target'")
+            .await,
+        0
+    );
+    db.sql(
+        "DROP TRIGGER ignore_archive_insert;
+        CREATE TRIGGER ignore_archive_delete BEFORE DELETE ON wake_archive_cancellation
+        BEGIN SELECT RAISE(IGNORE); END",
+    )
+    .await;
+    assert!(run.service.cancel_session_wakes("target").await.is_err());
+    assert_eq!(
+        db.number("SELECT count(*) FROM wake_archive_cancellation WHERE session_id='target'")
+            .await,
+        1
+    );
+    assert_eq!(row(&run.service, id(&wake)).await["state"], "active");
+    db.sql("DROP TRIGGER ignore_archive_delete").await;
+    assert_eq!(run.service.cancel_session_wakes("target").await.unwrap(), 1);
+    assert_eq!(row(&run.service, id(&wake)).await["state"], "canceled");
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn uncertain_wake_update_is_confirmed_with_the_original_cutoff() {
+    let (_directory, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    let run = Running::launch(db.clone(), &sessions).await;
+    let first = create(&run.service, session("source", "target")).await;
+    let generation = Uuid::new_v4();
+    run.service
+        .store
+        .remember_archive(&ArchiveCancellation::new("target", generation))
+        .await
+        .unwrap();
+    let later = create(&run.service, session("other", "target")).await;
+    run.service
+        .local()
+        .archives
+        .insert("target".into(), ArchiveFence::Confirmed(generation));
+    db.drop_write_receipt.store(true, Ordering::Release);
+    assert_eq!(
+        run.service
+            .commit_archive("target".into(), generation)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(run.service.error_counts()[0], ("write_lost", 1));
+    assert_eq!(row(&run.service, id(&first)).await["state"], "canceled");
+    assert_eq!(row(&run.service, id(&later)).await["state"], "active");
     run.stop().await;
 }

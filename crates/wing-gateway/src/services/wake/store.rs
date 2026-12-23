@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::boundary::{CancellationToken, ErrorKind, GatewayError, Result, storage::Database};
 
-use super::{SignalKind, unavailable};
+use super::{LOSS_LIMIT, SignalKind, unavailable};
 
 const BATCH: i64 = 32;
 const MAX_REVERSE_NODES: usize = 4096;
@@ -157,15 +157,7 @@ impl Store {
     }
 
     pub(super) async fn ready(&self, cancel: &CancellationToken) -> Result<()> {
-        self.execute(
-            |conn| {
-                conn.prepare("SELECT id FROM wake_trigger LIMIT 1")?
-                    .exists([])?;
-                Ok(())
-            },
-            cancel,
-        )
-        .await
+        self.execute(|conn| check_trigger_table(conn), cancel).await
     }
 
     pub(super) async fn create(&self, wake: Registration) -> Result<Created> {
@@ -255,66 +247,96 @@ impl Store {
         .await
     }
 
-    pub(super) async fn remember_archive(&self, archive: &ArchiveCancellation) -> Result<()> {
+    pub(super) async fn startup_archives(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<HashSet<String>> {
+        self.execute(
+            |conn| {
+                check_trigger_table(conn)?;
+                if !conn.prepare(ARCHIVE_TABLE_EXISTS)?.exists([])? {
+                    return Ok(HashSet::new());
+                }
+                let newest = newest_trigger(conn)?;
+                let mut query = conn.prepare(
+                    "SELECT session_id, generation, through_id FROM wake_archive_cancellation
+                 ORDER BY session_id, generation LIMIT ?1",
+                )?;
+                let mut rows = query.query([LOSS_LIMIT as i64 + 1])?;
+                let mut pending = HashSet::new();
+                let mut receipts = 0;
+                while let Some(row) = rows.next()? {
+                    let sid: String = row.get(0)?;
+                    let generation: String = row.get(1)?;
+                    check_cutoff(row.get(2)?, newest)?;
+                    if sid.is_empty() || Uuid::parse_str(&generation).is_err() {
+                        return Err(rusqlite::Error::InvalidQuery);
+                    }
+                    receipts += 1;
+                    if receipts > LOSS_LIMIT {
+                        return Err(rusqlite::Error::StatementChangedRows(receipts));
+                    }
+                    pending.insert(sid);
+                }
+                Ok(pending)
+            },
+            cancel,
+        )
+        .await
+    }
+
+    pub(super) async fn remember_archive(&self, archive: &ArchiveCancellation) -> Result<i64> {
         let sid = archive.sid.clone();
         let generation = archive.generation.clone();
         self.write(move |tx| {
             // This receipt records only the Wake work requested after a confirmed move.
             tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS wake_archive_cancellation (
-                    session_id TEXT NOT NULL, generation TEXT NOT NULL, through_id INTEGER NOT NULL,
+                    session_id TEXT NOT NULL, generation TEXT NOT NULL,
+                    through_id INTEGER NOT NULL CHECK (through_id >= 0),
                     PRIMARY KEY (session_id, generation)
                 ) WITHOUT ROWID",
             )?;
-            tx.execute(
-                "INSERT INTO wake_archive_cancellation (session_id, generation, through_id)
-                 VALUES (?1, ?2, coalesce((SELECT max(id) FROM wake_trigger), 0))
-                 ON CONFLICT(session_id, generation) DO NOTHING",
-                params![sid, generation],
-            )?;
-            Ok(())
-        })
-        .await
+            let newest = newest_trigger(tx)?;
+            if let Some(previous) = archive_cutoff(tx, &sid, &generation)? {
+                return check_cutoff(previous, newest);
+            }
+            if tx.execute(
+                "INSERT INTO wake_archive_cancellation (session_id, generation, through_id) VALUES (?1, ?2, ?3)",
+                params![sid, generation, newest],
+            )? != 1 || archive_cutoff(tx, &sid, &generation)? != Some(newest) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            Ok(newest)
+        }).await
     }
 
-    pub(super) async fn pending_archive(
+    pub(super) async fn confirm_archive(
         &self,
-        cancel: &CancellationToken,
-    ) -> Result<Option<ArchiveCancellation>> {
-        self.execute(
-            |conn| {
-                if !conn.prepare(ARCHIVE_TABLE_EXISTS)?.exists([])? {
-                    return Ok(None);
-                }
-                conn.query_row(
-                    "SELECT session_id, generation FROM wake_archive_cancellation ORDER BY session_id, generation LIMIT 1",
-                    [],
-                    |row| {
-                        let generation: String = row.get(1)?;
-                        Uuid::parse_str(&generation).map_err(|error| rusqlite::Error::FromSqlConversionFailure(
-                            1, rusqlite::types::Type::Text, Box::new(error),
-                        ))?;
-                        Ok(ArchiveCancellation { sid: row.get(0)?, generation })
-                    },
-                ).optional()
-            },
-            cancel,
-        ).await
-    }
-
-    pub(super) async fn archive_is_pending(&self, archive: &ArchiveCancellation) -> Result<bool> {
+        archive: &ArchiveCancellation,
+    ) -> Result<Option<i64>> {
         let sid = archive.sid.clone();
         let generation = archive.generation.clone();
         self.execute(
             move |conn| {
-                if !conn.prepare(ARCHIVE_TABLE_EXISTS)?.exists([])? {
-                    return Ok(false);
-                }
-                conn.prepare(
-                    "SELECT 1 FROM wake_archive_cancellation WHERE session_id=?1 AND generation=?2",
-                )?
-                .exists(params![sid, generation])
+                archive_cutoff(conn, &sid, &generation)?
+                    .map(|through| check_cutoff(through, newest_trigger(conn)?))
+                    .transpose()
             },
+            &CancellationToken::new(),
+        )
+        .await
+    }
+
+    pub(super) async fn archive_settled(
+        &self,
+        archive: &ArchiveCancellation,
+        through: i64,
+    ) -> Result<bool> {
+        let sid = archive.sid.clone();
+        let generation = archive.generation.clone();
+        self.execute(
+            move |conn| archive_settled(conn, &sid, &generation, through),
             &CancellationToken::new(),
         )
         .await
@@ -323,33 +345,26 @@ impl Store {
     pub(super) async fn settle_archive(
         &self,
         archive: &ArchiveCancellation,
+        through: i64,
     ) -> (Result<usize>, Option<usize>) {
         let (count, mut witnessed) = oneshot::channel();
         let sid = archive.sid.clone();
         let generation = archive.generation.clone();
         let result = self.write(move |tx| {
-            let through = tx.query_row(
-                "DELETE FROM wake_archive_cancellation WHERE session_id=?1 AND generation=?2 RETURNING through_id",
-                params![sid, generation],
-                |row| row.get::<_, i64>(0),
-            ).optional()?;
-            let changed = match through {
-                Some(through) => {
-                    let changed = tx.execute(
-                        "UPDATE wake_trigger SET state='canceled', next_fire_at_ms=NULL
-                         WHERE state='active' AND id<=?2 AND (source_session_id=?1 OR target_session_id=?1)",
-                        params![sid, through],
-                    )?;
-                    if tx.prepare(
-                        "SELECT 1 FROM wake_trigger WHERE state='active' AND id<=?2
-                         AND (source_session_id=?1 OR target_session_id=?1)",
-                    )?.exists(params![sid, through])? {
-                        return Err(rusqlite::Error::StatementChangedRows(changed));
-                    }
-                    changed
-                }
-                None => 0,
-            };
+            if archive_cutoff(tx, &sid, &generation)? != Some(through) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let changed = tx.execute(
+                "UPDATE wake_trigger SET state='canceled', next_fire_at_ms=NULL
+                 WHERE state='active' AND id<=?2 AND (source_session_id=?1 OR target_session_id=?1)",
+                params![sid, through],
+            )?;
+            if tx.execute(
+                "DELETE FROM wake_archive_cancellation WHERE session_id=?1 AND generation=?2 AND through_id=?3",
+                params![sid, generation, through],
+            )? != 1 || !archive_settled(tx, &sid, &generation, through)? {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
             let _ = count.send(changed);
             Ok(changed)
         }).await;
@@ -566,6 +581,49 @@ impl Store {
             )
         }).await
     }
+}
+
+fn check_trigger_table(conn: &Connection) -> rusqlite::Result<()> {
+    conn.prepare("SELECT id FROM wake_trigger LIMIT 1")?
+        .exists([])?;
+    Ok(())
+}
+
+fn newest_trigger(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("SELECT coalesce(max(id), 0) FROM wake_trigger", [], |row| {
+        row.get(0)
+    })
+}
+
+fn check_cutoff(through: i64, newest: i64) -> rusqlite::Result<i64> {
+    if (0..=newest).contains(&through) {
+        return Ok(through);
+    }
+    Err(rusqlite::Error::InvalidQuery)
+}
+
+fn archive_cutoff(conn: &Connection, sid: &str, generation: &str) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT through_id FROM wake_archive_cancellation WHERE session_id=?1 AND generation=?2",
+        params![sid, generation],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+fn archive_settled(
+    conn: &Connection,
+    sid: &str,
+    generation: &str,
+    through: i64,
+) -> rusqlite::Result<bool> {
+    Ok(archive_cutoff(conn, sid, generation)?.is_none()
+        && !conn
+            .prepare(
+                "SELECT 1 FROM wake_trigger WHERE state='active' AND id<=?2
+         AND (source_session_id=?1 OR target_session_id=?1)",
+            )?
+            .exists(params![sid, through])?)
 }
 
 fn get(conn: &Connection, id: i64) -> rusqlite::Result<Trigger> {

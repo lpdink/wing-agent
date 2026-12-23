@@ -148,13 +148,19 @@ struct Loss {
     through: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArchiveFence {
+    Confirmed(Uuid),
+    Unverified,
+}
+
 #[derive(Default)]
 struct Local {
     disabled: bool,
     startup_disabled: bool,
     losses_closed: bool,
     checking: HashMap<Uuid, PendingCreate>,
-    archives: HashMap<String, Uuid>,
+    archives: HashMap<String, ArchiveFence>,
     in_flight: HashMap<i64, InFlight>,
     stalled: HashSet<i64>,
     activated_after: HashMap<i64, u64>,
@@ -624,20 +630,19 @@ impl WakeService {
 
     async fn commit_archive(&self, sid: String, generation: Uuid) -> Result<usize> {
         let _serial = self.mutation.lock().await;
-        if self.local().archives.get(&sid) != Some(&generation) {
+        if self.local().archives.get(&sid) != Some(&ArchiveFence::Confirmed(generation)) {
             return Ok(0);
         }
         let archive = ArchiveCancellation::new(&sid, generation);
         let result = async {
-            if let Err(error) = self.store.remember_archive(&archive).await {
-                self.metrics.write_lost();
-                if error.kind != ErrorKind::WriteUncertain
-                    || !self.store.archive_is_pending(&archive).await?
-                {
-                    return Err(error);
+            let through = match self.store.remember_archive(&archive).await {
+                Err(error) if error.kind == ErrorKind::WriteUncertain => {
+                    self.metrics.write_lost();
+                    self.store.confirm_archive(&archive).await?.ok_or(error)?
                 }
-            }
-            self.settle_archive(&archive).await
+                result => result.inspect_err(|_| self.metrics.write_lost())?,
+            };
+            self.settle_archive(&archive, through).await
         }
         .await;
         match result {
@@ -652,13 +657,13 @@ impl WakeService {
         }
     }
 
-    async fn settle_archive(&self, archive: &ArchiveCancellation) -> Result<usize> {
-        let (result, witnessed) = self.store.settle_archive(archive).await;
+    async fn settle_archive(&self, archive: &ArchiveCancellation, through: i64) -> Result<usize> {
+        let (result, witnessed) = self.store.settle_archive(archive, through).await;
         let Err(error) = result else { return result };
         self.metrics.write_lost();
         if error.kind == ErrorKind::WriteUncertain
             && let Some(count) = witnessed
-            && !self.store.archive_is_pending(archive).await?
+            && self.store.archive_settled(archive, through).await?
         {
             return Ok(count);
         }
@@ -667,7 +672,7 @@ impl WakeService {
 
     fn finish_archive(&self, sid: &str, generation: Uuid) {
         let mut local = self.local();
-        if local.archives.get(sid) == Some(&generation) {
+        if local.archives.get(sid) == Some(&ArchiveFence::Confirmed(generation)) {
             local.archives.remove(sid);
         }
         self.timers_changed.notify_one();
@@ -993,10 +998,18 @@ impl WakeService {
                     "archive cancellation ledger exceeds capacity",
                 ));
             }
-            *local
+            let fence = local
                 .archives
                 .entry(sid.to_owned())
-                .or_insert_with(Uuid::new_v4)
+                .or_insert_with(|| ArchiveFence::Confirmed(Uuid::new_v4()));
+            match fence {
+                ArchiveFence::Confirmed(generation) => *generation,
+                ArchiveFence::Unverified => {
+                    return Err(unavailable(
+                        "archive cleanup requires a verified move receipt",
+                    ));
+                }
+            }
         };
         self.activity.advance();
         if !self.running.load(Ordering::Acquire) {
@@ -1058,66 +1071,20 @@ impl WakeEvents for WakeService {
 }
 
 pub(crate) struct WakeStartup {
-    disabled: bool,
+    pending_archives: Result<HashSet<String>>,
 }
 
 impl WakeService {
     pub(crate) async fn prepare_start(&self, stop: &CancellationToken) -> Result<WakeStartup> {
         self.sessions()?;
-        let readiness = self.store.ready(stop).await;
-        let disabled = if readiness.is_ok() {
-            self.replay_archives(stop).await.is_err()
-        } else {
-            true
-        };
+        let pending_archives = self.store.startup_archives(stop).await;
         if stop.is_cancelled() {
             return Err(GatewayError::new(
                 ErrorKind::Cancelled,
                 "wake startup cancelled",
             ));
         }
-        if let Err(error) = &readiness {
-            tracing::error!(error = ?error, "wake disabled: wing.db unavailable at startup");
-        }
-        Ok(WakeStartup { disabled })
-    }
-
-    async fn replay_archives(&self, stop: &CancellationToken) -> Result<()> {
-        while let Some(archive) = self
-            .store
-            .pending_archive(stop)
-            .await
-            .inspect_err(|error| {
-                self.metrics.dispatch_failed();
-                tracing::error!(
-                    ?error,
-                    "wake disabled: archive cancellation receipts could not be read"
-                );
-            })?
-        {
-            if stop.is_cancelled() {
-                break;
-            }
-            let result = async {
-                let state = self.session_state(&archive.sid, stop).await?;
-                if state != WakeSessionState::Archived {
-                    return Err(unavailable(
-                        "archive cancellation receipt has no current archived session",
-                    ));
-                }
-                self.settle_archive(&archive).await
-            }
-            .await;
-            result.inspect_err(|error| {
-                self.metrics.dispatch_failed();
-                tracing::error!(
-                    session_id = archive.sid,
-                    ?error,
-                    "wake disabled: archive cancellation replay failed"
-                );
-            })?;
-        }
-        Ok(())
+        Ok(WakeStartup { pending_archives })
     }
 
     pub(crate) async fn run_prepared(
@@ -1132,7 +1099,8 @@ impl WakeService {
         } = self.receivers.lock().unwrap().take().ok_or_else(|| {
             GatewayError::new(ErrorKind::Conflict, "wake dispatcher can only run once")
         })?;
-        if startup.disabled {
+        if let Err(error) = &startup.pending_archives {
+            tracing::error!(?error, "wake disabled: wing.db startup inspection failed");
             {
                 let mut local = self.local();
                 local.disable();
@@ -1148,6 +1116,14 @@ impl WakeService {
             );
             self.running.store(false, Ordering::Release);
             return Ok(());
+        }
+        for sid in startup.pending_archives.unwrap_or_default() {
+            self.metrics.dispatch_failed();
+            tracing::error!(
+                session_id = sid,
+                "wake blocked for session: archive cleanup requires a verified move receipt"
+            );
+            self.local().archives.insert(sid, ArchiveFence::Unverified);
         }
         self.running.store(true, Ordering::Release);
         self.started.notify_waiters();
