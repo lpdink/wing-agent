@@ -296,9 +296,9 @@ impl RuntimeAssembler for Assembler {
                     authenticate: self.context.policy.ws_authorizer(),
                     sessions: Some(sessions.clone()),
                     tool_hosts: Some(tools),
-                    metrics: Some(ops.metrics.clone()),
                 },
                 self.registry.clone(),
+                ops.metrics.clone(),
             ))
             .fallback(super::error::not_found)
             .method_not_allowed_fallback(super::error::method_not_allowed)

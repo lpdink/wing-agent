@@ -117,7 +117,7 @@ pub(super) async fn run(
             incoming,
             &control,
             &gate,
-            state.dependencies.metrics.as_deref()
+            state.metrics.as_deref()
         ),
         writer(
             sink,
@@ -427,14 +427,14 @@ async fn application(
                 return;
             }
             Ok(Inbound::Malformed) => {
-                if let Some(metrics) = &state.dependencies.metrics {
+                if let Some(metrics) = &state.metrics {
                     metrics.error(ErrorSignal::InvalidWsFrame);
                 }
                 tracing::warn!(client_id = %client.key.client_id, "Invalid WebSocket JSON");
                 continue;
             }
             Ok(Inbound::Invalid(message)) => {
-                if let Some(metrics) = &state.dependencies.metrics {
+                if let Some(metrics) = &state.metrics {
                     metrics.error(ErrorSignal::InvalidWsFrame);
                 }
                 Some(error_frame(None, 500, message))

@@ -48,7 +48,6 @@ pub struct Dependencies {
     pub authenticate: HandshakeAuth,
     pub sessions: Option<Arc<dyn SessionPort>>,
     pub tool_hosts: Option<Arc<dyn ToolHosts>>,
-    pub metrics: Option<Arc<crate::services::ops::Metrics>>,
 }
 
 #[derive(Clone, Copy)]
@@ -82,6 +81,7 @@ impl Default for Limits {
 
 struct Transport {
     dependencies: Dependencies,
+    metrics: Option<Arc<crate::services::ops::Metrics>>,
     registry: Arc<Registry>,
     encode: Arc<Semaphore>,
     decode: Arc<Semaphore>,
@@ -106,7 +106,13 @@ fn with_limits(
 ) -> (Router, Arc<Registry>) {
     let registry = Arc::new(Registry::new(limits));
     (
-        mount(dependencies, registry.clone(), limits, reuse_request_policy),
+        mount(
+            dependencies,
+            registry.clone(),
+            limits,
+            reuse_request_policy,
+            None,
+        ),
         registry,
     )
 }
@@ -115,8 +121,18 @@ pub(super) fn process_registry() -> Arc<Registry> {
     Arc::new(Registry::new(Limits::default()))
 }
 
-pub(super) fn runtime_route(dependencies: Dependencies, registry: Arc<Registry>) -> Router {
-    mount(dependencies, registry, Limits::default(), true)
+pub(super) fn runtime_route(
+    dependencies: Dependencies,
+    registry: Arc<Registry>,
+    metrics: Arc<crate::services::ops::Metrics>,
+) -> Router {
+    mount(
+        dependencies,
+        registry,
+        Limits::default(),
+        true,
+        Some(metrics),
+    )
 }
 
 fn mount(
@@ -124,9 +140,11 @@ fn mount(
     registry: Arc<Registry>,
     limits: Limits,
     reuse_request_policy: bool,
+    metrics: Option<Arc<crate::services::ops::Metrics>>,
 ) -> Router {
     let state = Arc::new(Transport {
         dependencies,
+        metrics,
         registry,
         encode: Arc::new(Semaphore::new(2)),
         decode: Arc::new(Semaphore::new(2)),
