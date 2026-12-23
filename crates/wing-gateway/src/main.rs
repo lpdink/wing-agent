@@ -49,8 +49,8 @@ mod tests {
             let argv = ["wing-gateway", "-H", "127.0.0.1", "-p", &port_arg];
             match case.as_str() {
                 "invalid-cli" => {
-                    entry(["wing-gateway", "--port", "65536"]);
-                    panic!("invalid CLI port accepted");
+                    let exit = entry(["wing-gateway", "--port", "65536"]);
+                    panic!("invalid CLI port returned {exit:?} instead of exiting");
                 }
                 "invalid-port" => {
                     assert_eq!(entry(["wing-gateway"]), ExitCode::FAILURE);
