@@ -340,14 +340,9 @@ fn reminder_id(record: &Document) -> Option<&str> {
     str_field(record, "uuid")
 }
 
-#[async_trait]
-impl HistoryLog for ToolReminderLog {
-    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
-        self.0.records(cancel).await
-    }
-
-    async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
-        if let [record] = records.as_slice()
+impl ToolReminderLog {
+    async fn bind_reminder(&self, records: &[Document], cancel: &CancellationToken) -> Result<()> {
+        if let [record] = records
             && let Some(id) = reminder_id(record)
             && let Some(mut intent) = read(&*self.0, cancel).await?
         {
@@ -364,6 +359,18 @@ impl HistoryLog for ToolReminderLog {
             intent.reminder_uuid = Some(id.to_owned());
             intent.write(&*self.0, cancel).await?;
         }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl HistoryLog for ToolReminderLog {
+    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+        self.0.records(cancel).await
+    }
+
+    async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
+        self.bind_reminder(&records, cancel).await?;
         self.0.append(records, cancel).await
     }
 

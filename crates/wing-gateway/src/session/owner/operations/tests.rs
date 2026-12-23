@@ -3378,6 +3378,52 @@ async fn native_active_settings_and_template_switch(
             .unwrap()
             .unwrap(),
     );
+    assert_eq!(
+        sessions.fork(id, "current", cancel).await.unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+    assert_eq!(
+        sessions
+            .aside(
+                context(id, "blocked-aside"),
+                "pending settings".into(),
+                cancel.child_token()
+            )
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    let waiting = cancel.child_token();
+    let blocked = tokio::spawn({
+        let sessions = sessions.clone();
+        let token = waiting.clone();
+        async move {
+            sessions
+                .update(
+                    context(id, "waiting-update"),
+                    SessionUpdate {
+                        yolo: Some(true),
+                        ..Default::default()
+                    },
+                    &token,
+                )
+                .await
+        }
+    });
+    let full = live.gate.requests.available_permits();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while live.gate.requests.available_permits() == full {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    waiting.cancel();
+    assert_eq!(
+        blocked.await.unwrap().unwrap_err().kind,
+        ErrorKind::Cancelled
+    );
     send_native(sessions, id, "queued after update", cancel).await;
     provider.1.store(false, Ordering::Release);
     resume.send(()).unwrap();
@@ -3892,5 +3938,375 @@ async fn native_fork_streams_long_physical_history(
             .count()
             .await,
         1
+    );
+}
+
+#[tokio::test]
+async fn fork_plan_validates_the_compaction_receipt_and_detects_a_changed_copy() {
+    fn rows(values: Vec<Document>) -> crate::boundary::ResultStream<Document> {
+        Box::pin(futures_util::stream::iter(values.into_iter().map(Ok)))
+    }
+    let stop = CancellationToken::new();
+    let root = "2cf28319-1736-5dcc-8d30-73548df48c5f";
+    let source = vec![
+        object(json!({"uuid":"previous","role":"user","content":"original"})),
+        object(
+            json!({"uuid":root,"role":"user","sender":"compaction","content":"summary","usage_boundary_uuid":"final"}),
+        ),
+        object(json!({"uuid":"final","parent_uuid":root,"role":"user","content":"final"})),
+        object(json!({"uuid":"known-event","parent_uuid":"final","role":"event","type":"done"})),
+    ];
+    let receive = object(json!({"candidate_uuid":root,"final_uuid":"final"}));
+    for guard in [Some(&receive), None] {
+        let indexed = fork::index_source(rows(source.clone()), "current")
+            .await
+            .unwrap();
+        let plan = fork::plan(
+            indexed,
+            Some("known-event"),
+            "current",
+            guard,
+            &HashSet::new(),
+        )
+        .unwrap();
+        let (copied, _) = fork::copy(rows(source.clone()), &plan, None, &stop)
+            .await
+            .unwrap();
+        assert_eq!(copied.len(), 4);
+        assert_eq!(copied[1]["usage_boundary_uuid"], copied[2]["uuid"]);
+        assert_eq!(copied[2]["parent_uuid"], copied[1]["uuid"]);
+        let issue = fork::copy(rows(source[..2].to_vec()), &plan, None, &stop)
+            .await
+            .unwrap_err();
+        assert_eq!(issue.kind, ErrorKind::HistoryChanged);
+        let mut altered = source.clone();
+        altered[2]["parent_uuid"] = json!("changed source parent");
+        assert_eq!(
+            fork::copy(rows(altered), &plan, None, &stop)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::HistoryChanged
+        );
+    }
+    let indexed = fork::index_source(rows(source.clone()), "current")
+        .await
+        .unwrap();
+    let rejected = HashSet::from([root.to_owned()]);
+    assert!(
+        matches!(fork::plan(indexed, Some("known-event"), "current", None, &rejected), Err(err) if err.kind == ErrorKind::HistoryChanged)
+    );
+    let broken = object(json!({"candidate_uuid":root,"final_uuid":"previous"}));
+    let indexed = fork::index_source(rows(source.clone()), "current")
+        .await
+        .unwrap();
+    let plan = fork::plan(
+        indexed,
+        Some("previous"),
+        "current",
+        Some(&broken),
+        &HashSet::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        fork::copy(rows(source.clone()), &plan, None, &stop)
+            .await
+            .unwrap()
+            .0
+            .len(),
+        1
+    );
+    assert!(
+        matches!(fork::index_source(rows(source), "known-event").await, Err(err) if err.kind == ErrorKind::NotFound)
+    );
+}
+
+#[tokio::test]
+async fn fork_budgets_identify_an_oversize_draft_record_and_topology() {
+    fn repeat_values(value: Document, count: usize) -> crate::boundary::ResultStream<Document> {
+        Box::pin(futures_util::stream::iter(
+            (0..count).map(move |_| Ok(value.clone())),
+        ))
+    }
+    let long =
+        |size| object(json!({"uuid":"large-target","role":"user","content":"L".repeat(size)}));
+    for (size, detail) in [
+        (17, "fork draft exceeds its byte budget"),
+        (33, "fork source record exceeds its byte budget"),
+    ] {
+        let result =
+            fork::index_source(repeat_values(long(size * 1024 * 1024), 1), "large-target").await;
+        assert!(
+            matches!(result, Err(err) if err.kind == ErrorKind::HistoryTooLarge && err.detail == detail)
+        );
+    }
+    let pair = object(
+        json!({"role":"assistant","uuid":"malformed","content":"old","tool_calls":[{"id":"old-tool"}]}),
+    );
+    let stream = Box::pin(
+        futures_util::stream::iter([Ok(pair)]).chain(repeat_values(Document::new(), 262_145)),
+    );
+    assert!(
+        matches!(fork::index_source(stream, "current").await, Err(err) if err.kind == ErrorKind::HistoryTooLarge && err.detail.contains("topology"))
+    );
+}
+
+#[tokio::test]
+async fn tool_intent_requires_one_valid_binding_before_metadata_can_advance() {
+    let f = Fixture::open(json!({})).await;
+    let id = "intent-binding";
+    let old = object(json!({"session_name":"same","tools":[],"tags":["concurrent"]}));
+    let entry = f.claim(id, Value::Object(old.clone())).await;
+    let raw = f.storage.file.open_log(&entry, &f.stop).await.unwrap();
+    let tracked = track_tool_reminders(raw.clone());
+    let record = |uuid| {
+        object(json!({"uuid":uuid,"role":"user","sender":"system",
+        "content":"[System Reminder] Your available tools have changed.\n\nIf you attempt to call a removed tool, you will receive an error."}))
+    };
+    let meta = |tip| {
+        object(
+            json!({"old_tools":[],"new_tools":["Read"],"change":{"tools":["Read"]},"previous_tip":tip,"reminder_uuid":null}),
+        )
+    };
+    let recover = |metadata| {
+        configuration::recover_tool_settings(
+            f.storage.file.as_ref(),
+            &entry,
+            raw.as_ref(),
+            raw.as_ref(),
+            metadata,
+            false,
+            &f.stop,
+        )
+    };
+    tracked
+        .write_aux("owner_tool_settings", object(json!({"bad":true})), &f.stop)
+        .await
+        .unwrap();
+    assert_eq!(
+        recover(old.clone()).await.unwrap_err().kind,
+        ErrorKind::WriteUncertain
+    );
+    tracked
+        .write_aux("owner_tool_settings", meta(Some("missing-prefix")), &f.stop)
+        .await
+        .unwrap();
+    assert_eq!(
+        recover(old.clone()).await.unwrap_err().kind,
+        ErrorKind::WriteUncertain
+    );
+    tracked
+        .write_aux("owner_tool_settings", meta(None), &f.stop)
+        .await
+        .unwrap();
+    raw.append(vec![record("unbound")], &f.stop).await.unwrap();
+    assert_eq!(
+        recover(old.clone()).await.unwrap_err().kind,
+        ErrorKind::WriteUncertain
+    );
+
+    tracked
+        .write_aux("owner_tool_settings", meta(Some("unbound")), &f.stop)
+        .await
+        .unwrap();
+    tracked
+        .append(vec![record("bound")], &f.stop)
+        .await
+        .unwrap();
+    assert_eq!(
+        tracked
+            .append(vec![record("duplicate")], &f.stop)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    let saved = tracked
+        .read_aux("owner_tool_settings", &f.stop)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved["reminder_uuid"], "bound");
+    let committed = recover(old).await.unwrap();
+    assert_eq!(committed["tools"], json!(["Read"]));
+    assert_eq!(committed["tags"], json!(["concurrent"]));
+    tracked
+        .write_aux("owner_tool_settings", saved, &f.stop)
+        .await
+        .unwrap();
+    assert_eq!(recover(committed.clone()).await.unwrap(), committed);
+    assert_eq!(
+        tracked
+            .records(f.stop.child_token())
+            .await
+            .unwrap()
+            .count()
+            .await,
+        2
+    );
+    tracked
+        .delete_aux("owner_tool_settings", &f.stop)
+        .await
+        .unwrap();
+    tracked.seal().await.unwrap();
+    f.storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tool_intent_settlement_preserves_a_lost_metadata_receipt_and_a_committed_refresh_error() {
+    let f = Fixture::open(json!({})).await;
+    let store = Arc::new(storage_adapter::TestStore(
+        f.storage.file.clone(),
+        f.archive_fault.clone(),
+    ));
+    let sessions = f.sessions_with_store(f.agents.clone(), store);
+    let id = "tool-settlement-receipts";
+    f.create(&sessions, id, Some("original"), None).await;
+    let live = sessions.core.live(id).unwrap();
+    let (before, settings) = {
+        let state = live.state.lock().unwrap();
+        (state.meta.clone(), state.settings.clone())
+    };
+    let mut updated = (*before).clone();
+    updated.insert("session_name".into(), json!("committed settings"));
+    let prepare = || {
+        configuration::ToolSettingsIntent::prepare(
+            &live, &before, &updated, &settings, &settings, &f.stop,
+        )
+    };
+
+    let intent = prepare().await.unwrap();
+    let cancelled = error(
+        ErrorKind::Cancelled,
+        "settings cancelled before application",
+    );
+    assert_eq!(
+        configuration::settle(
+            &live,
+            Some(intent),
+            Err(cancelled),
+            &updated,
+            &settings,
+            None
+        )
+        .await
+        .unwrap_err()
+        .kind,
+        ErrorKind::Cancelled
+    );
+    assert!(
+        live.log
+            .read_aux("owner_tool_settings", &f.stop)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!live.state.lock().unwrap().fenced);
+
+    let intent = prepare().await.unwrap();
+    assert!(matches!(prepare().await, Err(err) if err.kind == ErrorKind::WriteUncertain));
+    f.archive_fault.store(4, Ordering::Release);
+    assert_eq!(
+        configuration::settle(&live, Some(intent), Ok(()), &updated, &settings, None)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    assert!(live.state.lock().unwrap().metadata_fenced);
+    assert!(sessions.release(id, &f.stop).await.unwrap().0);
+    sessions.resume(id, None, &f.stop).await.unwrap();
+    assert_eq!(
+        sessions.info(id, &f.stop).await.unwrap()["session_name"],
+        "committed settings"
+    );
+
+    let live = sessions.core.live(id).unwrap();
+    let mut next = updated.clone();
+    next.insert(
+        "session_name".into(),
+        json!("confirmed despite refresh failure"),
+    );
+    let intent = configuration::ToolSettingsIntent::prepare(
+        &live, &updated, &next, &settings, &settings, &f.stop,
+    )
+    .await
+    .unwrap();
+    let mut refresh = error(
+        ErrorKind::Unavailable,
+        "request resources could not be refreshed",
+    );
+    refresh.source = Some(
+        crate::agent::ConfigurationCommitted {
+            reminder_uuid: "confirmed-reminder".into(),
+            refresh_error: error(ErrorKind::Unavailable, "resource generation changed"),
+        }
+        .into(),
+    );
+    assert_eq!(
+        configuration::settle(&live, Some(intent), Err(refresh), &next, &settings, None)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unavailable
+    );
+    assert_eq!(
+        sessions.info(id, &f.stop).await.unwrap()["session_name"],
+        "confirmed despite refresh failure"
+    );
+    assert!(
+        live.log
+            .read_aux("owner_tool_settings", &f.stop)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let intent = configuration::ToolSettingsIntent::prepare(
+        &live, &next, &updated, &settings, &settings, &f.stop,
+    )
+    .await
+    .unwrap();
+    let path = f.dir(id).join("owner_tool_settings.json");
+    let saved = f.dir(id).join("saved-intent.json");
+    std::fs::rename(&path, &saved).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(
+        configuration::settle(&live, Some(intent), Ok(()), &updated, &settings, None)
+            .await
+            .is_err()
+    );
+    assert!(live.state.lock().unwrap().metadata_fenced);
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&saved, &path).unwrap();
+    assert!(sessions.release(id, &f.stop).await.unwrap().0);
+    sessions.resume(id, None, &f.stop).await.unwrap();
+    assert_eq!(
+        sessions.info(id, &f.stop).await.unwrap()["session_name"],
+        "committed settings"
+    );
+    f.finish(sessions).await;
+}
+
+#[tokio::test]
+async fn fork_copy_rejects_an_unbounded_media_index_before_any_child_publication() {
+    use futures_util::stream::iter;
+    let row = object(
+        json!({"role":"user","uuid":"media-heavy","content":"bounded reference index",
+        "media": (0..16_385).map(|i| json!({"id":format!("media-{i}"),"mime":"image/png","bytes":1,"width":1,"height":1})).collect::<Vec<_>>() }),
+    );
+    let cut = fork::index_source(Box::pin(iter([Ok(row.clone())])), "current")
+        .await
+        .unwrap();
+    let plan = fork::plan(cut, Some("media-heavy"), "current", None, &HashSet::new()).unwrap();
+    let copy = fork::copy(
+        Box::pin(iter([Ok(row)])),
+        &plan,
+        None,
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(
+        matches!(copy, Err(err) if err.kind == ErrorKind::HistoryTooLarge && err.detail.contains("media"))
     );
 }
