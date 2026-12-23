@@ -39,13 +39,30 @@ impl Size {
                 self.chars += match ch {
                     '\t' | '\r' | '\n' | '\\' => 1,
                     ch if ch == quote => 1,
-                    ch if ch.is_control() && (ch as u32) < 256 => 3,
-                    ch if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') => 5,
+                    ch if python_nonprintable(ch) => match ch as u32 {
+                        0..=255 => 3,
+                        256..=65_535 => 5,
+                        _ => 9,
+                    },
                     _ => 0,
                 };
             }
         }
     }
+}
+
+fn python_nonprintable(ch: char) -> bool {
+    if ch.is_ascii() {
+        return ch.is_control();
+    }
+    let mut buffer = [b'x'; 5];
+    let len = ch.encode_utf8(&mut buffer[1..]).len() + 1;
+    // A printable prefix keeps Rust's string escape from escaping an initial combining mark.
+    std::str::from_utf8(&buffer[..len])
+        .unwrap()
+        .escape_debug()
+        .count()
+        > 2
 }
 
 #[derive(Clone, Copy)]

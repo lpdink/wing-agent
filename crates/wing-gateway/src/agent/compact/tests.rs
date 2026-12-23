@@ -13,7 +13,8 @@ use uuid::Uuid;
 
 use super::*;
 use crate::agent::compact::{
-    CompactionSignal, ContextStats, HistoryOwner, RefreshCause, RefreshCut, new_with_history_owner,
+    CompactionSignal, ContextStats, HistoryOwner, RefreshCause, RefreshCut, TailUpdate,
+    new_with_history_owner,
 };
 use crate::boundary::storage::{Database, SqliteJob};
 
@@ -62,6 +63,8 @@ struct ObservedDisk {
     aux_written: Notify,
     fail_unlink: AtomicBool,
     fail_write_aux: AtomicBool,
+    fail_discard_marker: AtomicBool,
+    torn_rows: AtomicUsize,
 }
 
 impl ObservedDisk {
@@ -73,6 +76,8 @@ impl ObservedDisk {
             aux_written: Notify::new(),
             fail_unlink: AtomicBool::new(false),
             fail_write_aux: AtomicBool::new(false),
+            fail_discard_marker: AtomicBool::new(false),
+            torn_rows: AtomicUsize::new(0),
         }
     }
 
@@ -103,6 +108,22 @@ impl HistoryLog for ObservedDisk {
         } else {
             None
         };
+        if records[0]
+            .get("sender")
+            .is_some_and(|sender| sender == "compaction")
+        {
+            let kept = self.torn_rows.swap(0, Ordering::SeqCst);
+            if kept > 0 {
+                assert!(kept < records.len());
+                self.disk
+                    .append(records.into_iter().take(kept).collect(), cancel)
+                    .await?;
+                return Err(GatewayError::new(
+                    ErrorKind::WriteUncertain,
+                    "test disk retained a prefix of a compact batch",
+                ));
+            }
+        }
         self.disk.append(records, cancel).await?;
         if let Some(gate) = gate {
             gate.block().await;
@@ -115,9 +136,25 @@ impl HistoryLog for ObservedDisk {
     }
 
     async fn write_aux(&self, key: &str, data: Document, cancel: &CancellationToken) -> Result<()> {
+        if key == AUX
+            && data.contains_key("discarded")
+            && self.fail_discard_marker.load(Ordering::SeqCst)
+        {
+            return Err(GatewayError::new(
+                ErrorKind::Internal,
+                "test discard replacement cannot be written",
+            ));
+        }
         self.disk.write_aux(key, data, cancel).await?;
-        self.aux_written.notify_one();
-        if self.fail_write_aux.swap(false, Ordering::SeqCst) {
+        if key == AUX
+            && !self
+                .disk
+                .read_aux(AUX, cancel)
+                .await?
+                .unwrap()
+                .contains_key("discarded")
+            && self.fail_write_aux.swap(false, Ordering::SeqCst)
+        {
             return Err(GatewayError::new(
                 ErrorKind::WriteUncertain,
                 "test aux acknowledgement lost after fsync",
@@ -127,11 +164,15 @@ impl HistoryLog for ObservedDisk {
     }
 
     async fn delete_aux(&self, key: &str, cancel: &CancellationToken) -> Result<()> {
-        if self.fail_unlink.load(Ordering::SeqCst) {
+        if key == AUX && self.fail_unlink.load(Ordering::SeqCst) {
             let directory = self.disk.path.parent().unwrap();
             return tokio::fs::remove_file(directory).await.map_err(io_error);
         }
-        self.disk.delete_aux(key, cancel).await
+        self.disk.delete_aux(key, cancel).await?;
+        if key == "pending_compact_write" {
+            self.aux_written.notify_one();
+        }
+        Ok(())
     }
 
     async fn seal(&self) -> Result<()> {
@@ -142,7 +183,9 @@ impl HistoryLog for ObservedDisk {
 struct RefreshOwner {
     log: Arc<Disk>,
     bus: Arc<Bus>,
-    terminal: Mutex<Option<Document>>,
+    terminal: Mutex<Vec<Document>>,
+    reopen: AtomicBool,
+    recovered_tip: Mutex<Option<String>>,
     pending: Mutex<Vec<String>>,
     cuts: Mutex<Vec<(RefreshCut, Vec<String>)>>,
     stats: Mutex<Vec<ContextStats>>,
@@ -156,7 +199,9 @@ impl RefreshOwner {
         Self {
             log: fixture.log.clone(),
             bus: fixture.bus.clone(),
-            terminal: Mutex::new(None),
+            terminal: Mutex::new(Vec::new()),
+            reopen: AtomicBool::new(false),
+            recovered_tip: Mutex::new(None),
             pending: Mutex::new(Vec::new()),
             cuts: Mutex::new(Vec::new()),
             stats: Mutex::new(Vec::new()),
@@ -168,7 +213,8 @@ impl RefreshOwner {
 
     async fn done(&self, fixture: &Fixture, payload: &Document) {
         fixture.owner_done(payload).await;
-        *self.terminal.lock().unwrap() = fixture.log.all().await.pop();
+        let done = fixture.log.all().await.pop();
+        self.terminal.lock().unwrap().extend(done);
     }
 }
 
@@ -180,14 +226,27 @@ impl HistoryOwner for RefreshOwner {
         _: usize,
         tip: Option<&str>,
         _: &CancellationToken,
-    ) -> Result<Option<Vec<Document>>> {
+    ) -> Result<TailUpdate> {
         assert_eq!(session_id, SID);
-        let mut terminal = self.terminal.lock().unwrap();
-        let next = terminal.take().into_iter().collect::<Vec<_>>();
+        if self.reopen.swap(false, Ordering::SeqCst) {
+            return Ok(TailUpdate::Reopen);
+        }
+        let next = std::mem::take(&mut *self.terminal.lock().unwrap());
         if let Some(document) = next.first() {
             assert_eq!(document["parent_uuid"].as_str(), tip);
         }
-        Ok(Some(next))
+        Ok(TailUpdate::Events(next))
+    }
+
+    async fn recovered_compaction(
+        &self,
+        _: &str,
+        tip: Option<&str>,
+        rejected: &[String],
+    ) -> Result<()> {
+        assert!(!rejected.is_empty());
+        *self.recovered_tip.lock().unwrap() = tip.map(str::to_owned);
+        Ok(())
     }
 
     fn context_opened(&self, session: &str, stats: &ContextStats) {
@@ -329,6 +388,7 @@ impl Db {
 enum Reply {
     Complete(&'static str, u64),
     Overflow,
+    StreamOverflow { draft: bool },
     Fail,
     Gate(Arc<Gate>, &'static str),
 }
@@ -386,10 +446,17 @@ async fn upstream(
             (body, 19)
         }
         Some(Reply::Overflow) => return (StatusCode::BAD_REQUEST, Json(json!({"error":{"code":"context_length_exceeded","message":"maximum context length exceeded"}}))).into_response(),
+        Some(Reply::StreamOverflow { draft }) => {
+            let discarded = if draft { "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"draft from old attempt\"}}]}\n\n" } else { "" };
+            let error = json!({"error":{"code":"context_length_exceeded","message":"context length exceeded"}});
+            return Response::builder().header("content-type", "text/event-stream")
+                .body(Body::from(format!("{discarded}data: {error}\n\n"))).unwrap();
+        }
         Some(Reply::Fail) | None => return (StatusCode::INTERNAL_SERVER_ERROR, "synthetic upstream fault").into_response(),
     };
     if model == "anthropic" {
-        return Json(json!({"type":"message","id":"upstream", "model":model,"role":"assistant", "content":[{"type":"text","text":text}], "usage":{"input_tokens":input,"output_tokens":7},"stop_reason":"end_turn"})).into_response();
+        let output = if input == 0 { 0 } else { 7 };
+        return Json(json!({"type":"message","id":"upstream", "model":model,"role":"assistant", "content":[{"type":"text","text":text}], "usage":{"input_tokens":input,"output_tokens":output},"stop_reason":"end_turn"})).into_response();
     }
     if stream {
         let frames = [
@@ -490,6 +557,9 @@ providers:
     keep_recent_tokens: 30
   - name: overflow
   - name: bad
+  - name: sse-clear
+  - name: sse-draft
+  - name: sse-draft-no-owner
 - name: anthropic
   protocol: anthropic
   base_url: http://{addr}
@@ -522,8 +592,8 @@ agents:
     });
     let factory = new_with_history_owner(
         AgentDependencies {
-            config: boot.source,
-            provider: provider.port,
+            config: boot.source.clone(),
+            provider: provider.port.clone(),
             tools: fixture.tools.clone(),
             cache: ledger.clone(),
             spills: ports,
@@ -625,6 +695,15 @@ agents:
         assert_eq!(cuts[0].0.committed_input_ids, ["delta"]);
         assert!(cuts[0].0.stats.total_tokens < 100);
     }
+    assert!(
+        !fixture
+            .bus
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event.request_id == "delta" && event.kind == "turn_started")
+    );
     refresh_gate.allow();
     let (mut agent, result) = turn.await.unwrap();
     assert_eq!(result["result"], "delta response");
@@ -680,7 +759,7 @@ agents:
     upstream_state.script(
         "anthropic",
         false,
-        vec![Reply::Complete("<summary>anthropic summary</summary>", 61)],
+        vec![Reply::Complete("<summary>anthropic summary</summary>", 0)],
     );
     let receipt = agent
         .compact(
@@ -690,8 +769,8 @@ agents:
         )
         .await
         .unwrap();
-    assert_eq!(receipt["original_tokens"], 61);
-    assert_eq!(receipt["compressed_tokens"], 7);
+    assert_eq!(receipt["original_tokens"], 0);
+    assert_eq!(receipt["compressed_tokens"], 0);
     let anthropic = upstream_state.requests_for("anthropic");
     let tail = anthropic[0]["messages"].as_array().unwrap().last().unwrap();
     assert!(tail.to_string().contains("retain build result"));
@@ -796,6 +875,21 @@ agents:
     assert!(matches!(outcome, Err(error) if error.kind == ErrorKind::Conflict));
     assert_eq!(fixture.log.all().await, frozen);
     assert_eq!(log.reads.load(Ordering::SeqCst), 2);
+    for (model, draft, bridge) in [
+        ("sse-clear", false, false),
+        ("sse-draft", true, true),
+        ("sse-draft-no-owner", true, false),
+    ] {
+        sse_overflow(
+            &upstream_state,
+            boot.source.clone(),
+            provider.port.clone(),
+            model,
+            draft,
+            bridge,
+        )
+        .await;
+    }
     assert!(
         upstream_state
             .scripts
@@ -1079,6 +1173,25 @@ async fn owner_snapshot_failure_is_lagged_after_durable_compaction_and_never_rep
         owner.cuts.lock().unwrap()[0].0.cause,
         RefreshCause::Compaction
     );
+    let existing = f.log.all().await;
+    let mut failure = event_record(&identified(event(
+        &context("confirmed"),
+        "turn_result",
+        object(json!({"subtype":"error_during_execution","is_error":true})),
+    )));
+    failure.insert(
+        "parent_uuid".into(),
+        existing.last().unwrap()["uuid"].clone(),
+    );
+    let mut done = event_record(&identified(event(
+        &context("confirmed"),
+        "done",
+        Document::new(),
+    )));
+    done.insert("parent_uuid".into(), failure["uuid"].clone());
+    let suffix = vec![failure, done];
+    f.log.append(suffix.clone(), &cancel).await.unwrap();
+    *owner.terminal.lock().unwrap() = suffix;
     let result = settled(agent.run_turn(f.input("fresh"), cancel).await);
     assert_eq!(result["result"], "fresh");
     assert_eq!(
@@ -1482,4 +1595,379 @@ async fn cancelled_inflight_candidate_and_unconfirmed_aux_cannot_survive_restart
     assert!(
         matches!(&reopened.control().request_snapshot().unwrap().prefix.messages[1].content, ModelContent::User { text, .. } if text == "alpha")
     );
+}
+
+#[tokio::test]
+async fn warm_rewind_rebuilds_even_without_a_preceding_agent_turn() {
+    let f = Fixture::new(vec![text("after rewind")]);
+    let cancel = CancellationToken::new();
+    let old = seed(
+        &f.log,
+        vec![
+            storage_user("keep", None),
+            storage_assistant("original assistant", vec![], 100),
+            storage_user("discard live suffix", None),
+        ],
+    )
+    .await;
+    let owner = Arc::new(RefreshOwner::new(&f));
+    let log = Arc::new(ObservedDisk::new(f.log.clone()));
+    let factory = disk_config(&f, owner.clone());
+    let mut agent = factory
+        .open(session(&f, log.clone(), settings()), &cancel)
+        .await
+        .unwrap();
+    let mut rewound = storage_assistant("rewound assistant", vec![], 100);
+    rewound.insert("usage_boundary_uuid".into(), rewound["uuid"].clone());
+    rewound.insert("parent_uuid".into(), old[0]["uuid"].clone());
+    f.log.append(vec![rewound.clone()], &cancel).await.unwrap();
+    owner.reopen.store(true, Ordering::SeqCst);
+    let result = settled(agent.run_turn(f.input("continue"), cancel).await);
+    assert_eq!(result["result"], "after rewind");
+    let disk = f.log.all().await;
+    assert_eq!(disk[4]["parent_uuid"], rewound["uuid"]);
+    let requests = f.provider.requests.lock().unwrap();
+    assert!(
+        matches!(&requests[0].snapshot.messages[2].content, ModelContent::Assistant(blocks) if matches!(&blocks[0], ContentBlock::Text(text) if text == "rewound assistant"))
+    );
+    assert_eq!(log.reads.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn manual_compaction_acknowledges_disk_success_despite_failed_refresh() {
+    for with_owner in [true, false] {
+        let f = Fixture::new(vec![text("<summary>committed</summary>")]);
+        let cancel = CancellationToken::new();
+        let rows = seed(&f.log, vec![storage_user("before", None)]).await;
+        let owner = Arc::new(RefreshOwner::new(&f));
+        owner.fail_refresh.store(true, Ordering::SeqCst);
+        let factory = if with_owner {
+            disk_config(&f, owner.clone())
+        } else {
+            *f.bus.reject.lock().unwrap() = Some("notice");
+            f.factory.clone()
+        };
+        let mut agent = factory
+            .open(session(&f, f.log.clone(), settings()), &cancel)
+            .await
+            .unwrap();
+        let receipt = agent
+            .compact(context("durable"), None, cancel)
+            .await
+            .unwrap();
+        assert_eq!(receipt["original_tokens"], 20);
+        assert_eq!(receipt["compressed_tokens"], 3);
+        let durable = f.log.all().await;
+        assert_eq!(&durable[..1], &rows);
+        assert_eq!(durable.len(), 2);
+        assert_eq!(durable[1]["sender"], "compaction");
+        assert_eq!(f.provider.requests.lock().unwrap().len(), 1);
+        assert_eq!(owner.cuts.lock().unwrap().len(), usize::from(with_owner));
+    }
+}
+
+#[tokio::test]
+async fn open_ignores_compact_batches_torn_at_root_inside_tool_pair_or_after_input() {
+    for prefix_len in [1, 2, 5] {
+        let f = Fixture::new(vec![text("from confirmed chain")]);
+        let cancel = CancellationToken::new();
+        let retained = message_record(
+            "tool",
+            object(
+                json!({"tool_call_id":"pair", "content":"confirmed result", "tool_success":true}),
+            ),
+        );
+        let rows = seed(
+            &f.log,
+            vec![
+                storage_user("before", None),
+                storage_assistant("tool call", vec![tool("pair", "write")], 100),
+                retained,
+                storage_assistant("end", vec![], 100),
+            ],
+        )
+        .await;
+        let data = aux_for(&rows, "[Compact] torn");
+        f.log.write_aux(AUX, data.clone(), &cancel).await.unwrap();
+        let log = Arc::new(ObservedDisk::new(f.log.clone()));
+        log.torn_rows.store(prefix_len, Ordering::SeqCst);
+        let owner = Arc::new(RefreshOwner::new(&f));
+        let factory = disk_config(&f, owner.clone());
+        let mut agent = factory
+            .open(session(&f, log.clone(), tiny_window()), &cancel)
+            .await
+            .unwrap();
+        let mut input = f.input("torn");
+        input.messages.push(message("other-prepared"));
+        assert!(
+            matches!(agent.run_turn(input, cancel.clone()).await, Err(error) if error.kind == ErrorKind::WriteUncertain)
+        );
+        assert_eq!(f.log.all().await.len(), rows.len() + prefix_len);
+        assert!(owner.cuts.lock().unwrap().is_empty());
+        agent.close().await.unwrap();
+        let mut reopened = factory
+            .open(session(&f, log.clone(), settings()), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            *owner.recovered_tip.lock().unwrap(),
+            rows.last().unwrap()["uuid"].as_str().map(str::to_owned)
+        );
+        assert_eq!(log.read_aux(AUX, &cancel).await.unwrap(), Some(data));
+        let request = reopened.control().request_snapshot().unwrap();
+        assert_eq!(request.prefix.messages.len(), rows.len() + 1);
+        assert!(
+            matches!(&request.prefix.messages[3].content, ModelContent::Tool { tool_call_id, .. } if tool_call_id == "pair")
+        );
+        let result = settled(reopened.run_turn(f.input("next"), cancel).await);
+        assert_eq!(result["result"], "from confirmed chain");
+        assert_eq!(
+            f.log.all().await[rows.len() + prefix_len]["parent_uuid"],
+            rows.last().unwrap()["uuid"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn compact_steer_ack_loss_keeps_other_pending_input_out_of_refresh() {
+    let f = Fixture::new(vec![vec![completed(
+        vec![tool("steer", "write")],
+        "tool_calls",
+        true,
+    )]]);
+    let cancel = CancellationToken::new();
+    let rows = seed(
+        &f.log,
+        vec![
+            storage_user("old", None),
+            storage_assistant("old reply", vec![], 10),
+        ],
+    )
+    .await;
+    f.log
+        .write_aux(AUX, aux_for(&rows, "[Compact] old"), &cancel)
+        .await
+        .unwrap();
+    let log = Arc::new(ObservedDisk::new(f.log.clone()));
+    let owner = Arc::new(RefreshOwner::new(&f));
+    let factory = disk_config(&f, owner.clone());
+    let mut opts = settings();
+    opts.model.context_window_tokens = 20;
+    opts.model.keep_recent_tokens = 5;
+    let mut agent = factory
+        .open(session(&f, log.clone(), opts), &cancel)
+        .await
+        .unwrap();
+    let gate = Arc::new(Gate::default());
+    *log.write_gate.lock().unwrap() = Some(gate.clone());
+    f.pending
+        .lock()
+        .unwrap()
+        .messages
+        .push(message("steer-lost"));
+    f.pending.lock().unwrap().error = Some(false);
+    owner.pending.lock().unwrap().push("steer-lost".into());
+    let input = f.input("initial");
+    let turn = tokio::spawn(async move { agent.run_turn(input, cancel).await });
+    gate.wait().await;
+    f.pending.lock().unwrap().messages.push(message("other"));
+    owner.pending.lock().unwrap().push("other".into());
+    gate.allow();
+    assert!(matches!(turn.await.unwrap(), Err(error) if error.kind == ErrorKind::WriteUncertain));
+    assert!(owner.cuts.lock().unwrap().is_empty());
+    assert_eq!(
+        owner.pending.lock().unwrap().as_slice(),
+        ["steer-lost", "other"]
+    );
+    assert_eq!(
+        f.pending.lock().unwrap().messages[0].context.request_id,
+        "other"
+    );
+    assert!(
+        f.bus
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "user_message_committed"
+                && event.fields["origin_request_ids"] == json!(["steer-lost"]))
+    );
+}
+
+#[tokio::test]
+async fn zero_turns_does_not_consume_a_ready_compaction() {
+    let f = Fixture::new(vec![]);
+    let rows = seed(
+        &f.log,
+        vec![
+            storage_user("before", None),
+            storage_assistant("measured", vec![], 100),
+        ],
+    )
+    .await;
+    let cancel = CancellationToken::new();
+    let pending = aux_for(&rows, "[Compact] left alone");
+    f.log
+        .write_aux(AUX, pending.clone(), &cancel)
+        .await
+        .unwrap();
+    let mut opts = tiny_window();
+    opts.max_turns = Some(0);
+    let mut agent = f.open(opts).await;
+    assert_eq!(
+        settled(agent.run_turn(f.input("no-model"), cancel.clone()).await)["subtype"],
+        "error_max_turns"
+    );
+    assert_eq!(f.log.read_aux(AUX, &cancel).await.unwrap(), Some(pending));
+    assert_eq!(&f.log.all().await[..rows.len()], &rows);
+    assert!(f.provider.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn aux_write_guard_blocks_revival_when_ack_unlink_and_marker_all_fail() {
+    let f = Fixture::new(vec![text("<summary>lost acknowledgement</summary>")]);
+    let cancel = CancellationToken::new();
+    seed(
+        &f.log,
+        vec![
+            storage_user("before", None),
+            storage_assistant("measured", vec![], 100),
+        ],
+    )
+    .await;
+    let log = Arc::new(ObservedDisk::new(f.log.clone()));
+    log.fail_write_aux.store(true, Ordering::SeqCst);
+    log.fail_unlink.store(true, Ordering::SeqCst);
+    log.fail_discard_marker.store(true, Ordering::SeqCst);
+    let factory = factory_for(&f);
+    let mut agent = factory
+        .open_runtime(session(&f, log.clone(), tiny_window()), None, &cancel)
+        .await
+        .unwrap();
+    agent
+        .prepare_window(&context("armed"), false, &cancel)
+        .await
+        .unwrap();
+    f.bus.wait_for("notice").await;
+    assert!(
+        agent
+            .pending_cut(&context("collect"), 0, true, &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        matches!(Box::new(agent).close().await, Err(error) if error.kind == ErrorKind::WriteUncertain)
+    );
+    assert!(log.read_aux(AUX, &cancel).await.unwrap().is_some());
+    assert!(
+        log.read_aux("pending_compact_write", &cancel)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let mut reopened = factory
+        .open_runtime(session(&f, log.clone(), tiny_window()), None, &cancel)
+        .await
+        .unwrap();
+    assert!(
+        reopened
+            .pending_cut(&context("still fenced"), 0, false, &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    log.fail_unlink.store(false, Ordering::SeqCst);
+    log.fail_discard_marker.store(false, Ordering::SeqCst);
+    Box::new(reopened).close().await.unwrap();
+    assert!(log.read_aux(AUX, &cancel).await.unwrap().is_none());
+    assert!(
+        log.read_aux("pending_compact_write", &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+async fn sse_overflow(
+    upstream: &Upstream,
+    cfg: Arc<dyn ConfigSource>,
+    provider: Arc<dyn ModelProvider>,
+    model: &str,
+    draft: bool,
+    bridge: bool,
+) {
+    let f = Fixture::new(Vec::new());
+    let cancel = CancellationToken::new();
+    let owner = Arc::new(RefreshOwner::new(&f));
+    let ports = Arc::new(OptionalPorts {
+        path: f.temp.path().join("spill"),
+        fail_spill: false,
+    });
+    let mut opts = settings();
+    opts.model = cfg.snapshot().unwrap().model(model).unwrap();
+    opts.tool_refs.clear();
+    opts.thinking = None;
+    let deps = AgentDependencies {
+        config: cfg,
+        provider,
+        tools: f.tools.clone(),
+        cache: crate::provider::cache_ledger(Db::open(Path::new(":memory:"))),
+        spills: ports,
+    };
+    let factory = if bridge {
+        new_with_history_owner(deps, owner.clone())
+    } else {
+        new(deps).unwrap()
+    };
+    seed(
+        &f.log,
+        vec![
+            storage_user("older context", None),
+            storage_assistant("measurement", vec![], 32),
+        ],
+    )
+    .await;
+    let mut streaming = vec![Reply::StreamOverflow { draft }];
+    if !draft || bridge {
+        upstream.script(
+            model,
+            false,
+            vec![Reply::Complete("<summary>recovered SSE</summary>", 23)],
+        );
+        streaming.push(Reply::Complete("new complete answer", 24));
+    }
+    upstream.script(model, true, streaming);
+    let mut agent = factory
+        .open(session(&f, f.log.clone(), opts), &cancel)
+        .await
+        .unwrap();
+    let result = settled(agent.run_turn(f.input("sse"), cancel).await);
+    if draft && !bridge {
+        assert_eq!(result["subtype"], "error_during_execution");
+        assert!(
+            result["errors"][0]
+                .as_str()
+                .unwrap()
+                .contains("requires an ordered session refresh")
+        );
+        assert_eq!(upstream.requests_for(model).len(), 1);
+    } else {
+        assert_eq!(result["result"], "new complete answer", "{result:?}");
+        assert_eq!(upstream.requests_for(model).len(), 3);
+    }
+    if bridge {
+        let cuts = owner.cuts.lock().unwrap();
+        assert!(matches!(
+            cuts[0].0.cause,
+            RefreshCause::ProviderRetry { attempt: Some(_) }
+        ));
+        assert_eq!(cuts[1].0.cause, RefreshCause::Compaction);
+    }
+    assert!(!f.bus.kinds().contains(&"session_history_refreshed".into()));
+    assert!(!f.log.all().await.iter().any(|row| {
+        row.get("content_blocks")
+            .is_some_and(|blocks| blocks.to_string().contains("draft from old attempt"))
+    }));
+    agent.close().await.unwrap();
 }

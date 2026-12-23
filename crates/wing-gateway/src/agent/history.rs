@@ -1,6 +1,9 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use chrono::{Local, NaiveDateTime};
@@ -19,7 +22,10 @@ use crate::boundary::{
     storage::{HistoryLog, MediaRef},
 };
 
-use super::{cancelled, check_cancel, compact::HistoryOwner};
+use super::{
+    cancelled, check_cancel,
+    compact::{AUX_APPLY_GUARD, HistoryOwner, TailUpdate},
+};
 
 pub(super) const MAX_HISTORY_BYTES: usize = 128 * 1024 * 1024;
 pub(super) const MAX_HISTORY_RECORDS: usize = 131_072;
@@ -27,6 +33,9 @@ const MAX_INDEX_RECORDS: usize = 2_000_000;
 const MAX_ACTIVE_REPLAY_BYTES: usize = 256 * 1024 * 1024;
 const SCAN_BATCH: usize = 64;
 const MAX_OWNER_TAIL: usize = 16;
+const MAX_OWNER_TAIL_BYTES: usize = 256 * 1024;
+const MAX_FALLBACK_ROWS: usize = 8192;
+const MAX_FALLBACK_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) fn now() -> NaiveDateTime {
     let now = Local::now();
@@ -196,6 +205,7 @@ struct Tip {
     tool_batch: Space,
     rows: usize,
     last_row: Option<String>,
+    physical_bytes: usize,
 }
 
 impl Tip {
@@ -212,6 +222,7 @@ pub(super) struct Journal {
     sink: Arc<dyn EventSink>,
     workers: Arc<Semaphore>,
     tip: Mutex<Tip>,
+    draft_published: AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -240,7 +251,9 @@ impl Journal {
                 tool_batch: Space::default(),
                 rows: history.rows,
                 last_row: history.last_row.clone(),
+                physical_bytes: history.physical_bytes,
             }),
+            draft_published: AtomicBool::new(false),
         }
     }
 
@@ -253,50 +266,95 @@ impl Journal {
         let mut tip = self.tip.lock().await;
         tip.check()?;
         check_cancel(cancel)?;
-        let observed = match owner {
-            Some(owner) => {
-                owner
-                    .confirmed_tail(session_id, tip.rows, tip.uuid.as_deref(), cancel)
-                    .await?
-            }
-            None => None,
-        };
-        let tail = match observed {
-            Some(tail) => tail,
-            None => {
+        let tail = match owner {
+            Some(owner) => match owner
+                .confirmed_tail(session_id, tip.rows, tip.uuid.as_deref(), cancel)
+                .await?
+            {
+                TailUpdate::Events(tail) => tail,
+                TailUpdate::Reopen => return Err(tail_changed()),
+            },
+            None if tip.rows <= MAX_FALLBACK_ROWS && tip.physical_bytes <= MAX_FALLBACK_BYTES => {
                 self.read_tail(tip.rows, tip.last_row.as_deref(), cancel)
                     .await?
             }
+            None => {
+                return Err(GatewayError::new(
+                    ErrorKind::Unavailable,
+                    "long history requires an owner-confirmed tail; reopen from the current history",
+                ));
+            }
         };
+        if tail.is_empty() {
+            return Ok(tip.uuid.clone());
+        }
         if tail.len() > MAX_OWNER_TAIL {
             return Err(tail_changed());
         }
-        let mut next = tip.uuid.clone();
-        let mut bytes = 0;
-        for row in &tail {
-            if string(row, "parent_uuid") != next.as_deref()
-                || string(row, "role") != Some("event")
-                || !matches!(
-                    string(row, "type"),
-                    Some("done" | "error" | "interrupted" | "compact_done")
-                )
-                || !valid_event(row)
-            {
-                return Err(tail_changed());
+        let previous = tip.uuid.clone();
+        let session_id = session_id.to_owned();
+        let (next, bytes, rows) = compute(&self.workers, cancel, move || {
+            let mut next = previous;
+            let mut bytes = 0;
+            for row in &tail {
+                if string(row, "parent_uuid") != next.as_deref()
+                    || string(row, "role") != Some("event")
+                    || !matches!(
+                        string(row, "type"),
+                        Some("done" | "error" | "interrupted" | "compact_done" | "turn_result")
+                    )
+                    || string(row, "session_id").is_some_and(|id| id != session_id)
+                    || !valid_event(row)
+                {
+                    return Err(tail_changed());
+                }
+                next = Some(
+                    string(row, "uuid")
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(tail_changed)?
+                        .to_owned(),
+                );
+                bytes += document_bytes(row)?;
+                if bytes > MAX_OWNER_TAIL_BYTES {
+                    return Err(GatewayError::new(
+                        ErrorKind::Overloaded,
+                        "confirmed owner tail exceeds its byte limit",
+                    ));
+                }
             }
-            next = Some(string(row, "uuid").ok_or_else(tail_changed)?.to_owned());
-            bytes += document_bytes(row)?;
-        }
-        tip.rows += tail.len();
-        tip.used = tip.used.plus(Space {
-            bytes,
-            rows: tail.len(),
-        });
-        if !tail.is_empty() {
-            tip.last_row.clone_from(&next);
-        }
+            Ok((next, bytes, tail.len()))
+        })
+        .await?;
+        tip.rows += rows;
+        tip.physical_bytes = tip.physical_bytes.saturating_add(bytes);
+        tip.used = tip.used.plus(Space { bytes, rows });
+        tip.last_row.clone_from(&next);
         tip.uuid = next.clone();
         Ok(next)
+    }
+
+    pub(super) async fn reload(&self, cancel: &CancellationToken) -> Result<Hydrated> {
+        let tip = self.tip.lock().await;
+        tip.check()?;
+        hydrate(self.log.as_ref(), &self.workers, cancel).await
+    }
+
+    pub(super) async fn install_recovered(&self, history: &Hydrated) {
+        let mut tip = self.tip.lock().await;
+        tip.uuid.clone_from(&history.tip);
+        tip.last_row.clone_from(&history.last_row);
+        tip.rows = history.rows;
+        tip.physical_bytes = history.physical_bytes;
+        tip.used = history.space;
+        tip.tool_batch = Space::default();
+    }
+
+    pub(super) fn reset_draft(&self) {
+        self.draft_published.store(false, Ordering::Release);
+    }
+
+    pub(super) fn draft_published(&self) -> bool {
+        self.draft_published.load(Ordering::Acquire)
     }
 
     async fn read_tail(
@@ -310,6 +368,9 @@ impl Journal {
         let mut tail = Vec::new();
         while let Some(row) = next_record(&mut stream, cancel).await? {
             if sequence + 1 == rows && string(&row, "uuid") != last_row {
+                return Err(tail_changed());
+            }
+            if sequence >= MAX_FALLBACK_ROWS + MAX_OWNER_TAIL {
                 return Err(tail_changed());
             }
             if sequence >= rows {
@@ -429,6 +490,7 @@ impl Journal {
                 state.uuid = tip;
                 state.used = used.plus(space);
                 state.rows += space.rows;
+                state.physical_bytes = state.physical_bytes.saturating_add(space.bytes);
                 if !matches!(kind, Append::Regular) {
                     state.tool_batch = Space::default();
                 }
@@ -449,6 +511,9 @@ impl Journal {
         if let Some(error) = error {
             tracing::error!(event = kind, error_kind = ?error.kind, "agent event publication failed");
             return Err(error);
+        }
+        if matches!(kind.as_str(), "text" | "reasoning" | "tool_call_stream") {
+            self.draft_published.store(true, Ordering::Release);
         }
         Ok(())
     }
@@ -500,6 +565,8 @@ pub(super) struct Hydrated {
     pub(super) rows: usize,
     pub(super) compactions: HashSet<Uuid>,
     pub(super) last_row: Option<String>,
+    pub(super) physical_bytes: usize,
+    pub(super) incomplete_compactions: Vec<String>,
 }
 
 struct Record {
@@ -509,6 +576,7 @@ struct Record {
     prompt_tokens: Option<u64>,
     bytes: usize,
     ordinal: usize,
+    compact_candidate: Option<Uuid>,
 }
 
 struct History {
@@ -517,8 +585,8 @@ struct History {
     records: HashMap<String, Record>,
     payloads: Option<HashMap<String, Document>>,
     payload_bytes: usize,
-    compactions: HashSet<Uuid>,
     rows: usize,
+    physical_bytes: usize,
     last_row: Option<String>,
 }
 
@@ -530,8 +598,8 @@ impl Default for History {
             records: HashMap::new(),
             payloads: Some(HashMap::new()),
             payload_bytes: 0,
-            compactions: HashSet::new(),
             rows: 0,
+            physical_bytes: 0,
             last_row: None,
         }
     }
@@ -542,6 +610,8 @@ impl History {
         for record in documents {
             self.rows += 1;
             self.last_row = string(&record, "uuid").map(str::to_owned);
+            let bytes = document_bytes(&record)?;
+            self.physical_bytes = self.physical_bytes.saturating_add(bytes);
             if self.rows > MAX_INDEX_RECORDS {
                 return Err(GatewayError::new(
                     ErrorKind::HistoryTooLarge,
@@ -573,13 +643,12 @@ impl History {
                 tracing::warn!(uuid = id, "skipped malformed agent history message");
                 continue;
             }
-            if string(&record, "sender") == Some("compaction")
-                && let Ok(id) = Uuid::parse_str(id)
-            {
-                self.compactions.insert(id);
-            }
-            let bytes = document_bytes(&record)?;
             let parent = string(&record, "parent_uuid").map(str::to_owned);
+            let compact_candidate = (parent.is_none()
+                && string(&record, "sender") == Some("compaction"))
+            .then(|| Uuid::parse_str(id).ok())
+            .flatten()
+            .filter(|uuid| uuid.get_version_num() == 5);
             self.parents.extend(parent.iter().cloned());
             self.order.push(id.to_owned());
             let prompt_tokens = (role == Some("assistant"))
@@ -594,6 +663,7 @@ impl History {
                     prompt_tokens,
                     bytes,
                     ordinal: self.rows,
+                    compact_candidate,
                     boundary: string(&record, "usage_boundary_uuid").map(str::to_owned),
                 },
             );
@@ -609,31 +679,97 @@ impl History {
         Ok(())
     }
 
-    fn active(mut self) -> Result<(Hydrated, Vec<(usize, String)>)> {
-        let tip = self
+    fn descends_from<'a>(&'a self, mut tail: &'a str, root: &str) -> bool {
+        let Some(first) = self.records.get(tail) else {
+            return false;
+        };
+        let mut ordinal = first.ordinal;
+        while let Some(parent) = self
+            .records
+            .get(tail)
+            .and_then(|record| record.parent.as_deref())
+        {
+            let Some(parent_row) = self.records.get(parent) else {
+                return false;
+            };
+            if parent_row.ordinal >= ordinal {
+                return false;
+            }
+            tail = parent;
+            ordinal = parent_row.ordinal;
+        }
+        tail == root
+    }
+
+    fn active(mut self, apply_guard: Option<Document>) -> Result<(Hydrated, Vec<(usize, String)>)> {
+        let mut compactions = HashSet::new();
+        let mut incomplete = HashSet::new();
+        for (id, record) in &self.records {
+            if let Some(uuid) = record.compact_candidate {
+                let confirmed_end = apply_guard
+                    .as_ref()
+                    .filter(|guard| string(guard, "candidate_uuid") == Some(id))
+                    .map(|guard| {
+                        string(guard, "final_uuid").is_some_and(|tail| self.descends_from(tail, id))
+                    });
+                if confirmed_end.unwrap_or_else(|| {
+                    record
+                        .boundary
+                        .as_ref()
+                        .is_some_and(|boundary| self.records.contains_key(boundary))
+                }) {
+                    compactions.insert(uuid);
+                } else {
+                    tracing::warn!(uuid = id, "ignoring truncated automatic compaction branch");
+                    incomplete.insert(id.clone());
+                }
+            }
+        }
+        let leaves = self
             .order
             .iter()
             .rev()
-            .find(|id| !self.parents.contains(*id))
-            .or_else(|| self.order.last())
-            .cloned();
+            .filter(|id| !self.parents.contains(*id));
+        let mut rejected = HashSet::new();
+        let mut tip = None;
         let mut chain = Vec::new();
-        let mut next = tip.clone();
-        let mut seen = HashSet::new();
-        while let Some(id) = next.take() {
-            if !seen.insert(id.clone()) {
-                return Err(GatewayError::new(
-                    ErrorKind::HistoryChanged,
-                    "cycle in agent history parent chain",
-                ));
+        for id in leaves.chain(self.order.last()) {
+            let mut next = Some(id.as_str());
+            let mut seen = HashSet::new();
+            let mut candidate = Vec::new();
+            let mut valid = true;
+            while let Some(uuid) = next {
+                if incomplete.contains(uuid) || rejected.contains(uuid) {
+                    valid = false;
+                    break;
+                }
+                if !seen.insert(uuid) {
+                    return Err(GatewayError::new(
+                        ErrorKind::HistoryChanged,
+                        "cycle in agent history parent chain",
+                    ));
+                }
+                let Some(record) = self.records.get(uuid) else {
+                    tracing::warn!(uuid, "agent history parent is missing");
+                    break;
+                };
+                candidate.push(uuid);
+                next = record.parent.as_deref();
             }
-            let Some(record) = self.records.remove(&id) else {
-                tracing::warn!(uuid = id, "agent history parent is missing");
+            if valid {
+                tip = Some(id.clone());
+                chain = candidate.into_iter().map(str::to_owned).collect();
                 break;
-            };
-            next.clone_from(&record.parent);
-            chain.push((id, record));
+            }
+            rejected.extend(candidate);
         }
+        let mut chain = chain
+            .into_iter()
+            .map(|id| {
+                let record = self.records.remove(&id).unwrap();
+                (id, record)
+            })
+            .collect::<Vec<_>>();
         chain.reverse();
         let indexes: HashMap<_, _> = chain
             .iter()
@@ -659,7 +795,9 @@ impl History {
         let mut hydrated = Hydrated {
             tip,
             rows: self.rows,
-            compactions: self.compactions,
+            compactions,
+            incomplete_compactions: incomplete.into_iter().collect(),
+            physical_bytes: self.physical_bytes,
             last_row: self.last_row,
             ..Hydrated::default()
         };
@@ -715,6 +853,7 @@ pub(super) async fn hydrate(
     cancel: &CancellationToken,
 ) -> Result<Hydrated> {
     check_cancel(cancel)?;
+    let apply_guard = log.read_aux(AUX_APPLY_GUARD, cancel).await?;
     let mut stream = log.records(cancel.clone()).await?;
     let mut history = History::default();
     loop {
@@ -742,7 +881,8 @@ pub(super) async fn hydrate(
         })
         .await?;
     }
-    let (mut hydrated, missing) = compute(workers, cancel, || history.active()).await?;
+    let (mut hydrated, missing) =
+        compute(workers, cancel, move || history.active(apply_guard)).await?;
     if !missing.is_empty() {
         let mut index: HashMap<_, _> = missing
             .into_iter()

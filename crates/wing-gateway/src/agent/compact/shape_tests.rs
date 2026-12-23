@@ -165,6 +165,6 @@ fn window_estimate_matches_base_token_examples() {
                 entry["tokens"].as_u64().unwrap()
             );
         }
-        assert_eq!(value.len(), 3);
+        assert_eq!(value.len(), 5);
     }
 }

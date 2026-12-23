@@ -19,8 +19,8 @@ use super::super::{
     history::{self, Journal, compute, object},
 };
 use super::{
-    AUX_KEY, Candidate, CompactionSignal, HistoryOwner, MAX_COMPACT_BYTES, invalidate_aux, project,
-    template,
+    AUX_KEY, AUX_WRITE_GUARD, Candidate, CompactionSignal, HistoryOwner, MAX_COMPACT_BYTES,
+    discard_guarded, project, template,
 };
 
 const MAX_SUMMARY_BYTES: usize = 4 * 1024 * 1024;
@@ -202,7 +202,6 @@ impl Compactor {
         let compact_content = compact_content
             .ok_or_else(|| GatewayError::new(ErrorKind::InvalidInput, "can't extract summary"))?;
         if !parts.is_empty()
-            && has_usage(&usage)
             && let Err(error) = self
                 .factory
                 .deps
@@ -246,27 +245,51 @@ impl Compactor {
     ) -> Result<Candidate> {
         let candidate = self.generate(plan, cancel).await?;
         check_cancel(cancel)?;
-        let data = serde_json::to_value(&candidate).map_err(|error| {
-            GatewayError::new(
-                ErrorKind::Internal,
-                format!("compact candidate encoding failed: {error}"),
-            )
-        })?;
-        let data = object(data);
-        if document_bytes(&data)? > 2 * MAX_COMPACT_BYTES {
-            return Err(GatewayError::new(
-                ErrorKind::Overloaded,
-                "pending compaction aux exceeds its byte budget",
-            ));
+        let (candidate, data) = compute(&self.factory.workers, cancel, move || {
+            let data = serde_json::to_value(&candidate).map_err(|error| {
+                GatewayError::new(
+                    ErrorKind::Internal,
+                    format!("compact candidate encoding failed: {error}"),
+                )
+            })?;
+            let data = object(data);
+            if document_bytes(&data)? > 2 * MAX_COMPACT_BYTES {
+                return Err(GatewayError::new(
+                    ErrorKind::Overloaded,
+                    "pending compaction aux exceeds its byte budget",
+                ));
+            }
+            Ok((candidate, data))
+        })
+        .await?;
+        let log = self.journal.log();
+        let candidate_id = candidate.id().to_string();
+        log.write_aux(
+            AUX_WRITE_GUARD,
+            object(json!({"discarded": candidate_id})),
+            cancel,
+        )
+        .await?;
+        let result = async {
+            log.write_aux(AUX_KEY, data, cancel).await?;
+            check_cancel(cancel)?;
+            log.delete_aux(AUX_WRITE_GUARD, &CancellationToken::new())
+                .await
         }
-        if let Err(error) = self.journal.log().write_aux(AUX_KEY, data, cancel).await {
-            invalidate_aux(self.journal.log(), &candidate.id().to_string()).await?;
+        .await;
+        if let Err(error) = result {
+            discard_guarded(log, &candidate_id)
+                .await
+                .map_err(|cleanup| {
+                    GatewayError::new(
+                        ErrorKind::WriteUncertain,
+                        format!(
+                            "pending compact write {candidate_id} could not be retired: {cleanup}"
+                        ),
+                    )
+                })?;
             return Err(error);
         }
         Ok(candidate)
     }
-}
-
-fn has_usage(usage: &Usage) -> bool {
-    usage.prompt_tokens > 0 || usage.completion_tokens > 0 || usage.cached_tokens > 0
 }

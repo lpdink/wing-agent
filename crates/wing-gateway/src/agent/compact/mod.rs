@@ -36,6 +36,8 @@ use super::{
 };
 
 const AUX_KEY: &str = "pending_compact";
+const AUX_WRITE_GUARD: &str = "pending_compact_write";
+pub(super) const AUX_APPLY_GUARD: &str = "pending_compact_apply";
 const MAX_COMPACT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_AUX_FIELD_BYTES: usize = 1024;
 static BACKGROUND_SLOTS: Semaphore = Semaphore::const_new(8);
@@ -43,7 +45,7 @@ static BACKGROUND_SLOTS: Semaphore = Semaphore::const_new(8);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefreshCause {
     Compaction,
-    ProviderRetry,
+    ProviderRetry { attempt: Option<u32> },
 }
 
 #[derive(Debug)]
@@ -86,18 +88,30 @@ pub enum CompactionSignal<'a> {
     },
 }
 
+pub enum TailUpdate {
+    Events(Vec<Document>),
+    Reopen,
+}
+
 #[async_trait]
 pub trait HistoryOwner: Send + Sync {
-    /// Returns owner-written terminal records after the supplied confirmed cut. None selects replay.
+    /// Verifies the generation and cut, then returns its consecutive owner-written terminal suffix.
+    /// Reopen requests a cold replay after an authoritative change like rewind or write recovery.
     async fn confirmed_tail(
         &self,
-        _session_id: &str,
-        _confirmed_rows: usize,
-        _confirmed_tip: Option<&str>,
-        _cancel: &CancellationToken,
-    ) -> Result<Option<Vec<Document>>> {
-        Ok(None)
-    }
+        session_id: &str,
+        confirmed_rows: usize,
+        confirmed_tip: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<TailUpdate>;
+
+    /// Reconciles the owner's cold projection before opening subscriptions or admitting new input.
+    async fn recovered_compaction(
+        &self,
+        session_id: &str,
+        tip: Option<&str>,
+        rejected_roots: &[String],
+    ) -> Result<()>;
 
     fn context_opened(&self, _session_id: &str, _stats: &ContextStats) {}
 
@@ -110,7 +124,7 @@ pub trait HistoryOwner: Send + Sync {
     }
 
     /// Projects confirmed history and still-pending inputs on the owner's event sequence.
-    /// Success acknowledges that old subscribers have received the reset in sequence or been detached.
+    /// Success acknowledges reset enqueue or stream retirement. An error must retire affected streams.
     async fn refresh(&self, cut: RefreshCut) -> Result<()>;
 }
 
@@ -267,7 +281,20 @@ impl Compaction {
         applied: HashSet<Uuid>,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let Some(data) = journal.log().read_aux(AUX_KEY, cancel).await? else {
+        self.pending = None;
+        let log = journal.log();
+        if let Some(guard) = log.read_aux(AUX_WRITE_GUARD, cancel).await? {
+            let id = guard
+                .get("discarded")
+                .and_then(Value::as_str)
+                .unwrap_or("unconfirmed");
+            if let Err(error) = discard_guarded(log, id).await {
+                self.aux_uncertain = true;
+                tracing::warn!(%error, "unconfirmed compaction candidate remains fenced after reopen");
+            }
+            return Ok(());
+        }
+        let Some(data) = log.read_aux(AUX_KEY, cancel).await? else {
             return Ok(());
         };
         if data.get("discarded").is_some_and(|value| !value.is_null()) {
@@ -341,6 +368,12 @@ async fn invalidate_aux(log: &dyn HistoryLog, id: &str) -> Result<()> {
             })?;
     }
     Ok(())
+}
+
+async fn discard_guarded(log: &dyn HistoryLog, id: &str) -> Result<()> {
+    invalidate_aux(log, id).await?;
+    log.delete_aux(AUX_WRITE_GUARD, &CancellationToken::new())
+        .await
 }
 
 async fn cleanup_aux(log: &dyn HistoryLog, id: Option<&str>) {
@@ -448,21 +481,40 @@ impl Runtime {
         history: Hydrated,
         cancel: &CancellationToken,
     ) -> Result<()> {
+        let mut history = history;
+        let records = std::mem::take(&mut history.messages);
         let system = self.prompt.message();
-        let anchor = history.usage_anchor;
         let (records, prefix, estimate) = compute(&self.factory.workers, cancel, move || {
-            let (prefix, estimate) = project(&history.messages, Some(system))?;
-            Ok((history.messages, prefix, estimate))
+            let (prefix, estimate) = project(&records, Some(system))?;
+            Ok((records, prefix, estimate))
         })
         .await?;
-        self.window = Window {
+        let window = Window {
             records,
             estimate,
-            anchor,
+            anchor: history.usage_anchor,
         };
         self.compaction
-            .load(&self.journal, &self.window, history.compactions, cancel)
+            .load(
+                &self.journal,
+                &window,
+                std::mem::take(&mut history.compactions),
+                cancel,
+            )
             .await?;
+        if !history.incomplete_compactions.is_empty()
+            && let Some(owner) = &self.compaction.owner
+        {
+            owner
+                .recovered_compaction(
+                    &self.control.session_id,
+                    history.tip.as_deref(),
+                    &history.incomplete_compactions,
+                )
+                .await?;
+        }
+        self.journal.install_recovered(&history).await;
+        self.window = window;
         self.install_prefix(prefix.into());
         if let Some(owner) = &self.compaction.owner {
             owner.context_opened(&self.control.session_id, &self.context_stats());
@@ -484,6 +536,26 @@ impl Runtime {
             .await?;
         self.reload = false;
         Ok(tip)
+    }
+
+    pub(super) async fn reconcile_history(
+        &mut self,
+        context: &RequestContext,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        match self.sync_confirmed_tail(cancel).await {
+            Ok(_) => Ok(()),
+            Err(error)
+                if error.kind == ErrorKind::HistoryChanged && self.compaction.owner.is_some() =>
+            {
+                self.stop_compaction(context, false).await?;
+                let history = self.journal.reload(cancel).await?;
+                self.install_history(history, cancel).await?;
+                self.reload = false;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) async fn refresh_history(
@@ -511,7 +583,7 @@ impl Runtime {
             RefreshCause::Compaction => {
                 "Context was compacted. Reconnect or resubscribe to refresh session history."
             }
-            RefreshCause::ProviderRetry => {
+            RefreshCause::ProviderRetry { .. } => {
                 "Provider retry requires an ordered session refresh. Reconnect or resubscribe."
             }
         };
@@ -527,7 +599,7 @@ impl Runtime {
                     format!("could not signal the session history refresh: {error}"),
                 )
             })?;
-        if cause == RefreshCause::ProviderRetry {
+        if matches!(cause, RefreshCause::ProviderRetry { .. }) {
             return Err(GatewayError::new(ErrorKind::Unavailable, message));
         }
         Ok(())
@@ -643,6 +715,9 @@ impl Runtime {
                 }
             }
         }
+        if self.compaction.aux_uncertain {
+            self.discard_compaction(context).await?;
+        }
         Ok(())
     }
 
@@ -653,8 +728,19 @@ impl Runtime {
             .as_ref()
             .map(|candidate| candidate.id().to_string());
         if id.is_some() || self.compaction.aux_uncertain {
-            let result =
-                invalidate_aux(self.journal.log(), id.as_deref().unwrap_or("unconfirmed")).await;
+            let log = self.journal.log();
+            let guarded = log
+                .read_aux(AUX_WRITE_GUARD, &CancellationToken::new())
+                .await?;
+            let guard_id = guarded
+                .as_ref()
+                .and_then(|data| data.get("discarded"))
+                .and_then(Value::as_str);
+            let result = if guarded.is_some() {
+                discard_guarded(log, guard_id.unwrap_or("unconfirmed")).await
+            } else {
+                invalidate_aux(log, id.as_deref().unwrap_or("unconfirmed")).await
+            };
             self.compaction.pending = None;
             self.compaction.aux_uncertain = result.is_err();
             result?;
@@ -723,6 +809,16 @@ impl Runtime {
             rewrite(candidate, &retained, input, system, manual)
         })
         .await?;
+        let log = self.journal.log();
+        if !manual {
+            let last = &rewrite.records.last().unwrap()["uuid"];
+            log.write_aux(
+                AUX_APPLY_GUARD,
+                object(json!({"candidate_uuid": id, "final_uuid": last})),
+                cancel,
+            )
+            .await?;
+        }
         self.journal
             .append(rewrite.records, Append::Compact, cancel)
             .await?;
@@ -735,6 +831,14 @@ impl Runtime {
         if !manual {
             self.compaction.pending = None;
             cleanup_aux(self.journal.log(), Some(&id)).await;
+            if let Err(error) = self
+                .journal
+                .log()
+                .delete_aux(AUX_APPLY_GUARD, &CancellationToken::new())
+                .await
+            {
+                tracing::warn!(kind = ?error.kind, "confirmed compact apply guard remains after cleanup");
+            }
         }
         compactor.observe(CompactionSignal::Finished("applied"));
         compactor.observe(applied);
@@ -829,9 +933,12 @@ impl Runtime {
         original: &GatewayError,
         cancel: &CancellationToken,
     ) -> Result<bool> {
+        let attempt = self.control.live_snapshot().attempt;
         self.control.set_progress(None);
-        if original.detail.starts_with("upstream model error event:") {
-            self.refresh_history(context, RefreshCause::ProviderRetry, Vec::new())
+        if self.journal.draft_published()
+            && original.detail.starts_with("upstream model error event:")
+        {
+            self.refresh_history(context, RefreshCause::ProviderRetry { attempt }, Vec::new())
                 .await?;
         }
         if let Some(cut) = self.pending_cut(context, 0, true, cancel).await? {
@@ -888,8 +995,8 @@ impl Runtime {
         self.discard_compaction(context)
             .await
             .map_err(|error| GatewayError::new(ErrorKind::Conflict, error.detail))?;
-        if self.reload {
-            self.sync_confirmed_tail(cancel).await?;
+        if self.reload || self.compaction.owner.is_some() {
+            self.reconcile_history(context, cancel).await?;
         }
         let compactor = self.compactor(context, "manual");
         let result = self.run_manual_compact(context, instruction, cancel).await;
@@ -945,8 +1052,12 @@ impl Runtime {
         self.apply_compaction(context, candidate, cut, Vec::new(), "manual", cancel)
             .await?;
         self.reload = true;
-        self.refresh_history(context, RefreshCause::Compaction, Vec::new())
-            .await?;
+        if let Err(error) = self
+            .refresh_history(context, RefreshCause::Compaction, Vec::new())
+            .await
+        {
+            self.publish_failure(context, &error);
+        }
         if self.compaction.owner.is_none() {
             self.publish_stats(context);
         }

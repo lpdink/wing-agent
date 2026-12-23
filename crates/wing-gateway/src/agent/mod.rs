@@ -209,10 +209,10 @@ impl Agent for Runtime {
                 "turn session does not match agent",
             ));
         }
-        if self.reload {
+        if self.reload || self.compaction.owner.is_some() {
             let reload = async {
                 check_cancel(&cancel)?;
-                self.sync_confirmed_tail(&cancel).await?;
+                self.reconcile_history(&input.context, &cancel).await?;
                 check_cancel(&cancel)
             }
             .await;
@@ -424,6 +424,7 @@ impl Runtime {
             self.prepare_window(&context, just_compacted, cancel)
                 .await?;
             just_compacted = false;
+            self.journal.reset_draft();
             let generated = match self.generate_validated(&context, turn, cancel).await {
                 Err(error) if !overflow_recovered && compact::is_context_overflow(&error) => {
                     match self.recover_overflow(&context, &error, cancel).await {
@@ -566,16 +567,14 @@ impl Runtime {
             }
             Err(_) => SteerDisposition::Retry,
         };
-        let settlement = batch.settle(disposition).await;
-        let result = match result {
-            Ok(events) => self.publish_input(&input.context, events).await,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = settlement {
-            let cause = result
-                .as_ref()
-                .err()
-                .map_or("input committed", |append| append.detail.as_str());
+        if let Err(error) = batch.settle(disposition).await {
+            let cause = match result {
+                Ok(events) => self
+                    .publish_committed(std::iter::once(events.committed).chain(events.facts))
+                    .err()
+                    .map_or_else(|| "input committed".into(), |publish| publish.detail),
+                Err(append) => append.detail,
+            };
             return Err(GatewayError::new(
                 ErrorKind::WriteUncertain,
                 format!(
@@ -584,6 +583,10 @@ impl Runtime {
                 ),
             ));
         }
+        let result = match result {
+            Ok(events) => self.publish_input(&input.context, events).await,
+            Err(error) => Err(error),
+        };
         if disposition == SteerDisposition::Uncertain {
             return result.map_err(|error| {
                 GatewayError::new(
@@ -644,7 +647,7 @@ impl Runtime {
             .collect::<Vec<_>>();
         let workspace = self.settings.workspace.clone();
         let context_for_input = context.clone();
-        let (mut events, records, input_tokens) =
+        let (mut events, mut records, input_tokens) =
             compute(&self.factory.workers, cancel, move || {
                 let (events, records) =
                     prepare_input(&context_for_input, &owned, workspace.as_deref(), initial)?;
@@ -652,13 +655,17 @@ impl Runtime {
                 Ok((events, records, tokens))
             })
             .await?;
-        if let Some(cut) = self
-            .pending_cut(context, input_tokens, false, cancel)
-            .await?
-        {
+        let cut = if self.can_call(0) {
+            self.pending_cut(context, input_tokens, false, cancel)
+                .await?
+        } else {
+            None
+        };
+        if let Some(cut) = cut {
             self.apply_pending(context, cut, records, cancel).await?;
             events.compacted = true;
         } else {
+            records.extend(events.started.iter().map(event_record));
             self.commit_messages(records, Append::Regular, cancel)
                 .await?;
         }
@@ -684,6 +691,18 @@ impl Runtime {
                 .await?;
         }
         published?;
+        if let Some(started) = events.started {
+            if events.compacted {
+                self.journal
+                    .append(
+                        vec![event_record(&started)],
+                        Append::Regular,
+                        &CancellationToken::new(),
+                    )
+                    .await?;
+            }
+            self.publish_committed([started])?;
+        }
         Ok(events.compacted)
     }
 
@@ -902,6 +921,7 @@ impl Runtime {
 struct InputEvents {
     committed: crate::boundary::event::Event,
     facts: Vec<crate::boundary::event::Event>,
+    started: Option<crate::boundary::event::Event>,
     compacted: bool,
 }
 
@@ -961,7 +981,7 @@ fn prepare_input(
             "content": content, "sender": sender_kind, "media": media_value(&media, false), "origin_session_id": origin,
         })),
     );
-    let mut facts: Vec<_> = messages
+    let facts: Vec<_> = messages
         .iter()
         .map(|message| {
             identified(event(
@@ -974,9 +994,7 @@ fn prepare_input(
             ))
         })
         .collect();
-    if initial {
-        facts.push(identified(event(context, "turn_started", Document::new())));
-    }
+    let started = initial.then(|| identified(event(context, "turn_started", Document::new())));
     let records = std::iter::once(user)
         .chain(facts.iter().map(event_record))
         .collect();
@@ -984,6 +1002,7 @@ fn prepare_input(
         InputEvents {
             committed,
             facts,
+            started,
             compacted: false,
         },
         records,
