@@ -2335,10 +2335,11 @@ async fn fork_uses_the_latest_model_binding_without_reconfiguring_the_live_sourc
     assert_eq!(meta["model_id"], "one");
     let mut child_sub = f.sub(&sessions, &child).await;
     turn(&f, &sessions, &mut child_sub, &child, "new binding").await;
-    let requests = f.provider.0.lock().unwrap();
-    assert_eq!(requests[0].model.model_name, "model-one");
-    assert_eq!(requests[1].model.model_name, "renamed-one");
-    drop(requests);
+    {
+        let requests = f.provider.0.lock().unwrap();
+        assert_eq!(requests[0].model.model_name, "model-one");
+        assert_eq!(requests[1].model.model_name, "renamed-one");
+    }
     f.finish(sessions).await;
 }
 
