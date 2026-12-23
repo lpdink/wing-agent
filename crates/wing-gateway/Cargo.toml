@@ -1,0 +1,59 @@
+[package]
+name = "wing-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "wing-gateway"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-stream = "0.3"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["multipart", "ws"] }
+base64 = "0.22"
+bytes = "1"
+chrono.workspace = true
+clap.workspace = true
+dirs.workspace = true
+flate2 = "1"
+futures-util.workspace = true
+glob = "0.3"
+http = "1"
+http-body-util = "0.1"
+image.workspace = true
+indexmap = { version = "2", features = ["serde"] }
+memchr = "2"
+mime_guess = "2"
+percent-encoding = "2.3"
+regex = "1"
+reqwest = { workspace = true, features = ["rustls", "stream", "http2", "multipart"] }
+rusqlite = { version = "0.38", features = ["bundled", "hooks", "modern_sqlite"] }
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
+serde_yaml_ng.workspace = true
+sha2.workspace = true
+shell-words = "1"
+subtle = "2"
+tempfile = "3"
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-tungstenite.workspace = true
+tokio-util = { version = "0.7", features = ["io", "rt"] }
+tower = { version = "0.5", features = ["limit", "timeout", "util"] }
+tower-http = { version = "0.6", features = ["compression-gzip", "cors", "limit", "trace"] }
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid = { version = "1", features = ["v4", "serde"] }
+walkdir = "2"
+yaml-edit = { version = "0.3.6", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+nix = { version = "0.31", features = ["fs", "process", "signal", "term"] }
