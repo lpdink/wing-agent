@@ -11,10 +11,14 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::boundary::{
-    ErrorKind, GatewayError, Result,
-    agent::AgentSettings,
+    CancellationToken, ErrorKind, GatewayError, Result,
+    agent::{AgentControl, AgentSettings},
+    config::ConfigSnapshot,
     model::{CachePart, CacheSource, ModelContent, ModelMessage},
 };
+
+use super::{Factory, Runtime, check_cancel, history::compute};
+use crate::config::Resources;
 
 const SKILLS_HEADER: &str = concat!(
     "# Agent Skills\nThe agent skills are a collection of folds of instructions, scripts, ",
@@ -34,6 +38,7 @@ struct Skill {
 pub(super) struct Prompt {
     pub(super) system: Arc<str>,
     pub(super) parts: Arc<[CachePart]>,
+    generation: Option<u64>,
 }
 
 impl Prompt {
@@ -45,21 +50,244 @@ impl Prompt {
     }
 }
 
-pub(super) fn load(settings: &AgentSettings) -> Result<Prompt> {
+impl Factory {
+    pub(super) fn configuration(&self) -> Result<(Arc<dyn ConfigSnapshot>, Option<u64>)> {
+        if let Some(service) = &self.config_service {
+            let config = service.current()?;
+            let generation = config.generation();
+            Ok((config, Some(generation)))
+        } else {
+            Ok((self.deps.config.snapshot()?, None))
+        }
+    }
+
+    pub(super) fn check_generation(&self, generation: Option<u64>) -> Result<()> {
+        if let Some(service) = &self.config_service
+            && Some(service.current()?.generation()) != generation
+        {
+            return Err(GatewayError::new(
+                ErrorKind::Conflict,
+                "configuration changed while preparing the agent request; retry the update",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn load_prompt(
+        &self,
+        settings: &AgentSettings,
+        generation: Option<u64>,
+        cancel: &CancellationToken,
+    ) -> Result<Prompt> {
+        let settings = settings.clone();
+        if let Some(service) = &self.config_service {
+            let resources = service
+                .load_resources(
+                    settings.workspace.clone(),
+                    settings.skill_patterns.clone(),
+                    settings.rule_patterns.clone(),
+                )
+                .await?;
+            check_cancel(cancel)?;
+            return compute(&self.workers, cancel, move || {
+                from_resources(&settings, resources, generation)
+            })
+            .await;
+        }
+        compute(&self.workers, cancel, move || load_from_paths(&settings)).await
+    }
+}
+
+impl Runtime {
+    /// With no overrides, refreshes only after a new S7 configuration generation.
+    pub(super) async fn refresh_request_configuration(
+        &mut self,
+        incoming: Option<AgentSettings>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.check_not_fenced()?;
+        check_cancel(cancel)?;
+        let (config, generation) = self.factory.configuration()?;
+        let new_generation = self.prompt.generation != generation;
+        if incoming.is_none() && !new_generation {
+            return Ok(());
+        }
+        let steer = steer(config.as_ref());
+        let (mut settings, tools) = if let Some(settings) = incoming {
+            validate_model(config.as_ref(), &self.settings, &settings)?;
+            let tools = self.factory.resolve_tools(&settings)?;
+            (settings, tools)
+        } else {
+            (self.settings.clone(), self.tools.clone())
+        };
+        if self.settings.workspace != settings.workspace
+            && let Some(workspace) = settings.workspace.take()
+        {
+            settings.workspace = Some(
+                compute(&self.factory.workers, cancel, move || {
+                    validate_workspace(workspace)
+                })
+                .await?,
+            );
+        }
+        let current = self.control.request_snapshot()?.prefix.messages;
+        let prompt_changed = new_generation
+            || self.settings.system_prompt != settings.system_prompt
+            || self.settings.append_system_prompt != settings.append_system_prompt
+            || self.settings.rule_patterns != settings.rule_patterns
+            || self.settings.skill_patterns != settings.skill_patterns;
+        let (replacement, messages) = if prompt_changed {
+            let prompt = self
+                .factory
+                .load_prompt(&settings, generation, cancel)
+                .await?;
+            let system = prompt.message();
+            let messages = compute(&self.factory.workers, cancel, move || {
+                Ok(std::iter::once(system)
+                    .chain(current.iter().skip(1).cloned())
+                    .collect())
+            })
+            .await?;
+            (Some(prompt), messages)
+        } else {
+            (None, current)
+        };
+        self.factory.check_generation(generation)?;
+        check_cancel(cancel)?;
+        self.settings = settings;
+        self.tools = tools;
+        self.steer = steer;
+        if let Some(prompt) = replacement {
+            self.prompt = prompt;
+        }
+        self.install_prefix(messages);
+        Ok(())
+    }
+}
+
+pub(super) fn steer(config: &dyn ConfigSnapshot) -> bool {
+    config
+        .effective()
+        .get("steer")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true)
+}
+
+fn validate_model(
+    config: &dyn ConfigSnapshot,
+    old: &AgentSettings,
+    settings: &AgentSettings,
+) -> Result<()> {
+    let model = &settings.model;
+    let old = &old.model;
+    if model.model_id == old.model_id
+        && model.provider_name == old.provider_name
+        && model.model_name == old.model_name
+    {
+        return Ok(());
+    }
+    if let Some(id) = &model.model_id {
+        let configured = config.model(id)?;
+        if configured.provider_name != model.provider_name
+            || configured.model_name != model.model_name
+        {
+            return Err(GatewayError::new(
+                ErrorKind::InvalidInput,
+                "model binding does not match configuration",
+            ));
+        }
+    }
+    config.provider(&model.provider_name)?;
+    Ok(())
+}
+
+fn validate_workspace(workspace: PathBuf) -> Result<PathBuf> {
+    let resolved = workspace.canonicalize().map_err(|error| {
+        GatewayError::new(
+            ErrorKind::InvalidInput,
+            format!("cannot resolve workspace {}: {error}", workspace.display()),
+        )
+    })?;
+    if !resolved.is_dir() || resolved.to_str().is_none() {
+        return Err(GatewayError::new(
+            ErrorKind::InvalidInput,
+            "workspace must be a UTF-8 directory",
+        ));
+    }
+    Ok(resolved)
+}
+
+fn from_resources(
+    settings: &AgentSettings,
+    resources: Resources,
+    generation: Option<u64>,
+) -> Result<Prompt> {
+    let append = settings.append_system_prompt.as_deref().unwrap_or_default();
+    let system = [
+        settings.system_prompt.as_str(),
+        append,
+        &resources.rules_prompt,
+        &resources.skills_prompt,
+    ];
+    let bytes =
+        system
+            .iter()
+            .filter(|part| !part.is_empty())
+            .try_fold(0_usize, |total, part| {
+                total
+                    .checked_add(part.len() + if total == 0 { 0 } else { 2 })
+                    .filter(|&size| size <= MAX_PROMPT_BYTES)
+                    .ok_or_else(budget_error)
+            })?;
+    let mut rendered = String::with_capacity(bytes);
+    for part in system.into_iter().filter(|part| !part.is_empty()) {
+        if !rendered.is_empty() {
+            rendered.push_str("\n\n");
+        }
+        rendered.push_str(part);
+    }
+    let mut parts = initial_parts(settings);
+    for rule in resources.rules {
+        let label = format!("rules:{}", rule.source.path);
+        let text = format!("{}\n\n{}", rule.source.path, rule.content);
+        parts.push(cache_part(label, &text, Some(rule.source)));
+    }
+    for skill in resources.skills {
+        let block = skill.prompt_block();
+        parts.push(cache_part(
+            format!("skills:{}", skill.name),
+            &block,
+            Some(skill.source),
+        ));
+    }
+    Ok(Prompt {
+        system: rendered.into(),
+        parts: parts.into(),
+        generation,
+    })
+}
+
+fn initial_parts(settings: &AgentSettings) -> Vec<CachePart> {
+    [
+        ("system:base", settings.system_prompt.as_str()),
+        (
+            "system:append",
+            settings.append_system_prompt.as_deref().unwrap_or_default(),
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, text)| !text.is_empty())
+    .map(|(label, text)| cache_part(label.into(), text, None))
+    .collect()
+}
+
+fn load_from_paths(settings: &AgentSettings) -> Result<Prompt> {
     let append = settings.append_system_prompt.as_deref().unwrap_or_default();
     let initial = settings.system_prompt.len().saturating_add(append.len());
     let mut remaining = MAX_PROMPT_BYTES
         .checked_sub(initial)
         .ok_or_else(budget_error)?;
-    let mut parts = Vec::new();
-    for (label, text) in [
-        ("system:base", settings.system_prompt.as_str()),
-        ("system:append", append),
-    ] {
-        if !text.is_empty() {
-            parts.push(cache_part(label.into(), text, None));
-        }
-    }
+    let mut parts = initial_parts(settings);
     let mut rules = Vec::new();
     for path in paths(&settings.rule_patterns, settings.workspace.as_deref())? {
         let (content, source) = read(&path, &mut remaining)?;
@@ -122,6 +350,7 @@ pub(super) fn load(settings: &AgentSettings) -> Result<Prompt> {
     Ok(Prompt {
         system: system.into(),
         parts: parts.into(),
+        generation: None,
     })
 }
 

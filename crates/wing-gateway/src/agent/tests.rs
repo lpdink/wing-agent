@@ -1,3 +1,6 @@
+#[path = "aside/tests.rs"]
+mod aside_tests;
+
 use std::{
     collections::{HashSet, VecDeque},
     io::Write,
@@ -1556,7 +1559,7 @@ async fn tool_infrastructure_failure_is_a_paired_execution_failure() {
 
 #[tokio::test]
 async fn configured_prompt_is_frozen_and_resource_facts_are_projected() {
-    let fixture = Fixture::new(vec![]);
+    let fixture = Fixture::new(vec![vec![]]);
     let root = fixture.temp.path();
     tokio::fs::write(root.join("rules.md"), "A rule\r\n")
         .await

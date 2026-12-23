@@ -1,0 +1,1011 @@
+use std::{collections::VecDeque, process::Command, sync::atomic::AtomicBool};
+
+use axum::{
+    Router,
+    body::Body,
+    extract::{OriginalUri, State},
+    response::Response,
+    routing::post,
+};
+use tokio::{
+    net::TcpListener,
+    sync::{Semaphore, mpsc},
+    task::JoinHandle,
+};
+
+use crate::{
+    boundary::storage::{Database, SqliteJob},
+    config, provider,
+};
+
+use super::super::new_with_config_service;
+use super::*;
+
+#[derive(Clone)]
+struct Upstream {
+    plan: Arc<Mutex<VecDeque<Reply>>>,
+    seen: mpsc::UnboundedSender<(String, Value)>,
+}
+
+struct Reply {
+    status: u16,
+    first: String,
+    rest: String,
+    gate: Option<Arc<Semaphore>>,
+}
+
+impl Reply {
+    fn text(text: &str, prompt: u64, cached: u64) -> Self {
+        Self::complete(delta(json!({"content":text})), prompt, cached)
+    }
+
+    fn complete(first: String, prompt: u64, cached: u64) -> Self {
+        Self {
+            status: 200,
+            first,
+            rest: [
+                frame(json!({"choices":[{"finish_reason":"stop"}]})),
+                frame(json!({"usage": {
+                    "prompt_tokens":prompt, "completion_tokens":7,
+                    "prompt_tokens_details":{"cached_tokens":cached},
+                }})),
+                "data: [DONE]\n\n".into(),
+            ]
+            .concat(),
+            gate: None,
+        }
+    }
+}
+
+fn frame(value: Value) -> String {
+    format!("data: {value}\n\n")
+}
+
+fn delta(value: Value) -> String {
+    frame(json!({"choices":[{"index":0,"delta":value}]}))
+}
+
+async fn reply_to_request(
+    OriginalUri(uri): OriginalUri,
+    State(upstream): State<Upstream>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    let (route, _) = uri.path().split_once("/v1/").unwrap();
+    let reply = upstream
+        .plan
+        .lock()
+        .unwrap()
+        .pop_front()
+        .expect("scripted upstream request");
+    upstream.seen.send((route.into(), body)).unwrap();
+    let chunks = async_stream::stream! {
+        yield Ok::<_, std::io::Error>(reply.first);
+        if let Some(gate) = reply.gate {
+            gate.acquire().await.unwrap().forget();
+        }
+        yield Ok(reply.rest);
+    };
+    Response::builder()
+        .status(reply.status)
+        .header("content-type", "text/event-stream")
+        .body(Body::from_stream(chunks))
+        .unwrap()
+}
+
+struct Server {
+    port: u16,
+    upstream: Upstream,
+    requests: mpsc::UnboundedReceiver<(String, Value)>,
+    stop: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+impl Server {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen, requests) = mpsc::unbounded_channel();
+        let upstream = Upstream {
+            plan: Arc::default(),
+            seen,
+        };
+        let router = Router::new()
+            .route("/v1/chat/completions", post(reply_to_request))
+            .route("/hot/v1/chat/completions", post(reply_to_request))
+            .with_state(upstream.clone());
+        let stop = CancellationToken::new();
+        let cancelled = stop.clone();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(cancelled.cancelled_owned())
+                .await
+                .unwrap();
+        });
+        Self {
+            port,
+            upstream,
+            requests,
+            stop,
+            task,
+        }
+    }
+
+    fn replies(&self, replies: impl IntoIterator<Item = Reply>) {
+        self.upstream.plan.lock().unwrap().extend(replies);
+    }
+
+    async fn next(&mut self) -> (String, Value) {
+        tokio::time::timeout(Duration::from_secs(5), self.requests.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn stop(self) {
+        assert!(self.upstream.plan.lock().unwrap().is_empty());
+        self.stop.cancel();
+        tokio::time::timeout(Duration::from_secs(5), self.task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+struct LedgerDb {
+    path: PathBuf,
+    reject: AtomicBool,
+    pause: Mutex<Option<Arc<Notify>>>,
+}
+
+impl LedgerDb {
+    fn init(path: PathBuf) -> Arc<Self> {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let migration = include_str!("../../../../../libs/core/wing/db/migrations.py");
+        for sql in migration.split("\"\"\"").skip(3).step_by(2) {
+            conn.execute_batch(sql).unwrap();
+        }
+        Arc::new(Self {
+            path,
+            reject: AtomicBool::new(false),
+            pause: Mutex::new(None),
+        })
+    }
+
+    fn head(&self, sid: &str) -> String {
+        rusqlite::Connection::open(&self.path)
+            .unwrap()
+            .query_row(
+                "SELECT fp FROM cache_head WHERE session_id = ?",
+                [sid],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+}
+
+#[async_trait]
+impl Database for LedgerDb {
+    async fn execute(&self, job: SqliteJob, cancel: &CancellationToken) -> Result<()> {
+        if self.reject.load(Ordering::Acquire) {
+            return Err(GatewayError::new(
+                ErrorKind::Unavailable,
+                "test DB unavailable",
+            ));
+        }
+        let pause = self.pause.lock().unwrap().take();
+        if let Some(entered) = pause {
+            entered.notify_one();
+            cancel.cancelled().await;
+            return Err(GatewayError::new(ErrorKind::Cancelled, "test DB cancelled"));
+        }
+        let path = self.path.clone();
+        let token = cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            super::super::check_cancel(&token)?;
+            let mut connection = rusqlite::Connection::open(path).unwrap();
+            job(&mut connection)
+        })
+        .await
+        .unwrap()
+    }
+}
+
+struct Registry;
+
+#[async_trait]
+impl ToolExecutor for Registry {
+    fn resolve(&self, reference: &str) -> Result<ToolDefinition> {
+        let (namespace, name) = reference.split_once('.').unwrap_or(("default", reference));
+        if !matches!(name, "Write" | "Bash") {
+            return Err(GatewayError::new(
+                ErrorKind::NotFound,
+                "test registry: unknown tool",
+            ));
+        }
+        Ok(ToolDefinition {
+            name: name.into(),
+            namespace: namespace.into(),
+            llm_name: None,
+            description: format!("Declared {name}"),
+            params: vec![object(json!({"name":"command", "type":"string"}))],
+            strict_args: true,
+        })
+    }
+
+    async fn execute(&self, _: ToolRequest, _: CancellationToken) -> Result<ToolOutput> {
+        panic!("a side request must never dispatch a tool")
+    }
+}
+
+fn config_text(port: u16, path: &str) -> String {
+    format!(
+        r#"providers:
+- name: test-provider
+  protocol: openai
+  base_url: http://127.0.0.1:{port}{path}/v1
+  api_key: probe-key
+  max_retries: 1
+  max_retry_delay: 0
+  timeout_first_chunk: 5
+  timeout_total: 5
+  explicit_cache_mode: true
+  reasoning_effort: low
+  extra_body: {{enable_thinking: true}}
+  models:
+  - id: test
+    name: test/full-model
+    capabilities: {{vision: true}}
+  - id: second
+    name: test/second
+    capabilities: {{vision: true}}
+agents:
+- name: default
+  model: test
+  default: true
+  system_prompt: system
+  tools: [Write]
+"#
+    )
+}
+
+fn request(fixture: &Fixture, snapshot: AgentRequestSnapshot, id: &str) -> AsideRequest {
+    AsideRequest {
+        context: context(id),
+        question: "  why? \n".into(),
+        purpose: None,
+        snapshot,
+        files: Arc::new(Files(fixture.temp.path().into())),
+        events: fixture.bus.clone(),
+    }
+}
+
+async fn open(
+    factory: &dyn AgentFactory,
+    fixture: &Fixture,
+    settings: AgentSettings,
+) -> Box<dyn Agent> {
+    factory
+        .open(
+            AgentSession {
+                session_id: SID.into(),
+                settings,
+                history: fixture.log.clone(),
+                memory: None,
+                files: Arc::new(Files(fixture.temp.path().into())),
+                events: fixture.bus.clone(),
+            },
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+}
+
+fn without_cache_control(mut value: Value) -> Value {
+    if let Some(text) = value["content"].as_str() {
+        value["content"] = json!([{"type":"text", "text": text}]);
+    }
+    if let Some(blocks) = value["content"].as_array_mut() {
+        for block in blocks {
+            block.as_object_mut().unwrap().shift_remove("cache_control");
+        }
+    }
+    value
+}
+
+fn normalized_prefix(body: &Value) -> Vec<Value> {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .cloned()
+        .map(without_cache_control)
+        .collect()
+}
+
+#[test]
+fn real_config_and_provider_loopback() {
+    const CHILD: &str = "WING_ASIDE_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        let result = child
+            .args([
+                "--exact",
+                "agent::tests::aside_tests::real_config_and_provider_loopback",
+                "--nocapture",
+            ])
+            .env_remove("WING_SESSION_ID")
+            .env_remove("WING_MODEL_NAME")
+            .env_remove("WING_WORKSPACE")
+            .env(CHILD, "1")
+            .env("HOME", path.join("home"))
+            .env("WING_HOME", path.join("wing"))
+            .env("WING_SESSIONS_PATH", path.join("sessions"))
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .current_dir(path)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(45), real_loopback())
+                .await
+                .unwrap()
+        });
+}
+
+async fn real_loopback() {
+    let fixture = Fixture::new(vec![]);
+    let mut server = Server::start().await;
+    let token = CancellationToken::new();
+    let path = fixture.temp.path();
+    tokio::fs::create_dir_all(std::env::var_os("HOME").unwrap())
+        .await
+        .unwrap();
+    let core = PathBuf::from(std::env::var_os("WING_HOME").unwrap()).join("core");
+    tokio::fs::create_dir_all(&core).await.unwrap();
+    let config_path = core.join("config.yaml");
+    tokio::fs::write(&config_path, config_text(server.port, ""))
+        .await
+        .unwrap();
+    let boot = config::boot().await.unwrap();
+    let service = boot.service;
+    let previous = boot.source.snapshot().unwrap();
+    assert!(Arc::ptr_eq(&previous, &boot.source.snapshot().unwrap()));
+    let actual_provider = provider::new(boot.source.clone()).unwrap();
+    let db = LedgerDb::init(path.join("ledger.db"));
+    let cache = provider::cache_ledger(db.clone());
+    let make_deps = || AgentDependencies {
+        config: boot.source.clone(),
+        provider: actual_provider.port.clone(),
+        tools: Arc::new(Registry),
+        cache: cache.clone(),
+        spills: Arc::new(OptionalPorts {
+            path: path.join("spill"),
+            fail_spill: false,
+        }),
+    };
+    let factory = new_with_config_service(make_deps(), service.clone()).unwrap();
+    let refresh_factory = Factory::new(make_deps(), Some(service.clone()));
+    tokio::fs::write(path.join("rules.md"), "prior rule 红\r\n")
+        .await
+        .unwrap();
+    tokio::fs::create_dir(path.join("one")).await.unwrap();
+    tokio::fs::write(
+        path.join("one/SKILL.md"),
+        "---\nname: one\ndescription: prior skill\n---\nbody",
+    )
+    .await
+    .unwrap();
+    let mut settings = settings();
+    settings.workspace = Some(path.into());
+    settings.rule_patterns = vec!["rules.md".into()];
+    settings.skill_patterns = vec!["**/SKILL.md".into()];
+    settings.model = previous.model("test").unwrap();
+    settings.thinking = Some(false);
+    let mut agent = open(factory.as_ref(), &fixture, settings.clone()).await;
+    let refresh_fixture = Fixture::new(vec![]);
+    let mut retry_runtime =
+        runtime_for_refresh(refresh_factory, &refresh_fixture, settings.clone(), &token).await;
+    let retry_frozen = retry_runtime.control.request_snapshot().unwrap();
+    let mut input = fixture.input("initial");
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(1, 1)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png = png.into_inner();
+    input.messages[0].media.push(MediaRef {
+        id: "media".into(),
+        mime: "image/png".into(),
+        bytes: png.len() as i64,
+        width: 1,
+        height: 1,
+        name: None,
+    });
+    tokio::fs::write(path.join("media"), png).await.unwrap();
+    server.replies([Reply::text("main answer", 100, 0)]);
+    let main = settled(agent.run_turn(input, token.clone()).await);
+    assert_eq!(main["subtype"], "success", "{main:?}");
+    let (_, main_body) = server.next().await;
+    assert!(main_body.to_string().contains("data:image/png;base64,"));
+    fixture.owner_done(&main).await;
+    let before = fixture.log.all().await;
+    let head = db.head(SID);
+    let frozen = agent.control().request_snapshot().unwrap();
+    assert_eq!(
+        frozen.prefix.cache_parts[2].source.as_ref().unwrap().size,
+        Some(16)
+    );
+    assert_eq!(
+        frozen.prefix.cache_parts[3].source.as_ref().unwrap().path,
+        path.join("one").to_str().unwrap()
+    );
+    let mut aside = Reply::complete(delta(json!({"reasoning_content":"thinking"})), 130, 100);
+    aside.first.push_str(&delta(json!({"content":"final answer", "tool_calls":[{
+        "index":0, "id":"ignored", "type":"function", "function":{"name":"Bash","arguments":"{}"}
+    }]})));
+    let gate = Arc::new(Semaphore::new(0));
+    aside.rest = aside.rest.replace("\"stop\"", "\"tool_calls\"");
+    aside.gate = Some(gate.clone());
+    server.replies([aside]);
+    let first_factory = factory.clone();
+    let first_request = request(&fixture, frozen, "aside-leaf");
+    let first = tokio::spawn(async move {
+        first_factory
+            .aside(first_request, CancellationToken::new())
+            .await
+    });
+    let (route, old_body) = server.next().await;
+    assert!(route.is_empty());
+    assert_eq!(old_body["model"], main_body["model"]);
+    assert_eq!(old_body["tools"], main_body["tools"]);
+    assert_eq!(old_body["prompt_cache_key"], SID);
+    assert_eq!(old_body["enable_thinking"], false);
+    assert_eq!(old_body["reasoning_effort"], "high");
+    let main_prefix = normalized_prefix(&main_body);
+    let aside_prefix = normalized_prefix(&old_body);
+    assert_eq!(&aside_prefix[..main_prefix.len()], &main_prefix);
+    assert_eq!(aside_prefix.len(), main_prefix.len() + 2);
+    assert!(
+        aside_prefix
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("<aside-question>\\nwhy?\\n</aside-question>")
+    );
+    let old_parts = agent
+        .control()
+        .request_snapshot()
+        .unwrap()
+        .prefix
+        .cache_parts;
+    let duplicate = factory
+        .aside(
+            request(
+                &fixture,
+                agent.control().request_snapshot().unwrap(),
+                "aside-leaf",
+            ),
+            token.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(duplicate.kind, ErrorKind::InvalidInput);
+
+    tokio::fs::write(path.join("rules.md"), "new rule")
+        .await
+        .unwrap();
+    tokio::fs::write(&config_path, "providers: [")
+        .await
+        .unwrap();
+    assert!(!service.reload().await.unwrap().ok);
+    retry_runtime
+        .refresh_request_configuration(None, &token)
+        .await
+        .unwrap();
+    let kept = retry_runtime.control.request_snapshot().unwrap();
+    assert!(Arc::ptr_eq(
+        &kept.prefix.messages,
+        &retry_frozen.prefix.messages
+    ));
+    assert!(Arc::ptr_eq(&previous, &boot.source.snapshot().unwrap()));
+    tokio::fs::write(&config_path, config_text(server.port, "/hot"))
+        .await
+        .unwrap();
+    assert!(service.reload().await.unwrap().ok);
+    let hot = boot.source.snapshot().unwrap();
+    assert!(!Arc::ptr_eq(&hot, &previous));
+    assert!(Arc::ptr_eq(&hot, &boot.source.snapshot().unwrap()));
+    retry_runtime
+        .refresh_request_configuration(None, &token)
+        .await
+        .unwrap();
+    let refreshed = retry_runtime.control.request_snapshot().unwrap();
+    assert_ne!(
+        refreshed.prefix.cache_parts[2].sha,
+        retry_frozen.prefix.cache_parts[2].sha
+    );
+    assert_eq!(refreshed.model.model_name, retry_frozen.model.model_name);
+    assert_eq!(refreshed.thinking, Some(false));
+    assert_eq!(refreshed.reasoning_effort.as_deref(), Some("high"));
+    assert!(Arc::ptr_eq(
+        &refreshed.prefix.tools,
+        &retry_frozen.prefix.tools
+    ));
+    force_failed_switches(agent.as_mut(), &settings, &old_parts, &token).await;
+    settings.model = hot.model("second").unwrap();
+    settings.reasoning_effort = None;
+    settings.tool_refs = vec!["Bash".into()];
+    agent.configure(settings.clone(), &token).await.unwrap();
+    let updated = agent.control().request_snapshot().unwrap();
+    assert_ne!(updated.prefix.cache_parts[2].sha, old_parts[2].sha);
+    assert!(!Arc::ptr_eq(&updated.prefix.cache_parts, &old_parts));
+    assert_eq!(fixture.log.all().await, before);
+    gate.add_permits(1);
+    let result = first.await.unwrap().unwrap();
+    assert_eq!(result["content"], "final answer");
+    assert_eq!(result["stop_reason"], "tool_calls");
+    assert_eq!(result["tools_ignored"], json!(["Bash"]));
+    assert_eq!(
+        result["usage"],
+        json!({"prompt_tokens":130,"completion_tokens":7,"cached_tokens":100})
+    );
+    assert_eq!(result["cache_verdict"], "hit");
+    assert_eq!(result["cache_expected_tokens"], 100);
+    assert_eq!(db.head(SID), head);
+    assert_eq!(fixture.log.all().await, before);
+    export_wire(&fixture, result, old_body, &old_parts);
+
+    server.replies([Reply::text("new settings", 151, 0)]);
+    let follow_up = settled(
+        agent
+            .run_turn(fixture.input("other-main"), token.clone())
+            .await,
+    );
+    let (route, new_body) = server.next().await;
+    assert_eq!(route, "/hot");
+    assert_eq!(new_body["model"], "test/second");
+    assert_eq!(new_body["prompt_cache_key"], SID);
+    assert_eq!(new_body["enable_thinking"], false);
+    assert_eq!(new_body["reasoning_effort"], "low");
+    assert!(new_body["messages"][0].to_string().contains("new rule"));
+    assert_eq!(new_body["tools"][0]["function"]["name"], "Bash");
+    fixture.owner_done(&follow_up).await;
+    let cache_report = cache.report(SID, 10, &token).await.unwrap();
+    assert_eq!(cache_report["calls"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        cache_report["forks"][0]["label"],
+        format!("rules:{}", path.join("rules.md").display())
+    );
+    assert_eq!(cache_report["forks"][0]["blame"], "external");
+    assert_eq!(cache_report["forks"][0]["kind"], "modify");
+    failures(&mut server, &fixture, &factory, agent.as_ref(), &db).await;
+    agent.close().await.unwrap();
+    let reopened = open(factory.as_ref(), &fixture, settings).await;
+    let restored = reopened.control().request_snapshot().unwrap();
+    assert_eq!(restored.prefix.messages.len(), 5);
+    assert_eq!(
+        restored.prefix.cache_parts[2].sha,
+        updated.prefix.cache_parts[2].sha
+    );
+    reopened.close().await.unwrap();
+    live_turn_and_sides(&mut server, &factory, &fixture, db.as_ref()).await;
+    actual_provider.shutdown.shutdown().await.unwrap();
+    server.stop().await;
+}
+
+async fn force_failed_switches(
+    agent: &mut dyn Agent,
+    settings: &AgentSettings,
+    parts: &Arc<[crate::boundary::model::CachePart]>,
+    token: &CancellationToken,
+) {
+    let old = agent.control().request_snapshot().unwrap();
+    let mut collision = settings.clone();
+    collision.tool_refs = vec!["Write".into(), "remote.Write".into()];
+    let error = agent.configure(collision, token).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidInput);
+    assert!(error.detail.contains("LLM name collision"));
+
+    let mut unknown = settings.clone();
+    unknown.tool_refs = vec!["Missing".into()];
+    assert!(
+        agent
+            .configure(unknown, token)
+            .await
+            .unwrap_err()
+            .detail
+            .contains("cannot resolve tool reference")
+    );
+
+    let mut inconsistent = settings.clone();
+    inconsistent.model.model_name = "different binding".into();
+    assert!(
+        agent
+            .configure(inconsistent, token)
+            .await
+            .unwrap_err()
+            .detail
+            .contains("model binding")
+    );
+
+    let mut broken = settings.clone();
+    broken.skill_patterns = vec!["[invalid".into()];
+    assert_eq!(
+        agent.configure(broken, token).await.unwrap_err().kind,
+        ErrorKind::InvalidInput
+    );
+
+    let mut bad_workspace = settings.clone();
+    bad_workspace.workspace = Some(settings.workspace.as_ref().unwrap().join("rules.md"));
+    assert_eq!(
+        agent
+            .configure(bad_workspace, token)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidInput
+    );
+
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert_eq!(
+        agent
+            .configure(settings.clone(), &cancelled)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Cancelled
+    );
+
+    let kept = agent.control().request_snapshot().unwrap();
+    assert!(Arc::ptr_eq(parts, &kept.prefix.cache_parts));
+    assert!(Arc::ptr_eq(&old.prefix.messages, &kept.prefix.messages));
+    assert!(Arc::ptr_eq(&old.prefix.tools, &kept.prefix.tools));
+    assert_eq!(kept.model.model_name, old.model.model_name);
+}
+
+fn event_rows(fixture: &Fixture, id: &str) -> Vec<Document> {
+    fixture
+        .bus
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| event.request_id == id)
+        .map(event_payload)
+        .collect()
+}
+
+fn export_wire(
+    fixture: &Fixture,
+    response: Document,
+    body: Value,
+    parts: &[crate::boundary::model::CachePart],
+) {
+    let events = event_rows(fixture, "aside-leaf");
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["aside_started", "aside_delta", "aside_delta", "aside_done"]
+    );
+    assert_eq!(events[1]["kind"], "reasoning");
+    assert_eq!(events[2]["kind"], "text");
+    assert_eq!(events[3]["reasoning_content"], "thinking");
+    assert_eq!(events[3]["content"], response["content"]);
+    if let Some(output) = std::env::var_os("WING_ASIDE_WIRE_SAMPLE") {
+        let parts = parts.iter().map(|part| json!({
+            "label": part.label, "sha": part.sha, "chars": part.chars,
+            "src": part.source.as_ref().map(|src| json!({"path":src.path,"mtime":src.mtime,"size":src.size})),
+        })).collect::<Vec<_>>();
+        std::fs::write(
+            output,
+            serde_json::to_vec_pretty(
+                &json!({"events":events,"response":response,"body":body,"parts":parts}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+async fn failures(
+    server: &mut Server,
+    fixture: &Fixture,
+    factory: &Arc<dyn AgentFactory>,
+    agent: &dyn Agent,
+    db: &LedgerDb,
+) {
+    let token = CancellationToken::new();
+    let snapshot = || agent.control().request_snapshot().unwrap();
+    let history = fixture.log.all().await;
+    let head = db.head(SID);
+    let bad_id = factory
+        .aside(request(fixture, snapshot(), "bad id"), token.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(bad_id.kind, ErrorKind::InvalidInput);
+    let mut empty = request(fixture, snapshot(), "empty");
+    empty.question = " \u{1f}\n".into();
+    assert_eq!(
+        factory.aside(empty, token.clone()).await.unwrap_err().kind,
+        ErrorKind::InvalidInput
+    );
+    assert!(event_rows(fixture, "empty").is_empty());
+
+    let tool_only = delta(
+        json!({"tool_calls":[{"index":0,"id":"tool-only","function":{"name":"Bash","arguments":"{}"}}]}),
+    );
+    let mut broken = Reply::text("truncated", 31, 0);
+    broken.rest.clear();
+    let mut transport = Reply::text("should not be exposed", 0, 0);
+    transport.status = 503;
+    let mut only_call = Reply::complete(tool_only, 30, 0);
+    only_call.rest = only_call.rest.replace("\"stop\"", "\"tool_calls\"");
+    server.replies([
+        only_call,
+        broken,
+        transport,
+        Reply::text("after retry", 170, 151),
+    ]);
+    for (id, expected) in [
+        ("only-tool", "attempted tool calls (Bash)"),
+        ("broken", "terminal event"),
+    ] {
+        let failure = factory
+            .aside(request(fixture, snapshot(), id), token.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(failure.kind, ErrorKind::Internal);
+        assert!(failure.detail.contains(expected), "{failure}");
+        assert!(
+            event_rows(fixture, id).last().unwrap()["message"]
+                .as_str()
+                .unwrap()
+                .contains(expected)
+        );
+        server.next().await;
+    }
+    let retry = factory
+        .aside(request(fixture, snapshot(), "retry"), token.clone())
+        .await
+        .unwrap();
+    assert_eq!(retry["content"], "after retry");
+    assert_eq!(server.next().await, server.next().await);
+    assert_eq!(db.head(SID), head);
+    assert_eq!(
+        event_rows(fixture, "retry")
+            .iter()
+            .filter(|event| event["type"] == "aside_started")
+            .count(),
+        1
+    );
+
+    let hold = Arc::new(Semaphore::new(0));
+    let mut slow = Reply::text("partial", 170, 151);
+    slow.gate = Some(hold.clone());
+    server.replies([slow]);
+    let cancel = CancellationToken::new();
+    let caller = factory.clone();
+    let stopping = cancel.clone();
+    let input = request(fixture, snapshot(), "cancel-stream");
+    let task = tokio::spawn(async move { caller.aside(input, stopping).await });
+    server.next().await;
+    wait_event(fixture, "cancel-stream", "aside_delta").await;
+    cancel.cancel();
+    assert_eq!(task.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
+    assert_eq!(
+        event_rows(fixture, "cancel-stream").last().unwrap()["message"],
+        "interrupted"
+    );
+    hold.add_permits(1);
+
+    let cache_entered = Arc::new(Notify::new());
+    *db.pause.lock().unwrap() = Some(cache_entered.clone());
+    server.replies([Reply::text("already done", 170, 151)]);
+    let cancel = CancellationToken::new();
+    let caller = factory.clone();
+    let stopping = cancel.clone();
+    let input = request(fixture, snapshot(), "cancel-ledger");
+    let task = tokio::spawn(async move { caller.aside(input, stopping).await });
+    server.next().await;
+    cache_entered.notified().await;
+    cancel.cancel();
+    let result = task.await.unwrap().unwrap();
+    assert_eq!(result["content"], "already done");
+    assert!(result["cache_expected_tokens"].is_null());
+    assert_eq!(
+        event_rows(fixture, "cancel-ledger").last().unwrap()["type"],
+        "aside_done"
+    );
+
+    db.reject.store(true, Ordering::Release);
+    server.replies([Reply::text("ledger unavailable", 170, 151)]);
+    let retained = factory
+        .aside(request(fixture, snapshot(), "ledger-fault"), token)
+        .await
+        .unwrap();
+    server.next().await;
+    db.reject.store(false, Ordering::Release);
+    assert_eq!(retained["content"], "ledger unavailable");
+    assert_eq!(retained["cache_verdict"], "");
+    let events = event_rows(fixture, "ledger-fault");
+    assert_eq!(events[events.len() - 2]["type"], "notice");
+    assert_eq!(events.last().unwrap()["type"], "aside_done");
+    assert_eq!(db.head(SID), head);
+    assert_eq!(fixture.log.all().await, history);
+}
+
+async fn wait_event(fixture: &Fixture, id: &str, kind: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let changed = fixture.bus.changed.notified();
+            if event_rows(fixture, id)
+                .iter()
+                .any(|event| event["type"] == kind)
+            {
+                break;
+            }
+            changed.await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn live_turn_and_sides(
+    server: &mut Server,
+    factory: &Arc<dyn AgentFactory>,
+    fixture: &Fixture,
+    db: &LedgerDb,
+) {
+    let token = CancellationToken::new();
+    let mut settings = settings();
+    settings.thinking = None;
+    settings.reasoning_effort = None;
+    let mut agent = open(factory.as_ref(), fixture, settings).await;
+    let control = agent.control();
+    let gate = Arc::new(Semaphore::new(0));
+    let mut held = Reply::text("main after sides", 200, 0);
+    held.gate = Some(gate.clone());
+    server.replies([held]);
+    let input = fixture.input("main-held");
+    let main = tokio::spawn(async move {
+        let outcome = agent.run_turn(input, CancellationToken::new()).await;
+        (agent, outcome)
+    });
+    let (_, main_body) = server.next().await;
+    assert!(main_body["enable_thinking"].as_bool().unwrap());
+    let before = fixture.log.all().await;
+    let head = db.head(SID);
+    let hold_side = Arc::new(Semaphore::new(0));
+    let mut held_side = Reply::text("first side", 190, 0);
+    held_side.gate = Some(hold_side.clone());
+    server.replies([held_side, Reply::text("second side", 191, 0)]);
+    let side_factory = factory.clone();
+    let frozen = control.request_snapshot().unwrap();
+    let first_input = request(fixture, frozen, "first-side-inflight");
+    let first = tokio::spawn(async move {
+        side_factory
+            .aside(first_input, CancellationToken::new())
+            .await
+    });
+    let (_, first_body) = server.next().await;
+    let second_input = request(
+        fixture,
+        control.request_snapshot().unwrap(),
+        "second-side-inflight",
+    );
+    let second = factory.aside(second_input, token).await.unwrap();
+    let (_, second_body) = server.next().await;
+    assert_eq!(second["content"], "second side");
+    assert_eq!(first_body, second_body);
+    let mut side_prefix = normalized_prefix(&first_body);
+    side_prefix.pop().unwrap();
+    assert_eq!(side_prefix, normalized_prefix(&main_body));
+    assert_last_cache_marker(&main_body);
+    assert_last_cache_marker(&first_body);
+    assert!(!main.is_finished());
+    assert!(!first.is_finished());
+    assert_eq!(fixture.log.all().await, before);
+    assert_eq!(db.head(SID), head);
+
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    hold_side.add_permits(1);
+    assert_eq!(
+        event_rows(fixture, "first-side-inflight").last().unwrap()["type"],
+        "aside_failed"
+    );
+    server.replies([Reply::text("replacement side", 192, 0)]);
+    let reused = request(
+        fixture,
+        control.request_snapshot().unwrap(),
+        "first-side-inflight",
+    );
+    let result = factory
+        .aside(reused, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(result["content"], "replacement side");
+    server.next().await;
+    gate.add_permits(1);
+    let (agent, outcome) = main.await.unwrap();
+    assert_eq!(settled(outcome)["result"], "main after sides");
+    agent.close().await.unwrap();
+}
+
+async fn runtime_for_refresh(
+    factory: Factory,
+    fixture: &Fixture,
+    settings: AgentSettings,
+    cancel: &CancellationToken,
+) -> Runtime {
+    let (config, generation) = factory.configuration().unwrap();
+    let prompt = factory
+        .load_prompt(&settings, generation, cancel)
+        .await
+        .unwrap();
+    let tools = factory.resolve_tools(&settings).unwrap();
+    let hydrated = hydrate(fixture.log.as_ref(), &factory.workers, cancel)
+        .await
+        .unwrap();
+    let mut runtime = Runtime {
+        control: Arc::new(Control {
+            session_id: SID.into(),
+            ..Control::default()
+        }),
+        journal: Arc::new(Journal::new(
+            fixture.log.clone(),
+            fixture.bus.clone(),
+            factory.workers.clone(),
+            &hydrated,
+        )),
+        factory,
+        settings,
+        tools,
+        prompt,
+        files: Arc::new(Files(fixture.temp.path().into())),
+        memory: None,
+        history_bytes: 0,
+        prompt_tokens: None,
+        steer: prompt::steer(config.as_ref()),
+        reload: false,
+        fenced: false,
+    };
+    runtime.install_history(hydrated, cancel).await.unwrap();
+    runtime
+}
+
+fn assert_last_cache_marker(body: &Value) {
+    let messages = body["messages"].as_array().unwrap();
+    let marked: Vec<_> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(index, message)| {
+            message["content"]
+                .as_array()
+                .is_some_and(|blocks| {
+                    blocks
+                        .iter()
+                        .any(|block| block.get("cache_control").is_some())
+                })
+                .then_some(index)
+        })
+        .collect();
+    assert_eq!(marked, [messages.len() - 1]);
+}

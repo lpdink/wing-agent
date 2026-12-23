@@ -1,5 +1,6 @@
 //! Session-owned agent turn execution and model request projection.
 
+mod aside;
 mod control;
 mod history;
 mod prompt;
@@ -42,16 +43,38 @@ const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INPUTS: usize = 1024;
 
 pub fn new(deps: AgentDependencies) -> Result<Arc<dyn AgentFactory>> {
-    Ok(Arc::new(Factory {
-        deps: Arc::new(deps),
-        workers: Arc::new(Semaphore::new(2)),
-    }))
+    Ok(Arc::new(Factory::new(deps, None)))
+}
+
+/// Uses the same configuration service already booted by the composition root.
+pub fn new_with_config_service(
+    mut deps: AgentDependencies,
+    config: Arc<crate::config::ConfigService>,
+) -> Result<Arc<dyn AgentFactory>> {
+    deps.config = config.clone();
+    Ok(Arc::new(Factory::new(deps, Some(config))))
 }
 
 #[derive(Clone)]
 struct Factory {
     deps: Arc<AgentDependencies>,
     workers: Arc<Semaphore>,
+    config_service: Option<Arc<crate::config::ConfigService>>,
+    asides: Arc<aside::Admission>,
+}
+
+impl Factory {
+    fn new(
+        deps: AgentDependencies,
+        config_service: Option<Arc<crate::config::ConfigService>>,
+    ) -> Self {
+        Self {
+            deps: Arc::new(deps),
+            workers: Arc::new(Semaphore::new(2)),
+            config_service,
+            asides: Arc::default(),
+        }
+    }
 }
 
 struct Runtime {
@@ -78,15 +101,15 @@ impl AgentFactory for Factory {
         cancel: &CancellationToken,
     ) -> Result<Box<dyn Agent>> {
         check_cancel(cancel)?;
-        let config = self.deps.config.snapshot()?;
-        let steer = config
-            .effective()
-            .get("steer")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+        let (config, generation) = self.configuration()?;
+        config.provider(&session.settings.model.provider_name)?;
+        let steer = prompt::steer(config.as_ref());
         let tools = self.resolve_tools(&session.settings)?;
-        let settings = session.settings.clone();
-        let prompt = compute(&self.workers, cancel, move || prompt::load(&settings)).await?;
+        let prompt = self
+            .load_prompt(&session.settings, generation, cancel)
+            .await?;
+        self.check_generation(generation)?;
+        check_cancel(cancel)?;
         let history = hydrate(session.history.as_ref(), &self.workers, cancel).await?;
         let mut runtime = Runtime {
             factory: self.clone(),
@@ -115,12 +138,8 @@ impl AgentFactory for Factory {
         Ok(Box::new(runtime))
     }
 
-    async fn aside(&self, _: AsideRequest, cancel: CancellationToken) -> Result<Document> {
-        check_cancel(&cancel)?;
-        Err(GatewayError::new(
-            ErrorKind::Unavailable,
-            "aside is unavailable in this agent implementation",
-        ))
+    async fn aside(&self, request: AsideRequest, cancel: CancellationToken) -> Result<Document> {
+        aside::run(self, request, cancel).await
     }
 }
 
@@ -132,23 +151,8 @@ impl Factory {
                 "agent tool selection exceeds its limit",
             ));
         }
-        let mut tools = indexmap::IndexMap::new();
-        for reference in &settings.tool_refs {
-            let tool = self.deps.tools.resolve(reference)?;
-            let name = tool.effective_llm_name().to_owned();
-            if let Some(existing) = tools.get(&name) {
-                let existing: &ToolDefinition = existing;
-                if tool.namespace != existing.namespace || tool.name != existing.name {
-                    return Err(GatewayError::new(
-                        ErrorKind::Conflict,
-                        format!("ambiguous agent tool name: {name}"),
-                    ));
-                }
-            } else {
-                tools.insert(name, tool);
-            }
-        }
-        let mut tools: Vec<_> = tools.into_values().collect();
+        let mut tools =
+            crate::config::resolve_tools(self.deps.tools.as_ref(), &settings.tool_refs)?;
         tools.sort_by(|a, b| a.effective_llm_name().cmp(b.effective_llm_name()));
         Ok(tools.into())
     }
@@ -165,26 +169,8 @@ impl Agent for Runtime {
         settings: AgentSettings,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        self.check_not_fenced()?;
-        check_cancel(cancel)?;
-        let tools = self.factory.resolve_tools(&settings)?;
-        let request = self.control.request_snapshot()?;
-        let messages = request.prefix.messages;
-        let incoming = settings.clone();
-        let (prompt, messages) = compute(&self.factory.workers, cancel, move || {
-            let prompt = prompt::load(&incoming)?;
-            let messages = std::iter::once(prompt.message())
-                .chain(messages.iter().skip(1).cloned())
-                .collect();
-            Ok((prompt, messages))
-        })
-        .await?;
-        check_cancel(cancel)?;
-        self.settings = settings;
-        self.tools = tools;
-        self.prompt = prompt;
-        self.install_prefix(messages);
-        Ok(())
+        self.refresh_request_configuration(Some(settings), cancel)
+            .await
     }
 
     async fn run_turn(
