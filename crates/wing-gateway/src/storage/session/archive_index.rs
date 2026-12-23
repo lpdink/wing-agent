@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::boundary::storage::{StorageArea, StoredSession, StoredSummary};
-use crate::boundary::{CancellationToken, Document, ErrorKind, Result};
+use crate::boundary::{CancellationToken, Document, ErrorKind, Result, ResultStream};
 
 use super::{Store, archive_title, content_on_disk, disk, listed, scan};
 
@@ -97,6 +97,16 @@ fn read(root: &Path) -> Result<Index> {
         bytes: Some(bytes),
         dirty,
     })
+}
+
+fn read_for_listing(root: &Path) -> Option<Index> {
+    match read(root) {
+        Ok(index) => Some(index),
+        Err(error) => {
+            tracing::warn!(path = %root.display(), %error, "archive index unavailable; using directory contents");
+            None
+        }
+    }
 }
 
 fn index_too_large() -> crate::boundary::GatewayError {
@@ -202,17 +212,58 @@ fn stamp(path: &Path) -> Result<Option<String>> {
     Ok(Some(value))
 }
 
-fn archive_time(stamp: Option<String>, index: Option<&str>) -> Option<String> {
-    match (stamp, index) {
-        (Some(own), Some(indexed))
-            if indexed > own.as_str()
-                && chrono::NaiveDateTime::parse_from_str(indexed, "%Y-%m-%dT%H:%M:%S%.f")
-                    .is_ok() =>
-        {
-            Some(indexed.into())
+fn archive_time(path: &Path, native: Option<&str>, row: &ArchiveEntry) -> Result<Option<String>> {
+    let Some(indexed) = row.archived_at.as_deref() else {
+        return Ok(None);
+    };
+    let Some(native) = native.filter(|native| *native != indexed) else {
+        return Ok(Some(indexed.to_owned()));
+    };
+    let format = "%Y-%m-%dT%H:%M:%S%.f";
+    let python_activity = row.last_interaction.as_deref().filter(|activity| {
+        *activity > native
+            && *activity <= indexed
+            && chrono::NaiveDateTime::parse_from_str(activity, format).is_ok()
+            && chrono::NaiveDateTime::parse_from_str(indexed, format).is_ok()
+    });
+    if let Some(activity) = python_activity
+        && disk::json_object(&path.join(disk::METADATA))?
+            .and_then(|metadata| {
+                metadata
+                    .get("last_interaction")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .as_deref()
+            == Some(activity)
+    {
+        return Ok(Some(indexed.to_owned()));
+    }
+    Ok(None)
+}
+
+impl ArchiveEntry {
+    fn into_summary(self, session: StoredSession) -> StoredSummary {
+        let mut metadata = Document::new();
+        for (key, value) in [
+            ("workspace", self.workspace),
+            ("template_name", self.template_name),
+            ("last_interaction", self.last_interaction),
+            ("model_id", self.model_id),
+            ("model_name", self.model_name),
+            ("provider_name", self.provider_name),
+            ("archived_at", self.archived_at),
+        ] {
+            if let Some(value) = value {
+                metadata.insert(key.into(), value.into());
+            }
         }
-        (Some(own), _) => Some(own),
-        (None, indexed) => indexed.map(str::to_owned),
+        metadata.insert("tags".into(), self.tags.into());
+        StoredSummary {
+            session,
+            metadata,
+            first_user_message: self.name,
+        }
     }
 }
 
@@ -281,8 +332,15 @@ impl Store {
     }
 
     pub async fn archive_entries(&self, cancel: &CancellationToken) -> Result<Vec<ArchiveEntry>> {
+        Ok(self.archive_snapshot(cancel).await?.0)
+    }
+
+    async fn archive_snapshot(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<(Vec<ArchiveEntry>, u64)> {
         let Some(root) = self.area(StorageArea::Archived) else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         };
         for _ in 0..4 {
             let started = self.moves.revision.load(super::Ordering::SeqCst);
@@ -292,61 +350,67 @@ impl Store {
                 .jobs
                 .background(cancel, move || {
                     let _guard = guard;
-                    let current = read(&directory)?;
+                    let current = read_for_listing(&directory);
                     let ids = names(&directory)?;
                     let real: HashSet<_> = ids.iter().collect();
-                    let mut dirty = current.dirty;
+                    let mut dirty = current.as_ref().is_some_and(|index| index.dirty);
                     let mut exact = HashMap::new();
-                    let mut aliases = Vec::new();
-                    for row in current.entries {
-                        if real.contains(&row.id) {
-                            let id = row.id.clone();
-                            dirty |= exact.insert(id, row).is_some();
-                        } else {
-                            aliases.push(row);
+                    let (rows, bytes) = match current {
+                        Some(index) => (index.entries, Some(index.bytes)),
+                        None => (Vec::new(), None),
+                    };
+                    for mut row in rows {
+                        if !real.contains(&row.id) {
+                            dirty = true;
+                            let Some(actual) = canonical(&directory, &row.id)? else {
+                                continue;
+                            };
+                            if !real.contains(&actual) {
+                                continue;
+                            }
+                            row.id = actual;
                         }
-                    }
-                    for mut row in aliases {
-                        dirty = true;
-                        if let Some(real_id) = canonical(&directory, &row.id)?
-                            && real.contains(&real_id)
-                            && !exact.contains_key(&real_id)
-                        {
-                            row.id = real_id.clone();
-                            exact.insert(real_id, row);
+                        match exact.entry(row.id.clone()) {
+                            std::collections::hash_map::Entry::Vacant(slot) => {
+                                slot.insert(row);
+                            }
+                            std::collections::hash_map::Entry::Occupied(_) => dirty = true,
                         }
                     }
                     let mut entries = Vec::new();
                     let mut missing = Vec::new();
                     for id in ids {
-                        let row = exact.remove(&id);
-                        let time = archive_time(
-                            stamp(&directory.join(&id))?,
-                            row.as_ref().and_then(|r| r.archived_at.as_deref()),
-                        );
-                        if let Some(row) = row
-                            && row.archived_at == time
-                        {
-                            entries.push(row);
-                        } else {
-                            missing.push((id, time));
+                        match exact.remove(&id) {
+                            Some(row) => {
+                                let path = directory.join(&id);
+                                let time = archive_time(&path, stamp(&path)?.as_deref(), &row)?;
+                                if row.archived_at == time {
+                                    entries.push(row);
+                                } else {
+                                    missing.push((id, Some(row)));
+                                }
+                            }
+                            None => missing.push((id, None)),
                         }
                     }
-                    Ok((entries, missing, dirty, current.bytes))
+                    Ok((entries, missing, dirty, bytes))
                 })
                 .await?;
-            for (id, time) in missing {
+            for (id, indexed) in missing {
                 if let Some(summary) = self
                     .summary_id(&id, StorageArea::Archived, None, cancel)
                     .await?
                 {
-                    entries.push(entry(
+                    let current = entry(
                         &summary.stored.metadata,
                         &id,
                         summary.stored.first_user_message,
-                        time,
-                    ));
-                    dirty = true;
+                        None,
+                    );
+                    dirty |= indexed.as_ref() != Some(&current);
+                    entries.push(current);
+                } else {
+                    dirty |= indexed.is_some();
                 }
             }
             let store = self.clone();
@@ -359,8 +423,12 @@ impl Store {
                     if !store.moves.unchanged(started) {
                         return Ok((entries, false));
                     }
-                    if dirty && (!entries.is_empty() || bytes.is_some()) {
-                        if read(&directory)?.bytes != bytes {
+                    if let Some(bytes) = bytes
+                        && dirty
+                        && (!entries.is_empty() || bytes.is_some())
+                        && let Some(current) = read_for_listing(&directory)
+                    {
+                        if current.bytes != bytes {
                             return Ok((entries, false));
                         }
                         if let Err(error) = write(&directory, &entries)
@@ -369,11 +437,65 @@ impl Store {
                             tracing::warn!(%error, "archive index healing could not be persisted");
                         }
                     }
-                    Ok((entries, true))
+                    Ok((entries, store.moves.unchanged(started)))
                 })
                 .await?;
             if settled {
-                return Ok(entries);
+                return Ok((entries, started));
+            }
+        }
+        Err(super::overloaded())
+    }
+
+    pub(super) async fn archived_summaries(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<ResultStream<StoredSummary>> {
+        let root = self.area(StorageArea::Archived).expect("file archive");
+        let blocked = self
+            .jobs
+            .background(&cancel, move || {
+                Ok(disk::optional(fs::symlink_metadata(root))?.is_some_and(|info| info.is_file()))
+            })
+            .await?;
+        if blocked {
+            return Ok(Box::pin(futures_util::stream::empty()));
+        }
+        for _ in 0..4 {
+            let (entries, revision) = self.archive_snapshot(&cancel).await?;
+            let mut summaries = Vec::with_capacity(entries.len());
+            for row in entries {
+                let id = row.id.clone();
+                let owner = self.clone();
+                let summary = self
+                    .at(&id, &cancel, move |state| {
+                        if !owner.moves.unchanged(revision) {
+                            return Ok(None);
+                        }
+                        let Some((_, info)) = owner.owned_dir(&row.id, StorageArea::Archived)?
+                        else {
+                            return Ok(None);
+                        };
+                        let session = owner.stamp(
+                            state,
+                            &row.id,
+                            StorageArea::Archived,
+                            disk::entry_id(&info),
+                        );
+                        Ok(Some(row.into_summary(session)))
+                    })
+                    .await?;
+                if let Some(summary) = summary {
+                    summaries.push(summary);
+                }
+                if !self.moves.unchanged(revision) {
+                    break;
+                }
+            }
+            if self.moves.unchanged(revision) {
+                return Ok(Box::pin(futures_util::stream::iter(
+                    summaries.into_iter().map(Ok),
+                )));
             }
         }
         Err(super::overloaded())
@@ -400,7 +522,13 @@ impl Store {
                     presence.live = owner.resolved_at(state, &name)?;
                     return Ok(presence);
                 }
-                if let Some((path, info)) = owner.owned_dir(&name, StorageArea::Live)? {
+                let path = owner
+                    .area(StorageArea::Live)
+                    .expect("file store")
+                    .join(&name);
+                if let Some(info) =
+                    disk::optional(fs::symlink_metadata(&path))?.filter(std::fs::Metadata::is_dir)
+                {
                     let metadata = disk::json_object(&path.join(disk::METADATA))?;
                     presence.archivable = content_on_disk(&path, metadata.as_ref())?;
                     presence.live =
@@ -413,7 +541,14 @@ impl Store {
             let requested = id.to_owned();
             if let Some(name) = self
                 .jobs
-                .background(cancel, move || canonical(&root, &requested))
+                .background(cancel, move || {
+                    if disk::optional(fs::symlink_metadata(&root))?
+                        .is_some_and(|info| info.is_file())
+                    {
+                        return Ok(None);
+                    }
+                    canonical(&root, &requested)
+                })
                 .await?
             {
                 let owner = self.clone();
@@ -510,7 +645,12 @@ impl Store {
                     None
                 };
                 let archived_identity = (area == StorageArea::Archived && generation.is_some())
-                    .then(|| disk::entry_id(&info));
+                    .then(|| {
+                        (
+                            disk::entry_id(&info),
+                            owner.moves.revision.load(super::Ordering::SeqCst),
+                        )
+                    });
                 Ok(Some((
                     StoredSummary {
                         session,
@@ -538,7 +678,8 @@ impl Store {
                 id,
             )?;
         }
-        let archived_at = if let Some(identity) = archived_identity {
+        let archived_at = if let Some((identity, revision)) = archived_identity {
+            let owner = self.clone();
             let root = self.area(area).expect("file archive");
             let name = stored.session.id.clone();
             let guard = self.index_guard(cancel).await?;
@@ -550,19 +691,21 @@ impl Store {
                     {
                         return Err(disk::changed("archive changed during summary"));
                     }
-                    let index = read(&root)?;
-                    let exact = index.entries.iter().find(|row| row.id == name);
-                    let mut matching = exact;
-                    if matching.is_none() {
+                    let mut time = None;
+                    if let Some(index) = read_for_listing(&root) {
                         for row in &index.entries {
-                            if canonical(&root, &row.id)?.as_deref() == Some(name.as_str()) {
-                                matching = Some(row);
+                            if row.id == name
+                                || canonical(&root, &row.id)?.as_deref() == Some(name.as_str())
+                            {
+                                time = archive_time(&path, stamp(&path)?.as_deref(), row)?;
                                 break;
                             }
                         }
                     }
-                    let timestamp = matching.and_then(|row| row.archived_at.as_deref());
-                    Ok(archive_time(stamp(&path)?, timestamp))
+                    if !owner.moves.unchanged(revision) {
+                        return Err(disk::changed("archive changed during summary"));
+                    }
+                    Ok(time)
                 })
                 .await?
         } else {
