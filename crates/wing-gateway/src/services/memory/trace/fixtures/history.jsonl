@@ -1,0 +1,18 @@
+{"uuid": "user-original", "role": "user", "ts": "2026-01-02T03:04:05.650000+02:00", "sender": "user", "workspace": "/project/雪", "content": "Evidence beryllium"}
+{"uuid": "assistant-original", "role": "assistant", "ts": "2026-01-02T03:04:06+02:00", "content_blocks": [{"type": "text", "text": "Answer iolite "}, {"type": "thinking", "thinking": "notindexedthinking", "redacted": false}, {"type": "text", "text": "and emerald"}, {"type": "tool_use", "id": "shell", "name": "Bash", "input": {"command": "printf '%s' amethyst"}}, {"type": "tool_use", "id": "read", "name": "Read", "input": {"path": "quartz.txt"}}, {"type": "tool_use", "id": "image", "name": "ReadImage", "input": {"path": "quartz.png"}}, {"type": "tool_use", "id": "write", "name": "Write", "input": {"path": "new.txt", "content": "notindexedwrite"}}, {"type": "tool_use", "id": "edit", "name": "Edit", "input": {"path": "edit.txt", "new_string": "notindexededit"}}, {"type": "tool_use", "id": "grep", "name": "Grep", "input": {"pattern": "sphene", "path": "src"}}, {"type": "tool_use", "id": "glob", "name": "Glob", "input": {"pattern": "*.rs"}}, {"type": "tool_use", "id": "other", "name": "Remote\t  Tool", "input": {}}, {"type": "tool_use", "id": "query", "name": "MemoryQuery", "input": {"text": "notindexedquery"}}, {"type": "tool_use", "id": "remember", "name": "MemoryWrite", "input": {"content": "notindexedmemory"}}], "usage": {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "first_chunk_rt_ms": 0.0, "tokens_per_sec": 0.0, "model": "actual-model", "request_id": ""}, "model_name": "fallback", "workspace": "/project/雪"}
+{"uuid": "result-remember", "role": "tool", "tool_call_id": "remember", "tool_success": true, "content": "Output remember moonstone"}
+{"uuid": "result-query", "role": "tool", "tool_call_id": "query", "tool_success": true, "content": "Output query moonstone"}
+{"uuid": "result-other", "role": "tool", "tool_call_id": "other", "content": "Output other moonstone"}
+{"uuid": "result-glob", "role": "tool", "tool_call_id": "glob", "tool_success": true, "content": "Output glob moonstone"}
+{"uuid": "result-grep", "role": "tool", "tool_call_id": "grep", "tool_success": true, "content": "Output grep moonstone"}
+{"uuid": "result-edit", "role": "tool", "tool_call_id": "edit", "tool_success": true, "content": "Output edit moonstone"}
+{"uuid": "result-write", "role": "tool", "tool_call_id": "write", "tool_success": true, "content": "Output write moonstone"}
+{"uuid": "result-image", "role": "tool", "tool_call_id": "image", "tool_success": true, "content": "Output image moonstone"}
+{"uuid": "result-read", "role": "tool", "tool_call_id": "read", "tool_success": true, "content": "Output read moonstone"}
+{"uuid": "result-shell", "role": "tool", "tool_call_id": "shell", "tool_success": false, "content": "Output shell moonstone"}
+{"uuid": "rewind-copy", "role": "user", "usage_boundary_uuid": "rewind-copy", "content": "notindexedrewind"}
+{"uuid": "compact-copy", "unzip_last_uuid": "user-original", "role": "user", "content": "notindexedcompact"}
+{"uuid": "wake-input", "role": "user", "sender": "wake", "content": "notindexedwake"}
+{"uuid": "agent-input", "role": "user", "origin_session_id": "peer", "content": "notindexedagent"}
+{"uuid": "user-repeat", "role": "user", "content": "Evidence beryllium"}
+{"uuid": "assistant-last", "role": "assistant", "ts": "2026-01-02T03:04:07.123456", "content_blocks": [{"type": "text", "text": "Later hematite"}], "model_name": "fallback"}

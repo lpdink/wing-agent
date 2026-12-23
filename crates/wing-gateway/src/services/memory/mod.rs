@@ -6,11 +6,14 @@ mod routes;
 mod schema;
 mod schema_sql;
 mod sql;
+mod trace;
 mod unicode15;
 
 pub use routes::routes;
+pub use trace::{TraceIndexer, TraceMetrics};
 
 use std::{
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -26,7 +29,9 @@ use tokio_util::task::TaskTracker;
 
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, Managed, Result, Shutdown,
-    config::ConfigSource, services::MemoryAccess, storage::Database,
+    config::ConfigSource,
+    services::MemoryAccess,
+    storage::{Database, HistorySource},
 };
 
 const CAPACITY: usize = 32;
@@ -148,6 +153,8 @@ fn report_failure(operation: &'static str, phase: &'static str, error: &GatewayE
 struct Memory {
     db: Arc<dyn Database>,
     index_history: bool,
+    trace_status: trace::Status,
+    trace_running: Mutex<()>,
     ready: Mutex<bool>,
     admission: Mutex<()>,
     slots: Arc<Semaphore>,
@@ -160,6 +167,48 @@ pub async fn open_memory(
     config: Arc<dyn ConfigSource>,
     db: Arc<dyn Database>,
 ) -> Result<Managed<dyn MemoryAccess>> {
+    open_memory_with_handle(config, db)
+        .await
+        .map(|(managed, _)| managed)
+}
+
+/// A domain handle for background work using the same durable Memory object as the tools.
+#[derive(Clone)]
+pub struct MemoryHandle(Arc<Memory>);
+
+impl MemoryHandle {
+    /// Use the file session root corresponding to the injected S2 history source.
+    pub async fn history_index(
+        &self,
+        history: Arc<dyn HistorySource>,
+        sessions_root: PathBuf,
+    ) -> Result<Option<Arc<TraceIndexer>>> {
+        if !self.0.index_history {
+            return Ok(None);
+        }
+        let root = tokio::fs::canonicalize(sessions_root)
+            .await
+            .map_err(|error| GatewayError {
+                kind: ErrorKind::Unavailable,
+                detail: "Cannot resolve the trace sessions root.".into(),
+                source: Some(error.into()),
+            })?;
+        let root = root
+            .to_str()
+            .filter(|root| request::check_text("history_root", root, None).is_ok())
+            .ok_or_else(|| request::invalid("Trace sessions root must be a UTF-8 path."))?;
+        Ok(Some(Arc::new(TraceIndexer::new(
+            self.0.clone(),
+            Arc::from(root),
+            history,
+        ))))
+    }
+}
+
+pub async fn open_memory_with_handle(
+    config: Arc<dyn ConfigSource>,
+    db: Arc<dyn Database>,
+) -> Result<(Managed<dyn MemoryAccess>, MemoryHandle)> {
     let snapshot = config.snapshot()?;
     let index_history = match snapshot.effective().get("memory") {
         None => false,
@@ -173,16 +222,19 @@ pub async fn open_memory(
     let handle = Arc::new(Memory {
         db,
         index_history,
+        trace_status: trace::Status::new(index_history),
+        trace_running: Mutex::new(()),
         ready: Mutex::new(false),
         admission: Mutex::new(()),
         slots: Arc::new(Semaphore::new(CAPACITY)),
         jobs: TaskTracker::new(),
         stopping: CancellationToken::new(),
     });
-    Ok(Managed {
-        port: Arc::new(Port(Arc::clone(&handle))),
-        shutdown: handle,
-    })
+    let managed: Managed<dyn MemoryAccess> = Managed {
+        port: Arc::new(Port(handle.clone())),
+        shutdown: handle.clone(),
+    };
+    Ok((managed, MemoryHandle(handle)))
 }
 
 impl Memory {
@@ -322,10 +374,11 @@ impl MemoryAccess for Port {
 
     async fn query(&self, options: Document, cancel: &CancellationToken) -> Result<Document> {
         let request = request::Query::parse(options)?;
-        let index_history = self.0.index_history;
+        let owner = self.0.clone();
         self.0
             .run(cancel, "query", false, move |conn, cancel| {
-                sql::query(conn, request, index_history, cancel)
+                let warnings = owner.trace_status.warnings();
+                sql::query(conn, request, owner.index_history, &warnings, cancel)
             })
             .await
     }
@@ -340,6 +393,7 @@ impl Shutdown for Memory {
             self.jobs.close();
         }
         self.jobs.wait().await;
+        let _trace_finished = self.trace_running.lock().await;
         Ok(())
     }
 }
