@@ -555,7 +555,7 @@ impl Store {
                 owner.settle_disk(&ticket, state, &request)
             })
             .await?;
-        let index_updated = self.update_archive_index(&receipt, cancel).await;
+        let index_updated = self.update_archive_index(receipt, cancel).await;
         Ok(MoveSettlement {
             session,
             index_updated,

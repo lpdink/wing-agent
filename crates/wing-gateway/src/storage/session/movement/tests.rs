@@ -133,7 +133,7 @@ async fn move_receipt_settles_both_directions_after_two_sync_failures_and_cold_o
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
-        assert_eq!(found, [receipt.clone()]);
+        assert_eq!(found, std::slice::from_ref(&receipt));
         let settled = storage.settle_move(&receipt, &cancel).await.unwrap();
         assert_eq!(settled.session.area, direction.to());
         assert!(settled.index_updated);
