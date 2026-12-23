@@ -154,6 +154,26 @@ pub(super) struct StorageHistory {
     backend: SessionBackend,
     entry: StoredSession,
     log: tokio::sync::OnceCell<TrackedHistory>,
+    physical: Mutex<Option<PhysicalHistory>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PhysicalHistory {
+    version: String,
+    lineage: Option<String>,
+    upper: Option<u64>,
+}
+
+fn physical_content_version(key: &str) -> &str {
+    // S2's Unix key ends in ctime, which also changes on mode-only write outages.
+    #[cfg(unix)]
+    if key.split(':').count() == 7
+        && key.split(':').all(|field| field.parse::<i128>().is_ok())
+        && let Some((content, _)) = key.rsplit_once(':')
+    {
+        return content;
+    }
+    key
 }
 
 impl StorageHistory {
@@ -167,33 +187,107 @@ impl StorageHistory {
             backend,
             entry,
             log: Default::default(),
+            physical: Mutex::new(None),
         }
     }
 
+    async fn physical(&self, cancel: &CancellationToken) -> Result<Option<PhysicalHistory>> {
+        if self.backend == SessionBackend::Memory {
+            return Ok(None);
+        }
+        Ok(self
+            .storage
+            .history
+            .open_reader(&self.entry.id, cancel)
+            .await?
+            .map(|reader| {
+                let version = reader.version();
+                PhysicalHistory {
+                    version: physical_content_version(&version.key).to_owned(),
+                    lineage: version.lineage.clone(),
+                    upper: version.upper,
+                }
+            }))
+    }
+
+    pub(super) async fn capture(&self, cancel: &CancellationToken) -> Result<()> {
+        let physical = self.physical(cancel).await?;
+        *self.physical.lock().unwrap() = physical;
+        Ok(())
+    }
+
+    pub(super) async fn verify_physical(&self, cancel: &CancellationToken) -> Result<()> {
+        let current = self.physical(cancel).await?;
+        let mut confirmed = self.physical.lock().unwrap();
+        let unchanged = match (&*confirmed, &current) {
+            (Some(prior), Some(current)) => {
+                prior.version == current.version && prior.upper == current.upper
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if !unchanged {
+            return Err(error(
+                ErrorKind::WriteUncertain,
+                "physical session history changed outside the owner",
+            ));
+        }
+        *confirmed = current;
+        Ok(())
+    }
+
+    async fn confirm_physical(&self, written: bool) -> Result<()> {
+        let current = self
+            .physical(&CancellationToken::new())
+            .await
+            .map_err(unsettled)?;
+        let mut prior = self.physical.lock().unwrap();
+        let matches = match (&*prior, &current) {
+            (Some(prior), Some(current)) if written => {
+                prior.lineage.is_some() && prior.lineage == current.lineage
+            }
+            (Some(prior), Some(current)) => prior.upper == current.upper,
+            (Some(_), None) => false,
+            (None, Some(current)) if !written => current.upper == Some(0),
+            _ => true,
+        };
+        if !matches {
+            return Err(error(
+                ErrorKind::WriteUncertain,
+                "physical session history changed while settling an append",
+            ));
+        }
+        *prior = current;
+        Ok(())
+    }
+
     pub(super) async fn recover(&self, cancel: &CancellationToken) -> Result<bool> {
-        let Some(pending) = self
+        let pending = self
             .storage
             .pending_append(self.backend, &self.entry, cancel)
-            .await?
-        else {
-            return Ok(false);
+            .await?;
+        let fenced = if let Some(pending) = pending {
+            match self
+                .storage
+                .recover_append(
+                    self.backend,
+                    &self.entry,
+                    &pending,
+                    AppendRecovery::RollBack,
+                    cancel,
+                )
+                .await
+            {
+                Ok(AppendOutcome::RolledBack) => false,
+                Ok(_) => true,
+                Err(err) if err.kind == ErrorKind::WriteUncertain => true,
+                Err(err) => return Err(err),
+            }
+        } else {
+            false
         };
-        match self
-            .storage
-            .recover_append(
-                self.backend,
-                &self.entry,
-                &pending,
-                AppendRecovery::RollBack,
-                cancel,
-            )
-            .await
-        {
-            Ok(AppendOutcome::RolledBack) => Ok(false),
-            Ok(_) => Ok(true),
-            Err(err) if err.kind == ErrorKind::WriteUncertain => Ok(true),
-            Err(err) => Err(err),
-        }
+        self.capture(cancel).await?;
+        Ok(fenced)
     }
 
     async fn append(
@@ -208,7 +302,39 @@ impl StorageHistory {
                     .tracked_history(self.backend, &self.entry, cancel)
             })
             .await;
-        let attempt = match result.and_then(|log| log.prepare(records)) {
+        let log = match result {
+            Ok(log) => log,
+            Err(err) => return (Err(err), false),
+        };
+        let settle = CancellationToken::new();
+        // S2 caps ticket UUIDs at 4096. Its ordinary append still records an atomic physical proof.
+        if records.len() > 4096 {
+            match self
+                .storage
+                .pending_append(self.backend, &self.entry, &settle)
+                .await
+            {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    return (
+                        Err(error(
+                            ErrorKind::WriteUncertain,
+                            "earlier history write requires recovery",
+                        )),
+                        true,
+                    );
+                }
+                Err(err) => return (Err(err), false),
+            }
+            if let Err(err) = log.history.append(records, cancel).await {
+                if err.kind == ErrorKind::WriteUncertain {
+                    return self.settle_pending(err, None, &settle).await;
+                }
+                return (Err(err), false);
+            }
+            return (Ok(()), false);
+        }
+        let attempt = match log.prepare(records) {
             Ok(attempt) => attempt,
             Err(err) => return (Err(err), false),
         };
@@ -216,7 +342,6 @@ impl StorageHistory {
         let Err(failure) = attempt.commit(cancel).await else {
             return (Ok(()), false);
         };
-        let settle = CancellationToken::new();
         let outcome = self
             .storage
             .verify_append(self.backend, &self.entry, &ticket, &settle)
@@ -226,16 +351,36 @@ impl StorageHistory {
             Ok(AppendOutcome::RolledBack) if failure.kind != ErrorKind::WriteUncertain => {
                 return (Err(failure), false);
             }
-            Ok(AppendOutcome::RolledBack) => return (Err(rolled_back(failure)), false),
+            Ok(AppendOutcome::RolledBack) => {
+                // The ticket can be rolled back while an earlier intent still blocks the file.
+                if matches!(
+                    self.storage
+                        .pending_append(self.backend, &self.entry, &settle)
+                        .await,
+                    Ok(None)
+                ) {
+                    return (Err(rolled_back(failure)), false);
+                }
+            }
             _ => {}
         }
-        // Only storage can prove that the physical tail belongs to this attempt.
-        let pending = self
+        self.settle_pending(failure, Some(ticket.candidate()), &settle)
+            .await
+    }
+
+    async fn settle_pending(
+        &self,
+        failure: crate::boundary::GatewayError,
+        ticket: Option<&crate::storage::PendingAppend>,
+        settle: &CancellationToken,
+    ) -> (Result<()>, bool) {
+        // Storage confirms the original inode and candidate bytes before rolling back a tail.
+        if let Ok(Some(pending)) = self
             .storage
-            .pending_append(self.backend, &self.entry, &settle)
-            .await;
-        if let Ok(Some(pending)) = pending {
-            if &pending == ticket.candidate()
+            .pending_append(self.backend, &self.entry, settle)
+            .await
+        {
+            if ticket.map_or_else(|| pending.uuids().is_empty(), |ticket| &pending == ticket)
                 && matches!(
                     self.storage
                         .recover_append(
@@ -243,7 +388,7 @@ impl StorageHistory {
                             &self.entry,
                             &pending,
                             AppendRecovery::RollBack,
-                            &settle
+                            settle
                         )
                         .await,
                     Ok(AppendOutcome::RolledBack)
@@ -445,8 +590,34 @@ impl ObservedLog {
                 format!("history batch preparation failed: {err}"),
             )
         })?;
+        if mirror
+            .iter()
+            .any(|row| str_field(row, "sender") == Some("compaction"))
+            && state.lock().unwrap().compact_invalidated
+        {
+            return Err(error(
+                ErrorKind::Conflict,
+                "session chain changed during compaction; retry",
+            ));
+        }
         let (outcome, storage_fenced) = if let Some(tracked) = &self.tracked {
-            tracked.append(storage, cancel).await
+            match tracked.verify_physical(cancel).await {
+                Ok(()) => {
+                    let (outcome, storage_fenced) = tracked.append(storage, cancel).await;
+                    if outcome
+                        .as_ref()
+                        .is_err_and(|err| err.kind == ErrorKind::WriteUncertain)
+                    {
+                        (outcome, storage_fenced)
+                    } else {
+                        match tracked.confirm_physical(outcome.is_ok()).await {
+                            Ok(()) => (outcome, false),
+                            Err(err) => (Err(err), false),
+                        }
+                    }
+                }
+                Err(err) => (Err(err), false),
+            }
         } else {
             (self.storage.append(storage, cancel).await, false)
         };
@@ -742,3 +913,6 @@ pub(super) fn facts(chain: &[Arc<Document>], asks: &[String]) -> Vec<Document> {
     result.reverse();
     result
 }
+
+#[cfg(test)]
+mod tests;

@@ -66,13 +66,21 @@ struct Core {
     requests: Arc<Semaphore>,
     controls: Arc<Semaphore>,
     projection: Arc<Semaphore>,
+    fork_slots: Arc<Semaphore>,
 }
 
 struct Gate {
     serial: Arc<tokio::sync::Mutex<()>>,
     requests: Semaphore,
     volatile_fence: Mutex<Option<StorageGeneration>>,
-    move_uncertain: std::sync::atomic::AtomicBool,
+    fork_pending: Mutex<Option<PendingFork>>,
+    move_uncertain: Mutex<Option<PendingMove>>,
+}
+
+#[derive(Clone, Copy)]
+struct PendingMove {
+    archive: bool,
+    destination: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -101,10 +109,7 @@ impl Resolved {
 
 impl Gate {
     fn check_move(&self) -> Result<()> {
-        if self
-            .move_uncertain
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if self.move_uncertain.lock().unwrap().is_some() {
             return Err(error(
                 ErrorKind::WriteUncertain,
                 "session archive move requires recovery",
@@ -146,7 +151,13 @@ struct Resolved {
 struct ForkOpening {
     template: String,
     settings: AgentSettings,
-    stage: Option<crate::storage::ForkStage>,
+    stage: Option<(crate::storage::ForkStage, tokio::sync::OwnedSemaphorePermit)>,
+}
+
+struct PendingFork {
+    ticket: crate::storage::ForkPublishTicket,
+    meta: Document,
+    _slot: tokio::sync::OwnedSemaphorePermit,
 }
 
 pub fn new(deps: SessionDependencies) -> Result<Arc<Sessions>> {
@@ -181,6 +192,7 @@ fn build(
             requests: Arc::new(Semaphore::new(256)),
             controls: Arc::new(Semaphore::new(64)),
             projection: Arc::new(Semaphore::new(2)),
+            fork_slots: Arc::new(Semaphore::new(16)),
         }),
     })
 }
@@ -316,6 +328,7 @@ impl Core {
             gates.retain(|_, gate| {
                 Arc::strong_count(gate) > 1
                     || gate.volatile_fence.lock().unwrap().is_some()
+                    || gate.fork_pending.lock().unwrap().is_some()
                     || gate.check_move().is_err()
             });
         }
@@ -323,10 +336,60 @@ impl Core {
             serial: Arc::default(),
             requests: Semaphore::new(16),
             volatile_fence: Mutex::default(),
+            fork_pending: Mutex::default(),
             move_uncertain: Default::default(),
         });
         gates.insert(id.into(), gate.clone());
         gate
+    }
+
+    async fn fork_visible(
+        &self,
+        entry: &StoredSession,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
+        let gate = self.gates.lock().unwrap().get(&entry.id).cloned();
+        let Some(gate) = gate else { return Ok(true) };
+        if gate.fork_pending.lock().unwrap().is_none() {
+            return Ok(true);
+        }
+        let Ok(_guard) = gate.serial.try_lock() else {
+            return Ok(false);
+        };
+        let ticket = gate
+            .fork_pending
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|pending| pending.ticket.clone());
+        let Some(ticket) = ticket else {
+            return Ok(true);
+        };
+        match ticket.settle(cancel).await {
+            Ok(stored) => {
+                let pending = gate
+                    .fork_pending
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("fork receipt under its gate");
+                if let Some(stored) = stored
+                    && stored.generation == entry.generation
+                    && stored.id == entry.id
+                    && stored.area == entry.area
+                {
+                    self.record_creation(&entry.id, &pending.meta).await;
+                    live::changed(&self.list, &entry.id);
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            Err(err) if cancel.is_cancelled() => Err(err),
+            Err(err) => {
+                tracing::warn!(id = %entry.id, %err, "fork remains hidden pending publication confirmation");
+                Ok(false)
+            }
+        }
     }
 
     async fn resolve(&self, id: &str, cancel: &CancellationToken) -> Result<Option<Resolved>> {
@@ -336,6 +399,9 @@ impl Core {
         let mut archived = None;
         for (backend, store) in self.stores() {
             if let Some(entry) = store.resolve(id, cancel).await? {
+                if !self.fork_visible(&entry, cancel).await? {
+                    return Ok(None);
+                }
                 let found = Resolved {
                     backend,
                     store: store.clone(),
@@ -459,7 +525,7 @@ impl Core {
         } else {
             false
         };
-        let (raw_log, files) = if let Some(stage) = &stage {
+        let (raw_log, files) = if let Some((stage, _)) = &stage {
             (stage.history.clone(), stage.files.clone())
         } else {
             (
@@ -476,6 +542,11 @@ impl Core {
         let records =
             history::records_through(&*raw_log, cut.clone(), cancel.child_token()).await?;
         let (history, tip) = History::load(records).await?;
+        if let Some(tracked) = &tracked
+            && stage.is_none()
+        {
+            tracked.verify_physical(cancel).await?;
+        }
         let mut state = State::new(meta.clone(), settings.clone(), history, tip);
         state.history_marker = cut.is_some() || storage_fenced;
         state.history_cut = cut;
@@ -546,7 +617,7 @@ impl Core {
                 return Err(error(ErrorKind::Cancelled, "session creation cancelled"));
             }
             let saved = match stage {
-                Some(stage) => Self::publish_fork(stage, &live.stored.entry, &meta, cancel).await,
+                Some((stage, slot)) => Self::publish_fork(stage, slot, &live, &meta, cancel).await,
                 None => live.save(meta.clone()).await,
             };
             if let Err(err) = saved {
@@ -583,10 +654,12 @@ impl Core {
 
     async fn publish_fork(
         stage: crate::storage::ForkStage,
-        expected: &StoredSession,
+        slot: tokio::sync::OwnedSemaphorePermit,
+        live: &Live,
         meta: &Document,
         cancel: &CancellationToken,
     ) -> Result<()> {
+        let expected = &live.stored.entry;
         if let Err(error) = stage.save_metadata(meta.clone(), cancel).await {
             if let Err(cleanup) = stage.discard().await {
                 tracing::warn!(session_id = %expected.id, %cleanup, "fork staging cleanup failed");
@@ -594,11 +667,19 @@ impl Core {
             return Err(error);
         }
         let ticket = stage.publish_ticket();
+        *live.gate.fork_pending.lock().unwrap() = Some(PendingFork {
+            ticket: ticket.clone(),
+            meta: meta.clone(),
+            _slot: slot,
+        });
         let published = match stage.publish(cancel).await {
             Ok(stored) => stored,
             Err(error) => match ticket.settle(&CancellationToken::new()).await {
                 Ok(Some(stored)) => stored,
-                Ok(None) => return Err(error),
+                Ok(None) => {
+                    live.gate.fork_pending.lock().unwrap().take();
+                    return Err(error);
+                }
                 Err(settle) => {
                     tracing::error!(session_id = %expected.id, %error, %settle, "could not settle fork publication");
                     return Err(settle);
@@ -614,6 +695,10 @@ impl Core {
                 "fork published under an unexpected storage generation",
             ));
         }
+        if let Some(tracked) = &live.log.tracked {
+            tracked.capture(&CancellationToken::new()).await?;
+        }
+        live.gate.fork_pending.lock().unwrap().take();
         Ok(())
     }
 
@@ -747,7 +832,7 @@ impl Core {
             }
         }
         let previous = live.state.lock().unwrap().settings.clone();
-        if settings.tool_refs != previous.tool_refs {
+        if self.native.is_none() && settings.tool_refs != previous.tool_refs {
             let replacement = self
                 .open_replacement(live, settings.clone(), live.log.clone(), cancel)
                 .await?;
@@ -762,17 +847,15 @@ impl Core {
             let agent = agent
                 .as_mut()
                 .ok_or_else(|| error(ErrorKind::Conflict, "session agent closed"))?;
-            native::with_owner(live, agent.configure(settings.clone(), cancel)).await?;
-            if let Err(err) = live.write_metadata(&meta).await {
-                if let Err(rollback) =
-                    native::with_owner(live, agent.configure(previous, &CancellationToken::new()))
-                        .await
-                {
-                    live.state.lock().unwrap().fenced = true;
-                    tracing::error!(session_id=live.id(), %rollback, "session configuration rollback failed");
-                }
-                return Err(err);
-            }
+            operations::configure_installed(
+                live,
+                agent.as_mut(),
+                &settings,
+                previous,
+                &meta,
+                cancel,
+            )
+            .await?;
             live.control.lock().unwrap().port = agent.control();
         }
         {

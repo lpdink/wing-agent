@@ -35,6 +35,7 @@ use super::{SessionBridges, build};
 pub(super) struct Native {
     pub(super) agents: Arc<Factory>,
     pub(super) storage: Arc<Storage>,
+    pub(super) tools: Arc<dyn crate::boundary::tools::ToolExecutor>,
 }
 
 pub fn new_integrated(
@@ -50,6 +51,7 @@ pub fn new_integrated(
         ops: ops.clone(),
     });
     let cache = agent.cache.clone();
+    let tools = agent.tools.clone();
     let agents = agent::new_integrated(agent, config.clone(), owner.clone(), Arc::default())?;
     let deps = SessionDependencies {
         file_store: storage.file.clone(),
@@ -67,7 +69,11 @@ pub fn new_integrated(
             ops: Some(ops),
             feedback: None,
         },
-        Some(Native { agents, storage }),
+        Some(Native {
+            agents,
+            storage,
+            tools,
+        }),
     );
     let _ = owner.core.set(Arc::downgrade(&sessions.core));
     Ok(sessions)
@@ -318,16 +324,10 @@ impl HistoryOwner for Owner {
                     "session refresh does not match the active turn",
                 ));
             }
-            if state
-                .draft_reset
-                .as_ref()
-                .is_some_and(|(request, previous)| {
-                    request == &cut.context.request_id && reset <= *previous
-                })
-            {
+            if reset <= state.draft_reset {
                 return Ok(());
             }
-            state.draft_reset = Some((cut.context.request_id.clone(), reset));
+            state.draft_reset = reset;
         }
         state.clear_stream();
         state.stats = stats(&cut.stats);

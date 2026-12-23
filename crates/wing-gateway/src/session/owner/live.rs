@@ -70,12 +70,14 @@ pub(super) struct State {
     pub(super) tools: IndexMap<String, Document>,
     pub(super) timings: Document,
     pub(super) stats: Document,
-    pub(super) draft_reset: Option<(String, u64)>,
+    pub(super) draft_reset: u64,
     pub(super) usage: Document,
     pub(super) dirty: bool,
     pub(super) usage_revision: u64,
     pub(super) active: Option<Active>,
     pub(super) compact: Option<ControlOperation>,
+    pub(super) compact_invalidated: bool,
+    pub(super) compact_tool_update: bool,
     pub(super) asides: IndexMap<String, ControlOperation>,
     pub(super) fenced: bool,
     pub(super) metadata_fenced: bool,
@@ -145,12 +147,14 @@ impl State {
             tools: IndexMap::new(),
             timings: Document::new(),
             stats: Document::new(),
-            draft_reset: None,
+            draft_reset: 0,
             usage,
             dirty: false,
             usage_revision: 0,
             active: None,
             compact: None,
+            compact_invalidated: false,
+            compact_tool_update: false,
             asides: IndexMap::new(),
             fenced: false,
             metadata_fenced: false,
@@ -269,6 +273,7 @@ impl State {
     }
 
     fn take_batch(&mut self) -> Vec<InboundMessage> {
+        self.draft_reset = 0;
         let messages: Vec<_> = self.queue.drain(..).collect();
         self.preparing = messages
             .iter()
@@ -932,6 +937,7 @@ impl Live {
                     || state.idle_interrupts != 0
                     || state.queue.is_empty()
                     || state.compact.is_some()
+                    || state.compact_tool_update
                 {
                     None
                 } else {

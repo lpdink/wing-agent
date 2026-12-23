@@ -27,7 +27,7 @@ use crate::session::api::{
 };
 
 use super::{
-    Core, ForkOpening, Gate, Live, Resolved, Sessions, error,
+    Core, ForkOpening, Gate, Live, PendingMove, Resolved, Sessions, error,
     history::{self, ObservedLog},
     invalid,
     live::{ControlOperation, changed, event},
@@ -310,8 +310,30 @@ impl SessionHttp for Sessions {
     ) -> Result<()> {
         self.job(cancel, move |core, cancel| async move {
             let live = core.require_live(&context.session_id, &cancel).await?;
-            let _gate = live.gate.lock(&cancel).await?;
-            core.update(&live, context, update, &cancel).await
+            let gate = live.gate.lock(&cancel).await?;
+            if let Some(native) = &core.native
+                && let Some(refs) = &update.tools
+            {
+                let compact = {
+                    let state = live.state.lock().unwrap();
+                    state.compact.as_ref().filter(|_| &state.settings.tool_refs != refs).cloned()
+                };
+                if let Some(compact) = compact {
+                    crate::config::resolve_tools(native.tools.as_ref(), refs)?;
+                    let _reservation = CompactToolUpdate::reserve(&live)?;
+                    drop(gate);
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Err(error(ErrorKind::Cancelled, "configuration update cancelled")),
+                        result = tokio::time::timeout(super::CONTROL_TIMEOUT, compact.finished.cancelled()) => {
+                            result.map_err(|_| error(ErrorKind::TimedOut, "compaction did not settle for tool update"))?;
+                        }
+                    }
+                    let _gate = live.gate.lock(&cancel).await?;
+                    return core.update(&live, context, update, true, &cancel).await;
+                }
+            }
+            core.update(&live, context, update, false, &cancel).await
         })
         .await
     }
@@ -446,6 +468,32 @@ impl SessionHttp for Sessions {
     }
 }
 
+struct CompactToolUpdate<'a>(&'a Live);
+
+impl<'a> CompactToolUpdate<'a> {
+    fn reserve(live: &'a Live) -> Result<Self> {
+        let mut state = live.state.lock().unwrap();
+        if state.compact_tool_update {
+            return Err(error(
+                ErrorKind::Conflict,
+                "session already has a tool update waiting for compaction",
+            ));
+        }
+        state.compact_tool_update = true;
+        state.compact_invalidated = true;
+        Ok(Self(live))
+    }
+}
+
+impl Drop for CompactToolUpdate<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap();
+        state.compact_tool_update = false;
+        state.compact_invalidated = false;
+        self.0.ready.notify_one();
+    }
+}
+
 struct LiveRow {
     live: Arc<Live>,
     meta: Arc<Document>,
@@ -514,7 +562,9 @@ impl Core {
                     .await?;
                 while let Some(summary) = summaries.next().await {
                     let summary = summary?;
-                    if !seen.insert(summary.session.id.clone()) {
+                    if !self.fork_visible(&summary.session, cancel).await?
+                        || !seen.insert(summary.session.id.clone())
+                    {
                         continue;
                     }
                     let (_, settings) = metadata::template_settings(
@@ -571,6 +621,7 @@ impl Core {
         live: &Live,
         context: RequestContext,
         update: SessionUpdate,
+        compact_update: bool,
         cancel: &CancellationToken,
     ) -> Result<()> {
         let (meta, previous) = {
@@ -583,14 +634,21 @@ impl Core {
             prepare_update(&*config, meta, previous.clone(), &update).await?;
         check_cancel(cancel)?;
         if settings_changed {
-            let mut owner = live
-                .agent
-                .try_lock()
-                .map_err(|_| error(ErrorKind::Conflict, "session agent is in use"))?;
+            let mut owner = if compact_update {
+                live.agent.lock().await
+            } else {
+                live.agent
+                    .try_lock()
+                    .map_err(|_| error(ErrorKind::Conflict, "session agent is in use"))?
+            };
             {
                 let state = live.state.lock().unwrap();
                 state.require_open()?;
-                if state.active.is_some() || state.compact.is_some() || state.idle_interrupts != 0 {
+                if state.active.is_some()
+                    || state.compact.is_some()
+                    || state.idle_interrupts != 0
+                    || (state.compact_tool_update && !compact_update)
+                {
                     return Err(error(ErrorKind::Conflict, "session agent is in use"));
                 }
             }
@@ -605,19 +663,8 @@ impl Core {
                 install_agent(live, &mut owner, replacement)
             } else {
                 let agent = owner.as_mut().ok_or_else(missing)?;
-                super::native::with_owner(live, agent.configure(settings.clone(), cancel)).await?;
-                if let Err(err) = commit_settings(live, &meta, cancel).await {
-                    if let Err(rollback) = super::native::with_owner(
-                        live,
-                        agent.configure(previous, &CancellationToken::new()),
-                    )
-                    .await
-                    {
-                        live.state.lock().unwrap().fenced = true;
-                        tracing::error!(session_id=live.id(), %rollback, "session configuration rollback failed");
-                    }
-                    return Err(err);
-                }
+                configure_installed(live, agent.as_mut(), &settings, previous, &meta, cancel)
+                    .await?;
                 live.control.lock().unwrap().port = agent.control();
                 None
             };
@@ -737,7 +784,7 @@ impl Core {
                     "session metadata requires recovery",
                 ));
             }
-            if state.compact.is_some() {
+            if state.compact.is_some() || state.compact_tool_update {
                 return Err(error(
                     ErrorKind::Conflict,
                     "session cannot be released: compacting",
@@ -795,13 +842,38 @@ impl Core {
         let found = self.resolve(id, cancel).await?.ok_or_else(missing)?;
         let id = &found.entry.id;
         let gate = self.gate(id);
-        gate.check_move()?;
         let already = found.entry.area == StorageArea::Archived;
         let outcome = |archived, changed, detail| {
             Ok(object(
                 json!({"session_id":id,"archived":archived,"changed":changed,"detail":detail}),
             ))
         };
+        let pending = *gate.move_uncertain.lock().unwrap();
+        if let Some(pending) = pending {
+            let native = self.native.as_ref().ok_or_else(|| {
+                error(
+                    ErrorKind::WriteUncertain,
+                    "session archive move requires recovery",
+                )
+            })?;
+            let presence = native.storage.presence(found.backend(), id, cancel).await?;
+            let generation = move_destination(&presence, pending.archive);
+            if pending.archive != desired
+                || generation.is_none()
+                || generation != pending.destination
+            {
+                return Err(error(
+                    ErrorKind::WriteUncertain,
+                    "session archive move requires recovery",
+                ));
+            }
+            let commit = CancellationToken::new();
+            self.move_archive(&found, &gate, desired, &commit).await?;
+            return Err(error(
+                ErrorKind::WriteUncertain,
+                "session archive move requires a confirmed storage receipt",
+            ));
+        }
         if auto_cutoff.is_some() && self.live(id).is_some() {
             return outcome(false, false, "session is loaded");
         }
@@ -892,33 +964,45 @@ impl Core {
             if let Some(live) = self.live(id) {
                 self.evict(live).await?;
             }
-            self.move_archive(&found, &gate, true, &commit).await?;
+        } else {
+            check_cancel(cancel)?;
+        }
+        self.move_archive(&found, &gate, desired, &commit).await?;
+        self.finish_archive(id, &gate, desired, &commit).await;
+        outcome(desired, true, if desired { "archived" } else { "restored" })
+    }
+
+    async fn finish_archive(
+        &self,
+        id: &str,
+        gate: &Gate,
+        archived: bool,
+        commit: &CancellationToken,
+    ) {
+        if archived {
             self.notify_archive(id);
-            if let Err(err) = self.deps.wake.cancel_for_session(id, &commit).await {
+            if let Err(err) = self.deps.wake.cancel_for_session(id, commit).await {
                 tracing::error!(session_id=id,%err,"archive committed but wake cleanup failed");
             }
-            if let Err(err) = self.deps.cache.clear(id, &commit).await {
+            if let Err(err) = self.deps.cache.clear(id, commit).await {
                 tracing::warn!(session_id=id,%err,"archive cache cleanup failed");
             }
         } else {
-            check_cancel(cancel)?;
-            self.move_archive(&found, &gate, false, &commit).await?;
             let refresh = async {
-                let found = self.resolved_live(id, &commit).await?;
+                let found = self.resolved_live(id, commit).await?;
                 let mut meta = found
                     .store
-                    .metadata(&found.entry, &commit)
+                    .metadata(&found.entry, commit)
                     .await?
                     .unwrap_or_default();
                 meta.insert("last_interaction".into(), now().into());
-                found.save_cold(&gate, meta, &commit).await
+                found.save_cold(gate, meta, commit).await
             };
             if let Err(err) = refresh.await {
                 tracing::warn!(session_id=id,%err,"restored session activity save failed");
             }
             self.notify_archive(id);
         }
-        outcome(desired, true, if desired { "archived" } else { "restored" })
     }
 
     async fn move_archive(
@@ -939,25 +1023,30 @@ impl Core {
         let Err(failure) = call().await else {
             return Ok(());
         };
-        if failure.kind == ErrorKind::WriteUncertain
-            && let Some(native) = &self.native
-        {
-            match native.storage.presence(found.backend(), id, commit).await {
-                Ok(presence)
-                    if presence.archived.is_some() == archive
-                        && presence.live.is_some() != archive =>
-                {
-                    if call().await.is_ok() {
-                        return Ok(());
+        if failure.kind == ErrorKind::WriteUncertain {
+            let mut destination = None;
+            if let Some(native) = &self.native {
+                match native.storage.presence(found.backend(), id, commit).await {
+                    Ok(presence) => {
+                        destination = move_destination(&presence, archive);
+                        if destination.is_some() {
+                            let _ = call().await;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(session_id = %id, %err, "could not check archive move after uncertain result")
                     }
                 }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!(session_id = %id, %err, "could not check archive move after uncertain result")
-                }
+            }
+            let mut pending = gate.move_uncertain.lock().unwrap();
+            if pending.is_none() {
+                *pending = Some(PendingMove {
+                    archive,
+                    destination,
+                });
             }
         }
-        Err(archive_move_error(gate, failure))
+        Err(archive_move_error(failure))
     }
 
     fn notify_archive(&self, id: &str) {
@@ -1029,14 +1118,37 @@ impl Core {
             ));
         }
         if let Some(native) = &self.native {
+            let slot =
+                self.fork_slots.clone().try_acquire_owned().map_err(|_| {
+                    error(ErrorKind::Overloaded, "too many forks awaiting publication")
+                })?;
             let stage = native
                 .storage
                 .begin_fork(live.stored.backend(), &child, cancel)
                 .await?;
             let staged = async {
                 for id in media {
-                    if let Some(bytes) = live.files.read(&id, cancel).await? {
-                        stage.files.write_media(&id, bytes, cancel).await?;
+                    check_cancel(cancel)?;
+                    let copied = async {
+                        let bytes =
+                            live.files.read(&id, cancel).await?.ok_or_else(|| {
+                                error(ErrorKind::NotFound, "fork media is missing")
+                            })?;
+                        stage.files.write_media(&id, bytes, cancel).await
+                    }
+                    .await;
+                    if let Err(err) = copied {
+                        check_cancel(cancel)?;
+                        if matches!(
+                            err.kind,
+                            ErrorKind::Cancelled
+                                | ErrorKind::Conflict
+                                | ErrorKind::SessionArchived
+                                | ErrorKind::WriteUncertain
+                        ) {
+                            return Err(err);
+                        }
+                        tracing::warn!(media_id = id, %err, "fork could not copy media object");
                     }
                 }
                 live.state.lock().unwrap().require_open()?;
@@ -1068,7 +1180,7 @@ impl Core {
                     Some(ForkOpening {
                         template,
                         settings,
-                        stage: Some(stage),
+                        stage: Some((stage, slot)),
                     }),
                     cancel,
                 )
@@ -1259,6 +1371,7 @@ impl Core {
             let mut state = live.state.lock().unwrap();
             state.require_open()?;
             if state.compact.is_some()
+                || state.compact_tool_update
                 || state.active.is_some()
                 || !state.preparing.is_empty()
                 || !state.queue.is_empty()
@@ -1267,6 +1380,7 @@ impl Core {
                 return Err(error(ErrorKind::Conflict, "session is busy"));
             }
             state.compact = Some(operation.clone());
+            state.compact_invalidated = false;
         }
         drop(gate);
         context.session_id = live.id().into();
@@ -1342,7 +1456,11 @@ impl Core {
                 );
             }
         }
-        live.state.lock().unwrap().compact = None;
+        {
+            let mut state = live.state.lock().unwrap();
+            state.compact = None;
+            state.compact_invalidated = false;
+        }
         operation.finished.cancel();
         live.ready.notify_one();
         response
@@ -1489,11 +1607,14 @@ fn check_cancel(cancel: &CancellationToken) -> Result<()> {
     }
 }
 
-fn archive_move_error(gate: &Gate, mut err: GatewayError) -> GatewayError {
-    if err.kind == ErrorKind::WriteUncertain {
-        gate.move_uncertain
-            .store(true, std::sync::atomic::Ordering::Release);
+fn move_destination(presence: &crate::storage::SessionPresence, archive: bool) -> Option<u64> {
+    match (&presence.live, &presence.archived, archive) {
+        (None, Some(entry), true) | (Some(entry), None, false) => Some(entry.generation),
+        _ => None,
     }
+}
+
+fn archive_move_error(mut err: GatewayError) -> GatewayError {
     if err.kind == ErrorKind::Unavailable
         && err
             .source
@@ -1612,6 +1733,58 @@ async fn prepare_update(
         return Err(invalid("at least one update field is required"));
     }
     Ok((meta, settings, fields, settings_changed))
+}
+
+pub(super) async fn configure_installed(
+    live: &Live,
+    agent: &mut dyn Agent,
+    settings: &AgentSettings,
+    previous: AgentSettings,
+    meta: &Document,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let tip = live.state.lock().unwrap().tip.clone();
+    let applied = super::native::with_owner(live, agent.configure(settings.clone(), cancel)).await;
+    let reminder_confirmed = live.state.lock().unwrap().tip != tip;
+    if let Err(error) = applied
+        && !error
+            .source
+            .as_ref()
+            .is_some_and(|source| source.is::<crate::agent::ConfigurationCommitted>())
+    {
+        return Err(error);
+    }
+    let mut committed = if reminder_confirmed {
+        live.write_metadata(meta).await
+    } else {
+        commit_settings(live, meta, cancel).await
+    };
+    if reminder_confirmed
+        && committed
+            .as_ref()
+            .is_err_and(|err| err.kind != ErrorKind::WriteUncertain)
+    {
+        committed = live.write_metadata(meta).await;
+    }
+    if let Err(error) = committed {
+        if reminder_confirmed {
+            {
+                let mut state = live.state.lock().unwrap();
+                state.fenced = true;
+                state.metadata_fenced = true;
+            }
+            live.log.fence_metadata().await;
+            tracing::error!(session_id = live.id(), %error, "tool reminder committed but its settings need recovery");
+        } else if let Err(rollback) =
+            super::native::with_owner(live, agent.configure(previous, &CancellationToken::new()))
+                .await
+        {
+            live.state.lock().unwrap().fenced = true;
+            tracing::error!(session_id = live.id(), %rollback, "session configuration rollback failed");
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 async fn commit_settings(live: &Live, meta: &Document, cancel: &CancellationToken) -> Result<()> {
