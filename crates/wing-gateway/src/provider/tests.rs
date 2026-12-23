@@ -37,6 +37,7 @@ use super::{wire::Payload, *};
 mod base;
 mod database;
 mod projection;
+mod repair;
 
 const SECRET: &str = "unit-synthetic-credential";
 const WAIT: Duration = Duration::from_secs(5);
@@ -163,6 +164,7 @@ fn managed(snapshot: Arc<Snap>) -> Managed<dyn ModelProvider> {
 struct Reply {
     status: u16,
     content_type: &'static str,
+    location: Option<String>,
     chunks: Vec<Bytes>,
     after_first: Option<Arc<Notify>>,
     before_headers: Option<Arc<Notify>>,
@@ -173,6 +175,7 @@ impl Reply {
         Self {
             status: 200,
             content_type: "text/event-stream",
+            location: None,
             chunks: chunks.into_iter().map(Bytes::from).collect(),
             after_first: None,
             before_headers: None,
@@ -182,6 +185,7 @@ impl Reply {
         Self {
             status,
             content_type: "application/json",
+            location: None,
             chunks: vec![Bytes::from(data.to_string())],
             after_first: None,
             before_headers: None,
@@ -239,7 +243,11 @@ impl Server {
                     yield Ok::<_, std::io::Error>(chunk);
                 }
             });
-            Response::builder()
+            let mut response = Response::builder();
+            if let Some(location) = reply.location {
+                response = response.header("location", location);
+            }
+            response
                 .status(StatusCode::from_u16(reply.status).unwrap())
                 .header("content-type", reply.content_type)
                 .header("x-request-id", "openai-req")

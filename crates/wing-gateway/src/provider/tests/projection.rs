@@ -67,7 +67,7 @@ async fn payload(req: ModelRequest, snap: &Snap) -> Payload {
         &CancellationToken::new(),
     )
     .await;
-    wire::build(req, &snap.config, slots).unwrap()
+    wire::build(req, &snap.config, slots, MAX_REQUEST_BYTES).unwrap()
 }
 
 #[tokio::test]

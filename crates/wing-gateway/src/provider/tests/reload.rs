@@ -978,3 +978,103 @@ async fn observed_header_and_http_failures_preserve_retry_budget_and_terminal_de
         }
     }
 }
+
+#[tokio::test]
+async fn public_call_paths_preserve_sid_rid_and_settle_once() {
+    #[derive(Default)]
+    struct CompletedIdentities(Mutex<Vec<(String, Option<String>)>>);
+
+    impl ProviderObserver for CompletedIdentities {
+        fn observe(&self, call: &CallIdentity, observation: CallObservation<'_>) {
+            assert_eq!(call.session_id.as_deref(), Some("affinity-sid"));
+            assert!(matches!(observation, CallObservation::Completed { .. }));
+            self.0
+                .lock()
+                .unwrap()
+                .push((call.model.clone(), call.request_id.clone()));
+        }
+    }
+
+    let mut server = Server::start([
+        final_text("ordinary"),
+        final_text("correlated"),
+        final_text("observed"),
+        final_text("leased"),
+    ])
+    .await;
+    let identities = Arc::new(CompletedIdentities::default());
+    let provider = new_with_admin(
+        config(&server.url("/v1"), Protocol::OpenAi, json!({})),
+        1,
+        Some(identities.clone()),
+    );
+    let port = provider.managed().port;
+    let cancel = CancellationToken::new();
+    let mut ordinary = port
+        .generate(request("ordinary", vec![]), cancel.clone())
+        .await
+        .unwrap();
+    assert!(
+        matches!(&completed(&mut ordinary).await.0[0], ContentBlock::Text(text) if text == "ordinary")
+    );
+    assert!(
+        timeout(WAIT, ordinary.frames.next())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(server.seen().await.body["model"], "ordinary");
+
+    let mut correlated = port
+        .generate_for_request(
+            request("correlated", vec![]),
+            Some("request-rid"),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(&completed(&mut correlated).await.0[0], ContentBlock::Text(text) if text == "correlated")
+    );
+    assert!(
+        timeout(WAIT, correlated.frames.next())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(server.seen().await.body["model"], "correlated");
+
+    let mut observed = port
+        .generate_observed(
+            request("observed", vec![]),
+            Some("observed-rid".into()),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    text_result(&mut observed, "observed").await;
+    assert_eq!(server.seen().await.body["model"], "observed");
+
+    let mut leased_request = request("leased", vec![]);
+    leased_request.model.model_id = None;
+    let lease = provider
+        .lease_model(&leased_request.model, &cancel)
+        .await
+        .unwrap();
+    let mut leased = lease
+        .generate_observed(leased_request, Some("lease-rid".into()), cancel)
+        .await
+        .unwrap();
+    text_result(&mut leased, "leased").await;
+    assert_eq!(server.seen().await.body["model"], "leased");
+    assert_eq!(
+        *identities.0.lock().unwrap(),
+        [
+            ("ordinary".into(), None),
+            ("correlated".into(), Some("request-rid".into())),
+            ("observed".into(), Some("observed-rid".into())),
+            ("leased".into(), Some("lease-rid".into())),
+        ]
+    );
+    provider.shutdown().await.unwrap();
+}

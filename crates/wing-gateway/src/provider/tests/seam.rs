@@ -58,7 +58,12 @@ async fn provider_real_config_storage_seam() {
     let gate = Arc::new(Notify::new());
     let mut stalled = final_text("old active");
     stalled.before_headers = Some(gate.clone());
-    let mut old = Server::start([stalled, final_text("old queued")]).await;
+    let mut old = Server::start([
+        stalled,
+        final_text("old queued"),
+        final_text("leased before reload"),
+    ])
+    .await;
     let mut removed = Server::start([final_text("resident"), final_text("still resident")]).await;
     let mut fresh = Server::start([Reply::sse([
         delta(json!({"content":"with media"})), stop("stop"), event(json!({"usage":{"prompt_tokens":20,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":10}}})),
@@ -68,8 +73,12 @@ async fn provider_real_config_storage_seam() {
     save_config(
         &config_path,
         vec![
-            provider_entry("main", old.url("/v1"), SECRET),
-            provider_entry("removed", removed.url("/v1"), SECRET),
+            provider_entry("main", old.url("/original/v1?route=old-only#local"), SECRET),
+            provider_entry(
+                "removed",
+                removed.url("/resident/v1?route=resident-only#local"),
+                SECRET,
+            ),
         ],
     )
     .await;
@@ -117,14 +126,24 @@ async fn provider_real_config_storage_seam() {
     let mut req = request(&removed_model.model_name, vec![]);
     req.model = removed_model.clone();
     completed(&mut start(&port, req, cancel.clone()).await).await;
-    removed.seen().await;
+    assert_eq!(
+        removed.seen().await.path,
+        "/resident/v1/chat/completions?route=resident-only"
+    );
+    let lease = provider.lease_model(&model, &cancel).await.unwrap();
+    assert_eq!(lease.view().generation, Some(first.generation()));
+    assert!(lease.view().base_url.ends_with("/original/v1"));
+    assert_eq!(lease.view().retry_policy.max_retries, 0);
     let make = || {
         let mut req = request(&model.model_name, vec![]);
         req.model = model.clone();
         req
     };
     let mut active = start(&port, make(), cancel.clone()).await;
-    old.seen().await;
+    assert_eq!(
+        old.seen().await.path,
+        "/original/v1/chat/completions?route=old-only"
+    );
     let mut queued = start(&port, make(), cancel.clone()).await;
     assert_eq!(provider.inflight()["main"], 2);
     assert!(old.seen.try_recv().is_err());
@@ -162,14 +181,14 @@ async fn provider_real_config_storage_seam() {
         &(first.clone() as Arc<dyn ConfigSnapshot>)
     ));
 
-    save_config(
-        &config_path,
-        vec![
-            provider_entry("main", fresh.url("/v1"), "new-synthetic-key"),
-            extra,
-        ],
-    )
-    .await;
+    let mut replacement = provider_entry(
+        "main",
+        fresh.url("/replacement/v1?route=new-only#local"),
+        "new-synthetic-key",
+    );
+    replacement["models"][0]["name"] = json!("main-renamed");
+    replacement["max_retries"] = json!(1);
+    save_config(&config_path, vec![replacement, extra]).await;
     let reload = boot.service.reload().await.unwrap();
     assert!(reload.results[0].ok);
     assert!(reload.results[1].ok);
@@ -189,6 +208,7 @@ async fn provider_real_config_storage_seam() {
     assert_eq!(ticket.commit().unwrap(), 2);
     assert_eq!(provider.inflight()["main"], 2);
     assert_eq!(provider.inflight()["extra"], 0);
+    assert!(candidate.provider("removed").is_err());
     assert_eq!(provider.retry_policy("removed").unwrap().max_retries, 0);
     assert_eq!(
         provider.retry_policy("extra").unwrap().delay_after(1),
@@ -217,10 +237,15 @@ async fn provider_real_config_storage_seam() {
     assert_eq!((usage.prompt_tokens, usage.cached_tokens), (20, 10));
     let fresh_req = fresh.seen().await;
     assert_eq!(
+        fresh_req.path,
+        "/replacement/v1/chat/completions?route=new-only"
+    );
+    assert_eq!(
         fresh_req.headers["authorization"],
         "Bearer new-synthetic-key"
     );
     assert_eq!(fresh_req.body["prompt_cache_key"], session.id);
+    assert_eq!(fresh_req.body["model"], "main-renamed");
     let image_url = fresh_req.body["messages"][0]["content"][1]["image_url"]["url"]
         .as_str()
         .unwrap();
@@ -236,7 +261,10 @@ async fn provider_real_config_storage_seam() {
     assert!(
         matches!(&completed(&mut start(&port, req, cancel.clone()).await).await.0[0], ContentBlock::Text(text) if text == "still resident")
     );
-    removed.seen().await;
+    assert_eq!(
+        removed.seen().await.path,
+        "/resident/v1/chat/completions?route=resident-only"
+    );
     gate.notify_one();
     assert!(
         matches!(&completed(&mut active).await.0[0], ContentBlock::Text(text) if text == "old active")
@@ -248,6 +276,36 @@ async fn provider_real_config_storage_seam() {
         old.seen().await.headers["authorization"],
         format!("Bearer {SECRET}")
     );
+    let resident = provider.provider_view("removed").unwrap();
+    assert_eq!(resident.generation, Some(first.generation()));
+    assert!(resident.base_url.ends_with("/resident/v1"));
+    assert_eq!(
+        provider.provider_view("main").unwrap().generation,
+        Some(candidate.generation())
+    );
+    assert_eq!(
+        provider
+            .provider_view("main")
+            .unwrap()
+            .retry_policy
+            .max_retries,
+        1
+    );
+    let mut leased = lease
+        .generate_observed(make(), Some("seam-lease".into()), cancel.clone())
+        .await
+        .unwrap();
+    while let Some(frame) = timeout(WAIT, leased.frames.next()).await.unwrap() {
+        if let ProviderFrame::Model(ModelFrame::Completed { blocks, .. }) = frame.unwrap() {
+            assert!(
+                matches!(blocks.as_slice(), [ContentBlock::Text(text)] if text == "leased before reload")
+            );
+        }
+    }
+    let seen = old.seen().await;
+    assert_eq!(seen.path, "/original/v1/chat/completions?route=old-only");
+    assert_eq!(seen.headers["authorization"], format!("Bearer {SECRET}"));
+    assert_eq!(seen.body["model"], "main-model");
     assert!(provider.inflight().values().all(|&count| count == 0));
 
     let ledger = cache_ledger(store.db.clone());
@@ -281,6 +339,38 @@ async fn provider_real_config_storage_seam() {
             .map_err(|error| GatewayError::new(ErrorKind::Internal,error.to_string()))
     }), &cancel).await.unwrap();
     assert!(ledger.record(write(), &cancel).await.is_err());
+    assert_eq!(
+        ledger.report(&session.id, 2, &cancel).await.unwrap()["summary"]["calls"],
+        1
+    );
+    store
+        .db
+        .execute(
+            Box::new(|conn| {
+                conn.execute_batch("DROP TRIGGER seam_commit_failure")
+                    .unwrap();
+                conn.commit_hook(Some(|| true)).unwrap();
+                Ok(())
+            }),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ledger.record(write(), &cancel).await.unwrap_err().kind,
+        ErrorKind::WriteUncertain
+    );
+    store
+        .db
+        .execute(
+            Box::new(|conn| {
+                conn.commit_hook(None::<fn() -> bool>).unwrap();
+                Ok(())
+            }),
+            &cancel,
+        )
+        .await
+        .unwrap();
     assert_eq!(
         ledger.report(&session.id, 2, &cancel).await.unwrap()["summary"]["calls"],
         1
