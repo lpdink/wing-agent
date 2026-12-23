@@ -416,11 +416,7 @@ fn rewrite(
 }
 
 pub(super) fn is_context_overflow(error: &GatewayError) -> bool {
-    error.kind == ErrorKind::Unavailable
-        && error.detail.ends_with(": context length exceeded")
-        && (error.detail.starts_with("LLM API error 400 for model ")
-            || error.detail.starts_with("LLM API error 413 for model ")
-            || error.detail == "upstream model error event: context length exceeded")
+    crate::provider::is_context_overflow(error)
 }
 
 impl Runtime {

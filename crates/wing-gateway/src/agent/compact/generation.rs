@@ -11,12 +11,13 @@ use crate::boundary::{
     agent::AgentRequestSnapshot,
     message::RequestContext,
     model::{ContentBlock, ModelContent, ModelMessage},
-    provider::{CacheObservation, ModelFrame, ModelRequest, Usage},
+    provider::{CacheObservation, ModelFrame, ModelRequest, ProviderFrame, Usage},
 };
 
 use super::super::{
     Factory, check_cancel, document_bytes,
     history::{self, Journal, compute, object},
+    stream::transport_retry_fields,
 };
 use super::{
     AUX_KEY, AUX_WRITE_GUARD, Candidate, CompactionSignal, HistoryOwner, MAX_COMPACT_BYTES,
@@ -120,7 +121,7 @@ impl Compactor {
             .factory
             .deps
             .provider
-            .generate(
+            .generate_observed(
                 ModelRequest {
                     snapshot: snapshot.prefix,
                     tail: Some(ModelMessage {
@@ -139,12 +140,26 @@ impl Compactor {
                     stream: false,
                     cache_probe: true,
                 },
+                Some(self.context.request_id.clone()),
                 token,
             )
             .await?;
         let mut response = None;
         while let Some(frame) = call.frames.next().await {
-            match frame? {
+            let frame = match frame? {
+                ProviderFrame::Retry(delivery) => {
+                    check_cancel(cancel)?;
+                    self.journal.publish(history::event(
+                        &self.context,
+                        "notice",
+                        transport_retry_fields(&delivery.notice),
+                    ))?;
+                    delivery.acknowledge();
+                    continue;
+                }
+                ProviderFrame::Model(frame) => frame,
+            };
+            match frame {
                 ModelFrame::AttemptStarted(_) => response = None,
                 ModelFrame::Completed {
                     blocks,

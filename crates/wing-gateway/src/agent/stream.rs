@@ -10,11 +10,12 @@ use crate::boundary::{
     message::RequestContext,
     model::{ContentBlock, ToolCall},
     provider::{
-        CacheObservation, ModelCall, ModelFrame, ModelProgress, ModelRequest, StreamSnapshot, Usage,
+        CacheObservation, ModelFrame, ModelProgress, ModelRequest, ProviderCall, ProviderFrame,
+        RetryNotice, RetryPolicy, StreamSnapshot, Usage,
     },
 };
 
-use crate::provider::{interrupt_snapshot, is_incomplete_generation};
+use crate::provider::{is_context_overflow, is_incomplete_generation};
 
 use super::{
     Runtime, Turn, check_cancel,
@@ -23,8 +24,8 @@ use super::{
     history::{compute, document_bytes, event, object, usage_document},
 };
 
-const MAX_GENERATION_RETRIES: u64 = 32;
-const MAX_GENERATION_DELAY: f64 = 180.0;
+const MAX_GENERATION_RETRIES: u32 = 32;
+const MAX_GENERATION_DELAY: Duration = Duration::from_secs(180);
 const MAX_TOOL_CALLS: usize = 64;
 const MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STREAM_FRAMES: usize = 262_144;
@@ -153,21 +154,17 @@ impl Runtime {
         self.refresh_request_configuration(None, cancel).await?;
         let config = self.factory.deps.config.snapshot()?;
         let provider = config.provider(&self.settings.model.provider_name)?;
-        let retries = (provider
-            .options
-            .get("max_retries")
-            .and_then(Value::as_i64)
-            .unwrap_or(10)
-            .max(0) as u64)
-            .min(MAX_GENERATION_RETRIES);
-        let delay_cap = provider
-            .options
-            .get("max_retry_delay")
-            .and_then(Value::as_f64)
-            .filter(|delay| delay.is_finite() && *delay >= 0.0)
-            .unwrap_or(MAX_GENERATION_DELAY)
-            .min(MAX_GENERATION_DELAY);
-        for attempt in 0..=retries {
+        let policy = self
+            .factory
+            .deps
+            .provider
+            .generation_retry_policy(&provider, cancel)
+            .await?;
+        let policy = RetryPolicy {
+            max_retries: policy.max_retries.min(MAX_GENERATION_RETRIES),
+            max_delay: policy.max_delay.min(MAX_GENERATION_DELAY),
+        };
+        for attempt in 0..=policy.max_retries {
             if attempt > 0 {
                 check_cancel(cancel)?;
                 self.take_configuration(false).await?;
@@ -216,20 +213,25 @@ impl Runtime {
                 ),
                 Generation::MaxTurns => unreachable!("only the retry loop checks the turn limit"),
             };
-            if attempt == retries {
+            if attempt == policy.max_retries {
                 self.control.set_progress(None);
-                return Err(GatewayError::new(ErrorKind::Unavailable, problem));
+                return Err(GatewayError::new(
+                    ErrorKind::Unavailable,
+                    format!("invalid generation: {problem}"),
+                ));
             }
             self.reset_provider_draft(context, provider_attempt).await?;
             check_cancel(cancel)?;
-            let retry_in_s = (3.0 * 2.0_f64.powi(attempt.min(30) as i32)).min(delay_cap);
-            let _ = self.journal.publish(event(context, "notice", object(json!({
-                "level": "warning", "message": format!("{problem} Retrying in {retry_in_s} seconds."),
-                "attempt": attempt + 1, "max_attempts": retries, "retry_in_s": retry_in_s,
-            }))));
+            let delay = policy.delay_after(attempt + 1);
+            self.publish_delta(event(
+                context,
+                "notice",
+                retry_fields(problem, attempt + 1, policy.max_retries, delay),
+            ))?;
             tokio::select! {
+                biased;
                 _ = cancel.cancelled() => return Ok(Generation::Interrupted { partial: Generated::default(), terminal_error: None }),
-                _ = tokio::time::sleep(Duration::from_secs_f64(retry_in_s)) => {},
+                _ = tokio::time::sleep(delay) => {},
             }
         }
         unreachable!("retry budget has at least one attempt")
@@ -251,7 +253,7 @@ impl Runtime {
             .factory
             .deps
             .provider
-            .generate(
+            .generate_observed(
                 ModelRequest {
                     snapshot: snapshot.prefix,
                     tail: None,
@@ -263,6 +265,7 @@ impl Runtime {
                     stream: true,
                     cache_probe: true,
                 },
+                Some(context.request_id.clone()),
                 child.clone(),
             )
             .await;
@@ -274,6 +277,7 @@ impl Runtime {
         };
         call.frames = Box::pin(call.frames.fuse());
         let mut seen_attempt = None;
+        let mut waiting_for_retry = false;
         let mut latest_usage = None;
         let mut stop = None;
         let mut bytes = 0_usize;
@@ -281,7 +285,7 @@ impl Runtime {
         loop {
             let next = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return self.interrupted_stream(context, call, child, seen_attempt, latest_usage, None).await,
+                _ = cancel.cancelled() => return self.interrupted_stream(call, child, seen_attempt, waiting_for_retry, latest_usage, None).await,
                 frame = call.frames.next() => frame,
             };
             let Some(next) = next else {
@@ -294,10 +298,10 @@ impl Runtime {
                     let terminal_error = (error.kind != ErrorKind::Cancelled).then_some(error);
                     return self
                         .interrupted_stream(
-                            context,
                             call,
                             child,
                             seen_attempt,
+                            waiting_for_retry,
                             latest_usage,
                             terminal_error,
                         )
@@ -308,8 +312,33 @@ impl Runtime {
                         attempt: seen_attempt,
                     });
                 }
-                frame => frame?,
+                Ok(ProviderFrame::Retry(delivery)) => {
+                    if seen_attempt != Some(delivery.notice.attempt) || waiting_for_retry {
+                        return Err(GatewayError::new(
+                            ErrorKind::Internal,
+                            "model provider sent a retry for an inactive attempt",
+                        ));
+                    }
+                    self.reset_provider_draft(context, seen_attempt).await?;
+                    waiting_for_retry = true;
+                    latest_usage = None;
+                    stop = None;
+                    check_cancel(cancel)?;
+                    self.publish_delta(event(
+                        context,
+                        "notice",
+                        transport_retry_fields(&delivery.notice),
+                    ))?;
+                    delivery.acknowledge();
+                    continue;
+                }
+                Ok(ProviderFrame::Model(frame)) => frame,
+                Err(error) => return Err(error),
             };
+            if matches!(frame, ModelFrame::AttemptStarted(_)) {
+                bytes = 0;
+                frames = 0;
+            }
             frames += 1;
             bytes = bytes.saturating_add(match &frame {
                 ModelFrame::Text(text) | ModelFrame::Reasoning(text) => text.len(),
@@ -332,12 +361,15 @@ impl Runtime {
                             "model provider sent a non-increasing attempt number",
                         ));
                     }
-                    if seen_attempt.is_some() || self.journal.draft_published() {
+                    if !waiting_for_retry
+                        && (seen_attempt.is_some() || self.journal.draft_published())
+                    {
                         self.reset_provider_draft(context, seen_attempt).await?;
                         let _ = self.journal.publish(event(context, "notice", object(json!({
                             "level": "warning", "message": "Provider retried the request. Prior partial output was reset.",
                         }))));
                     }
+                    waiting_for_retry = false;
                     seen_attempt = Some(attempt);
                     self.provider_attempt = seen_attempt;
                     self.control.set_progress(Some(Arc::new(AttemptProgress {
@@ -483,44 +515,69 @@ impl Runtime {
 
     async fn interrupted_stream(
         &mut self,
-        context: &RequestContext,
-        mut call: ModelCall,
+        mut call: ProviderCall,
         cancel: CancellationToken,
         seen_attempt: Option<u32>,
+        mut discarded: bool,
         usage: Option<Usage>,
         mut terminal_error: Option<GatewayError>,
     ) -> Result<Generation> {
         cancel.cancel();
         while let Some(frame) = call.frames.next().await {
-            if let Err(error) = frame
-                && error.kind != ErrorKind::Cancelled
-            {
-                terminal_error.get_or_insert(error);
+            match frame {
+                Ok(ProviderFrame::Retry(delivery))
+                    if seen_attempt == Some(delivery.notice.attempt) =>
+                {
+                    discarded = true;
+                }
+                Err(error) if is_incomplete_generation(&error) => discarded = true,
+                Err(error) if error.kind != ErrorKind::Cancelled => {
+                    discarded |= is_context_overflow(&error);
+                    terminal_error.get_or_insert(error);
+                }
+                _ => {}
             }
         }
-        // The fused stream is exhausted. S5 only materializes its sealed progress here.
-        let (attempt, partial) = compute(
-            &self.factory.workers,
-            &CancellationToken::new(),
-            move || {
-                let snapshot = tokio::runtime::Handle::current()
-                    .block_on(interrupt_snapshot(&mut call, &cancel))?;
-                measure_blocks(&snapshot.blocks)?;
-                let usage = (snapshot.attempt == seen_attempt)
-                    .then_some(usage)
-                    .flatten();
-                Ok((snapshot.attempt, partial(snapshot.blocks, usage)))
-            },
-        )
-        .await?;
-        if attempt != seen_attempt {
-            self.reset_provider_draft(context, seen_attempt).await?;
-        }
+        let partial = if discarded {
+            Generated::default()
+        } else {
+            compute(
+                &self.factory.workers,
+                &CancellationToken::new(),
+                move || {
+                    let snapshot = call.progress.snapshot();
+                    if snapshot.attempt == seen_attempt {
+                        measure_blocks(&snapshot.blocks)?;
+                        Ok(partial(snapshot.blocks, usage))
+                    } else {
+                        Ok(Generated::default())
+                    }
+                },
+            )
+            .await?
+        };
         Ok(Generation::Interrupted {
             partial,
             terminal_error,
         })
     }
+}
+
+pub(super) fn transport_retry_fields(notice: &RetryNotice) -> Document {
+    retry_fields(
+        &notice.detail,
+        notice.attempt,
+        notice.max_attempts,
+        notice.delay,
+    )
+}
+
+fn retry_fields(problem: &str, attempt: u32, max_attempts: u32, delay: Duration) -> Document {
+    let retry_in_s = delay.as_secs_f64();
+    object(json!({
+        "level": "warning", "message": format!("{problem} Retrying in {retry_in_s} seconds."),
+        "attempt": attempt, "max_attempts": max_attempts, "retry_in_s": retry_in_s,
+    }))
 }
 
 struct AttemptProgress {

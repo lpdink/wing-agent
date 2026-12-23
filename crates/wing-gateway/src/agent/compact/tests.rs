@@ -444,6 +444,7 @@ async fn upstream(
 ) -> Response {
     let model = body["model"].as_str().unwrap();
     let stream = body["stream"].as_bool().unwrap();
+    let anthropic = headers.contains_key("anthropic-version");
     upstream
         .requests
         .lock()
@@ -461,12 +462,26 @@ async fn upstream(
             gate.block().await;
             (body, 19)
         }
-        Some(Reply::Overflow) => return (StatusCode::BAD_REQUEST, Json(json!({"error":{"code":"context_length_exceeded","message":"maximum context length exceeded"}}))).into_response(),
+        Some(Reply::Overflow) => return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":{"code":"context_length_exceeded","message":"maximum context length exceeded"}})),
+        ).into_response(),
         Some(Reply::StreamOverflow { draft }) => {
-            let discarded = if draft { "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"draft from old attempt\"}}]}\n\n" } else { "" };
-            let error = json!({"error":{"code":"context_length_exceeded","message":"context length exceeded"}});
-            return Response::builder().header("content-type", "text/event-stream")
-                .body(Body::from(format!("{discarded}data: {error}\n\n"))).unwrap();
+            let mut frames = Vec::new();
+            if draft {
+                frames.push(if anthropic {
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"draft from old attempt"}})
+                } else {
+                    json!({"choices":[{"index":0,"delta":{"content":"draft from old attempt"}}]})
+                });
+            }
+            frames.push(if anthropic {
+                json!({"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: upstream private context details"}})
+            } else {
+                json!({"error":{"code":"context_length_exceeded","message":"context length exceeded"}})
+            });
+            let events = frames.iter().map(|frame| format!("data: {frame}\n\n")).collect::<String>();
+            return Response::builder().header("content-type", "text/event-stream").body(Body::from(events)).unwrap();
         }
         Some(Reply::ToolAfterGate(gate)) => {
             gate.block().await;
@@ -487,7 +502,26 @@ async fn upstream(
         }
         Some(Reply::Fail) | None => return (StatusCode::INTERNAL_SERVER_ERROR, "synthetic upstream fault").into_response(),
     };
-    if model == "anthropic" {
+    if anthropic && stream {
+        let events = [
+            json!({"type":"message_start","message":{"usage":{"input_tokens":input - 4,"cache_read_input_tokens":4}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}),
+            json!({"type":"message_stop"}),
+        ];
+        return Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(Body::from(
+                events
+                    .iter()
+                    .map(|event| format!("data: {event}\n\n"))
+                    .collect::<String>(),
+            ))
+            .unwrap();
+    }
+    if anthropic {
         let output = if input == 0 { 0 } else { 7 };
         return Json(json!({"type":"message","id":"upstream", "model":model,"role":"assistant", "content":[{"type":"text","text":text}], "usage":{"input_tokens":input,"output_tokens":output},"stop_reason":"end_turn"})).into_response();
     }
@@ -606,18 +640,36 @@ providers:
   max_retry_delay: 0
   timeout_total: 10
   models:
-  - name: incomplete
   - name: truncated-tools
   - name: transport
-  - name: interrupted-retry
   - name: interrupted-stream
 - name: anthropic
   protocol: anthropic
   base_url: http://{addr}
   api_key: compact-test-key
-  max_retries: 0
+  max_retries: 1
+  max_retry_delay: 0
   models:
   - name: anthropic
+- name: anthropic-retries
+  protocol: anthropic
+  base_url: http://{addr}
+  api_key: compact-test-key
+  max_retries: 1
+  max_retry_delay: 0
+  timeout_total: 10
+  models:
+  - name: incomplete
+  - name: interrupted-retry
+  - name: anthropic-sse-overflow
+- name: backed-off
+  protocol: openai
+  base_url: http://{addr}/v1
+  api_key: compact-test-key
+  max_retries: 1
+  max_retry_delay: 5
+  models:
+  - name: transport-backoff-cancel
 agents:
 - name: compact
   model: early
@@ -813,7 +865,10 @@ agents:
     upstream_state.script(
         "anthropic",
         false,
-        vec![Reply::Complete("<summary>anthropic summary</summary>", 0)],
+        vec![
+            Reply::Fail,
+            Reply::Complete("<summary>anthropic summary</summary>", 0),
+        ],
     );
     let receipt = agent
         .compact(
@@ -826,6 +881,26 @@ agents:
     assert_eq!(receipt["original_tokens"], 0);
     assert_eq!(receipt["compressed_tokens"], 0);
     let anthropic = upstream_state.requests_for("anthropic");
+    assert_eq!(anthropic.len(), 2);
+    assert_eq!(anthropic[0], anthropic[1]);
+    assert_eq!(anthropic[0]["stream"], false);
+    {
+        let events = fixture.bus.events.lock().unwrap();
+        let notices: Vec<_> = events
+            .iter()
+            .filter(|event| event.request_id == "manual" && event.kind == "notice")
+            .collect();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].fields["attempt"], 1);
+        assert_eq!(notices[0].fields["max_attempts"], 1);
+        assert_eq!(notices[0].fields["retry_in_s"], 0.0);
+        assert!(
+            !notices[0].fields["message"]
+                .as_str()
+                .unwrap()
+                .contains("synthetic upstream fault")
+        );
+    }
     let tail = anthropic[0]["messages"].as_array().unwrap().last().unwrap();
     assert!(tail.to_string().contains("retain build result"));
     assert!(
@@ -933,6 +1008,7 @@ agents:
         ("sse-clear", false, false),
         ("sse-draft", true, true),
         ("sse-draft-no-owner", true, false),
+        ("anthropic-sse-overflow", true, true),
     ] {
         sse_overflow(
             &upstream_state,
@@ -988,6 +1064,7 @@ agents:
         "transport",
         "interrupted-retry",
         "interrupted-stream",
+        "transport-backoff-cancel",
     ] {
         real_retry_and_cancel(
             scenario,
@@ -2042,6 +2119,7 @@ async fn sse_overflow(
         assert_eq!(cuts[1].0.cause, RefreshCause::Compaction);
     }
     assert!(!f.bus.kinds().contains(&"session_history_refreshed".into()));
+    assert!(!f.bus.kinds().contains(&"notice".into()) || !bridge);
     assert!(!f.log.all().await.iter().any(|row| {
         row.get("content_blocks")
             .is_some_and(|blocks| blocks.to_string().contains("draft from old attempt"))
@@ -2069,6 +2147,13 @@ async fn real_retry_and_cancel(
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"discarded draft\"}}]}\n\n",
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"not-complete\",",
         "\"function\":{\"name\":\"Write\",\"arguments\":\"{\"}}]}}]}\n\n",
+    );
+    const INCOMPLETE_ANTHROPIC: &str = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":12}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"discarded draft\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"not-complete\",\"name\":\"Write\",\"input\":{}}}\n\n",
     );
     let fixture = Fixture::new(Vec::new());
     let owner = Arc::new(RefreshOwner::new(&fixture));
@@ -2110,12 +2195,12 @@ async fn real_retry_and_cancel(
     let refresh = Arc::new(Gate::default());
     let stalled = Arc::new(Gate::default());
     let mut replies = vec![match scenario {
-        "transport" => Reply::Raw(format!(
+        "transport" | "transport-backoff-cancel" => Reply::Raw(format!(
             "{PARTIAL}data: {{\"error\":{{\"message\":\"temporary failure\"}}}}\n\n"
         )),
         "truncated-tools" => Reply::Raw(format!("{PARTIAL}data: [DONE]\n\n")),
         "interrupted-stream" => Reply::Stalled(stalled.clone(), PARTIAL),
-        _ => Reply::Raw(PARTIAL.to_owned()),
+        _ => Reply::Raw(INCOMPLETE_ANTHROPIC.to_owned()),
     }];
     if matches!(scenario, "transport" | "incomplete" | "truncated-tools") {
         replies.push(Reply::Complete("replacement", 15));
@@ -2137,6 +2222,8 @@ async fn real_retry_and_cancel(
         cancel.cancel();
     } else {
         refresh.wait().await;
+        assert_eq!(upstream.requests_for(scenario).len(), 1);
+
         assert!(control.live_snapshot().blocks.is_empty());
         assert_eq!(
             fixture
@@ -2185,6 +2272,11 @@ async fn real_retry_and_cancel(
             None
         };
         refresh.allow();
+        if scenario == "transport-backoff-cancel" {
+            fixture.bus.wait_for("notice").await;
+            assert_eq!(upstream.requests_for(scenario).len(), 1);
+            cancel.cancel();
+        }
         if scenario == "incomplete" {
             tokio::time::timeout(TIMEOUT, receipt.unwrap().confirmed())
                 .await
@@ -2202,7 +2294,7 @@ async fn real_retry_and_cancel(
         .filter(|row| row["role"] == "assistant")
         .collect();
     match scenario {
-        "interrupted-retry" => {
+        "interrupted-retry" | "transport-backoff-cancel" => {
             assert!(matches!(result.unwrap(), TurnOutcome::Interrupted));
             assert_eq!(requests.len(), 1);
             assert!(assistant.is_empty());
@@ -2238,8 +2330,12 @@ async fn real_retry_and_cancel(
             assert!(!visible.contains(&"llm_call_finished".into()));
             assert!(!visible.contains(&"session_history_refreshed".into()));
             assert_eq!(fixture.tools.invocations.load(Ordering::SeqCst), 0);
-            if scenario != "transport" {
+            {
                 let events = fixture.bus.events.lock().unwrap();
+                assert_eq!(
+                    events.iter().filter(|event| event.kind == "notice").count(),
+                    1
+                );
                 let warning = events
                     .iter()
                     .position(|event| event.kind == "notice")
@@ -2251,12 +2347,13 @@ async fn real_retry_and_cancel(
                 assert!(warning < last_text);
                 assert_eq!(events[warning].fields["attempt"], 1);
                 assert_eq!(events[warning].fields["max_attempts"], 1);
+                assert_eq!(events[warning].fields["retry_in_s"], 0.0);
             }
             if scenario == "transport" {
                 assert_eq!(requests[0], requests[1]);
                 agent.take_up_configuration().await.unwrap();
             } else if scenario == "incomplete" {
-                let system = requests[1]["messages"][0].to_string();
+                let system = requests[1]["system"].to_string();
                 assert!(system.contains("settings queued at the draft cut"));
                 assert!(system.contains("rules loaded during retry"));
             } else {

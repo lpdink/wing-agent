@@ -1,10 +1,12 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
+use futures_util::TryStreamExt;
+use tokio::sync::oneshot;
 
 use super::{
-    CancellationToken, Document, Result, ResultStream,
-    config::ModelBinding,
+    CancellationToken, Document, ErrorKind, GatewayError, Result, ResultStream,
+    config::{ModelBinding, ProviderConfig},
     model::{CachePart, ContentBlock, ModelMessage, RequestSnapshot},
     storage::MediaReader,
 };
@@ -72,10 +74,149 @@ pub struct ModelCall {
     pub progress: Arc<dyn ModelProgress>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FailureClass {
+    Closed,
+    HeaderTimeout,
+    InvalidGeneration,
+    StreamError,
+    StreamIdle,
+    TotalTimeout,
+    Http429,
+    Http5xx,
+    Http4xx,
+    Timeout,
+    Connect,
+    Other,
+}
+
+impl FailureClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::HeaderTimeout => "header_timeout",
+            Self::InvalidGeneration => "invalid_generation",
+            Self::StreamError => "stream_error",
+            Self::StreamIdle => "stream_idle",
+            Self::TotalTimeout => "total_timeout",
+            Self::Http429 => "http_429",
+            Self::Http5xx => "http_5xx",
+            Self::Http4xx => "http_4xx",
+            Self::Timeout => "timeout",
+            Self::Connect => "connect",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetryPolicy {
+    pub max_retries: u32,
+    pub max_delay: Duration,
+}
+
+impl RetryPolicy {
+    pub(crate) fn from_config(config: &ProviderConfig) -> Result<Self> {
+        let invalid = |field| {
+            GatewayError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid upstream provider configuration ({field})"),
+            )
+        };
+        let retries = config
+            .options
+            .get("max_retries")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(10)
+            .max(0);
+        let max_retries = u32::try_from(retries)
+            .ok()
+            .filter(|&count| count < u32::MAX)
+            .ok_or_else(|| invalid("max_retries"))?;
+        let delay = config
+            .options
+            .get("max_retry_delay")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(180.0);
+        let max_delay = Duration::try_from_secs_f64(delay.max(0.0))
+            .ok()
+            .filter(|delay| delay.as_secs() <= i32::MAX as u64)
+            .ok_or_else(|| invalid("max_retry_delay"))?;
+        Ok(Self {
+            max_retries,
+            max_delay,
+        })
+    }
+
+    pub fn delay_after(self, attempt: u32) -> Duration {
+        Duration::from_secs(3u64 << attempt.saturating_sub(1).min(40)).min(self.max_delay)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RetryNotice {
+    pub attempt: u32,
+    /// BASE notice counts retries available, excluding the initial request.
+    pub max_attempts: u32,
+    pub delay: Duration,
+    pub class: FailureClass,
+    pub detail: String,
+}
+
+pub struct RetryDelivery {
+    pub notice: RetryNotice,
+    delivered: oneshot::Sender<()>,
+}
+
+impl RetryDelivery {
+    pub(crate) fn new(notice: RetryNotice) -> (Self, oneshot::Receiver<()>) {
+        let (delivered, accepted) = oneshot::channel();
+        (Self { notice, delivered }, accepted)
+    }
+
+    /// Confirms handoff to the local notice publisher, allowing backoff to begin.
+    pub fn acknowledge(self) {
+        let _ = self.delivered.send(());
+    }
+}
+
+pub enum ProviderFrame {
+    Model(ModelFrame),
+    Retry(RetryDelivery),
+}
+
+pub struct ProviderCall {
+    pub frames: ResultStream<ProviderFrame>,
+    pub progress: Arc<dyn ModelProgress>,
+}
+
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
     async fn generate(&self, request: ModelRequest, cancel: CancellationToken)
     -> Result<ModelCall>;
+
+    /// Ordered model frames and retry deliveries from the same call.
+    async fn generate_observed(
+        &self,
+        request: ModelRequest,
+        _request_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<ProviderCall> {
+        let ModelCall { frames, progress } = self.generate(request, cancel).await?;
+        Ok(ProviderCall {
+            frames: Box::pin(frames.map_ok(ProviderFrame::Model)),
+            progress,
+        })
+    }
+
+    /// Policy for an independent logical generation retry budget.
+    async fn generation_retry_policy(
+        &self,
+        configured: &ProviderConfig,
+        _cancel: &CancellationToken,
+    ) -> Result<RetryPolicy> {
+        RetryPolicy::from_config(configured)
+    }
 }
 
 pub struct CacheObservation {

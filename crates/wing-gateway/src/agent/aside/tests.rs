@@ -111,6 +111,7 @@ impl Server {
         let router = Router::new()
             .route("/v1/chat/completions", post(reply_to_request))
             .route("/hot/v1/chat/completions", post(reply_to_request))
+            .route("/v1/messages", post(reply_to_request))
             .with_state(upstream.clone());
         let stop = CancellationToken::new();
         let cancelled = stop.clone();
@@ -245,7 +246,7 @@ impl ToolExecutor for Registry {
     }
 }
 
-fn config_text(port: u16, path: &str) -> String {
+fn config_text(port: u16, path: &str, other_route: &str) -> String {
     format!(
         r#"providers:
 - name: test-provider
@@ -266,9 +267,17 @@ fn config_text(port: u16, path: &str) -> String {
   - id: second
     name: test/second
     capabilities: {{vision: true}}
+- name: anthropic
+  protocol: anthropic
+  base_url: http://127.0.0.1:{port}
+  api_key: probe-key
+  max_retries: 0
+  models:
+  - id: anthropic-aside
+    name: anthropic-aside
 - name: invalid-route
   protocol: openai
-  base_url: 'http://['
+  base_url: '{other_route}'
   api_key: probe-key
   models:
   - id: invalid-route-model
@@ -423,7 +432,7 @@ async fn real_loopback() {
     let core = PathBuf::from(std::env::var_os("WING_HOME").unwrap()).join("core");
     tokio::fs::create_dir_all(&core).await.unwrap();
     let config_path = core.join("config.yaml");
-    tokio::fs::write(&config_path, config_text(server.port, ""))
+    tokio::fs::write(&config_path, config_text(server.port, "", "http://["))
         .await
         .unwrap();
     let boot = config::boot().await.unwrap();
@@ -598,9 +607,16 @@ async fn real_loopback() {
             .await
     });
     paused_log.entered.notified().await;
-    tokio::fs::write(&config_path, config_text(server.port, "/hot"))
-        .await
-        .unwrap();
+    tokio::fs::write(
+        &config_path,
+        config_text(
+            server.port,
+            "/hot",
+            &format!("http://127.0.0.1:{}/unused", server.port),
+        ),
+    )
+    .await
+    .unwrap();
     assert!(service.reload().await.unwrap().ok);
     paused_log.release.add_permits(1);
     let open_result = open_task.await.unwrap();
@@ -680,7 +696,15 @@ async fn real_loopback() {
     );
     assert_eq!(cache_report["forks"][0]["blame"], "external");
     assert_eq!(cache_report["forks"][0]["kind"], "modify");
-    failures(&mut server, &fixture, &factory, agent.as_ref(), &db).await;
+    failures(
+        &mut server,
+        &fixture,
+        &factory,
+        agent.as_ref(),
+        &db,
+        hot.model("anthropic-aside").unwrap(),
+    )
+    .await;
     agent.close().await.unwrap();
     let mut reopened = open(factory.as_ref(), &fixture, settings).await;
     let restored = reopened.control().request_snapshot().unwrap();
@@ -864,6 +888,7 @@ async fn failures(
     factory: &Arc<dyn AgentFactory>,
     agent: &dyn Agent,
     db: &LedgerDb,
+    anthropic_model: ModelBinding,
 ) {
     let token = CancellationToken::new();
     let snapshot = || agent.control().request_snapshot().unwrap();
@@ -885,8 +910,14 @@ async fn failures(
     let tool_only = delta(
         json!({"tool_calls":[{"index":0,"id":"tool-only","function":{"name":"Bash","arguments":"{}"}}]}),
     );
-    let mut broken = Reply::text("truncated", 31, 0);
-    broken.rest.clear();
+    let broken = Reply {
+        status: 200,
+        first: frame(
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"truncated"}}),
+        ),
+        rest: String::new(),
+        gate: None,
+    };
     let mut transport = Reply::text("should not be exposed", 0, 0);
     transport.status = 503;
     let mut only_call = Reply::complete(tool_only, 30, 0);
@@ -901,8 +932,12 @@ async fn failures(
         ("only-tool", "attempted tool calls (Bash)"),
         ("broken", "terminal event"),
     ] {
+        let mut frozen = snapshot();
+        if id == "broken" {
+            frozen.model = anthropic_model.clone();
+        }
         let failure = factory
-            .aside(request(fixture, snapshot(), id), token.clone())
+            .aside(request(fixture, frozen, id), token.clone())
             .await
             .unwrap_err();
         assert_eq!(failure.kind, ErrorKind::Internal);
@@ -921,9 +956,19 @@ async fn failures(
         .unwrap();
     assert_eq!(retry["content"], "after retry");
     assert_eq!(server.next().await, server.next().await);
-    assert!(event_rows(fixture, "retry").iter().any(|event| {
-        event["type"] == "notice" && event["message"].as_str().unwrap().contains("attempt 2")
-    }));
+    let rows = event_rows(fixture, "retry");
+    let notices: Vec<_> = rows
+        .iter()
+        .filter(|event| event["type"] == "notice")
+        .collect();
+    assert_eq!(notices.len(), 1);
+    let notice = notices[0];
+    assert_eq!(notice["attempt"], 1);
+    assert_eq!(notice["max_attempts"], 1);
+    assert_eq!(notice["retry_in_s"], 0.0);
+    let message = notice["message"].as_str().unwrap();
+    assert!(message.contains("503"));
+    assert!(!message.contains("should not be exposed"));
     assert_eq!(db.head(SID), head);
     assert_eq!(
         event_rows(fixture, "retry")
