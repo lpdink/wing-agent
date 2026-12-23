@@ -1087,13 +1087,15 @@ impl WakeService {
             Ok(pending) => {
                 let mut local = self.local();
                 for sid in pending {
-                    if !local.archives.contains_key(&sid) {
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        local.archives.entry(sid)
+                    {
                         self.metrics.dispatch_failed();
                         tracing::error!(
-                            session_id = sid,
+                            session_id = entry.key(),
                             "wake blocked for session: archive cleanup requires a verified move receipt"
                         );
-                        local.archives.insert(sid, ArchiveFence::Unverified);
+                        entry.insert(ArchiveFence::Unverified);
                     }
                 }
                 Ok(WakeStartup { disabled: false })
