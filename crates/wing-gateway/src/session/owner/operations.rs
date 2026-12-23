@@ -27,7 +27,7 @@ use crate::session::api::{
 };
 
 use super::{
-    Core, Gate, Live, Resolved, Sessions, error,
+    Core, ForkOpening, Gate, Live, Resolved, Sessions, error,
     history::{self, ObservedLog},
     invalid,
     live::{ControlOperation, changed, event},
@@ -245,30 +245,48 @@ impl SessionHttp for Sessions {
     async fn list_archived(&self, cancel: &CancellationToken) -> Result<Vec<Document>> {
         let config = self.core.deps.config.snapshot()?;
         let mut rows = Vec::new();
-        let mut summaries = self
-            .core
-            .deps
-            .file_store
-            .summaries(StorageArea::Archived, cancel.child_token())
-            .await?;
-        while let Some(summary) = summaries.next().await {
-            let summary = summary?;
-            let meta = &summary.metadata;
-            let tags = metadata::tags(meta);
-            let (_, settings) = metadata::template_settings(
-                &*config,
-                str_field(meta, "template_name"),
-                meta,
-                true,
-            )?;
-            let id = summary.session.id;
-            let archived_time = object(json!({"last_interaction": meta.get("last_interaction")}));
-            let name = str_field(meta, "session_name")
-                .filter(|name| !name.is_empty())
-                .or(summary.first_user_message.as_deref());
-            rows.push((metadata::sort_time(&id, &archived_time), object(json!({
-                "id":id, "name":name, "workspace":meta.get("workspace"), "template_name":meta.get("template_name"),
-                "last_interaction":meta.get("last_interaction"), "archived_at":meta.get("archived_at"), "tags":tags,
+        let mut entries = Vec::new();
+        if let Some(native) = &self.core.native {
+            entries = native.storage.archive_entries(cancel).await?;
+        } else {
+            let mut summaries = self
+                .core
+                .deps
+                .file_store
+                .summaries(StorageArea::Archived, cancel.child_token())
+                .await?;
+            while let Some(summary) = summaries.next().await {
+                let summary = summary?;
+                let meta = &summary.metadata;
+                let text = |key| str_field(meta, key).map(str::to_owned);
+                entries.push(crate::storage::ArchiveEntry {
+                    id: summary.session.id,
+                    name: text("session_name")
+                        .filter(|name| !name.is_empty())
+                        .or(summary.first_user_message),
+                    workspace: text("workspace"),
+                    template_name: text("template_name"),
+                    last_interaction: text("last_interaction"),
+                    archived_at: text("archived_at"),
+                    tags: metadata::tags(meta),
+                    model_id: text("model_id"),
+                    model_name: text("model_name"),
+                    provider_name: text("provider_name"),
+                });
+            }
+        }
+        for entry in entries {
+            let meta = object(
+                json!({"model_id":entry.model_id,"model_name":entry.model_name,"provider_name":entry.provider_name}),
+            );
+            let (_, settings) =
+                metadata::template_settings(&*config, entry.template_name.as_deref(), &meta, true)?;
+            let archived_time = object(
+                json!({"last_interaction": entry.archived_at.as_ref().or(entry.last_interaction.as_ref())}),
+            );
+            rows.push((metadata::sort_time(&entry.id, &archived_time), object(json!({
+                "id":entry.id, "name":entry.name, "workspace":entry.workspace, "template_name":entry.template_name,
+                "last_interaction":entry.last_interaction, "archived_at":entry.archived_at, "tags":entry.tags,
                 "model_id":settings.model.model_id, "model_name":settings.model.model_name,
                 "provider_name":settings.model.provider_name, "model_display_name":settings.model.display_name,
             }))));
@@ -581,23 +599,26 @@ impl Core {
                     .open_replacement(live, settings.clone(), live.log.clone(), cancel)
                     .await?;
                 if let Err(err) = commit_settings(live, &meta, cancel).await {
-                    close_replaced(live, replacement).await;
+                    close_replaced(live, replacement.agent).await;
                     return Err(err);
                 }
                 install_agent(live, &mut owner, replacement)
             } else {
                 let agent = owner.as_mut().ok_or_else(missing)?;
-                agent.configure(settings.clone(), cancel).await?;
+                super::native::with_owner(live, agent.configure(settings.clone(), cancel)).await?;
                 if let Err(err) = commit_settings(live, &meta, cancel).await {
-                    if let Err(rollback) =
-                        agent.configure(previous, &CancellationToken::new()).await
+                    if let Err(rollback) = super::native::with_owner(
+                        live,
+                        agent.configure(previous, &CancellationToken::new()),
+                    )
+                    .await
                     {
                         live.state.lock().unwrap().fenced = true;
                         tracing::error!(session_id=live.id(), %rollback, "session configuration rollback failed");
                     }
                     return Err(err);
                 }
-                *live.control.lock().unwrap() = agent.control();
+                live.control.lock().unwrap().port = agent.control();
                 None
             };
             {
@@ -626,27 +647,75 @@ impl Core {
         Ok(())
     }
 
-    async fn open_replacement(
+    pub(super) async fn recover_history(
+        &self,
+        live: &Live,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let Some(tracked) = &live.log.tracked else {
+            return Ok(());
+        };
+        let settings = {
+            let state = live.state.lock().unwrap();
+            if !state.history_marker
+                || state.history_cut.is_some()
+                || state.metadata_fenced
+                || state.closing
+                || state.active.is_some()
+                || state.compact.is_some()
+            {
+                return Ok(());
+            }
+            state.settings.clone()
+        };
+        let mut owner = live
+            .agent
+            .try_lock()
+            .map_err(|_| error(ErrorKind::Conflict, "session agent is in use"))?;
+        if tracked.recover(cancel).await? {
+            return Err(error(
+                ErrorKind::WriteUncertain,
+                "session history requires recovery",
+            ));
+        }
+        live.state.lock().unwrap().fenced = false;
+        match self
+            .open_replacement(live, settings, live.log.clone(), cancel)
+            .await
+        {
+            Ok(replacement) => {
+                live.state.lock().unwrap().history_marker = false;
+                if let Some(previous) = install_agent(live, &mut owner, replacement) {
+                    close_replaced(live, previous).await;
+                }
+                Ok(())
+            }
+            Err(err) => {
+                live.state.lock().unwrap().fenced = true;
+                Err(err)
+            }
+        }
+    }
+
+    pub(super) async fn open_replacement(
         &self,
         live: &Live,
         settings: AgentSettings,
         history: Arc<dyn HistoryLog>,
         cancel: &CancellationToken,
-    ) -> Result<Box<dyn Agent>> {
-        self.deps
-            .agents
-            .open(
-                AgentSession {
-                    session_id: live.id().into(),
-                    settings,
-                    history,
-                    files: live.files.clone(),
-                    events: live.bus.clone(),
-                    memory: self.deps.memory.clone(),
-                },
-                cancel,
-            )
-            .await
+    ) -> Result<super::native::OpenedAgent> {
+        self.open_agent(
+            AgentSession {
+                session_id: live.id().into(),
+                settings,
+                history,
+                files: live.files.clone(),
+                events: live.bus.clone(),
+                memory: self.deps.memory.clone(),
+            },
+            cancel,
+        )
+        .await
     }
 
     async fn evict(&self, live: Arc<Live>) -> Result<()> {
@@ -668,13 +737,28 @@ impl Core {
                     "session metadata requires recovery",
                 ));
             }
+            if state.compact.is_some() {
+                return Err(error(
+                    ErrorKind::Conflict,
+                    "session cannot be released: compacting",
+                ));
+            }
+            if !state.asides.is_empty() {
+                return Err(error(
+                    ErrorKind::Conflict,
+                    "session cannot be released while an aside is running",
+                ));
+            }
+            if live.bus.subscribers.has_subscribers() {
+                return Err(error(
+                    ErrorKind::Conflict,
+                    "session cannot be released while subscribed",
+                ));
+            }
             if live.stored.backend != "file"
                 || state.active.is_some()
-                || state.compact.is_some()
-                || !state.asides.is_empty()
                 || !state.queue.is_empty()
                 || state.idle_interrupts != 0
-                || live.bus.subscribers.has_subscribers()
             {
                 return Err(error(
                     ErrorKind::Conflict,
@@ -721,7 +805,23 @@ impl Core {
         if auto_cutoff.is_some() && self.live(id).is_some() {
             return outcome(false, false, "session is loaded");
         }
-        if !already && found.backend == "file" && auto_cutoff.is_none() {
+        let presence = if let Some(native) = &self.native
+            && found.backend == "file"
+        {
+            Some(native.storage.presence(found.backend(), id, cancel).await?)
+        } else {
+            None
+        };
+        if presence
+            .as_ref()
+            .is_some_and(|presence| presence.live.is_some() && presence.archived.is_some())
+        {
+            return Err(error(
+                ErrorKind::Conflict,
+                "session exists in both live and archive",
+            ));
+        }
+        if presence.is_none() && !already && found.backend == "file" && auto_cutoff.is_none() {
             let mut summaries = found
                 .store
                 .summaries(StorageArea::Archived, cancel.child_token())
@@ -749,7 +849,7 @@ impl Core {
         if found.backend != "file" {
             return Err(error(
                 ErrorKind::Conflict,
-                "memory sessions cannot be archived",
+                "memory session backend does not support archiving",
             ));
         }
         found.writable_log(&gate, cancel).await?;
@@ -766,7 +866,14 @@ impl Core {
             {
                 return outcome(false, false, "not stale");
             }
-            if str_field(&meta, "session_name").is_none_or(str::is_empty)
+            if presence
+                .as_ref()
+                .is_some_and(|presence| !presence.archivable)
+            {
+                return outcome(false, false, "nothing to archive");
+            }
+            if presence.is_none()
+                && str_field(&meta, "session_name").is_none_or(str::is_empty)
                 && metadata::tags(&meta).is_empty()
             {
                 let log = found.store.open_log(&found.entry, cancel).await?;
@@ -785,11 +892,7 @@ impl Core {
             if let Some(live) = self.live(id) {
                 self.evict(live).await?;
             }
-            found
-                .store
-                .archive(id, &commit)
-                .await
-                .map_err(|err| archive_move_error(&gate, err))?;
+            self.move_archive(&found, &gate, true, &commit).await?;
             self.notify_archive(id);
             if let Err(err) = self.deps.wake.cancel_for_session(id, &commit).await {
                 tracing::error!(session_id=id,%err,"archive committed but wake cleanup failed");
@@ -799,11 +902,7 @@ impl Core {
             }
         } else {
             check_cancel(cancel)?;
-            found
-                .store
-                .restore(id, &commit)
-                .await
-                .map_err(|err| archive_move_error(&gate, err))?;
+            self.move_archive(&found, &gate, false, &commit).await?;
             let refresh = async {
                 let found = self.resolved_live(id, &commit).await?;
                 let mut meta = found
@@ -820,6 +919,45 @@ impl Core {
             self.notify_archive(id);
         }
         outcome(desired, true, if desired { "archived" } else { "restored" })
+    }
+
+    async fn move_archive(
+        &self,
+        found: &Resolved,
+        gate: &Gate,
+        archive: bool,
+        commit: &CancellationToken,
+    ) -> Result<()> {
+        let id = &found.entry.id;
+        let call = || async {
+            if archive {
+                found.store.archive(id, commit).await
+            } else {
+                found.store.restore(id, commit).await
+            }
+        };
+        let Err(failure) = call().await else {
+            return Ok(());
+        };
+        if failure.kind == ErrorKind::WriteUncertain
+            && let Some(native) = &self.native
+        {
+            match native.storage.presence(found.backend(), id, commit).await {
+                Ok(presence)
+                    if presence.archived.is_some() == archive
+                        && presence.live.is_some() != archive =>
+                {
+                    if call().await.is_ok() {
+                        return Ok(());
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(session_id = %id, %err, "could not check archive move after uncertain result")
+                }
+            }
+        }
+        Err(archive_move_error(gate, failure))
     }
 
     fn notify_archive(&self, id: &str) {
@@ -890,6 +1028,53 @@ impl Core {
                 "fork session id is already in use",
             ));
         }
+        if let Some(native) = &self.native {
+            let stage = native
+                .storage
+                .begin_fork(live.stored.backend(), &child, cancel)
+                .await?;
+            let staged = async {
+                for id in media {
+                    if let Some(bytes) = live.files.read(&id, cancel).await? {
+                        stage.files.write_media(&id, bytes, cancel).await?;
+                    }
+                }
+                live.state.lock().unwrap().require_open()?;
+                stage.history.append(records, cancel).await
+            }
+            .await;
+            if let Err(err) = staged {
+                if let Err(cleanup) = stage.discard().await {
+                    tracing::warn!(session_id = %child, %cleanup, "fork staging cleanup failed");
+                }
+                return Err(err);
+            }
+            let entry = crate::boundary::storage::StoredSession {
+                id: child,
+                area: StorageArea::Live,
+                generation: stage.generation(),
+            };
+            let resolved = Resolved {
+                store: live.stored.store.clone(),
+                backend: live.stored.backend,
+                entry,
+            };
+            let live = self
+                .open(
+                    resolved,
+                    meta,
+                    gate,
+                    true,
+                    Some(ForkOpening {
+                        template,
+                        settings,
+                        stage: Some(stage),
+                    }),
+                    cancel,
+                )
+                .await?;
+            return Ok((live.id().into(), draft));
+        }
         let entry = live.stored.store.claim(&child, cancel).await?;
         if entry.id != child || self.resolve(&child, cancel).await?.is_some() {
             return Err(error(
@@ -937,7 +1122,18 @@ impl Core {
             return Err(err);
         }
         let live = self
-            .open(child, meta, gate, true, Some((template, settings)), &commit)
+            .open(
+                child,
+                meta,
+                gate,
+                true,
+                Some(ForkOpening {
+                    template,
+                    settings,
+                    stage: None,
+                }),
+                &commit,
+            )
             .await?;
         Ok((live.id().into(), draft))
     }
@@ -992,7 +1188,7 @@ impl Core {
                 Err(err) => Err(err),
             };
             if let Err(err) = committed {
-                if let Err(close) = replacement.close().await {
+                if let Err(close) = replacement.agent.close().await {
                     tracing::error!(session_id=live.id(), %close, "uncommitted rewind agent did not close cleanly");
                 }
                 return Err(err);
@@ -1077,7 +1273,10 @@ impl Core {
         let outcome = forward_cancel(
             cancel,
             &token,
-            agent.compact(context.clone(), instruction, token.clone()),
+            super::native::with_owner(
+                &live,
+                agent.compact(context.clone(), instruction, token.clone()),
+            ),
         )
         .await;
         let response = outcome.and_then(|fields| {
@@ -1159,8 +1358,13 @@ impl Core {
             return Err(invalid("empty aside question"));
         }
         super::metadata::validate_request_id(&context.request_id)?;
-        let live = self.require_live(&context.session_id, cancel).await?;
-        let gate = live.gate.lock(cancel).await?;
+        let (live, gate) = if self.native.is_some() {
+            self.load_locked(&context.session_id, cancel).await?
+        } else {
+            let live = self.require_live(&context.session_id, cancel).await?;
+            let gate = live.gate.lock(cancel).await?;
+            (live, gate)
+        };
         let operation = ControlOperation::new(&live.stop);
         let token = operation.cancel.clone();
         check_cancel(cancel)?;
@@ -1180,7 +1384,7 @@ impl Core {
                 ));
             }
         }
-        let snapshot = live.control.lock().unwrap().request_snapshot()?;
+        let snapshot = live.control.lock().unwrap().port.request_snapshot()?;
         {
             let mut state = live.state.lock().unwrap();
             state.require_open()?;
@@ -1205,12 +1409,23 @@ impl Core {
             files: live.files.clone(),
             events: live.bus.clone(),
         };
+        if let Some(ops) = &self.bridges.ops {
+            ops.metrics.aside_started("btw");
+        }
         let result = forward_cancel(
             cancel,
             &token,
             self.deps.agents.aside(request, token.clone()),
         )
         .await;
+        if let Some(ops) = &self.bridges.ops {
+            let outcome = match &result {
+                Ok(_) => "success",
+                Err(err) if err.kind == ErrorKind::Cancelled => "cancelled",
+                Err(_) => "error",
+            };
+            ops.metrics.aside_finished("btw", outcome);
+        }
         let mut state = live.state.lock().unwrap();
         state.asides.shift_remove(&request_id);
         operation.finished.cancel();
@@ -1404,16 +1619,17 @@ async fn commit_settings(live: &Live, meta: &Document, cancel: &CancellationToke
     live.write_metadata(meta).await
 }
 
-fn install_agent(
+pub(super) fn install_agent(
     live: &Live,
     owner: &mut Option<Box<dyn Agent>>,
-    replacement: Box<dyn Agent>,
+    replacement: super::native::OpenedAgent,
 ) -> Option<Box<dyn Agent>> {
-    *live.control.lock().unwrap() = replacement.control();
-    owner.replace(replacement)
+    replacement.install_projection(&mut live.state.lock().unwrap());
+    *live.control.lock().unwrap() = replacement.control;
+    owner.replace(replacement.agent)
 }
 
-async fn close_replaced(live: &Live, agent: Box<dyn Agent>) {
+pub(super) async fn close_replaced(live: &Live, agent: Box<dyn Agent>) {
     if let Err(err) = agent.close().await {
         live.state.lock().unwrap().fenced = true;
         tracing::error!(session_id=live.id(), %err, "replaced agent did not close cleanly");

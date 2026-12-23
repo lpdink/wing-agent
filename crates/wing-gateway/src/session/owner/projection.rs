@@ -70,7 +70,7 @@ pub(super) fn validate_kinds(kinds: Option<&BTreeSet<String>>) -> Result<()> {
 }
 
 pub(super) fn tools(live: &Live, settings: &AgentSettings) -> Vec<String> {
-    let control = live.control.lock().unwrap().clone();
+    let control = live.control.lock().unwrap().port.clone();
     control.request_snapshot().map_or_else(
         |_| settings.tool_refs.clone(),
         |snapshot| {

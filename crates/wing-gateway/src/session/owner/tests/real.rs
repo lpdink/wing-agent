@@ -30,6 +30,7 @@ struct Progress(Vec<ContentBlock>);
 impl ModelProgress for Progress {
     fn snapshot(&self) -> StreamSnapshot {
         StreamSnapshot {
+            attempt: Some(1),
             blocks: self.0.clone(),
             ..StreamSnapshot::default()
         }
@@ -38,7 +39,7 @@ impl ModelProgress for Progress {
 
 #[async_trait]
 impl ModelProvider for Provider {
-    async fn generate(&self, _: ModelRequest, _: CancellationToken) -> Result<ModelCall> {
+    async fn generate(&self, _: ModelRequest, cancel: CancellationToken) -> Result<ModelCall> {
         let script = self
             .0
             .lock()
@@ -83,7 +84,10 @@ impl ModelProvider for Provider {
                     args_fragment: String::new(), is_final: true,
                 });
             }
-            if hold { futures_util::future::pending::<()>().await; }
+            if hold {
+                cancel.cancelled().await;
+                Err(error(ErrorKind::Cancelled, "model stream cancelled"))?;
+            }
             yield ModelFrame::Completed { blocks, usage: Usage { prompt_tokens:20, completion_tokens:3, cached_tokens:4, stop_reason:Some(stop.into()), ..Default::default() },
                 tool_attempted:stop == "tool_calls", cache_parts:vec![] };
         });

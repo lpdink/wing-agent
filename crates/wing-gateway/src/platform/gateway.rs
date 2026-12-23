@@ -5,10 +5,9 @@ use futures_util::FutureExt;
 use tokio::{sync::Mutex, task::JoinHandle};
 
 use crate::{
-    agent,
     boundary::{
         BackgroundService, CancellationToken, ErrorKind, GatewayError, Result, Shutdown,
-        agent::AgentDependencies, services::ServiceDependencies, session::SessionDependencies,
+        agent::AgentDependencies, services::ServiceDependencies,
     },
     config::{self, Boot, BootMode, Problem},
     provider,
@@ -94,6 +93,7 @@ async fn operational(
             .register_shutdown(handle)
             .map_err(|error| ("lifecycle", error))
     };
+    let storage = Arc::new(storage);
     register(storage.shutdown.clone())?;
 
     let config = boot.source;
@@ -114,32 +114,28 @@ async fn operational(
     let tools =
         tools::new(config.clone(), storage.spills.clone()).map_err(|error| ("tools", error))?;
     register(tools.clone())?;
-    let agents = agent::new(AgentDependencies {
-        config: config.clone(),
-        provider: provider.port.clone(),
-        tools: tools.clone(),
-        cache: cache.clone(),
-        spills: storage.spills,
-    })
-    .map_err(|error| ("agent", error))?;
     let wake =
         services::new_wake(config.clone(), storage.db.clone()).map_err(|error| ("wake", error))?;
-
-    let sessions = session::new(SessionDependencies {
-        file_store: storage.file.clone(),
-        memory_store: storage.memory,
-        config: config.clone(),
-        agents,
-        memory: Some(memory.port.clone()),
-        cache,
-        wake: wake.clone(),
-    })
+    let sessions = session::new_integrated(
+        storage.clone(),
+        boot.service.clone(),
+        AgentDependencies {
+            config: config.clone(),
+            provider: provider.port.clone(),
+            tools: tools.clone(),
+            cache,
+            spills: storage.spills.clone(),
+        },
+        Some(memory.port.clone()),
+        wake.clone(),
+        ops.clone(),
+    )
     .map_err(|error| ("sessions", error))?;
     let services = services::new(
         ServiceDependencies {
             config,
             database: storage.db.clone(),
-            history: storage.history,
+            history: storage.history.clone(),
             provider: provider.port,
             wake_sessions: sessions.clone(),
             maintenance: sessions.clone(),
@@ -159,9 +155,10 @@ async fn operational(
     services
         .bind_ops(
             ops.clone(),
-            storage.file,
+            storage.file.clone(),
             Arc::new(LiveMetrics {
                 websocket: registry.clone(),
+                sessions: sessions.clone(),
                 core: context.paths.core.clone(),
                 database_readiness,
             }),
@@ -212,6 +209,7 @@ async fn operational(
 
 struct LiveMetrics {
     websocket: Arc<ws::Registry>,
+    sessions: Arc<session::Sessions>,
     core: PathBuf,
     database_readiness: DatabaseReadiness,
 }
@@ -219,10 +217,13 @@ struct LiveMetrics {
 impl MetricsSource for LiveMetrics {
     fn snapshot(&self) -> RuntimeMetrics {
         let ws = self.websocket.metrics();
+        let (live, asks) = self.sessions.live_counts();
         RuntimeMetrics {
             ws_clients: Some(ws.visible_clients),
             ws_backlog: Some((ws.pending_bytes as u64, ws.largest_pending_bytes as u64)),
             core_path: Some(self.core.clone()),
+            live_sessions: Some(live),
+            open_asks: Some(asks),
             ..RuntimeMetrics::default()
         }
     }

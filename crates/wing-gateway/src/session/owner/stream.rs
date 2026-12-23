@@ -162,6 +162,12 @@ impl<T: Clone + Send + Sync + 'static, F: Send + 'static> Hub<T, F> {
         });
     }
 
+    pub(super) fn retire_lagged(&self) {
+        for (_, member) in self.members.lock().unwrap().drain() {
+            member.budget.lagged.store(true, Ordering::Release);
+        }
+    }
+
     pub(super) fn close(&self) {
         for (_, member) in self.members.lock().unwrap().drain() {
             member.cancel.cancel();

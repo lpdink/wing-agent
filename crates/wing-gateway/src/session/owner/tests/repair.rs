@@ -430,6 +430,7 @@ async fn removed_model_id_keeps_recorded_provider_and_model() {
         .control
         .lock()
         .unwrap()
+        .port
         .request_snapshot()
         .unwrap()
         .model;

@@ -4,6 +4,7 @@ mod bridges;
 mod history;
 mod live;
 mod metadata;
+mod native;
 mod operations;
 mod projection;
 mod stream;
@@ -35,7 +36,7 @@ use crate::boundary::{
 use crate::session::api::CreateSession;
 
 use self::{
-    history::{History, ObservedLog},
+    history::{History, ObservedLog, StorageHistory},
     live::{CONTROL_TIMEOUT, Delivery, Filter, InputClaim, ListHub, Live, State, event},
     metadata::{
         new_id, now, object, put, str_field, template_settings, title_line, valid_id,
@@ -44,6 +45,7 @@ use self::{
 };
 
 pub use bridges::{FeedbackDelivery, SessionBridges};
+pub use native::new_integrated;
 
 pub struct Sessions {
     core: Arc<Core>,
@@ -52,6 +54,7 @@ pub struct Sessions {
 struct Core {
     deps: SessionDependencies,
     bridges: SessionBridges,
+    native: Option<native::Native>,
     live: Mutex<HashMap<String, Arc<Live>>>,
     gates: Mutex<HashMap<String, Arc<Gate>>>,
     list: Arc<ListHub>,
@@ -76,6 +79,15 @@ struct Gate {
 struct StorageGeneration {
     backend: &'static str,
     number: u64,
+}
+
+impl Resolved {
+    fn backend(&self) -> crate::storage::SessionBackend {
+        match self.backend {
+            "memory" => crate::storage::SessionBackend::Memory,
+            _ => crate::storage::SessionBackend::File,
+        }
+    }
 }
 
 impl Resolved {
@@ -131,6 +143,12 @@ struct Resolved {
     entry: StoredSession,
 }
 
+struct ForkOpening {
+    template: String,
+    settings: AgentSettings,
+    stage: Option<crate::storage::ForkStage>,
+}
+
 pub fn new(deps: SessionDependencies) -> Result<Arc<Sessions>> {
     new_with_bridges(deps, SessionBridges::default())
 }
@@ -139,10 +157,19 @@ pub fn new_with_bridges(
     deps: SessionDependencies,
     bridges: SessionBridges,
 ) -> Result<Arc<Sessions>> {
-    Ok(Arc::new(Sessions {
+    Ok(build(deps, bridges, None))
+}
+
+fn build(
+    deps: SessionDependencies,
+    bridges: SessionBridges,
+    native: Option<native::Native>,
+) -> Arc<Sessions> {
+    Arc::new(Sessions {
         core: Arc::new(Core {
             deps,
             bridges,
+            native,
             live: Mutex::default(),
             gates: Mutex::default(),
             list: Arc::default(),
@@ -155,7 +182,7 @@ pub fn new_with_bridges(
             controls: Arc::new(Semaphore::new(64)),
             projection: Arc::new(Semaphore::new(2)),
         }),
-    }))
+    })
 }
 
 fn error(kind: ErrorKind, detail: impl Into<String>) -> GatewayError {
@@ -181,6 +208,25 @@ fn archived(id: &str) -> GatewayError {
 }
 
 impl Sessions {
+    pub(crate) fn live_counts(&self) -> ([u64; 3], u64) {
+        use crate::boundary::session::SessionStatus;
+        let live: Vec<_> = self.core.live.lock().unwrap().values().cloned().collect();
+        let mut counts = [0; 3];
+        let mut asks = 0;
+        for live in live {
+            let state = live.state.lock().unwrap();
+            let index = match state.status() {
+                SessionStatus::Idle => 0,
+                SessionStatus::Working => 1,
+                SessionStatus::Waiting => 2,
+                SessionStatus::Inactive => continue,
+            };
+            counts[index] += 1;
+            asks += state.asks.len() as u64;
+        }
+        (counts, asks)
+    }
+
     pub(crate) async fn drain_archives(&self) {
         {
             let _admission = self.core.admission.lock().unwrap();
@@ -351,11 +397,19 @@ impl Core {
         mut meta: Document,
         gate: Arc<Gate>,
         creating: bool,
-        inherited: Option<(String, AgentSettings)>,
+        fork: Option<ForkOpening>,
         cancel: &CancellationToken,
     ) -> Result<Arc<Live>> {
         gate.check_generation(resolved.generation())?;
         let id = resolved.entry.id.clone();
+        let (inherited, stage) = match fork {
+            Some(ForkOpening {
+                template,
+                settings,
+                stage,
+            }) => (Some((template, settings)), stage),
+            None => (None, None),
+        };
         let (template, settings, aligned) = if let Some((template, settings)) = inherited {
             (template, settings, None)
         } else {
@@ -381,13 +435,38 @@ impl Core {
         };
         if creating && !meta.contains_key("creation") {
             put(&mut meta, "template_name", template.clone().into());
-            let mut creation = object(json!({"created_at": now(),"template_name":template,
+            let created_at = str_field(&meta, "last_interaction").map_or_else(now, str::to_owned);
+            let mut creation = object(json!({"created_at": created_at,"template_name":template,
                 "workspace":meta.get("workspace"),"model_id":settings.model.model_id}));
             creation.retain(|_, value| !value.is_null());
             meta.insert("creation".into(), Value::Object(creation));
         }
-        let raw_log = resolved.store.open_log(&resolved.entry, cancel).await?;
-        let files = resolved.store.files(&resolved.entry, cancel).await?;
+        let tracked = self.native.as_ref().map(|native| {
+            StorageHistory::new(
+                native.storage.clone(),
+                resolved.backend(),
+                StoredSession {
+                    id: resolved.entry.id.clone(),
+                    area: resolved.entry.area,
+                    generation: resolved.entry.generation,
+                },
+            )
+        });
+        let storage_fenced = if let Some(tracked) = &tracked
+            && stage.is_none()
+        {
+            tracked.recover(cancel).await?
+        } else {
+            false
+        };
+        let (raw_log, files) = if let Some(stage) = &stage {
+            (stage.history.clone(), stage.files.clone())
+        } else {
+            (
+                resolved.store.open_log(&resolved.entry, cancel).await?,
+                resolved.store.files(&resolved.entry, cancel).await?,
+            )
+        };
         let cut = ObservedLog::recovery_cut(&*raw_log, cancel).await?;
         let metadata_fenced = match ObservedLog::check_metadata_write(&*raw_log, cancel).await {
             Ok(()) => false,
@@ -398,7 +477,7 @@ impl Core {
             history::records_through(&*raw_log, cut.clone(), cancel.child_token()).await?;
         let (history, tip) = History::load(records).await?;
         let mut state = State::new(meta.clone(), settings.clone(), history, tip);
-        state.history_marker = cut.is_some();
+        state.history_marker = cut.is_some() || storage_fenced;
         state.history_cut = cut;
         state.metadata_fenced = metadata_fenced;
         state.fenced = state.history_marker || metadata_fenced;
@@ -420,13 +499,18 @@ impl Core {
             cpu: self.projection.clone(),
             generation: resolved.generation(),
             gate: gate.clone(),
+            tracked,
         });
         let (wake_tx, wake_rx) = mpsc::channel(32);
-        let bus = Live::bus(state.clone(), self.list.clone(), id.clone(), wake_tx);
-        let agent = self
-            .deps
-            .agents
-            .open(
+        let bus = Live::bus(
+            state.clone(),
+            self.list.clone(),
+            id.clone(),
+            wake_tx,
+            self.bridges.ops.clone(),
+        );
+        let opened = self
+            .open_agent(
                 AgentSession {
                     session_id: id.clone(),
                     settings,
@@ -438,14 +522,14 @@ impl Core {
                 cancel,
             )
             .await?;
-        let control = agent.control();
+        opened.install_projection(&mut state.lock().unwrap());
         let live = Arc::new(Live {
             stored: resolved,
             state,
             log,
             files,
-            control: bus.install_control(control),
-            agent: tokio::sync::Mutex::new(Some(agent)),
+            control: bus.install_control(opened.control),
+            agent: tokio::sync::Mutex::new(Some(opened.agent)),
             gate,
             bus,
             stop: self.stop.child_token(),
@@ -461,7 +545,11 @@ impl Core {
                 live.close(false).await?;
                 return Err(error(ErrorKind::Cancelled, "session creation cancelled"));
             }
-            if let Err(err) = live.save(meta.clone()).await {
+            let saved = match stage {
+                Some(stage) => Self::publish_fork(stage, &live.stored.entry, &meta, cancel).await,
+                None => live.save(meta.clone()).await,
+            };
+            if let Err(err) = saved {
                 if let Err(close) = live.close(false).await {
                     tracing::error!(session_id=id, %close, "failed to close uncommitted session");
                 }
@@ -491,6 +579,42 @@ impl Core {
         ));
         live.notify_list();
         Ok(live)
+    }
+
+    async fn publish_fork(
+        stage: crate::storage::ForkStage,
+        expected: &StoredSession,
+        meta: &Document,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        if let Err(error) = stage.save_metadata(meta.clone(), cancel).await {
+            if let Err(cleanup) = stage.discard().await {
+                tracing::warn!(session_id = %expected.id, %cleanup, "fork staging cleanup failed");
+            }
+            return Err(error);
+        }
+        let ticket = stage.publish_ticket();
+        let published = match stage.publish(cancel).await {
+            Ok(stored) => stored,
+            Err(error) => match ticket.settle(&CancellationToken::new()).await {
+                Ok(Some(stored)) => stored,
+                Ok(None) => return Err(error),
+                Err(settle) => {
+                    tracing::error!(session_id = %expected.id, %error, %settle, "could not settle fork publication");
+                    return Err(settle);
+                }
+            },
+        };
+        if published.id != expected.id
+            || published.generation != expected.generation
+            || published.area != expected.area
+        {
+            return Err(error(
+                ErrorKind::WriteUncertain,
+                "fork published under an unexpected storage generation",
+            ));
+        }
+        Ok(())
     }
 
     async fn create(
@@ -622,17 +746,34 @@ impl Core {
                 return Err(error(ErrorKind::Conflict, "session agent is in use"));
             }
         }
-        let agent = agent
-            .as_mut()
-            .ok_or_else(|| error(ErrorKind::Conflict, "session agent closed"))?;
         let previous = live.state.lock().unwrap().settings.clone();
-        agent.configure(settings.clone(), cancel).await?;
-        if let Err(err) = live.write_metadata(&meta).await {
-            if let Err(rollback) = agent.configure(previous, &CancellationToken::new()).await {
-                live.state.lock().unwrap().fenced = true;
-                tracing::error!(session_id=live.id(), %rollback, "session configuration rollback failed");
+        if settings.tool_refs != previous.tool_refs {
+            let replacement = self
+                .open_replacement(live, settings.clone(), live.log.clone(), cancel)
+                .await?;
+            if let Err(err) = live.write_metadata(&meta).await {
+                operations::close_replaced(live, replacement.agent).await;
+                return Err(err);
             }
-            return Err(err);
+            if let Some(retired) = operations::install_agent(live, &mut agent, replacement) {
+                operations::close_replaced(live, retired).await;
+            }
+        } else {
+            let agent = agent
+                .as_mut()
+                .ok_or_else(|| error(ErrorKind::Conflict, "session agent closed"))?;
+            native::with_owner(live, agent.configure(settings.clone(), cancel)).await?;
+            if let Err(err) = live.write_metadata(&meta).await {
+                if let Err(rollback) =
+                    native::with_owner(live, agent.configure(previous, &CancellationToken::new()))
+                        .await
+                {
+                    live.state.lock().unwrap().fenced = true;
+                    tracing::error!(session_id=live.id(), %rollback, "session configuration rollback failed");
+                }
+                return Err(err);
+            }
+            live.control.lock().unwrap().port = agent.control();
         }
         {
             let mut state = live.state.lock().unwrap();
@@ -640,7 +781,6 @@ impl Core {
             state.settings = settings;
             state.apply_permission = false;
         }
-        *live.control.lock().unwrap() = agent.control();
         live.notify_list();
         Ok(())
     }
@@ -667,7 +807,7 @@ impl Core {
             && message.content.trim().is_empty()
             && message.media.is_empty()
         {
-            return Err(invalid("empty message"));
+            return Err(invalid("message must provide content or media"));
         }
         Ok(())
     }
@@ -719,6 +859,7 @@ impl Sessions {
                 let (live, _guard) = core
                     .load_locked(&message.context.session_id, &cancel)
                     .await?;
+                core.recover_history(&live, &cancel).await?;
                 message.context.session_id = live.id().into();
                 if message.sender.is_none() {
                     message.sender = Some(if message.origin_session_id.is_some() {
@@ -1041,7 +1182,8 @@ impl Core {
             live.bus.send(
                 &Audience::Session,
                 event(live.id(), &request_id, "delivered", Document::new(), false),
-            )
+            );
+            self.audit_feedback(live.id(), tool_call_id.clone(), origin.clone(), sender);
         };
         let answer = FeedbackAnswer {
             context: RequestContext {
@@ -1052,12 +1194,18 @@ impl Core {
             content: message.content,
             origin_session_id: message.origin_session_id,
         };
-        let result = if let Some(feedback) = &self.bridges.feedback {
+        let result = if let Some(native) = &control.native {
+            native::answer(native, answer, delivered, cancel)
+        } else if let Some(feedback) = &self.bridges.feedback {
             feedback
-                .answer(control, answer, &mut delivered, cancel)
+                .answer(control.port, answer, &mut delivered, cancel)
                 .await
         } else {
-            control.answer(answer, cancel).await.map(|()| delivered())
+            control
+                .port
+                .answer(answer, cancel)
+                .await
+                .map(|()| delivered())
         };
         result.map_err(|err| {
             if err.kind == ErrorKind::InvalidInput
@@ -1069,7 +1217,6 @@ impl Core {
             }
         })?;
         drop(claim);
-        self.audit_feedback(live.id(), tool_call_id, origin, sender);
         let _gate = live.gate.serial.lock().await;
         if self
             .live(live.id())

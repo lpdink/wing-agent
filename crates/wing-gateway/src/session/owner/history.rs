@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex, Weak},
 };
 
@@ -7,9 +7,13 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 
+use crate::agent::compact::TailUpdate;
 use crate::boundary::{
-    CancellationToken, Document, ErrorKind, Result, ResultStream, event::Event, storage::HistoryLog,
+    CancellationToken, Document, ErrorKind, Result, ResultStream,
+    event::Event,
+    storage::{HistoryLog, StoredSession},
 };
+use crate::storage::{AppendOutcome, AppendRecovery, SessionBackend, Storage, TrackedHistory};
 
 use super::{
     State, error,
@@ -17,7 +21,16 @@ use super::{
 };
 
 #[derive(Default)]
-pub(super) struct History(Mutex<HashMap<String, Arc<Document>>>);
+pub(super) struct History(Mutex<HistoryIndex>);
+
+#[derive(Default)]
+struct HistoryIndex {
+    by_id: HashMap<String, Arc<Document>>,
+    rows: usize,
+    tail: VecDeque<Arc<Document>>,
+}
+
+const TAIL_ROWS: usize = 17;
 
 impl History {
     pub(super) async fn load(
@@ -29,23 +42,76 @@ impl History {
             let record = record?;
             if let (Some(id), Some(_)) = (str_field(&record, "uuid"), str_field(&record, "role")) {
                 tip = Some(id.to_owned());
-                history.insert(record);
             }
+            history.insert(record);
         }
         Ok((history, tip))
     }
 
     fn insert(&self, record: Document) {
-        if let Some(id) = str_field(&record, "uuid") {
-            self.0
-                .lock()
-                .unwrap()
-                .insert(id.to_owned(), Arc::new(record));
+        let record = Arc::new(record);
+        let mut index = self.0.lock().unwrap();
+        index.rows += 1;
+        if let (Some(id), Some(_)) = (str_field(&record, "uuid"), str_field(&record, "role")) {
+            index.by_id.insert(id.to_owned(), record.clone());
         }
+        if index.tail.len() == TAIL_ROWS {
+            index.tail.pop_front();
+        }
+        index.tail.push_back(record);
     }
 
     pub(super) fn get(&self, id: &str) -> Option<Arc<Document>> {
-        self.0.lock().unwrap().get(id).cloned()
+        self.0.lock().unwrap().by_id.get(id).cloned()
+    }
+
+    pub(super) fn confirmed_tail(
+        &self,
+        rows: usize,
+        tip: Option<&str>,
+        current: Option<&str>,
+    ) -> TailUpdate {
+        let tail = {
+            let index = self.0.lock().unwrap();
+            if rows == index.rows {
+                return if tip == current {
+                    TailUpdate::Events(Vec::new())
+                } else {
+                    TailUpdate::Reopen
+                };
+            }
+            let start = index.rows - index.tail.len();
+            if rows > index.rows || (rows == 0 && start != 0) || (rows != 0 && rows <= start) {
+                return TailUpdate::Reopen;
+            }
+            let offset = rows - start;
+            if offset
+                .checked_sub(1)
+                .and_then(|i| index.tail.get(i))
+                .and_then(|row| str_field(row, "uuid"))
+                != tip
+            {
+                return TailUpdate::Reopen;
+            }
+            index.tail.iter().skip(offset).cloned().collect::<Vec<_>>()
+        };
+        let mut previous = tip;
+        for row in &tail {
+            if str_field(row, "parent_uuid") != previous
+                || str_field(row, "role") != Some("event")
+                || !matches!(
+                    str_field(row, "type"),
+                    Some("done" | "error" | "interrupted" | "compact_done" | "turn_result")
+                )
+            {
+                return TailUpdate::Reopen;
+            }
+            previous = str_field(row, "uuid");
+        }
+        if previous != current {
+            return TailUpdate::Reopen;
+        }
+        TailUpdate::Events(tail.iter().map(|row| (**row).clone()).collect())
     }
 
     pub(super) fn chain(&self, tip: Option<String>, across_compaction: bool) -> Vec<Arc<Document>> {
@@ -80,6 +146,133 @@ pub(super) struct ObservedLog {
     pub(super) cpu: Arc<tokio::sync::Semaphore>,
     pub(super) generation: super::StorageGeneration,
     pub(super) gate: Arc<super::Gate>,
+    pub(super) tracked: Option<StorageHistory>,
+}
+
+pub(super) struct StorageHistory {
+    storage: Arc<Storage>,
+    backend: SessionBackend,
+    entry: StoredSession,
+    log: tokio::sync::OnceCell<TrackedHistory>,
+}
+
+impl StorageHistory {
+    pub(super) fn new(
+        storage: Arc<Storage>,
+        backend: SessionBackend,
+        entry: StoredSession,
+    ) -> Self {
+        Self {
+            storage,
+            backend,
+            entry,
+            log: Default::default(),
+        }
+    }
+
+    pub(super) async fn recover(&self, cancel: &CancellationToken) -> Result<bool> {
+        let Some(pending) = self
+            .storage
+            .pending_append(self.backend, &self.entry, cancel)
+            .await?
+        else {
+            return Ok(false);
+        };
+        match self
+            .storage
+            .recover_append(
+                self.backend,
+                &self.entry,
+                &pending,
+                AppendRecovery::RollBack,
+                cancel,
+            )
+            .await
+        {
+            Ok(AppendOutcome::RolledBack) => Ok(false),
+            Ok(_) => Ok(true),
+            Err(err) if err.kind == ErrorKind::WriteUncertain => Ok(true),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn append(
+        &self,
+        records: Vec<Document>,
+        cancel: &CancellationToken,
+    ) -> (Result<()>, bool) {
+        let result = self
+            .log
+            .get_or_try_init(|| {
+                self.storage
+                    .tracked_history(self.backend, &self.entry, cancel)
+            })
+            .await;
+        let attempt = match result.and_then(|log| log.prepare(records)) {
+            Ok(attempt) => attempt,
+            Err(err) => return (Err(err), false),
+        };
+        let ticket = attempt.ticket();
+        let Err(failure) = attempt.commit(cancel).await else {
+            return (Ok(()), false);
+        };
+        let settle = CancellationToken::new();
+        let outcome = self
+            .storage
+            .verify_append(self.backend, &self.entry, &ticket, &settle)
+            .await;
+        match outcome {
+            Ok(AppendOutcome::Committed) => return (Ok(()), false),
+            Ok(AppendOutcome::RolledBack) if failure.kind != ErrorKind::WriteUncertain => {
+                return (Err(failure), false);
+            }
+            Ok(AppendOutcome::RolledBack) => return (Err(rolled_back(failure)), false),
+            _ => {}
+        }
+        // Only storage can prove that the physical tail belongs to this attempt.
+        let pending = self
+            .storage
+            .pending_append(self.backend, &self.entry, &settle)
+            .await;
+        if let Ok(Some(pending)) = pending {
+            if &pending == ticket.candidate()
+                && matches!(
+                    self.storage
+                        .recover_append(
+                            self.backend,
+                            &self.entry,
+                            &pending,
+                            AppendRecovery::RollBack,
+                            &settle
+                        )
+                        .await,
+                    Ok(AppendOutcome::RolledBack)
+                )
+            {
+                return (Err(rolled_back(failure)), false);
+            }
+            return (Err(unsettled(failure)), true);
+        }
+        (Err(unsettled(failure)), false)
+    }
+}
+
+fn rolled_back(failure: crate::boundary::GatewayError) -> crate::boundary::GatewayError {
+    let mut result = error(
+        ErrorKind::Internal,
+        "session history append failed and was rolled back",
+    );
+    result.source = Some(failure.into());
+    result
+}
+
+fn unsettled(failure: crate::boundary::GatewayError) -> crate::boundary::GatewayError {
+    let mut result = error(
+        ErrorKind::WriteUncertain,
+        "session history write outcome unknown; append recovery is required",
+    );
+    result.source = Some(failure.into());
+    result
 }
 
 pub(super) const HISTORY_FENCE: &str = "owner_history_uncertain";
@@ -252,10 +445,21 @@ impl ObservedLog {
                 format!("history batch preparation failed: {err}"),
             )
         })?;
-        // Storage owns already started writes until the append outcome is known.
-        if let Err(err) = self.storage.append(storage, cancel).await {
+        let (outcome, storage_fenced) = if let Some(tracked) = &self.tracked {
+            tracked.append(storage, cancel).await
+        } else {
+            (self.storage.append(storage, cancel).await, false)
+        };
+        if let Err(err) = outcome {
             if err.kind == ErrorKind::WriteUncertain {
-                state.lock().unwrap().fenced = true;
+                {
+                    let mut state = state.lock().unwrap();
+                    state.fenced = true;
+                    state.history_marker |= storage_fenced;
+                }
+                if storage_fenced {
+                    return Err(err);
+                }
                 let ids = mirror
                     .iter()
                     .filter_map(|row| str_field(row, "uuid").map(str::to_owned))
@@ -268,7 +472,14 @@ impl ObservedLog {
         let mut tip = None;
         let mut stream_committed = false;
         let mut input_committed = false;
+        let mut input_ids = Vec::new();
         for record in mirror {
+            if self.tracked.is_some()
+                && str_field(&record, "type") == Some("user_message_accepted")
+                && let Some(id) = str_field(&record, "origin_request_id")
+            {
+                input_ids.push(id.to_owned());
+            }
             tip = str_field(&record, "uuid").map(str::to_owned);
             match str_field(&record, "role") {
                 Some("assistant" | "tool") => stream_committed = true,
@@ -287,7 +498,9 @@ impl ObservedLog {
         if stream_committed {
             state.clear_stream();
         }
-        if input_committed {
+        if self.tracked.is_some() {
+            state.commit_confirmed_inputs(input_ids);
+        } else if input_committed {
             state.commit_preparing();
         }
         Ok(())
@@ -368,6 +581,10 @@ impl HistoryLog for ObservedLog {
         self.storage.delete_aux(key, cancel).await
     }
     async fn seal(&self) -> Result<()> {
+        let _writer = self.writer.lock().await;
+        if let Some(log) = self.tracked.as_ref().and_then(|tracked| tracked.log.get()) {
+            log.history.seal().await?;
+        }
         self.storage.seal().await
     }
 }

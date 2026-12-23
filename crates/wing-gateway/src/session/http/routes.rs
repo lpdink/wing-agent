@@ -25,7 +25,22 @@ pub(super) async fn create(
     request: RequestCancel,
     Body(dto::Create(body)): Body<dto::Create>,
 ) -> HttpResult {
-    let identity = state.sessions.create(body, &request.token).await?;
+    let identity = state
+        .sessions
+        .create(body, &request.token)
+        .await
+        .map_err(|error| {
+            if error.kind == ErrorKind::Unavailable
+                && error
+                    .source
+                    .as_ref()
+                    .and_then(|source| source.downcast_ref::<std::io::Error>())
+                    .is_some_and(|cause| cause.kind() == std::io::ErrorKind::PermissionDenied)
+            {
+                return HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error");
+            }
+            error.into()
+        })?;
     Ok(Json(json!({
         "session_id": identity.session_id,
         "template_name": identity.template_name.unwrap_or_default(),
@@ -147,8 +162,37 @@ pub(super) async fn subscribe(
         () = stream_cancel.cancelled() => return Err(subscription_cancelled(&connection.closed)),
         result = state.sessions.subscribe(subscription, stream_cancel.clone()) => result.map_err(HttpError::missing_session)?,
     };
+    let mut initial = Vec::with_capacity(if replay { 3 } else { 2 });
+    let mut cut = super::replay::Cut::default();
+    for expected in [
+        replay.then_some("sync_session"),
+        Some("session_init"),
+        Some("context_stats"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let next = tokio::select! {
+            biased;
+            () = request.token.cancelled() => return Err(HttpError::new(StatusCode::SERVICE_UNAVAILABLE, "request cancelled")),
+            () = stream_cancel.cancelled() => return Err(subscription_cancelled(&connection.closed)),
+            next = events.next() => next,
+        };
+        let first = next.transpose().map_err(HttpError::missing_session)?;
+        let first = first
+            .filter(|event| event.kind == expected)
+            .ok_or_else(|| {
+                HttpError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "session subscription initial frames are incomplete",
+                )
+            })?;
+        if replay {
+            cut.observe(&first);
+        }
+        initial.push(first);
+    }
     let events = Box::pin(async_stream::stream! {
-        let mut cut = super::replay::Cut::default();
         let failure = loop {
             let next = tokio::select! {
                 biased;
@@ -180,7 +224,11 @@ pub(super) async fn subscribe(
     if !change.apply(&canonical, true, || {
         state
             .connections
-            .bind_session(&connection.key, EventSubscription { session_id, events })
+            .bind_session_with_initial(
+                &connection.key,
+                EventSubscription { session_id, events },
+                initial,
+            )
             .map_err(HttpError::connection)
     })? {
         return Err(subscription_cancelled(&connection.closed));
@@ -465,6 +513,9 @@ pub(super) async fn aside(
         .map_err(|error| match error.kind {
             ErrorKind::Cancelled if !request.token.is_cancelled() => {
                 HttpError::new(StatusCode::CONFLICT, error.detail)
+            }
+            ErrorKind::Internal if error.detail.starts_with("aside failed: ") => {
+                HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, error.detail)
             }
             _ => HttpError::missing_session(error),
         })?;

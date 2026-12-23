@@ -25,6 +25,29 @@ pub trait FeedbackDelivery: Send + Sync {
     ) -> Result<()>;
 }
 
+pub(super) fn audit_accepted(ops: &Ops, id: &str, event: &crate::boundary::event::Event) {
+    ops.metrics.user_message_accepted();
+    let sender = match str_field(&event.fields, "sender") {
+        Some("user") => Some(MessageSender::User),
+        Some("agent") => Some(MessageSender::Agent),
+        Some("wake") => Some(MessageSender::Wake),
+        Some("system") => Some(MessageSender::System),
+        Some("compaction") => Some(MessageSender::Compaction),
+        Some("mixed") => Some(MessageSender::Mixed),
+        _ => None,
+    };
+    let fact = AuditFact::UserMessage {
+        at: event.created_at,
+        session_id: id.into(),
+        origin_session_id: str_field(&event.fields, "origin_session_id").map(str::to_owned),
+        sender,
+        tool_call_id: None,
+    };
+    if let Err(err) = ops.audit.submit(fact, &CancellationToken::new()) {
+        tracing::warn!(session_id = id, %err, "committed input audit was not accepted");
+    }
+}
+
 impl Core {
     pub(super) async fn record_creation(&self, id: &str, meta: &Document) {
         let Some(ops) = &self.bridges.ops else {

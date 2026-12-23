@@ -16,8 +16,7 @@ use tokio::{
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, Result,
     agent::{
-        Agent, AgentControl, AgentSettings, SteerBatch, SteerDisposition, TurnInbox, TurnInput,
-        TurnOutcome,
+        Agent, AgentSettings, SteerBatch, SteerDisposition, TurnInbox, TurnInput, TurnOutcome,
     },
     event::{Audience, Event, EventSink},
     message::{InboundMessage, MessageSender},
@@ -71,6 +70,7 @@ pub(super) struct State {
     pub(super) tools: IndexMap<String, Document>,
     pub(super) timings: Document,
     pub(super) stats: Document,
+    pub(super) draft_reset: Option<(String, u64)>,
     pub(super) usage: Document,
     pub(super) dirty: bool,
     pub(super) usage_revision: u64,
@@ -145,6 +145,7 @@ impl State {
             tools: IndexMap::new(),
             timings: Document::new(),
             stats: Document::new(),
+            draft_reset: None,
             usage,
             dirty: false,
             usage_revision: 0,
@@ -281,6 +282,14 @@ impl State {
         for id in &ids {
             self.remove_pending(id);
         }
+        self.remember(ids);
+    }
+
+    pub(super) fn commit_confirmed_inputs(&mut self, ids: Vec<String>) {
+        for id in &ids {
+            self.remove_pending(id);
+        }
+        self.preparing.retain(|id| !ids.contains(id));
         self.remember(ids);
     }
 
@@ -518,7 +527,7 @@ pub(super) struct Refresh {
     bytes: usize,
 }
 
-type Control = Arc<Mutex<Arc<dyn AgentControl>>>;
+type Control = Arc<Mutex<super::native::InstalledControl>>;
 
 pub(super) struct Bus {
     pub(super) subscribers: Hub<Delivery, Filter>,
@@ -526,6 +535,7 @@ pub(super) struct Bus {
     list: Arc<ListHub>,
     id: String,
     wake: mpsc::Sender<WakeSignal>,
+    ops: Option<Arc<crate::services::ops::Ops>>,
     control: OnceLock<Control>,
 }
 
@@ -543,19 +553,19 @@ impl Bus {
         self.send_delivery(audience, &kind, Delivery::Event(event));
     }
 
-    pub(super) fn install_control(&self, control: Arc<dyn AgentControl>) -> Control {
+    pub(super) fn install_control(&self, control: super::native::InstalledControl) -> Control {
         let control = Arc::new(Mutex::new(control));
         self.control.get_or_init(|| control.clone()).clone()
     }
 
-    fn refresh(&self, audience: &Audience, state: &State, event: Event) {
+    pub(super) fn refresh(&self, audience: &Audience, state: &State, event: Event) {
         if !self.subscribers.has_subscribers() {
             return;
         }
         let tools = self
             .control
             .get()
-            .and_then(|control| control.lock().unwrap().request_snapshot().ok())
+            .and_then(|control| control.lock().unwrap().port.request_snapshot().ok())
             .map_or_else(
                 || state.settings.tool_refs.clone(),
                 |snapshot| {
@@ -653,7 +663,7 @@ impl EventSink for Bus {
             && let Some(control) = self.control.get()
         {
             let control = control.lock().unwrap().clone();
-            if let Some(draft) = terminals::tool_draft(control.live_snapshot().blocks)
+            if let Some(draft) = terminals::tool_draft(control.port.live_snapshot().blocks)
                 && state.reserve_snapshot(document_size(&draft))
             {
                 if let Some(blocks) = draft.get("content_blocks").and_then(Value::as_array) {
@@ -697,6 +707,9 @@ impl EventSink for Bus {
             }
             "context_stats" => state.stats = event.fields.clone(),
             "user_message_accepted" => {
+                if let Some(ops) = &self.ops {
+                    super::bridges::audit_accepted(ops, &self.id, &event);
+                }
                 state.count("user_messages", 1);
                 if str_field(&event.fields, "sender") == Some("user") {
                     state.count("human_messages", 1);
@@ -814,6 +827,7 @@ impl Live {
         list: Arc<ListHub>,
         id: String,
         wake: mpsc::Sender<WakeSignal>,
+        ops: Option<Arc<crate::services::ops::Ops>>,
     ) -> Arc<Bus> {
         Arc::new(Bus {
             subscribers: Hub::default(),
@@ -821,6 +835,7 @@ impl Live {
             list,
             id,
             wake,
+            ops,
             control: OnceLock::new(),
         })
     }
@@ -958,33 +973,34 @@ impl Live {
                 break;
             };
             use futures_util::FutureExt;
-            let outcome = match std::panic::AssertUnwindSafe(async {
-                let settings = {
-                    let mut state = self.state.lock().unwrap();
-                    std::mem::take(&mut state.apply_permission).then(|| state.settings.clone())
-                };
-                if let Some(settings) = settings {
-                    if let Err(err) = agent.configure(settings, &cancel).await {
-                        self.state.lock().unwrap().apply_permission = true;
-                        return Err(err);
+            let outcome =
+                match std::panic::AssertUnwindSafe(super::native::with_owner(&self, async {
+                    let settings = {
+                        let mut state = self.state.lock().unwrap();
+                        std::mem::take(&mut state.apply_permission).then(|| state.settings.clone())
+                    };
+                    if let Some(settings) = settings {
+                        if let Err(err) = agent.configure(settings, &cancel).await {
+                            self.state.lock().unwrap().apply_permission = true;
+                            return Err(err);
+                        }
+                        self.control.lock().unwrap().port = agent.control();
                     }
-                    *self.control.lock().unwrap() = agent.control();
-                }
-                agent.run_turn(input, cancel).await
-            })
-            .catch_unwind()
-            .await
-            {
-                Ok(outcome) => outcome,
-                Err(_) => {
-                    self.state.lock().unwrap().fenced = true;
-                    tracing::error!(session_id = self.id(), "agent worker panicked");
-                    Err(error(
-                        ErrorKind::Internal,
-                        "the session agent stopped unexpectedly",
-                    ))
-                }
-            };
+                    agent.run_turn(input, cancel).await
+                }))
+                .catch_unwind()
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(_) => {
+                        self.state.lock().unwrap().fenced = true;
+                        tracing::error!(session_id = self.id(), "agent worker panicked");
+                        Err(error(
+                            ErrorKind::Internal,
+                            "the session agent stopped unexpectedly",
+                        ))
+                    }
+                };
             drop(agent_guard);
             let signal = self.finish_turn(&request_id, outcome).await;
             finished.cancel();

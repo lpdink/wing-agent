@@ -252,6 +252,10 @@ pub(super) async fn unsubscribe(
         .list
         .lock()
         .expect("session list bindings lock poisoned");
+    state
+        .connections
+        .unbind_list_through(&connection.key, body.generation)
+        .map_err(HttpError::connection)?;
     if list
         .pending
         .as_ref()
@@ -260,8 +264,7 @@ pub(super) async fn unsubscribe(
         let scan = list.pending.take().expect("matching scan present");
         scan.cancel.cancel();
     }
-    if let Some(active) = list.active.filter(|active| *active <= body.generation) {
-        state.connections.unbind_list(&connection.key, active);
+    if list.active.is_some_and(|active| active <= body.generation) {
         list.active = None;
     }
     list.generation = list.generation.max(body.generation);

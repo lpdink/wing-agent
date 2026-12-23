@@ -1520,8 +1520,13 @@ async fn rewind_at_real_agent_history_limit_does_not_write_or_break_cold_resume(
         .claim(id, json!({"session_name":"at history limit"}))
         .await;
     let log = f.storage.file.open_log(&entry, &f.stop).await.unwrap();
-    let mut records =
-        vec![object(json!({"role":"system","content":"old detached record"})); 131_071];
+    let detached = object(json!({"role":"system","content":"old detached record"}));
+    for _ in 0..39 {
+        log.append(vec![detached.clone(); 50_000], &f.stop)
+            .await
+            .unwrap();
+    }
+    let mut records = vec![detached; 49_999];
     records.push(object(
         json!({"role":"user","uuid":"target","content":"retained"}),
     ));
@@ -1705,7 +1710,37 @@ async fn prepared_rewind_history_is_read_only_until_activation_and_tracks_follow
     assert!(pending.delete_aux("scratch", &f.stop).await.is_err());
     assert!(pending.seal().await.is_err());
     assert!(pending.append(vec![], &f.stop).await.is_err());
+    base.write_aux(
+        "pending_compact",
+        object(json!({"end_uuid":"old-tip"})),
+        &f.stop,
+    )
+    .await
+    .unwrap();
+    pending
+        .delete_aux("pending_compact", &f.stop)
+        .await
+        .unwrap();
+    assert!(
+        pending
+            .read_aux("pending_compact", &f.stop)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        base.read_aux("pending_compact", &f.stop)
+            .await
+            .unwrap()
+            .is_some()
+    );
     pending.commit().await.unwrap();
+    assert!(
+        base.read_aux("pending_compact", &f.stop)
+            .await
+            .unwrap()
+            .is_none()
+    );
     pending
         .append(vec![object(json!({"uuid":"next","role":"user"}))], &f.stop)
         .await
