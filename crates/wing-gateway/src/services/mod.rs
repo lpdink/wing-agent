@@ -161,7 +161,7 @@ impl ServiceAssembly {
         )?;
         let trace = memory
             .observed_history_index(
-                storage.storage.history.clone(),
+                storage.storage.trace_history(),
                 storage.sessions_root.clone(),
                 Some(self.ops.metrics.clone()),
             )

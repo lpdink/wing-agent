@@ -363,7 +363,7 @@ impl RuntimeAssembler for Assembler {
                 ServiceDependencies {
                     config,
                     database: storage.db.clone(),
-                    history: storage.trace_history(),
+                    history: storage.history.clone(),
                     provider: managed.port,
                     wake_sessions: sessions.clone(),
                     maintenance: sessions.clone(),
