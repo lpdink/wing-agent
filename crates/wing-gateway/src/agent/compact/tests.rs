@@ -16,7 +16,10 @@ use super::*;
 use crate::agent::compact::{
     CompactionSignal, ContextStats, HistoryOwner, RefreshCause, RefreshCut, TailUpdate,
 };
-use crate::boundary::storage::{Database, SqliteJob};
+use crate::boundary::{
+    provider::{ProviderCall, ProviderFrame},
+    storage::{Database, SqliteJob},
+};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const AUX: &str = "pending_compact";
@@ -631,6 +634,7 @@ providers:
   - name: revoked-followup
   - name: terminal-failure
   - name: terminal-cancel
+  - name: terminal-overflow-cancel
   - name: reload-aside
 - name: retries
   protocol: openai
@@ -662,6 +666,7 @@ providers:
   - name: incomplete
   - name: interrupted-retry
   - name: anthropic-sse-overflow
+  - name: terminal-incomplete-cancel
 - name: backed-off
   protocol: openai
   base_url: http://{addr}/v1
@@ -670,6 +675,7 @@ providers:
   max_retry_delay: 5
   models:
   - name: transport-backoff-cancel
+  - name: transport-full-queue-cancel
 agents:
 - name: compact
   model: early
@@ -1078,6 +1084,9 @@ agents:
     real_permission_change(&root, &boot.service, &provider.port, &upstream_state).await;
     real_reload_during_tool_reminder(&root, &boot.service, &provider.port, &upstream_state).await;
     real_error_during_cancel(&root, &boot.service, &provider.port, &upstream_state).await;
+    real_structured_error_during_cancel(&root, &boot.service, &provider.port, &upstream_state)
+        .await;
+    real_cancel_with_full_retry_queue(&root, &boot.service, &upstream_state).await;
     provider.shutdown.shutdown().await.unwrap();
     stop.cancel();
     server.await.unwrap().unwrap();
@@ -3006,7 +3015,10 @@ async fn real_reload_during_tool_reminder(
     }
 }
 
-struct BufferedCall(Arc<dyn ModelProvider>);
+struct BufferedCall {
+    provider: Arc<dyn ModelProvider>,
+    cancel_on_error: Option<CancellationToken>,
+}
 
 #[async_trait]
 impl ModelProvider for BufferedCall {
@@ -3015,10 +3027,18 @@ impl ModelProvider for BufferedCall {
         request: ModelRequest,
         cancel: CancellationToken,
     ) -> Result<ModelCall> {
-        let call = self.0.generate(request, cancel).await?;
+        let call = self.provider.generate(request, cancel).await?;
         let frames = call.frames.collect::<Vec<_>>().await;
+        let cancel_on_error = self.cancel_on_error.clone();
+        let frames = stream::iter(frames).inspect(move |frame| {
+            if frame.is_err()
+                && let Some(cancel) = &cancel_on_error
+            {
+                cancel.cancel();
+            }
+        });
         Ok(ModelCall {
-            frames: Box::pin(stream::iter(frames)),
+            frames: Box::pin(frames),
             progress: call.progress,
         })
     }
@@ -3050,7 +3070,10 @@ async fn real_error_during_cancel(
             &fixture,
             root,
             config,
-            Arc::new(BufferedCall(provider.clone())),
+            Arc::new(BufferedCall {
+                provider: provider.clone(),
+                cancel_on_error: None,
+            }),
         );
         let mut opts = settings();
         opts.model = config.current().unwrap().model(model).unwrap();
@@ -3082,4 +3105,190 @@ async fn real_error_during_cancel(
             assert!(assistant.is_none());
         }
     }
+}
+
+async fn real_structured_error_during_cancel(
+    root: &Path,
+    config: &Arc<crate::config::ConfigService>,
+    provider: &Arc<dyn ModelProvider>,
+    upstream: &Upstream,
+) {
+    for (model, overflow) in [
+        ("terminal-overflow-cancel", true),
+        ("terminal-incomplete-cancel", false),
+    ] {
+        let fixture = Fixture::new(Vec::new());
+        let cancel = CancellationToken::new();
+        let factory = integrated_fixture(
+            &fixture,
+            root,
+            config,
+            Arc::new(BufferedCall {
+                provider: provider.clone(),
+                cancel_on_error: Some(cancel.clone()),
+            }),
+        );
+        let mut opts = settings();
+        opts.model = config.current().unwrap().model(model).unwrap();
+        opts.tool_refs.clear();
+        let mut agent = factory
+            .open_controlled(session(&fixture, fixture.log.clone(), opts), &cancel)
+            .await
+            .unwrap();
+        let reply = if overflow {
+            Reply::StreamOverflow { draft: true }
+        } else {
+            let block = json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"discarded draft"}});
+            Reply::Raw(format!("data: {block}\n\n"))
+        };
+        upstream.script(model, true, vec![reply]);
+        let outcome = agent.run_turn(fixture.input(model), cancel).await.unwrap();
+        if overflow {
+            let payload = settled(Ok(outcome));
+            assert_eq!(payload["subtype"], "error_during_execution");
+            assert!(
+                payload["errors"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("context length exceeded")
+            );
+        } else {
+            assert!(matches!(outcome, TurnOutcome::Interrupted));
+        }
+        assert_eq!(upstream.requests_for(model).len(), 1);
+        assert!(fixture.bus.kinds().contains(&"text".into()));
+        assert!(
+            fixture
+                .log
+                .all()
+                .await
+                .iter()
+                .all(|row| row["role"] != "assistant")
+        );
+        Box::new(agent).close().await.unwrap();
+    }
+}
+
+struct PauseRetryFrames {
+    provider: Arc<dyn ModelProvider>,
+    pause: Arc<Gate>,
+}
+
+#[async_trait]
+impl ModelProvider for PauseRetryFrames {
+    async fn generate(
+        &self,
+        request: ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<ModelCall> {
+        self.provider.generate(request, cancel).await
+    }
+
+    async fn generate_observed(
+        &self,
+        request: ModelRequest,
+        request_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<ProviderCall> {
+        let ProviderCall {
+            mut frames,
+            progress,
+        } = self
+            .provider
+            .generate_observed(request, request_id, cancel)
+            .await?;
+        let work = progress.clone();
+        let pause = self.pause.clone();
+        let frames = async_stream::stream! {
+            let mut paused = false;
+            while let Some(frame) = frames.next().await {
+                assert!(!matches!(frame, Ok(ProviderFrame::Retry(_))));
+                let text = matches!(frame, Ok(ProviderFrame::Model(ModelFrame::Text(_))));
+                yield frame;
+                if text && !paused {
+                    paused = true;
+                    tokio::time::timeout(TIMEOUT, async {
+                        while work.discarded_attempt() != Some(1) {
+                            tokio::task::yield_now().await;
+                        }
+                    }).await.unwrap();
+                    pause.block().await;
+                }
+            }
+        };
+        Ok(ProviderCall {
+            frames: Box::pin(frames),
+            progress,
+        })
+    }
+}
+
+async fn real_cancel_with_full_retry_queue(
+    root: &Path,
+    config: &Arc<crate::config::ConfigService>,
+    upstream: &Upstream,
+) {
+    let model = "transport-full-queue-cancel";
+    let fixture = Fixture::new(Vec::new());
+    let cancel = CancellationToken::new();
+    let provider = crate::provider::new_with_admin(config.current().unwrap(), 1, None);
+    let pause = Arc::new(Gate::default());
+    let managed = provider.managed();
+    let factory = integrated_fixture(
+        &fixture,
+        root,
+        config,
+        Arc::new(PauseRetryFrames {
+            provider: managed.port,
+            pause: pause.clone(),
+        }),
+    );
+    let mut opts = settings();
+    opts.model = config.current().unwrap().model(model).unwrap();
+    opts.tool_refs.clear();
+    let mut agent = factory
+        .open_controlled(session(&fixture, fixture.log.clone(), opts), &cancel)
+        .await
+        .unwrap();
+    // After the consumer takes AttemptStarted and one text frame, eight deltas fill the Provider queue.
+    let mut sse = (0..9)
+        .map(|index| {
+            let delta = json!({"choices":[{"delta":{"content":format!("discarded {index}")}}]});
+            format!("data: {delta}\n\n")
+        })
+        .collect::<String>();
+    sse.push_str("data: {\"error\":{\"type\":\"overloaded_error\"}}\n\n");
+    upstream.script(model, true, vec![Reply::Raw(sse)]);
+    let input = fixture.input(model);
+    let turn_cancel = cancel.clone();
+    let task = tokio::spawn(async move { agent.run_turn(input, turn_cancel).await });
+    pause.wait().await;
+    assert_eq!(provider.inflight()["backed-off"], 1);
+    assert_eq!(upstream.requests_for(model).len(), 1);
+    cancel.cancel();
+    tokio::time::timeout(TIMEOUT, async {
+        while provider.inflight()["backed-off"] != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    pause.allow();
+    let outcome = tokio::time::timeout(TIMEOUT, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Interrupted));
+    assert!(
+        fixture
+            .log
+            .all()
+            .await
+            .iter()
+            .all(|row| row["role"] != "assistant")
+    );
+    assert_eq!(upstream.requests_for(model).len(), 1);
+    assert!(!fixture.bus.kinds().contains(&"notice".into()));
+    managed.shutdown.shutdown().await.unwrap();
 }

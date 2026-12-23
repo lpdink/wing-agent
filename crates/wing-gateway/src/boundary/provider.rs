@@ -67,6 +67,11 @@ pub enum ModelFrame {
 
 pub trait ModelProgress: Send + Sync {
     fn snapshot(&self) -> StreamSnapshot;
+
+    /// The latest attempt was superseded before its retry frame could be consumed.
+    fn discarded_attempt(&self) -> Option<u32> {
+        None
+    }
 }
 
 pub struct ModelCall {

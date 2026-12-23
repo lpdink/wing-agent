@@ -8,7 +8,7 @@ use reqwest::{
     Client, Response, Url,
     header::{HeaderMap, HeaderValue},
 };
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use tokio::{
     sync::{Semaphore, mpsc},
     time::{Instant as Deadline, timeout, timeout_at},
@@ -29,6 +29,7 @@ use super::{
     wire::Payload,
 };
 
+const MAX_ERROR_BYTES: usize = 4096;
 const MAX_RESPONSE_BYTES: usize = 64 << 20;
 const MAX_EVENT_BYTES: usize = 4 << 20;
 const STREAM_IDLE: Duration = Duration::from_secs(120);
@@ -179,6 +180,12 @@ impl Transport {
             match self.attempt(&call, &budget).await {
                 Ok(completed) => return Ok(completed),
                 Err(failure) if failure.retry && attempt <= self.retry_policy.max_retries => {
+                    // Cancellation can win while the retry frame waits for queue space.
+                    call.progress
+                        .0
+                        .lock()
+                        .expect("model progress lock")
+                        .discarded = true;
                     let delay = self.retry_policy.delay_after(attempt);
                     let notice = RetryNotice {
                         attempt,
@@ -621,43 +628,106 @@ fn known_problem(value: &str) -> Option<&'static str> {
 }
 
 fn context_overflow(payload: &Value) -> bool {
-    let code = payload["code"].as_str();
-    let kind = payload["type"].as_str();
-    if [code, kind].contains(&Some("context_length_exceeded")) {
-        return true;
-    }
-    if kind != Some("invalid_request_error") {
-        return false;
-    }
-    payload["message"].as_str().is_some_and(|message| {
-        let message = message.trim_start().to_ascii_lowercase();
-        [
-            "prompt is too long",
-            "maximum context length exceeded",
-            "this model's maximum context length",
-            "context length exceeded",
-        ]
-        .iter()
-        .any(|prefix| message.starts_with(prefix))
+    context_error_fields(
+        payload["code"].as_str(),
+        payload["type"].as_str(),
+        payload["message"].as_str(),
+    )
+}
+
+fn context_error_fields(code: Option<&str>, kind: Option<&str>, message: Option<&str>) -> bool {
+    [code, kind].contains(&Some("context_length_exceeded"))
+        || (kind == Some("invalid_request_error")
+            && message.is_some_and(|message| {
+                let message = message.trim_start();
+                [
+                    "prompt is too long",
+                    "maximum context length exceeded",
+                    "this model's maximum context length",
+                    "context length exceeded",
+                ]
+                .iter()
+                .any(|prefix| {
+                    message
+                        .get(..prefix.len())
+                        .is_some_and(|text| text.eq_ignore_ascii_case(prefix))
+                })
+            }))
+}
+
+fn json_fields_prefix(object: &[u8]) -> impl Iterator<Item = (String, &[u8])> {
+    let mut rest = object.trim_ascii_start().strip_prefix(b"{");
+    std::iter::from_fn(move || {
+        let object = rest.take()?;
+        let mut key = serde_json::Deserializer::from_slice(object).into_iter::<String>();
+        let name = key.next()?.ok()?;
+        let value = object[key.byte_offset()..]
+            .trim_ascii_start()
+            .strip_prefix(b":")?
+            .trim_ascii_start();
+        let mut reader = serde_json::Deserializer::from_slice(value).into_iter::<&RawValue>();
+        match reader.next()? {
+            Ok(raw) => {
+                rest = value[reader.byte_offset()..]
+                    .trim_ascii_start()
+                    .strip_prefix(b",");
+                Some((name, raw.get().as_bytes()))
+            }
+            Err(error) if error.is_eof() => Some((name, value)),
+            Err(_) => None,
+        }
     })
+}
+
+fn context_overflow_body(body: &[u8]) -> bool {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(body) => context_overflow(&body["error"]),
+        Err(error) if body.len() == MAX_ERROR_BYTES && error.is_eof() => {
+            let Some((_, payload)) = json_fields_prefix(body)
+                .filter(|(name, _)| name == "error")
+                .last()
+            else {
+                return false;
+            };
+            let mut code = None;
+            let mut kind = None;
+            let mut message = None;
+            for (name, raw) in json_fields_prefix(payload) {
+                match name.as_str() {
+                    "code" => code = serde_json::from_slice::<String>(raw).ok(),
+                    "type" => kind = serde_json::from_slice::<String>(raw).ok(),
+                    "message" => {
+                        message = match serde_json::from_slice::<String>(raw) {
+                            Ok(text) => Some(text),
+                            Err(error) if error.is_eof() => raw
+                                .strip_prefix(b"\"")
+                                .map(|prefix| String::from_utf8_lossy(prefix).into_owned()),
+                            Err(_) => None,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            context_error_fields(code.as_deref(), kind.as_deref(), message.as_deref())
+        }
+        Err(_) => false,
+    }
 }
 
 async fn status_failure(mut response: Response, model: &str, budget: Duration) -> Failure {
     let status = response.status().as_u16();
     let body = timeout(budget, async {
         let mut text = BytesMut::new();
-        while text.len() < 4096
+        while text.len() < MAX_ERROR_BYTES
             && let Some(chunk) = response.chunk().await.ok().flatten()
         {
-            text.extend_from_slice(&chunk[..chunk.len().min(4096 - text.len())]);
+            text.extend_from_slice(&chunk[..chunk.len().min(MAX_ERROR_BYTES - text.len())]);
         }
         text
     })
     .await
     .unwrap_or_default();
-    if matches!(status, 400 | 413 | 422)
-        && serde_json::from_slice::<Value>(&body).is_ok_and(|body| context_overflow(&body["error"]))
-    {
+    if matches!(status, 400 | 413 | 422) && context_overflow_body(&body) {
         return Failure::overflow(
             format!("LLM API error {status} for model {model}: context length exceeded"),
             FailureClass::Http4xx,

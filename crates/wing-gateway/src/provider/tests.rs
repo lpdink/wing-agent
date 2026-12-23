@@ -1509,9 +1509,18 @@ async fn structured_overflow_is_terminal_and_does_not_expose_upstream_details() 
                 json!({"type":"invalid_request_error","message":format!("prompt is too long: {SECRET}")})
             }
         };
+        let long = match protocol {
+            Protocol::OpenAi => {
+                json!({"code":"context_length_exceeded","message":SECRET.repeat(500)})
+            }
+            Protocol::Anthropic => {
+                json!({"type":"invalid_request_error","message":format!("prompt is too long: {}", SECRET.repeat(500))})
+            }
+        };
         let mut server = Server::start([
             Reply::json(json!({"type":"error","error":overflow}), 400),
             Reply::sse([event(json!({"type":"error","error":overflow}))]),
+            Reply::json(json!({"type":"error","error":long}), 400),
             Reply::json(json!({"error":{"type":"authentication_error","message":SECRET},"info":"context_length_exceeded"}), 400),
         ]).await;
         let managed = managed(config(
@@ -1519,7 +1528,8 @@ async fn structured_overflow_is_terminal_and_does_not_expose_upstream_details() 
             protocol,
             json!({"max_retries":1,"max_retry_delay":0}),
         ));
-        for (is_streaming, expected) in [(false, true), (true, true), (false, false)] {
+        for (is_streaming, expected) in [(false, true), (true, true), (false, true), (false, false)]
+        {
             let mut outbound = request("overflow", vec![]);
             outbound.stream = is_streaming;
             let mut call = managed

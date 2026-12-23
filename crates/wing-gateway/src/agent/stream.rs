@@ -11,7 +11,7 @@ use crate::boundary::{
     model::{ContentBlock, ToolCall},
     provider::{
         CacheObservation, ModelFrame, ModelProgress, ModelRequest, ProviderCall, ProviderFrame,
-        RetryNotice, RetryPolicy, StreamSnapshot, Usage,
+        RetryNotice, StreamSnapshot, Usage,
     },
 };
 
@@ -24,8 +24,6 @@ use super::{
     history::{compute, document_bytes, event, object, usage_document},
 };
 
-const MAX_GENERATION_RETRIES: u32 = 32;
-const MAX_GENERATION_DELAY: Duration = Duration::from_secs(180);
 const MAX_TOOL_CALLS: usize = 64;
 const MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STREAM_FRAMES: usize = 262_144;
@@ -160,10 +158,6 @@ impl Runtime {
             .provider
             .generation_retry_policy(&provider, cancel)
             .await?;
-        let policy = RetryPolicy {
-            max_retries: policy.max_retries.min(MAX_GENERATION_RETRIES),
-            max_delay: policy.max_delay.min(MAX_GENERATION_DELAY),
-        };
         for attempt in 0..=policy.max_retries {
             if attempt > 0 {
                 check_cancel(cancel)?;
@@ -530,14 +524,18 @@ impl Runtime {
                 {
                     discarded = true;
                 }
-                Err(error) if is_incomplete_generation(&error) => discarded = true,
                 Err(error) if error.kind != ErrorKind::Cancelled => {
-                    discarded |= is_context_overflow(&error);
                     terminal_error.get_or_insert(error);
                 }
                 _ => {}
             }
         }
+        let terminal_error = terminal_error.filter(|error| {
+            let incomplete = is_incomplete_generation(error);
+            discarded |= incomplete || is_context_overflow(error);
+            !incomplete
+        });
+        discarded |= seen_attempt.is_some() && seen_attempt == call.progress.discarded_attempt();
         let partial = if discarded {
             Generated::default()
         } else {

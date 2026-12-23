@@ -1282,6 +1282,31 @@ async fn invalid_generations_retry_without_saving_reasoning_only() {
 }
 
 #[tokio::test]
+async fn logical_generations_use_the_configured_retry_budget() {
+    let scripts = (0..33)
+        .map(|_| vec![completed(Vec::new(), "stop", false)])
+        .chain(std::iter::once(text("recovered after 33 retries")))
+        .collect();
+    let fixture = Fixture::policy(scripts, true, 33);
+    let mut agent = fixture.open(settings()).await;
+    let result = settled(
+        agent
+            .run_turn(fixture.input("configured-budget"), CancellationToken::new())
+            .await,
+    );
+    assert_eq!(result["result"], "recovered after 33 retries");
+    assert_eq!(fixture.provider.requests.lock().unwrap().len(), 34);
+    let events = fixture.bus.events.lock().unwrap();
+    let notices: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "notice")
+        .collect();
+    assert_eq!(notices.len(), 33);
+    assert_eq!(notices[32].fields["attempt"], 33);
+    assert_eq!(notices[32].fields["max_attempts"], 33);
+}
+
+#[tokio::test]
 async fn malformed_and_unknown_tools_do_not_execute_or_take_steer() {
     let mut malformed = tool("malformed", "write");
     if let ContentBlock::ToolUse(call) = &mut malformed {
