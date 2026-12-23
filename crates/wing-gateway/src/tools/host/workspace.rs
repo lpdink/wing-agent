@@ -129,21 +129,6 @@ enum Operation {
     Read,
 }
 
-fn mime_type(name: &str) -> Option<&'static str> {
-    // Python's mimetypes unwraps common compression suffixes before inferring the media type.
-    let path = Path::new(name);
-    match path.extension().and_then(|ext| ext.to_str()) {
-        Some("gz" | "bz2" | "xz" | "Z" | "br") => path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .and_then(mime_type),
-        Some("svgz") => Some("image/svg+xml"),
-        Some("tgz" | "tbz2" | "txz" | "tz") => Some("application/x-tar"),
-        Some("xml" | "XML") => Some("application/xml"),
-        _ => mime_guess::from_path(path).first_raw(),
-    }
-}
-
 fn describe(path: &Path, name: &str, meta: &Metadata) -> Value {
     let (kind, target, broken) = if meta.is_symlink() {
         (
@@ -163,7 +148,7 @@ fn describe(path: &Path, name: &str, meta: &Metadata) -> Value {
     json!({"name": name, "path": path, "type": kind,
         "size": meta.is_file().then_some(meta.len()),
         "mtime": stat_timestamp(meta.modified().unwrap_or(UNIX_EPOCH).into()),
-        "mime": meta.is_file().then(|| mime_type(name)).flatten(),
+        "mime": meta.is_file().then(|| super::mime::guess(name)).flatten(),
         "symlink_target": target, "broken": broken,
     })
 }
@@ -301,18 +286,18 @@ pub(super) async fn read(
 ) -> HttpResult<Response> {
     let path = normalize(&required_query(&query, "path")?)?;
     let permit = permit(&state.workspace_reads, "workspace read")?;
-    let name = basename(&path).to_owned();
-    let (file, meta, permit) = state
+    let (file, meta, permit, name, mime) = state
         .blocking(move || {
             let (file, meta) = open_file(&path)?;
-            Ok((file, meta, permit))
+            let name = basename(&path).to_owned();
+            let mime = super::mime::guess(&name).unwrap_or("application/octet-stream");
+            Ok((file, meta, permit, name, mime))
         })
         .await?;
     let size = meta.len();
     let time: DateTime<Utc> = meta.modified().unwrap_or(UNIX_EPOCH).into();
     let last_modified = time.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
     let etag = workspace_etag(time, size);
-    let mime = mime_type(&name).unwrap_or("application/octet-stream");
     let content_type = if mime.starts_with("text/") {
         format!("{mime}; charset=utf-8")
     } else {

@@ -1,0 +1,196 @@
+use std::{sync::Arc, time::Duration};
+
+use bytes::{Bytes, BytesMut};
+use futures_util::{
+    SinkExt, StreamExt,
+    stream::{SplitSink, SplitStream},
+};
+use hyper::upgrade::Upgraded;
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::{
+    sync::mpsc,
+    time::{Instant, timeout, timeout_at},
+};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{
+        Message,
+        protocol::{CloseFrame, frame::coding::CloseCode},
+    },
+};
+
+use crate::boundary::CancellationToken;
+
+use super::{
+    process::Size,
+    service::{Attachment, Close, Output, Terminals, Viewer},
+};
+
+type Socket = WebSocketStream<TokioIo<Upgraded>>;
+type Writer = SplitSink<Socket, Message>;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const OUTPUT_WINDOW: Duration = Duration::from_millis(4);
+const OUTPUT_CHUNK: usize = 64 * 1024;
+
+pub(super) async fn serve(
+    socket: Socket,
+    terminals: Arc<Terminals>,
+    id: String,
+    size: Option<Size>,
+    stop: CancellationToken,
+) {
+    let (mut send, mut receive) = socket.split();
+    let attachment = match size {
+        Some(size) => terminals
+            .attach(&id, size)
+            .ok_or(Close(4004, "terminal not found")),
+        None if terminals.contains(&id) => Err(Close(4008, "invalid terminal size")),
+        None => Err(Close(4004, "terminal not found")),
+    };
+    let Attachment {
+        viewer,
+        info,
+        replay,
+        mut output,
+    } = match attachment {
+        Ok(attachment) => attachment,
+        Err(reason) => {
+            close(&mut send, reason).await;
+            return;
+        }
+    };
+    let mut peer_closed = false;
+    let reason = tokio::select! {
+        biased;
+        reason = viewer.lease.closed() => reason,
+        () = stop.cancelled() => Close(1001, "gateway shutting down"),
+        result = receive_frames(&viewer, &mut receive) => match result {
+            Some(reason) => reason,
+            None => { peer_closed = true; Close(1000, "") }
+        },
+        reason = async {
+            let attached = json!({"type":"attached", "id":info.id, "cols":info.cols, "rows":info.rows,
+                "pid":info.pid, "replayed": replay.truncated});
+            if !frame(&mut send, Message::Text(attached.to_string().into())).await { return Close(1013, "slow consumer"); }
+            let Some(job) = terminals.build_replay(replay) else { return Close(1013, "terminal replay capacity exhausted"); };
+            let replay = match job.await {
+                Ok(bytes) => bytes,
+                Err(error) => { tracing::error!(%error, "terminal replay failed"); return Close(1011, "terminal replay failed"); }
+            };
+            if !frame(&mut send, Message::Binary(replay)).await { return Close(1013, "slow consumer"); }
+            let mut next = info.exit.map(Output::Exit);
+            loop {
+                let item = match next.take() { Some(item) => Some(item), None => output.recv().await };
+                let sent = match item {
+                    Some(Output::Data(data)) => {
+                        let (data, following) = coalesce(data, &mut output).await;
+                        next = following;
+                        frame(&mut send, Message::Binary(data)).await
+                    },
+                    Some(Output::Exit(exit)) => {
+                        let sent = frame(&mut send, Message::Text(json!({"type":"exit", "code":exit.code, "signal":exit.signal}).to_string().into())).await;
+                        return if sent { Close(1000, "") } else { Close(1013, "slow consumer") };
+                    }
+                    None => return Close(1000, ""),
+                };
+                if !sent { return Close(1013, "slow consumer"); }
+            }
+        } => reason,
+    };
+    viewer.lease.close(reason);
+    drop(viewer);
+    if peer_closed {
+        let _ = timeout(CLOSE_TIMEOUT, send.flush()).await;
+    } else {
+        close(&mut send, reason).await;
+    }
+}
+
+async fn coalesce(first: Bytes, output: &mut mpsc::Receiver<Output>) -> (Bytes, Option<Output>) {
+    if first.len() >= OUTPUT_CHUNK {
+        return (first, None);
+    }
+    let deadline = Instant::now() + OUTPUT_WINDOW;
+    let mut combined = BytesMut::from(first.as_ref());
+    while combined.len() < OUTPUT_CHUNK {
+        match timeout_at(deadline, output.recv()).await {
+            Ok(Some(Output::Data(more))) => combined.extend_from_slice(&more),
+            Ok(Some(exit @ Output::Exit(_))) => return (combined.freeze(), Some(exit)),
+            _ => break,
+        }
+    }
+    // A short burst is one WS message, so prompt fragments cannot strand a peer's close behind its receive queue.
+    (combined.freeze(), None)
+}
+
+async fn frame(writer: &mut Writer, frame: Message) -> bool {
+    matches!(timeout(WRITE_TIMEOUT, writer.send(frame)).await, Ok(Ok(())))
+}
+
+async fn close(writer: &mut Writer, Close(code, reason): Close) {
+    let close = CloseFrame {
+        code: CloseCode::from(code),
+        reason: reason.into(),
+    };
+    let _ = timeout(CLOSE_TIMEOUT, writer.send(Message::Close(Some(close)))).await;
+}
+
+async fn receive_frames(viewer: &Viewer, receiver: &mut SplitStream<Socket>) -> Option<Close> {
+    let mut queued = None;
+    loop {
+        let message = match queued.take() {
+            Some(message) => message,
+            None => match receiver.next().await {
+                Some(Ok(message)) => message,
+                _ => return None,
+            },
+        };
+        match message {
+            Message::Close(_) => return None,
+            Message::Binary(data) => {
+                let write = timeout(WRITE_TIMEOUT, viewer.input(data));
+                tokio::pin!(write);
+                // One bounded frame of read-ahead lets a peer close while PTY input is blocked.
+                loop {
+                    tokio::select! {
+                        result = &mut write => {
+                            if result.is_err() { return Some(Close(1013, "terminal input stalled")); }
+                            break;
+                        }
+                        next = receiver.next(), if queued.is_none() => {
+                            match next {
+                                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {},
+                                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
+                                Some(Ok(message)) => queued = Some(message),
+                            }
+                        }
+                    }
+                }
+            }
+            Message::Text(text) => {
+                let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                if value.get("type").and_then(Value::as_str) != Some("resize") {
+                    continue;
+                }
+                let (Some(cols), Some(rows)) =
+                    (dimension(value.get("cols")), dimension(value.get("rows")))
+                else {
+                    return Some(Close(4008, "invalid terminal size"));
+                };
+                viewer.resize(Size { cols, rows });
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn dimension(value: Option<&Value>) -> Option<u16> {
+    value?
+        .as_u64()
+        .filter(|size| (1..=500).contains(size))
+        .map(|size| size as u16)
+}

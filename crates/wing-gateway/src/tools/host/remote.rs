@@ -260,6 +260,10 @@ impl Host {
         Ok(registered)
     }
 
+    pub fn count(&self) -> usize {
+        self.state().hosts.len()
+    }
+
     pub fn remote_definitions(&self) -> Vec<ToolDefinition> {
         self.definition_handles()
             .into_iter()
