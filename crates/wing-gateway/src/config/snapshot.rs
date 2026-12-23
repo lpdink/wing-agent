@@ -316,6 +316,12 @@ impl ConfigSnapshot for Snapshot {
     }
 }
 
+pub(crate) fn provider_model(provider: &ProviderConfig, id: &str) -> Option<ModelBinding> {
+    items(provider.options.get("models"))
+        .find(|entry| model_id(entry) == id)
+        .map(|entry| binding(provider, entry))
+}
+
 fn binding(provider: &ProviderConfig, model: &Value) -> ModelBinding {
     ModelBinding {
         model_id: Some(model_id(model).to_owned()),

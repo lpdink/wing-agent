@@ -198,9 +198,25 @@ impl Runtime {
         let changed_model = validate_model(config.as_ref(), &self.settings, &settings)?;
         // The resident pool may still serve an unchanged binding after rejecting a reload.
         if changed_model {
-            self.factory
-                .check_provider(config.as_ref(), &settings.model.provider_name, cancel)
-                .await?;
+            if self.factory.reload_resources_explicitly {
+                let lease = self
+                    .factory
+                    .deps
+                    .provider
+                    .clone()
+                    .prepare_model(&settings.model, cancel)
+                    .await?;
+                if lease.model().model_name != settings.model.model_name {
+                    return Err(GatewayError::new(
+                        ErrorKind::Conflict,
+                        "model binding is not installed in the Provider pool",
+                    ));
+                }
+            } else {
+                self.factory
+                    .check_provider(config.as_ref(), &settings.model.provider_name, cancel)
+                    .await?;
+            }
         }
         let tools = if !rebind_tools && settings.tool_refs == self.settings.tool_refs {
             self.tools.clone()

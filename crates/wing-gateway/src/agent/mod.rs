@@ -32,7 +32,7 @@ use crate::boundary::{
         Agent, AgentControl, AgentDependencies, AgentFactory, AgentRequestSnapshot, AgentSession,
         AgentSettings, AsideRequest, SteerDisposition, TurnInput, TurnOutcome,
     },
-    config::ResourceSource,
+    config::{ModelBinding, ResourceSource},
     message::{InboundMessage, MessageSender, RequestContext},
     model::{ModelMessage, RequestSnapshot, ToolCall, ToolDefinition},
     provider::Usage,
@@ -694,7 +694,7 @@ impl Runtime {
                             assistant,
                             calls,
                             executions,
-                            &generation_settings.model.model_name,
+                            &generation_settings.model,
                             cancel,
                         )
                         .await?;
@@ -756,7 +756,7 @@ impl Runtime {
                     assistant,
                     calls,
                     executions,
-                    &generation_settings.model.model_name,
+                    &generation_settings.model,
                     cancel,
                 )
                 .await?;
@@ -1087,11 +1087,11 @@ impl Runtime {
         assistant: AssistantOutput,
         calls: Vec<ToolCall>,
         executions: Vec<Execution>,
-        model: &str,
+        model: &ModelBinding,
         turn_cancel: &CancellationToken,
     ) -> Result<Vec<Execution>> {
         let calls_count = calls.len();
-        let model = model.to_owned();
+        let model_name = model.model_name.clone();
         let event_context = context.clone();
         let cancel = CancellationToken::new();
         let (records, events, executions, ids) =
@@ -1103,7 +1103,7 @@ impl Runtime {
                         ids.push(call.id.clone());
                     }
                     if !execution.notified {
-                        events.push(execution.result_event(&event_context, &model, call));
+                        events.push(execution.result_event(&event_context, &model_name, call));
                         events.push(execution.turn_event(&event_context, call));
                     }
                 }
@@ -1126,6 +1126,7 @@ impl Runtime {
             records,
             ids,
             prompt_tokens: assistant.prompt_tokens,
+            model: model.clone(),
             calls_count,
             dream_cancel: dream_confirmed.then(|| turn_cancel.clone()),
         };
@@ -1170,6 +1171,7 @@ impl Runtime {
             })
             .await?;
         self.commit_messages(records, Append::Pair, &cancel).await?;
+        self.control.confirm_model(&pair.model);
         self.control.set_progress(None);
         if let Some(tokens) = pair.prompt_tokens {
             self.window.anchor = Some((self.window.records.len() - 1 - pair.calls_count, tokens));
@@ -1316,6 +1318,7 @@ struct PendingToolPair {
     records: Arc<[Document]>,
     ids: Vec<String>,
     prompt_tokens: Option<u64>,
+    model: ModelBinding,
     calls_count: usize,
     dream_cancel: Option<CancellationToken>,
 }

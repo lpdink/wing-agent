@@ -92,6 +92,16 @@ impl SessionControl {
         drop(previous);
     }
 
+    pub(super) fn confirm_model(&self, model: &crate::boundary::config::ModelBinding) {
+        let mut request = self.request.write().unwrap();
+        if let Some(request) = request.as_mut()
+            && request.request.model.model_id == model.model_id
+            && request.request.model.provider_name == model.provider_name
+        {
+            request.request.model = model.clone();
+        }
+    }
+
     pub(super) fn block_request(&self) {
         if let Some(request) = self.request.write().unwrap().as_mut() {
             request.blocked = true;

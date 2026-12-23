@@ -234,13 +234,21 @@ impl Provider {
             .current
             .as_ref()
             .expect("initialized provider configuration");
-        let model = installed
-            .model_id
-            .as_deref()
-            .and_then(|id| snapshot.model(id).ok())
-            .filter(|resolved| resolved.provider_name == installed.provider_name)
+        let model = installed.model_id.as_deref().and_then(|id| {
+            snapshot
+                .model(id)
+                .ok()
+                .filter(|resolved| resolved.provider_name == installed.provider_name)
+        });
+        let selected = registry.transport(&installed.provider_name)?;
+        let model = model
+            .or_else(|| {
+                installed
+                    .model_id
+                    .as_deref()
+                    .and_then(|id| crate::config::provider_model(&selected.transport.config, id))
+            })
             .unwrap_or_else(|| installed.clone());
-        let selected = registry.transport(&model.provider_name)?;
         Ok(ProviderLease {
             owner: self.clone(),
             model,

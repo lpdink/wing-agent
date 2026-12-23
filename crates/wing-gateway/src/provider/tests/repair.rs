@@ -783,33 +783,65 @@ async fn projection_reserves_encoded_bytes_only_for_retained_images() {
 }
 
 #[tokio::test]
-async fn read_only_retry_retains_server_tool_attempt_without_a_local_tool() {
-    let mut server = Server::start([
-        Reply::sse([
-            event(json!({"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use"}})),
-            event(json!({"type":"error","error":{"type":"overloaded_error"}})),
-        ]),
-        anthropic_text("retried text"),
-    ]).await;
-    let provider = managed(config(
-        &server.url(""),
-        Protocol::Anthropic,
-        json!({"max_retries":1,"max_retry_delay":0}),
-    ));
-    let mut call = provider
-        .port
-        .generate_for_request(
-            request("dream", vec![]),
-            Some("dream-rid"),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-    let (blocks, _, attempted, _) = completed(&mut call).await;
-    assert!(matches!(blocks.as_slice(), [ContentBlock::Text(text)] if text == "retried text"));
-    assert!(attempted);
-    assert_eq!(call.progress.snapshot().unfinished_tool_calls, 0);
-    assert_eq!(server.seen().await.body, server.seen().await.body);
+async fn read_only_retry_retains_tool_attempt_without_a_local_delta() {
+    for (protocol, attempted, done) in [
+        (
+            Protocol::Anthropic,
+            event(
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use"}}),
+            ),
+            anthropic_text("retried text"),
+        ),
+        (
+            Protocol::OpenAi,
+            delta(json!({"function_call":{"name":"old-function","arguments":"{"}})),
+            final_text("retried text"),
+        ),
+    ] {
+        let mut server = Server::start([
+            Reply::sse([
+                attempted,
+                event(json!({"type":"error","error":{"type":"overloaded_error"}})),
+            ]),
+            done,
+        ])
+        .await;
+        let provider = managed(config(
+            &server.url(""),
+            protocol,
+            json!({"max_retries":1,"max_retry_delay":0}),
+        ));
+        let mut call = provider
+            .port
+            .generate_for_request(
+                request("dream", vec![]),
+                Some("dream-rid"),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let mut completion = false;
+        while let Some(frame) = next(&mut call).await {
+            match frame.unwrap() {
+                ModelFrame::ToolDelta(_) => panic!("fixture emitted a tool delta"),
+                ModelFrame::Completed {
+                    blocks,
+                    tool_attempted,
+                    ..
+                } => {
+                    assert!(
+                        matches!(blocks.as_slice(), [ContentBlock::Text(text)] if text == "retried text")
+                    );
+                    assert!(tool_attempted);
+                    completion = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(completion);
+        assert_eq!(call.progress.snapshot().unfinished_tool_calls, 0);
+        assert_eq!(server.seen().await.body, server.seen().await.body);
+    }
 }
 
 #[tokio::test]
@@ -820,22 +852,28 @@ async fn terminal_diagnostic_keeps_short_provider_reason_and_hides_transport_sec
             ..Reply::json(Value::Null, 400)
         },
         Reply::json(
-            json!({"error":{"message":"invalid input from querysecret"}}),
-            422,
-        ),
-        Reply::json(
-            json!({"error":{"message":"fragmentsecret shown here"}}),
+            json!({"error":{"message":"structured upstream reason"}}),
             422,
         ),
         Reply::json(json!({"error":{"message":SECRET}}), 400),
+        Reply::json(json!({"error":{"message":"private query key"}}), 422),
+        Reply::json(json!({"error":{"message":"decoded fragment"}}), 422),
+        Reply::json(json!({"error":{"message":"decoded query value"}}), 422),
     ])
     .await;
-    let provider = managed(config(
-        &server.url("/v1?route=querysecret#fragmentsecret"),
-        Protocol::OpenAi,
-        json!({"max_retries":2}),
-    ));
-    for reason in [Some("upstream rejected this input"), None, None, None] {
+    for (route, allowed) in [
+        ("/v1", Some("upstream rejected this input")),
+        ("/v1", Some("structured upstream reason")),
+        ("/v1", None),
+        ("/v1?private%20query%20key", None),
+        ("/v1#decoded%20fragment", None),
+        ("/v1?q=decoded+query+value", None),
+    ] {
+        let provider = managed(config(
+            &server.url(route),
+            Protocol::OpenAi,
+            json!({"max_retries":2}),
+        ));
         let mut call = start(
             &provider,
             request("diagnostic", vec![]),
@@ -843,15 +881,23 @@ async fn terminal_diagnostic_keeps_short_provider_reason_and_hides_transport_sec
         )
         .await;
         let detail = failure(&mut call).await.detail;
-        if let Some(reason) = reason {
-            assert!(detail.ends_with(reason), "{detail}");
+        if let Some(allowed) = allowed {
+            assert!(detail.ends_with(allowed), "{detail}");
         }
-        for secret in [SECRET, "querysecret", "fragmentsecret"] {
+        for secret in [
+            SECRET,
+            "private query key",
+            "decoded fragment",
+            "decoded query value",
+        ] {
             assert!(!detail.contains(secret), "{detail}");
         }
+        let query = route
+            .split_once('?')
+            .map_or("".to_owned(), |(_, query)| format!("?{query}"));
         assert_eq!(
             server.seen().await.path,
-            "/v1/chat/completions?route=querysecret"
+            format!("/v1/chat/completions{query}")
         );
     }
     assert!(server.seen.try_recv().is_err());

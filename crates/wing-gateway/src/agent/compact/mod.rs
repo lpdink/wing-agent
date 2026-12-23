@@ -985,7 +985,14 @@ impl Runtime {
         let _admission = history::admit_rewrite()?;
         let manual = mode == "manual";
         let compactor = self.compactor(context, mode);
-        let model = self.settings.model.model_name.clone();
+        let model = candidate
+            .usage
+            .as_ref()
+            .and_then(|usage| usage.get("model"))
+            .and_then(Value::as_str)
+            .filter(|model| !model.is_empty())
+            .unwrap_or(&self.settings.model.model_name)
+            .to_owned();
         let applied = CompactionSignal::Applied {
             model: &model,
             original_tokens: candidate.usage("prompt_tokens"),

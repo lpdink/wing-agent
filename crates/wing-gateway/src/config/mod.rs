@@ -38,6 +38,7 @@ pub use routes::{
     ProviderView, configured_thinking, operational_routes, provider_view, resolve_template_tools,
     resolve_tools, routes, select_agent_tools, settings_routes,
 };
+pub(crate) use snapshot::provider_model;
 pub use snapshot::{ModelOrigin, RestoredModel, Snapshot};
 pub(crate) use transport::inherit_request;
 

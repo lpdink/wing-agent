@@ -190,10 +190,9 @@ impl Transport {
             let slot = call.reserve().await?;
             {
                 let mut state = call.progress.0.lock().expect("model progress lock");
-                let prior_server_tool_attempted =
-                    state.prior_server_tool_attempted || state.server_tool_attempted;
+                let prior_tool_attempted = state.prior_tool_attempted || state.tool_attempted;
                 *state = Default::default();
-                state.prior_server_tool_attempted = prior_server_tool_attempted;
+                state.prior_tool_attempted = prior_tool_attempted;
                 state.number = Some(attempt);
                 state.budget = Some(budget.clone());
                 state.usage.model = call.observation.identity.model.clone();
@@ -531,9 +530,9 @@ fn completed_call(
     CompletedCall {
         blocks,
         usage,
-        // Read-only projections already see earlier local tool deltas. Server tools have no delta.
+        // Read-only projections need retries' tool facts even when a tool emitted no delta.
         tool_attempted: state.tool_attempted
-            || (!call.acknowledge_retry && state.prior_server_tool_attempted),
+            || (!call.acknowledge_retry && state.prior_tool_attempted),
         cache_parts: call.payload.parts.to_vec(),
         started,
         usage_elapsed,
@@ -797,6 +796,11 @@ async fn error_body(mut response: Response, drain: bool) -> AttemptResult<BytesM
 }
 
 fn client_error_message(body: &[u8], transport: &Transport) -> Option<String> {
+    let raw_url = Url::parse(&transport.config.base_url).ok()?;
+    // A server may echo routing data with arbitrary decoding or normalization.
+    if raw_url.query().is_some() || raw_url.fragment().is_some() {
+        return None;
+    }
     let text = std::str::from_utf8(body).ok()?.trim();
     let json = serde_json::from_str::<Value>(text).ok();
     let message = match &json {
@@ -808,15 +812,10 @@ fn client_error_message(body: &[u8], transport: &Transport) -> Option<String> {
         || !message.chars().all(|ch| {
             ch.is_alphanumeric() || matches!(ch, ' ' | '.' | ',' | '-' | '_' | '(' | ')' | '!')
         })
-        || (!transport.config.api_key.is_empty() && message.contains(&transport.config.api_key))
-        || transport
-            .endpoint
-            .query_pairs()
-            .any(|(_, value)| !value.is_empty() && message.contains(value.as_ref()))
-        || Url::parse(&transport.config.base_url)
-            .ok()
-            .and_then(|url| url.fragment().map(str::to_owned))
-            .is_some_and(|fragment| !fragment.is_empty() && message.contains(&fragment))
+        || (!transport.config.api_key.is_empty()
+            && message
+                .to_lowercase()
+                .contains(&transport.config.api_key.to_lowercase()))
     {
         return None;
     }

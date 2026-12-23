@@ -165,6 +165,7 @@ impl Runtime {
         mut just_compacted: bool,
         cancel: &CancellationToken,
     ) -> Result<Generation> {
+        let mut logical_policy = None;
         for attempt in 0.. {
             if attempt > 0 {
                 check_cancel(cancel)?;
@@ -179,15 +180,22 @@ impl Runtime {
                 .clone()
                 .prepare_model(&self.settings.model, cancel)
                 .await?;
-            let policy = match lease.retry_policy() {
+            let policy = match logical_policy {
                 Some(policy) => policy,
                 None => {
-                    let configured = self
-                        .factory
-                        .deps
-                        .config
-                        .runtime_provider(&lease.model().provider_name)?;
-                    port.generation_retry_policy(&configured, cancel).await?
+                    let policy = match lease.retry_policy() {
+                        Some(policy) => policy,
+                        None => {
+                            let configured = self
+                                .factory
+                                .deps
+                                .config
+                                .runtime_provider(&lease.model().provider_name)?;
+                            port.generation_retry_policy(&configured, cancel).await?
+                        }
+                    };
+                    logical_policy = Some(policy);
+                    policy
                 }
             };
             self.prepare_leased_window(
@@ -320,7 +328,8 @@ impl Runtime {
         let mut seen_attempt = None;
         let mut waiting_for_retry = false;
         let mut latest_usage = None;
-        let mut usage_reported = false;
+        let mut attempt_reported_usage = false;
+        let mut cache_recorded = false;
         let mut stop = None;
         let mut bytes = 0_usize;
         let mut frames = 0_usize;
@@ -419,6 +428,7 @@ impl Runtime {
                         progress: call.progress.clone(),
                     })));
                     latest_usage = None;
+                    attempt_reported_usage = false;
                     stop = None;
                 }
                 ModelFrame::Text(content) if content.is_empty() => {}
@@ -450,20 +460,21 @@ impl Runtime {
                     ))?;
                 }
                 ModelFrame::Usage(usage) => {
-                    if !usage_reported
-                        && has_usage(&usage)
+                    if has_usage(&usage)
                         && let Some(parts) = call.progress.cache_parts()
                     {
+                        let record = if cache_recorded { &[] } else { &parts[..] };
                         self.publish_usage(
                             context,
                             lease.model(),
                             &usage,
-                            &parts,
+                            record,
                             elapsed_ms(started),
                             cancel,
                         )
                         .await;
-                        usage_reported = true;
+                        attempt_reported_usage = true;
+                        cache_recorded = true;
                     }
                     merge_usage(&mut latest_usage, &mut stop, usage);
                 }
@@ -504,22 +515,22 @@ impl Runtime {
                     merge_usage(&mut latest_usage, &mut stop, usage);
                     if let Some(usage) = &mut latest_usage {
                         usage.stop_reason.clone_from(&stop);
-                        if !usage_reported {
+                        if !attempt_reported_usage {
+                            let record = if cache_recorded {
+                                &[]
+                            } else {
+                                &cache_parts[..]
+                            };
                             self.publish_usage(
                                 context,
                                 lease.model(),
                                 usage,
-                                &cache_parts,
+                                record,
                                 elapsed_ms(started),
                                 cancel,
                             )
                             .await;
                         }
-                        let _ = self.journal.publish(event(
-                            context,
-                            "llm_call_finished",
-                            object(json!({"stop_reason": stop})),
-                        ));
                     }
                     self.control.set_progress(Some(frozen));
                     return Ok(Generation::Complete(Generated {
