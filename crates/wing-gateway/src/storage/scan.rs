@@ -19,6 +19,7 @@ use crate::boundary::{CancellationToken, Document, ErrorKind, GatewayError, Resu
 use super::{
     disk::{self, GZIP, HISTORY, MAX_LINE},
     executor::{Jobs, cancelled},
+    json,
     session::Store,
 };
 
@@ -176,11 +177,11 @@ impl Prefix {
     }
 }
 
-fn parse(bytes: &[u8]) -> (Option<Document>, bool) {
+fn parse(bytes: &[u8]) -> Result<(Option<Document>, bool)> {
     if bytes.iter().all(u8::is_ascii_whitespace) {
-        return (None, true);
+        return Ok((None, true));
     }
-    (serde_json::from_slice(bytes).ok(), false)
+    Ok((json::decode(bytes)?, false))
 }
 
 fn take_piece(
@@ -193,7 +194,7 @@ fn take_piece(
     let end = chunk.len().min(remaining);
     let new_line = memchr::memchr(b'\n', &chunk[..end]);
     let count = new_line.map_or(end, |at| at + 1);
-    if line.len() + count > MAX_LINE {
+    if prefix.is_some() && line.len() + count > MAX_LINE {
         return Err(GatewayError::new(
             ErrorKind::HistoryTooLarge,
             "JSONL record exceeds history reader limit",
@@ -255,10 +256,14 @@ impl RecordCursor {
             budget -= count;
             self.eof = count == 0;
             if end || self.eof {
-                if let (Some(record), _) = parse(&self.line) {
+                if let (Some(record), _) = parse(&self.line)? {
                     output.push(record);
                 }
-                self.line.clear();
+                if self.line.capacity() > STEP {
+                    self.line = Vec::new();
+                } else {
+                    self.line.clear();
+                }
             }
         }
         self.snapshot.check_plain()?;
@@ -497,7 +502,7 @@ impl Cursor {
             self.position += size as u64;
             budget -= size;
             if end {
-                batch.lines.push(self.finish_line());
+                batch.lines.push(self.finish_line()?);
             }
         }
         batch.eof = self.position == upper;
@@ -506,7 +511,7 @@ impl Cursor {
             && !self.line.is_empty()
             && batch.lines.len() < max_lines
         {
-            let last = self.finish_line();
+            let last = self.finish_line()?;
             batch.damaged_tail = last.record.is_none() && !last.blank;
             if !batch.damaged_tail {
                 batch.lines.push(last);
@@ -518,15 +523,15 @@ impl Cursor {
         Ok(batch)
     }
 
-    fn finish_line(&mut self) -> HistoryLine {
-        let (record, blank) = parse(&self.line);
+    fn finish_line(&mut self) -> Result<HistoryLine> {
+        let (record, blank) = parse(&self.line)?;
         self.line.clear();
-        HistoryLine {
+        Ok(HistoryLine {
             end: self.position,
             prefix: self.prefix.digest(),
             record,
             blank,
-        }
+        })
     }
 }
 

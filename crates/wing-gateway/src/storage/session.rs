@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -37,6 +37,27 @@ pub(super) struct Store {
     pub jobs: Arc<Jobs>,
     lanes: Arc<Mutex<HashMap<String, LaneEntry>>>,
     sequence: Arc<AtomicU64>,
+    moves: Arc<NamespaceMoves>,
+}
+
+#[derive(Default)]
+struct NamespaceMoves {
+    active: AtomicUsize,
+    revision: AtomicU64,
+}
+
+impl NamespaceMoves {
+    fn rename(&self, source: &Path, target: &Path) -> Result<()> {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        let result = fs::rename(source, target).map_err(disk::io);
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+
+    fn unchanged(&self, revision: u64) -> bool {
+        self.active.load(Ordering::SeqCst) == 0 && self.revision.load(Ordering::SeqCst) == revision
+    }
 }
 
 struct Lane {
@@ -135,6 +156,7 @@ impl Store {
             jobs,
             lanes: Arc::default(),
             sequence: Arc::new(AtomicU64::new(uuid::Uuid::new_v4().as_u128() as u64)),
+            moves: Arc::default(),
         }
     }
 
@@ -211,22 +233,25 @@ impl Store {
             self.jobs.check(cancel)?;
             return Ok(lock(&self.lanes)?.contains_key(id).then(|| id.to_owned()));
         };
+        let store = self.clone();
+        let name = id.to_owned();
         let root = root.clone();
-        let id = id.to_owned();
-        self.jobs
-            .run(cancel, move || {
-                for parent in [root.clone(), disk::archive_root(&root)] {
-                    if disk::directory(&parent)?.is_none() {
-                        continue;
-                    }
-                    let path = parent.join(&id);
-                    if let Some(metadata) = disk::directory(&path)? {
-                        return disk::actual_name(&path, &metadata).map(Some);
-                    }
+        self.at(id, cancel, move |_| {
+            for _ in 0..4 {
+                let revision = store.moves.revision.load(Ordering::SeqCst);
+                let result = canonical_on_disk(&root, &name);
+                match result {
+                    Ok(Some(actual)) => return Ok(Some(actual)),
+                    Err(error) if error.kind != ErrorKind::Conflict => return Err(error),
+                    other if store.moves.unchanged(revision) => return other,
+                    _ => {}
                 }
-                Ok(None)
-            })
-            .await
+            }
+            Err(disk::changed(
+                "session directories moved during alias resolution",
+            ))
+        })
+        .await
     }
 
     fn stamp(
@@ -338,7 +363,7 @@ impl Store {
             archive::unpack(&path, &self.jobs.stop, cancel)?;
         }
         let target = self.area(to).expect("file store").join(id);
-        fs::rename(&path, &target).map_err(disk::io)?;
+        self.moves.rename(&path, &target)?;
         state.entries = [None, None];
         state.lineage = None;
         Ok(())
@@ -410,6 +435,39 @@ impl Capability {
                 operation(state, disk.as_ref().map(|(path, _)| path.as_path()))
             })
             .await
+    }
+}
+
+fn canonical_on_disk(root: &Path, id: &str) -> Result<Option<String>> {
+    for parent in [root.to_owned(), disk::archive_root(root)] {
+        if disk::directory(&parent)?.is_none() {
+            continue;
+        }
+        let path = parent.join(id);
+        if let Some(metadata) = disk::directory(&path)? {
+            return disk::actual_name(&path, &metadata).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+fn archive_title<T>(result: Result<Option<T>>, area: StorageArea, id: &str) -> Result<Option<T>> {
+    match result {
+        Err(error)
+            if area == StorageArea::Archived
+                && matches!(
+                    error.kind,
+                    ErrorKind::Unavailable
+                        | ErrorKind::HistoryChanged
+                        | ErrorKind::HistoryShrank
+                        | ErrorKind::HistoryTooLarge
+                        | ErrorKind::WriteUncertain
+                ) =>
+        {
+            tracing::warn!(session_id = %id, %error, "could not read archived history for title fallback");
+            Ok(None)
+        }
+        other => other,
     }
 }
 
@@ -561,13 +619,14 @@ impl SessionStore for Store {
                     if !content_on_disk(&path, Some(&metadata))? { return Ok(None); }
                     let session = other.stamp(state, &name, area, disk::entry_id(&info));
                     let snapshot = if metadata.get("session_name").is_some_and(Value::is_string) { None }
-                        else { other.history_snapshot(state, &name, area)? };
+                        else { archive_title(other.history_snapshot(state, &name, area), area, &name)? };
                     Ok(Some((session, metadata, snapshot)))
                 }).await?;
                 if let Some((session, metadata, snapshot)) = summary {
                     let first_user_message = if let Some(snapshot) = snapshot {
                         let stop = cancel.clone();
-                        store.jobs.background(&cancel, move || scan::snapshot_title(snapshot, &stop)).await?
+                        let title = store.jobs.background(&cancel, move || scan::snapshot_title(snapshot, &stop)).await;
+                        archive_title(title, area, &id)?
                     } else if store.root.is_none() && !metadata.contains_key("session_name") {
                         store.at(&id, &cancel, |state| Ok(disk::title(state.memory.log.iter().map(|row| (**row).clone())))).await?
                     } else { None };
@@ -691,6 +750,9 @@ impl HistoryLog for Log {
         self.write(cancel, move |state, path| {
             if records.is_empty() {
                 return Ok(());
+            }
+            for record in &records {
+                super::json::check_depth(record)?;
             }
             if let Some(path) = path {
                 let bytes = disk::history_payload(&records)?;

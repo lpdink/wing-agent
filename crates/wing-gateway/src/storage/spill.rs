@@ -206,30 +206,32 @@ impl SpillStore for Spills {
         let (tx, rx) = mpsc::channel(1);
         let (ack, ready) = oneshot::channel();
         let open_cancel = cancel.clone();
-        self.jobs.actors.spawn(async move {
-            let _permit = permit;
-            let file = jobs
-                .accepted(&open_cancel, admission, false, move || {
-                    disk::mkdir(&directory)?;
-                    tempfile::Builder::new()
-                        .prefix("wing_truncated_")
-                        .suffix(".pending")
-                        .tempfile_in(directory)
-                        .map_err(disk::io)
-                })
-                .await;
-            let file = match file {
-                Ok(file) => {
-                    let _ = ack.send(Ok(()));
-                    file
-                }
-                Err(error) => {
-                    let _ = ack.send(Err(error));
-                    return;
-                }
-            };
-            own_spill(jobs, file, rx).await;
-        });
+        self.jobs.register(cancel, |actors| {
+            actors.spawn(async move {
+                let _permit = permit;
+                let file = jobs
+                    .accepted(&open_cancel, admission, false, move || {
+                        disk::mkdir(&directory)?;
+                        tempfile::Builder::new()
+                            .prefix("wing_truncated_")
+                            .suffix(".pending")
+                            .tempfile_in(directory)
+                            .map_err(disk::io)
+                    })
+                    .await;
+                let file = match file {
+                    Ok(file) => {
+                        let _ = ack.send(Ok(()));
+                        file
+                    }
+                    Err(error) => {
+                        let _ = ack.send(Err(error));
+                        return;
+                    }
+                };
+                own_spill(jobs, file, rx).await;
+            })
+        })?;
         ready.await.map_err(|_| closed())??;
         Ok(Box::new(Writer(tx)))
     }

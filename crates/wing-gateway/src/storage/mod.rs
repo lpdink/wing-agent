@@ -4,6 +4,7 @@ mod archive;
 pub mod database;
 mod disk;
 mod executor;
+mod json;
 mod scan;
 mod session;
 mod spill;
@@ -68,9 +69,52 @@ impl Drop for Owners {
 }
 
 /// The caller holds the instance locks and owns the shutdown ordering of the consumers.
+/// To abandon startup while holding the locks, cancel `stop` and await this same future.
 pub async fn open(paths: Paths, stop: CancellationToken) -> Result<Storage> {
+    if stop.is_cancelled() {
+        return Err(executor::cancelled());
+    }
     let lifetime = stop.child_token();
     let startup = lifetime.clone().drop_guard();
+    let (send, ready) = tokio::sync::oneshot::channel();
+    let (taken, accepted) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        match open_owned(paths, lifetime.clone()).await {
+            Ok(storage) => {
+                let shutdown = storage.shutdown.clone();
+                let abandoned = send.send(Ok(storage)).is_err()
+                    || tokio::select! {
+                        _ = lifetime.cancelled() => true,
+                        result = accepted => result.is_err(),
+                    };
+                if abandoned && let Err(error) = shutdown.shutdown().await {
+                    tracing::error!(%error, "abandoned storage startup failed to shut down");
+                }
+            }
+            Err(error) => {
+                let _ = send.send(Err(error));
+            }
+        }
+    });
+    let storage = ready.await.map_err(|error| {
+        let mut failure = crate::boundary::GatewayError::new(
+            crate::boundary::ErrorKind::Internal,
+            "storage startup task failed",
+        );
+        failure.source = Some(error.into());
+        failure
+    })??;
+    if stop.is_cancelled() {
+        let _ = taken.send(());
+        storage.shutdown.shutdown().await?;
+        return Err(executor::cancelled());
+    }
+    let _ = taken.send(());
+    startup.disarm();
+    Ok(storage)
+}
+
+async fn open_owned(paths: Paths, lifetime: CancellationToken) -> Result<Storage> {
     let files = open_files(paths.clone(), lifetime.clone()).await?;
     let databases = match database::open(paths.core, lifetime.clone()).await {
         Ok(databases) => databases,
@@ -88,7 +132,6 @@ pub async fn open(paths: Paths, stop: CancellationToken) -> Result<Storage> {
         shutdown.shutdown().await?;
         return Err(executor::cancelled());
     }
-    startup.disarm();
     Ok(Storage {
         file: files.file,
         memory: files.memory,

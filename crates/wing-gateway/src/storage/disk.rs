@@ -203,10 +203,10 @@ pub fn json_object(path: &Path) -> Result<Option<Document>> {
     let Some(bytes) = read_bytes(path)? else {
         return Ok(None);
     };
-    match serde_json::from_slice(&bytes) {
-        Ok(data) => Ok(Some(data)),
-        Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "invalid storage JSON object");
+    match super::json::decode(&bytes)? {
+        Some(data) => Ok(Some(data)),
+        None => {
+            tracing::warn!(path = %path.display(), "invalid storage JSON object");
             Ok(Some(Document::new()))
         }
     }
@@ -216,10 +216,10 @@ pub fn read_aux(path: &Path, heal: bool) -> Result<Option<Document>> {
     let Some(bytes) = read_bytes(path)? else {
         return Ok(None);
     };
-    match serde_json::from_slice(&bytes) {
-        Ok(data) => Ok(Some(data)),
-        Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "corrupted history auxiliary data");
+    match super::json::decode(&bytes)? {
+        Some(data) => Ok(Some(data)),
+        None => {
+            tracing::warn!(path = %path.display(), "corrupted history auxiliary data");
             if heal {
                 optional(fs::remove_file(path))?;
             }
@@ -248,6 +248,7 @@ pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 pub fn write_object(path: &Path, data: &Document) -> Result<()> {
+    super::json::check_depth(data)?;
     let bytes =
         serde_json::to_vec(data).map_err(|_| invalid("cannot encode storage JSON object"))?;
     atomic(path, &bytes)

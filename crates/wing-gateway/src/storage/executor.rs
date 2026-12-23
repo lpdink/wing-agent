@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -15,7 +15,8 @@ pub(super) struct Jobs {
     foreground: Arc<Semaphore>,
     background: Arc<Semaphore>,
     admitted: Arc<Semaphore>,
-    pub actors: TaskTracker,
+    actors: TaskTracker,
+    registration: Mutex<()>,
 }
 
 pub(super) fn cancelled() -> GatewayError {
@@ -34,6 +35,7 @@ impl Jobs {
             background: Arc::new(Semaphore::new(BACKGROUND as usize)),
             admitted: Arc::new(Semaphore::new(ADMITTED)),
             actors: TaskTracker::new(),
+            registration: Mutex::new(()),
         }
     }
 
@@ -50,6 +52,16 @@ impl Jobs {
             .clone()
             .try_acquire_owned()
             .map_err(|_| overloaded())
+    }
+
+    pub fn register<T>(
+        &self,
+        cancel: &CancellationToken,
+        start: impl FnOnce(&TaskTracker) -> T,
+    ) -> Result<T> {
+        let _registration = self.registration.lock().map_err(|_| registration_error())?;
+        self.check(cancel)?;
+        Ok(start(&self.actors))
     }
 
     pub async fn run<T: Send + 'static>(
@@ -89,15 +101,17 @@ impl Jobs {
             slot = slots.clone().acquire_owned() => slot.map_err(|_| cancelled())?,
         };
         let stop = self.stop.clone();
-        let cancel = cancel.clone();
+        let request = cancel.clone();
         // Permits and the caller's session guard follow the closure even if its waiter is dropped.
-        let work = self.actors.spawn_blocking(move || {
-            let (_slot, _admission) = (slot, admission);
-            if stop.is_cancelled() || cancel.is_cancelled() {
-                return Err(cancelled());
-            }
-            job()
-        });
+        let work = self.register(cancel, |actors| {
+            actors.spawn_blocking(move || {
+                let (_slot, _admission) = (slot, admission);
+                if stop.is_cancelled() || request.is_cancelled() {
+                    return Err(cancelled());
+                }
+                job()
+            })
+        })?;
         work.await.map_err(|error| {
             let mut failure = GatewayError::new(ErrorKind::Internal, "storage worker failed");
             failure.source = Some(error.into());
@@ -109,15 +123,16 @@ impl Jobs {
 #[async_trait]
 impl Shutdown for Jobs {
     async fn shutdown(&self) -> Result<()> {
-        self.stop.cancel();
-        // Every accepted operation releases its admission after its last possible I/O.
-        let _drained = self
-            .admitted
-            .acquire_many(ADMITTED as u32)
-            .await
-            .map_err(|_| cancelled())?;
-        self.actors.close();
+        {
+            let _registration = self.registration.lock().map_err(|_| registration_error())?;
+            self.stop.cancel();
+            self.actors.close();
+        }
         self.actors.wait().await;
         Ok(())
     }
+}
+
+fn registration_error() -> GatewayError {
+    GatewayError::new(ErrorKind::Internal, "storage task registration failed")
 }

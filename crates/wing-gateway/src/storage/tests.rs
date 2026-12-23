@@ -663,15 +663,17 @@ async fn hung_fsync_does_not_hold_another_session_or_tokio_and_shutdown_drains()
         "unrelated fsync, history read and Tokio timer completed in {:?} with target sync held",
         measured.elapsed()
     );
-    stopped.cancel();
-    for future in pending {
-        assert_eq!(future.await.unwrap_err().kind, ErrorKind::Cancelled);
-    }
     let mut shutdown = Box::pin(crate::boundary::Shutdown::shutdown(&*jobs));
     assert!(futures_util::poll!(shutdown.as_mut()).is_pending());
     release.send(()).unwrap();
     blocker.await.unwrap().unwrap();
-    shutdown.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), shutdown)
+        .await
+        .unwrap()
+        .unwrap();
+    for future in pending {
+        assert_eq!(future.await.unwrap_err().kind, ErrorKind::Cancelled);
+    }
     assert_eq!(
         fast_log
             .append(vec![row("closed")], &cancel)
@@ -1358,5 +1360,271 @@ async fn rejected_sid_capabilities_do_not_accumulate_lanes() {
         }
     }
     assert_eq!(store.lane_count(), 1);
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn confirmed_large_record_reopens_and_only_indexing_enforces_line_limit() {
+    let (_root, paths, storage, cancel) = fixture().await;
+    let session = storage.file.claim("large", &cancel).await.unwrap();
+    let log = storage.file.open_log(&session, &cancel).await.unwrap();
+    let large = "x".repeat(disk::MAX_LINE);
+    log.append(vec![row("first"), row(&large), row("last")], &cancel)
+        .await
+        .unwrap();
+    drop(large);
+    storage.shutdown.shutdown().await.unwrap();
+    let reopened = open(paths, CancellationToken::new()).await.unwrap();
+    let session = reopened
+        .file
+        .resolve("large", &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let log = reopened.file.open_log(&session, &cancel).await.unwrap();
+    let mut replay = log.records(cancel.clone()).await.unwrap();
+    assert_eq!(replay.try_next().await.unwrap().unwrap(), row("first"));
+    assert_eq!(
+        replay.try_next().await.unwrap().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .len(),
+        disk::MAX_LINE
+    );
+    assert_eq!(replay.try_next().await.unwrap().unwrap(), row("last"));
+    assert!(replay.try_next().await.unwrap().is_none());
+    let mut cursor = reopened
+        .history
+        .open_reader("large", &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let first = cursor.read(128 * 1024, 1, &cancel).await.unwrap();
+    assert_eq!(first.lines[0].record, Some(row("first")));
+    loop {
+        match cursor.read(128 * 1024, 1, &cancel).await {
+            Ok(batch) => assert!(batch.lines.is_empty() && !batch.eof),
+            Err(error) => {
+                assert_eq!(error.kind, ErrorKind::HistoryTooLarge);
+                break;
+            }
+        }
+    }
+    reopened.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn deep_records_are_replayed_or_reported_without_skipping() {
+    let (_root, paths, storage, cancel) = fixture().await;
+    let session = storage.file.claim("nested", &cancel).await.unwrap();
+    let log = storage.file.open_log(&session, &cancel).await.unwrap();
+    let mut data = json!({"string":"nested: \" \u{1f98a}", "integer":3, "bool":true, "none":null});
+    for _ in 0..140 {
+        data = json!([{"child":data}]);
+    }
+    let mut record = row("deep");
+    record.insert("extended".into(), data);
+    log.append(vec![record.clone(), row("following")], &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        records(&*log, &cancel).await,
+        [record.clone(), row("following")]
+    );
+    let mut cursor = storage
+        .history
+        .open_reader("nested", &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let first = cursor.read(64 * 1024, 1, &cancel).await.unwrap();
+    assert_eq!(first.lines[0].record, Some(record));
+    assert_eq!(
+        cursor.read(64 * 1024, 1, &cancel).await.unwrap().lines[0].record,
+        Some(row("following"))
+    );
+
+    let mut data = json!(false);
+    for _ in 0..1_001 {
+        data = serde_json::Value::Array(vec![data]);
+    }
+    let mut oversized = row("rejected");
+    oversized.insert("deep".into(), data);
+    let history = paths.sessions.join("nested/history.jsonl");
+    let before = fs::read(&history).unwrap();
+    assert_eq!(
+        log.append(vec![row("batch prefix"), oversized], &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::HistoryTooLarge
+    );
+    assert_eq!(fs::read(&history).unwrap(), before);
+    let externally_written = format!("{{\"deep\":{}0{}}}\n", "[".repeat(1_001), "]".repeat(1_001));
+    fs::write(history, externally_written).unwrap();
+    let mut cursor = storage
+        .history
+        .open_reader("nested", &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cursor.read(64 * 1024, 1, &cancel).await.err().unwrap().kind,
+        ErrorKind::HistoryTooLarge
+    );
+    assert!(!cursor.at_offset(0));
+    assert_eq!(
+        log.records(cancel.clone())
+            .await
+            .unwrap()
+            .try_next()
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::HistoryTooLarge
+    );
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn broken_archive_titles_do_not_hide_healthy_sessions() {
+    let (_root, paths, storage, cancel) = fixture().await;
+    for sid in ["a", "b", "c", "d"] {
+        let session = storage.file.claim(sid, &cancel).await.unwrap();
+        let log = storage.file.open_log(&session, &cancel).await.unwrap();
+        log.append(vec![row("recoverable title")], &cancel)
+            .await
+            .unwrap();
+        storage.file.archive(sid, &cancel).await.unwrap();
+    }
+    let enumerated: Vec<String> = storage
+        .history
+        .sessions(StorageArea::Archived, cancel.clone())
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    for (at, contents) in [(0, b"broken gzip".as_slice()), (3, b"".as_slice())] {
+        let path = paths.sessions.join(".archive").join(&enumerated[at]);
+        fs::remove_file(path.join(HISTORY)).unwrap();
+        fs::write(path.join(disk::GZIP), contents).unwrap();
+    }
+    let results: Vec<_> = storage
+        .file
+        .summaries(StorageArea::Archived, cancel.clone())
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 4);
+    let names = results
+        .iter()
+        .map(|summary| {
+            (
+                summary.session.id.as_str(),
+                summary.first_user_message.as_deref(),
+            )
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(names[enumerated[0].as_str()], None);
+    assert_eq!(names[enumerated[1].as_str()], Some("recoverable title"));
+    assert_eq!(names[enumerated[2].as_str()], Some("recoverable title"));
+    assert_eq!(names[enumerated[3].as_str()], None);
+    assert!(storage.file.restore(&enumerated[0], &cancel).await.is_err());
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn resolve_and_history_open_are_stable_during_archive_moves() {
+    let (_root, _paths, storage, cancel) = fixture().await;
+    let session = storage.file.claim("moving", &cancel).await.unwrap();
+    storage
+        .file
+        .open_log(&session, &cancel)
+        .await
+        .unwrap()
+        .append(vec![row("committed")], &cancel)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let move_sessions = async {
+            for _ in 0..300 {
+                storage.file.archive("moving", &cancel).await.unwrap();
+                storage.file.restore("moving", &cancel).await.unwrap();
+            }
+        };
+        let resolve = async {
+            for _ in 0..600 {
+                assert_eq!(
+                    storage
+                        .file
+                        .resolve("moving", &cancel)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .id,
+                    "moving"
+                );
+                assert!(
+                    storage
+                        .history
+                        .open_reader("moving", &cancel)
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+            }
+        };
+        tokio::join!(move_sessions, resolve);
+    })
+    .await
+    .unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn timed_out_startup_cancels_and_waits_before_releasing_the_gate() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = integration_paths(root.path());
+    fs::create_dir_all(&paths.core).unwrap();
+    let gate = rusqlite::Connection::open(paths.core.join("wing.db")).unwrap();
+    gate.execute_batch("CREATE TABLE startup_gate (value INTEGER); BEGIN IMMEDIATE")
+        .unwrap();
+    let stop = CancellationToken::new();
+    let mut startup = Box::pin(open(paths.clone(), stop.clone()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut startup)
+            .await
+            .is_err()
+    );
+    assert!(paths.sessions.exists());
+    stop.cancel();
+    let outcome = tokio::time::timeout(Duration::from_secs(3), &mut startup)
+        .await
+        .unwrap();
+    assert_eq!(outcome.err().unwrap().kind, ErrorKind::Cancelled);
+    assert_eq!(
+        gate.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    gate.execute_batch("ROLLBACK").unwrap();
+    let storage = open(paths, CancellationToken::new()).await.unwrap();
+    storage
+        .db
+        .execute(
+            Box::new(|conn| {
+                let version = conn
+                    .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                    .map_err(super::database::sqlite_error)?;
+                assert_eq!(version, 8);
+                Ok(())
+            }),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
     storage.shutdown.shutdown().await.unwrap();
 }
