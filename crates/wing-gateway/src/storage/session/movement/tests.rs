@@ -341,3 +341,78 @@ async fn missing_archive_index_recovers_an_explicit_time_before_and_after_ack() 
     }
     storage.shutdown.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn torn_successor_uses_only_a_physically_verified_predecessor() {
+    for installed in [false, true] {
+        let (_root, paths, storage, cancel) = fixture().await;
+        let entry = storage.file.claim("journal", &cancel).await.unwrap();
+        storage
+            .file
+            .save_metadata(&entry, meta(), &cancel)
+            .await
+            .unwrap();
+        storage.file.archive("journal", &cancel).await.unwrap();
+        let previous = storage
+            .pending_move("journal", &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        let journal = paths.sessions.join(".wing-moves/journal");
+        let committed = fs::read(&journal).unwrap();
+        let owner = storage.file_backend.clone();
+        let token = cancel.clone();
+        owner
+            .clone()
+            .at("journal", &cancel, move |state| {
+                owner.prepare_move(state, "journal", MoveDirection::Restore, None, &token)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let mut prepared = fs::read(&journal).unwrap();
+        assert!(prepared.starts_with(&committed));
+        assert!(prepared.len() > committed.len() + FRAME_HEADER);
+        prepared.truncate(prepared.len() - 2);
+        fs::write(&journal, &prepared).unwrap();
+        if installed {
+            fs::rename(
+                paths.sessions.join(".archive/journal"),
+                paths.sessions.join("journal"),
+            )
+            .unwrap();
+        }
+        storage.shutdown.shutdown().await.unwrap();
+        let cold = open(paths, CancellationToken::new()).await.unwrap();
+        if installed {
+            assert_eq!(
+                cold.pending_move("journal", &cancel)
+                    .await
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::WriteUncertain
+            );
+            assert_eq!(fs::read(&journal).unwrap(), prepared);
+        } else {
+            assert_eq!(
+                cold.pending_move("journal", &cancel)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                previous
+            );
+            cold.file.restore("journal", &cancel).await.unwrap();
+            assert_eq!(
+                cold.file
+                    .resolve("journal", &cancel)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .area,
+                StorageArea::Live
+            );
+            assert!(cold.settle_move(&previous, &cancel).await.is_err());
+        }
+        cold.shutdown.shutdown().await.unwrap();
+    }
+}

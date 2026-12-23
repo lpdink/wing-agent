@@ -270,16 +270,33 @@ impl State {
         let file = self.file.as_mut().ok_or_else(closed)?;
         file.flush().map_err(disk::io)?;
         file.as_file().sync_all().map_err(disk::io)?;
-        let path = file.path().with_extension("txt");
-        self.file
-            .take()
-            .expect("file is present")
-            .persist_noclobber(&path)
-            .map_err(|error| disk::io(error.error))?;
-        Ok(SpillReport {
-            path,
-            capped: self.capped,
-        })
+        let mut path = file.path().with_extension("txt");
+        let mut pending = self.file.take().expect("file is present");
+        for _ in 0..8 {
+            match pending.persist_noclobber(&path) {
+                Ok(_) => {
+                    return Ok(SpillReport {
+                        path,
+                        capped: self.capped,
+                    });
+                }
+                Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    pending = error.file;
+                    path.set_file_name(format!(
+                        "wing_truncated_{}.txt",
+                        uuid::Uuid::new_v4().simple()
+                    ));
+                }
+                Err(error) => {
+                    self.file = Some(error.file);
+                    return Err(disk::io(error.error));
+                }
+            }
+        }
+        self.file = Some(pending);
+        Err(disk::io(std::io::Error::from(
+            std::io::ErrorKind::AlreadyExists,
+        )))
     }
 
     fn discard(&mut self) -> Result<()> {

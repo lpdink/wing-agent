@@ -90,3 +90,30 @@ fn blocked_expired_spill_stays_in_budget_while_fresh_files_are_evicted() {
     );
     assert!(fresh.is_file());
 }
+
+#[test]
+fn finished_spill_retries_a_destination_collision_without_touching_other_files() {
+    let root = tempfile::tempdir().unwrap();
+    let file = tempfile::Builder::new()
+        .prefix("wing_truncated_")
+        .suffix(".pending")
+        .tempfile_in(root.path())
+        .unwrap();
+    let pending = file.path().to_owned();
+    let occupied = pending.with_extension("txt");
+    let neighbor = root.path().join("wing_truncated_other.pending");
+    fs::write(&occupied, "older spill").unwrap();
+    fs::write(&neighbor, "other writer").unwrap();
+    let mut state = State {
+        file: Some(file),
+        length: 0,
+        capped: false,
+    };
+    state.write("current result", CAP).unwrap();
+    let result = state.finish().unwrap();
+    assert_ne!(result.path, occupied);
+    assert_eq!(fs::read_to_string(result.path).unwrap(), "current result");
+    assert_eq!(fs::read_to_string(occupied).unwrap(), "older spill");
+    assert_eq!(fs::read_to_string(neighbor).unwrap(), "other writer");
+    assert!(!pending.exists());
+}

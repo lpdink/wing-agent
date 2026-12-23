@@ -190,6 +190,39 @@ fn write(root: &Path, rows: &[ArchiveEntry]) -> Result<()> {
     disk::atomic_visible(&root.join("index.json"), &data)
 }
 
+fn project_move(
+    root: &Path,
+    name: &str,
+    next: Option<ArchiveEntry>,
+    current_move_matches: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    let path = root.join(name);
+    let mut current = read(root)?;
+    if let Some(native) = next.as_ref().and_then(|row| row.archived_at.as_deref())
+        && let Some(row) = current.entries.iter().find(|row| row.id == name)
+        && let Some(existing) = archive_time(&path, Some(native), row)?
+        && existing.as_str() > native
+    {
+        return Ok(true);
+    }
+    let before = current.entries.len();
+    current.entries.retain(|row| row.id != name);
+    if let Some(new) = next {
+        current.entries.push(new);
+    } else if current.entries.len() == before {
+        return Ok(true);
+    }
+    if !current_move_matches()? {
+        return Ok(false);
+    }
+    if current.entries.is_empty() {
+        disk::optional(fs::remove_file(root.join("index.json")))?;
+    } else {
+        write(root, &current.entries)?;
+    }
+    Ok(true)
+}
+
 fn names(root: &Path) -> Result<Vec<String>> {
     let Some(entries) = disk::directory_entries(root)? else {
         return Ok(Vec::new());
@@ -390,34 +423,10 @@ impl Store {
                     if !owner.index_move_matches(&ticket)? {
                         return Ok(false);
                     }
-                    let path = root.join(&name);
-                    let mut current = read(&root)?;
-                    if let Some(native) = next.as_ref().and_then(|row| row.archived_at.as_deref())
-                        && let Some(row) = current.entries.iter().find(|row| row.id == name)
-                        && let Some(existing) = archive_time(&path, Some(native), row)?
-                        && existing.as_str() > native
-                    {
-                        disk::sync_directory(&root)?;
-                        return owner.index_move_matches(&ticket);
-                    }
-                    let before = current.entries.len();
-                    current.entries.retain(|row| row.id != name);
-                    if let Some(new) = next {
-                        current.entries.push(new);
-                    } else if current.entries.len() == before {
-                        disk::sync_directory(&root)?;
-                        return owner.index_move_matches(&ticket);
-                    }
-                    if !owner.index_move_matches(&ticket)? {
+                    if !project_move(&root, &name, next, || owner.index_move_matches(&ticket))? {
                         return Ok(false);
                     }
-                    if current.entries.is_empty() {
-                        disk::optional(fs::remove_file(root.join("index.json")))?;
-                        disk::sync_directory(&root)?;
-                    } else {
-                        write(&root, &current.entries)
-                            .and_then(|()| disk::sync_directory(&root))?;
-                    }
+                    disk::sync_directory(&root)?;
                     owner.index_move_matches(&ticket)
                 })
                 .await
@@ -428,6 +437,32 @@ impl Store {
             Err(error) => {
                 tracing::warn!(%error, session_id = %receipt.id(), "archive moved but its index update failed");
                 false
+            }
+        }
+    }
+
+    pub(super) fn sync_legacy_archive_parent(
+        &self,
+        root: &Path,
+        receipt: &super::MoveReceipt,
+    ) -> Result<bool> {
+        let Ok(_guard) = self.archive_index.try_lock() else {
+            disk::sync_directory(root)?;
+            return Ok(false);
+        };
+        // The session lane owns the installed move. The index lock only covers projection and its barrier.
+        let installed = || self.legacy_index_move_matches(receipt);
+        let projected = if installed()? {
+            project_move(root, receipt.id(), receipt.archive_entry(), installed)
+        } else {
+            Ok(false)
+        };
+        disk::sync_directory(root)?;
+        match projected {
+            Ok(projected) => Ok(projected),
+            Err(error) => {
+                tracing::warn!(%error, session_id = %receipt.id(), "archive moved but its index update failed");
+                Ok(false)
             }
         }
     }

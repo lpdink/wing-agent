@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -22,6 +23,10 @@ use super::{
 const JOURNAL: &str = ".wing-moves";
 const MAX_RECEIPT: u64 = 1024 * 1024;
 const FORMAT: &str = "wing-move-v1:";
+const NEXT: &[u8] = b"next:";
+const FRAME_HEADER: usize = NEXT.len() + 18;
+// Keep the replay window bounded. A checkpoint atomically installs a fresh journal inode.
+const JOURNAL_CHECKPOINT: usize = 4096;
 
 fn confirmation(digest: &str) -> String {
     format!("\ncommitted:{digest}\n")
@@ -106,6 +111,10 @@ pub(super) struct Record {
     partial_confirmation: bool,
     #[serde(skip)]
     digest: String,
+    #[serde(skip)]
+    receipt_start: usize,
+    #[serde(skip)]
+    torn_successor: bool,
 }
 
 pub struct MoveSettlement {
@@ -133,70 +142,79 @@ impl Store {
             file.take(MAX_RECEIPT + 1)
                 .read_to_end(&mut bytes)
                 .map_err(disk::io)?;
-            let header_end = bytes
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .ok_or_else(|| disk::invalid("archive move header is missing"))?;
-            let header = std::str::from_utf8(&bytes[..header_end])
-                .ok()
-                .and_then(|header| header.strip_prefix(FORMAT))
-                .ok_or_else(|| disk::invalid("invalid archive move version or checksum"))?;
-            let body = &bytes[header_end + 1..];
-            let boundary = body
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .unwrap_or(body.len());
-            let (payload, suffix) = body.split_at(boundary);
-            if checksum(payload) != header {
-                return Err(disk::invalid("archive move receipt checksum differs"));
-            }
-            let confirmation = confirmation(header);
-            let abortion = abortion(header);
-            let mut record: Record = serde_json::from_slice(payload)
-                .map_err(|_| disk::invalid("invalid move journal"))?;
-            record.committed = suffix == confirmation.as_bytes();
-            record.abort_started = suffix.len() > 1 && abortion.as_bytes().starts_with(suffix);
-            record.receipt_bytes = header_end + 1 + boundary;
-            record.partial_confirmation = !suffix.is_empty() && !record.committed;
-            record.digest = header.into();
-            if bytes.len() as u64 > MAX_RECEIPT
-                || (!confirmation.as_bytes().starts_with(suffix)
-                    && !abortion.as_bytes().starts_with(suffix))
-                || record.receipt.id != id
-                || record.receipt.identity.is_empty()
-                || record.receipt.operation.is_nil()
-                || match &record.receipt.index {
-                    Some(entry) => {
-                        entry.id != id || record.receipt.direction != MoveDirection::Archive
-                    }
-                    None => record.receipt.direction != MoveDirection::Restore,
-                }
-            {
-                return Err(disk::invalid("move journal has inconsistent identity"));
+            let record = decode_journal(&bytes, id)?;
+            if record.torn_successor && !self.current_move_path(&record.receipt)?.2 {
+                return Err(append::fenced(
+                    "torn move preparation has no verified predecessor",
+                ));
             }
             Ok(Some(record))
         })();
         result.map_err(write_uncertain)
     }
 
-    fn write_move(&self, record: &Record, state: &mut State) -> Result<()> {
+    fn write_move(
+        &self,
+        record: &Record,
+        state: &mut State,
+        previous: Option<(usize, bool)>,
+    ) -> Result<()> {
         let dir = self.journal_dir().expect("file move journal");
         let payload = serde_json::to_vec(record)
             .map_err(|_| disk::invalid("could not encode move receipt"))?;
         let digest = checksum(&payload);
         let header = format!("{FORMAT}{digest}\n");
-        if (payload.len() + header.len() + confirmation(&digest).len()) as u64 > MAX_RECEIPT {
+        let final_suffix = confirmation(&digest).len();
+        let size = payload.len() + header.len();
+        if (size + final_suffix) as u64 > MAX_RECEIPT {
             return Err(disk::invalid("move receipt exceeds storage budget"));
         }
-        let mut bytes = header.into_bytes();
-        bytes.extend_from_slice(&payload);
-        disk::atomic(&dir.join(&record.receipt.id), &bytes)?;
+        let path = dir.join(&record.receipt.id);
+        if let Some((end, torn)) = previous
+            .filter(|(end, _)| end + FRAME_HEADER + size + final_suffix <= JOURNAL_CHECKPOINT)
+        {
+            // The previous confirmation already persisted this directory entry.
+            let mut file = disk::append_at(&path, false)
+                .map_err(write_uncertain)?
+                .ok_or_else(|| append::fenced("move journal disappeared before preparation"))?;
+            let length = file
+                .metadata()
+                .map_err(disk::io)
+                .map_err(write_uncertain)?
+                .len();
+            if length < end as u64 || (!torn && length != end as u64) {
+                return Err(append::fenced("move journal changed before preparation"));
+            }
+            state.move_read_checked = false;
+            if torn {
+                file.set_len(end as u64)
+                    .map_err(disk::io)
+                    .map_err(write_uncertain)?;
+            }
+            let size = size as u32;
+            let mut frame = format!("next:{size:08x}:{:08x}\n", !size).into_bytes();
+            frame.extend_from_slice(header.as_bytes());
+            frame.extend_from_slice(&payload);
+            file.write_all(&frame)
+                .map_err(disk::io)
+                .map_err(write_uncertain)?;
+            self.mark_move_pending(state);
+            sync_file(&file)?;
+        } else {
+            let mut bytes = header.into_bytes();
+            bytes.extend_from_slice(&payload);
+            disk::atomic(&path, &bytes)?;
+            self.mark_move_pending(state);
+            disk::sync_directory(&dir).map_err(write_uncertain)?;
+        }
+        state.prepared_move = Some(record.receipt.operation);
+        Ok(())
+    }
+
+    fn mark_move_pending(&self, state: &mut State) {
         state.move_sync = true;
         state.move_read_checked = true;
         self.moves.revision.fetch_add(1, Ordering::SeqCst);
-        disk::sync_directory(&dir).map_err(write_uncertain)?;
-        state.prepared_move = Some(record.receipt.operation);
-        Ok(())
     }
 
     pub(in crate::storage) fn check_move_write(&self, state: &State, id: &str) -> Result<()> {
@@ -314,6 +332,7 @@ impl Store {
         if let Some(aborted) = state.aborting_move.clone() {
             self.finish_abort(&aborted, state, disk::sync_directory)?;
         }
+        let mut predecessor = None;
         if let Some(record) = self.read_move(id)? {
             let receipt = record.receipt;
             if record.abort_started {
@@ -339,6 +358,12 @@ impl Store {
             let (_, _, installed) = self.current_move_path(&receipt)?;
             if generation.is_none() && same_direction && installed {
                 return Ok(Some(receipt));
+            }
+            if generation.is_none() && !same_direction && installed {
+                predecessor = Some((
+                    record.receipt_bytes + confirmation(&record.digest).len(),
+                    record.torn_successor,
+                ));
             }
         }
         let source = self
@@ -434,8 +459,11 @@ impl Store {
                 receipt_bytes: 0,
                 partial_confirmation: false,
                 digest: String::new(),
+                receipt_start: 0,
+                torn_successor: false,
             },
             state,
+            predecessor,
         )?;
         Ok(Some(receipt))
     }
@@ -566,6 +594,17 @@ impl Store {
         cancel: &CancellationToken,
         sync: impl Fn(&Path) -> Result<()>,
     ) -> Result<StoredSession> {
+        self.settle_disk_and_archive_parent(receipt, state, cancel, &sync, &sync)
+    }
+
+    fn settle_disk_and_archive_parent(
+        &self,
+        receipt: &MoveReceipt,
+        state: &mut State,
+        cancel: &CancellationToken,
+        sync: impl Fn(&Path) -> Result<()>,
+        sync_archive: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<StoredSession> {
         if state.aborting_move.as_ref() == Some(receipt) {
             self.finish_abort(receipt, state, &sync)?;
             return Err(disk::changed("archive move was revoked"));
@@ -589,7 +628,16 @@ impl Store {
         if !installed {
             // The journal may only have reached the page cache on an earlier failed prepare.
             if state.prepared_move != Some(receipt.operation) {
-                sync(&root.join(JOURNAL)).map_err(write_uncertain)?;
+                let journal = root.join(JOURNAL);
+                if record.receipt_start != 0 {
+                    let file = disk::regular(&journal.join(&receipt.id), false)
+                        .map_err(write_uncertain)?
+                        .ok_or_else(|| {
+                            append::fenced("move journal disappeared during preparation")
+                        })?;
+                    sync_file(&file)?;
+                }
+                sync(&journal).map_err(write_uncertain)?;
                 state.prepared_move = Some(receipt.operation);
             }
             if receipt.direction == MoveDirection::Restore
@@ -623,9 +671,8 @@ impl Store {
         let confirming = !record.committed || state.move_sync;
         if confirming {
             state.move_sync = true;
-            for parent in [root.to_owned(), disk::archive_root(root)] {
-                sync(&parent).map_err(write_uncertain)?;
-            }
+            sync(root).map_err(write_uncertain)?;
+            sync_archive(&disk::archive_root(root)).map_err(write_uncertain)?;
         }
         let (_, mut directory, placed) = self.current_move_path(receipt)?;
         if !placed {
@@ -718,6 +765,10 @@ impl Store {
             .map(|time| (time, !record.receipt.legacy)))
     }
 
+    pub(super) fn legacy_index_move_matches(&self, receipt: &MoveReceipt) -> Result<bool> {
+        Ok(self.current_move_path(receipt)?.2)
+    }
+
     pub(super) fn index_move_matches(&self, receipt: &MoveReceipt) -> Result<bool> {
         Ok(self.require_move(receipt)?.committed && self.current_move_path(receipt)?.2)
     }
@@ -791,8 +842,18 @@ impl Store {
                 if !receipt.legacy {
                     return Err(append::fenced("archive move needs its explicit receipt"));
                 }
-                owner.settle_disk(&receipt, state, &request)?;
-                Ok(Some(receipt))
+                let projected = Cell::new(false);
+                owner.settle_disk_and_archive_parent(
+                    &receipt,
+                    state,
+                    &request,
+                    disk::sync_directory,
+                    |path| {
+                        projected.set(owner.sync_legacy_archive_parent(path, &receipt)?);
+                        Ok(())
+                    },
+                )?;
+                Ok((!projected.get()).then_some(receipt))
             })
             .await?;
         if let Some(receipt) = moved {
@@ -800,6 +861,125 @@ impl Store {
         }
         Ok(())
     }
+}
+
+fn decode_journal(bytes: &[u8], id: &str) -> Result<Record> {
+    if bytes.len() as u64 > MAX_RECEIPT {
+        return Err(disk::invalid("move receipt exceeds storage budget"));
+    }
+    let mut start = 0;
+    let mut frame_end = None;
+    let mut predecessor: Option<MoveReceipt> = None;
+    loop {
+        let (mut record, suffix) = decode_receipt(&bytes[start..], start, id)?;
+        if frame_end.is_some_and(|expected| expected != record.receipt_bytes) {
+            return Err(disk::invalid("invalid move preparation length"));
+        }
+        if let Some(previous) = &predecessor
+            && (!previous.legacy
+                || !record.receipt.legacy
+                || previous.direction == record.receipt.direction
+                || previous.identity != record.receipt.identity)
+        {
+            return Err(disk::invalid(
+                "move journal successor does not own the same session",
+            ));
+        }
+        let marker = confirmation(&record.digest);
+        if let Some(next) = suffix.strip_prefix(marker.as_bytes()) {
+            record.committed = true;
+            if next.is_empty() {
+                return Ok(record);
+            }
+            if !record.receipt.legacy {
+                return Err(disk::invalid("an explicit receipt cannot have a successor"));
+            }
+            let Some(size) = successor_size(next)? else {
+                record.torn_successor = true;
+                return Ok(record);
+            };
+            if next.len() < FRAME_HEADER + size {
+                record.torn_successor = true;
+                return Ok(record);
+            }
+            start = record.receipt_bytes + marker.len() + FRAME_HEADER;
+            frame_end = Some(start + size);
+            predecessor = Some(record.receipt);
+        } else {
+            let revoked = abortion(&record.digest);
+            if !marker.as_bytes().starts_with(suffix) && !revoked.as_bytes().starts_with(suffix) {
+                return Err(disk::invalid("invalid archive move terminal record"));
+            }
+            record.abort_started = suffix.len() > 1 && revoked.as_bytes().starts_with(suffix);
+            record.partial_confirmation = !suffix.is_empty();
+            return Ok(record);
+        }
+    }
+}
+
+fn decode_receipt<'a>(bytes: &'a [u8], start: usize, id: &str) -> Result<(Record, &'a [u8])> {
+    let header_end = bytes
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .ok_or_else(|| disk::invalid("archive move header is missing"))?;
+    let header = std::str::from_utf8(&bytes[..header_end])
+        .ok()
+        .and_then(|header| header.strip_prefix(FORMAT))
+        .ok_or_else(|| disk::invalid("invalid archive move version or checksum"))?;
+    let body = &bytes[header_end + 1..];
+    let boundary = body
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .unwrap_or(body.len());
+    let (payload, suffix) = body.split_at(boundary);
+    if checksum(payload) != header {
+        return Err(disk::invalid("archive move receipt checksum differs"));
+    }
+    let mut record: Record =
+        serde_json::from_slice(payload).map_err(|_| disk::invalid("invalid move journal"))?;
+    if record.receipt.id != id
+        || record.receipt.identity.is_empty()
+        || record.receipt.operation.is_nil()
+        || match &record.receipt.index {
+            Some(entry) => entry.id != id || record.receipt.direction != MoveDirection::Archive,
+            None => record.receipt.direction != MoveDirection::Restore,
+        }
+    {
+        return Err(disk::invalid("move journal has inconsistent identity"));
+    }
+    record.receipt_start = start;
+    record.receipt_bytes = start + header_end + 1 + boundary;
+    record.digest = header.into();
+    Ok((record, suffix))
+}
+
+fn successor_size(bytes: &[u8]) -> Result<Option<usize>> {
+    let bad = || disk::invalid("invalid successor move frame");
+    for (offset, byte) in bytes.iter().take(FRAME_HEADER).enumerate() {
+        let valid = match offset {
+            0..5 => *byte == NEXT[offset],
+            13 => *byte == b':',
+            22 => *byte == b'\n',
+            _ => byte.is_ascii_hexdigit(),
+        };
+        if !valid {
+            return Err(bad());
+        }
+    }
+    if bytes.len() < FRAME_HEADER {
+        return Ok(None);
+    }
+    let hex = |part| {
+        std::str::from_utf8(part)
+            .ok()
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .ok_or_else(bad)
+    };
+    let size = hex(&bytes[NEXT.len()..13])?;
+    if hex(&bytes[14..22])? != !size || size == 0 || size as u64 > MAX_RECEIPT {
+        return Err(bad());
+    }
+    Ok(Some(size as usize))
 }
 
 fn known_rename_failure(error: &GatewayError) -> bool {
