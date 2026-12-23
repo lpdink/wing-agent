@@ -26,6 +26,19 @@ pub struct Snapshot {
     default: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ModelOrigin {
+    Id,
+    Recorded,
+    Template,
+}
+
+pub struct RestoredModel {
+    pub binding: ModelBinding,
+    pub origin: ModelOrigin,
+    pub warning: Option<String>,
+}
+
 struct StoredTemplate {
     model_id: String,
     system_prompt: String,
@@ -120,6 +133,81 @@ impl Snapshot {
         let spec = items(provider.options.get("models"))
             .find(|model| text(model, "name") == model_name)?;
         Some(model_id(spec))
+    }
+
+    /// Resolve stored identity using the same precedence for cold lists and resume.
+    pub fn restore_model(
+        &self,
+        id: Option<&str>,
+        provider: Option<&str>,
+        name: Option<&str>,
+        fallback: &ModelBinding,
+    ) -> RestoredModel {
+        if let Some(binding) = id.and_then(|id| self.models.get(id.trim())) {
+            return RestoredModel {
+                binding: binding.clone(),
+                origin: ModelOrigin::Id,
+                warning: None,
+            };
+        }
+        let Some((provider, name)) = provider.zip(name) else {
+            return RestoredModel {
+                binding: fallback.clone(),
+                origin: ModelOrigin::Template,
+                warning: None,
+            };
+        };
+        if let Err(error) = self.provider(provider) {
+            return RestoredModel {
+                binding: fallback.clone(),
+                origin: ModelOrigin::Template,
+                warning: Some(error.detail),
+            };
+        }
+        if let Some(binding) = self
+            .identify_model(provider, name)
+            .and_then(|id| self.models.get(id))
+        {
+            let warning = id.map(|id| {
+                format!(
+                    "recorded model id '{}' is not in config; restoring recorded model",
+                    clamp(id, 128)
+                )
+            });
+            return RestoredModel {
+                binding: binding.clone(),
+                origin: ModelOrigin::Recorded,
+                warning,
+            };
+        }
+        RestoredModel {
+            binding: ModelBinding {
+                model_id: None,
+                model_name: name.to_owned(),
+                provider_name: provider.to_owned(),
+                display_name: None,
+                vision: false,
+                context_window_tokens: fallback.context_window_tokens,
+                keep_recent_tokens: fallback.keep_recent_tokens,
+            },
+            origin: ModelOrigin::Recorded,
+            warning: Some(
+                "recorded model is not declared by provider; restoring without an id".into(),
+            ),
+        }
+    }
+
+    /// Resolve the template binding first, with an optional explicit request model override.
+    pub fn select_template(
+        &self,
+        name: Option<&str>,
+        model_id: Option<&str>,
+    ) -> Result<AgentTemplate> {
+        let mut template = self.template(name)?;
+        if let Some(id) = model_id {
+            template.model = self.model(id)?;
+        }
+        Ok(template)
     }
 
     pub(super) fn models_document(&self) -> Value {

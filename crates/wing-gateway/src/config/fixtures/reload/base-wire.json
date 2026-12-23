@@ -1,0 +1,127 @@
+{
+  "normal": {
+    "ok": true,
+    "results": [
+      {
+        "name": "config.yaml",
+        "ok": true,
+        "detail": null
+      },
+      {
+        "name": "prompt commands",
+        "ok": true,
+        "detail": null
+      },
+      {
+        "name": "provider",
+        "ok": true,
+        "detail": "rebuilt 1 provider(s)"
+      },
+      {
+        "name": "skills & rules",
+        "ok": true,
+        "detail": null
+      },
+      {
+        "name": "log level",
+        "ok": true,
+        "detail": null
+      }
+    ]
+  },
+  "command_failure": {
+    "ok": false,
+    "results": [
+      {
+        "name": "config.yaml",
+        "ok": true,
+        "detail": null
+      },
+      {
+        "name": "prompt commands",
+        "ok": false,
+        "detail": "Could not determine home directory."
+      },
+      {
+        "name": "provider",
+        "ok": true,
+        "detail": "rebuilt 1 provider(s)"
+      },
+      {
+        "name": "skills & rules",
+        "ok": true,
+        "detail": null
+      },
+      {
+        "name": "log level",
+        "ok": true,
+        "detail": null
+      }
+    ]
+  },
+  "config_failure": {
+    "ok": false,
+    "results": [
+      {
+        "name": "config.yaml",
+        "ok": false,
+        "detail": "Invalid config: 1 validation error for Config\n  Value error, agents list cannot be empty [type=value_error, input_value={'agents': [], 'providers': []}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.13/v/value_error"
+      }
+    ]
+  },
+  "setup_command_failure": {
+    "ok": false,
+    "results": [
+      {
+        "name": "config.yaml",
+        "ok": true,
+        "detail": null
+      },
+      {
+        "name": "log level",
+        "ok": true,
+        "detail": null
+      },
+      {
+        "name": "prompt commands",
+        "ok": false,
+        "detail": "Could not determine home directory."
+      }
+    ]
+  },
+  "setup_success": {
+    "ok": true,
+    "results": [
+      {
+        "name": "config.yaml",
+        "ok": true,
+        "detail": null
+      },
+      {
+        "name": "log level",
+        "ok": true,
+        "detail": null
+      },
+      {
+        "name": "prompt commands",
+        "ok": true,
+        "detail": null
+      },
+      {
+        "name": "runtime",
+        "ok": true,
+        "detail": null
+      },
+      {
+        "name": "background jobs",
+        "ok": true,
+        "detail": null
+      },
+      {
+        "name": "auth",
+        "ok": true,
+        "detail": null
+      }
+    ]
+  }
+}

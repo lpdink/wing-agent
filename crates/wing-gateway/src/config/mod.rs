@@ -27,9 +27,15 @@ use crate::{
 };
 
 pub use catalog::Problem;
+pub use reload::{
+    ActivationReport, ActiveRuntime, OperationalReload, PendingRuntime, PreparedRuntime,
+    RuntimeAssembler, RuntimeScope, SettingsActivation, SettingsWrite,
+};
 pub use resources::{Resources, RuleFile, Skill};
 pub use routes::{configured_thinking, resolve_template_tools, resolve_tools, routes};
-pub use snapshot::Snapshot;
+pub use snapshot::{ModelOrigin, RestoredModel, Snapshot};
+
+pub mod reload;
 
 use input::{MAX_CONFIG_BYTES, YamlValue, expand_home, read_file, yaml};
 use resources::Commands;
@@ -109,10 +115,10 @@ pub struct ConfigService {
     config_path: PathBuf,
     cwd: PathBuf,
     home: PathBuf,
-    mode: BootMode,
-    current: RwLock<Option<Arc<Snapshot>>>,
+    boot_mode: BootMode,
+    state: RwLock<reload::State>,
     workers: Arc<Semaphore>,
-    reload: Arc<Semaphore>,
+    control: reload::Control,
 }
 
 #[derive(Serialize)]
@@ -126,18 +132,44 @@ pub struct ReloadItem {
 pub struct ReloadReport {
     pub ok: bool,
     pub results: Vec<ReloadItem>,
+    #[serde(skip)]
+    pub warnings: Vec<String>,
 }
 
 impl ReloadReport {
-    fn failed(name: &'static str, detail: String) -> Self {
+    fn new() -> Self {
         Self {
-            ok: false,
-            results: vec![ReloadItem {
-                name,
-                ok: false,
-                detail: Some(detail),
-            }],
+            ok: true,
+            results: Vec::new(),
+            warnings: Vec::new(),
         }
+    }
+
+    fn failed(name: &'static str, detail: String) -> Self {
+        let mut report = Self::new();
+        report.step(name, Err(GatewayError::new(ErrorKind::Unavailable, detail)));
+        report
+    }
+
+    fn step(&mut self, name: &'static str, result: Result<Option<String>>) -> bool {
+        let (ok, detail) = match result {
+            Ok(detail) => (true, detail),
+            Err(error) => (false, Some(error.detail)),
+        };
+        self.ok &= ok;
+        self.results.push(ReloadItem { name, ok, detail });
+        ok
+    }
+
+    fn warn(&mut self, warning: String, failed: bool) {
+        self.ok &= !failed;
+        if let Some(config) = self.results.first_mut() {
+            config.detail = Some(match config.detail.take() {
+                Some(detail) => format!("{detail}\n{warning}"),
+                None => warning.clone(),
+            });
+        }
+        self.warnings.push(warning);
     }
 }
 
@@ -230,10 +262,10 @@ fn boot_with(paths: Paths, cwd: PathBuf, home: PathBuf) -> Boot {
         config_path,
         cwd,
         home,
-        mode: mode.clone(),
-        current: RwLock::new(current),
+        boot_mode: mode.clone(),
+        state: RwLock::new(reload::State::new(current)),
         workers: Arc::new(Semaphore::new(MAX_BLOCKING_JOBS)),
-        reload: Arc::new(Semaphore::new(1)),
+        control: reload::Control::new(),
     });
     Boot {
         paths,
@@ -258,19 +290,21 @@ impl ConfigService {
     }
 
     pub fn mode(&self) -> &BootMode {
-        &self.mode
+        self.current_mode()
     }
 
     pub fn current(&self) -> Result<Arc<Snapshot>> {
-        self.current
+        let snapshot = self
+            .state
             .read()
             .map_err(|_| state_error())?
-            .clone()
-            .ok_or_else(|| GatewayError::new(ErrorKind::Unavailable, self.setup_detail()))
+            .snapshot
+            .clone();
+        snapshot.ok_or_else(|| GatewayError::new(ErrorKind::Unavailable, self.setup_detail()))
     }
 
     pub fn setup_detail(&self) -> String {
-        let BootMode::Setup { problems, .. } = &self.mode else {
+        let BootMode::Setup { problems, .. } = self.mode() else {
             return String::new();
         };
         let mut detail = format!(
@@ -287,80 +321,12 @@ impl ConfigService {
         if problems.len() > 10 {
             detail.push_str(&format!("……另有 {} 条问题。\n", problems.len() - 10));
         }
-        detail.push_str("修复 config.yaml 并重启网关，或运行 `wing config doctor` 查看详情。");
+        detail.push_str("运行 `wing` 打开设置面板修复，或 `wing config doctor` 查看详情。");
         detail
     }
 
     pub async fn reload(self: &Arc<Self>) -> Result<ReloadReport> {
-        let permit = self.reload.clone().try_acquire_owned().map_err(|_| {
-            GatewayError::new(
-                ErrorKind::Overloaded,
-                "configuration reload is already in progress",
-            )
-        })?;
-        let service = self.clone();
-        self.work(move || {
-            let _permit = permit;
-            let previous = service.current()?;
-            let mut disk = Disk::read(&service.config_path);
-            if disk.is_missing() {
-                match create_template(&service.config_path) {
-                    Ok(true) => {
-                        return Ok(ReloadReport::failed(
-                            "config.yaml",
-                            format!(
-                                "Config file not found, created template: {}",
-                                service.config_path.display()
-                            ),
-                        ));
-                    }
-                    Ok(false) => disk = Disk::read(&service.config_path),
-                    Err(error) => {
-                        return Ok(ReloadReport::failed(
-                            "config.yaml",
-                            io_failure("create config.yaml template", &error).detail,
-                        ));
-                    }
-                }
-            }
-            let generation = previous.generation.checked_add(1).ok_or_else(state_error)?;
-            let empty = disk.empty;
-            let snapshot = match disk.build(&service.cwd, &service.home, generation) {
-                Ok(snapshot) => snapshot,
-                Err((reason, problems)) => {
-                    let item = if reason.is_none() {
-                        "prompt commands"
-                    } else {
-                        "config.yaml"
-                    };
-                    let detail = reload_detail(reason, empty, &service.config_path, &problems);
-                    return Ok(ReloadReport::failed(item, detail));
-                }
-            };
-            let detail = operational_warnings(&snapshot.effective).into_iter().next();
-            let old = service
-                .current
-                .write()
-                .map_err(|_| state_error())?
-                .replace(Arc::new(snapshot));
-            drop(old);
-            Ok(ReloadReport {
-                ok: true,
-                results: vec![
-                    ReloadItem {
-                        name: "config.yaml",
-                        ok: true,
-                        detail,
-                    },
-                    ReloadItem {
-                        name: "prompt commands",
-                        ok: true,
-                        detail: None,
-                    },
-                ],
-            })
-        })
-        .await
+        self.hot_reload().await
     }
 
     /// Expands a registered prompt from the current file before send admission.
@@ -397,12 +363,14 @@ impl ConfigService {
         &self,
         job: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        reload::check_stop(&self.control.stop)?;
         let permit = self.workers.clone().try_acquire_owned().map_err(|_| {
             GatewayError::new(
                 ErrorKind::Overloaded,
                 "configuration I/O capacity exhausted",
             )
         })?;
+        reload::check_stop(&self.control.stop)?;
         blocking(move || {
             let _permit = permit;
             job()
@@ -626,7 +594,7 @@ fn operational_warnings(config: &Document) -> Vec<String> {
     if auth.is_some_and(|auth| {
         auth["enabled"] == true && auth["keys"].as_array().is_some_and(Vec::is_empty)
     }) {
-        vec!["gateway authentication is enabled but keys list is empty".into()]
+        vec!["gateway.auth.enabled=true but keys list is empty — ALL requests (including /api/system/reload) will be rejected with 401. Edit config.yaml and restart to fix.".into()]
     } else {
         Vec::new()
     }
