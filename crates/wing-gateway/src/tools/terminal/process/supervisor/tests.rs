@@ -66,6 +66,7 @@ fn pending_protocol_preserves_exit_and_replaces_the_fault_status() {
     send_packet([PID, 123, 0]);
     let (pid, supervisor) = launch.started().unwrap();
     assert_eq!(pid, 123);
+    assert_eq!(receive(peer.as_raw_fd(), 0).unwrap(), [START, 0, 0]);
     send_packet([EXIT, 0, libc::SIGTERM]);
     send_packet([PENDING, libc::EIO, 0]);
     let progress = supervisor.progress().unwrap();

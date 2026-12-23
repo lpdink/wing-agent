@@ -1824,27 +1824,35 @@ async fn websocket_oversize_and_fragment_errors_keep_the_shell_available() {
     let rig = Rig::start(false).await;
     let terminal = rig.create().await;
     let tid = id(&terminal);
-    for (frame, code, reason) in [
-        (
-            Message::Binary(Bytes::from(vec![0; (16 << 20) + 1])),
-            1009,
-            "terminal frame too large",
-        ),
-        (
-            Message::Frame(Frame::message(
-                Bytes::from_static(b"unstarted"),
-                OpCode::Data(Data::Continue),
-                true,
-            )),
-            1002,
-            "invalid terminal frame",
-        ),
-    ] {
-        let mut viewer = rig.open(tid, "80", "24", None, None).await.unwrap();
-        attached(&mut viewer).await;
-        viewer.send(frame).await.unwrap();
-        closed(&mut viewer, code, reason).await;
-    }
+    let mut size = rig.open(tid, "80", "24", None, None).await.unwrap();
+    attached(&mut size).await;
+    size.send(Message::Frame(Frame::message(
+        Bytes::from(vec![0; 16 << 20]),
+        OpCode::Data(Data::Binary),
+        false,
+    )))
+    .await
+    .unwrap();
+    size.send(Message::Frame(Frame::message(
+        Bytes::from_static(b"1"),
+        OpCode::Data(Data::Continue),
+        true,
+    )))
+    .await
+    .unwrap();
+    closed(&mut size, 1009, "terminal frame too large").await;
+
+    let mut malformed = rig.open(tid, "80", "24", None, None).await.unwrap();
+    attached(&mut malformed).await;
+    malformed
+        .send(Message::Frame(Frame::message(
+            Bytes::from_static(b"unstarted"),
+            OpCode::Data(Data::Continue),
+            true,
+        )))
+        .await
+        .unwrap();
+    closed(&mut malformed, 1002, "invalid terminal frame").await;
     let mut healthy = rig.open(tid, "80", "24", None, None).await.unwrap();
     attached(&mut healthy).await;
     shell(&mut healthy, "printf 'healthy-%s\\n' terminal\r").await;
