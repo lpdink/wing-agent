@@ -80,6 +80,8 @@ pub struct MoveReceipt {
     index: Option<ArchiveEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restore_at: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    automatic: bool,
 }
 
 impl MoveReceipt {
@@ -94,6 +96,12 @@ impl MoveReceipt {
     }
     pub(super) fn archive_entry(&self) -> Option<ArchiveEntry> {
         self.index.clone()
+    }
+    pub fn is_legacy(&self) -> bool {
+        self.legacy
+    }
+    pub fn is_automatic(&self) -> bool {
+        self.automatic
     }
     pub fn restore_at(&self) -> Option<&str> {
         self.restore_at.as_deref()
@@ -115,6 +123,8 @@ pub(super) struct Record {
     #[serde(skip)]
     partial_confirmation: bool,
     #[serde(skip)]
+    shared_terminal_prefix: bool,
+    #[serde(skip)]
     digest: String,
     #[serde(skip)]
     receipt_start: usize,
@@ -127,6 +137,7 @@ pub enum MoveDisposition {
     Prepared,
     Installed,
     Cancelling,
+    Acknowledging,
 }
 
 pub struct MoveSettlement {
@@ -285,20 +296,40 @@ impl Store {
             Ok(owner
                 .read_move(&name)?
                 .map(|record| record.receipt)
-                .or_else(|| state.aborting_move.clone()))
+                .or_else(|| state.aborting_move.clone())
+                .or_else(|| state.acknowledging_move.clone()))
         })
         .await
+    }
+
+    pub async fn pending_move_ids(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<ResultStream<String>> {
+        let Some(journal) = self.journal_dir() else {
+            return Ok(Box::pin(futures_util::stream::empty()));
+        };
+        let mut pending = super::lock(&self.moves.acknowledgments)?.clone();
+        let mut records = scan::valid_names(self.jobs.clone(), journal, cancel.clone()).await?;
+        Ok(Box::pin(async_stream::stream! {
+            while let Some(result) = records.next().await {
+                if let Ok(id) = &result {
+                    pending.remove(id);
+                }
+                yield result;
+            }
+            for id in pending {
+                yield Ok(id);
+            }
+        }))
     }
 
     pub async fn pending_moves(
         &self,
         cancel: CancellationToken,
     ) -> Result<ResultStream<MoveReceipt>> {
-        let Some(journal) = self.journal_dir() else {
-            return Ok(Box::pin(futures_util::stream::empty()));
-        };
         let owner = self.clone();
-        let mut names = scan::valid_names(self.jobs.clone(), journal, cancel.clone()).await?;
+        let mut names = self.pending_move_ids(&cancel).await?;
         Ok(Box::pin(async_stream::stream! {
             while let Some(name) = names.next().await {
                 let result = match name {
@@ -317,7 +348,7 @@ impl Store {
         direction: MoveDirection,
         cancel: &CancellationToken,
     ) -> Result<Option<MoveReceipt>> {
-        self.begin_move_with_operation(session, direction, Uuid::new_v4(), cancel)
+        self.begin_move_with_operation(session, direction, Uuid::new_v4(), false, cancel)
             .await
     }
 
@@ -326,6 +357,7 @@ impl Store {
         session: &StoredSession,
         direction: MoveDirection,
         operation: Uuid,
+        automatic: bool,
         cancel: &CancellationToken,
     ) -> Result<Option<MoveReceipt>> {
         if operation.is_nil() {
@@ -342,7 +374,7 @@ impl Store {
                 state,
                 &id,
                 direction,
-                Some((generation, operation)),
+                Some((generation, operation, automatic)),
                 &request,
             )
         })
@@ -354,7 +386,7 @@ impl Store {
         state: &mut State,
         id: &str,
         direction: MoveDirection,
-        generation: Option<(u64, Uuid)>,
+        generation: Option<(u64, Uuid, bool)>,
         cancel: &CancellationToken,
     ) -> Result<Option<MoveReceipt>> {
         let Some(root) = &self.root else {
@@ -383,7 +415,7 @@ impl Store {
             if same_direction && (!record.committed || state.move_sync) {
                 if generation.is_none()
                     || generation
-                        .is_some_and(|(generation, _)| generation == receipt.source_generation)
+                        .is_some_and(|(generation, ..)| generation == receipt.source_generation)
                 {
                     return Ok(Some(receipt));
                 }
@@ -430,7 +462,7 @@ impl Store {
         };
         let identity = disk::physical_id(&meta);
         let origin = self.stamp(state, id, from, disk::entry_id(&meta));
-        if generation.is_some_and(|(expected, _)| origin.generation != expected) {
+        if generation.is_some_and(|(expected, ..)| origin.generation != expected) {
             return Err(disk::changed("stale move source generation"));
         }
         self.check_incomplete_publication(state, id, &path)?;
@@ -484,13 +516,14 @@ impl Store {
         }
         let receipt = MoveReceipt {
             id: id.into(),
-            operation: generation.map_or_else(Uuid::new_v4, |(_, operation)| operation),
+            operation: generation.map_or_else(Uuid::new_v4, |(_, operation, _)| operation),
             direction,
             source_generation: origin.generation,
             identity,
             legacy: generation.is_none(),
             had_publication: super::publication::has_outcome(&path)?,
             index: entry,
+            automatic: generation.is_some_and(|(_, _, automatic)| automatic),
             restore_at: (direction == MoveDirection::Restore && generation.is_some()).then(|| {
                 chrono::Local::now()
                     .format("%Y-%m-%dT%H:%M:%S%.6f")
@@ -504,6 +537,7 @@ impl Store {
                 abort_started: false,
                 receipt_bytes: 0,
                 partial_confirmation: false,
+                shared_terminal_prefix: false,
                 digest: String::new(),
                 receipt_start: 0,
                 torn_successor: false,
@@ -552,13 +586,18 @@ impl Store {
         let ticket = receipt.clone();
         self.at(&receipt.id, cancel, move |state| {
             let installed = owner.current_move_path(&ticket)?.2;
+            if installed && state.acknowledging_move.as_ref() == Some(&ticket) {
+                return Ok(MoveDisposition::Acknowledging);
+            }
             if !installed && state.aborting_move.as_ref() == Some(&ticket) {
                 return Ok(MoveDisposition::Cancelling);
             }
             let record = owner.require_move(&ticket)?;
             match (installed, record.abort_started, record.committed) {
                 (false, true, false) => Ok(MoveDisposition::Cancelling),
-                (false, false, false) if !record.partial_confirmation => {
+                (false, false, false)
+                    if !record.partial_confirmation || record.shared_terminal_prefix =>
+                {
                     Ok(MoveDisposition::Prepared)
                 }
                 (true, false, _) => Ok(MoveDisposition::Installed),
@@ -678,6 +717,8 @@ impl Store {
             fs::remove_file(&journal)
                 .map_err(disk::io)
                 .map_err(write_uncertain)?;
+        } else if retain && state.aborting_move.as_ref() == Some(receipt) {
+            return sync(&directory).map_err(write_uncertain);
         } else if state
             .aborting_move
             .as_ref()
@@ -905,10 +946,20 @@ impl Store {
         self.at(&receipt.id, cancel, move |state| {
             let Some(record) = owner.read_move(&ticket.id)? else {
                 let dir = owner.journal_dir().expect("file move journal");
+                let outstanding = state.acknowledging_move.as_ref() == Some(&ticket);
+                if outstanding && !owner.current_move_path(&ticket)?.2 {
+                    return Err(append::fenced(
+                        "archive destination changed before acknowledgment",
+                    ));
+                }
                 if disk::directory(&dir)?.is_some() {
                     disk::sync_directory(&dir).map_err(write_uncertain)?;
                 }
-                return Ok(false);
+                if outstanding {
+                    state.acknowledging_move = None;
+                    super::lock(&owner.moves.acknowledgments)?.remove(&ticket.id);
+                }
+                return Ok(outstanding);
             };
             if record.receipt != ticket {
                 return Err(disk::changed("archive move has been superseded"));
@@ -933,8 +984,12 @@ impl Store {
                 ));
             }
             let dir = owner.journal_dir().expect("file move journal");
+            state.acknowledging_move = Some(ticket.clone());
+            super::lock(&owner.moves.acknowledgments)?.insert(ticket.id.clone());
             fs::remove_file(dir.join(&ticket.id)).map_err(disk::io)?;
             disk::sync_directory(&dir).map_err(write_uncertain)?;
+            state.acknowledging_move = None;
+            super::lock(&owner.moves.acknowledgments)?.remove(&ticket.id);
             Ok(true)
         })
         .await
@@ -1032,6 +1087,7 @@ fn decode_journal(bytes: &[u8], id: &str) -> Result<Record> {
             }
             record.abort_started = suffix.len() > 1 && revoked.as_bytes().starts_with(suffix);
             record.partial_confirmation = !suffix.is_empty();
+            record.shared_terminal_prefix = suffix == b"\n";
             return Ok(record);
         }
     }

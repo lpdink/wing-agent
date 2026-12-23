@@ -474,7 +474,7 @@ impl Store {
     fn archived_time_proof(&self, path: &Path, id: &str) -> Result<Option<(String, bool)>> {
         match self.move_archive_time(id, path)? {
             Some(proof) => Ok(Some(proof)),
-            None => Ok(stamp(path)?.map(|time| (time, true))),
+            None => Ok(stamp(path)?.map(|time| (time, false))),
         }
     }
 
@@ -604,20 +604,23 @@ impl Store {
                     if !store.moves.unchanged(started) {
                         return Ok((entries, false));
                     }
-                    if let Some(bytes) = bytes
-                        && dirty
-                        && (!entries.is_empty() || !hidden.is_empty() || bytes.is_some())
-                        && let Some(current) = read_for_listing(&directory)
-                    {
-                        if current.bytes != bytes {
+                    if dirty {
+                        let current = read_for_listing(&directory);
+                        let unchanged = match (bytes.as_ref(), current) {
+                            (Some(bytes), Some(current)) => &current.bytes == bytes,
+                            (None, None) => disk::optional(fs::symlink_metadata(directory.join("index.json")))?.is_none(),
+                            _ => false,
+                        };
+                        if unchanged {
+                            let mut persisted = entries.clone();
+                            persisted.extend(hidden);
+                            if let Err(error) = write(&directory, &persisted)
+                                .and_then(|()| disk::sync_directory(&directory))
+                            {
+                                tracing::warn!(%error, "archive index healing could not be persisted");
+                            }
+                        } else if bytes.is_some() {
                             return Ok((entries, false));
-                        }
-                        let mut persisted = entries.clone();
-                        persisted.extend(hidden);
-                        if let Err(error) = write(&directory, &persisted)
-                            .and_then(|()| disk::sync_directory(&directory))
-                        {
-                            tracing::warn!(%error, "archive index healing could not be persisted");
                         }
                     }
                     Ok((entries, store.moves.unchanged(started)))
@@ -752,7 +755,7 @@ impl Store {
         let name = id.to_owned();
         let scoped = self
             .at(id, cancel, move |state| {
-                if state.stage.is_some() || !owner.move_catalog_visible(state, &name)? {
+                if state.stage.is_some() {
                     return Ok(None);
                 }
                 if owner.root.is_none() {
@@ -786,7 +789,9 @@ impl Store {
                 let Some((path, info)) = owner.owned_dir(&name, area)? else {
                     return Ok(None);
                 };
-                if super::publication::incomplete(state, &path, &name)? {
+                if !owner.move_catalog_visible(state, &name)?
+                    || super::publication::incomplete(state, &path, &name)?
+                {
                     return Ok(None);
                 }
                 let session = owner.stamp(state, &name, area, disk::entry_id(&info));

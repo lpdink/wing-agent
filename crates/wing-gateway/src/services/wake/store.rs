@@ -341,6 +341,22 @@ impl Store {
         .await
     }
 
+    pub(super) async fn legacy_archive_idle(
+        &self,
+        sid: &str,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
+        let sid = sid.to_owned();
+        self.execute(move |conn| {
+            let active = conn.prepare("SELECT 1 FROM wake_trigger WHERE state='active' AND (target_session_id=?1 OR source_session_id=?1) LIMIT 1")?.exists([&sid])?;
+            let pending = archive_table_exists(conn, "wake_archive_cancellation")?
+                && conn.prepare("SELECT 1 FROM wake_archive_cancellation WHERE session_id=?1 LIMIT 1")?.exists([&sid])?;
+            let frozen = archive_table_exists(conn, FROZEN_ARCHIVE_TABLE)?
+                && conn.prepare("SELECT 1 FROM wake_archive_freezes WHERE session_id=?1 AND released=0 LIMIT 1")?.exists([&sid])?;
+            Ok(!active && !pending && !frozen)
+        }, cancel).await
+    }
+
     pub(super) async fn lookup_archive_freeze(
         &self,
         archive: &ArchiveCancellation,

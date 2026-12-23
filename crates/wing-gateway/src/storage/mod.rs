@@ -157,6 +157,10 @@ impl Storage {
         self.backend(backend).creations(area, cancel).await
     }
 
+    pub(crate) fn trace_history(&self) -> Arc<dyn HistorySource> {
+        Arc::new(scan::TraceHistory(self.file_backend.clone()))
+    }
+
     pub async fn pending_publication(
         &self,
         id: &str,
@@ -197,11 +201,19 @@ impl Storage {
         session: &StoredSession,
         direction: MoveDirection,
         operation: uuid::Uuid,
+        automatic: bool,
         cancel: &CancellationToken,
     ) -> Result<Option<MoveReceipt>> {
         self.file_backend
-            .begin_move_with_operation(session, direction, operation, cancel)
+            .begin_move_with_operation(session, direction, operation, automatic, cancel)
             .await
+    }
+
+    pub(crate) async fn pending_move_ids(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<crate::boundary::ResultStream<String>> {
+        self.file_backend.pending_move_ids(cancel).await
     }
 
     pub async fn pending_move(

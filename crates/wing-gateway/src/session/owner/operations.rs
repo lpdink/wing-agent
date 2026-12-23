@@ -609,13 +609,20 @@ impl Sessions {
             if !super::valid_id(&id) {
                 return Err(missing());
             }
-            let canonical = if let Some(entry) = core.resolve_entries(&id, &cancel).await? {
+            let canonical = if core.live(&id).is_some() {
+                id
+            } else if let Some(entry) = core.resolve_entries(&id, &cancel).await? {
                 entry.entry.id
+            } else if let Some(native) = &core.native
+                && let Some(receipt) = native.storage.pending_publication(&id, &cancel).await?
+            {
+                receipt.id().to_owned()
             } else {
                 id
             };
             let gate = core.gate(&canonical);
             let _guard = gate.lock(&cancel).await?;
+            core.confirm_publication_locked(&canonical, &cancel).await?;
             core.archive(&canonical, desired, None, &cancel).await
         })
         .await
@@ -1662,6 +1669,7 @@ impl Core {
                             &found.entry,
                             direction,
                             reservation.operation(),
+                            auto_cutoff.is_some(),
                             &commit,
                         )
                         .await;
@@ -1699,9 +1707,9 @@ impl Core {
         } else {
             self.move_archive(&found, &gate, desired, &commit).await?;
             self.finish_archive(id, &gate, desired, &commit).await?;
-        }
-        if desired && let Some(ops) = &self.bridges.ops {
-            ops.metrics.session_archived(auto_cutoff.is_some());
+            if desired && let Some(ops) = &self.bridges.ops {
+                ops.metrics.session_archived(auto_cutoff.is_some());
+            }
         }
         outcome(desired, true, if desired { "archived" } else { "restored" })
     }
@@ -3021,6 +3029,10 @@ impl SessionMaintenance for Sessions {
                 return Ok(Vec::new());
             }
             let cutoff = chrono::Local::now().timestamp() as f64 - days * 86_400.0;
+            if let Some(native) = &core.native {
+                core.recover_pending_moves(&native.storage, false, &cancel)
+                    .await?;
+            }
             let mut source = core
                 .deps
                 .file_store

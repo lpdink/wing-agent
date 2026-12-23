@@ -658,6 +658,7 @@ impl WakeService {
                 let mut blocked: HashSet<_> = local.archives.keys().cloned().collect();
                 blocked.extend(local.archive_registrations.keys().cloned());
                 blocked.extend(local.archive_freezing.keys().cloned());
+                blocked.extend(local.archive_quarantine.iter().cloned());
                 blocked.extend(busy.iter().cloned());
                 (local.stalled.clone(), blocked)
             };

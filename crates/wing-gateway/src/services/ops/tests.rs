@@ -1313,7 +1313,6 @@ async fn metrics_records_domain_signals_and_keeps_failed_job_timestamp() {
         "wing_compaction_started_total{mode=\"manual\"} 1",
         "wing_compaction_started_total{mode=\"auto\"} 1",
         "wing_compaction_generation_total{mode=\"auto\",outcome=\"provider_error\"} 1",
-        "wing_log_dropped_total{sink=\"stderr\"} 1\n",
         "wing_compaction_tokens_total{mode=\"manual\",kind=\"prompt\"} 31",
         "wing_compaction_output_total{mode=\"manual\",format=\"valid\"} 1",
         "wing_compactions_total{mode=\"manual\",outcome=\"applied\"} 1",
@@ -2716,6 +2715,7 @@ fn log_loss_and_compaction_counters_keep_their_labels() {
     assert_eq!(gateway.matches("# TYPE wing_log_dropped_total ").count(), 1);
     let scrape = metrics.render(live().as_ref());
     for sample in [
+        "wing_log_dropped_total{sink=\"stderr\"} 1\n",
         "wing_log_dropped_total{sink=\"config_warnings\"} 1\n",
         "wing_log_dropped_total{sink=\"daily_file\"} 2\n",
         "wing_compaction_tokens_total{mode=\"manual\",kind=\"prompt\"} 45\n",

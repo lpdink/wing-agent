@@ -19,7 +19,9 @@ impl Local {
     }
 
     pub(super) fn archive_preparing(&self, sid: &str) -> bool {
-        self.archive_registrations.contains_key(sid) || self.archive_freezing.contains_key(sid)
+        self.archive_registrations.contains_key(sid)
+            || self.archive_freezing.contains_key(sid)
+            || self.archive_quarantine.contains(sid)
     }
 
     fn revoke_archive_registrations(&mut self, sid: &str) {
@@ -106,6 +108,47 @@ impl WakeService {
             self.timers_changed.notify_one();
             self.activity.advance();
         }
+    }
+
+    pub(crate) async fn quarantine_archive(&self, sid: &str) -> Result<()> {
+        let _serial = self.mutation.lock().await;
+        let mut local = self.local();
+        if local.archive_quarantine.len() >= LOSS_LIMIT && !local.archive_quarantine.contains(sid) {
+            return Err(freeze_capacity());
+        }
+        local.archive_quarantine.insert(sid.to_owned());
+        local.revoke_archive_registrations(sid);
+        self.timers_changed.notify_one();
+        self.activity.advance();
+        Ok(())
+    }
+
+    pub(crate) fn release_archive_quarantine(&self, sid: &str) {
+        if self.local().archive_quarantine.remove(sid) {
+            self.timers_changed.notify_one();
+            self.activity.advance();
+        }
+    }
+
+    pub(crate) async fn verify_legacy_archive_idle(
+        &self,
+        sid: &str,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let _serial = self.mutation.lock().await;
+        if self
+            .local()
+            .in_flight
+            .values()
+            .any(|claim| claim.target == sid || claim.source.as_deref() == Some(sid))
+            || !self.store.legacy_archive_idle(sid, cancel).await?
+        {
+            return Err(GatewayError::new(
+                ErrorKind::WriteUncertain,
+                "legacy archive retains unverified Wake obligations",
+            ));
+        }
+        Ok(())
     }
 
     /// Returns a boundary over committed Wake registration IDs.

@@ -758,6 +758,17 @@ impl HistorySource for Store {
         session_id: &str,
         cancel: &CancellationToken,
     ) -> Result<Option<Box<dyn HistoryReader>>> {
+        self.open_history_reader(session_id, false, cancel).await
+    }
+}
+
+impl Store {
+    async fn open_history_reader(
+        &self,
+        session_id: &str,
+        strict: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Box<dyn HistoryReader>>> {
         let Some(id) = self.canonical(session_id, cancel).await? else {
             return Ok(None);
         };
@@ -765,7 +776,7 @@ impl HistorySource for Store {
         let name = id.clone();
         let snapshot = self
             .at(&id, cancel, move |state| {
-                if !store.check_move_read(state, &name)? {
+                if strict && !store.check_move_read(state, &name)? {
                     return Err(GatewayError::new(
                         ErrorKind::WriteUncertain,
                         "history move is still settling",
@@ -787,5 +798,35 @@ impl HistorySource for Store {
         Ok(snapshot.map(|snapshot| {
             Box::new(Reader::new(snapshot, self.jobs.clone())) as Box<dyn HistoryReader>
         }))
+    }
+}
+
+/// Trace keeps its existing cursor when an extant history is temporarily moving.
+pub(super) struct TraceHistory(pub Arc<Store>);
+
+#[async_trait]
+impl HistorySource for TraceHistory {
+    async fn directory_version(
+        &self,
+        area: StorageArea,
+        cancel: &CancellationToken,
+    ) -> Result<Option<String>> {
+        self.0.directory_version(area, cancel).await
+    }
+
+    async fn sessions(
+        &self,
+        area: StorageArea,
+        cancel: CancellationToken,
+    ) -> Result<ResultStream<String>> {
+        self.0.sessions(area, cancel).await
+    }
+
+    async fn open_reader(
+        &self,
+        session_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Box<dyn HistoryReader>>> {
+        self.0.open_history_reader(session_id, true, cancel).await
     }
 }

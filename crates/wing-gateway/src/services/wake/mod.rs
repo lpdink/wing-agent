@@ -167,6 +167,7 @@ struct Local {
     archives: HashMap<String, ArchiveFence>,
     archive_registrations: HashMap<String, (Uuid, i64)>,
     archive_freezing: HashMap<String, Uuid>,
+    archive_quarantine: HashSet<String>,
     in_flight: HashMap<i64, InFlight>,
     stalled: HashSet<i64>,
     activated_after: HashMap<i64, u64>,
