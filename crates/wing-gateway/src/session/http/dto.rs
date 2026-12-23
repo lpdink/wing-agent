@@ -90,9 +90,24 @@ dto!(Fork {
 dto!(Subscribe { session_id: String, replay: bool = true, kinds: Option<BTreeSet<String>> });
 dto!(Sid { session_id: String });
 dto!(Send {
-    session_id: String, content: String, request_id: Option<String>, media: Option<Vec<Media>>,
+    session_id: String, content: MessageText, request_id: Option<String>, media: Option<Vec<Media>>,
     tool_call_id: Option<String>, origin_session_id: Option<String>,
 });
+
+pub(super) enum MessageText {
+    Encodable(String),
+    Unencodable,
+}
+
+impl Input for MessageText {
+    fn read(field: Field<'_>, issues: &mut Issues) -> Option<Self> {
+        let raw = field.required(issues)?.get();
+        if !raw.starts_with('"') {
+            return issues.invalid("Input should be a valid string");
+        }
+        Some(serde_json::from_str(raw).map_or(Self::Unencodable, Self::Encodable))
+    }
+}
 
 dto!(Media { id: String, mime: String, bytes: i64, width: i64, height: i64, name: Option<MediaName> });
 

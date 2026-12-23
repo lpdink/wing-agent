@@ -394,6 +394,9 @@ async fn composed_real_registry_replay_pending_cut_and_slow_feed() {
             )
             .unwrap();
     }
+    live.state.lock().unwrap().tools.insert("empty-delta".to_owned(), object(json!({
+        "tool_call_id":"empty-delta", "tool_name":"Read", "args_fragment":"", "tool_args":{"path":"from-start.txt"},
+    })));
     let mut observer = gateway.connect("read", ADMIN).await.unwrap();
     frame(&mut observer, "connected").await;
     gateway
@@ -401,7 +404,13 @@ async fn composed_real_registry_replay_pending_cut_and_slow_feed() {
             "read",
             "wire-turn",
             true,
-            json!(["ask_settled", "turn_result", "done"]),
+            json!([
+                "ask_settled",
+                "turn_result",
+                "done",
+                "assistant_turn",
+                "tool_result_turn"
+            ]),
         )
         .await;
     let snap = frame(&mut observer, "sync_session").await;
@@ -423,7 +432,10 @@ async fn composed_real_registry_replay_pending_cut_and_slow_feed() {
     assert_eq!(snap["uncommitted"]["reasoning_content"], "thinking");
     assert_eq!(
         snap["uncommitted"]["tool_calls"],
-        json!([{"id":"completed","name":"Read","arguments":{"path":"note.txt"}}])
+        json!([
+            {"id":"completed","name":"Read","arguments":{"path":"note.txt"}},
+            {"id":"empty-delta","name":"Read","arguments":{"path":"from-start.txt"}}
+        ])
     );
     assert_eq!(
         snap["uncommitted_tools"],
@@ -433,30 +445,57 @@ async fn composed_real_registry_replay_pending_cut_and_slow_feed() {
     frame(&mut observer, "session_init").await;
     frame(&mut observer, "context_stats").await;
     let tip = live.state.lock().unwrap().tip.clone().unwrap();
-    let blocks = json!([{"type":"text","text":"already persisted"}]);
-    live.log.append(vec![object(json!({"role":"assistant","uuid":"history-assistant","parent_uuid":tip,"content_blocks":blocks,"ts":17.25}))], &fixture.cancel).await.unwrap();
-    live.bus
-        .publish(
-            Audience::Session,
-            event(
-                "wire-turn",
-                "first",
-                "assistant_turn",
-                object(json!({"content_blocks":blocks,"ts":17.25})),
-                true,
-            ),
-        )
+    let blocks = json!([{"type":"text","text":"already persisted"},{"type":"tool_use","id":"completed","name":"Read","input":{"path":"note.txt"}}]);
+    let committed_rows = [
+        object(
+            json!({"role":"assistant","uuid":"history-assistant","parent_uuid":tip,"content_blocks":blocks,"ts":17.25}),
+        ),
+        object(
+            json!({"role":"tool","uuid":"history-tool","parent_uuid":"history-assistant","tool_call_id":"completed","content":"committed tool"}),
+        ),
+    ];
+    let post_commit = [
+        event(
+            "wire-turn",
+            "first",
+            "assistant_turn",
+            object(json!({"content_blocks":blocks,"ts":17.25})),
+            true,
+        ),
+        event(
+            "wire-turn",
+            "first",
+            "tool_result_turn",
+            object(json!({"tool_use_id":"completed","content":"committed tool"})),
+            true,
+        ),
+    ];
+    live.log
+        .append(committed_rows.into(), &fixture.cancel)
+        .await
         .unwrap();
     let mut after_commit = gateway.connect("committed", ADMIN).await.unwrap();
     frame(&mut after_commit, "connected").await;
     gateway
-        .bind("committed", "wire-turn", true, json!([]))
+        .bind(
+            "committed",
+            "wire-turn",
+            true,
+            json!(["tool_result_turn", "done"]),
+        )
         .await;
     let committed = frame(&mut after_commit, "sync_session").await;
     assert!(committed.get("uncommitted").is_none());
     assert_eq!(committed["messages"][1]["uuid"], "history-assistant");
     assert_eq!(committed["messages"][1]["content"], "already persisted");
-    assert_eq!(committed["uncommitted_tools"], json!([]));
+    assert_eq!(committed["messages"][2]["content"], "committed tool");
+    frame(&mut after_commit, "session_init").await;
+    frame(&mut after_commit, "context_stats").await;
+    for event in post_commit {
+        let kind = event.kind.clone();
+        live.bus.publish(Audience::Session, event).unwrap();
+        assert_eq!(frame(&mut observer, &kind).await["request_id"], "first");
+    }
     assert_eq!(
         gateway
             .post(
@@ -476,6 +515,12 @@ async fn composed_real_registry_replay_pending_cut_and_slow_feed() {
             request
         );
         assert_eq!(frame(&mut observer, "done").await["request_id"], request);
+    }
+    for request in ["first", "queued"] {
+        assert_eq!(
+            frame(&mut after_commit, "done").await["request_id"],
+            request
+        );
     }
     let mut slow = gateway.connect("slow", ADMIN).await.unwrap();
     frame(&mut slow, "connected").await;
@@ -521,10 +566,55 @@ async fn composed_real_registry_replay_pending_cut_and_slow_feed() {
     );
     assert_eq!(
         gateway
-            .post("unsubscribe", json!({"session_id":"wire-turn"}), "read")
+            .post("create", json!({"session_id":"unrelated-wire"}), "writer")
             .await
             .0,
         StatusCode::OK
+    );
+    gateway
+        .bind("writer", "unrelated-wire", false, json!(["done"]))
+        .await;
+    frame(&mut writer, "done").await;
+    frame(&mut writer, "done").await;
+    frame(&mut writer, "done").await;
+    frame(&mut writer, "session_init").await;
+    frame(&mut writer, "context_stats").await;
+    assert_eq!(
+        gateway
+            .post("release", json!({"session_id":"wire-turn"}), "read")
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    for id in ["read", "writer", "committed"] {
+        assert_eq!(
+            gateway
+                .post("unsubscribe", json!({"session_id":"wire-turn"}), id)
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
+    timeout(WAIT, async {
+        while live.bus.subscribers.has_subscribers() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        gateway
+            .post("release", json!({"session_id":"wire-turn"}), "read")
+            .await,
+        (
+            StatusCode::OK,
+            json!({"ok":true,"released":true,"detail":"released"})
+        )
+    );
+    assert_eq!(gateway.post("send", json!({"session_id":"unrelated-wire","request_id":"unrelated-after-release","content":"healthy"}), "writer").await.0, StatusCode::OK);
+    assert_eq!(
+        frame(&mut writer, "done").await["request_id"],
+        "unrelated-after-release"
     );
     gateway.end().await;
     owner.shutdown().await.unwrap();
@@ -556,7 +646,12 @@ async fn composed_real_registry_matches_base_validation_responses() {
             assert_eq!(response, case["response"], "{}", case["case"]);
             if case["case"] == "duplicate-nested" {
                 gateway
-                    .bind("observer", "wire-review", false, json!(["done"]))
+                    .bind(
+                        "observer",
+                        "wire-review",
+                        false,
+                        json!(["delivered", "done"]),
+                    )
                     .await;
                 frame(&mut peer, "session_init").await;
                 frame(&mut peer, "context_stats").await;
@@ -566,11 +661,24 @@ async fn composed_real_registry_matches_base_validation_responses() {
             "Compared {} additional real BASE HTTP responses",
             cases.len()
         );
+        assert_eq!(
+            frame(&mut peer, "delivered").await["request_id"],
+            "dup-case"
+        );
         assert_eq!(frame(&mut peer, "done").await["request_id"], "dup-case");
         let (_, session) = gateway
             .call(Method::GET, "get?session_id=wire-review", None, "observer")
             .await;
         assert_eq!(session["messages"][0]["content"], "keep");
+        assert_eq!(
+            session["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["role"] == "user")
+                .count(),
+            1
+        );
     } else {
         let (_, response) = gateway.post("send", json!({}), "observer").await;
         assert_eq!(response["detail"], "Field required; Field required");

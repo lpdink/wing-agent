@@ -278,14 +278,23 @@ impl Snapshot {
         });
         let mut pending = Vec::new();
         for tool in &self.uncommitted_tools {
-            let call = str_field(tool, "tool_call_id").filter(|id| self.timings.contains_key(*id));
-            let Some(call) = call else {
-                pending.push(tool);
+            let Some(call) = str_field(tool, "tool_call_id") else {
                 continue;
             };
-            let Some(arguments) = str_field(tool, "args_fragment")
-                .and_then(|raw| serde_json::from_str::<Document>(raw).ok())
-            else {
+            let arguments = tool
+                .get("tool_args")
+                .and_then(Value::as_object)
+                .cloned()
+                .or_else(|| {
+                    if tool.get("is_final").and_then(Value::as_bool) != Some(true)
+                        && !self.timings.contains_key(call)
+                    {
+                        return None;
+                    }
+                    str_field(tool, "args_fragment")
+                        .and_then(|raw| serde_json::from_str::<Document>(raw).ok())
+                });
+            let Some(arguments) = arguments else {
                 pending.push(tool);
                 continue;
             };
