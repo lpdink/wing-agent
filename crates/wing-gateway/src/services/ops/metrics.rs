@@ -208,6 +208,14 @@ pub struct RuntimeMetrics {
     pub collector_failures: Vec<CollectorFailure>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct AsideCounts {
+    pub started: u64,
+    pub success: u64,
+    pub error: u64,
+    pub cancelled: u64,
+}
+
 /// Snapshot comes from the owners' live state. Called under a bounded, blocking scrape worker.
 pub trait MetricsSource: Send + Sync {
     fn snapshot(&self) -> RuntimeMetrics;
@@ -215,6 +223,11 @@ pub trait MetricsSource: Send + Sync {
     /// Read directly from the S0 mode latch, including when config snapshots are unavailable.
     fn in_setup_mode(&self) -> bool;
     fn database_ready(&self) -> Option<bool>;
+
+    /// Snapshot of the S4 owner, ordered by `btw`, then `other`. Dream belongs to S8.
+    fn aside_counts(&self) -> Option<[AsideCounts; 2]> {
+        None
+    }
 }
 
 pub enum ErrorSignal {
@@ -797,6 +810,7 @@ impl Metrics {
             .map(|memory| memory.snapshot());
         let wake_errors = services.map(|services| services.wake().error_counts());
         let reads = services.map(Services::memory_read_metrics);
+        let aside = source.aside_counts();
         let mut output = String::new();
         for (index, spec) in SPECS.iter().enumerate() {
             let _ = writeln!(
@@ -812,6 +826,9 @@ impl Metrics {
                 .unwrap_or_else(|| self.series[index].lock().unwrap().clone());
             if let Some(memory) = &memory {
                 add_memory_samples(index, memory, &mut dynamic);
+            }
+            if let Some(aside) = aside {
+                add_aside_samples(index, aside, &mut dynamic);
             }
             if let Some(reads) = reads
                 && (index == Family::MemoryReads as usize || index == Family::MemoryHits as usize)
@@ -859,6 +876,22 @@ impl Metrics {
             *max = 0.;
         }
         lag
+    }
+}
+
+fn add_aside_samples(index: usize, counts: [AsideCounts; 2], series: &mut Series) {
+    for (purpose, count) in ["btw", "other"].into_iter().zip(counts) {
+        if index == Family::AsideStarted as usize {
+            series.insert(vec![purpose.into()], Sample::Integer(count.started.into()));
+        } else if index == Family::AsideFinished as usize {
+            let outcomes = [count.success, count.error, count.cancelled];
+            for (&outcome, count) in ASIDE_OUTCOMES.iter().zip(outcomes) {
+                series.insert(
+                    vec![purpose.into(), outcome.into()],
+                    Sample::Integer(count.into()),
+                );
+            }
+        }
     }
 }
 

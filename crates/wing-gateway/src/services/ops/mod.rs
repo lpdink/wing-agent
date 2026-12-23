@@ -23,7 +23,9 @@ pub use audit::{Audit, AuditFact, AuditReceipt};
 pub use catalog::{Catalog, CatalogEntry};
 pub use logging::{CorrelationFormat, CorrelationLayer, keep_correlation, session_span};
 pub use maintenance::{Maintenance, TerminalReaper};
-pub use metrics::{CollectorFailure, ErrorSignal, Metrics, MetricsSource, RuntimeMetrics};
+pub use metrics::{
+    AsideCounts, CollectorFailure, ErrorSignal, Metrics, MetricsSource, RuntimeMetrics,
+};
 pub(super) use routes::gateway_routes;
 pub use routes::routes;
 pub use session_usage::{SessionUsage, UsageTracker};

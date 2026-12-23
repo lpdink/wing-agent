@@ -2426,3 +2426,57 @@ async fn maintenance_rejects_wrong_storage_and_duplicate_terminal_binding() {
     wrong.shutdown.shutdown().await.unwrap();
     storage.shutdown.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn aside_snapshot_uses_owner_totals_once_on_each_scrape() {
+    struct AsideOwner;
+    impl MetricsSource for AsideOwner {
+        fn snapshot(&self) -> RuntimeMetrics {
+            RuntimeMetrics::default()
+        }
+        fn in_setup_mode(&self) -> bool {
+            false
+        }
+        fn database_ready(&self) -> Option<bool> {
+            Some(true)
+        }
+        fn aside_counts(&self) -> Option<[AsideCounts; 2]> {
+            Some([
+                AsideCounts {
+                    started: 5,
+                    success: 2,
+                    error: 1,
+                    cancelled: 1,
+                },
+                AsideCounts {
+                    started: 1,
+                    success: 0,
+                    error: 0,
+                    cancelled: 1,
+                },
+            ])
+        }
+    }
+    let ops = new_ops(FileDb::fixture());
+    ops.metrics.aside_started("btw");
+    ops.metrics.aside_finished("btw", "success");
+    let app = routes(ops, Arc::new(AsideOwner));
+    for _ in 0..2 {
+        let response = get(&app, "/metrics").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = String::from_utf8(body(response).await.to_vec()).unwrap();
+        for sample in [
+            "wing_aside_started_total{purpose=\"btw\"} 5",
+            "wing_aside_finished_total{purpose=\"btw\",outcome=\"success\"} 2",
+            "wing_aside_finished_total{purpose=\"other\",outcome=\"cancelled\"} 1",
+            "wing_aside_started_total{purpose=\"dream\"} 0",
+            "# TYPE wing_aside_finished_total counter",
+        ] {
+            assert_eq!(
+                text.lines().filter(|line| *line == sample).count(),
+                1,
+                "{sample}"
+            );
+        }
+    }
+}
