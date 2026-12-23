@@ -348,12 +348,35 @@ async fn archive_index_io_error_preserves_move_and_can_be_rebuilt() {
             .area,
         StorageArea::Archived
     );
-    assert!(storage.archive_entries(&token).await.is_err());
+    let recovered = storage.archive_entries(&token).await.unwrap();
+    assert_eq!(recovered[0].id, "index-error");
+    assert!(recovered[0].archived_at.is_none());
+    let unrelated = storage.file.claim("unrelated", &token).await.unwrap();
+    storage
+        .file
+        .save_metadata(&unrelated, metadata("unrelated"), &token)
+        .await
+        .unwrap();
+    assert_eq!(
+        storage
+            .file
+            .summaries(StorageArea::Archived, token.clone())
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    storage.file.archive(&unrelated.id, &token).await.unwrap();
     assert!(index.is_dir());
     fs::remove_dir(&index).unwrap();
     let rows = storage.archive_entries(&token).await.unwrap();
-    assert_eq!(rows[0].name.as_deref(), Some("recover"));
-    assert!(rows[0].archived_at.is_none());
+    assert_eq!(rows.len(), 2);
+    let recovered = rows.iter().find(|row| row.id == "index-error").unwrap();
+    assert_eq!(recovered.name.as_deref(), Some("recover"));
+    assert!(recovered.archived_at.is_none());
     storage.shutdown.shutdown().await.unwrap();
 }
 
@@ -474,10 +497,9 @@ async fn archived_point_fallback_and_size_limit_leave_other_state_untouched() {
         .unwrap()
         .set_len(64 * 1024 * 1024 + 1)
         .unwrap();
-    assert_eq!(
-        storage.archive_entries(&token).await.err().unwrap().kind,
-        ErrorKind::Overloaded
-    );
+    let fallback = storage.archive_entries(&token).await.unwrap();
+    assert_eq!(fallback[0].name.as_deref(), Some("from history"));
+    assert!(fallback[0].archived_at.is_none());
     assert!(fs::metadata(&index).unwrap().len() > 64 * 1024 * 1024);
     fs::remove_file(&index).unwrap();
     assert_eq!(
@@ -659,7 +681,10 @@ async fn archived_summaries_heal_the_shared_index_and_project_only_indexed_times
         .unwrap()
         .unwrap();
     assert!(!row.metadata.contains_key("archived_at"));
-    assert_eq!(row.metadata["session_name"], "named before writing");
+    assert_eq!(
+        row.first_user_message.as_deref(),
+        Some("named before writing")
+    );
     let rebuilt: serde_json::Value = serde_json::from_slice(&fs::read(index).unwrap()).unwrap();
     assert_eq!(rebuilt["sessions"][0]["id"], "titled-empty");
     assert!(rebuilt["sessions"][0].get("archived_at").is_none());
@@ -704,5 +729,244 @@ async fn archive_blocker_is_absent_from_preflight_but_reports_base_move_conflict
             .unwrap()
             .is_some()
     );
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn archive_snapshot_and_capability_stay_together_across_restore_and_rearchive() {
+    let (_root, paths, storage, token) = fixture().await;
+    let child = storage.file.claim("snapshot", &token).await.unwrap();
+    let log = storage.file.open_log(&child, &token).await.unwrap();
+    log.append(
+        vec![row("original title"), row(&"c".repeat(32 * 1024))],
+        &token,
+    )
+    .await
+    .unwrap();
+    let original = fs::read(paths.sessions.join("snapshot/history.jsonl")).unwrap();
+    storage.file.archive(&child.id, &token).await.unwrap();
+    let old = storage
+        .file
+        .resolve(&child.id, &token)
+        .await
+        .unwrap()
+        .unwrap();
+    let old_time = storage
+        .summary(SessionBackend::File, &old, &token)
+        .await
+        .unwrap()
+        .unwrap()
+        .archived_at
+        .unwrap();
+    let mut after_compression = storage
+        .file
+        .summaries(StorageArea::Archived, token.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        storage
+            .file
+            .compress_archived(Default::default(), &token)
+            .await
+            .unwrap(),
+        1
+    );
+    let listing = after_compression.try_next().await.unwrap().unwrap();
+    assert_eq!(listing.session.generation, old.generation);
+    assert_eq!(
+        listing.first_user_message.as_deref(),
+        Some("original title")
+    );
+    assert_eq!(listing.metadata["archived_at"], old_time);
+    let mut earlier = storage
+        .file
+        .summaries(StorageArea::Archived, token.clone())
+        .await
+        .unwrap();
+    storage.file.restore(&child.id, &token).await.unwrap();
+    assert_eq!(
+        fs::read(paths.sessions.join("snapshot/history.jsonl")).unwrap(),
+        original
+    );
+    let live = storage
+        .file
+        .resolve(&child.id, &token)
+        .await
+        .unwrap()
+        .unwrap();
+    storage
+        .file
+        .save_metadata(&live, metadata("new snapshot"), &token)
+        .await
+        .unwrap();
+    storage.file.archive(&child.id, &token).await.unwrap();
+    let old_listing = earlier.try_next().await.unwrap().unwrap();
+    assert_eq!(old_listing.metadata["archived_at"], old_time);
+    assert_eq!(
+        old_listing.first_user_message.as_deref(),
+        Some("original title")
+    );
+    assert_eq!(old_listing.session.generation, old.generation);
+    assert_eq!(
+        storage
+            .summary(SessionBackend::File, &old_listing.session, &token)
+            .await
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::Conflict
+    );
+    let fresh = storage
+        .file
+        .summaries(StorageArea::Archived, token.clone())
+        .await
+        .unwrap()
+        .try_next()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(fresh.metadata["archived_at"], old_time);
+    assert_eq!(fresh.first_user_message.as_deref(), Some("new snapshot"));
+    assert_ne!(fresh.session.generation, old.generation);
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn first_index_snapshot_survives_duplicate_rows_and_unreadable_metadata() {
+    let (_root, paths, storage, token) = fixture().await;
+    let child = storage.file.claim("snapshot", &token).await.unwrap();
+    storage
+        .file
+        .save_metadata(&child, metadata("indexed snapshot"), &token)
+        .await
+        .unwrap();
+    storage.file.archive(&child.id, &token).await.unwrap();
+    let archive = paths.sessions.join(".archive");
+    let index = archive.join("index.json");
+    let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    let original_time = raw["sessions"][0]["archived_at"].clone();
+    raw["sessions"].as_array_mut().unwrap().push(json!({"id":"snapshot", "name":"stale duplicate", "archived_at":"2099-01-01T00:00:00.000000"}));
+    fs::write(&index, serde_json::to_vec(&raw).unwrap()).unwrap();
+    let archived = storage
+        .file
+        .resolve(&child.id, &token)
+        .await
+        .unwrap()
+        .unwrap();
+    let point = storage
+        .summary(SessionBackend::File, &archived, &token)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(point.archived_at.as_deref(), original_time.as_str());
+    let metadata_path = archive.join("snapshot/metadata.json");
+    fs::remove_file(&metadata_path).unwrap();
+    fs::create_dir(&metadata_path).unwrap();
+    let summary = storage
+        .file
+        .summaries(StorageArea::Archived, token.clone())
+        .await
+        .unwrap()
+        .try_next()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        summary.first_user_message.as_deref(),
+        Some("indexed snapshot")
+    );
+    assert_eq!(summary.metadata["archived_at"], original_time);
+    let repaired: serde_json::Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    assert_eq!(repaired["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(repaired["sessions"][0]["archived_at"], original_time);
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn two_sided_presence_uses_real_directories_and_restore_preserves_corrupt_bytes() {
+    let (_root, paths, storage, token) = fixture().await;
+    let child = storage.file.claim("dual", &token).await.unwrap();
+    storage
+        .file
+        .save_metadata(&child, metadata("name"), &token)
+        .await
+        .unwrap();
+    let archive = paths.sessions.join(".archive");
+    fs::write(&archive, b"parent blocker").unwrap();
+    let seen = storage
+        .presence(SessionBackend::File, &child.id, &token)
+        .await
+        .unwrap();
+    assert!(seen.live.is_some() && seen.archived.is_none());
+    fs::remove_file(&archive).unwrap();
+    fs::create_dir(&archive).unwrap();
+    let target = archive.join(&child.id);
+    fs::create_dir(&target).unwrap();
+    let seen = storage
+        .presence(SessionBackend::File, &child.id, &token)
+        .await
+        .unwrap();
+    assert!(seen.live.is_some() && seen.archived.is_some());
+    for error in [
+        storage.file.archive(&child.id, &token).await.unwrap_err(),
+        storage.file.restore(&child.id, &token).await.unwrap_err(),
+    ] {
+        assert_eq!(error.kind, ErrorKind::Conflict);
+        assert!(
+            error
+                .detail
+                .contains("exists in both live and archive dirs")
+        );
+    }
+    fs::remove_dir(&target).unwrap();
+    fs::write(&target, b"child blocker").unwrap();
+    let error = storage.file.archive(&child.id, &token).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Conflict);
+    assert!(
+        error
+            .detail
+            .contains("exists in both live and archive dirs")
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"child blocker");
+    fs::remove_file(&target).unwrap();
+    storage.file.archive(&child.id, &token).await.unwrap();
+    let live = paths.sessions.join(&child.id);
+    fs::write(&live, b"reverse blocker").unwrap();
+    assert_eq!(
+        storage
+            .file
+            .resolve(&child.id, &token)
+            .await
+            .unwrap()
+            .unwrap()
+            .area,
+        StorageArea::Archived
+    );
+    assert!(
+        storage
+            .file
+            .restore(&child.id, &token)
+            .await
+            .unwrap_err()
+            .detail
+            .contains("exists in both live and archive dirs")
+    );
+    assert_eq!(fs::read(&live).unwrap(), b"reverse blocker");
+    fs::remove_file(&live).unwrap();
+    let gzip = target.join("history.jsonl.gz");
+    fs::write(&gzip, b"not gzip").unwrap();
+    let error = storage.file.restore(&child.id, &token).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Conflict);
+    assert!(
+        error
+            .detail
+            .contains("could not be moved back from the archive")
+    );
+    assert!(error.detail.contains("repair or remove the damaged .gz"));
+    assert_eq!(fs::read(&gzip).unwrap(), b"not gzip");
+    assert!(!live.exists());
+    fs::remove_file(gzip).unwrap();
+    storage.file.restore(&child.id, &token).await.unwrap();
+    assert!(live.is_dir());
     storage.shutdown.shutdown().await.unwrap();
 }
