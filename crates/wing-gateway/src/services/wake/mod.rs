@@ -5,7 +5,7 @@ mod spec;
 mod store;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -306,6 +306,10 @@ pub fn new_wake(_config: Arc<dyn ConfigSource>, db: Arc<dyn Database>) -> Result
 }
 
 impl WakeService {
+    pub(super) fn uses_database(&self, database: &Arc<dyn Database>) -> bool {
+        Arc::ptr_eq(&self.store.0, database)
+    }
+
     /// The assembly root retains Sessions. Wake holds a weak reference to break the ownership cycle.
     pub fn attach_sessions(&self, sessions: Arc<dyn WakeSessions>) -> Result<()> {
         self.sessions

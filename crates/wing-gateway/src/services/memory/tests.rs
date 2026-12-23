@@ -84,7 +84,7 @@ impl Gate {
     }
 }
 
-struct FileDb {
+pub(in crate::services) struct FileDb {
     conn: Arc<StdMutex<Connection>>,
     before: StdMutex<Option<Arc<Gate>>>,
     after: StdMutex<Option<Arc<Gate>>>,
@@ -94,7 +94,7 @@ struct FileDb {
 }
 
 impl FileDb {
-    fn open(path: &Path) -> Arc<Self> {
+    pub(in crate::services) fn open(path: &Path) -> Arc<Self> {
         let conn = Connection::open(path).unwrap();
         conn.busy_timeout(Duration::from_millis(50)).unwrap();
         Arc::new(Self {
@@ -156,7 +156,7 @@ fn doc(value: Value) -> Document {
     value.as_object().unwrap().clone()
 }
 
-fn fixture(path: &Path) {
+pub(in crate::services) fn fixture(path: &Path) {
     fs::write(path, include_bytes!("fixtures/base.db")).unwrap();
 }
 

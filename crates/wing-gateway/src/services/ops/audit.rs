@@ -371,6 +371,10 @@ impl Audit {
         }
     }
 
+    pub(super) fn uses_database(&self, database: &Arc<dyn Database>) -> bool {
+        Arc::ptr_eq(&self.database, database)
+    }
+
     pub fn submit(&self, fact: AuditFact, cancel: &CancellationToken) -> Result<AuditReceipt> {
         cancelled(cancel)?;
         if let Err(error) = fact.validate() {

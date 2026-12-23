@@ -37,16 +37,24 @@ impl ConfigSource for NoConfig {
     }
 }
 
-struct FileDb {
+pub(in crate::services) struct FileDb {
     conn: Arc<Mutex<Connection>>,
-    offline: AtomicBool,
+    pub(in crate::services) offline: AtomicBool,
     drop_receipt: AtomicBool,
     drop_write_receipt: AtomicBool,
 }
 
 impl FileDb {
-    fn open(path: &Path) -> Arc<Self> {
-        let conn = Connection::open(path).unwrap();
+    pub(in crate::services) fn open(path: &Path) -> Arc<Self> {
+        Self::with_flags(path, rusqlite::OpenFlags::default())
+    }
+
+    pub(in crate::services) fn read_only(path: &Path) -> Arc<Self> {
+        Self::with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    }
+
+    fn with_flags(path: &Path, flags: rusqlite::OpenFlags) -> Arc<Self> {
+        let conn = Connection::open_with_flags(path, flags).unwrap();
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |row| row.get::<_, u8>(0))
                 .unwrap(),
@@ -60,7 +68,7 @@ impl FileDb {
         })
     }
 
-    async fn sql(&self, sql: &'static str) {
+    pub(in crate::services) async fn sql(&self, sql: &'static str) {
         self.execute(
             Box::new(move |conn| {
                 conn.execute_batch(sql).unwrap();
@@ -72,7 +80,7 @@ impl FileDb {
         .unwrap();
     }
 
-    async fn number(&self, sql: &'static str) -> i64 {
+    pub(in crate::services) async fn number(&self, sql: &'static str) -> i64 {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             conn.lock()
@@ -118,15 +126,15 @@ impl Database for FileDb {
     }
 }
 
-struct Gate {
+pub(in crate::services) struct Gate {
     target: String,
-    entered: Notify,
+    pub(in crate::services) entered: Notify,
     release: Semaphore,
     after_admission: bool,
 }
 
 impl Gate {
-    fn new(target: &str, after_admission: bool) -> Arc<Self> {
+    pub(in crate::services) fn new(target: &str, after_admission: bool) -> Arc<Self> {
         Arc::new(Self {
             target: target.to_owned(),
             entered: Notify::new(),
@@ -137,10 +145,10 @@ impl Gate {
 }
 
 #[derive(Default)]
-struct Sessions {
+pub(in crate::services) struct Sessions {
     states: Mutex<HashMap<String, WakeSessionState>>,
-    delivered: Mutex<Vec<WakeDelivery>>,
-    gate: Mutex<Option<Arc<Gate>>>,
+    pub(in crate::services) delivered: Mutex<Vec<WakeDelivery>>,
+    pub(in crate::services) gate: Mutex<Option<Arc<Gate>>>,
     state_gate: Mutex<Option<Arc<Gate>>>,
     reenter_archive: Mutex<Option<Weak<WakeService>>>,
     state_reads: AtomicU64,
@@ -148,7 +156,7 @@ struct Sessions {
 }
 
 impl Sessions {
-    fn standard() -> Arc<Self> {
+    pub(in crate::services) fn standard() -> Arc<Self> {
         let sessions = Arc::new(Self::default());
         for sid in ["source", "target", "other", "leaf", "cold", "middle"] {
             sessions.set(
@@ -325,11 +333,11 @@ async fn empty_db() -> (TempDir, Arc<FileDb>) {
     (dir, db)
 }
 
-fn fixture() -> Value {
+pub(in crate::services) fn fixture() -> Value {
     serde_json::from_str(include_str!("fixtures/wire.json")).unwrap()
 }
 
-fn signal(key: &str, sid: &str) -> WakeSignal {
+pub(in crate::services) fn signal(key: &str, sid: &str) -> WakeSignal {
     let mut fields = fixture()[key].as_object().unwrap().clone();
     let take = |name, fields: &mut crate::boundary::Document| {
         fields
@@ -395,7 +403,7 @@ async fn create(service: &Arc<WakeService>, body: Value) -> Value {
     response
 }
 
-fn session(source: &str, target: &str) -> Value {
+pub(in crate::services) fn session(source: &str, target: &str) -> Value {
     json!({"kind":"session", "source_session_id":source, "target_session_id":target})
 }
 

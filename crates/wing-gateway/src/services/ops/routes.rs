@@ -15,18 +15,45 @@ use tokio::sync::Semaphore;
 
 use crate::boundary::{CancellationToken, ErrorKind, GatewayError};
 
+use crate::services::Services;
+
 use super::{ErrorSignal, MetricsSource, Ops, query, usage};
 
 #[derive(Clone)]
 struct Routes {
-    ops: Arc<Ops>,
-    source: Arc<dyn MetricsSource>,
+    binding: Binding,
     usage_slots: Arc<Semaphore>,
     scrape_slots: Arc<Semaphore>,
 }
 
+#[derive(Clone)]
+enum Binding {
+    Standalone(Arc<Ops>, Arc<dyn MetricsSource>),
+    Gateway(Arc<Services>),
+}
+
+impl Binding {
+    fn resolve(&self) -> crate::boundary::Result<(&Arc<Ops>, &Arc<dyn MetricsSource>)> {
+        match self {
+            Self::Standalone(ops, source) => Ok((ops, source)),
+            Self::Gateway(services) => {
+                let bound = services.operational()?;
+                Ok((&bound.ops, &bound.metrics_source))
+            }
+        }
+    }
+}
+
 /// The composition root applies gateway auth and setup middleware to the merged router.
 pub fn routes(ops: Arc<Ops>, source: Arc<dyn MetricsSource>) -> Router<()> {
+    register_routes(Binding::Standalone(ops, source))
+}
+
+pub(in crate::services) fn gateway_routes(services: Arc<Services>) -> Router<()> {
+    register_routes(Binding::Gateway(services))
+}
+
+fn register_routes(binding: Binding) -> Router<()> {
     Router::new()
         .route(
             "/metrics",
@@ -41,16 +68,19 @@ pub fn routes(ops: Arc<Ops>, source: Arc<dyn MetricsSource>) -> Router<()> {
                 .fallback(method_not_allowed),
         )
         .with_state(Routes {
-            ops,
-            source,
+            binding,
             usage_slots: Arc::new(Semaphore::new(4)),
             scrape_slots: Arc::new(Semaphore::new(2)),
         })
 }
 
 async fn metrics(State(state): State<Routes>) -> Response {
-    if !state.source.in_setup_mode() {
-        match state.ops.config.snapshot() {
+    let (ops, source) = match state.binding.resolve() {
+        Ok(binding) => binding,
+        Err(err) => return gateway_error(err),
+    };
+    if !source.in_setup_mode() {
+        match ops.config.snapshot() {
             Ok(config)
                 if config
                     .effective()
@@ -69,9 +99,15 @@ async fn metrics(State(state): State<Routes>) -> Response {
     let Ok(slot) = state.scrape_slots.try_acquire_owned() else {
         return overloaded();
     };
+    let metrics = ops.metrics.clone();
+    let source = source.clone();
     let body = tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        state.ops.metrics.render(state.source.as_ref())
+        let mut output = metrics.render(source.as_ref());
+        if let Binding::Gateway(services) = state.binding {
+            services.wake().write_metrics(&mut output);
+        }
+        output
     })
     .await;
     match body {
@@ -95,7 +131,11 @@ async fn metrics(State(state): State<Routes>) -> Response {
 }
 
 async fn usage(State(state): State<Routes>, RawQuery(raw): RawQuery) -> Response {
-    if state.source.in_setup_mode() {
+    let (ops, source) = match state.binding.resolve() {
+        Ok(binding) => binding,
+        Err(err) => return gateway_error(err),
+    };
+    if source.in_setup_mode() {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "setup_mode",
@@ -118,31 +158,28 @@ async fn usage(State(state): State<Routes>, RawQuery(raw): RawQuery) -> Response
     };
     let cancel = CancellationToken::new();
     let _guard = cancel.clone().drop_guard();
-    let config = match state.ops.config.snapshot() {
+    let config = match ops.config.snapshot() {
         Ok(config) => config,
         Err(err) => return gateway_error(err),
     };
-    let (report, slot) = if state.source.database_ready() == Some(false) {
-        state.ops.metrics.error(ErrorSignal::DatabaseDegraded);
+    let (report, slot) = if source.database_ready() == Some(false) {
+        ops.metrics.error(ErrorSignal::DatabaseDegraded);
         let empty = tokio::task::spawn_blocking(move || (usage::empty(request), slot)).await;
         match empty {
             Ok(report) => report,
             Err(err) => return gateway_error(encoding_task_error(err)),
         }
     } else {
-        if let Err(err) = state.ops.audit.flush(&cancel).await {
+        if let Err(err) = ops.audit.flush(&cancel).await {
             return gateway_error(err);
         }
         let rebuild = cancel.child_token();
         let rebuild_guard = rebuild.clone().drop_guard();
-        match tokio::time::timeout(
-            Duration::from_millis(500),
-            state.ops.rollup.advance(8, &rebuild),
-        )
-        .await
+        match tokio::time::timeout(Duration::from_millis(500), ops.rollup.advance(8, &rebuild))
+            .await
         {
             Ok(Err(err)) => {
-                state.ops.metrics.error(ErrorSignal::UsageRollupFailed);
+                ops.metrics.error(ErrorSignal::UsageRollupFailed);
                 tracing::warn!(?err, "usage rollup could not advance, querying audit facts");
             }
             Err(_) => tracing::debug!("usage rollup still pending, querying audit facts"),
@@ -151,7 +188,7 @@ async fn usage(State(state): State<Routes>, RawQuery(raw): RawQuery) -> Response
         drop(rebuild_guard);
         let deadline = Instant::now() + Duration::from_secs(5);
         let reader_cancel = cancel.clone();
-        let read = query(state.ops.usage_reads.as_ref(), &cancel, move |conn| {
+        let read = query(ops.usage_reads.as_ref(), &cancel, move |conn| {
             let report = usage::read_until(conn, reader_cancel, deadline, |conn| {
                 usage::report(conn, request, config.effective())
             })?;

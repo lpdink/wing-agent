@@ -37,7 +37,7 @@ use super::*;
 const BASE_DB: &str = include_str!("fixtures/base-db.sql");
 const BASE_WIRE: &str = include_str!("fixtures/base-wire.json");
 
-pub(super) struct FileDb {
+pub(in crate::services) struct FileDb {
     directory: Arc<tempfile::TempDir>,
     before_write: Option<Arc<Gate>>,
     fail_after_job: AtomicBool,
@@ -57,7 +57,7 @@ impl FileDb {
         db
     }
 
-    fn fixture() -> Arc<Self> {
+    pub(in crate::services) fn fixture() -> Arc<Self> {
         let db = Self::new(None);
         db.open().execute_batch(BASE_DB).unwrap();
         db
@@ -79,7 +79,7 @@ impl FileDb {
         })
     }
 
-    fn path(&self) -> PathBuf {
+    pub(in crate::services) fn path(&self) -> PathBuf {
         self.directory.path().join("wing.db")
     }
     fn open(&self) -> Connection {
@@ -147,19 +147,23 @@ impl ConfigSnapshot for ConfigValues {
     }
 }
 
-fn config(enabled: bool) -> Arc<dyn ConfigSource> {
-    Arc::new(Config(Arc::new(ConfigValues(json!({
+pub(in crate::services) fn config_from(values: Document) -> Arc<dyn ConfigSource> {
+    Arc::new(Config(Arc::new(ConfigValues(values))))
+}
+
+pub(in crate::services) fn config(enabled: bool) -> Arc<dyn ConfigSource> {
+    config_from(json!({
         "providers": [{"name":"provider-one", "models":[
             {"name":"model-one", "display_name":"Model One"}, {"name":"model-two", "display_name":"Model Two"}
         ]}], "gateway": {"metrics": {"enabled":enabled}}
-    }).as_object().unwrap().clone()))))
+    }).as_object().unwrap().clone())
 }
 
 pub(super) fn new_ops(db: Arc<FileDb>) -> Arc<Ops> {
     Ops::new(config(true), db.clone(), db.read_lane(None)).unwrap()
 }
 
-struct Live {
+pub(in crate::services) struct Live {
     ready: bool,
     setup: bool,
     core: Option<PathBuf>,
@@ -185,7 +189,7 @@ impl MetricsSource for Live {
     }
 }
 
-fn live() -> Arc<Live> {
+pub(in crate::services) fn live() -> Arc<Live> {
     Arc::new(Live {
         ready: true,
         setup: false,
@@ -208,7 +212,7 @@ fn at() -> chrono::NaiveDateTime {
     "2026-02-02T11:22:33.123456".parse().unwrap()
 }
 
-fn message(sid: &str, ask: Option<&str>) -> AuditFact {
+pub(in crate::services) fn message(sid: &str, ask: Option<&str>) -> AuditFact {
     AuditFact::UserMessage {
         at: at(),
         session_id: sid.into(),
@@ -218,7 +222,7 @@ fn message(sid: &str, ask: Option<&str>) -> AuditFact {
     }
 }
 
-fn fixture() -> Value {
+pub(in crate::services) fn fixture() -> Value {
     serde_json::from_str(BASE_WIRE).unwrap()
 }
 
@@ -234,7 +238,7 @@ async fn body(response: Response) -> bytes::Bytes {
     response.into_body().collect().await.unwrap().to_bytes()
 }
 
-fn uri(params: &Value) -> String {
+pub(in crate::services) fn uri(params: &Value) -> String {
     let mut pairs = url::form_urlencoded::Serializer::new(String::from("/api/usage?"));
     for (key, value) in params.as_object().unwrap() {
         let value = value
@@ -811,9 +815,9 @@ async fn logging_correlates_concurrent_turns_and_session_only_tasks() {
     assert!(!text.contains('\x1b'));
 }
 
-struct Store {
-    directory: tempfile::TempDir,
-    refuse: AtomicBool,
+pub(in crate::services) struct Store {
+    pub(in crate::services) directory: tempfile::TempDir,
+    pub(in crate::services) refuse: AtomicBool,
 }
 
 #[async_trait]
@@ -971,7 +975,7 @@ impl HistoryReader for FixtureLog {
     }
 }
 
-struct History;
+pub(in crate::services) struct History;
 
 #[async_trait]
 impl HistorySource for History {
@@ -1346,10 +1350,10 @@ async fn usage_rejects_parallel_overflow_and_reports_unconfirmed_writes() {
     worker.await.unwrap().unwrap();
 }
 
-struct MaintenanceSessions {
-    evicted: Semaphore,
-    archived: Semaphore,
-    flushed: AtomicBool,
+pub(in crate::services) struct MaintenanceSessions {
+    pub(in crate::services) evicted: Semaphore,
+    pub(in crate::services) archived: Semaphore,
+    pub(in crate::services) flushed: AtomicBool,
 }
 
 #[async_trait]
@@ -1375,7 +1379,7 @@ impl crate::boundary::services::SessionMaintenance for MaintenanceSessions {
     }
 }
 
-struct UnusedPorts;
+pub(in crate::services) struct UnusedPorts;
 
 #[async_trait]
 impl crate::boundary::services::MemoryAccess for UnusedPorts {

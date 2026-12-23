@@ -345,4 +345,4 @@ impl Shutdown for Memory {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

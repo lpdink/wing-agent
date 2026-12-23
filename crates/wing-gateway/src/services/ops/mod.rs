@@ -23,6 +23,7 @@ pub use catalog::{Catalog, CatalogEntry};
 pub use logging::{CorrelationFormat, CorrelationLayer, keep_correlation, session_span};
 pub use maintenance::Maintenance;
 pub use metrics::{CollectorFailure, ErrorSignal, Metrics, MetricsSource, RuntimeMetrics};
+pub(super) use routes::gateway_routes;
 pub use routes::routes;
 pub use session_usage::{SessionUsage, UsageTracker};
 
@@ -57,6 +58,13 @@ impl Ops {
             config,
             usage_reads,
         }))
+    }
+    pub(super) fn matches_dependencies(
+        &self,
+        config: &Arc<dyn ConfigSource>,
+        database: &Arc<dyn Database>,
+    ) -> bool {
+        Arc::ptr_eq(&self.config, config) && self.audit.uses_database(database)
     }
 }
 
@@ -157,4 +165,4 @@ fn stamp(time: chrono::NaiveDateTime) -> (i64, String) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
