@@ -395,13 +395,13 @@ async fn config_io_and_yaml_errors_have_safe_reports() {
         assert_eq!(doc["values"], json!({}));
         assert_eq!(doc["fingerprint"].as_str().unwrap().len(), 64);
     }
-    sandbox.config(vec![b' '; MAX_CONFIG_BYTES + 1]);
+    sandbox.config(vec![b' '; input::MAX_DOCUMENT_BYTES + 1]);
     let oversized = sandbox.boot().await;
     assert!(match oversized.mode {
         BootMode::Setup {
             reason: BootFailure::ParseError,
             problems,
-        } => problems[0].message.contains("InvalidData"),
+        } => problems[0].message.contains("8 MiB YAML parsing limit"),
         _ => false,
     });
     fs::remove_file(oversized.service.config_path()).unwrap();
@@ -2707,4 +2707,144 @@ async fn normal_and_setup_auth_warning_wire_matches_actual_base() {
         assert_eq!(applied.setup_mode_exited, setup);
         service.drain_runtime().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn resolve_counts_the_final_utf8_prompt_with_rule_paths_and_separators() {
+    const LIMIT: usize = 4 * 1024 * 1024;
+    const FILE_LIMIT: usize = 256 * 1024;
+    let sandbox = Sandbox::new();
+    let config = MINIMAL.replace(
+        "- name: one\n",
+        "- name: one\n  system_prompt: 基\n  rules: [rule-*.md]\n",
+    );
+    sandbox.config(config);
+    let mut expected = "基\n\n补".to_owned();
+    for index in 0..16 {
+        let name = format!("rule-{index:02}.md");
+        expected.push_str("\n\n");
+        expected.push_str(&name);
+        expected.push_str("\n\n");
+        let length = if index == 15 {
+            LIMIT - expected.len()
+        } else {
+            FILE_LIMIT
+        };
+        let text = "界".repeat(length / 3) + &"x".repeat(length % 3);
+        expected.push_str(&text);
+        sandbox.write(&name, text);
+    }
+    assert_eq!(expected.len(), LIMIT);
+    let service = sandbox.boot().await.service;
+    let router = routes(service, Arc::new(Registry));
+    let path = "/api/agent/resolve";
+    let (status, preview) = http(
+        &router,
+        "POST",
+        path,
+        json!({"agent":{"append_system_prompt":"  补 \n"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(preview["system_prompt"].as_str(), Some(expected.as_str()));
+    let (status, failure) = http(
+        &router,
+        "POST",
+        path,
+        json!({"agent":{"append_system_prompt":"  补a \n"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        failure,
+        json!({"error":"service_unavailable","detail":"agent system prompt resources exceed their budget"})
+    );
+}
+
+#[tokio::test]
+async fn resolve_uses_the_last_accepted_provider_generation_and_requested_model_catalog() {
+    let sandbox = Sandbox::new();
+    let original = MINIMAL.replace(
+        "api_key: probe-key",
+        "api_key: probe-key\n  extra_body: {enable_thinking: false}\n  reasoning_effort: low",
+    );
+    sandbox.config(&original);
+    let service = sandbox.boot().await.service;
+    let trace = Arc::new(ReloadTrace::default());
+    service
+        .install_runtime(Arc::new(TraceOwner(trace.clone())))
+        .await
+        .unwrap();
+    let router = service.pin_transport(routes(service.clone(), Arc::new(Registry)));
+    let path = "/api/agent/resolve";
+    let candidate = original
+        .replace("38441/v1", "38442/v2?key=private-query#private-fragment")
+        .replace("probe/default", "new/model")
+        .replace("enable_thinking: false", "enable_thinking: true")
+        .replace("reasoning_effort: low", "reasoning_effort: high");
+    sandbox.config(candidate);
+    trace.configure_failures(&["provider"]);
+    assert!(!service.activate().await.unwrap().reload.ok);
+    let (status, retained) = http(&router, "POST", path, Value::Object(Document::new())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(retained["model"], "new/model");
+    assert_eq!(retained["api_url"], "http://127.0.0.1:38441/v1");
+    assert_eq!(retained["thinking"], false);
+    assert_eq!(retained["reasoning_effort"], "low");
+    trace.configure_failures(&[]);
+    assert!(service.activate().await.unwrap().reload.ok);
+    let (status, accepted) = http(&router, "POST", path, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(accepted["api_url"], "http://127.0.0.1:38442/v2");
+    assert_eq!(accepted["thinking"], true);
+    assert_eq!(accepted["reasoning_effort"], "high");
+    assert!(!accepted.to_string().contains("private"));
+    service.drain_runtime().await.unwrap();
+}
+
+#[test]
+fn shared_tool_selection_and_yolo_keep_base_precedence() {
+    let refs = |values: &[&str]| {
+        values
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect::<Vec<_>>()
+    };
+    let template = refs(&["Read", "absent.Remote"]);
+    let names =
+        |tools: Vec<ToolDefinition>| tools.into_iter().map(|tool| tool.name).collect::<Vec<_>>();
+    assert_eq!(
+        names(select_agent_tools(&Registry, &template, None).unwrap()),
+        ["Read"]
+    );
+    assert_eq!(
+        names(select_agent_tools(&Registry, &template, Some(&refs(&["Bash"]))).unwrap()),
+        ["Bash"]
+    );
+    assert!(
+        select_agent_tools(&Registry, &template, Some(&[]))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        select_agent_tools(&Registry, &template, Some(&refs(&["absent.Remote"])))
+            .unwrap_err()
+            .detail
+            .contains("cannot resolve")
+    );
+    assert!(
+        select_agent_tools(&Registry, &refs(&["Read", "Read"]), Some(&[]))
+            .unwrap_err()
+            .detail
+            .contains("LLM name collision")
+    );
+    let mut effective = Disk::parse(MINIMAL.as_bytes(), String::new())
+        .effective
+        .unwrap();
+    effective.insert("yolo".into(), json!(true));
+    let snapshot = Snapshot::new(effective, Commands::default(), 1);
+    assert!(snapshot.effective_yolo(None, None));
+    assert!(!snapshot.effective_yolo(Some(false), None));
+    assert!(!snapshot.effective_yolo(Some(true), Some(false)));
+    assert!(snapshot.effective_yolo(Some(false), Some(true)));
 }

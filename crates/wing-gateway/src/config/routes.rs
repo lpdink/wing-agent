@@ -16,8 +16,8 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, json, value::RawValue};
 
 use super::{
-    BootMode, ConfigService, Disk, Problem, Snapshot, catalog, fleet::canonical, public_url,
-    resources, settings::SetRequest, snapshot::invalid,
+    ActiveRuntime, BootMode, ConfigService, Disk, Problem, Snapshot, catalog, fleet::canonical,
+    public_url, resources, settings::SetRequest, snapshot::invalid,
 };
 use crate::boundary::{
     Document, ErrorKind, GatewayError, Result,
@@ -46,7 +46,7 @@ pub fn settings_routes(config: Arc<ConfigService>) -> Router {
         .route("/api/settings/status/", any(canonical))
         .route("/api/settings/set", post(settings_set))
         .route("/api/settings/set/", any(canonical))
-        .layer(DefaultBodyLimit::max(super::input::MAX_CONFIG_BYTES))
+        .layer(DefaultBodyLimit::max(super::input::MAX_HTTP_BODY_BYTES))
         .with_state(config)
 }
 
@@ -219,11 +219,11 @@ async fn settings_read(config: Arc<ConfigService>, include_values: bool) -> ApiR
         if let BootMode::Setup { problems: boot_problems, .. } = mode {
             merge_problems(&mut problems, &boot_problems);
         }
-        if let Some(failure) = last_failure.filter(|failure| failure.fingerprint == fingerprint) {
-            if !setup_mode {
-                problems.extend(failure.activation);
+        if let Some(failure) = last_failure {
+            if failure.revision_unconfirmed || (!setup_mode && failure.fingerprint == fingerprint) {
+                merge_problems(&mut problems, &failure.activation);
             }
-            if let Some(kind) = failure.notification {
+            if failure.fingerprint == fingerprint && let Some(kind) = failure.notification {
                 problems.push(Problem::document(format!("settings_changed event failed ({kind:?})")));
             }
         }
@@ -410,6 +410,7 @@ fn optional_integer<'de, D: Deserializer<'de>>(
 async fn resolve_agent(
     State(state): State<RouteState>,
     pinned: Option<Extension<Arc<Snapshot>>>,
+    active: Option<Extension<ActiveRuntime>>,
     headers: HeaderMap,
     body: std::result::Result<Bytes, BytesRejection>,
 ) -> Response {
@@ -417,9 +418,19 @@ async fn resolve_agent(
         Ok(service) => service,
         Err(error) => return ApiError(error).into_response(),
     };
-    let snapshot = match read_snapshot(&service, pinned) {
-        Ok(snapshot) => snapshot,
-        Err(error) => return operational_error(error),
+    let active = match active {
+        Some(Extension(active)) => Some(active),
+        None => match service.active_runtime() {
+            Ok(active) => active,
+            Err(error) => return ApiError(error).into_response(),
+        },
+    };
+    let snapshot = match &active {
+        Some(active) => active.snapshot.clone(),
+        None => match read_snapshot(&service, pinned) {
+            Ok(snapshot) => snapshot,
+            Err(error) => return operational_error(error),
+        },
     };
     let body = match json_body(&headers, body) {
         Ok(body) => body,
@@ -444,7 +455,15 @@ async fn resolve_agent(
     };
     let paths = service.clone();
     match service
-        .work(move || encode(&resolve(&paths, &snapshot, state.tools.as_ref(), body)?))
+        .work(move || {
+            encode(&resolve(
+                &paths,
+                &snapshot,
+                active.as_ref(),
+                state.tools.as_ref(),
+                body,
+            )?)
+        })
         .await
     {
         Ok(response) => response,
@@ -500,6 +519,7 @@ fn invalid_utf8_string(raw: &RawValue) -> bool {
 fn resolve(
     service: &ConfigService,
     snapshot: &Snapshot,
+    active: Option<&ActiveRuntime>,
     tools: &dyn ToolExecutor,
     body: ResolveAgent,
 ) -> Result<Value> {
@@ -516,12 +536,11 @@ fn resolve(
         Some(id) => snapshot.model(&id)?,
         None => template.model,
     };
-    let provider = snapshot.provider(&model.provider_name)?;
-    let template_tools = resolve_template_tools(tools, &template.tool_refs)?;
-    let tools = match overrides.tools {
-        Some(refs) => resolve_tools(tools, &refs)?,
-        None => template_tools,
+    let provider = match active {
+        Some(active) => active.active_provider_config(&model.provider_name)?,
+        None => snapshot.provider(&model.provider_name)?,
     };
+    let tools = select_agent_tools(tools, &template.tool_refs, overrides.tools.as_deref())?;
     let mut names = tools
         .iter()
         .map(ToolDefinition::effective_llm_name)
@@ -534,7 +553,7 @@ fn resolve(
         &service.cwd,
         &service.home,
     )?;
-    let system_prompt = resources.system_prompt(
+    let system_prompt = resources.checked_system_prompt(
         overrides
             .system_prompt
             .as_deref()
@@ -543,32 +562,42 @@ fn resolve(
             .append_system_prompt
             .as_deref()
             .unwrap_or_default(),
-    );
-    let thinking = body
-        .thinking
-        .unwrap_or_else(|| configured_thinking(&provider));
-    let effort = overrides.effort.as_deref().or_else(|| {
-        provider
-            .options
-            .get("reasoning_effort")
-            .and_then(Value::as_str)
-    });
-    let yolo = overrides.yolo.or(template.yolo).unwrap_or_else(|| {
-        snapshot
-            .effective()
-            .get("yolo")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    });
+    )?;
+    let provider = provider_view(&provider, body.thinking, overrides.effort.as_deref());
+    let yolo = snapshot.effective_yolo(template.yolo, overrides.yolo);
     Ok(json!({
         "template_name": template.name, "model": model.model_name, "model_id": model.model_id,
         "provider_name": model.provider_name, "model_display_name": model.display_name,
-        "api_url": public_url(provider.base_url.trim_end_matches('/')), "tools": names,
+        "api_url": provider.api_url, "tools": names,
         "context_window_tokens": model.context_window_tokens, "keep_recent_tokens": model.keep_recent_tokens,
-        "thinking": thinking, "reasoning_effort": effort, "yolo": yolo,
+        "thinking": provider.thinking, "reasoning_effort": provider.reasoning_effort, "yolo": yolo,
         "skills_info": resources.skills_info, "skills": resources.skills.iter().map(|skill| &skill.name).collect::<Vec<_>>(),
         "rules": resources.rules.iter().map(|rule| &rule.source.path).collect::<Vec<_>>(), "system_prompt": system_prompt,
     }))
+}
+
+pub struct ProviderView<'a> {
+    pub api_url: String,
+    pub thinking: bool,
+    pub reasoning_effort: Option<&'a str>,
+}
+
+/// Project public values from the effective provider config selected by the caller.
+pub fn provider_view<'a>(
+    provider: &'a ProviderConfig,
+    thinking: Option<bool>,
+    effort: Option<&'a str>,
+) -> ProviderView<'a> {
+    ProviderView {
+        api_url: public_url(provider.base_url.trim_end_matches('/')),
+        thinking: thinking.unwrap_or_else(|| configured_thinking(provider)),
+        reasoning_effort: effort.or_else(|| {
+            provider
+                .options
+                .get("reasoning_effort")
+                .and_then(Value::as_str)
+        }),
+    }
 }
 
 pub fn configured_thinking(provider: &ProviderConfig) -> bool {
@@ -608,6 +637,19 @@ pub fn resolve_template_tools(
     resolve_references(executor, references, false)
 }
 
+/// Resolve template tools even when an explicit selection replaces them.
+pub fn select_agent_tools(
+    executor: &dyn ToolExecutor,
+    template: &[String],
+    overrides: Option<&[String]>,
+) -> Result<Vec<ToolDefinition>> {
+    let selected = resolve_template_tools(executor, template)?;
+    match overrides {
+        Some(overrides) => resolve_tools(executor, overrides),
+        None => Ok(selected),
+    }
+}
+
 fn resolve_references(
     executor: &dyn ToolExecutor,
     references: &[String],
@@ -624,7 +666,6 @@ fn resolve_references(
                         "cannot resolve tool reference: '{reference}'"
                     )));
                 }
-                tracing::warn!("template tool reference unavailable: {reference}");
                 continue;
             }
             Err(error) => return Err(error),

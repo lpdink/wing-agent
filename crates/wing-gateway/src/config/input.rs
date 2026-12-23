@@ -3,7 +3,7 @@ use std::{
     cell::Cell,
     collections::HashMap,
     fmt,
-    fs::OpenOptions,
+    fs::{File, Metadata, OpenOptions, Permissions},
     io::{self, Read},
     path::{Path, PathBuf},
 };
@@ -11,11 +11,113 @@ use std::{
 use indexmap::IndexMap;
 use serde::de::{self, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use yaml_edit::{YamlFile, YamlNode};
 
-pub(super) const MAX_CONFIG_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
+
+pub(super) const MAX_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_LEGACY_BYTES: usize = 64 * 1024 * 1024;
+
+pub(super) struct ConfigFile {
+    pub bytes: Option<Vec<u8>>,
+    pub fingerprint: String,
+    pub permissions: Permissions,
+}
+
+pub(super) fn config_file(path: &Path) -> io::Result<Option<ConfigFile>> {
+    let mut bytes = Some(Vec::new());
+    scan_config(path, |chunk| {
+        if let Some(buffer) = &mut bytes {
+            if buffer.len() + chunk.len() <= MAX_DOCUMENT_BYTES {
+                buffer.extend_from_slice(chunk);
+            } else {
+                bytes = None;
+            }
+        }
+        Ok(())
+    })
+    .map(|file| {
+        file.map(|(fingerprint, permissions)| ConfigFile {
+            bytes,
+            fingerprint,
+            permissions,
+        })
+    })
+}
+
+pub(super) fn config_fingerprint(path: &Path) -> io::Result<String> {
+    scan_config(path, |_| Ok(()))
+        .map(|file| file.map_or_else(|| "absent".into(), |(fingerprint, _)| fingerprint))
+}
+
+pub(super) fn scan_config(
+    path: &Path,
+    mut consume: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<Option<(String, Permissions)>> {
+    let (mut file, metadata) = match open_regular(path) {
+        Ok(open) => open,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if metadata.len() > MAX_LEGACY_BYTES as u64 {
+        return Err(config_too_large());
+    }
+    let mut digest = Sha256::new();
+    let mut total = 0;
+    let mut buffer = [0; 16 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        total += count;
+        if total > MAX_LEGACY_BYTES {
+            return Err(config_too_large());
+        }
+        digest.update(&buffer[..count]);
+        consume(&buffer[..count])?;
+    }
+    Ok(Some((hex_digest(digest), metadata.permissions())))
+}
+
+pub(super) fn fingerprint(bytes: &[u8]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(bytes);
+    hex_digest(digest)
+}
+
+fn hex_digest(digest: Sha256) -> String {
+    use std::fmt::Write;
+
+    let mut hex = String::with_capacity(64);
+    for byte in digest.finalize() {
+        write!(hex, "{byte:02x}").expect("write to a string");
+    }
+    hex
+}
+
+fn config_too_large() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "configuration exceeds the 64 MiB file limit",
+    )
+}
 
 pub(super) fn read_file(path: &Path, limit: usize) -> io::Result<(Vec<u8>, std::fs::Metadata)> {
+    let (file, metadata) = open_regular(path)?;
+    let mut bytes = Vec::new();
+    file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds the byte limit",
+        ));
+    }
+    Ok((bytes, metadata))
+}
+
+fn open_regular(path: &Path) -> io::Result<(File, Metadata)> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -31,15 +133,7 @@ pub(super) fn read_file(path: &Path, limit: usize) -> io::Result<(Vec<u8>, std::
             "expected a regular file",
         ));
     }
-    let mut bytes = Vec::new();
-    file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "file exceeds the byte limit",
-        ));
-    }
-    Ok((bytes, metadata))
+    Ok((file, metadata))
 }
 
 pub(super) fn expand_home(path: &Path, home: &Path) -> io::Result<PathBuf> {

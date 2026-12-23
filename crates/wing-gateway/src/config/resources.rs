@@ -122,7 +122,10 @@ impl Commands {
         match expand_body(&command.body, arguments) {
             Ok(prompt) => Some(prompt),
             Err(error) => {
-                tracing::warn!(detail = %error.detail, "prompt command expansion failed");
+                super::warn_in_background(format!(
+                    "prompt command expansion failed: {}",
+                    error.detail
+                ));
                 None
             }
         }
@@ -221,6 +224,18 @@ pub struct Resources {
 }
 
 impl Resources {
+    /// Render the prompt using the same final UTF-8 byte limit as agent creation.
+    pub fn checked_system_prompt(&self, base: &str, appended: &str) -> Result<String> {
+        let prompt = self.system_prompt(base, appended);
+        if prompt.len() > TOTAL_BYTES {
+            return Err(GatewayError::new(
+                ErrorKind::Overloaded,
+                "agent system prompt resources exceed their budget",
+            ));
+        }
+        Ok(prompt)
+    }
+
     pub fn system_prompt(&self, base: &str, appended: &str) -> String {
         [
             base,
@@ -621,7 +636,7 @@ impl Default for Budget {
 impl Budget {
     fn warning(&self, path: &Path, message: &str) {
         if self.warns {
-            tracing::warn!(path = %path.display(), "{message}");
+            super::warn_in_background(format!("{}: {message}", path.display()));
         }
     }
 

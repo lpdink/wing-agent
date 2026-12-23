@@ -17,7 +17,6 @@ use std::{
 
 use serde::Serialize;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use crate::{
@@ -36,15 +35,15 @@ pub use reload::{
 };
 pub use resources::{Resources, RuleFile, Skill};
 pub use routes::{
-    configured_thinking, operational_routes, resolve_template_tools, resolve_tools, routes,
-    settings_routes,
+    ProviderView, configured_thinking, operational_routes, provider_view, resolve_template_tools,
+    resolve_tools, routes, select_agent_tools, settings_routes,
 };
 pub use snapshot::{ModelOrigin, RestoredModel, Snapshot};
 pub(crate) use transport::inherit_request;
 
 pub mod reload;
 
-use input::{MAX_CONFIG_BYTES, YamlValue, expand_home, read_file, yaml};
+use input::{YamlValue, config_file, expand_home, yaml};
 use resources::Commands;
 use snapshot::texts;
 
@@ -140,6 +139,8 @@ pub struct ReloadReport {
     pub results: Vec<ReloadItem>,
     #[serde(skip)]
     pub warnings: Vec<String>,
+    #[serde(skip)]
+    revision_unconfirmed: bool,
 }
 
 impl ReloadReport {
@@ -148,6 +149,7 @@ impl ReloadReport {
             ok: true,
             results: Vec::new(),
             warnings: Vec::new(),
+            revision_unconfirmed: false,
         }
     }
 
@@ -165,6 +167,13 @@ impl ReloadReport {
         self.ok &= ok;
         self.results.push(ReloadItem { name, ok, detail });
         ok
+    }
+
+    fn reject_revision(&mut self, failure: GatewayError) {
+        self.ok = false;
+        self.revision_unconfirmed = true;
+        self.results[0].ok = false;
+        self.results[0].detail = Some(failure.detail);
     }
 
     fn warn(&mut self, warning: String, failed: bool) {
@@ -442,23 +451,28 @@ struct Disk {
 
 impl Disk {
     fn read(path: &Path) -> Self {
-        match read_file(path, MAX_CONFIG_BYTES) {
-            Ok((bytes, _)) => {
-                let mut fingerprint = String::with_capacity(64);
-                for byte in Sha256::digest(&bytes) {
-                    use std::fmt::Write as _;
-                    write!(fingerprint, "{byte:02x}").expect("formatting a string");
-                }
-                Self::parse(&bytes, fingerprint)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                Self::parse(b"", "absent".into())
-            }
+        match config_file(path) {
+            Ok(file) => Self::from_file(file.as_ref()),
             Err(error) => Self::failed(
                 BootFailure::ParseError,
                 "unavailable",
                 io_failure("read config.yaml", &error).detail,
             ),
+        }
+    }
+
+    fn from_file(file: Option<&input::ConfigFile>) -> Self {
+        let Some(file) = file else {
+            return Self::parse(b"", "absent".into());
+        };
+        if let Some(bytes) = &file.bytes {
+            Self::parse(bytes, file.fingerprint.clone())
+        } else {
+            Self::failed(
+                BootFailure::ParseError,
+                &file.fingerprint,
+                "config.yaml exceeds the 8 MiB YAML parsing limit",
+            )
         }
     }
 
@@ -664,11 +678,34 @@ fn io_failure(action: &str, error: &io::Error) -> GatewayError {
     )
 }
 
+// Stderr belongs to the platform subscriber and can block. Configuration transactions
+// keep their authoritative diagnostics in the report or setup state.
+fn warn_in_background(message: String) {
+    use std::sync::{OnceLock, mpsc};
+
+    static SENDER: OnceLock<Option<mpsc::SyncSender<String>>> = OnceLock::new();
+    if let Some(sender) = SENDER.get_or_init(|| {
+        let (sender, receiver) = mpsc::sync_channel::<String>(32);
+        std::thread::Builder::new()
+            .name("config warnings".into())
+            .spawn(move || {
+                for message in receiver {
+                    tracing::warn!("{message}");
+                }
+            })
+            .ok()
+            .map(|_| sender)
+    }) {
+        let _ = sender.try_send(message);
+    }
+}
+
 fn state_error() -> GatewayError {
     GatewayError::new(ErrorKind::Internal, "configuration state is unavailable")
 }
 
-fn public_url(raw: &str) -> String {
+/// Project a transport URL for public API responses without userinfo, query or fragment.
+pub fn public_url(raw: &str) -> String {
     match url::Url::parse(raw) {
         Ok(url) if !matches!(url.scheme(), "http" | "https") => String::new(),
         Ok(mut url)
