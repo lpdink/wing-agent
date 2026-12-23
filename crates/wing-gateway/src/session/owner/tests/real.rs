@@ -29,7 +29,10 @@ enum Script {
         resume: Arc<Notify>,
     },
     CheckText(&'static str, Vec<String>),
+    WithoutTools(&'static str),
+    WithBashRemovalReminder,
     HeldBash {
+        command: &'static str,
         reached: Arc<Notify>,
         release: Arc<Notify>,
     },
@@ -72,7 +75,9 @@ impl ModelProvider for Provider {
             }
         }
         let tool_gate = match &script {
-            Script::HeldBash { reached, release } => Some((reached.clone(), release.clone())),
+            Script::HeldBash {
+                reached, release, ..
+            } => Some((reached.clone(), release.clone())),
             _ => None,
         };
         let (text, blocks, stop, hold) = match script {
@@ -80,6 +85,22 @@ impl ModelProvider for Provider {
                 return Err(error(ErrorKind::Unavailable, "controlled Provider failure"));
             }
             Script::Text(text) | Script::WaitText { text, .. } => {
+                (text, vec![ContentBlock::Text(text.into())], "stop", false)
+            }
+            Script::WithBashRemovalReminder => {
+                assert!(request.snapshot.messages.iter().any(|message| {
+                    matches!(&message.content, ModelContent::User { text, .. }
+                        if text.contains("Removed: Bash (namespace: default)"))
+                }));
+                (
+                    "settings reconciled",
+                    vec![ContentBlock::Text("settings reconciled".into())],
+                    "stop",
+                    false,
+                )
+            }
+            Script::WithoutTools(text) => {
+                assert!(request.snapshot.tools.is_empty());
                 (text, vec![ContentBlock::Text(text.into())], "stop", false)
             }
             Script::Hold => (
@@ -102,12 +123,12 @@ impl ModelProvider for Provider {
                 assert_eq!(actual, expected.iter().collect::<Vec<_>>());
                 (text, vec![ContentBlock::Text(text.into())], "stop", false)
             }
-            Script::HeldBash { .. } => (
+            Script::HeldBash { command, .. } => (
                 "about to use Bash",
                 vec![ContentBlock::ToolUse(ToolCall {
                     id: "bash-revoke".into(),
                     name: "Bash".into(),
-                    arguments: object(json!({"command":"printf executed > revoke-effect"})),
+                    arguments: object(json!({"command":command})),
                     arguments_error: None,
                 })],
                 "tool_calls",
@@ -1648,6 +1669,15 @@ async fn installed_dream_uses_real_confirmed_tool_prefix_and_interrupt_lifetime(
 
 #[test]
 fn integrated_owner_uses_tracked_storage_and_native_feedback() {
+    run_integrated_owner_test(false);
+}
+
+#[test]
+fn integrated_owner_revokes_tools_while_provider_is_held() {
+    run_integrated_owner_test(true);
+}
+
+fn run_integrated_owner_test(revocation: bool) {
     const CHILD: &str = "WING_TEST_INTEGRATED_OWNER";
     if std::env::var_os(CHILD).is_some() {
         tokio::runtime::Builder::new_multi_thread()
@@ -1655,16 +1685,14 @@ fn integrated_owner_uses_tracked_storage_and_native_feedback() {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(integrated_owner_case());
+            .block_on(integrated_owner_case(revocation));
         return;
     }
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     std::fs::create_dir_all(root.join("home")).unwrap();
     std::fs::create_dir_all(root.join("wing/core")).unwrap();
-    std::fs::write(
-        root.join("wing/core/config.yaml"),
-        r#"
+    let mut config = r#"
 providers:
 - name: probe
   protocol: openai
@@ -1678,9 +1706,12 @@ agents:
 - name: default
   model: probe/s2-storage
   tools: [AskUserQuestion, TodoWrite]
-"#,
-    )
-    .unwrap();
+"#
+    .to_owned();
+    if revocation {
+        config.push_str("memory:\n  dream_idle_seconds: 3600\n");
+    }
+    std::fs::write(root.join("wing/core/config.yaml"), config).unwrap();
     #[cfg(target_os = "linux")]
     let fault_library = {
         let source = root.join("append_fault.c");
@@ -1698,18 +1729,28 @@ agents:
         );
         library
     };
+    let test = if revocation {
+        "session::owner::tests::real::integrated_owner_revokes_tools_while_provider_is_held"
+    } else {
+        "session::owner::tests::real::integrated_owner_uses_tracked_storage_and_native_feedback"
+    };
     let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-    child.args(["--exact","session::owner::tests::real::integrated_owner_uses_tracked_storage_and_native_feedback","--nocapture"])
+    child
+        .args(["--exact", test, "--nocapture"])
         .current_dir(root)
-        .env(CHILD,"1").env("HOME",root.join("home")).env("WING_HOME",root.join("wing"))
-        .env("WING_SESSIONS_PATH",root.join("sessions"))
-        .env_remove("WING_SESSION_ID").env_remove("WING_MODEL_NAME").env_remove("WING_WORKSPACE");
+        .env(CHILD, "1")
+        .env("HOME", root.join("home"))
+        .env("WING_HOME", root.join("wing"))
+        .env("WING_SESSIONS_PATH", root.join("sessions"))
+        .env_remove("WING_SESSION_ID")
+        .env_remove("WING_MODEL_NAME")
+        .env_remove("WING_WORKSPACE");
     #[cfg(target_os = "linux")]
     child.env("LD_PRELOAD", fault_library);
     assert!(child.status().unwrap().success());
 }
 
-async fn integrated_owner_case() {
+async fn integrated_owner_case(revocation: bool) {
     use crate::boundary::BackgroundService;
     let boot = crate::config::boot().await.unwrap();
     assert!(
@@ -1755,6 +1796,38 @@ async fn integrated_owner_case() {
     .await;
     let source = crate::config::RuntimeConfigSource::published_for_test(&boot.service);
     let owner = crate::session::new_integrated(storage.clone(), source, agent, services).unwrap();
+    if revocation {
+        native_active_tool_restriction(&owner, &provider, &boot.paths.sessions, &token).await;
+        native_revoke_running_bash(&owner, &provider, &token).await;
+    } else {
+        integrated_tracked_owner_case(
+            owner.clone(),
+            provider,
+            storage.clone(),
+            ops.clone(),
+            &boot.paths,
+            wake,
+            token,
+        )
+        .await;
+    }
+    owner.shutdown().await.unwrap();
+    ops.audit.shutdown().await.unwrap();
+    audit.await.unwrap().unwrap();
+    tools.shutdown().await.unwrap();
+    memory.shutdown().await.unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+async fn integrated_tracked_owner_case(
+    owner: Arc<Sessions>,
+    provider: Arc<Provider>,
+    storage: Arc<storage::Storage>,
+    ops: Arc<crate::services::ops::Ops>,
+    paths: &Paths,
+    wake: Arc<Wake>,
+    token: CancellationToken,
+) {
     let dream = Arc::new(DreamObserver::default());
     owner.install_dream(dream.clone()).unwrap();
     let id = "tracked-owner";
@@ -1968,7 +2041,7 @@ async fn integrated_owner_case() {
             .is_none()
     );
     #[cfg(target_os = "linux")]
-    integrated_append_faults(&owner, &provider, &boot.paths.sessions, id, &token).await;
+    integrated_append_faults(&owner, &provider, &paths.sessions, id, &token).await;
     #[cfg(target_os = "linux")]
     integrated_uncertain_rewind_retires_dream(&owner, &dream, id, &token).await;
     ops.audit.flush(&token).await.unwrap();
@@ -1983,36 +2056,24 @@ async fn integrated_owner_case() {
     native_request_ids_share_http_and_ws_admission_during_fsync(
         &owner,
         &provider,
-        &boot.paths.sessions,
+        &paths.sessions,
         &token,
     )
     .await;
     #[cfg(target_os = "linux")]
-    native_release_waits_for_terminal_append(&owner, &provider, &boot.paths.sessions, &token).await;
+    native_release_waits_for_terminal_append(&owner, &provider, &paths.sessions, &token).await;
     native_compaction_visibility(&owner, &storage, &provider, &token).await;
     native_steer_refuses_a_definitely_unwritten_batch(&owner, &provider, &token).await;
-    native_active_tool_restriction(&owner, &provider, &token).await;
     #[cfg(target_os = "linux")]
-    native_done_sync_failure_never_enters_wake(
-        &owner,
-        &provider,
-        &boot.paths.sessions,
-        &wake,
-        &token,
-    )
-    .await;
+    native_done_sync_failure_never_enters_wake(&owner, &provider, &paths.sessions, &wake, &token)
+        .await;
     native_closed_wake_queue_reports_only_durable_loss(&owner, &provider, &token).await;
-    owner.shutdown().await.unwrap();
-    ops.audit.shutdown().await.unwrap();
-    audit.await.unwrap().unwrap();
-    tools.shutdown().await.unwrap();
-    memory.shutdown().await.unwrap();
-    storage.shutdown.shutdown().await.unwrap();
 }
 
 async fn native_active_tool_restriction(
     owner: &Arc<Sessions>,
     provider: &Provider,
+    sessions: &Path,
     token: &CancellationToken,
 ) {
     let workspace = tempfile::tempdir().unwrap();
@@ -2025,6 +2086,28 @@ async fn native_active_tool_restriction(
         ..Default::default()
     });
     owner.create(input_session, token).await.unwrap();
+    let live = owner.core.live(id).unwrap();
+    assert!(live.native_dream().is_some());
+    {
+        let _gate = live.gate.lock(token).await.unwrap();
+        let cancelled = token.child_token();
+        cancelled.cancel();
+        let context = context(id, "idle");
+        assert_eq!(
+            live.commit_active_restriction(&context, Vec::new(), false, &cancelled)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::Cancelled
+        );
+        assert_eq!(
+            live.commit_active_restriction(&context, Vec::new(), false, token)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::Conflict
+        );
+    }
     let mut watch = owner
         .subscribe(
             SessionSubscription {
@@ -2041,6 +2124,7 @@ async fn native_active_tool_restriction(
     let release = Arc::new(Notify::new());
     provider.0.lock().unwrap().extend([
         Script::HeldBash {
+            command: "printf executed > revoke-effect",
             reached: reached.clone(),
             release: release.clone(),
         },
@@ -2051,7 +2135,6 @@ async fn native_active_tool_restriction(
         .await
         .unwrap();
     bounded(reached.notified()).await;
-    let live = owner.core.live(id).unwrap();
     {
         let gate = live.gate.lock(token).await.unwrap();
         let control = live.control.lock().unwrap().native.clone().unwrap();
@@ -2072,6 +2155,26 @@ async fn native_active_tool_restriction(
             .await
             .unwrap_err();
         assert_eq!(escalation.kind, ErrorKind::InvalidInput);
+        let metadata = sessions.join(id).join("metadata.json");
+        let backup = metadata.with_extension("prior");
+        let prior = std::fs::read(&metadata).unwrap();
+        std::fs::rename(&metadata, &backup).unwrap();
+        std::fs::create_dir(&metadata).unwrap();
+        let rejected = live
+            .commit_active_restriction(&context(id, "unwritten"), Vec::new(), false, token)
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.kind, ErrorKind::Conflict);
+        assert!(rejected.detail.contains("not a regular file"));
+        std::fs::remove_dir(&metadata).unwrap();
+        std::fs::rename(&backup, &metadata).unwrap();
+        assert_eq!(std::fs::read(&metadata).unwrap(), prior);
+        {
+            let state = live.state.lock().unwrap();
+            assert!(state.tool_restriction.is_none());
+            assert_eq!(state.settings.tool_refs, ["Bash"]);
+            assert!(state.settings.yolo);
+        }
         let result = tokio::time::timeout(
             Duration::from_secs(3),
             live.commit_active_restriction(&context(id, "revoke"), Vec::new(), false, token),
@@ -2110,8 +2213,168 @@ async fn native_active_tool_restriction(
     );
     take(&mut watch, "done").await;
     assert!(!workspace.path().join("revoke-effect").exists());
+    let interrupted = Arc::new(Notify::new());
+    provider.0.lock().unwrap().push_back(Script::WaitText {
+        text: "cancelled held successor",
+        started: interrupted.clone(),
+        resume: Arc::new(Notify::new()),
+    });
+    owner
+        .post(
+            input(id, "cancel-successor", "check native Dream interruption"),
+            token,
+        )
+        .await
+        .unwrap();
+    bounded(interrupted.notified()).await;
+    owner.interrupt(id, token).await.unwrap();
+    assert_eq!(
+        take(&mut watch, "interrupted").await.request_id,
+        "cancel-successor"
+    );
+    provider
+        .0
+        .lock()
+        .unwrap()
+        .push_back(Script::WithBashRemovalReminder);
+    owner
+        .post(input(id, "reconciled", "use only effective tools"), token)
+        .await
+        .unwrap();
+    assert_eq!(
+        take(&mut watch, "turn_result").await.fields["result"],
+        "settings reconciled"
+    );
+    take(&mut watch, "done").await;
+    assert!(
+        live.control
+            .lock()
+            .unwrap()
+            .native
+            .as_ref()
+            .unwrap()
+            .installed_configuration()
+            .unwrap()
+            .executable_tools
+            .is_empty()
+    );
     drop(watch);
     assert!(owner.release(id, token).await.unwrap().0);
+    owner.resume(id, None, token).await.unwrap();
+    let mut watch = owner
+        .subscribe(
+            SessionSubscription {
+                session_id: id.into(),
+                client_id: "cold-revoke".into(),
+                replay: false,
+                kinds: None,
+            },
+            token.child_token(),
+        )
+        .await
+        .unwrap();
+    provider
+        .0
+        .lock()
+        .unwrap()
+        .push_back(Script::WithoutTools("cold policy"));
+    owner
+        .post(input(id, "cold-policy", "use persisted settings"), token)
+        .await
+        .unwrap();
+    assert_eq!(
+        take(&mut watch, "turn_result").await.fields["result"],
+        "cold policy"
+    );
+    take(&mut watch, "done").await;
+    drop(watch);
+    assert!(owner.release(id, token).await.unwrap().0);
+}
+
+async fn native_revoke_running_bash(
+    owner: &Arc<Sessions>,
+    provider: &Provider,
+    token: &CancellationToken,
+) {
+    let workspace = tempfile::tempdir().unwrap();
+    let id = "tracked-running-tool-revocation";
+    let mut create = create(id);
+    create.workspace = Some(workspace.path().display().to_string());
+    create.agent = Some(AgentOverrides {
+        tools: Some(vec!["Bash".into()]),
+        yolo: Some(true),
+        ..Default::default()
+    });
+    owner.create(create, token).await.unwrap();
+    let mut watch = owner
+        .subscribe(
+            SessionSubscription {
+                session_id: id.into(),
+                client_id: "running-revoke".into(),
+                replay: false,
+                kinds: None,
+            },
+            token.child_token(),
+        )
+        .await
+        .unwrap();
+    let release = Arc::new(Notify::new());
+    release.notify_one();
+    provider.0.lock().unwrap().extend([
+        Script::HeldBash {
+            command: concat!(
+                "printf ready > bash-ready; ",
+                "while [ ! -f bash-release ]; do sleep 0.02; done; ",
+                "printf executed > bash-effect"
+            ),
+            reached: Arc::new(Notify::new()),
+            release,
+        },
+        Script::Text("after running Bash was revoked"),
+    ]);
+    owner
+        .post(
+            input(id, "running-bash", "start Bash before revocation"),
+            token,
+        )
+        .await
+        .unwrap();
+    let witness = workspace.path().join("bash-ready");
+    bounded(async {
+        while std::fs::read_to_string(&witness).as_deref().ok() != Some("ready") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let live = owner.core.live(id).unwrap();
+    {
+        let _gate = live.gate.lock(token).await.unwrap();
+        bounded(live.commit_active_restriction(
+            &context(id, "revoke-running"),
+            Vec::new(),
+            false,
+            token,
+        ))
+        .await
+        .unwrap();
+    }
+    let result = take(&mut watch, "tool_call_result").await;
+    assert_eq!(result.fields["tool_success"], false);
+    assert!(
+        result.fields["tool_result"]
+            .as_str()
+            .unwrap()
+            .contains("revoked")
+    );
+    std::fs::write(workspace.path().join("bash-release"), []).unwrap();
+    assert_eq!(
+        take(&mut watch, "turn_result").await.fields["result"],
+        "after running Bash was revoked"
+    );
+    take(&mut watch, "done").await;
+    drop(watch);
+    assert!(owner.release(id, token).await.unwrap().0);
+    assert!(!workspace.path().join("bash-effect").exists());
 }
 
 #[cfg(target_os = "linux")]

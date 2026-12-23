@@ -214,11 +214,7 @@ impl ToolExecutor for SessionTools {
             if !refs.iter().any(|reference| {
                 tool_key(reference) == (definition.namespace.as_str(), definition.name.as_str())
             }) {
-                return Ok(ToolOutput {
-                    content: "Tool permission was revoked before execution.".into(),
-                    media: Vec::new(),
-                    success: false,
-                });
+                return Ok(revoked_tool());
             }
             request.yolo = yolo;
             active.tool_epoch.child_token()
@@ -228,14 +224,32 @@ impl ToolExecutor for SessionTools {
             self.tools
                 .execute_with_session_yolo(request, tool_cancel.clone(), permission);
         tokio::pin!(execution);
-        tokio::select! {
+        let result = tokio::select! {
             biased;
             () = cancel.cancelled() => {
                 tool_cancel.cancel();
                 execution.await
             }
             result = &mut execution => result,
+        };
+        match result {
+            Err(err)
+                if err.kind == ErrorKind::Cancelled
+                    && tool_cancel.is_cancelled()
+                    && !cancel.is_cancelled() =>
+            {
+                Ok(revoked_tool())
+            }
+            result => result,
         }
+    }
+}
+
+fn revoked_tool() -> ToolOutput {
+    ToolOutput {
+        content: "Tool permission was revoked.".into(),
+        media: Vec::new(),
+        success: false,
     }
 }
 
@@ -330,7 +344,7 @@ impl Live {
             settings: Box::new(settings),
             rebind_tools: false,
         };
-        // The authorization and disk cut are already effective. The Agent updates its advertised tools at its next safe point.
+        // Effective authorization precedes the Agent updating its advertised tools at the next safe point.
         if let Err(err) =
             native.queue_configuration(context.clone(), update, self.stop.child_token())
         {
