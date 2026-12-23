@@ -564,6 +564,11 @@ def test_full_log_queue_reserves_warnings_and_reports_drops(
     finally:
         handler.daily.release()
     handler.close()
+    # 热重载前已取得旧 handler 的线程不能把迟到记录放到停止标记之后。
+    handler.enqueue(
+        logging.LogRecord("wing", logging.ERROR, __file__, 1, "late", (), None)
+    )
+    assert handler._records.empty()
     text = (tmp_path / "new.log").read_text()
     assert "reserved" in text
     assert text.count("log queue overloaded, dropped") == 1
