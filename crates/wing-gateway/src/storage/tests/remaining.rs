@@ -1,0 +1,502 @@
+use super::*;
+use crate::storage::SessionBackend;
+
+fn store(storage: &Storage, backend: SessionBackend) -> &dyn SessionStore {
+    match backend {
+        SessionBackend::File => &*storage.file,
+        SessionBackend::Memory => &*storage.memory,
+    }
+}
+
+#[tokio::test]
+async fn fork_stage_stays_hidden_through_publish_and_handles_keep_their_generation() {
+    let (_root, paths, storage, token) = fixture().await;
+    let media = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    for backend in [SessionBackend::File, SessionBackend::Memory] {
+        let store = store(&storage, backend);
+        let id = "child";
+        let stage = storage.begin_fork(backend, id, &token).await.unwrap();
+        assert_eq!(stage.id(), id);
+        let generation = stage.generation();
+        stage
+            .history
+            .append(vec![row("fork prefix")], &token)
+            .await
+            .unwrap();
+        stage
+            .save_metadata(metadata("fork title"), &token)
+            .await
+            .unwrap();
+        stage
+            .files
+            .write_media(media, Bytes::from_static(b"abc"), &token)
+            .await
+            .unwrap();
+        let log = stage.history.clone();
+        let files = stage.files.clone();
+        assert_eq!(records(&*log, &token).await, [row("fork prefix")]);
+        assert!(store.resolve(id, &token).await.unwrap().is_none());
+        assert!(!paths.sessions.join(id).exists());
+        assert!(
+            store
+                .summaries(StorageArea::Live, token.clone())
+                .await
+                .unwrap()
+                .try_next()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(storage.begin_fork(backend, id, &token).await.is_err());
+        assert!(store.claim(id, &token).await.is_err());
+        assert!(
+            storage
+                .presence(backend, id, &token)
+                .await
+                .unwrap()
+                .live
+                .is_none()
+        );
+        let entry = stage.publish(&token).await.unwrap();
+        assert_eq!(entry.generation, generation);
+        assert_eq!(
+            store.resolve(id, &token).await.unwrap().unwrap().generation,
+            generation
+        );
+        assert_eq!(
+            store.metadata(&entry, &token).await.unwrap(),
+            Some(metadata("fork title"))
+        );
+        assert_eq!(files.read(media, &token).await.unwrap().unwrap(), "abc");
+        assert_eq!(records(&*log, &token).await, [row("fork prefix")]);
+        log.append(vec![row("continued")], &token).await.unwrap();
+        assert_eq!(
+            records(&*store.open_log(&entry, &token).await.unwrap(), &token).await,
+            [row("fork prefix"), row("continued")]
+        );
+        if backend == SessionBackend::File {
+            let named: Vec<_> = storage
+                .history
+                .sessions(StorageArea::Live, token.clone())
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            assert_eq!(named, [id]);
+            assert!(paths.sessions.join(id).join("media").join(media).is_file());
+            store.archive(id, &token).await.unwrap();
+            assert_eq!(
+                log.append(vec![row("late")], &token)
+                    .await
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::SessionArchived
+            );
+            assert!(storage.begin_fork(backend, id, &token).await.is_err());
+            store.restore(id, &token).await.unwrap();
+            assert_eq!(
+                log.append(vec![row("late")], &token)
+                    .await
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::Conflict
+            );
+            storage.file.archive(id, &token).await.unwrap();
+        }
+    }
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn fork_cancellation_discard_restart_and_install_collision_leave_no_adoptable_child() {
+    let (_root, paths, storage, token) = fixture().await;
+    let kind = SessionBackend::File;
+    let stage = storage.begin_fork(kind, "failed", &token).await.unwrap();
+    let stale = stage.history.clone();
+    stage
+        .history
+        .append(vec![row("hidden")], &token)
+        .await
+        .unwrap();
+    assert_eq!(
+        stage.publish(&token).await.err().unwrap().kind,
+        ErrorKind::InvalidInput
+    );
+    assert!(
+        storage
+            .file
+            .resolve("failed", &token)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(stale.records(token.clone()).await.is_err());
+    assert_eq!(
+        fs::read_dir(paths.sessions.join(".fork-staging"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    let stage = storage.begin_fork(kind, "collision", &token).await.unwrap();
+    stage
+        .save_metadata(metadata("staged"), &token)
+        .await
+        .unwrap();
+    let collision = paths.sessions.join("collision");
+    fs::create_dir(&collision).unwrap();
+    fs::write(
+        collision.join("metadata.json"),
+        b"{\"session_name\":\"external\"}",
+    )
+    .unwrap();
+    assert_eq!(
+        stage.publish(&token).await.err().unwrap().kind,
+        ErrorKind::Conflict
+    );
+    assert_eq!(
+        fs::read(collision.join("metadata.json")).unwrap(),
+        b"{\"session_name\":\"external\"}"
+    );
+
+    let token_cancel = CancellationToken::new();
+    let stage = storage
+        .begin_fork(kind, "cancelled", &token_cancel)
+        .await
+        .unwrap();
+    stage
+        .save_metadata(metadata("never publish"), &token)
+        .await
+        .unwrap();
+    token_cancel.cancel();
+    assert!(stage.publish(&token_cancel).await.is_err());
+    assert!(
+        storage
+            .file
+            .resolve("cancelled", &token)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(storage.begin_fork(kind, "abandoned", &token).await.unwrap());
+    storage
+        .begin_fork(kind, "discarded", &token)
+        .await
+        .unwrap()
+        .discard()
+        .await
+        .unwrap();
+    let stage = storage.begin_fork(kind, "stopping", &token).await.unwrap();
+    stage
+        .history
+        .append(vec![row("unpublished")], &token)
+        .await
+        .unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+    assert_eq!(
+        fs::read_dir(paths.sessions.join(".fork-staging"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(stage.publish(&token).await.is_err());
+    let residual = paths.sessions.join(".fork-staging/crash-copy");
+    fs::create_dir(&residual).unwrap();
+    fs::write(residual.join(HISTORY), "not published").unwrap();
+    let compress = paths.sessions.join(".archive/.compress");
+    fs::create_dir_all(&compress).unwrap();
+    fs::write(compress.join("old-temp"), "not published").unwrap();
+    let cold = open(paths, CancellationToken::new()).await.unwrap();
+    assert!(!residual.exists() && !compress.exists());
+    assert!(
+        cold.file
+            .resolve("crash-copy", &token)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    cold.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn archive_index_keeps_known_time_heals_stale_rows_without_fabrication_and_checks_both_areas()
+{
+    let (_root, paths, storage, token) = fixture().await;
+    let kind = SessionBackend::File;
+    for id in ["native", "untracked"] {
+        let session = storage.file.claim(id, &token).await.unwrap();
+        storage
+            .file
+            .save_metadata(&session, metadata(id), &token)
+            .await
+            .unwrap();
+        assert!(storage.presence(kind, id, &token).await.unwrap().archivable);
+        storage.file.archive(id, &token).await.unwrap();
+    }
+    let archive = paths.sessions.join(".archive");
+    let index = archive.join("index.json");
+    let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    let rows = saved["sessions"].as_array_mut().unwrap();
+    rows.retain(|row| row["id"] == "native");
+    let archived_time = rows[0]["archived_at"].as_str().unwrap().to_owned();
+    assert!(chrono::NaiveDateTime::parse_from_str(&archived_time, "%Y-%m-%dT%H:%M:%S%.f").is_ok());
+    rows.push(json!({"id":"stale","archived_at":"2000-01-01T00:00:00"}));
+    rows.push(json!({"id":"../invalid","tags":false}));
+    rows.push(rows[0].clone());
+    fs::write(&index, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let archived = storage
+        .file
+        .resolve("native", &token)
+        .await
+        .unwrap()
+        .unwrap();
+    let point = storage
+        .summary(kind, &archived, &token)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(point.archived_at.as_deref(), Some(archived_time.as_str()));
+    assert!(!point.stored.metadata.contains_key("archived_at"));
+    let healed = storage.archive_entries(&token).await.unwrap();
+    assert_eq!(healed.len(), 2);
+    assert_eq!(
+        healed
+            .iter()
+            .find(|entry| entry.id == "native")
+            .unwrap()
+            .archived_at,
+        Some(archived_time)
+    );
+    assert!(
+        healed
+            .iter()
+            .find(|entry| entry.id == "untracked")
+            .unwrap()
+            .archived_at
+            .is_none()
+    );
+    let repaired = serde_json::from_slice::<serde_json::Value>(&fs::read(&index).unwrap()).unwrap();
+    assert_eq!(repaired["sessions"].as_array().unwrap().len(), 2);
+    fs::create_dir(paths.sessions.join("native")).unwrap();
+    let double = storage.presence(kind, "native", &token).await.unwrap();
+    assert!(double.live.is_some() && double.archived.is_some());
+    assert_eq!(
+        storage
+            .file
+            .restore("native", &token)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    fs::remove_dir(paths.sessions.join("native")).unwrap();
+    fs::write(&index, b"malformed").unwrap();
+    assert!(
+        storage
+            .archive_entries(&token)
+            .await
+            .unwrap()
+            .iter()
+            .all(|entry| entry.archived_at.is_none())
+    );
+    storage.file.restore("native", &token).await.unwrap();
+    assert_eq!(
+        storage
+            .archive_entries(&token)
+            .await
+            .unwrap()
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        ["untracked"]
+    );
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn archive_index_io_error_preserves_move_and_can_be_rebuilt() {
+    let (_root, paths, storage, token) = fixture().await;
+    assert!(storage.archive_entries(&token).await.unwrap().is_empty());
+    let session = storage.file.claim("index-error", &token).await.unwrap();
+    storage
+        .file
+        .save_metadata(&session, metadata("recover"), &token)
+        .await
+        .unwrap();
+    let index = paths.sessions.join(".archive/index.json");
+    fs::create_dir_all(&index).unwrap();
+    storage.file.archive("index-error", &token).await.unwrap();
+    assert_eq!(
+        storage
+            .file
+            .resolve("index-error", &token)
+            .await
+            .unwrap()
+            .unwrap()
+            .area,
+        StorageArea::Archived
+    );
+    assert!(storage.archive_entries(&token).await.is_err());
+    assert!(index.is_dir());
+    fs::remove_dir(&index).unwrap();
+    let rows = storage.archive_entries(&token).await.unwrap();
+    assert_eq!(rows[0].name.as_deref(), Some("recover"));
+    assert!(rows[0].archived_at.is_none());
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn fork_reservation_capacity_and_stale_point_summaries() {
+    let (_root, _paths, storage, token) = fixture().await;
+    let memory = SessionBackend::Memory;
+    let invalid = storage
+        .begin_fork(memory, "../inadmissible", &token)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(invalid.kind, ErrorKind::InvalidInput);
+    let mut stages = Vec::new();
+    for index in 0..16 {
+        stages.push(
+            storage
+                .begin_fork(memory, &format!("prepared-{index}"), &token)
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(
+        storage
+            .begin_fork(memory, "overflow", &token)
+            .await
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::Overloaded
+    );
+    let missing = stages.pop().unwrap();
+    assert_eq!(
+        missing.publish(&token).await.err().unwrap().kind,
+        ErrorKind::InvalidInput
+    );
+    for stage in stages {
+        stage.discard().await.unwrap();
+    }
+
+    let memory_child = storage.memory.claim("point", &token).await.unwrap();
+    assert!(
+        storage
+            .summary(memory, &memory_child, &token)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    storage
+        .memory
+        .open_log(&memory_child, &token)
+        .await
+        .unwrap()
+        .append(vec![row("fallback title")], &token)
+        .await
+        .unwrap();
+    assert_eq!(
+        storage
+            .presence(memory, "point", &token)
+            .await
+            .unwrap()
+            .live
+            .unwrap()
+            .generation,
+        memory_child.generation
+    );
+    let summary = storage
+        .summary(memory, &memory_child, &token)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        summary.stored.first_user_message.as_deref(),
+        Some("fallback title")
+    );
+    assert!(
+        !storage
+            .presence(memory, "point", &token)
+            .await
+            .unwrap()
+            .archivable
+    );
+    let foreign = crate::boundary::storage::StoredSession {
+        generation: memory_child.generation.wrapping_add(1),
+        ..memory_child
+    };
+    assert_eq!(
+        storage
+            .summary(memory, &foreign, &token)
+            .await
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::Conflict
+    );
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn archived_point_fallback_and_size_limit_leave_other_state_untouched() {
+    let (_root, paths, storage, token) = fixture().await;
+    let backend = SessionBackend::File;
+    let id = "archived-title";
+    let child = storage.file.claim(id, &token).await.unwrap();
+    storage
+        .file
+        .open_log(&child, &token)
+        .await
+        .unwrap()
+        .append(vec![row("from history")], &token)
+        .await
+        .unwrap();
+    storage.file.archive(id, &token).await.unwrap();
+    let index = paths.sessions.join(".archive/index.json");
+    fs::File::options()
+        .write(true)
+        .open(&index)
+        .unwrap()
+        .set_len(64 * 1024 * 1024 + 1)
+        .unwrap();
+    assert_eq!(
+        storage.archive_entries(&token).await.err().unwrap().kind,
+        ErrorKind::Overloaded
+    );
+    assert!(fs::metadata(&index).unwrap().len() > 64 * 1024 * 1024);
+    fs::remove_file(&index).unwrap();
+    assert_eq!(
+        storage.archive_entries(&token).await.unwrap()[0]
+            .name
+            .as_deref(),
+        Some("from history")
+    );
+    let archived = storage.file.resolve(id, &token).await.unwrap().unwrap();
+    assert_eq!(
+        storage
+            .summary(backend, &archived, &token)
+            .await
+            .unwrap()
+            .unwrap()
+            .stored
+            .first_user_message
+            .as_deref(),
+        Some("from history")
+    );
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert_eq!(
+        storage
+            .archive_entries(&cancelled)
+            .await
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::Cancelled
+    );
+    storage.shutdown.shutdown().await.unwrap();
+}

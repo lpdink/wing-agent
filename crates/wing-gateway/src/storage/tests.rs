@@ -36,7 +36,7 @@ fn metadata(title: &str) -> Document {
         .clone()
 }
 
-async fn fixture() -> (tempfile::TempDir, Paths, Storage, CancellationToken) {
+pub(super) async fn fixture() -> (tempfile::TempDir, Paths, Storage, CancellationToken) {
     let root = tempfile::tempdir().unwrap();
     let paths = Paths {
         core: root.path().join("core"),
@@ -456,13 +456,13 @@ async fn long_scan_resumes_in_steps_preserves_lineage_and_reports_changes() {
     storage.shutdown.shutdown().await.unwrap();
 }
 
-struct SyncFile {
+pub(super) struct SyncFile {
     file: File,
     actions: Vec<SyncAction>,
-    fail_truncate: bool,
+    pub(super) fail_truncate: bool,
 }
 
-enum SyncAction {
+pub(super) enum SyncAction {
     Failure,
     Wait(tokio::sync::oneshot::Sender<()>, mpsc::Receiver<()>),
 }
@@ -509,7 +509,7 @@ impl HistoryFile for SyncFile {
 }
 
 impl SyncFile {
-    fn open(path: PathBuf, actions: Vec<SyncAction>) -> Self {
+    pub(super) fn open(path: PathBuf, actions: Vec<SyncAction>) -> Self {
         let file = OpenOptions::new()
             .read(true)
             .append(true)
@@ -1628,3 +1628,5 @@ async fn timed_out_startup_cancels_and_waits_before_releasing_the_gate() {
         .unwrap();
     storage.shutdown.shutdown().await.unwrap();
 }
+
+mod remaining;

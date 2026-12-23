@@ -1,3 +1,14 @@
+mod append;
+mod archive_index;
+mod fork;
+
+pub use append::{
+    AppendAttempt, AppendOutcome, AppendRecovery, AppendTicket, PendingAppend, TrackedHistory,
+};
+pub use archive_index::{ArchiveEntry, SessionPresence, SessionSummary};
+pub use fork::ForkStage;
+pub(super) use fork::clean_startup;
+
 use std::{
     collections::HashMap,
     fs::{self, Metadata},
@@ -38,18 +49,26 @@ pub(super) struct Store {
     lanes: Arc<Mutex<HashMap<String, LaneEntry>>>,
     sequence: Arc<AtomicU64>,
     moves: Arc<NamespaceMoves>,
+    forks: Arc<Semaphore>,
+    archive_index: Arc<Mutex<()>>,
 }
 
 #[derive(Default)]
 struct NamespaceMoves {
+    gate: Mutex<()>,
     active: AtomicUsize,
     revision: AtomicU64,
 }
 
 impl NamespaceMoves {
     fn rename(&self, source: &Path, target: &Path) -> Result<()> {
+        let _gate = lock(&self.gate)?;
+        self.rename_locked(source, target)
+    }
+
+    fn rename_locked(&self, source: &Path, target: &Path) -> Result<()> {
         self.active.fetch_add(1, Ordering::SeqCst);
-        let result = fs::rename(source, target).map_err(disk::io);
+        let result = disk::rename_new(source, target);
         self.revision.fetch_add(1, Ordering::SeqCst);
         self.active.fetch_sub(1, Ordering::SeqCst);
         result
@@ -97,6 +116,15 @@ pub(super) struct State {
     pub confirmed: Option<u64>,
     pub lineage: Option<(String, String)>,
     memory: Memory,
+    stage: Option<fork::Stage>,
+    recovered: Option<(PendingAppend, AppendOutcome)>,
+    intent: Option<append::Proof>,
+}
+
+impl State {
+    fn retained(&self) -> bool {
+        self.stage.is_some() || self.entries.iter().any(Option::is_some)
+    }
 }
 
 struct Generation {
@@ -119,6 +147,7 @@ struct Capability {
     id: String,
     area: StorageArea,
     generation: u64,
+    staging: bool,
 }
 
 enum Claimed {
@@ -157,6 +186,8 @@ impl Store {
             lanes: Arc::default(),
             sequence: Arc::new(AtomicU64::new(uuid::Uuid::new_v4().as_u128() as u64)),
             moves: Arc::default(),
+            forks: Arc::new(Semaphore::new(16)),
+            archive_index: Arc::default(),
         }
     }
 
@@ -214,7 +245,7 @@ impl Store {
                 lease
                     .lane
                     .retained
-                    .store(state.entries.iter().any(Option::is_some), Ordering::Release);
+                    .store(state.retained(), Ordering::Release);
                 result
             })
             .await
@@ -266,6 +297,8 @@ impl Store {
             if area == StorageArea::Live {
                 state.confirmed = None;
                 state.lineage = None;
+                state.recovered = None;
+                state.intent = None;
             }
             *slot = Some(Generation {
                 identity,
@@ -291,6 +324,9 @@ impl Store {
     }
 
     fn resolved_at(&self, state: &mut State, id: &str) -> Result<Option<StoredSession>> {
+        if state.stage.is_some() {
+            return Ok(None);
+        }
         if self.root.is_none() {
             return Ok(
                 (state.memory.metadata.is_some() || !state.memory.log.is_empty())
@@ -318,6 +354,7 @@ impl Store {
             id: session.id.clone(),
             area: session.area,
             generation: session.generation,
+            staging: false,
         })
     }
 
@@ -349,23 +386,62 @@ impl Store {
             _ => {}
         }
         let (path, _) = existing.expect("matched an existing session");
-        if from == StorageArea::Live {
+        let archive = disk::archive_root(root);
+        let info = if from == StorageArea::Live {
+            append::check_writable(state, Some(&path))?;
             if state.confirmed.is_some() {
-                return Err(disk::uncertain(io::Error::other(
-                    "pending tail repair before archive",
-                )));
+                return Err(append::fenced("pending tail repair before archive"));
             }
-            if !content_on_disk(&path, disk::json_object(&path.join(METADATA))?.as_ref())? {
+            let metadata = disk::json_object(&path.join(METADATA))?.unwrap_or_default();
+            if !content_on_disk(&path, Some(&metadata))? {
                 return Ok(());
             }
-            disk::mkdir(&disk::archive_root(root))?;
+            disk::mkdir(&archive)?;
+            let title = if metadata
+                .get("session_name")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            {
+                let snapshot = archive_title(
+                    scan::Snapshot::open(&path, None, from),
+                    StorageArea::Archived,
+                    id,
+                )?;
+                match snapshot {
+                    Some(snapshot) => archive_title(
+                        scan::snapshot_title(snapshot, cancel, &self.jobs.stop),
+                        StorageArea::Archived,
+                        id,
+                    )?,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            Some((metadata, title))
         } else {
             archive::unpack(&path, &self.jobs.stop, cancel)?;
-        }
+            None
+        };
+        self.jobs.check(cancel)?;
         let target = self.area(to).expect("file store").join(id);
         self.moves.rename(&path, &target)?;
         state.entries = [None, None];
         state.lineage = None;
+        state.recovered = None;
+        let entry = info.map(|(metadata, title)| {
+            archive_index::entry(
+                &metadata,
+                id,
+                title,
+                Some(
+                    chrono::Local::now()
+                        .format("%Y-%m-%dT%H:%M:%S%.6f")
+                        .to_string(),
+                ),
+            )
+        });
+        self.update_archive_index(&archive, id, entry);
         Ok(())
     }
 
@@ -379,9 +455,11 @@ impl Store {
             return Ok(None);
         };
         self.stamp(state, id, area, disk::entry_id(&metadata));
-        let boundary = (area == StorageArea::Live)
-            .then_some(state.confirmed)
-            .flatten();
+        let boundary = if area == StorageArea::Live {
+            append::confirmed_limit(state, &path)?.or(state.confirmed)
+        } else {
+            None
+        };
         let mut snapshot = scan::Snapshot::open(&path, boundary, area)?;
         if let Some(snapshot) = snapshot.as_mut()
             && area == StorageArea::Live
@@ -408,6 +486,15 @@ impl Capability {
         let cap = self.clone();
         self.store
             .at(&self.id, cancel, move |state| {
+                if cap.staging
+                    && let Some(stage) = state
+                        .stage
+                        .as_ref()
+                        .filter(|stage| stage.generation == cap.generation)
+                {
+                    let path = stage.directory.as_ref().map(|dir| dir.path().to_owned());
+                    return operation(state, path.as_deref());
+                }
                 if cap.area == StorageArea::Archived && write {
                     return Err(archived());
                 }
@@ -436,6 +523,29 @@ impl Capability {
             })
             .await
     }
+}
+
+async fn save_metadata(
+    cap: &Capability,
+    mut data: Document,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    cap.run(cancel, true, move |state, path| {
+        data.retain(|_, value| !value.is_null());
+        if let Some(path) = path {
+            let target = path.join(METADATA);
+            if data.is_empty() && disk::regular(&target, false)?.is_none() {
+                return Ok(());
+            }
+            disk::write_object(&target, &data)
+        } else {
+            if !data.is_empty() || state.memory.metadata.is_some() {
+                state.memory.metadata = Some(data);
+            }
+            Ok(())
+        }
+    })
+    .await
 }
 
 fn canonical_on_disk(root: &Path, id: &str) -> Result<Option<String>> {
@@ -514,6 +624,9 @@ impl SessionStore for Store {
             let name = id.clone();
             let claimed = self
                 .at(&id, cancel, move |state| {
+                    if state.stage.is_some() {
+                        return Err(disk::changed("session is reserved by a fork"));
+                    }
                     let Some(root) = &store.root else {
                         return Ok(Claimed::Session(store.stamp(
                             state,
@@ -522,11 +635,14 @@ impl SessionStore for Store {
                             String::new(),
                         )));
                     };
-                    if store.owned_dir(&name, StorageArea::Archived)?.is_some() {
-                        return Err(archived());
-                    }
                     let path = root.join(&name);
-                    disk::mkdir(&path)?;
+                    {
+                        let _namespace = lock(&store.moves.gate)?;
+                        if store.owned_dir(&name, StorageArea::Archived)?.is_some() {
+                            return Err(archived());
+                        }
+                        disk::mkdir(&path)?;
+                    }
                     let metadata = fs::symlink_metadata(&path).map_err(disk::io)?;
                     let actual = disk::actual_name(&path, &metadata)?;
                     if actual != name {
@@ -563,26 +679,10 @@ impl SessionStore for Store {
     async fn save_metadata(
         &self,
         session: &StoredSession,
-        mut data: Document,
+        data: Document,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        self.cap(session)?
-            .run(cancel, true, move |state, path| {
-                data.retain(|_, value| !value.is_null());
-                if let Some(path) = path {
-                    let target = path.join(METADATA);
-                    if data.is_empty() && disk::regular(&target, false)?.is_none() {
-                        return Ok(());
-                    }
-                    disk::write_object(&target, &data)
-                } else {
-                    if !data.is_empty() || state.memory.metadata.is_some() {
-                        state.memory.metadata = Some(data);
-                    }
-                    Ok(())
-                }
-            })
-            .await
+        save_metadata(&self.cap(session)?, data, cancel).await
     }
 
     async fn summaries(
@@ -603,34 +703,9 @@ impl SessionStore for Store {
             Box::pin(futures_util::stream::iter(names.into_iter().map(Ok)))
         };
         Ok(Box::pin(async_stream::try_stream! {
-            while let Some(name) = names.next().await {
-                let id = name?;
-                let other = store.clone();
-                let name = id.clone();
-                let summary = store.at(&id, &cancel, move |state| {
-                    if other.root.is_none() {
-                        if !listed(state.memory.metadata.as_ref()) && state.memory.log.is_empty() { return Ok(None); }
-                        let session = other.stamp(state, &name, area, String::new());
-                        let metadata = state.memory.metadata.clone().unwrap_or_default();
-                        return Ok(Some((session, metadata, None)));
-                    }
-                    let Some((path, info)) = other.owned_dir(&name, area)? else { return Ok(None) };
-                    let metadata = disk::json_object(&path.join(METADATA))?.unwrap_or_default();
-                    if !content_on_disk(&path, Some(&metadata))? { return Ok(None); }
-                    let session = other.stamp(state, &name, area, disk::entry_id(&info));
-                    let snapshot = if metadata.get("session_name").is_some_and(Value::is_string) { None }
-                        else { archive_title(other.history_snapshot(state, &name, area), area, &name)? };
-                    Ok(Some((session, metadata, snapshot)))
-                }).await?;
-                if let Some((session, metadata, snapshot)) = summary {
-                    let first_user_message = if let Some(snapshot) = snapshot {
-                        let stop = cancel.clone();
-                        let title = store.jobs.background(&cancel, move || scan::snapshot_title(snapshot, &stop)).await;
-                        archive_title(title, area, &id)?
-                    } else if store.root.is_none() && !metadata.contains_key("session_name") {
-                        store.at(&id, &cancel, |state| Ok(disk::title(state.memory.log.iter().map(|row| (**row).clone())))).await?
-                    } else { None };
-                    yield StoredSummary { session, metadata, first_user_message };
+            while let Some(id) = names.next().await {
+                if let Some(summary) = store.summary_id(&id?, area, None, &cancel).await? {
+                    yield summary.stored;
                 }
             }
         }))
@@ -724,11 +799,15 @@ impl HistoryLog for Log {
         let cap = self.cap.clone();
         let scope = cap.clone();
         let (snapshot, memory_limit) = scope
-            .run(&cancel, false, move |state, _| {
-                Ok((
-                    cap.store.history_snapshot(state, &cap.id, cap.area)?,
-                    state.memory.log.len(),
-                ))
+            .run(&cancel, false, move |state, path| {
+                let snapshot = if cap.staging && state.stage.is_some() {
+                    path.map(|path| scan::Snapshot::open(path, state.confirmed, cap.area))
+                        .transpose()?
+                        .flatten()
+                } else {
+                    cap.store.history_snapshot(state, &cap.id, cap.area)?
+                };
+                Ok((snapshot, state.memory.log.len()))
             })
             .await?;
         if let Some(snapshot) = snapshot {
@@ -755,6 +834,7 @@ impl HistoryLog for Log {
                 super::json::check_depth(record)?;
             }
             if let Some(path) = path {
+                append::check_writable(state, Some(path))?;
                 let bytes = disk::history_payload(&records)?;
                 let path = path.join(HISTORY);
                 let before = disk::regular(&path, false)?

@@ -15,9 +15,19 @@ use std::{fs, sync::Arc};
 
 use async_trait::async_trait;
 
-use crate::boundary::storage::{Database, HistorySource, SessionStore, SpillStore};
+use crate::boundary::storage::{Database, HistorySource, SessionStore, SpillStore, StoredSession};
 use crate::boundary::{CancellationToken, Result, Shutdown, config::Paths};
+pub use session::{
+    AppendAttempt, AppendOutcome, AppendRecovery, AppendTicket, ArchiveEntry, ForkStage,
+    PendingAppend, SessionPresence, SessionSummary, TrackedHistory,
+};
 pub use spill::SpillSweep;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionBackend {
+    File,
+    Memory,
+}
 
 pub struct Storage {
     pub file: Arc<dyn SessionStore>,
@@ -30,9 +40,92 @@ pub struct Storage {
     pub shutdown: Arc<dyn Shutdown>,
     spill_cleanup: Arc<spill::Spills>,
     database_readiness: database::DatabaseReadiness,
+    file_backend: Arc<session::Store>,
+    memory_backend: Arc<session::Store>,
 }
 
 impl Storage {
+    fn backend(&self, backend: SessionBackend) -> &session::Store {
+        match backend {
+            SessionBackend::File => &self.file_backend,
+            SessionBackend::Memory => &self.memory_backend,
+        }
+    }
+
+    pub async fn begin_fork(
+        &self,
+        backend: SessionBackend,
+        id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<ForkStage> {
+        self.backend(backend).begin_fork(id, cancel).await
+    }
+
+    pub async fn tracked_history(
+        &self,
+        backend: SessionBackend,
+        session: &StoredSession,
+        cancel: &CancellationToken,
+    ) -> Result<TrackedHistory> {
+        self.backend(backend).tracked_history(session, cancel).await
+    }
+
+    pub async fn verify_append(
+        &self,
+        backend: SessionBackend,
+        session: &StoredSession,
+        ticket: &AppendTicket,
+        cancel: &CancellationToken,
+    ) -> Result<AppendOutcome> {
+        self.backend(backend)
+            .verify_append(session, ticket, cancel)
+            .await
+    }
+
+    pub async fn pending_append(
+        &self,
+        backend: SessionBackend,
+        session: &StoredSession,
+        cancel: &CancellationToken,
+    ) -> Result<Option<PendingAppend>> {
+        self.backend(backend).pending_append(session, cancel).await
+    }
+
+    pub async fn recover_append(
+        &self,
+        backend: SessionBackend,
+        session: &StoredSession,
+        candidate: &PendingAppend,
+        action: AppendRecovery,
+        cancel: &CancellationToken,
+    ) -> Result<AppendOutcome> {
+        self.backend(backend)
+            .recover_append(session, candidate, action, cancel)
+            .await
+    }
+
+    pub async fn summary(
+        &self,
+        backend: SessionBackend,
+        session: &StoredSession,
+        cancel: &CancellationToken,
+    ) -> Result<Option<SessionSummary>> {
+        self.backend(backend).summary(session, cancel).await
+    }
+
+    pub async fn presence(
+        &self,
+        backend: SessionBackend,
+        id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<SessionPresence> {
+        self.backend(backend).presence(id, cancel).await
+    }
+
+    pub async fn archive_entries(&self, cancel: &CancellationToken) -> Result<Vec<ArchiveEntry>> {
+        self.file_backend.archive_entries(cancel).await
+    }
+
     pub fn database_ready(&self) -> bool {
         self.database_readiness.is_ready()
     }
@@ -47,8 +140,8 @@ impl Storage {
 }
 
 struct FileStorage {
-    file: Arc<dyn SessionStore>,
-    memory: Arc<dyn SessionStore>,
+    file: Arc<session::Store>,
+    memory: Arc<session::Store>,
     spills: Arc<spill::Spills>,
     history: Arc<dyn HistorySource>,
     shutdown: Arc<dyn Shutdown>,
@@ -144,8 +237,8 @@ async fn open_owned(paths: Paths, lifetime: CancellationToken) -> Result<Storage
         return Err(executor::cancelled());
     }
     Ok(Storage {
-        file: files.file,
-        memory: files.memory,
+        file: files.file.clone(),
+        memory: files.memory.clone(),
         spills: files.spills.clone(),
         history: files.history,
         db: databases.main,
@@ -154,6 +247,8 @@ async fn open_owned(paths: Paths, lifetime: CancellationToken) -> Result<Storage
         shutdown,
         spill_cleanup: files.spills,
         database_readiness,
+        file_backend: files.file,
+        memory_backend: files.memory,
     })
 }
 
@@ -163,6 +258,7 @@ async fn open_files(paths: Paths, stop: CancellationToken) -> Result<FileStorage
         .run(&stop, move || {
             fs::create_dir_all(&paths.sessions).map_err(disk::io)?;
             let sessions = paths.sessions.canonicalize().map_err(disk::io)?;
+            session::clean_startup(&sessions)?;
             fs::create_dir_all(&paths.core).map_err(disk::io)?;
             let spills = paths.core.canonicalize().map_err(disk::io)?.join("tmp");
             Ok((sessions, spills))

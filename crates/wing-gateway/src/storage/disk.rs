@@ -334,14 +334,7 @@ pub fn append(
         }
         None => file.length().map_err(io)?,
     };
-    let separator = if start > 0 {
-        file.seek(SeekFrom::Start(start - 1)).map_err(io)?;
-        let mut byte = [0];
-        file.read_exact(&mut byte).map_err(io)?;
-        byte[0] != b'\n'
-    } else {
-        false
-    };
+    let separator = needs_separator(file, start)?;
     *confirmed = Some(start);
     let write = if separator {
         let mut batch = Vec::with_capacity(payload.len() + 1);
@@ -358,6 +351,16 @@ pub fn append(
     }
     *confirmed = None;
     Ok(())
+}
+
+pub(super) fn needs_separator(file: &mut impl HistoryFile, start: u64) -> Result<bool> {
+    if start == 0 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(start - 1)).map_err(io)?;
+    let mut byte = [0];
+    file.read_exact(&mut byte).map_err(io)?;
+    Ok(byte[0] != b'\n')
 }
 
 fn repair(file: &mut impl HistoryFile, offset: u64) -> io::Result<()> {
@@ -379,4 +382,46 @@ pub fn uncertain(error: io::Error) -> GatewayError {
 
 pub fn archive_root(root: &Path) -> PathBuf {
     root.join(".archive")
+}
+
+pub(super) fn sync_directory(path: &Path) -> Result<()> {
+    File::open(path).and_then(|dir| dir.sync_all()).map_err(io)
+}
+
+pub(super) fn rename_new(source: &Path, target: &Path) -> Result<()> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let moved = nix::fcntl::renameat2(
+        nix::fcntl::AT_FDCWD,
+        source,
+        nix::fcntl::AT_FDCWD,
+        target,
+        nix::fcntl::RenameFlags::RENAME_NOREPLACE,
+    )
+    .map_err(|error| io::Error::from_raw_os_error(error as i32));
+    #[cfg(target_os = "macos")]
+    let moved = (|| {
+        use std::os::unix::ffi::OsStrExt;
+        let source = std::ffi::CString::new(source.as_os_str().as_bytes())?;
+        let target = std::ffi::CString::new(target.as_os_str().as_bytes())?;
+        // Both C strings are valid for the duration of the call.
+        if unsafe { libc::renamex_np(source.as_ptr(), target.as_ptr(), libc::RENAME_EXCL) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    })();
+    #[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
+    let moved = {
+        let _ = (source, target);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "exclusive directory rename is unavailable",
+        ))
+    };
+    moved.map_err(|error| match error.kind() {
+        io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty => {
+            changed("session destination already exists")
+        }
+        _ => io(error),
+    })
 }
