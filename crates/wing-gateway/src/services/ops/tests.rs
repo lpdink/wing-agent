@@ -1,0 +1,1733 @@
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+    response::Response,
+};
+use http_body_util::BodyExt;
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use tokio::{sync::Semaphore, task::JoinHandle};
+use tower::ServiceExt;
+use tracing::instrument::WithSubscriber;
+use tracing_subscriber::prelude::*;
+
+use crate::boundary::{
+    BackgroundService, Document, ResultStream, Shutdown,
+    config::{AgentTemplate, ConfigSnapshot, ModelBinding, ProviderConfig},
+    message::MessageSender,
+    provider::Usage,
+    storage::{
+        HistoryLog, HistoryReader, HistorySource, SessionFiles, SessionStore, SqliteJob,
+        StorageArea, StoredSession, StoredSummary,
+    },
+};
+
+use super::*;
+
+const BASE_DB: &str = include_str!("fixtures/base-db.sql");
+const BASE_WIRE: &str = include_str!("fixtures/base-wire.json");
+
+pub(super) struct FileDb {
+    directory: Arc<tempfile::TempDir>,
+    before_write: Option<Arc<Gate>>,
+    fail_after_job: AtomicBool,
+}
+
+struct Gate {
+    started: Semaphore,
+    proceed: Semaphore,
+}
+
+impl FileDb {
+    pub(super) fn empty() -> Arc<Self> {
+        let db = Self::fixture();
+        db.open().execute_batch("DELETE FROM audit_llm_call; DELETE FROM audit_tool_call;
+            DELETE FROM audit_user_message; DELETE FROM audit_compaction; DELETE FROM session_catalog;
+            DELETE FROM usage_rollup; DELETE FROM usage_rollup_meta;").unwrap();
+        db
+    }
+
+    fn fixture() -> Arc<Self> {
+        let db = Self::new(None);
+        db.open().execute_batch(BASE_DB).unwrap();
+        db
+    }
+
+    fn new(before_write: Option<Arc<Gate>>) -> Arc<Self> {
+        Arc::new(Self {
+            directory: Arc::new(tempfile::tempdir().unwrap()),
+            before_write,
+            fail_after_job: AtomicBool::new(false),
+        })
+    }
+
+    fn read_lane(&self, gate: Option<Arc<Gate>>) -> Arc<Self> {
+        Arc::new(Self {
+            directory: self.directory.clone(),
+            before_write: gate,
+            fail_after_job: false.into(),
+        })
+    }
+
+    fn path(&self) -> PathBuf {
+        self.directory.path().join("wing.db")
+    }
+    fn open(&self) -> Connection {
+        Connection::open(self.path()).unwrap()
+    }
+    fn count(&self, table: &str) -> i64 {
+        self.open()
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+}
+
+#[async_trait]
+impl Database for FileDb {
+    async fn execute(&self, job: SqliteJob, cancel: &CancellationToken) -> Result<()> {
+        cancelled(cancel)?;
+        if let Some(gate) = &self.before_write {
+            gate.started.add_permits(1);
+            gate.proceed.acquire().await.unwrap().forget();
+        }
+        let path = self.path();
+        let fail = self.fail_after_job.swap(false, Ordering::SeqCst);
+        tokio::task::spawn_blocking(move || {
+            let mut conn = Connection::open(path).map_err(sql)?;
+            job(&mut conn)?;
+            if fail {
+                return Err(GatewayError::new(
+                    ErrorKind::WriteUncertain,
+                    "injected loss of commit acknowledgement",
+                ));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap()
+    }
+}
+
+struct Config(Arc<ConfigValues>);
+struct ConfigValues(Document);
+
+impl ConfigSource for Config {
+    fn snapshot(&self) -> Result<Arc<dyn ConfigSnapshot>> {
+        Ok(self.0.clone())
+    }
+}
+
+impl ConfigSnapshot for ConfigValues {
+    fn model(&self, _: &str) -> Result<ModelBinding> {
+        unreachable!()
+    }
+    fn provider(&self, _: &str) -> Result<Arc<ProviderConfig>> {
+        unreachable!()
+    }
+    fn template(&self, _: Option<&str>) -> Result<AgentTemplate> {
+        unreachable!()
+    }
+    fn expand_prompt(&self, _: &str, _: &str) -> Option<String> {
+        None
+    }
+    fn effective(&self) -> &Document {
+        &self.0
+    }
+}
+
+fn config(enabled: bool) -> Arc<dyn ConfigSource> {
+    Arc::new(Config(Arc::new(ConfigValues(json!({
+        "providers": [{"name":"provider-one", "models":[
+            {"name":"model-one", "display_name":"Model One"}, {"name":"model-two", "display_name":"Model Two"}
+        ]}], "gateway": {"metrics": {"enabled":enabled}}
+    }).as_object().unwrap().clone()))))
+}
+
+pub(super) fn new_ops(db: Arc<FileDb>) -> Arc<Ops> {
+    Ops::new(config(true), db.clone(), db.read_lane(None)).unwrap()
+}
+
+struct Live {
+    ready: bool,
+    setup: bool,
+    core: Option<PathBuf>,
+}
+
+impl MetricsSource for Live {
+    fn snapshot(&self) -> RuntimeMetrics {
+        RuntimeMetrics {
+            setup_mode: self.setup,
+            core_path: self.core.clone(),
+            ws_clients: Some(2),
+            live_sessions: Some([1, 2, 3]),
+            open_asks: Some(3),
+            provider_inflight: vec![("provider-one".into(), 2)],
+            ..Default::default()
+        }
+    }
+    fn in_setup_mode(&self) -> bool {
+        self.setup
+    }
+    fn database_ready(&self) -> Option<bool> {
+        Some(self.ready)
+    }
+}
+
+fn live() -> Arc<Live> {
+    Arc::new(Live {
+        ready: true,
+        setup: false,
+        core: None,
+    })
+}
+
+async fn start(audit: &Arc<Audit>) -> (CancellationToken, JoinHandle<Result<()>>) {
+    let stop = CancellationToken::new();
+    let worker = tokio::spawn({
+        let stop = stop.clone();
+        let audit = audit.clone();
+        async move { audit.run(stop).await }
+    });
+    audit.wait_ready(&stop).await.unwrap();
+    (stop, worker)
+}
+
+fn at() -> chrono::NaiveDateTime {
+    "2026-02-02T11:22:33.123456".parse().unwrap()
+}
+
+fn message(sid: &str, ask: Option<&str>) -> AuditFact {
+    AuditFact::UserMessage {
+        at: at(),
+        session_id: sid.into(),
+        origin_session_id: Some("root".into()),
+        sender: Some(MessageSender::User),
+        tool_call_id: ask.map(str::to_owned),
+    }
+}
+
+fn fixture() -> Value {
+    serde_json::from_str(BASE_WIRE).unwrap()
+}
+
+async fn get(router: &axum::Router, uri: &str) -> Response {
+    router
+        .clone()
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn body(response: Response) -> bytes::Bytes {
+    response.into_body().collect().await.unwrap().to_bytes()
+}
+
+fn uri(params: &Value) -> String {
+    let mut pairs = url::form_urlencoded::Serializer::new(String::from("/api/usage?"));
+    for (key, value) in params.as_object().unwrap() {
+        let value = value
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| value.to_string());
+        pairs.append_pair(key, &value);
+    }
+    pairs.finish()
+}
+
+#[tokio::test]
+async fn routes_match_base_python_wire_using_both_usage_sources() {
+    let db = FileDb::fixture();
+    let ops = new_ops(db.clone());
+    let (_, worker) = start(&ops.audit).await;
+    let router = routes(ops.clone(), live());
+    let base = fixture();
+    let cases = base["usage"].as_object().unwrap();
+    for (name, case) in cases {
+        let url = uri(&case["params"]);
+        let response = get(&router, &url).await;
+        let status = response.status();
+        let bytes = body(response).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{name} {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            case["wire"],
+            "{name}"
+        );
+    }
+    let conn = db.open();
+    conn.execute("DELETE FROM usage_rollup_meta", []).unwrap();
+    for (name, case) in cases {
+        let request =
+            usage::Request::parse(Some(uri(&case["params"])["/api/usage?".len()..].into()))
+                .ok()
+                .unwrap();
+        let mut conn = db.open();
+        let config = ops.config.snapshot().unwrap();
+        let actual = usage::report(&mut conn, request, config.effective()).unwrap();
+        assert_eq!(
+            serde_json::to_value(actual).unwrap(),
+            case["wire"],
+            "raw {name}"
+        );
+    }
+    let response = get(&router, "/api/usage?since=all&group_by=day").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(rollup::built(&db.open()).unwrap());
+    ops.audit.shutdown().await.unwrap();
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn usage_query_errors_and_confirmed_degraded_database() {
+    let db = FileDb::empty();
+    let ops = new_ops(db);
+    let (_, worker) = start(&ops.audit).await;
+    let router = routes(ops.clone(), live());
+    let whole = get(&router, "/api/usage?since=all&limit=20.00").await;
+    assert_eq!(whole.status(), StatusCode::OK);
+    let errors = get(&router, "/api/usage?limit=0&tree=maybe").await;
+    assert_eq!(errors.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let error: Value = serde_json::from_slice(&body(errors).await).unwrap();
+    assert_eq!(
+        error["detail"],
+        "Input should be a valid boolean, unable to interpret input; Input should be greater than or equal to 1"
+    );
+
+    for (query, status, detail) in [
+        ("group_by=wrong", 400, "unknown group_by"),
+        ("tree=yes", 400, "tree requires session_id"),
+        ("until=wrong", 400, "invalid until"),
+        ("since=2025-12-31&until=2025-12-30", 400, "is after until"),
+        ("session_id=..%2Foutside", 400, "invalid session id"),
+        ("session_id=missing", 404, "session not found"),
+        ("limit=0", 422, "greater than or equal to 1"),
+        ("limit=201", 422, "less than or equal to 200"),
+        ("limit=two", 422, "valid integer"),
+        ("tree=maybe", 422, "valid boolean"),
+    ] {
+        let response = get(&router, &format!("/api/usage?{query}")).await;
+        assert_eq!(response.status().as_u16(), status, "{query}");
+        let actual: Value = serde_json::from_slice(&body(response).await).unwrap();
+        assert!(
+            actual["detail"].as_str().unwrap().contains(detail),
+            "{actual}"
+        );
+    }
+    let router = routes(
+        ops.clone(),
+        Arc::new(Live {
+            ready: false,
+            setup: false,
+            core: None,
+        }),
+    );
+    for group in ["day", "session", "origin", "tool"] {
+        let response = get(
+            &router,
+            &format!("/api/usage?since=all&session_id=unseen&group_by={group}"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let actual: Value = serde_json::from_slice(&body(response).await).unwrap();
+        assert_eq!(actual["totals"]["llm_calls"], 0);
+    }
+    ops.audit.shutdown().await.unwrap();
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn audit_batches_include_only_real_tool_and_message_contributions_and_drain() {
+    let db = FileDb::fixture();
+    let ops = new_ops(db.clone());
+    let (stop, worker) = start(&ops.audit).await;
+    let cancel = CancellationToken::new();
+    let call = AuditFact::Llm {
+        at: at(),
+        session_id: Some("root".into()),
+        request_id: Some("rust-1".into()),
+        model: "model-one".into(),
+        provider: Some("provider-one".into()),
+        prompt_tokens: 7,
+        completion_tokens: 3,
+        cached_tokens: 2,
+        first_chunk_rt_ms: 2.5,
+        tokens_per_sec: 1.2,
+        duration_ms: 5,
+        stop_reason: Some("stop".into()),
+    };
+    let facts = [
+        call,
+        AuditFact::Tool {
+            at: at(),
+            session_id: Some("root".into()),
+            request_id: None,
+            name: "Read".into(),
+            call_id: Some("actual-tool".into()),
+            success: true,
+            duration_ms: 1,
+        },
+        AuditFact::Compaction {
+            at: at(),
+            session_id: "root".into(),
+            model: None,
+            original_tokens: 300,
+            compressed_tokens: 50,
+        },
+        message("root", Some("ask-rust")),
+        message("root", None),
+    ];
+    let receipts: Vec<_> = facts
+        .into_iter()
+        .map(|fact| ops.audit.submit(fact, &cancel).unwrap())
+        .collect();
+    stop.cancel();
+    for receipt in receipts {
+        receipt.committed().await.unwrap();
+    }
+    worker.await.unwrap().unwrap();
+    ops.audit.shutdown().await.unwrap();
+    assert_eq!(db.count("audit_llm_call"), 5);
+    assert_eq!(db.count("audit_tool_call"), 3);
+    assert_eq!(db.count("audit_compaction"), 1);
+    assert_eq!(db.count("audit_user_message"), 6);
+    let conn = db.open();
+    let get = |column: &str| {
+        conn.query_row(
+            &format!("SELECT SUM({column}) FROM usage_rollup"),
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(get("llm_calls"), 5);
+    assert_eq!(get("tool_calls"), 3);
+    assert_eq!(get("user_messages"), 4);
+    assert_eq!(get("human_messages"), 2);
+    let seen: (String, String, Option<String>) = conn
+        .query_row(
+            "SELECT ts, sender_kind, origin_session_id
+        FROM audit_user_message WHERE tool_call_id='ask-rust'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        seen,
+        (
+            "2026-02-02T11:22:33.123456".into(),
+            "user".into(),
+            Some("root".into())
+        )
+    );
+}
+
+#[tokio::test]
+async fn capacity_includes_in_flight_and_shutdown_waits_for_all_batches() {
+    let gate = Arc::new(Gate {
+        started: Semaphore::new(0),
+        proceed: Semaphore::new(0),
+    });
+    let db = FileDb::new(Some(gate.clone()));
+    db.open().execute_batch(BASE_DB).unwrap();
+    let ops = new_ops(db.clone());
+    let (stop, worker) = start(&ops.audit).await;
+    let cancel = CancellationToken::new();
+    let mut receipts = Vec::new();
+    for _ in 0..128 {
+        receipts.push(ops.audit.submit(message("root", None), &cancel).unwrap());
+    }
+    gate.started.acquire().await.unwrap().forget();
+    for _ in 128..4096 {
+        receipts.push(ops.audit.submit(message("root", None), &cancel).unwrap());
+    }
+    assert!(
+        matches!(ops.audit.submit(message("root", None), &cancel), Err(e) if e.kind == ErrorKind::Overloaded)
+    );
+    cancel.cancel();
+    assert!(
+        matches!(ops.audit.submit(message("root", None), &cancel), Err(e) if e.kind == ErrorKind::Cancelled)
+    );
+    let mut shutdown = Box::pin(ops.audit.shutdown());
+    assert!(futures_util::poll!(&mut shutdown).is_pending());
+    assert!(
+        matches!(ops.audit.submit(message("root", None), &stop), Err(e) if e.kind == ErrorKind::Unavailable)
+    );
+    gate.proceed.add_permits(32);
+    shutdown.await.unwrap();
+    for receipt in receipts {
+        receipt.committed().await.unwrap();
+    }
+    worker.await.unwrap().unwrap();
+    assert_eq!(db.count("audit_user_message"), 4100);
+}
+
+#[tokio::test]
+async fn audit_rollback_and_lost_acknowledgement_are_visible() {
+    let db = FileDb::fixture();
+    db.open()
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON audit_user_message
+        WHEN NEW.session_id = 'bad' BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END;",
+        )
+        .unwrap();
+    let ops = new_ops(db.clone());
+    let (cancel, worker) = start(&ops.audit).await;
+    let one = ops.audit.submit(message("root", None), &cancel).unwrap();
+    let two = ops.audit.submit(message("bad", None), &cancel).unwrap();
+    assert_eq!(
+        ops.audit.flush(&cancel).await.unwrap_err().kind,
+        ErrorKind::Unavailable
+    );
+    one.committed().await.unwrap();
+    assert_eq!(
+        two.committed().await.unwrap_err().kind,
+        ErrorKind::Unavailable
+    );
+    assert_eq!(db.count("audit_user_message"), 5);
+    db.fail_after_job.store(true, Ordering::SeqCst);
+    let uncertain = ops.audit.submit(message("root", None), &cancel).unwrap();
+    assert_eq!(
+        uncertain.committed().await.unwrap_err().kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(db.count("audit_user_message"), 6);
+    assert!(ops.audit.shutdown().await.is_err());
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn projection_failure_preserves_audit_then_small_pages_rebuild_across_new_writes() {
+    let db = FileDb::fixture();
+    let ops = new_ops(db.clone());
+    let (cancel, worker) = start(&ops.audit).await;
+    db.open()
+        .execute_batch(
+            "CREATE TRIGGER refuse_rollup BEFORE INSERT ON usage_rollup
+        BEGIN SELECT RAISE(ROLLBACK, 'injected rollup failure'); END;",
+        )
+        .unwrap();
+    let receipt = ops.audit.submit(message("root", None), &cancel).unwrap();
+    receipt.committed().await.unwrap();
+    assert_eq!(db.count("audit_user_message"), 5);
+    assert!(!rollup::built(&db.open()).unwrap());
+    db.open()
+        .execute_batch("DROP TRIGGER refuse_rollup")
+        .unwrap();
+    for _ in 0..3 {
+        assert!(!ops.rollup.advance(1, &cancel).await.unwrap());
+    }
+    let another = ops.audit.submit(message("root", None), &cancel).unwrap();
+    another.committed().await.unwrap();
+    assert!(ops.rollup.advance(8, &cancel).await.unwrap());
+    let conn = db.open();
+    let messages: i64 = conn
+        .query_row("SELECT SUM(user_messages) FROM usage_rollup", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(messages, 5);
+    ops.audit.shutdown().await.unwrap();
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn catalog_is_idempotent_and_reopens_actual_base_sample() {
+    let db = FileDb::new(None);
+    let sample = std::env::var_os("OPS_REAL_DB").map(PathBuf::from);
+    let sid = if let Some(path) = sample {
+        std::fs::copy(&path, db.path()).unwrap();
+        println!("Opening BASE Probe SQLite copy from {}", path.display());
+        "s2-store-roundtrip"
+    } else {
+        db.open().execute_batch(BASE_DB).unwrap();
+        "root"
+    };
+    let before = db.count("audit_llm_call");
+    assert!(before > 0);
+    let ops = new_ops(db.clone());
+    let (cancel, worker) = start(&ops.audit).await;
+    let old: String = db
+        .open()
+        .query_row(
+            "SELECT created_ts FROM session_catalog WHERE session_id=?",
+            [sid],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let candidate = |id: &str| CatalogEntry {
+        session_id: id.into(),
+        created_at: at(),
+        parent_session_id: Some(sid.into()),
+        forked_from: None,
+        workspace: Some("/fixture/reopen".into()),
+        template_name: None,
+        model_id: None,
+    };
+    assert!(!ops.catalog.record(candidate(sid), &cancel).await.unwrap());
+    assert!(
+        ops.catalog
+            .record(candidate("rust-created"), &cancel)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !ops.catalog
+            .record(candidate("rust-created"), &cancel)
+            .await
+            .unwrap()
+    );
+    ops.audit
+        .submit(message("rust-created", None), &cancel)
+        .unwrap()
+        .committed()
+        .await
+        .unwrap();
+    ops.audit.shutdown().await.unwrap();
+    worker.await.unwrap().unwrap();
+    let conn = db.open();
+    let created: String = conn
+        .query_row(
+            "SELECT created_ts FROM session_catalog WHERE session_id=?",
+            [sid],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(created, old);
+    let fresh: String = conn
+        .query_row(
+            "SELECT parent_session_id FROM session_catalog WHERE session_id='rust-created'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(fresh, sid);
+    assert_eq!(
+        conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        8
+    );
+    assert_eq!(
+        conn.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+            .unwrap(),
+        "ok"
+    );
+}
+
+#[tokio::test]
+async fn metrics_bounds_labels_and_preserves_large_token_integers() {
+    let db = FileDb::empty();
+    let ops = new_ops(db.clone());
+    let metrics = &ops.metrics;
+    let provider = "provider-one";
+    let mut usage = Usage {
+        prompt_tokens: 1 << 53,
+        completion_tokens: 7,
+        first_chunk_rt_ms: 120.,
+        ..Default::default()
+    };
+    for count in [1 << 53, 1, 1, 1] {
+        usage.prompt_tokens = count;
+        metrics.llm_usage(provider, "model-one", &usage, Duration::from_secs(1));
+    }
+    metrics.llm_usage(
+        provider,
+        "raw-model-from-metadata",
+        &usage,
+        Duration::from_secs(1),
+    );
+    metrics.llm_usage(
+        "unknown-provider",
+        "private-model",
+        &usage,
+        Duration::from_secs(1),
+    );
+    metrics.event_published("turn_result");
+    metrics.event_published("escaped\"\n\\name");
+    for n in 0..600 {
+        metrics.event_published(&format!("synthetic-{n}"));
+    }
+    metrics.event_published("turn_result");
+    metrics.turn_completed("success", Some(Duration::from_secs(1)), 1);
+    metrics.tool_finished("Bash", true, Some(Duration::ZERO));
+    metrics.tool_finished("external-tool", false, None);
+    metrics.http_completed("GET", Some("/api/health"), 200, Duration::from_millis(6));
+    metrics.http_completed("GET", Some("/metrics"), 200, Duration::from_millis(6));
+    metrics.http_completed("GET", Some("/api/usage"), 200, Duration::from_millis(6));
+    metrics.error(ErrorSignal::InvalidWsFrame);
+    let router = routes(
+        ops,
+        Arc::new(Live {
+            ready: true,
+            setup: false,
+            core: Some(db.directory.path().into()),
+        }),
+    );
+    let response = get(&router, "/metrics").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    let scrape = String::from_utf8(body(response).await.into()).unwrap();
+    for expected in [
+        "# TYPE wing_llm_calls_total counter",
+        "# TYPE wing_event_loop_stall_dumps_total counter",
+        "wing_llm_tokens_total{provider=\"provider-one\",model=\"model-one\",kind=\"prompt\"} 9007199254740995",
+        "wing_llm_calls_total{provider=\"provider-one\",model=\"other\"} 1",
+        "wing_llm_calls_total{provider=\"other\",model=\"other\"} 1",
+        "wing_llm_first_chunk_seconds_bucket{provider=\"provider-one\",model=\"model-one\",le=\"0.2\"} 4",
+        "wing_tool_calls_total{tool=\"Bash\",outcome=\"ok\"} 1",
+        "wing_tool_calls_total{tool=\"other\",outcome=\"not_executed\"} 1",
+        "wing_event_bus_events_total{type=\"turn_result\"} 2",
+        "wing_metrics_series_dropped_total{family=\"wing_event_bus_events_total\"} 90",
+        "wing_event_bus_events_total{type=\"escaped\\\"\\n\\\\name\"} 1",
+        "wing_turns_total{subtype=\"success\"} 1",
+        "wing_errors_total{component=\"ws\",kind=\"invalid_frame\"} 1",
+        "wing_sessions_live{status=\"waiting\"} 3",
+        "wing_http_request_duration_seconds_count{route=\"/api/usage\"} 1",
+        "wing_build_info{version=",
+        "wing_db_size_bytes ",
+        "wing_db_ready 1",
+    ] {
+        assert!(scrape.contains(expected), "missing {expected}");
+    }
+    assert_eq!(
+        scrape
+            .lines()
+            .filter(|line| line.starts_with("wing_event_bus_events_total{"))
+            .count(),
+        512
+    );
+    assert!(!scrape.contains("raw-model-from-metadata"));
+    assert!(!scrape.contains("route=\"/metrics\""));
+    assert!(!scrape.contains("wing_http_request_duration_seconds_count{route=\"/api/health\"}"));
+}
+
+#[tokio::test]
+async fn metrics_toggle_setup_and_nonfile_db_path() {
+    let db = FileDb::new(None);
+    std::fs::create_dir(db.path()).unwrap();
+    let ops = Ops::new(config(false), db.clone(), db.read_lane(None)).unwrap();
+    let router = routes(ops.clone(), live());
+    assert_eq!(
+        get(&router, "/metrics").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let router = routes(
+        ops,
+        Arc::new(Live {
+            ready: false,
+            setup: true,
+            core: Some(db.directory.path().into()),
+        }),
+    );
+    let response = get(&router, "/metrics").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let scrape = String::from_utf8(body(response).await.into()).unwrap();
+    assert!(scrape.contains("wing_db_ready 0\n"));
+    assert!(scrape.contains("wing_gateway_setup_mode 1\n"));
+    assert!(
+        !scrape
+            .lines()
+            .any(|line| line.starts_with("wing_db_size_bytes ")
+                || line.starts_with("wing_sessions_live{"))
+    );
+    assert_eq!(
+        get(&router, "/api/usage").await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn logging_correlates_concurrent_turns_and_session_only_tasks() {
+    use tracing::Instrument;
+    let output = LogBuffer::default();
+    let writer = output.clone();
+    let subscriber = tracing_subscriber::registry().with(CorrelationLayer).with(
+        tracing_subscriber::fmt::layer()
+            .event_format(CorrelationFormat)
+            .with_ansi(false)
+            .with_writer(move || writer.clone()),
+    );
+    async {
+        let turn = |sid, request| {
+            async move {
+                tokio::task::yield_now().await;
+                tracing::info!("correlated {sid}");
+            }
+            .instrument(session_span(sid, request))
+        };
+        tokio::join!(
+            turn("one", Some("request-1")),
+            turn("two", Some("request-2")),
+            turn("session-only", None)
+        );
+    }
+    .with_subscriber(subscriber)
+    .await;
+    let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+    for (correlation, message) in [
+        ("one request-1", "one"),
+        ("two request-2", "two"),
+        ("session-only", "session-only"),
+    ] {
+        assert!(
+            text.lines().any(|line| line.contains(&format!(
+                " - INFO - [{correlation}] - wing/services/ops/tests.rs:"
+            )) && line.ends_with(&format!(" - correlated {message}"))),
+            "{text}"
+        );
+    }
+    assert!(!text.contains('\x1b'));
+}
+
+struct Store {
+    directory: tempfile::TempDir,
+    refuse: AtomicBool,
+}
+
+#[async_trait]
+impl SessionStore for Store {
+    async fn resolve(&self, _: &str, _: &CancellationToken) -> Result<Option<StoredSession>> {
+        unreachable!()
+    }
+    async fn claim(&self, _: &str, _: &CancellationToken) -> Result<StoredSession> {
+        unreachable!()
+    }
+    async fn metadata(&self, _: &StoredSession, _: &CancellationToken) -> Result<Option<Document>> {
+        unreachable!()
+    }
+    async fn save_metadata(
+        &self,
+        _: &StoredSession,
+        data: Document,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        cancelled(cancel)?;
+        if self.refuse.swap(false, Ordering::SeqCst) {
+            return Err(GatewayError::new(
+                ErrorKind::Unavailable,
+                "injected metadata failure",
+            ));
+        }
+        let path = self.directory.path().join("metadata.json");
+        std::fs::write(path, serde_json::to_vec(&data).unwrap()).unwrap();
+        Ok(())
+    }
+    async fn summaries(
+        &self,
+        area: StorageArea,
+        _: CancellationToken,
+    ) -> Result<ResultStream<StoredSummary>> {
+        let entries = match area {
+            StorageArea::Live => vec![
+                (
+                    "root",
+                    json!({"creation":{"created_at":"2026-01-01T00:00:00"}}),
+                ),
+                (
+                    "copied",
+                    json!({"creation":{"created_at":"2026-02-02T11:22:33.123456","workspace":"/original","template_name":"initial"},
+                    "workspace":"/new", "parent_session_id":"root"}),
+                ),
+                (
+                    "20260104-020304-prefix",
+                    json!({"last_interaction":"2026-03-01T00:00:00"}),
+                ),
+                ("legacy", json!({"last_interaction":"2026-02-03T00:00:00"})),
+                ("no-facts", json!({})),
+            ],
+            StorageArea::Archived => vec![(
+                "archived",
+                json!({"last_interaction":"2025-12-31T00:00:00"}),
+            )],
+        };
+        let offset = if area == StorageArea::Live {
+            offset_fixture()
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(sid, case)| (sid.clone(), case["metadata"].clone()))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        Ok(Box::pin(futures_util::stream::iter(
+            entries
+                .into_iter()
+                .map(|(sid, metadata)| (sid.into(), metadata))
+                .chain(offset)
+                .map(move |(id, metadata)| {
+                    Ok(StoredSummary {
+                        session: StoredSession {
+                            id,
+                            area,
+                            generation: 1,
+                        },
+                        metadata: metadata.as_object().unwrap().clone(),
+                        first_user_message: None,
+                    })
+                }),
+        )))
+    }
+    async fn open_log(
+        &self,
+        _: &StoredSession,
+        _: &CancellationToken,
+    ) -> Result<Arc<dyn HistoryLog>> {
+        unreachable!()
+    }
+    async fn files(
+        &self,
+        _: &StoredSession,
+        _: &CancellationToken,
+    ) -> Result<Arc<dyn SessionFiles>> {
+        unreachable!()
+    }
+    async fn archive(&self, _: &str, _: &CancellationToken) -> Result<()> {
+        unreachable!()
+    }
+    async fn restore(&self, _: &str, _: &CancellationToken) -> Result<()> {
+        unreachable!()
+    }
+    async fn compress_archived(
+        &self,
+        _: crate::boundary::storage::ArchiveBudget,
+        _: &CancellationToken,
+    ) -> Result<usize> {
+        unreachable!()
+    }
+}
+
+fn offset_fixture() -> Value {
+    serde_json::from_str(include_str!("fixtures/base-offset-times.json")).unwrap()
+}
+
+struct FixtureLog {
+    version: crate::boundary::storage::HistoryVersion,
+    record: Option<Document>,
+}
+
+#[async_trait]
+impl HistoryReader for FixtureLog {
+    fn version(&self) -> &crate::boundary::storage::HistoryVersion {
+        &self.version
+    }
+    fn resume(&mut self, _: crate::boundary::storage::HistoryCheckpoint) {
+        unreachable!()
+    }
+    fn at_offset(&self, _: u64) -> bool {
+        unreachable!()
+    }
+    async fn read(
+        &mut self,
+        _: usize,
+        _: usize,
+        cancel: &CancellationToken,
+    ) -> Result<crate::boundary::storage::HistoryBatch> {
+        cancelled(cancel)?;
+        use crate::boundary::storage::{HistoryBatch, HistoryLine};
+        Ok(HistoryBatch {
+            lines: vec![HistoryLine {
+                end: 32,
+                prefix: Vec::new(),
+                record: self.record.take(),
+                blank: false,
+            }],
+            eof: true,
+            partial: false,
+            damaged_tail: false,
+        })
+    }
+}
+
+struct History;
+
+#[async_trait]
+impl HistorySource for History {
+    async fn directory_version(
+        &self,
+        _: StorageArea,
+        _: &CancellationToken,
+    ) -> Result<Option<String>> {
+        unreachable!()
+    }
+    async fn sessions(&self, _: StorageArea, _: CancellationToken) -> Result<ResultStream<String>> {
+        unreachable!()
+    }
+    async fn open_reader(
+        &self,
+        id: &str,
+        _: &CancellationToken,
+    ) -> Result<Option<Box<dyn HistoryReader>>> {
+        Ok(offset_fixture()[id]["record"].as_object().map(|record| {
+            Box::new(FixtureLog {
+                version: crate::boundary::storage::HistoryVersion {
+                    key: "fixture".into(),
+                    lineage: None,
+                    upper: None,
+                    compressed: false,
+                },
+                record: Some(record.clone()),
+            }) as Box<dyn HistoryReader>
+        }))
+    }
+}
+
+#[tokio::test]
+async fn catalog_backfill_keeps_base_rows_and_creation_sources() {
+    let db = FileDb::fixture();
+    let ops = new_ops(db.clone());
+    let stores: Vec<Arc<dyn SessionStore>> = vec![Arc::new(Store {
+        directory: tempfile::tempdir().unwrap(),
+        refuse: false.into(),
+    })];
+    let cancel = CancellationToken::new();
+    assert_eq!(
+        ops.catalog
+            .backfill(&stores, &History, &cancel)
+            .await
+            .unwrap(),
+        7
+    );
+    assert_eq!(
+        ops.catalog
+            .backfill(&stores, &History, &cancel)
+            .await
+            .unwrap(),
+        0
+    );
+    let conn = db.open();
+    for (sid, source, at) in [
+        ("root", "create", "2026-02-01T04:05:06.654321"),
+        ("archived", "meta", "2025-12-31T00:00:00"),
+        ("legacy", "meta", "2026-02-03T00:00:00"),
+        ("20260104-020304-prefix", "id", "2026-01-04T02:03:04"),
+        ("copied", "create", "2026-02-02T11:22:33.123456"),
+    ] {
+        let actual: (String, String) = conn
+            .query_row(
+                "SELECT created_source, created_ts FROM session_catalog WHERE session_id = ?",
+                [sid],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(actual, (source.into(), at.into()));
+    }
+    for (sid, case) in offset_fixture().as_object().unwrap() {
+        let actual: (String, i64, String) = conn.query_row("SELECT created_source, created_at_ms, created_ts FROM session_catalog WHERE session_id=?",
+            [sid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
+        assert_eq!(
+            json!({"source":actual.0,"stamp":[actual.1,actual.2]}),
+            json!({"source":case["source"],"stamp":case["stamp"]})
+        );
+    }
+    let workspace: String = conn
+        .query_row(
+            "SELECT workspace FROM session_catalog WHERE session_id='copied'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(workspace, "/original");
+    cancel.cancel();
+    assert_eq!(
+        ops.catalog
+            .backfill(&stores, &History, &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn per_session_usage_loads_base_metadata_and_retains_failed_flush() {
+    let before = fixture()["session_usage"].clone();
+    let loaded = serde_json::from_value::<SessionUsage>(before.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&loaded).unwrap(), before);
+    assert_eq!(
+        serde_json::from_value::<SessionUsage>(json!({"llm_calls": 1}))
+            .unwrap()
+            .human_messages,
+        0
+    );
+    let store = Store {
+        directory: tempfile::tempdir().unwrap(),
+        refuse: true.into(),
+    };
+    let session = StoredSession {
+        id: "usage-owner".into(),
+        area: StorageArea::Live,
+        generation: 1,
+    };
+    let mut metadata = json!({"usage": before, "last_turn_subtype":"success"})
+        .as_object()
+        .unwrap()
+        .clone();
+    let mut tracker = UsageTracker::new(loaded.clone());
+    tracker.accepted(Some(MessageSender::User));
+    tracker.accepted(Some(MessageSender::Agent));
+    tracker.llm(
+        &Usage {
+            prompt_tokens: 12,
+            completion_tokens: 4,
+            cached_tokens: 2,
+            ..Default::default()
+        },
+        51,
+    );
+    tracker.tool(None);
+    tracker.tool(Some(3));
+    tracker.turn();
+    let cancel = CancellationToken::new();
+    assert!(!tracker.due());
+    assert!(
+        tracker
+            .flush(&store, &session, &mut metadata, &cancel)
+            .await
+            .is_err()
+    );
+    assert_eq!(metadata["usage"], before);
+    assert!(
+        tracker
+            .flush(&store, &session, &mut metadata, &cancel)
+            .await
+            .unwrap()
+    );
+    let reopened: Value = serde_json::from_slice(
+        &std::fs::read(store.directory.path().join("metadata.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reopened["usage"], metadata["usage"]);
+    assert_eq!(reopened["last_turn_subtype"], "success");
+    assert_eq!(tracker.snapshot().human_messages, loaded.human_messages + 1);
+    assert_eq!(tracker.snapshot().user_messages, loaded.user_messages + 2);
+    assert_eq!(tracker.snapshot().llm_calls, loaded.llm_calls + 1);
+    assert_eq!(tracker.snapshot().tool_calls, loaded.tool_calls + 1);
+    assert_eq!(tracker.snapshot().turns, loaded.turns + 1);
+    assert!(
+        !tracker
+            .flush(&store, &session, &mut metadata, &cancel)
+            .await
+            .unwrap()
+    );
+    tracker.turn();
+    tracker.seal();
+    assert!(
+        !tracker
+            .flush(&store, &session, &mut metadata, &cancel)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn metrics_records_domain_signals_and_keeps_failed_job_timestamp() {
+    use ErrorSignal::*;
+    let ops = new_ops(FileDb::empty());
+    let m = &ops.metrics;
+    m.interrupted();
+    m.user_message_accepted();
+    m.ask_settled("expired");
+    m.llm_finished("tool_calls");
+    m.llm_finished("private-reason");
+    m.cache_observed("hit", Some(53));
+    m.cache_observed("cold", None);
+    m.llm_retry("generation");
+    m.llm_failed("total_timeout");
+    m.compaction_started(false);
+    m.compaction_started(true);
+    m.compaction_generation(
+        false,
+        "success",
+        Duration::from_millis(874),
+        Some(&Usage {
+            prompt_tokens: 31,
+            completion_tokens: 7,
+            cached_tokens: (1 << 53) + 1,
+            ..Default::default()
+        }),
+    );
+    m.compaction_generation(true, "error", Duration::from_millis(20), None);
+    m.compaction_output(false, "summary");
+    m.compaction_finished(false, "completed");
+    m.aside_started("default");
+    m.aside_finished("default", "success");
+    m.ws_recycled("backlog");
+    m.auth_rejected("missing");
+    m.stall_dumped();
+    m.event_fanout(Duration::from_millis(3), 1);
+    m.session_evicted("archived");
+    m.session_archived(true);
+    m.session_hydrated();
+    for signal in [
+        OversizedWsFrame,
+        DatabaseBusy,
+        DatabaseReclaimFailed,
+        WakeWriteLost,
+        WakeDispatchFailed,
+        Tool("invalid_args"),
+        Store("sealed_drop"),
+        Worker("died"),
+    ] {
+        m.error(signal);
+    }
+    m.heartbeat(Duration::from_millis(14));
+    m.heartbeat(Duration::from_millis(4));
+    m.job_finished("job-test", Duration::from_millis(103), true);
+    m.job_finished("job-test", Duration::from_millis(51), false);
+    let scrape = m.render(live().as_ref());
+    for expected in [
+        "wing_interrupts_total 1",
+        "wing_user_messages_total 1",
+        "wing_asks_settled_total{state=\"expired\"} 1",
+        "wing_llm_stop_reasons_total{reason=\"other\"} 1",
+        "wing_cache_verdicts_total{verdict=\"hit\"} 1",
+        "wing_llm_cache_expected_tokens_total 53",
+        "wing_llm_errors_total{class=\"total_timeout\"} 1",
+        "wing_llm_retries_total{stage=\"generation\"} 1",
+        "wing_compaction_started_total{mode=\"manual\"} 1",
+        "wing_compaction_started_total{mode=\"auto\"} 1",
+        "wing_compaction_generation_total{mode=\"auto\",outcome=\"error\"} 1",
+        "wing_compaction_tokens_total{mode=\"manual\",kind=\"prompt\"} 31",
+        "wing_compaction_output_total{mode=\"manual\",format=\"summary\"} 1",
+        "wing_compactions_total{mode=\"manual\",outcome=\"completed\"} 1",
+        "wing_aside_started_total{purpose=\"default\"} 1",
+        "wing_aside_finished_total{purpose=\"default\",outcome=\"success\"} 1",
+        "wing_ws_clients_recycled_total{reason=\"backlog\"} 1",
+        "wing_auth_rejections_total{reason=\"missing\"} 1",
+        "wing_event_loop_stall_dumps_total 1",
+        "wing_event_bus_fanout_seconds_count 1",
+        "wing_event_bus_subscriber_errors_total 1",
+        "wing_sessions_evicted_total{reason=\"archived\"} 1",
+        "wing_sessions_archived_total{trigger=\"auto\"} 1",
+        "wing_session_hydrations_total 1",
+        "wing_errors_total{component=\"wake\",kind=\"dispatch_failed\"} 1",
+        "wing_event_loop_lag_seconds 0.004",
+        "wing_event_loop_lag_max_seconds 0.014",
+        "wing_background_job_failures_total{job=\"job-test\"} 1",
+        "wing_background_job_last_success_timestamp_seconds{job=\"job-test\"} ",
+    ] {
+        assert!(scrape.contains(expected), "missing {expected}");
+    }
+    let next = m.render(live().as_ref());
+    assert!(next.contains("wing_event_loop_lag_max_seconds 0\n"));
+    assert!(next.contains("wing_metrics_scrape_duration_seconds "));
+    assert!(!scrape.contains("private-reason"));
+    assert!(!scrape.contains("wing_compaction_tokens_total{mode=\"manual\",kind=\"cached\"}"));
+}
+
+#[tokio::test]
+async fn audit_cancels_waiters_without_dropping_accepted_writes() {
+    let gate = Arc::new(Gate {
+        started: Semaphore::new(0),
+        proceed: Semaphore::new(0),
+    });
+    let db = FileDb::new(Some(gate.clone()));
+    db.open().execute_batch(BASE_DB).unwrap();
+    let ops = new_ops(db.clone());
+    let never_started = CancellationToken::new();
+    never_started.cancel();
+    assert_eq!(
+        ops.audit.wait_ready(&never_started).await.unwrap_err().kind,
+        ErrorKind::Cancelled
+    );
+    assert_eq!(
+        ops.audit
+            .flush(&CancellationToken::new())
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unavailable
+    );
+    let (cancel, worker) = start(&ops.audit).await;
+    assert_eq!(
+        ops.audit.run(cancel.clone()).await.unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+    let bad = AuditFact::Compaction {
+        at: at(),
+        session_id: String::new(),
+        model: None,
+        original_tokens: 1,
+        compressed_tokens: 1,
+    };
+    assert!(
+        matches!(ops.audit.submit(bad, &cancel), Err(err) if err.kind == ErrorKind::InvalidInput)
+    );
+    let first = ops.audit.submit(message("root", None), &cancel).unwrap();
+    let second = ops.audit.submit(message("child", None), &cancel).unwrap();
+    drop(first);
+    let caller = cancel.child_token();
+    let mut flush = Box::pin(ops.audit.flush(&caller));
+    assert!(futures_util::poll!(&mut flush).is_pending());
+    gate.started.acquire().await.unwrap().forget();
+    caller.cancel();
+    assert_eq!(flush.await.unwrap_err().kind, ErrorKind::Cancelled);
+    gate.proceed.add_permits(1);
+    second.committed().await.unwrap();
+    ops.audit.shutdown().await.unwrap();
+    worker.await.unwrap().unwrap();
+    assert_eq!(db.count("audit_user_message"), 6);
+}
+
+#[tokio::test]
+async fn usage_rejects_parallel_overflow_and_reports_unconfirmed_writes() {
+    let gate = Arc::new(Gate {
+        started: Semaphore::new(0),
+        proceed: Semaphore::new(0),
+    });
+    let db = FileDb::new(Some(gate.clone()));
+    db.open().execute_batch(BASE_DB).unwrap();
+    let ops = new_ops(db.clone());
+    let (cancel, worker) = start(&ops.audit).await;
+    let router = routes(ops.clone(), live());
+    let uncommitted = ops.audit.submit(message("root", None), &cancel).unwrap();
+    let mut requests: Vec<_> = (0..4)
+        .map(|_| Box::pin(get(&router, "/api/usage?since=all")))
+        .collect();
+    for request in &mut requests {
+        assert!(futures_util::poll!(request).is_pending());
+    }
+    let overflow = get(&router, "/api/usage?since=all").await;
+    assert_eq!(overflow.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        String::from_utf8(body(overflow).await.into())
+            .unwrap()
+            .contains("at capacity")
+    );
+    drop(requests);
+    gate.started.acquire().await.unwrap().forget();
+    db.fail_after_job.store(true, Ordering::SeqCst);
+    gate.proceed.add_permits(1);
+    assert_eq!(
+        uncommitted.committed().await.unwrap_err().kind,
+        ErrorKind::WriteUncertain
+    );
+    let failure = get(&router, "/api/usage?since=all").await;
+    assert_eq!(failure.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        String::from_utf8(body(failure).await.into())
+            .unwrap()
+            .contains("audit flush")
+    );
+    assert!(ops.audit.shutdown().await.is_err());
+    worker.await.unwrap().unwrap();
+}
+
+struct MaintenanceSessions {
+    evicted: Semaphore,
+    archived: Semaphore,
+    flushed: AtomicBool,
+}
+
+#[async_trait]
+impl crate::boundary::services::SessionMaintenance for MaintenanceSessions {
+    async fn evict_idle(&self, _: &CancellationToken) -> Result<Vec<String>> {
+        self.evicted.add_permits(1);
+        Ok(vec!["evicted".into()])
+    }
+    async fn archive_stale(&self, _: &CancellationToken) -> Result<Vec<String>> {
+        self.archived.add_permits(1);
+        Err(GatewayError::new(
+            ErrorKind::Internal,
+            "injected archive failure",
+        ))
+    }
+    async fn compress_archived(&self, _: &CancellationToken) -> Result<usize> {
+        Ok(0)
+    }
+    async fn flush_usage(&self, cancel: &CancellationToken) -> Result<()> {
+        cancelled(cancel)?;
+        self.flushed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+struct UnusedPorts;
+
+#[async_trait]
+impl crate::boundary::services::MemoryAccess for UnusedPorts {
+    async fn write(&self, _: &str, _: Document, _: &CancellationToken) -> Result<Value> {
+        unreachable!()
+    }
+    async fn query(&self, _: Document, _: &CancellationToken) -> Result<Document> {
+        unreachable!()
+    }
+}
+
+#[async_trait]
+impl crate::boundary::provider::ModelProvider for UnusedPorts {
+    async fn generate(
+        &self,
+        _: crate::boundary::provider::ModelRequest,
+        _: CancellationToken,
+    ) -> Result<crate::boundary::provider::ModelCall> {
+        unreachable!()
+    }
+}
+
+#[async_trait]
+impl crate::boundary::services::WakeSessions for UnusedPorts {
+    async fn state(
+        &self,
+        _: &str,
+        _: &CancellationToken,
+    ) -> Result<crate::boundary::services::WakeSessionState> {
+        unreachable!()
+    }
+    async fn deliver(
+        &self,
+        _: crate::boundary::services::WakeDelivery,
+        _: &CancellationToken,
+    ) -> Result<()> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn maintenance_runs_storage_and_session_callbacks_only_under_supervision() {
+    let db = FileDb::fixture();
+    let sessions = Arc::new(MaintenanceSessions {
+        evicted: Semaphore::new(0),
+        archived: Semaphore::new(0),
+        flushed: false.into(),
+    });
+    let config: Arc<dyn ConfigSource> = Arc::new(Config(Arc::new(ConfigValues(
+        json!({
+            "sessions":{"eviction":{"sweep_interval_seconds":0.001},"archive":{
+                "sweep_interval_seconds":0.5,"startup_delay_seconds":0}}
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    ))));
+    let ops = Ops::new(config.clone(), db.clone(), db.read_lane(None)).unwrap();
+    let ports = Arc::new(UnusedPorts);
+    let dependencies = crate::boundary::services::ServiceDependencies {
+        config,
+        database: db.clone(),
+        history: Arc::new(History),
+        provider: ports.clone(),
+        wake_sessions: ports.clone(),
+        maintenance: sessions.clone(),
+        memory: ports,
+    };
+    let stores: Vec<Arc<dyn SessionStore>> = vec![Arc::new(Store {
+        directory: tempfile::tempdir().unwrap(),
+        refuse: false.into(),
+    })];
+    let maintenance = Maintenance::new(ops.clone(), &dependencies, stores).unwrap();
+    assert_eq!(sessions.evicted.available_permits(), 0);
+    assert_eq!(sessions.archived.available_permits(), 0);
+    assert_eq!(db.count("session_catalog"), 3);
+    let stop = CancellationToken::new();
+    let task = tokio::spawn({
+        let stop = stop.clone();
+        let maintenance = maintenance.clone();
+        async move { maintenance.run(stop).await }
+    });
+    sessions.evicted.acquire().await.unwrap().forget();
+    sessions.archived.acquire().await.unwrap().forget();
+    assert_eq!(
+        maintenance
+            .run(CancellationToken::new())
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    assert!(!sessions.flushed.load(Ordering::SeqCst));
+    maintenance
+        .flush_session_usage(&CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(sessions.flushed.load(Ordering::SeqCst));
+    let text = ops.metrics.render(live().as_ref());
+    assert!(text.contains("wing_background_job_failures_total{job=\"session-archive\"} 1"));
+    assert!(
+        text.contains(
+            "wing_background_job_last_success_timestamp_seconds{job=\"session-eviction\"}"
+        )
+    );
+}
+
+#[tokio::test]
+async fn cancelling_periodic_work_waits_for_callback_cleanup() {
+    let ops = new_ops(FileDb::empty());
+    let stop = CancellationToken::new();
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    maintenance::periodic(
+        &ops.metrics,
+        &stop,
+        "test",
+        Duration::ZERO,
+        Duration::from_secs(1),
+        || async {
+            calls.fetch_add(1, Ordering::Relaxed);
+            stop.cancel();
+            tokio::task::yield_now().await;
+            calls.fetch_add(1, Ordering::Relaxed);
+            cancelled(&stop)
+        },
+    )
+    .await;
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn prefix_ignores_later_failures_but_remembers_earlier_ones() {
+    let gate = Arc::new(Gate {
+        started: Semaphore::new(0),
+        proceed: Semaphore::new(0),
+    });
+    let db = FileDb::new(Some(gate.clone()));
+    db.open().execute_batch(BASE_DB).unwrap();
+    db.open()
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON audit_user_message
+        WHEN NEW.session_id='bad' BEGIN SELECT RAISE(ROLLBACK, 'bad audit row'); END;",
+        )
+        .unwrap();
+    let ops = new_ops(db.clone());
+    let (cancel, worker) = start(&ops.audit).await;
+    let first = ops.audit.submit(message("root", None), &cancel).unwrap();
+    let mut first_only = Box::pin(ops.audit.flush(&cancel));
+    assert!(futures_util::poll!(&mut first_only).is_pending());
+    gate.started.acquire().await.unwrap().forget();
+    gate.proceed.add_permits(1);
+    first.committed().await.unwrap();
+    let late = ops.audit.submit(message("bad", None), &cancel).unwrap();
+    gate.started.acquire().await.unwrap().forget();
+    gate.proceed.add_permits(1);
+    late.committed().await.unwrap_err();
+    first_only.await.unwrap();
+    let healthy = ops.audit.submit(message("child", None), &cancel).unwrap();
+    gate.started.acquire().await.unwrap().forget();
+    gate.proceed.add_permits(1);
+    healthy.committed().await.unwrap();
+    let router = routes(ops.clone(), live());
+    let response = get(&router, "/api/usage?since=all").await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(db.count("audit_user_message"), 6);
+    assert!(ops.audit.shutdown().await.is_err());
+    worker.await.unwrap().unwrap();
+}
+
+#[test]
+fn sqlite_commit_constraint_definitively_rolls_back() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON;
+        CREATE TABLE parent (id INTEGER PRIMARY KEY);
+        CREATE TABLE child (parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);").unwrap();
+    let tx = conn.transaction().unwrap();
+    tx.execute("INSERT INTO child VALUES (3)", []).unwrap();
+    let error = commit_write(tx).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unavailable);
+    assert!(conn.is_autocommit());
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM child", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn slow_usage_lane_does_not_delay_audit_and_cancelled_read_releases_slot() {
+    let gate = Arc::new(Gate {
+        started: Semaphore::new(0),
+        proceed: Semaphore::new(0),
+    });
+    let db = FileDb::fixture();
+    assert!(
+        matches!(Ops::new(config(true), db.clone(), db.clone()), Err(err) if err.kind == ErrorKind::InvalidInput)
+    );
+    let ops = Ops::new(config(true), db.clone(), db.read_lane(Some(gate.clone()))).unwrap();
+    let (cancel, worker) = start(&ops.audit).await;
+    let router = routes(ops.clone(), live());
+    let reads = tokio::spawn(async move { get(&router, "/api/usage?since=all").await });
+    gate.started.acquire().await.unwrap().forget();
+    let receipt = ops.audit.submit(message("root", None), &cancel).unwrap();
+    ops.audit.flush(&cancel).await.unwrap();
+    receipt.committed().await.unwrap();
+    assert!(!reads.is_finished());
+    reads.abort();
+    assert!(reads.await.unwrap_err().is_cancelled());
+    assert_eq!(db.count("audit_user_message"), 5);
+    let request = usage::Request::parse(Some("since=all".into()))
+        .ok()
+        .unwrap();
+    let snapshot = config(true).snapshot().unwrap();
+    let error = usage::read_until(
+        &mut db.open(),
+        cancel.clone(),
+        std::time::Instant::now(),
+        |conn| usage::report(conn, request, snapshot.effective()),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.kind, ErrorKind::TimedOut);
+    ops.audit.shutdown().await.unwrap();
+    worker.await.unwrap().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn metrics_preserves_healthy_samples_when_one_collector_fails() {
+    struct Faulty(PathBuf);
+    impl MetricsSource for Faulty {
+        fn snapshot(&self) -> RuntimeMetrics {
+            RuntimeMetrics {
+                core_path: Some(self.0.clone()),
+                ws_clients: Some(7),
+                ws_backlog: Some((10, 7)),
+                collector_failures: vec![CollectorFailure::WsBacklog],
+                ..Default::default()
+            }
+        }
+        fn in_setup_mode(&self) -> bool {
+            false
+        }
+        fn database_ready(&self) -> Option<bool> {
+            Some(true)
+        }
+    }
+    let db = FileDb::fixture();
+    std::os::unix::fs::symlink("wing.db-wal", db.directory.path().join("wing.db-wal")).unwrap();
+    let router = routes(
+        new_ops(db.clone()),
+        Arc::new(Faulty(db.directory.path().into())),
+    );
+    let response = get(&router, "/metrics").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let scrape = String::from_utf8(body(response).await.into()).unwrap();
+    assert!(scrape.contains("wing_gateway_ws_clients 7\n"));
+    for failed in [
+        "wing_db_size_bytes",
+        "wing_ws_send_backlog_bytes",
+        "wing_ws_send_backlog_max_bytes",
+    ] {
+        assert!(scrape.contains(&format!(
+            "wing_metrics_collector_errors_total{{collector=\"{failed}\"}} 1"
+        )));
+        assert!(
+            !scrape
+                .lines()
+                .any(|line| line.starts_with(&format!("{failed} ")))
+        );
+    }
+}
+
+#[tokio::test]
+async fn warn_filter_retains_log_correlation() {
+    use tracing::Instrument;
+    let output = LogBuffer::default();
+    let writer = output.clone();
+    let subscriber = tracing_subscriber::registry().with(CorrelationLayer).with(
+        tracing_subscriber::fmt::layer()
+            .event_format(CorrelationFormat)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
+                keep_correlation(meta, tracing::Level::WARN)
+            })),
+    );
+    async {
+        async {
+            tracing::info!("below threshold");
+            tracing::warn!("warning for owner");
+        }
+        .instrument(session_span("s\r", Some("r")))
+        .await;
+    }
+    .with_subscriber(subscriber)
+    .await;
+    let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+    assert!(!text.contains("below threshold"));
+    assert!(
+        text.contains(" - WARN - [s\\r r] - wing/services/ops/tests.rs:"),
+        "{text}"
+    );
+}
+
+#[test]
+fn usage_deadline_interrupts_running_sql_and_clears_handler() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    let cancel = CancellationToken::new();
+    let deadline = std::time::Instant::now() + Duration::from_millis(100);
+    let mut code = None;
+    let failure = usage::read_until(&mut conn, cancel, deadline, |conn| {
+        conn.query_row("WITH RECURSIVE huge(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM huge WHERE n < 1000000000)
+            SELECT COUNT(*) FROM huge", [], |row| row.get::<_, i64>(0)).map_err(|error| {
+                code = error.sqlite_error_code();
+                sql(error)
+            })
+    }).unwrap_err();
+    assert_eq!(failure.kind, ErrorKind::TimedOut);
+    assert_eq!(code, Some(rusqlite::ErrorCode::OperationInterrupted));
+    let continued = conn
+        .query_row(
+            "WITH RECURSIVE short(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM short WHERE n < 2000)
+        SELECT COUNT(*) FROM short",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(continued, 2000);
+}
+
+#[tokio::test]
+async fn real_wal_write_lock_times_out_without_commit_or_deadlock() {
+    let db = FileDb::fixture();
+    let writer = db.open();
+    writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let ops = new_ops(db.clone());
+    let (cancel, worker) = start(&ops.audit).await;
+    let began = std::time::Instant::now();
+    let receipt = ops.audit.submit(message("root", None), &cancel).unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(2), receipt.committed())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unavailable);
+    assert!(began.elapsed() >= Duration::from_millis(200));
+    assert!(!writer.is_autocommit());
+    assert_eq!(db.count("audit_user_message"), 4);
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert!(ops.audit.shutdown().await.is_err());
+    worker.await.unwrap().unwrap();
+}
