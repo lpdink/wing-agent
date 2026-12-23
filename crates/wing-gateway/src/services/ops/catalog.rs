@@ -1,6 +1,6 @@
 use std::{collections::HashSet, sync::Arc};
 
-use chrono::{DateTime, NaiveDateTime};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, SecondsFormat, Timelike};
 use futures_util::StreamExt;
 use rusqlite::{TransactionBehavior, params, params_from_iter};
 use serde_json::Value;
@@ -28,6 +28,44 @@ pub struct CatalogEntry {
     pub model_id: Option<String>,
 }
 
+struct CatalogRow {
+    entry: CatalogEntry,
+    source: &'static str,
+    time: CatalogTime,
+}
+
+#[derive(Clone, Copy)]
+enum CatalogTime {
+    Local(NaiveDateTime),
+    Offset(DateTime<FixedOffset>),
+}
+
+impl CatalogTime {
+    fn local(self) -> NaiveDateTime {
+        match self {
+            Self::Local(time) => time,
+            Self::Offset(time) => time.naive_local(),
+        }
+    }
+
+    fn stamp(self) -> (i64, String) {
+        match self {
+            Self::Local(time) => stamp(time),
+            Self::Offset(time) => {
+                let precision = if time.nanosecond() / 1000 == 0 {
+                    SecondsFormat::Secs
+                } else {
+                    SecondsFormat::Micros
+                };
+                (
+                    time.timestamp_micros() / 1000,
+                    time.to_rfc3339_opts(precision, false),
+                )
+            }
+        }
+    }
+}
+
 pub struct Catalog {
     database: Arc<dyn Database>,
 }
@@ -39,7 +77,12 @@ impl Catalog {
 
     /// Called after creation or fork commits metadata. Duplicate registration preserves the original.
     pub async fn record(&self, entry: CatalogEntry, cancel: &CancellationToken) -> Result<bool> {
-        Ok(self.write(vec![(entry, "create")], cancel).await? != 0)
+        let row = CatalogRow {
+            time: CatalogTime::Local(entry.created_at),
+            entry,
+            source: "create",
+        };
+        Ok(self.write(vec![row], cancel).await? != 0)
     }
 
     pub async fn backfill(
@@ -125,11 +168,7 @@ impl Catalog {
         .await
     }
 
-    async fn write(
-        &self,
-        entries: Vec<(CatalogEntry, &'static str)>,
-        cancel: &CancellationToken,
-    ) -> Result<usize> {
+    async fn write(&self, entries: Vec<CatalogRow>, cancel: &CancellationToken) -> Result<usize> {
         cancelled(cancel)?;
         if entries.is_empty() {
             return Ok(0);
@@ -141,8 +180,13 @@ impl Catalog {
             let added = {
                 let mut stmt = tx.prepare_cached(INSERT).map_err(sql)?;
                 let mut added = 0;
-                for (entry, source) in entries {
-                    let (epoch, time) = stamp(entry.created_at);
+                for CatalogRow {
+                    entry,
+                    source,
+                    time,
+                } in entries
+                {
+                    let (epoch, time) = time.stamp();
                     added += stmt
                         .execute(params![
                             entry.session_id,
@@ -159,7 +203,7 @@ impl Catalog {
                 }
                 added
             };
-            tx.commit().map_err(sql)?;
+            super::commit_write(tx)?;
             Ok(added)
         })
         .await
@@ -170,20 +214,22 @@ fn value(object: &Document, key: &str) -> Option<String> {
     object.get(key)?.as_str().map(str::to_owned)
 }
 
-fn parse_time(value: &Value) -> Option<NaiveDateTime> {
+fn parse_time(value: &Value) -> Option<CatalogTime> {
     let text = value.as_str()?;
-    text.parse::<NaiveDateTime>().ok().or_else(|| {
-        DateTime::parse_from_rfc3339(text)
-            .ok()
-            .map(|time| time.naive_local())
-    })
+    if let Ok(time) = DateTime::parse_from_rfc3339(text) {
+        return Some(CatalogTime::Offset(time));
+    }
+    text.parse::<NaiveDateTime>()
+        .ok()
+        .or_else(|| text.parse::<NaiveDate>().ok()?.and_hms_opt(0, 0, 0))
+        .map(CatalogTime::Local)
 }
 
 async fn candidate(
     summary: StoredSummary,
     history: &dyn HistorySource,
     cancel: &CancellationToken,
-) -> Result<Option<(CatalogEntry, &'static str)>> {
+) -> Result<Option<CatalogRow>> {
     let metadata = summary.metadata;
     let initial = metadata.get("creation").and_then(Value::as_object);
     let created = initial
@@ -193,7 +239,7 @@ async fn candidate(
     let from_id = || {
         NaiveDateTime::parse_from_str(id.get(..15)?, "%Y%m%d-%H%M%S")
             .ok()
-            .map(|at| (at, "id"))
+            .map(|at| (CatalogTime::Local(at), "id"))
     };
     let mut created = created.or_else(from_id);
     if created.is_none() && summary.session.area == StorageArea::Live {
@@ -209,14 +255,14 @@ async fn candidate(
             }
         }
     }
-    let Some((created_at, source)) =
+    let Some((time, source)) =
         created.or_else(|| parse_time(metadata.get("last_interaction")?).map(|at| (at, "meta")))
     else {
         return Ok(None);
     };
     let initial = initial.unwrap_or(&metadata);
     let entry = CatalogEntry {
-        created_at,
+        created_at: time.local(),
         parent_session_id: value(&metadata, "parent_session_id"),
         forked_from: value(&metadata, "forked_from"),
         workspace: value(initial, "workspace"),
@@ -224,22 +270,37 @@ async fn candidate(
         model_id: value(initial, "model_id"),
         session_id: summary.session.id,
     };
-    Ok(Some((entry, source)))
+    Ok(Some(CatalogRow {
+        entry,
+        source,
+        time,
+    }))
 }
 
 async fn log_time(
     history: &dyn HistorySource,
     id: &str,
     cancel: &CancellationToken,
-) -> Result<Option<NaiveDateTime>> {
+) -> Result<Option<CatalogTime>> {
     let Some(mut reader) = history.open_reader(id, cancel).await? else {
         return Ok(None);
     };
-    let first = reader.read(32 * 1024 * 1024, 1, cancel).await?;
-    let record = first.lines.into_iter().next().and_then(|line| line.record);
-    Ok(record.and_then(|record| {
-        ["ts", "created_at"]
-            .into_iter()
-            .find_map(|key| parse_time(record.get(key)?))
-    }))
+    let mut remaining = 32 * 1024 * 1024;
+    while remaining > 0 {
+        cancelled(cancel)?;
+        let batch = reader.read(remaining, 1, cancel).await?;
+        let Some(line) = batch.lines.into_iter().next() else {
+            break;
+        };
+        if let Some(record) = line.record {
+            return Ok(["ts", "created_at"]
+                .into_iter()
+                .find_map(|key| parse_time(record.get(key)?)));
+        }
+        remaining = (32 * 1024 * 1024u64).saturating_sub(line.end) as usize;
+        if batch.eof || line.end == 0 {
+            break;
+        }
+    }
+    Ok(None)
 }

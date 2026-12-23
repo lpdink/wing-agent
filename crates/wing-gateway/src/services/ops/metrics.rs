@@ -1,7 +1,7 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -10,7 +10,7 @@ use crate::boundary::{Document, config::ConfigSource, provider::Usage};
 
 use super::usage::{model_spec, provider_spec};
 
-const SERIES_LIMIT: usize = 256;
+const SERIES_LIMIT: usize = 512;
 const LABEL_LIMIT: usize = 256;
 
 #[derive(Clone, Copy)]
@@ -39,7 +39,7 @@ struct Spec {
 
 macro_rules! families {
     ($($id:ident: $name:literal, $help:literal, [$($label:literal),*], $kind:expr;)+) => {
-        #[derive(Clone, Copy)]
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
         enum Family { $($id,)+ }
         const SPECS: &[Spec] = &[$(Spec { name: $name, help: $help, labels: &[$($label),*], kind: $kind },)+];
     };
@@ -48,6 +48,8 @@ macro_rules! families {
 use Kind::{Counter, Gauge, Histogram};
 
 families! {
+    SeriesDropped: "wing_metrics_series_dropped_total", "Series dropped because the metric family reached its limit", ["family"], Counter;
+    CollectorErrors: "wing_metrics_collector_errors_total", "Errors while collecting metric samples", ["collector"], Counter;
     Build: "wing_build_info", "Gateway build information", ["version", "commit"], Gauge;
     Uptime: "wing_gateway_uptime_seconds", "Gateway uptime in seconds", [], Gauge;
     Setup: "wing_gateway_setup_mode", "Whether the gateway is in setup mode", [], Gauge;
@@ -81,6 +83,11 @@ families! {
     Http: "wing_http_requests_total", "HTTP requests by method, route and status", ["method", "route", "status"], Counter;
     HttpDuration: "wing_http_request_duration_seconds", "HTTP request duration in seconds by route", ["route"], Histogram(&[0.005, 0.025, 0.1, 0.5, 2., 10., 60.]);
     Events: "wing_event_bus_events_total", "Events emitted through the event bus", ["type"], Counter;
+    Fanout: "wing_event_bus_fanout_seconds", "Time spent invoking event bus subscribers for one event", [], Histogram(&[0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.]);
+    SubscriberErrors: "wing_event_bus_subscriber_errors_total", "Exceptions raised by event bus subscribers", [], Counter;
+    Evicted: "wing_sessions_evicted_total", "Sessions evicted from memory", ["reason"], Counter;
+    Archived: "wing_sessions_archived_total", "Sessions moved into the archive", ["trigger"], Counter;
+    Hydrated: "wing_session_hydrations_total", "Sessions loaded into memory by resume", [], Counter;
     Turns: "wing_turns_total", "Completed turns by result", ["subtype"], Counter;
     TurnDuration: "wing_turn_duration_seconds", "Turn duration from input commit to completion", [], Histogram(&[1., 5., 15., 60., 300., 900., 3600.]);
     Rounds: "wing_llm_rounds_per_turn", "Number of ReAct rounds per completed turn", [], Histogram(&[1., 2., 3., 5., 8., 13., 21.]);
@@ -128,6 +135,35 @@ enum Sample {
 
 type Series = BTreeMap<Vec<String>, Sample>;
 
+#[derive(Clone, Copy)]
+pub enum CollectorFailure {
+    WsClients,
+    WsBacklog,
+    RemoteToolHosts,
+    Terminals,
+    DatabaseReady,
+    LiveSessions,
+    OpenAsks,
+    ProviderInflight,
+    EventSubscribers,
+}
+
+impl CollectorFailure {
+    fn families(self) -> &'static [Family] {
+        match self {
+            Self::WsClients => &[Family::WsClients],
+            Self::WsBacklog => &[Family::WsBacklog, Family::WsBacklogMax],
+            Self::RemoteToolHosts => &[Family::Hosts],
+            Self::Terminals => &[Family::Terminals],
+            Self::DatabaseReady => &[Family::DbReady],
+            Self::LiveSessions => &[Family::Sessions],
+            Self::OpenAsks => &[Family::Asks],
+            Self::ProviderInflight => &[Family::Inflight],
+            Self::EventSubscribers => &[Family::Subscribers],
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct RuntimeMetrics {
     pub setup_mode: bool,
@@ -141,6 +177,7 @@ pub struct RuntimeMetrics {
     pub open_asks: Option<u64>,
     pub provider_inflight: Vec<(String, u64)>,
     pub event_subscribers: Option<u64>,
+    pub collector_failures: Vec<CollectorFailure>,
 }
 
 /// Snapshot comes from the owners' live state. Called under a bounded, blocking scrape worker.
@@ -191,20 +228,20 @@ impl Metrics {
     fn update(&self, family: Family, labels: &[&str], update: impl FnOnce(&mut Sample)) {
         let spec = &SPECS[family as usize];
         debug_assert_eq!(labels.len(), spec.labels.len());
-        let mut labels: Vec<_> = labels
-            .iter()
-            .map(|label| {
-                if label.len() <= LABEL_LIMIT {
-                    *label
-                } else {
-                    "other"
-                }
-                .to_owned()
-            })
-            .collect();
         let mut series = self.series[family as usize].lock().unwrap();
-        if series.len() >= SERIES_LIMIT - 1 && !series.contains_key(&labels) {
-            labels = vec!["other".into(); spec.labels.len()];
+        if labels.iter().any(|label| label.len() > LABEL_LIMIT) {
+            drop(series);
+            self.series_dropped(family, 1);
+            return;
+        }
+        let labels = labels
+            .iter()
+            .map(|label| (*label).to_owned())
+            .collect::<Vec<_>>();
+        if series.len() >= SERIES_LIMIT && !series.contains_key(&labels) {
+            drop(series);
+            self.series_dropped(family, 1);
+            return;
         }
         let sample = series.entry(labels).or_insert_with(|| match spec.kind {
             Counter => Sample::Integer(0),
@@ -216,6 +253,12 @@ impl Metrics {
             },
         });
         update(sample);
+    }
+
+    fn series_dropped(&self, family: Family, count: u64) {
+        if family != Family::SeriesDropped && count != 0 {
+            self.increment(Family::SeriesDropped, &[SPECS[family as usize].name], count);
+        }
     }
 
     fn increment(&self, family: Family, labels: &[&str], amount: u64) {
@@ -275,6 +318,33 @@ impl Metrics {
     /// Use the actual event kind after publication, once per event across all subscribers.
     pub fn event_published(&self, kind: &str) {
         self.increment(Family::Events, &[kind], 1);
+    }
+
+    pub fn event_fanout(&self, elapsed: Duration, subscriber_errors: u64) {
+        self.observe(Family::Fanout, &[], elapsed.as_secs_f64());
+        if subscriber_errors > 0 {
+            self.increment(Family::SubscriberErrors, &[], subscriber_errors);
+        }
+    }
+
+    pub fn session_evicted(&self, reason: &str) {
+        self.increment(
+            Family::Evicted,
+            &[bounded(reason, &["idle", "released", "archived", "other"])],
+            1,
+        );
+    }
+
+    pub fn session_archived(&self, automatic: bool) {
+        self.increment(
+            Family::Archived,
+            &[if automatic { "auto" } else { "manual" }],
+            1,
+        );
+    }
+
+    pub fn session_hydrated(&self) {
+        self.increment(Family::Hydrated, &[], 1);
     }
 
     pub fn turn_completed(&self, subtype: &str, elapsed: Option<Duration>, rounds: u64) {
@@ -584,15 +654,28 @@ impl Metrics {
         }
         let config = self.config.snapshot().ok();
         let config = config.as_ref().map(|config| config.effective());
-        for (provider, count) in provider_counts(now.provider_inflight, config) {
+        let (providers, dropped) = provider_counts(now.provider_inflight, config);
+        self.series_dropped(Family::Inflight, dropped);
+        for (provider, count) in providers {
             gauge(Family::Inflight, &[&provider], count as f64);
         }
         if let Some((last, max)) = self.take_lag() {
             gauge(Family::LoopLag, &[], last);
             gauge(Family::LoopLagMax, &[], max);
         }
-        for (family, labels, value) in process_metrics(now.core_path) {
+        let process = process_metrics(now.core_path);
+        for (family, labels, value) in process.samples {
             gauge(family, &labels, value);
+        }
+        let mut failures = process.failures;
+        failures.extend(
+            now.collector_failures
+                .into_iter()
+                .flat_map(|failure| failure.families()),
+        );
+        for family in failures {
+            live.remove(&(family as usize));
+            self.increment(Family::CollectorErrors, &[SPECS[family as usize].name], 1);
         }
         let mut output = String::new();
         for (index, spec) in SPECS.iter().enumerate() {
@@ -625,21 +708,27 @@ impl Metrics {
     }
 }
 
-fn provider_counts(counts: Vec<(String, u64)>, config: Option<&Document>) -> BTreeMap<String, u64> {
+fn provider_counts(
+    counts: Vec<(String, u64)>,
+    config: Option<&Document>,
+) -> (BTreeMap<String, u64>, u64) {
     let mut result = BTreeMap::<String, u64>::new();
+    let mut dropped = 0;
     for (name, count) in counts {
-        let name = if name.len() <= LABEL_LIMIT
-            && (result.len() < SERIES_LIMIT - 1 || result.contains_key(&name))
-            && config.is_some_and(|config| provider_spec(config, &name).is_some())
-        {
+        let name = if config.is_some_and(|config| provider_spec(config, &name).is_some()) {
             name
         } else {
             "other".into()
         };
+        if name.len() > LABEL_LIMIT || (result.len() >= SERIES_LIMIT && !result.contains_key(&name))
+        {
+            dropped += 1;
+            continue;
+        }
         let sample = result.entry(name).or_default();
         *sample = sample.saturating_add(count);
     }
-    result
+    (result, dropped)
 }
 
 fn epoch_now() -> f64 {
@@ -722,9 +811,31 @@ fn line(
     let _ = writeln!(output, " {value}");
 }
 
-fn process_metrics(core_path: Option<PathBuf>) -> Vec<(Family, Vec<&'static str>, f64)> {
-    let mut metrics = Vec::new();
-    let mut sample = |family, value| metrics.push((family, Vec::new(), value));
+#[derive(Default)]
+struct ProcessMetrics {
+    samples: Vec<(Family, Vec<&'static str>, f64)>,
+    failures: BTreeSet<Family>,
+}
+
+fn db_size(core: &Path) -> std::io::Result<Option<u64>> {
+    fn file_size(path: &Path) -> std::io::Result<Option<u64>> {
+        match std::fs::metadata(path) {
+            Ok(meta) => Ok(meta.is_file().then_some(meta.len())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+    let Some(main) = file_size(&core.join("wing.db"))? else {
+        return Ok(None);
+    };
+    Ok(Some(main.saturating_add(
+        file_size(&core.join("wing.db-wal"))?.unwrap_or(0),
+    )))
+}
+
+fn process_metrics(core_path: Option<PathBuf>) -> ProcessMetrics {
+    let mut process = ProcessMetrics::default();
+    let mut sample = |family, value| process.samples.push((family, Vec::new(), value));
     #[cfg(unix)]
     {
         let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
@@ -734,6 +845,8 @@ fn process_metrics(core_path: Option<PathBuf>) -> Vec<(Family, Vec<&'static str>
             if limit != libc::RLIM_INFINITY {
                 sample(Family::MaxFds, limit as f64);
             }
+        } else {
+            process.failures.insert(Family::MaxFds);
         }
         let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
         // getrusage initializes the output on success.
@@ -746,66 +859,86 @@ fn process_metrics(core_path: Option<PathBuf>) -> Vec<(Family, Vec<&'static str>
             );
             let multiplier = if cfg!(target_os = "macos") { 1. } else { 1024. };
             sample(Family::PeakRss, usage.ru_maxrss as f64 * multiplier);
+        } else {
+            process.failures.extend([Family::Cpu, Family::PeakRss]);
         }
     }
     #[cfg(target_os = "linux")]
     {
-        if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
-            sample(Family::OpenFds, entries.count() as f64);
-        }
-        if let Ok(entries) = std::fs::read_dir("/proc/self/task") {
-            sample(Family::Threads, entries.count() as f64);
-        }
-        if let Ok(info) = std::fs::read_to_string("/proc/meminfo") {
-            let metric = |key: &str| {
-                info.lines()
-                    .find_map(|line| line.strip_prefix(key))
-                    .and_then(|value| value.split_whitespace().next()?.parse::<u64>().ok())
-                    .map(|kb| kb as f64 * 1024.)
-            };
-            for (family, key) in [
-                (Family::MemoryTotal, "MemTotal:"),
-                (Family::MemoryAvailable, "MemAvailable:"),
-                (Family::SwapTotal, "SwapTotal:"),
-            ] {
-                if let Some(value) = metric(key) {
-                    sample(family, value);
+        for (family, path) in [
+            (Family::OpenFds, "/proc/self/fd"),
+            (Family::Threads, "/proc/self/task"),
+        ] {
+            match std::fs::read_dir(path).and_then(|mut entries| {
+                entries.try_fold(0u64, |count, entry| entry.map(|_| count + 1))
+            }) {
+                Ok(count) => sample(family, count as f64),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    process.failures.insert(family);
                 }
             }
-            if let (Some(total), Some(free)) = (metric("SwapTotal:"), metric("SwapFree:")) {
-                sample(Family::SwapUsed, total - free);
+        }
+        match std::fs::read_to_string("/proc/meminfo") {
+            Ok(info) => {
+                let metric = |key: &str| {
+                    info.lines()
+                        .find_map(|line| line.strip_prefix(key))
+                        .and_then(|value| value.split_whitespace().next()?.parse::<u64>().ok())
+                        .map(|kb| kb as f64 * 1024.)
+                };
+                for (family, key) in [
+                    (Family::MemoryTotal, "MemTotal:"),
+                    (Family::MemoryAvailable, "MemAvailable:"),
+                    (Family::SwapTotal, "SwapTotal:"),
+                ] {
+                    if let Some(value) = metric(key) {
+                        sample(family, value);
+                    }
+                }
+                if let (Some(total), Some(free)) = (metric("SwapTotal:"), metric("SwapFree:")) {
+                    sample(Family::SwapUsed, total - free);
+                }
             }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => process.failures.extend([
+                Family::MemoryTotal,
+                Family::MemoryAvailable,
+                Family::SwapTotal,
+                Family::SwapUsed,
+            ]),
         }
     }
     if let Some(core) = core_path {
-        let size = |path| {
-            std::fs::metadata(path)
-                .ok()
-                .filter(std::fs::Metadata::is_file)
-                .map(|meta| meta.len())
-        };
-        if let Some(main) = size(core.join("wing.db")) {
-            sample(
-                Family::DbSize,
-                main.saturating_add(size(core.join("wing.db-wal")).unwrap_or_default()) as f64,
-            );
+        match db_size(&core) {
+            Ok(Some(total)) => sample(Family::DbSize, total as f64),
+            Ok(None) => {}
+            Err(_) => {
+                process.failures.insert(Family::DbSize);
+            }
         }
         #[cfg(unix)]
-        if let Ok(stat) = nix::sys::statvfs::statvfs(&core) {
-            let unit = stat.fragment_size() as f64;
-            sample(Family::DiskTotal, stat.blocks() as f64 * unit);
-            sample(Family::DiskFree, stat.blocks_available() as f64 * unit);
+        match nix::sys::statvfs::statvfs(&core) {
+            Ok(stat) => {
+                let unit = stat.fragment_size() as f64;
+                sample(Family::DiskTotal, stat.blocks() as f64 * unit);
+                sample(Family::DiskFree, stat.blocks_available() as f64 * unit);
+            }
+            Err(nix::errno::Errno::ENOENT | nix::errno::Errno::ENOTDIR) => {}
+            Err(_) => process
+                .failures
+                .extend([Family::DiskTotal, Family::DiskFree]),
         }
     }
     #[cfg(unix)]
     {
         let mut averages = [0.; 3];
-        // getloadavg writes at most the requested array length.
+        // getloadavg writes at most the requested array. Platforms can offer no reading.
         if unsafe { libc::getloadavg(averages.as_mut_ptr(), 3) } == 3 {
             for (name, value) in ["1m", "5m", "15m"].into_iter().zip(averages) {
-                metrics.push((Family::Load, vec![name], value));
+                process.samples.push((Family::Load, vec![name], value));
             }
         }
     }
-    metrics
+    process
 }

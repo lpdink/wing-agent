@@ -20,9 +20,9 @@ use crate::boundary::{
 
 pub use audit::{Audit, AuditFact, AuditReceipt};
 pub use catalog::{Catalog, CatalogEntry};
-pub use logging::{CorrelationFormat, CorrelationLayer, session_span};
+pub use logging::{CorrelationFormat, CorrelationLayer, keep_correlation, session_span};
 pub use maintenance::Maintenance;
-pub use metrics::{ErrorSignal, Metrics, MetricsSource, RuntimeMetrics};
+pub use metrics::{CollectorFailure, ErrorSignal, Metrics, MetricsSource, RuntimeMetrics};
 pub use routes::routes;
 pub use session_usage::{SessionUsage, UsageTracker};
 
@@ -31,21 +31,32 @@ pub struct Ops {
     pub metrics: Arc<Metrics>,
     pub catalog: Arc<Catalog>,
     config: Arc<dyn ConfigSource>,
-    database: Arc<dyn Database>,
+    usage_reads: Arc<dyn Database>,
     rollup: Arc<rollup::Rollup>,
 }
 
 impl Ops {
-    pub fn new(config: Arc<dyn ConfigSource>, database: Arc<dyn Database>) -> Arc<Self> {
+    /// Both ports address the same WAL database; usage_reads has its own bounded read connection.
+    pub fn new(
+        config: Arc<dyn ConfigSource>,
+        writes: Arc<dyn Database>,
+        usage_reads: Arc<dyn Database>,
+    ) -> Result<Arc<Self>> {
+        if Arc::ptr_eq(&writes, &usage_reads) {
+            return Err(GatewayError::new(
+                ErrorKind::InvalidInput,
+                "usage requires an independent database read port",
+            ));
+        }
         let metrics = Arc::new(Metrics::new(config.clone()));
-        Arc::new(Self {
-            audit: Arc::new(Audit::new(database.clone(), metrics.clone())),
-            catalog: Arc::new(Catalog::new(database.clone())),
-            rollup: Arc::new(rollup::Rollup::new(database.clone())),
+        Ok(Arc::new(Self {
+            audit: Arc::new(Audit::new(writes.clone(), metrics.clone())),
+            catalog: Arc::new(Catalog::new(writes.clone())),
+            rollup: Arc::new(rollup::Rollup::new(writes)),
             metrics,
             config,
-            database,
-        })
+            usage_reads,
+        }))
     }
 }
 
@@ -71,6 +82,32 @@ fn sql(error: rusqlite::Error) -> GatewayError {
         kind: ErrorKind::Unavailable,
         detail: "operational database query or write failed".into(),
         source: Some(error.into()),
+    }
+}
+
+fn uncertain(error: rusqlite::Error) -> GatewayError {
+    GatewayError {
+        kind: ErrorKind::WriteUncertain,
+        detail: "SQLite write outcome could not be confirmed".into(),
+        source: Some(error.into()),
+    }
+}
+
+fn abort_write(tx: rusqlite::Transaction<'_>, original: rusqlite::Error) -> Result<GatewayError> {
+    if !tx.is_autocommit() {
+        tx.rollback().map_err(|error| {
+            tracing::error!(%original, %error, "SQLite transaction rollback failed");
+            uncertain(error)
+        })?;
+    }
+    Ok(sql(original))
+}
+
+fn commit_write(tx: rusqlite::Transaction<'_>) -> Result<()> {
+    match tx.execute_batch("COMMIT") {
+        Ok(()) => Ok(()),
+        Err(error) if tx.is_autocommit() => Err(uncertain(error)),
+        Err(error) => Err(abort_write(tx, error)?),
     }
 }
 

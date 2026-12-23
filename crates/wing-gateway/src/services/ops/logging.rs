@@ -22,6 +22,11 @@ pub fn session_span(session_id: &str, request_id: Option<&str>) -> Span {
     )
 }
 
+/// Apply this at an output layer so session spans survive a stricter event threshold.
+pub fn keep_correlation(metadata: &tracing::Metadata<'_>, level: tracing::Level) -> bool {
+    (metadata.is_span() && metadata.name() == CORRELATION) || *metadata.level() <= level
+}
+
 #[derive(Default)]
 struct Correlation {
     session: String,

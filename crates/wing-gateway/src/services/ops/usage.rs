@@ -1,11 +1,14 @@
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::Instant,
+};
 
 use chrono::{Datelike, Days, Local, NaiveDate};
 use rusqlite::{OptionalExtension, Row, TransactionBehavior, params_from_iter, types::Value};
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 
-use crate::boundary::{Document, ErrorKind, GatewayError, Result};
+use crate::boundary::{CancellationToken, Document, ErrorKind, GatewayError, Result};
 
 use super::{rollup, sql};
 
@@ -60,37 +63,16 @@ impl Request {
             url::form_urlencoded::parse(raw.as_deref().unwrap_or_default().as_bytes())
                 .into_owned()
                 .collect();
-        let limit = params.remove("limit").map_or(Ok(20), |raw| {
-            let trimmed = raw.trim();
-            let limit = trimmed
-                .strip_suffix(".0")
-                .unwrap_or(trimmed)
-                .parse::<i64>()
-                .map_err(|_| {
-                    Shape(
-                        "Input should be a valid integer, unable to parse string as an integer"
-                            .into(),
-                    )
-                })?;
-            match limit {
-                ..=0 => Err(Shape("Input should be greater than or equal to 1".into())),
-                1..=200 => Ok(limit as usize),
-                _ => Err(Shape("Input should be less than or equal to 200".into())),
-            }
-        })?;
-        let tree = match params
+        let tree = params
             .remove("tree")
-            .as_deref()
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            None | Some("0" | "off" | "f" | "false" | "n" | "no") => false,
-            Some("1" | "on" | "t" | "true" | "y" | "yes") => true,
-            _ => {
-                return Err(Shape(
-                    "Input should be a valid boolean, unable to interpret input".into(),
-                ));
-            }
+            .map_or(Ok(false), |raw| parse_tree(&raw));
+        let limit = params
+            .remove("limit")
+            .map_or(Ok(20), |raw| parse_limit(&raw));
+        let (tree, limit) = match (tree, limit) {
+            (Ok(tree), Ok(limit)) => (tree, limit),
+            (Err(first), Err(second)) => return Err(Shape(format!("{first}; {second}"))),
+            (Err(error), _) | (_, Err(error)) => return Err(Shape(error.into())),
         };
         let group = match params.get("group_by").map(String::as_str).unwrap_or("day") {
             "day" => Group::Day,
@@ -148,6 +130,32 @@ impl Request {
             tree,
             limit,
         })
+    }
+}
+
+fn parse_tree(raw: &str) -> std::result::Result<bool, &'static str> {
+    match raw.to_ascii_lowercase().as_str() {
+        "0" | "off" | "f" | "false" | "n" | "no" => Ok(false),
+        "1" | "on" | "t" | "true" | "y" | "yes" => Ok(true),
+        _ => Err("Input should be a valid boolean, unable to interpret input"),
+    }
+}
+
+fn parse_limit(raw: &str) -> std::result::Result<usize, &'static str> {
+    let trimmed = raw.trim();
+    let integer = match trimmed.split_once('.') {
+        Some((integer, zeros)) if !zeros.is_empty() && zeros.bytes().all(|byte| byte == b'0') => {
+            integer
+        }
+        _ => trimmed,
+    };
+    let limit = integer
+        .parse::<i64>()
+        .map_err(|_| "Input should be a valid integer, unable to parse string as an integer")?;
+    match limit {
+        ..=0 => Err("Input should be greater than or equal to 1"),
+        1..=200 => Ok(limit as usize),
+        _ => Err("Input should be less than or equal to 200"),
     }
 }
 
@@ -349,6 +357,44 @@ const AUDIT_EARLIEST: &str = "SELECT MIN(day) FROM (
     SELECT (SELECT substr(ts, 1, 10) FROM audit_tool_call ORDER BY ts_ms LIMIT 1) UNION ALL
     SELECT (SELECT substr(ts, 1, 10) FROM audit_user_message WHERE tool_call_id IS NULL ORDER BY ts_ms LIMIT 1)
 )";
+
+pub(super) fn read_until<T>(
+    conn: &mut rusqlite::Connection,
+    cancel: CancellationToken,
+    deadline: Instant,
+    read: impl FnOnce(&mut rusqlite::Connection) -> Result<T>,
+) -> Result<T> {
+    super::cancelled(&cancel)?;
+    if Instant::now() >= deadline {
+        return Err(read_timeout());
+    }
+    let token = cancel.clone();
+    conn.progress_handler(
+        1024,
+        Some(move || token.is_cancelled() || Instant::now() >= deadline),
+    )
+    .map_err(sql)?;
+    struct Handler<'a>(&'a mut rusqlite::Connection);
+    impl Drop for Handler<'_> {
+        fn drop(&mut self) {
+            if let Err(error) = self.0.progress_handler(0, None::<fn() -> bool>) {
+                tracing::error!(%error, "could not clear SQLite usage progress handler");
+            }
+        }
+    }
+    let active = Handler(conn);
+    let result = read(active.0);
+    drop(active);
+    super::cancelled(&cancel)?;
+    if Instant::now() >= deadline {
+        return Err(read_timeout());
+    }
+    result
+}
+
+pub(super) fn read_timeout() -> GatewayError {
+    GatewayError::new(ErrorKind::TimedOut, "usage query timed out")
+}
 
 pub(super) fn report(
     conn: &mut rusqlite::Connection,

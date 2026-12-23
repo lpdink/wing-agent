@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::{
     Json, Router,
@@ -130,14 +133,33 @@ async fn usage(State(state): State<Routes>, RawQuery(raw): RawQuery) -> Response
         if let Err(err) = state.ops.audit.flush(&cancel).await {
             return gateway_error(err);
         }
-        if let Err(err) = state.ops.rollup.advance(8, &cancel).await {
-            state.ops.metrics.error(ErrorSignal::UsageRollupFailed);
-            tracing::warn!(?err, "usage rollup could not advance, querying audit facts");
+        let rebuild = cancel.child_token();
+        let rebuild_guard = rebuild.clone().drop_guard();
+        match tokio::time::timeout(
+            Duration::from_millis(500),
+            state.ops.rollup.advance(8, &rebuild),
+        )
+        .await
+        {
+            Ok(Err(err)) => {
+                state.ops.metrics.error(ErrorSignal::UsageRollupFailed);
+                tracing::warn!(?err, "usage rollup could not advance, querying audit facts");
+            }
+            Err(_) => tracing::debug!("usage rollup still pending, querying audit facts"),
+            Ok(Ok(_)) => {}
         }
-        let result = query(state.ops.database.as_ref(), &cancel, move |conn| {
-            Ok((usage::report(conn, request, config.effective())?, slot))
-        })
-        .await;
+        drop(rebuild_guard);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let reader_cancel = cancel.clone();
+        let read = query(state.ops.usage_reads.as_ref(), &cancel, move |conn| {
+            let report = usage::read_until(conn, reader_cancel, deadline, |conn| {
+                usage::report(conn, request, config.effective())
+            })?;
+            Ok((report, slot))
+        });
+        let result = tokio::time::timeout_at(deadline.into(), read)
+            .await
+            .unwrap_or_else(|_| Err(usage::read_timeout()));
         match result {
             Ok(report) => report,
             Err(err) => return gateway_error(err),

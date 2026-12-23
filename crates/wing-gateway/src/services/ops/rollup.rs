@@ -128,7 +128,9 @@ impl Rollup {
         for _ in 0..budget {
             cancelled(cancel)?;
             let prior = std::mem::take(&mut *cursor);
+            let accepted = cancel.clone();
             *cursor = query(self.database.as_ref(), cancel, move |conn| {
+                cancelled(&accepted)?;
                 step(conn, prior)
             })
             .await?;
@@ -180,7 +182,7 @@ fn step(conn: &mut rusqlite::Connection, cursor: Cursor) -> Result<Cursor> {
             }
         }
     };
-    tx.commit().map_err(sql)?;
+    super::commit_write(tx)?;
     Ok(next)
 }
 

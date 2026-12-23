@@ -336,9 +336,13 @@ struct Progress {
     phase: Phase,
     accepted: u64,
     finished: u64,
-    failures: u64,
-    last_failed: u64,
-    aborted: bool,
+    first_failed: Option<u64>,
+}
+
+impl Progress {
+    fn confirmed(self, target: u64) -> bool {
+        self.finished >= target && self.first_failed.is_none_or(|first| first > target)
+    }
 }
 
 #[derive(Default)]
@@ -445,10 +449,7 @@ impl Audit {
             _ = cancel.cancelled() => return cancelled(cancel),
             result = timeout(FLUSH_TIMEOUT, receiver.wait_for(|p| p.finished >= start.accepted || p.phase == Phase::Closed)) => result,
         };
-        if matches!(result, Ok(Ok(progress)) if !progress.aborted
-            && progress.finished >= start.accepted
-            && (progress.failures == start.failures && (start.last_failed == 0 || start.last_failed < start.accepted)))
-        {
+        if matches!(result, Ok(Ok(progress)) if progress.confirmed(start.accepted)) {
             return Ok(());
         }
         self.metrics.error(ErrorSignal::AuditUnavailable);
@@ -506,58 +507,157 @@ impl Audit {
     }
 
     async fn write_batch(&self, rows: Vec<Pending>) {
-        let count = rows.len() as u64;
         let (facts, receipts): (Vec<_>, Vec<_>) =
             rows.into_iter().map(|row| (row.fact, row.receipt)).unzip();
-        let result = super::query(self.database.as_ref(), &CancellationToken::new(), move |conn| {
-            let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
-            for fact in &facts {
-                fact.write(&tx).map_err(sql)?;
+        let facts: Arc<[AuditFact]> = facts.into();
+        let result = self.persist(facts.clone(), 0..facts.len()).await;
+        if matches!(result, Ok(Outcome::Split(_))) && facts.len() > 1 {
+            for (index, receipt) in receipts.into_iter().enumerate() {
+                let outcome = self.persist(facts.clone(), index..index + 1).await;
+                self.settle([receipt], outcome);
             }
-            let mut invalidated = false;
-            if rollup::built(&tx).map_err(sql)? {
-                let savepoint = tx.savepoint().map_err(sql)?;
-                let result = savepoint.prepare_cached(&rollup::upsert_values()).and_then(|mut upsert| {
-                    facts.iter().filter_map(AuditFact::contribution)
-                        .try_for_each(|cell| cell.write(&mut upsert))
-                });
-                match result {
-                    Ok(()) => savepoint.commit().map_err(sql)?,
-                    Err(error) => {
-                        tracing::warn!(%error, "usage projection failed, invalidating it for rebuild");
-                        savepoint.finish().map_err(sql)?;
-                        tx.execute("DELETE FROM usage_rollup_meta WHERE id = 1", []).map_err(sql)?;
-                        invalidated = true;
-                    }
+        } else {
+            self.settle(receipts, result);
+        }
+    }
+
+    async fn persist(
+        &self,
+        facts: Arc<[AuditFact]>,
+        range: std::ops::Range<usize>,
+    ) -> Result<Outcome> {
+        let mut outcome = self.attempt(facts.clone(), range.clone(), false).await?;
+        if let Outcome::ProjectionFailed(error) = outcome {
+            self.metrics.error(ErrorSignal::UsageRollupFailed);
+            tracing::warn!(
+                ?error,
+                "usage projection failed, retrying audit after confirmed rollback"
+            );
+            outcome = self.attempt(facts, range, true).await?;
+        }
+        Ok(outcome)
+    }
+
+    async fn attempt(
+        &self,
+        facts: Arc<[AuditFact]>,
+        range: std::ops::Range<usize>,
+        invalidate: bool,
+    ) -> Result<Outcome> {
+        super::query(
+            self.database.as_ref(),
+            &CancellationToken::new(),
+            move |conn| {
+                let previous: u64 = conn
+                    .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, u32>(0))
+                    .map_err(sql)?
+                    .into();
+                conn.busy_timeout(Duration::from_millis(250)).map_err(sql)?;
+                let outcome = write_transaction(conn, &facts[range], invalidate);
+                if let Err(error) = conn.busy_timeout(Duration::from_millis(previous)) {
+                    tracing::error!(%error, "audit could not restore SQLite busy timeout");
                 }
+                outcome
+            },
+        )
+        .await
+    }
+
+    fn settle(
+        &self,
+        receipts: impl IntoIterator<IntoIter: ExactSizeIterator, Item = oneshot::Sender<Result<()>>>,
+        result: Result<Outcome>,
+    ) {
+        let receipts = receipts.into_iter();
+        let count = receipts.len() as u64;
+        let error = match result {
+            Ok(Outcome::Committed) => None,
+            Ok(Outcome::Split(error) | Outcome::ProjectionFailed(error)) | Err(error) => {
+                Some(error)
             }
-            tx.commit().map_err(sql)?;
-            Ok(invalidated)
-        }).await;
-        match &result {
-            Ok(true) => self.metrics.error(ErrorSignal::UsageRollupFailed),
-            Err(error) => {
-                self.metrics.error(ErrorSignal::AuditWriteFailed);
-                tracing::error!(error = ?error, count, "audit batch failed");
-            }
-            Ok(false) => {}
+        };
+        if let Some(error) = &error {
+            self.metrics.error(ErrorSignal::AuditWriteFailed);
+            tracing::error!(?error, count, "audit write failed");
         }
         {
             let mut queue = self.queue.lock().unwrap();
-            queue.progress.finished += count;
-            if result.is_err() {
-                queue.progress.failures += 1;
-                queue.progress.last_failed = queue.progress.finished;
+            let first = queue.progress.finished + 1;
+            if error.is_some() {
+                queue.progress.first_failed.get_or_insert(first);
             }
+            queue.progress.finished += count;
             self.progress.send_replace(queue.progress);
         }
         for receipt in receipts {
-            let _ = receipt.send(match &result {
-                Ok(_) => Ok(()),
-                Err(error) => Err(GatewayError::new(error.kind, error.detail.clone())),
+            let _ = receipt.send(match &error {
+                None => Ok(()),
+                Some(error) => Err(GatewayError::new(error.kind, error.detail.clone())),
             });
         }
     }
+}
+
+enum Outcome {
+    Committed,
+    Split(GatewayError),
+    ProjectionFailed(GatewayError),
+}
+
+fn write_transaction(
+    conn: &mut rusqlite::Connection,
+    facts: &[AuditFact],
+    invalidate: bool,
+) -> Result<Outcome> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql)?;
+    for fact in facts {
+        if let Err(error) = fact.write(&tx) {
+            let can_split = matches!(
+                error.sqlite_error_code(),
+                Some(
+                    rusqlite::ErrorCode::ConstraintViolation
+                        | rusqlite::ErrorCode::TypeMismatch
+                        | rusqlite::ErrorCode::TooBig
+                        | rusqlite::ErrorCode::Unknown
+                )
+            );
+            let rolled_back = super::abort_write(tx, error)?;
+            return if can_split {
+                Ok(Outcome::Split(rolled_back))
+            } else {
+                Err(rolled_back)
+            };
+        }
+    }
+    let projection = if invalidate {
+        tx.execute("DELETE FROM usage_rollup_meta WHERE id = 1", [])
+            .map(|_| ())
+    } else {
+        update_projection(&tx, facts)
+    };
+    if let Err(error) = projection {
+        let rolled_back = super::abort_write(tx, error)?;
+        return if invalidate {
+            Err(rolled_back)
+        } else {
+            Ok(Outcome::ProjectionFailed(rolled_back))
+        };
+    }
+    super::commit_write(tx)?;
+    Ok(Outcome::Committed)
+}
+
+fn update_projection(conn: &rusqlite::Connection, facts: &[AuditFact]) -> rusqlite::Result<()> {
+    if rollup::built(conn)? {
+        let mut upsert = conn.prepare_cached(&rollup::upsert_values())?;
+        facts
+            .iter()
+            .filter_map(AuditFact::contribution)
+            .try_for_each(|cell| cell.write(&mut upsert))?;
+    }
+    Ok(())
 }
 
 struct Worker<'a>(&'a Audit);
@@ -565,7 +665,6 @@ struct Worker<'a>(&'a Audit);
 impl Drop for Worker<'_> {
     fn drop(&mut self) {
         let mut queue = self.0.queue.lock().unwrap();
-        queue.progress.aborted = queue.progress.accepted != queue.progress.finished;
         queue.progress.phase = Phase::Closed;
         let pending = std::mem::take(&mut queue.pending);
         self.0.progress.send_replace(queue.progress);
@@ -614,7 +713,7 @@ impl Shutdown for Audit {
         let mut receiver = self.progress.subscribe();
         self.close_admission();
         if matches!(receiver.wait_for(|p| p.phase == Phase::Closed).await,
-            Ok(progress) if progress.failures == 0 && !progress.aborted)
+            Ok(progress) if progress.confirmed(progress.accepted))
         {
             return Ok(());
         }
