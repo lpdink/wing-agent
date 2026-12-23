@@ -15,6 +15,7 @@ use tokio::{
 
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, Result,
+    agent::AgentSettings,
     message::RequestContext,
     model::{ToolCall, ToolDefinition},
     tools::{Ask, ToolEvent, ToolEvents, ToolFeedback, ToolOutput, ToolRequest},
@@ -40,6 +41,13 @@ struct Invocation {
     lifetime: CancellationToken,
     failure: Mutex<Option<GatewayError>>,
     hint: Mutex<Option<String>>,
+    bash_timing: Option<Mutex<BashTiming>>,
+}
+
+#[derive(Default)]
+struct BashTiming {
+    running: Option<(Instant, f64)>,
+    elapsed: Option<u64>,
 }
 
 impl Invocation {
@@ -107,6 +115,9 @@ impl Invocation {
             ToolEvent::Fact { kind, fields } => (kind, fields, true),
             ToolEvent::Notice { kind, fields } => (kind, fields, false),
         };
+        if kind == "tool_execution_timing" && !durable {
+            return self.timing_notice(fields);
+        }
         if !matches!(
             (kind.as_str(), durable),
             ("diff_content", true) | ("notice", false)
@@ -170,6 +181,53 @@ impl Invocation {
             self.remember(&error);
             error
         })
+    }
+
+    fn timing_notice(&self, fields: Document) -> Result<()> {
+        let invalid =
+            || GatewayError::new(ErrorKind::InvalidInput, "invalid Bash execution timing");
+        let state = self.bash_timing.as_ref().ok_or_else(invalid)?;
+        if fields.get("tool_call_id").and_then(Value::as_str) != Some(&self.tool_call_id) {
+            return Err(invalid());
+        }
+        let timing = fields.get("timing").ok_or_else(invalid)?;
+        let running = timing["running"].as_bool().ok_or_else(invalid)?;
+        let elapsed = timing["elapsed_ms"].as_u64().ok_or_else(invalid)?;
+        let timeout = timing["timeout_secs"]
+            .as_f64()
+            .filter(|value| *value > 0.0)
+            .ok_or_else(invalid)?;
+        let mut state = state.lock().unwrap();
+        self.publish_timing(running, elapsed, Some(timeout))?;
+        state.running = running.then(|| (Instant::now(), timeout));
+        state.elapsed = Some(elapsed);
+        Ok(())
+    }
+
+    fn publish_timing(&self, running: bool, elapsed: u64, timeout: Option<f64>) -> Result<()> {
+        self.journal.publish(event(
+            &self.context,
+            "tool_execution_timing",
+            object(json!({
+                "tool_call_id": self.tool_call_id,
+                "timing": {"running": running, "elapsed_ms": elapsed, "timeout_secs": timeout},
+            })),
+        ))
+    }
+
+    fn finish_timing(&self, started: Instant) -> Option<u64> {
+        let Some(state) = &self.bash_timing else {
+            let elapsed = elapsed_ms(started);
+            let _ = self.publish_timing(false, elapsed, None);
+            return Some(elapsed);
+        };
+        let mut state = state.lock().unwrap();
+        if let Some((started, timeout)) = state.running.take() {
+            let elapsed = elapsed_ms(started);
+            let _ = self.publish_timing(false, elapsed, Some(timeout));
+            state.elapsed = Some(elapsed);
+        }
+        state.elapsed
     }
 
     async fn ask(&self, request: Ask, cancel: CancellationToken) -> Result<String> {
@@ -455,12 +513,14 @@ impl Runtime {
         &self,
         context: &RequestContext,
         calls: &[ToolCall],
+        generation: &AgentSettings,
         cancel: &CancellationToken,
     ) -> Vec<Execution> {
         let mut executions = stream::iter((0..calls.len()).map(|index| async move {
             (
                 index,
-                self.execute_tool(context, &calls[index], cancel).await,
+                self.execute_tool(context, &calls[index], generation, cancel)
+                    .await,
             )
         }))
         .buffer_unordered(TOOL_CONCURRENCY)
@@ -477,6 +537,7 @@ impl Runtime {
         &self,
         context: &RequestContext,
         call: &ToolCall,
+        generation: &AgentSettings,
         cancel: &CancellationToken,
     ) -> Execution {
         if let Err(error) = self.journal.admit_tool(cancel).await {
@@ -498,9 +559,12 @@ impl Runtime {
                 "tool_call_id": call.id, "tool_name": call.name, "tool_args": call.arguments,
             })),
         ));
-        let model = &self.settings.model.model_name;
+        let model = &generation.model.model_name;
         let mut execution = match self.prepare_tool(call) {
-            Ok((definition, prepared)) => self.invoke(context, definition, prepared, cancel).await,
+            Ok((definition, prepared)) => {
+                self.invoke(context, definition, prepared, generation, cancel)
+                    .await
+            }
             Err(reason) => Execution::rejected(reason),
         };
         let media = &execution.output.media;
@@ -579,8 +643,10 @@ impl Runtime {
         context: &RequestContext,
         definition: ToolDefinition,
         call: ToolCall,
+        generation: &AgentSettings,
         cancel: &CancellationToken,
     ) -> Execution {
+        let bash = definition.namespace == "default" && definition.name == "Bash";
         let invocation = Arc::new(Invocation {
             journal: self.journal.clone(),
             control: self.control.clone(),
@@ -590,30 +656,20 @@ impl Runtime {
             lifetime: cancel.child_token(),
             failure: Mutex::new(None),
             hint: Mutex::new(None),
+            bash_timing: bash.then(Mutex::default),
         });
         let started = Instant::now();
-        let timeout = (call.name == "Bash")
-            .then(|| call.arguments.get("timeout").and_then(Value::as_f64))
-            .flatten();
-        let timing = |running| {
-            event(
-                context,
-                "tool_execution_timing",
-                object(json!({
-                    "tool_call_id": invocation.tool_call_id,
-                    "timing": {"running": running, "elapsed_ms": elapsed_ms(started), "timeout_secs": timeout},
-                })),
-            )
-        };
-        let _ = self.journal.publish(timing(true));
+        if !bash {
+            let _ = invocation.publish_timing(true, 0, None);
+        }
         let channel = Arc::new(ToolChannel(invocation.clone()));
         let result = AssertUnwindSafe(self.factory.deps.tools.execute(
             ToolRequest {
                 context: context.clone(),
                 definition,
                 call,
-                workspace: self.settings.workspace.clone(),
-                model: self.settings.model.clone(),
+                workspace: generation.workspace.clone(),
+                model: generation.model.clone(),
                 yolo: self.settings.yolo,
                 files: Some(self.files.clone()),
                 memory: self.memory.clone(),
@@ -630,34 +686,50 @@ impl Runtime {
                 "tool executor panicked",
             ))
         });
-        let elapsed = elapsed_ms(started);
-        let _ = self.journal.publish(timing(false));
         let failure = invocation.close().await;
+        let elapsed = invocation.finish_timing(started);
+        let hint = invocation.hint.lock().unwrap().take();
         match result {
             Ok(output) => Execution {
                 output,
                 record_content: None,
                 failure,
                 interrupted: false,
-                elapsed: Some(elapsed),
+                elapsed,
                 executed: true,
             },
             Err(error) if error.kind == ErrorKind::Cancelled && cancel.is_cancelled() => {
                 Execution {
                     executed: true,
                     failure,
-                    ..Execution::interrupted(invocation.hint.lock().unwrap().take())
+                    ..Execution::interrupted(hint)
                 }
             }
-            Err(error) => Execution {
-                executed: true,
-                elapsed: Some(elapsed),
-                failure: failure.or(Some(error)),
-                ..Execution::rejected(format!(
-                    "Execution of tool '{}' failed before a result was confirmed.",
-                    invocation.tool_call_id
-                ))
-            },
+            Err(error) => {
+                let error = if error.kind == ErrorKind::WriteUncertain {
+                    error
+                } else {
+                    failure.unwrap_or(error)
+                };
+                let content = if let Some(hint) = hint {
+                    if error.detail.starts_with(&hint) {
+                        error.detail.clone()
+                    } else {
+                        format!("{hint}\n{}", error.detail)
+                    }
+                } else {
+                    format!(
+                        "Execution of tool '{}' failed before a result was confirmed.",
+                        invocation.tool_call_id
+                    )
+                };
+                Execution {
+                    executed: true,
+                    elapsed,
+                    failure: Some(error),
+                    ..Execution::rejected(content)
+                }
+            }
         }
     }
 }

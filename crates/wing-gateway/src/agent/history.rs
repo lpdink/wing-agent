@@ -418,8 +418,19 @@ impl Journal {
         kind: Append,
         cancel: &CancellationToken,
     ) -> Result<()> {
+        self.append_checked(records, kind, cancel, || Ok(())).await
+    }
+
+    pub(super) async fn append_checked(
+        &self,
+        records: Vec<Document>,
+        kind: Append,
+        cancel: &CancellationToken,
+        precommit: impl FnOnce() -> Result<()> + Send,
+    ) -> Result<()> {
         let mut state = self.tip.lock().await;
-        self.append_locked(&mut state, records, kind, cancel).await
+        self.append_locked(&mut state, records, kind, cancel, precommit)
+            .await
     }
 
     async fn append_locked(
@@ -428,6 +439,7 @@ impl Journal {
         records: Vec<Document>,
         kind: Append,
         cancel: &CancellationToken,
+        precommit: impl FnOnce() -> Result<()> + Send,
     ) -> Result<()> {
         state.check()?;
         check_cancel(cancel)?;
@@ -477,6 +489,7 @@ impl Journal {
                 "agent history topology exceeds its index limit",
             ));
         }
+        precommit()?;
         let mut result = self.log.append(records, cancel).await;
         if let Some(retry) = retry
             && result.as_ref().is_err_and(retryable_write)
@@ -536,7 +549,7 @@ impl Journal {
                 "invalid persisted event payload",
             ));
         }
-        self.append_locked(&mut tip, vec![record], Append::Regular, cancel)
+        self.append_locked(&mut tip, vec![record], Append::Regular, cancel, || Ok(()))
             .await?;
         Ok((on_commit(), self.publish(event)))
     }

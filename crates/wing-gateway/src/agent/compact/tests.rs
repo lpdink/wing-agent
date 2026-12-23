@@ -8,6 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
+use futures_util::StreamExt;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -59,6 +60,7 @@ struct ObservedDisk {
     disk: Arc<Disk>,
     reads: AtomicUsize,
     write_gate: Mutex<Option<Arc<Gate>>>,
+    reminder_gate: Mutex<Option<Arc<Gate>>>,
     aux_written: Notify,
     fail_unlink: AtomicBool,
     fail_write_aux: AtomicBool,
@@ -72,6 +74,7 @@ impl ObservedDisk {
             disk,
             reads: AtomicUsize::new(0),
             write_gate: Mutex::new(None),
+            reminder_gate: Mutex::new(None),
             aux_written: Notify::new(),
             fail_unlink: AtomicBool::new(false),
             fail_write_aux: AtomicBool::new(false),
@@ -99,6 +102,17 @@ impl HistoryLog for ObservedDisk {
     }
 
     async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
+        let reminder = if records[0]
+            .get("sender")
+            .is_some_and(|sender| sender == "system")
+        {
+            self.reminder_gate.lock().unwrap().take()
+        } else {
+            None
+        };
+        if let Some(gate) = reminder {
+            gate.block().await;
+        }
         let gate = if records[0]
             .get("sender")
             .is_some_and(|sender| sender == "compaction")
@@ -390,6 +404,7 @@ enum Reply {
     StreamOverflow { draft: bool },
     Raw(String),
     Stalled(Arc<Gate>, &'static str),
+    ToolAfterGate(Arc<Gate>),
     Fail,
     Gate(Arc<Gate>, &'static str),
 }
@@ -452,6 +467,13 @@ async fn upstream(
             let error = json!({"error":{"code":"context_length_exceeded","message":"context length exceeded"}});
             return Response::builder().header("content-type", "text/event-stream")
                 .body(Body::from(format!("{discarded}data: {error}\n\n"))).unwrap();
+        }
+        Some(Reply::ToolAfterGate(gate)) => {
+            gate.block().await;
+            let delta = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"removed-by-update","function":{"name":"Write","arguments":"{}"}}]}}]});
+            let stop = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":12,"completion_tokens":2}});
+            return Response::builder().header("content-type", "text/event-stream")
+                .body(Body::from(format!("data: {delta}\n\ndata: {stop}\n\ndata: [DONE]\n\n"))).unwrap();
         }
         Some(Reply::Raw(body)) => return Response::builder().header("content-type", "text/event-stream")
             .body(Body::from(body)).unwrap(),
@@ -571,6 +593,11 @@ providers:
   - name: sse-clear
   - name: sse-draft
   - name: sse-draft-no-owner
+  - name: revoked
+  - name: revoked-followup
+  - name: terminal-failure
+  - name: terminal-cancel
+  - name: reload-aside
 - name: retries
   protocol: openai
   base_url: http://{addr}/v1
@@ -971,6 +998,9 @@ agents:
         )
         .await;
     }
+    real_permission_change(&root, &boot.service, &provider.port, &upstream_state).await;
+    real_reload_during_tool_reminder(&root, &boot.service, &provider.port, &upstream_state).await;
+    real_error_during_cancel(&root, &boot.service, &provider.port, &upstream_state).await;
     provider.shutdown.shutdown().await.unwrap();
     stop.cancel();
     server.await.unwrap().unwrap();
@@ -2208,6 +2238,20 @@ async fn real_retry_and_cancel(
             assert!(!visible.contains(&"llm_call_finished".into()));
             assert!(!visible.contains(&"session_history_refreshed".into()));
             assert_eq!(fixture.tools.invocations.load(Ordering::SeqCst), 0);
+            if scenario != "transport" {
+                let events = fixture.bus.events.lock().unwrap();
+                let warning = events
+                    .iter()
+                    .position(|event| event.kind == "notice")
+                    .unwrap();
+                let last_text = events
+                    .iter()
+                    .rposition(|event| event.kind == "text")
+                    .unwrap();
+                assert!(warning < last_text);
+                assert_eq!(events[warning].fields["attempt"], 1);
+                assert_eq!(events[warning].fields["max_attempts"], 1);
+            }
             if scenario == "transport" {
                 assert_eq!(requests[0], requests[1]);
                 agent.take_up_configuration().await.unwrap();
@@ -2555,4 +2599,390 @@ async fn tool_declarations_change_only_after_compaction_is_applied() {
     assert_eq!(frozen.prefix.tools[0].effective_llm_name(), "Write");
     assert!(updated.prefix.tools.is_empty());
     assert!(updated.prefix.messages.iter().all(|message| !matches!(&message.content, ModelContent::User { text, .. } if text.starts_with("[System Reminder]"))));
+}
+
+#[tokio::test]
+async fn idle_configuration_confirmed_after_cold_rewind_updates_aside_and_reminder_parent() {
+    let fixture = Fixture::new(vec![text("aside answer"), text("continuation")]);
+    let token = CancellationToken::new();
+    let initial = seed(
+        &fixture.log,
+        vec![
+            storage_user("keep", None),
+            storage_user("discard this suffix", None),
+        ],
+    )
+    .await;
+    let owner = Arc::new(RefreshOwner::new(&fixture));
+    let factory = disk_config(&fixture, owner.clone());
+    let mut agent = factory
+        .open(session(&fixture, fixture.log.clone(), settings()), &token)
+        .await
+        .unwrap();
+    let mut rewound = storage_assistant("rewound boundary", vec![], 100);
+    rewound.insert("parent_uuid".into(), initial[0]["uuid"].clone());
+    fixture
+        .log
+        .append(vec![rewound.clone()], &token)
+        .await
+        .unwrap();
+    owner.reopen.store(true, Ordering::SeqCst);
+    agent.configure(settings(), &token).await.unwrap();
+    let answer = factory
+        .aside(
+            AsideRequest {
+                context: context("aside-after-rewind"),
+                question: "Where am I?".into(),
+                purpose: None,
+                snapshot: agent.control().request_snapshot().unwrap(),
+                files: Arc::new(Files(fixture.temp.path().to_owned())),
+                events: fixture.bus.clone(),
+            },
+            token.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer["content"], "aside answer");
+    let mut next = settings();
+    next.tool_refs.clear();
+    agent.configure(next.clone(), &token).await.unwrap();
+    let rows = fixture.log.all().await;
+    assert_eq!(rows.last().unwrap()["sender"], "system");
+    assert_eq!(rows.last().unwrap()["parent_uuid"], rewound["uuid"]);
+    assert_eq!(
+        settled(
+            agent
+                .run_turn(fixture.input("continue"), token.clone())
+                .await
+        )["result"],
+        "continuation"
+    );
+    {
+        let requests = fixture.provider.requests.lock().unwrap();
+        for request in &*requests {
+            assert!(!request.snapshot.messages.iter().any(|message| matches!(&message.content, ModelContent::User { text, .. } if text.contains("discard this suffix"))));
+            assert!(
+                request
+                    .snapshot
+                    .messages
+                    .iter()
+                    .any(|message| message.uuid.as_deref() == rewound["uuid"].as_str())
+            );
+        }
+    }
+    agent.close().await.unwrap();
+    let opened = factory
+        .open(session(&fixture, fixture.log.clone(), next), &token)
+        .await
+        .unwrap();
+    assert!(
+        opened
+            .control()
+            .request_snapshot()
+            .unwrap()
+            .prefix
+            .tools
+            .is_empty()
+    );
+}
+
+fn integrated_fixture(
+    fixture: &Fixture,
+    root: &Path,
+    config: &Arc<crate::config::ConfigService>,
+    provider: Arc<dyn ModelProvider>,
+) -> Arc<Factory> {
+    let ports = Arc::new(OptionalPorts {
+        path: root.join("spill"),
+        fail_spill: false,
+    });
+    new_integrated(
+        AgentDependencies {
+            config: config.clone(),
+            provider,
+            tools: fixture.tools.clone(),
+            cache: crate::provider::cache_ledger(Db::open(Path::new(":memory:"))),
+            spills: ports,
+        },
+        config.clone(),
+        Arc::new(RefreshOwner::new(fixture)),
+        Arc::default(),
+    )
+    .unwrap()
+}
+
+async fn real_permission_change(
+    root: &Path,
+    config: &Arc<crate::config::ConfigService>,
+    provider: &Arc<dyn ModelProvider>,
+    upstream: &Upstream,
+) {
+    let fixture = Fixture::new(Vec::new());
+    let factory = integrated_fixture(&fixture, root, config, provider.clone());
+    let mut opts = settings();
+    opts.model = config.current().unwrap().model("revoked").unwrap();
+    let cancel = CancellationToken::new();
+    let mut agent = factory
+        .open_controlled(
+            session(&fixture, fixture.log.clone(), opts.clone()),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let control = agent.session_control();
+    let gate = Arc::new(Gate::default());
+    upstream.script("revoked", true, vec![Reply::ToolAfterGate(gate.clone())]);
+    upstream.script(
+        "revoked-followup",
+        true,
+        vec![Reply::Complete("tool was rejected", 26)],
+    );
+    let input = fixture.input("permission-change");
+    let token = cancel.clone();
+    let task = tokio::spawn(async move { agent.run_turn(input, token).await });
+    gate.wait().await;
+    opts.model = config.current().unwrap().model("revoked-followup").unwrap();
+    opts.tool_refs.clear();
+    let receipt = control
+        .queue_configuration(
+            context("revoke-while-streaming"),
+            ConfigurationUpdate::Settings {
+                settings: Box::new(opts),
+                rebind_tools: true,
+            },
+            cancel,
+        )
+        .unwrap();
+    gate.allow();
+    tokio::time::timeout(TIMEOUT, receipt.confirmed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled(task.await.unwrap())["result"], "tool was rejected");
+    let rows = fixture.log.all().await;
+    let tool = rows.iter().find(|row| row["role"] == "tool").unwrap();
+    assert_eq!(
+        tool["content"],
+        "Error: unknown tool: Write, or you don't have permission to use it."
+    );
+    assert_eq!(fixture.tools.invocations.load(Ordering::SeqCst), 0);
+    let events = fixture.bus.events.lock().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .find(|event| event.kind == "assistant_turn")
+            .unwrap()
+            .fields["model"],
+        "revoked"
+    );
+    let calls = upstream.requests_for("revoked-followup");
+    assert_eq!(calls[0]["tools"][0]["function"]["name"], "Write");
+}
+
+async fn real_reload_during_tool_reminder(
+    root: &Path,
+    config: &Arc<crate::config::ConfigService>,
+    provider: &Arc<dyn ModelProvider>,
+    upstream: &Upstream,
+) {
+    let config_path = root.join("wing/core/config.yaml");
+    let valid_config = tokio::fs::read_to_string(&config_path).await.unwrap();
+    for (fault, invalid_provider) in [(None, false), (Some(Fault::Rollback), false), (None, true)] {
+        let fixture = Fixture::new(Vec::new());
+        let factory = integrated_fixture(&fixture, root, config, provider.clone());
+        seed(&fixture.log, vec![storage_user("active", None)]).await;
+        let log = Arc::new(ObservedDisk::new(fixture.log.clone()));
+        let mut opts = settings();
+        opts.model = config.current().unwrap().model("reload-aside").unwrap();
+        opts.workspace = Some(fixture.temp.path().to_owned());
+        opts.rule_patterns = vec!["rules.md".into()];
+        let rules = fixture.temp.path().join("rules.md");
+        tokio::fs::write(&rules, "rules before write")
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let mut agent = factory
+            .open_controlled(session(&fixture, log.clone(), opts.clone()), &cancel)
+            .await
+            .unwrap();
+        let control = agent.session_control();
+        let gate = Arc::new(Gate::default());
+        *log.reminder_gate.lock().unwrap() = Some(gate.clone());
+        if let Some(fault) = fault {
+            *fixture.log.fault.lock().unwrap() = Some(("user", fault));
+        }
+        opts.tool_refs.clear();
+        opts.system_prompt = "changed settings".into();
+        let token = cancel.clone();
+        let task = tokio::spawn(async move {
+            let result = agent.configure(opts, &token).await;
+            (agent, result)
+        });
+        gate.wait().await;
+        tokio::fs::write(&rules, "rules after reload")
+            .await
+            .unwrap();
+        let generation = config.current().unwrap().generation();
+        if invalid_provider {
+            let line = valid_config
+                .lines()
+                .find(|line| line.starts_with("  base_url:"))
+                .unwrap();
+            tokio::fs::write(
+                &config_path,
+                valid_config.replacen(line, "  base_url: 'http://['", 1),
+            )
+            .await
+            .unwrap();
+        }
+        assert!(config.reload().await.unwrap().ok);
+        assert!(config.current().unwrap().generation() > generation);
+        assert!(
+            control
+                .installed_configuration()
+                .unwrap()
+                .resources
+                .system_prompt
+                .contains("rules before write")
+        );
+        gate.allow();
+        let (mut agent, result) = task.await.unwrap();
+        if fault.is_some() {
+            assert_eq!(result.unwrap_err().kind, ErrorKind::Internal);
+            let rows = fixture.log.all().await;
+            assert_eq!(rows.len(), 1);
+        } else if invalid_provider {
+            let failure = result.unwrap_err();
+            assert_eq!(failure.kind, ErrorKind::Unavailable);
+            let committed = failure
+                .source
+                .unwrap()
+                .downcast::<ConfigurationCommitted>()
+                .unwrap();
+            let rows = fixture.log.all().await;
+            assert_eq!(rows.last().unwrap()["uuid"], committed.reminder_uuid);
+            assert!(agent.tools.is_empty());
+            assert!(control.request_snapshot().is_err());
+            tokio::fs::write(&config_path, &valid_config).await.unwrap();
+            assert!(config.reload().await.unwrap().ok);
+            agent
+                .refresh_request_configuration(None, &cancel)
+                .await
+                .unwrap();
+            let recovered = control.request_snapshot().unwrap();
+            assert_eq!(recovered.prefix.tools[0].effective_llm_name(), "Write");
+            assert!(
+                control
+                    .installed_configuration()
+                    .unwrap()
+                    .executable_tools
+                    .is_empty()
+            );
+            assert_eq!(fixture.log.all().await.len(), 2);
+        } else {
+            result.unwrap();
+            upstream.script("reload-aside", true, vec![Reply::Complete("new aside", 23)]);
+            let response = factory
+                .aside(
+                    AsideRequest {
+                        context: context("after-confirmed-reload"),
+                        question: "Which rules?".into(),
+                        purpose: None,
+                        snapshot: control.request_snapshot().unwrap(),
+                        files: Arc::new(Files(fixture.temp.path().to_owned())),
+                        events: fixture.bus.clone(),
+                    },
+                    cancel,
+                )
+                .await;
+            assert_eq!(response.unwrap()["content"], "new aside");
+            let requests = upstream.requests_for("reload-aside");
+            assert!(
+                requests.last().unwrap()["messages"][0]
+                    .to_string()
+                    .contains("rules after reload")
+            );
+            let rows = fixture.log.all().await;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows.last().unwrap()["sender"], "system");
+        }
+    }
+}
+
+struct BufferedCall(Arc<dyn ModelProvider>);
+
+#[async_trait]
+impl ModelProvider for BufferedCall {
+    async fn generate(
+        &self,
+        request: ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<ModelCall> {
+        let call = self.0.generate(request, cancel).await?;
+        let frames = call.frames.collect::<Vec<_>>().await;
+        Ok(ModelCall {
+            frames: Box::pin(stream::iter(frames)),
+            progress: call.progress,
+        })
+    }
+}
+
+struct CancelOnText {
+    bus: Arc<Bus>,
+    token: CancellationToken,
+}
+
+impl EventSink for CancelOnText {
+    fn publish(&self, audience: Audience, event: Event) -> Result<()> {
+        if event.kind == "text" {
+            self.token.cancel();
+        }
+        self.bus.publish(audience, event)
+    }
+}
+
+async fn real_error_during_cancel(
+    root: &Path,
+    config: &Arc<crate::config::ConfigService>,
+    provider: &Arc<dyn ModelProvider>,
+    upstream: &Upstream,
+) {
+    for (model, interrupted) in [("terminal-failure", false), ("terminal-cancel", true)] {
+        let fixture = Fixture::new(Vec::new());
+        let factory = integrated_fixture(
+            &fixture,
+            root,
+            config,
+            Arc::new(BufferedCall(provider.clone())),
+        );
+        let mut opts = settings();
+        opts.model = config.current().unwrap().model(model).unwrap();
+        opts.tool_refs.clear();
+        let cancel = CancellationToken::new();
+        let mut opening = session(&fixture, fixture.log.clone(), opts);
+        if interrupted {
+            opening.events = Arc::new(CancelOnText {
+                bus: fixture.bus.clone(),
+                token: cancel.clone(),
+            });
+        }
+        let content = "partial ".repeat(70_000);
+        let delta = json!({"choices":[{"index":0,"delta":{"content": content}}]});
+        let body =
+            format!("data: {delta}\n\ndata: {{\"error\":{{\"message\":\"overloaded\"}}}}\n\n");
+        let mut agent = factory.open_controlled(opening, &cancel).await.unwrap();
+        upstream.script(model, true, vec![Reply::Raw(body)]);
+        let result = settled(agent.run_turn(fixture.input(model), cancel).await);
+        assert_eq!(result["subtype"], "error_during_execution");
+        assert!(result["errors"][0].as_str().unwrap().contains("overloaded"));
+        let history = fixture.log.all().await;
+        let assistant = history.iter().find(|row| row["role"] == "assistant");
+        if interrupted {
+            let row = assistant.unwrap();
+            assert_eq!(row["stop_reason"], "interrupted");
+            assert_eq!(row["content_blocks"][0]["text"], content);
+        } else {
+            assert!(assistant.is_none());
+        }
+    }
 }

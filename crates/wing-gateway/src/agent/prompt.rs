@@ -16,13 +16,14 @@ use sha2::{Digest, Sha256};
 
 use crate::boundary::{
     CancellationToken, ErrorKind, GatewayError, Result,
-    agent::{AgentControl, AgentSettings},
+    agent::AgentSettings,
     config::{ConfigSnapshot, ProviderProtocol},
     model::{CachePart, CacheSource, ModelContent, ModelMessage},
 };
 
 use super::{
-    Factory, InstalledResources, Runtime, ToolChangeUncertain, check_cancel,
+    ConfigurationCommitted, Factory, InstalledResources, Runtime, ToolChangeUncertain,
+    check_cancel,
     history::{Append, compute, message_record, object},
     tool_schema,
 };
@@ -192,11 +193,11 @@ impl Runtime {
         self.check_not_fenced()?;
         check_cancel(cancel)?;
         let (config, generation) = self.factory.configuration()?;
-        let new_generation = self.prompt.resources.generation != generation;
+        let new_generation = self.request_blocked || self.prompt.resources.generation != generation;
         if incoming.is_none() && !new_generation {
             return Ok(());
         }
-        let steer = steer(config.as_ref());
+        let mut enabled_steer = steer(config.as_ref());
         let mut settings = incoming.unwrap_or_else(|| self.settings.as_ref().clone());
         let changed_model = validate_model(config.as_ref(), &self.settings, &settings)?;
         if new_generation || changed_model {
@@ -221,13 +222,13 @@ impl Runtime {
                 .await?,
             );
         }
-        let current = self.control.request_snapshot()?.prefix.messages;
+        let current = self.control.stored_prefix()?.messages;
         let prompt_changed = new_generation
             || self.settings.system_prompt != settings.system_prompt
             || self.settings.append_system_prompt != settings.append_system_prompt
             || self.settings.rule_patterns != settings.rule_patterns
             || self.settings.skill_patterns != settings.skill_patterns;
-        let (replacement, mut messages) = if prompt_changed {
+        let (mut replacement, mut messages) = if prompt_changed {
             let prompt = self
                 .factory
                 .load_prompt(&settings, generation, cancel)
@@ -264,6 +265,7 @@ impl Runtime {
         };
         self.factory.check_generation(generation)?;
         check_cancel(cancel)?;
+        let mut committed_error = None;
         if let Some(content) = reminder {
             let record = message_record(
                 "user",
@@ -286,7 +288,7 @@ impl Runtime {
                             ),
                             source: Some(
                                 ToolChangeUncertain {
-                                    reminder_uuid,
+                                    reminder_uuid: reminder_uuid.clone(),
                                     write_error: error,
                                 }
                                 .into(),
@@ -296,18 +298,67 @@ impl Runtime {
                         error
                     }
                 })?;
+            if self.factory.check_generation(generation).is_err() {
+                match self
+                    .reprepare_committed_prompt(&settings, messages.clone())
+                    .await
+                {
+                    Ok((prompt, prefix, steer)) => {
+                        replacement = Some(prompt);
+                        messages = prefix;
+                        enabled_steer = steer;
+                    }
+                    Err(refresh_error) => {
+                        committed_error = Some(ConfigurationCommitted {
+                            reminder_uuid,
+                            refresh_error,
+                        });
+                    }
+                }
+            }
         }
         if !active {
             self.declared_tools = tools.clone();
         }
         self.settings = Arc::new(settings);
         self.tools = tools;
-        self.steer = steer;
+        self.steer = enabled_steer;
+        self.request_blocked = committed_error.is_some();
         if let Some(prompt) = replacement {
             self.prompt = prompt;
         }
         self.install_prefix(messages);
-        Ok(())
+        committed_error.map_or(Ok(()), |error| {
+            Err(GatewayError {
+                kind: ErrorKind::Unavailable,
+                detail: error.to_string(),
+                source: Some(error.into()),
+            })
+        })
+    }
+
+    async fn reprepare_committed_prompt(
+        &self,
+        settings: &AgentSettings,
+        messages: Arc<[ModelMessage]>,
+    ) -> Result<(Prompt, Arc<[ModelMessage]>, bool)> {
+        let (config, generation) = self.factory.configuration()?;
+        self.factory
+            .check_provider(config.as_ref(), &settings.model.provider_name)?;
+        let token = CancellationToken::new();
+        let prompt = self
+            .factory
+            .load_prompt(settings, generation, &token)
+            .await?;
+        let (prompt, prefix) = compute(&self.factory.workers, &token, move || {
+            let prefix = std::iter::once(prompt.message())
+                .chain(messages.iter().skip(1).cloned())
+                .collect();
+            Ok((prompt, prefix))
+        })
+        .await?;
+        self.factory.check_generation(generation)?;
+        Ok((prompt, prefix, steer(config.as_ref())))
     }
 }
 

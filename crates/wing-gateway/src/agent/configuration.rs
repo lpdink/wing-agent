@@ -44,6 +44,14 @@ pub struct ToolChangeUncertain {
     pub write_error: GatewayError,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("tool reminder {reminder_uuid} committed, but request resources could not be refreshed")]
+pub struct ConfigurationCommitted {
+    pub reminder_uuid: String,
+    #[source]
+    pub refresh_error: GatewayError,
+}
+
 pub struct ConfigurationReceipt(oneshot::Receiver<Result<()>>);
 
 impl ConfigurationReceipt {
@@ -117,10 +125,14 @@ impl SessionControl {
 impl Runtime {
     /// S3 calls this with exclusive ownership when idle or after a turn settles.
     pub async fn take_up_configuration(&mut self) -> Result<()> {
+        self.take_configuration(true).await
+    }
+
+    pub(super) async fn take_configuration(&mut self, idle: bool) -> Result<()> {
         let pending = self.control.updates.0.lock().unwrap().pending.take();
         if let Some(pending) = pending {
             let result = self
-                .apply_configuration(pending.context, pending.update, &pending.cancel)
+                .apply_configuration(pending.context, pending.update, idle, &pending.cancel)
                 .await;
             let fatal = result
                 .as_ref()
@@ -139,6 +151,7 @@ impl Runtime {
         &mut self,
         context: RequestContext,
         update: ConfigurationUpdate,
+        idle: bool,
         cancel: &CancellationToken,
     ) -> Result<()> {
         self.check_not_fenced()?;
@@ -151,17 +164,24 @@ impl Runtime {
             } => (Some(*settings), rebind_tools),
         };
         let result = async {
-            if self.reload {
+            if self.reload || (idle && self.compaction.owner.is_some()) {
                 self.reconcile_history(&context, cancel).await?;
             }
             self.refresh_configuration(incoming, rebind, cancel).await
         }
         .await;
-        if let Err(error) = &result
-            && error.kind == ErrorKind::WriteUncertain
-        {
-            self.fence();
-            self.publish_failure(&context, error);
+        if let Err(error) = &result {
+            if error.kind == ErrorKind::WriteUncertain {
+                self.fence();
+            }
+            if error.kind == ErrorKind::WriteUncertain
+                || error
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| source.is::<ConfigurationCommitted>())
+            {
+                self.publish_failure(&context, error);
+            }
         }
         result
     }

@@ -12,8 +12,8 @@ mod tool_schema;
 mod tools;
 
 pub use configuration::{
-    ConfigurationReceipt, ConfigurationUpdate, InstalledConfiguration, InstalledResources,
-    ToolChangeUncertain,
+    ConfigurationCommitted, ConfigurationReceipt, ConfigurationUpdate, InstalledConfiguration,
+    InstalledResources, ToolChangeUncertain,
 };
 pub use control::{AnswerClaim, SessionControl};
 
@@ -109,6 +109,7 @@ pub struct Runtime {
     fenced: bool,
     draft_reset: u64,
     provider_attempt: Option<u32>,
+    request_blocked: bool,
     window: compact::Window,
     compaction: compact::Compaction,
 }
@@ -178,6 +179,7 @@ impl Factory {
             fenced: false,
             draft_reset: 0,
             provider_attempt: None,
+            request_blocked: false,
             window: compact::Window::default(),
             compaction: compact::Compaction::with_owner(owner),
         };
@@ -223,6 +225,7 @@ impl Agent for Runtime {
                 settings: Box::new(settings),
                 rebind_tools: false,
             },
+            true,
             cancel,
         )
         .await
@@ -278,6 +281,10 @@ impl Agent for Runtime {
         }
         match work {
             Ok(End::Interrupted) => self.interrupted(),
+            Ok(End::FailedProvider(error)) => {
+                self.settle(&context, turn, "error_during_execution", Some(error.detail))
+                    .await
+            }
             Ok(End::Success) => self.settle(&context, turn, "success", None).await,
             Ok(End::MaxTurns) => {
                 let limit = self.settings.max_turns.unwrap_or_default();
@@ -380,11 +387,11 @@ impl Turn {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
 enum End {
     Success,
     MaxTurns,
     Interrupted,
+    FailedProvider(GatewayError),
 }
 
 impl Runtime {
@@ -438,6 +445,7 @@ impl Runtime {
                 resources: self.prompt.resources.clone(),
                 executable_tools: self.tools.clone(),
             },
+            self.request_blocked,
         );
     }
 
@@ -453,7 +461,7 @@ impl Runtime {
         turn: &mut Turn,
         cancel: &CancellationToken,
     ) -> Result<End> {
-        if let Err(error) = self.take_up_configuration().await {
+        if let Err(error) = self.take_configuration(false).await {
             self.publish_dropped(&input.context, &input.messages);
             return Err(error);
         }
@@ -477,7 +485,7 @@ impl Runtime {
             if cancel.is_cancelled() {
                 return Ok(End::Interrupted);
             }
-            self.take_up_configuration().await?;
+            self.take_configuration(false).await?;
             if !self.can_call(turn.rounds) {
                 return Ok(End::MaxTurns);
             }
@@ -513,9 +521,16 @@ impl Runtime {
                 }
                 other => other?,
             };
+            let generation_settings = self.settings.clone();
             let mut generated = match generated {
                 Generation::Complete(generated) => generated,
-                Generation::Interrupted(partial) => {
+                Generation::Interrupted {
+                    partial,
+                    terminal_error,
+                } => {
+                    if terminal_error.is_some() {
+                        turn.record_usage(partial.usage.as_ref());
+                    }
                     if !partial.blocks.is_empty() {
                         let calls = partial.calls();
                         let executions = calls
@@ -527,11 +542,12 @@ impl Runtime {
                             partial,
                             calls,
                             executions,
+                            &generation_settings,
                             &CancellationToken::new(),
                         )
                         .await?;
                     }
-                    return Ok(End::Interrupted);
+                    return Ok(terminal_error.map_or(End::Interrupted, End::FailedProvider));
                 }
                 Generation::MaxTurns => return Ok(End::MaxTurns),
                 Generation::Incomplete { .. } => {
@@ -545,6 +561,9 @@ impl Runtime {
             }
             turn.record_usage(generated.usage.as_ref());
             if !calls.is_empty() {
+                if !cancel.is_cancelled() {
+                    self.take_configuration(false).await?;
+                }
                 self.journal
                     .reserve_tools(Space {
                         bytes: generated
@@ -555,7 +574,9 @@ impl Runtime {
                     })
                     .await?;
             }
-            let executions = self.execute_batch(&context, &calls, cancel).await;
+            let executions = self
+                .execute_batch(&context, &calls, &generation_settings, cancel)
+                .await;
             let stopped = cancel.is_cancelled();
             if stopped {
                 generated.stop_reason = Some("interrupted".into());
@@ -567,6 +588,7 @@ impl Runtime {
                     generated,
                     calls,
                     executions,
+                    &generation_settings,
                     &CancellationToken::new(),
                 )
                 .await?;
@@ -587,7 +609,7 @@ impl Runtime {
                 return Ok(End::Interrupted);
             }
             turn.rounds += 1;
-            self.take_up_configuration().await?;
+            self.take_configuration(false).await?;
             if executed {
                 just_compacted = self.steer(input, turn.rounds, cancel).await?;
             }
@@ -810,7 +832,7 @@ impl Runtime {
         kind: Append,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let current = self.control.request_snapshot()?.prefix.messages;
+        let current = self.control.stored_prefix()?.messages;
         let messages = self
             .append_messages(current, records, kind, cancel, || Ok(()))
             .await?;
@@ -843,8 +865,9 @@ impl Runtime {
                 ))
             })
             .await?;
-        precommit()?;
-        self.journal.append(records, kind, cancel).await?;
+        self.journal
+            .append_checked(records, kind, cancel, precommit)
+            .await?;
         self.window.records.extend(raw);
         self.window.estimate = self.window.estimate.saturating_add(estimate);
         Ok(messages)
@@ -875,11 +898,12 @@ impl Runtime {
         generated: Generated,
         calls: Vec<ToolCall>,
         executions: Vec<Execution>,
+        generation_settings: &AgentSettings,
         cancel: &CancellationToken,
     ) -> Result<Vec<Execution>> {
         let calls_count = calls.len();
-        let model = self.settings.model.model_name.clone();
-        let workspace = self.settings.workspace.clone();
+        let model = generation_settings.model.model_name.clone();
+        let workspace = generation_settings.workspace.clone();
         let ctx = context.clone();
         let (records, events, executions, prompt_tokens) = compute(&self.factory.workers, cancel, move || {
             let record = assistant_record(&generated, &model, workspace.as_deref());

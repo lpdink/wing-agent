@@ -53,8 +53,14 @@ pub struct SessionControl {
     pub(super) session_id: String,
     pub(super) waiters: Mutex<HashMap<String, Waiter>>,
     pub(super) progress: RwLock<Option<Arc<dyn ModelProgress>>>,
-    pub(super) request: RwLock<Option<(AgentRequestSnapshot, InstalledConfiguration)>>,
+    pub(super) request: RwLock<Option<PublishedRequest>>,
     pub(super) updates: Updates,
+}
+
+pub(super) struct PublishedRequest {
+    request: AgentRequestSnapshot,
+    configuration: InstalledConfiguration,
+    blocked: bool,
 }
 
 impl SessionControl {
@@ -64,10 +70,15 @@ impl SessionControl {
 
     pub(super) fn set_request(
         &self,
-        snapshot: AgentRequestSnapshot,
-        resources: InstalledConfiguration,
+        request: AgentRequestSnapshot,
+        configuration: InstalledConfiguration,
+        blocked: bool,
     ) {
-        let previous = self.request.write().unwrap().replace((snapshot, resources));
+        let previous = self.request.write().unwrap().replace(PublishedRequest {
+            request,
+            configuration,
+            blocked,
+        });
         drop(previous);
     }
 
@@ -81,7 +92,17 @@ impl SessionControl {
             .read()
             .unwrap()
             .as_ref()
-            .map(|(_, resources)| resources.clone())
+            .filter(|request| !request.blocked)
+            .map(|request| request.configuration.clone())
+            .ok_or_else(no_request)
+    }
+
+    pub(super) fn stored_prefix(&self) -> Result<crate::boundary::model::RequestSnapshot> {
+        self.request
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|state| state.request.prefix.clone())
             .ok_or_else(no_request)
     }
 
@@ -194,7 +215,11 @@ impl AgentControl for SessionControl {
 
     fn request_snapshot(&self) -> Result<AgentRequestSnapshot> {
         let request = self.request.read().unwrap();
-        let (request, _) = request.as_ref().ok_or_else(no_request)?;
+        let request = &request
+            .as_ref()
+            .filter(|request| !request.blocked)
+            .ok_or_else(no_request)?
+            .request;
         Ok(AgentRequestSnapshot {
             prefix: request.prefix.clone(),
             model: request.model.clone(),

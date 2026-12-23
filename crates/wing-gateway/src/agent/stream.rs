@@ -132,8 +132,13 @@ impl Generated {
 
 pub(super) enum Generation {
     Complete(Generated),
-    Interrupted(Generated),
-    Incomplete { attempt: Option<u32> },
+    Interrupted {
+        partial: Generated,
+        terminal_error: Option<GatewayError>,
+    },
+    Incomplete {
+        attempt: Option<u32>,
+    },
     MaxTurns,
 }
 
@@ -165,7 +170,7 @@ impl Runtime {
         for attempt in 0..=retries {
             if attempt > 0 {
                 check_cancel(cancel)?;
-                self.take_up_configuration().await?;
+                self.take_configuration(false).await?;
                 if !self.can_call(turn.rounds) {
                     return Ok(Generation::MaxTurns);
                 }
@@ -204,7 +209,7 @@ impl Runtime {
                         )
                     }
                 }
-                Generation::Interrupted(partial) => return Ok(Generation::Interrupted(partial)),
+                interrupted @ Generation::Interrupted { .. } => return Ok(interrupted),
                 Generation::Incomplete { attempt } => (
                     "Provider stream ended without authoritative content blocks.",
                     attempt,
@@ -220,10 +225,10 @@ impl Runtime {
             let retry_in_s = (3.0 * 2.0_f64.powi(attempt.min(30) as i32)).min(delay_cap);
             let _ = self.journal.publish(event(context, "notice", object(json!({
                 "level": "warning", "message": format!("{problem} Retrying in {retry_in_s} seconds."),
-                "attempt": attempt + 1, "max_attempts": retries.saturating_add(1), "retry_in_s": retry_in_s,
+                "attempt": attempt + 1, "max_attempts": retries, "retry_in_s": retry_in_s,
             }))));
             tokio::select! {
-                _ = cancel.cancelled() => return Ok(Generation::Interrupted(Generated::default())),
+                _ = cancel.cancelled() => return Ok(Generation::Interrupted { partial: Generated::default(), terminal_error: None }),
                 _ = tokio::time::sleep(Duration::from_secs_f64(retry_in_s)) => {},
             }
         }
@@ -267,6 +272,7 @@ impl Runtime {
             }
             other => other?,
         };
+        call.frames = Box::pin(call.frames.fuse());
         let mut seen_attempt = None;
         let mut latest_usage = None;
         let mut stop = None;
@@ -275,7 +281,7 @@ impl Runtime {
         loop {
             let next = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return self.interrupted_stream(context, &mut call, &child, seen_attempt, latest_usage).await,
+                _ = cancel.cancelled() => return self.interrupted_stream(context, call, child, seen_attempt, latest_usage, None).await,
                 frame = call.frames.next() => frame,
             };
             let Some(next) = next else {
@@ -284,9 +290,17 @@ impl Runtime {
                 });
             };
             let frame = match next {
-                Err(error) if error.kind == ErrorKind::Cancelled && cancel.is_cancelled() => {
+                Err(error) if cancel.is_cancelled() => {
+                    let terminal_error = (error.kind != ErrorKind::Cancelled).then_some(error);
                     return self
-                        .interrupted_stream(context, &mut call, &child, seen_attempt, latest_usage)
+                        .interrupted_stream(
+                            context,
+                            call,
+                            child,
+                            seen_attempt,
+                            latest_usage,
+                            terminal_error,
+                        )
                         .await;
                 }
                 Err(error) if is_incomplete_generation(&error) => {
@@ -470,27 +484,42 @@ impl Runtime {
     async fn interrupted_stream(
         &mut self,
         context: &RequestContext,
-        call: &mut ModelCall,
-        cancel: &CancellationToken,
+        mut call: ModelCall,
+        cancel: CancellationToken,
         seen_attempt: Option<u32>,
         usage: Option<Usage>,
+        mut terminal_error: Option<GatewayError>,
     ) -> Result<Generation> {
-        let snapshot = interrupt_snapshot(call, cancel).await?;
-        let usage = if snapshot.attempt == seen_attempt {
-            usage
-        } else {
-            self.reset_provider_draft(context, seen_attempt).await?;
-            None
-        };
-        compute(
+        cancel.cancel();
+        while let Some(frame) = call.frames.next().await {
+            if let Err(error) = frame
+                && error.kind != ErrorKind::Cancelled
+            {
+                terminal_error.get_or_insert(error);
+            }
+        }
+        // The fused stream is exhausted. S5 only materializes its sealed progress here.
+        let (attempt, partial) = compute(
             &self.factory.workers,
             &CancellationToken::new(),
             move || {
+                let snapshot = tokio::runtime::Handle::current()
+                    .block_on(interrupt_snapshot(&mut call, &cancel))?;
                 measure_blocks(&snapshot.blocks)?;
-                Ok(Generation::Interrupted(partial(snapshot.blocks, usage)))
+                let usage = (snapshot.attempt == seen_attempt)
+                    .then_some(usage)
+                    .flatten();
+                Ok((snapshot.attempt, partial(snapshot.blocks, usage)))
             },
         )
-        .await
+        .await?;
+        if attempt != seen_attempt {
+            self.reset_provider_draft(context, seen_attempt).await?;
+        }
+        Ok(Generation::Interrupted {
+            partial,
+            terminal_error,
+        })
     }
 }
 
