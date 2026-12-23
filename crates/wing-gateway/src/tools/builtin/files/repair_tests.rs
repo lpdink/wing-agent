@@ -171,3 +171,56 @@ fn file_capacity_reports_a_complete_empty_previous_revision() {
     assert_eq!(result.facts[0]["old_text"], "");
     assert_eq!(result.facts[0]["new_text"], "replacement");
 }
+
+#[test]
+fn revision_reads_reject_a_truncated_open_file_before_a_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("text");
+    fs::write(&target, b"old revision").unwrap();
+    let meta = fs::metadata(&target).unwrap();
+    let mut edit = Snapshot::open(&target, &target, &meta, Tool::Edit)
+        .ok()
+        .unwrap();
+    let mut write = Snapshot::open(&target, &target, &meta, Tool::Write)
+        .ok()
+        .unwrap();
+    fs::write(&target, b"editor").unwrap();
+    let cancel = CancellationToken::new();
+    for outcome in [
+        edit.edit_text(&target, &cancel).map(|_| ()),
+        write.write_preview(&target, &cancel).map(|_| ()),
+    ] {
+        assert!(
+            matches!(outcome, Err(super::super::Failure::Infrastructure(error)) if error.kind == ErrorKind::Conflict)
+        );
+    }
+    assert!(
+        matches!(Snapshot::open(&target, &target, &meta, Tool::Write),
+        Err(super::super::Failure::Infrastructure(error)) if error.kind == ErrorKind::Conflict)
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"editor");
+}
+
+#[test]
+fn invalid_utf8_and_large_old_edit_leave_the_original_bytes_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("text");
+    let cancel = CancellationToken::new();
+    let edit =
+        Arguments(serde_json::from_value(json!({"old_string":"x","new_string":"z"})).unwrap());
+    let write = Arguments(serde_json::from_value(json!({"content":"valid"})).unwrap());
+    for previous in [b"x\xe2\x82".to_vec(), vec![b'x'; MUTATION_MAX + 1]] {
+        fs::write(&target, &previous).unwrap();
+        assert!(matches!(
+            mutate(&target, &target, Tool::Edit, &edit, "e", &cancel),
+            Err(super::super::Failure::Tool(_))
+        ));
+        assert_eq!(fs::read(&target).unwrap(), previous);
+    }
+    fs::write(&target, b"x\xe2\x82").unwrap();
+    let written = mutate_ok(mutate(&target, &target, Tool::Write, &write, "w", &cancel));
+    assert!(written.success);
+    assert!(written.facts[0].get("old_text").is_none());
+    assert_eq!(written.facts[0]["new_text"], "valid");
+    assert_eq!(fs::read(&target).unwrap(), b"valid");
+}

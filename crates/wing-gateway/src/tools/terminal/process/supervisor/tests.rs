@@ -57,3 +57,54 @@ fn closes_after_a_real_child_exits() {
     assert!(progress.done);
     assert_eq!(progress.exit.unwrap().signal, Some(libc::SIGTERM));
 }
+
+#[test]
+fn pending_protocol_preserves_exit_and_replaces_the_fault_status() {
+    let launch = Launch::new().unwrap();
+    let peer = launch.peer.try_clone().unwrap();
+    let send_packet = |packet| send(peer.as_raw_fd(), packet).unwrap();
+    send_packet([PID, 123, 0]);
+    let (pid, supervisor) = launch.started().unwrap();
+    assert_eq!(pid, 123);
+    send_packet([EXIT, 0, libc::SIGTERM]);
+    send_packet([PENDING, libc::EIO, 0]);
+    let progress = supervisor.progress().unwrap();
+    assert_eq!(progress.error, Some(libc::EIO));
+    assert_eq!(progress.exit.unwrap().signal, Some(libc::SIGTERM));
+    assert!(!progress.done);
+    send_packet([PENDING, 0, 0]);
+    send_packet([DONE, 0, 0]);
+    drop(peer);
+    let progress = supervisor.progress().unwrap();
+    assert!(progress.error.is_none() && progress.done);
+    assert_eq!(progress.exit.unwrap().signal, Some(libc::SIGTERM));
+}
+
+#[test]
+fn split_proc_children_and_invalid_pids_never_fake_a_complete_snapshot() {
+    use std::io::{Seek, Write};
+
+    for (text, expected) in [
+        ("12 34", Some(vec![12, 34])),
+        ("2147483648 ", None),
+        ("12 invalid", None),
+    ] {
+        let mut data = tempfile::tempfile().unwrap();
+        data.write_all(&vec![b' '; 4095]).unwrap();
+        data.write_all(text.as_bytes()).unwrap();
+        data.rewind().unwrap();
+        let mut seen = Vec::new();
+        let result = read_children(data.as_raw_fd(), &mut |pid| {
+            seen.push(pid);
+            Ok(())
+        });
+        if let Some(expected) = expected {
+            assert_eq!(result.unwrap(), expected.len());
+            assert_eq!(seen, expected);
+        } else {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+    }
+    let unopened = read_children(-1, &mut |_| unreachable!()).unwrap_err();
+    assert_eq!(unopened.raw_os_error(), Some(libc::EBADF));
+}

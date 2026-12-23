@@ -1813,3 +1813,43 @@ async fn terminal_rejects_an_invalid_utf8_frame_with_a_protocol_reason() {
     );
     rig.finish().await;
 }
+
+#[tokio::test]
+async fn websocket_oversize_and_fragment_errors_keep_the_shell_available() {
+    use tokio_tungstenite::tungstenite::protocol::frame::{
+        Frame,
+        coding::{Data, OpCode},
+    };
+
+    let rig = Rig::start(false).await;
+    let terminal = rig.create().await;
+    let tid = id(&terminal);
+    for (frame, code, reason) in [
+        (
+            Message::Binary(Bytes::from(vec![0; (16 << 20) + 1])),
+            1009,
+            "terminal frame too large",
+        ),
+        (
+            Message::Frame(Frame::message(
+                Bytes::from_static(b"unstarted"),
+                OpCode::Data(Data::Continue),
+                true,
+            )),
+            1002,
+            "invalid terminal frame",
+        ),
+    ] {
+        let mut viewer = rig.open(tid, "80", "24", None, None).await.unwrap();
+        attached(&mut viewer).await;
+        viewer.send(frame).await.unwrap();
+        closed(&mut viewer, code, reason).await;
+    }
+    let mut healthy = rig.open(tid, "80", "24", None, None).await.unwrap();
+    attached(&mut healthy).await;
+    shell(&mut healthy, "printf 'healthy-%s\\n' terminal\r").await;
+    read_until(&mut healthy, b"healthy-terminal\r\n").await;
+    healthy.close(None).await.unwrap();
+    assert_eq!(rig.close(tid).await, json!({"ok":true,"closed":true}));
+    rig.finish().await;
+}
