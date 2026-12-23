@@ -100,6 +100,14 @@ impl Tools {
         self.terminals.clone()
     }
 
+    /// Lets an earlier runtime owner report cleanup pending while its calls still own their results.
+    pub async fn wait_for_pending_cleanup(&self) -> GatewayError {
+        tokio::select! {
+            error = self.builtins.wait_for_pending_cleanup() => error,
+            error = self.terminals.wait_for_pending_cleanup() => error,
+        }
+    }
+
     pub fn remote_tool_host_count(&self) -> usize {
         self.host.count()
     }

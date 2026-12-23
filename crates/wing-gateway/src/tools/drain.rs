@@ -16,6 +16,15 @@ struct State {
     warning: Option<String>,
 }
 
+impl State {
+    fn pending_error(&self) -> Option<GatewayError> {
+        self.pending
+            .values()
+            .next()
+            .map(|error| GatewayError::new(ErrorKind::Unavailable, error.clone()))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Cleanup(watch::Sender<State>);
 
@@ -47,22 +56,27 @@ impl Cleanup {
         });
     }
 
-    pub(super) async fn drain(&self, tasks: &TaskTracker) -> Result<Option<GatewayError>> {
+    pub(super) async fn wait_for_pending(&self) -> GatewayError {
         let mut updates = self.0.subscribe();
-        let state = tokio::select! {
+        let state = updates
+            .wait_for(|state| !state.pending.is_empty())
+            .await
+            .expect("cleanup state sender is retained");
+        state.pending_error().expect("pending cleanup observed")
+    }
+
+    pub(super) async fn drain(&self, tasks: &TaskTracker) -> Result<Option<GatewayError>> {
+        tokio::select! {
             biased;
-            () = tasks.wait() => self.0.borrow(),
-            pending = updates.wait_for(|state| !state.pending.is_empty()) => {
-                pending.expect("cleanup state sender is retained")
-            }
-        };
-        if let Some(error) = state.pending.values().next() {
-            return Err(GatewayError::new(ErrorKind::Unavailable, error.clone()));
+            () = tasks.wait() => {
+                let state = self.0.borrow();
+                if let Some(error) = state.pending_error() {
+                    return Err(error);
+                }
+                Ok(state.warning.as_ref().map(|error| GatewayError::new(ErrorKind::Internal, error.clone())))
+            },
+            error = self.wait_for_pending() => Err(error),
         }
-        Ok(state
-            .warning
-            .as_ref()
-            .map(|error| GatewayError::new(ErrorKind::Internal, error.clone())))
     }
 }
 

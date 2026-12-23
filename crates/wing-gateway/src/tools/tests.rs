@@ -976,3 +976,77 @@ async fn panicking_process_operation_is_reported_to_the_owner() {
     let error = result.unwrap_err();
     assert_eq!(error.to_string(), "cleanup failure");
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn empty_scan_is_retried_when_a_parent_forks_after_enumeration() {
+    use super::process::{Members, Scan, confirm_empty, fork_count, live_members, signal_group};
+    use std::process::Stdio;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        process::Command,
+    };
+
+    let mut command = Command::new("/bin/sh");
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut parent = command
+        .args([
+            "-c",
+            "read marker; sleep 30 </dev/null >/dev/null 2>&1 & printf '%s\\n' $!",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let sid = parent.id().unwrap() as i32;
+    let generation = fork_count().unwrap();
+    let snapshot = [sid];
+    parent
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"continue\n")
+        .await
+        .unwrap();
+    let job: i32 = timeout(
+        WAIT,
+        BufReader::new(parent.stdout.take().unwrap())
+            .lines()
+            .next_line(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap()
+    .parse()
+    .unwrap();
+    parent.wait().await.unwrap();
+    assert_eq!(unsafe { libc::getsid(job) }, sid);
+    let owner = Members::Session(sid);
+    let stale_live = snapshot
+        .into_iter()
+        .filter(|&pid| unsafe { libc::getsid(pid) } == sid)
+        .count();
+    assert_eq!(stale_live, 0);
+    assert!(matches!(
+        confirm_empty(stale_live, generation, fork_count).unwrap(),
+        Scan::Changed
+    ));
+    assert_eq!(live_members(owner, None).await.unwrap(), 1);
+    signal_group(sid, libc::SIGKILL).unwrap();
+    timeout(WAIT, async {
+        while live_members(owner, None).await.unwrap() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}

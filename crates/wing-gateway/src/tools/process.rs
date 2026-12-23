@@ -1,4 +1,4 @@
-use std::io;
+use std::{io, time::Duration};
 
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -53,14 +53,104 @@ fn vanished(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
 }
 
+pub(super) enum Scan {
+    Count(usize),
+    Changed,
+}
+
 pub(super) async fn live_members(owner: Members, signal: Option<i32>) -> io::Result<usize> {
-    tokio::task::spawn_blocking(move || scan_members(owner, signal))
-        .await
-        .map_err(io::Error::other)?
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let scan = tokio::task::spawn_blocking(move || scan_members(owner, signal))
+            .await
+            .map_err(io::Error::other)??;
+        match scan {
+            Scan::Count(live) => return Ok(live),
+            Scan::Changed if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Scan::Changed => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "processes started during membership checks",
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn confirm_empty(
+    live: usize,
+    generation: u64,
+    after: impl FnOnce() -> io::Result<u64>,
+) -> io::Result<Scan> {
+    if live != 0 || generation == after()? {
+        Ok(Scan::Count(live))
+    } else {
+        Ok(Scan::Changed)
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn scan_members(owner: Members, signal: Option<i32>) -> io::Result<usize> {
+pub(super) fn fork_count() -> io::Result<u64> {
+    std::fs::read_to_string("/proc/stat")?
+        .lines()
+        .find_map(|line| line.strip_prefix("processes "))
+        .and_then(|count| count.parse().ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing Linux process creation counter",
+            )
+        })
+}
+
+#[cfg(target_os = "linux")]
+fn verify_proc_view() -> io::Result<()> {
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    let namespace_pid = status.lines().find_map(|line| line.strip_prefix("NSpid:"));
+    let mut pids = namespace_pid.unwrap_or_default().split_ascii_whitespace();
+    if pids.next().and_then(|pid| pid.parse().ok()) != Some(std::process::id())
+        || pids.next().is_some()
+    {
+        return Err(io::Error::other(
+            "/proc does not match the gateway PID namespace",
+        ));
+    }
+    let proc_root = std::fs::File::open("/proc")?;
+    let mount_id = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", proc_root.as_raw_fd()))?;
+    let mount_id = mount_id
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .map(str::trim);
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
+    let visible = mounts.lines().any(|record| {
+        let mut options = record.split_ascii_whitespace();
+        let id = options.next();
+        let fs = options.by_ref().skip_while(|field| *field != "-").nth(1);
+        id.is_some()
+            && id == mount_id
+            && fs == Some("proc")
+            && options.nth(1).is_some_and(|values| {
+                !values
+                    .split(',')
+                    .any(|v| v.starts_with("hidepid=") && !matches!(v, "hidepid=0" | "hidepid=off"))
+            })
+    });
+    if !visible {
+        return Err(io::Error::other(
+            "/proc does not provide an unrestricted process view",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn scan_members(owner: Members, signal: Option<i32>) -> io::Result<Scan> {
+    verify_proc_view()?;
+    // Taking a second fork count prevents a parent exit from hiding a newly born child.
+    let generation = fork_count()?;
     let mut live = 0;
     for entry in std::fs::read_dir("/proc")? {
         let Some(pid) = entry?
@@ -78,7 +168,7 @@ fn scan_members(owner: Members, signal: Option<i32>) -> io::Result<usize> {
         }
         live += 1;
     }
-    Ok(live)
+    confirm_empty(live, generation, fork_count)
 }
 
 #[cfg(target_os = "linux")]
@@ -150,78 +240,30 @@ fn signal_member(pid: i32, owner: Members, signal: i32) -> io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn scan_members(owner: Members, signal: Option<i32>) -> io::Result<usize> {
-    let output = std::process::Command::new("/bin/ps")
-        .args(["-ax", "-o", "pid="])
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::other("ps did not list PTY processes"));
-    }
-    let mut live = 0;
-    for pid in String::from_utf8_lossy(&output.stdout)
-        .split_ascii_whitespace()
-        .filter_map(|pid| pid.parse::<i32>().ok())
-    {
-        if !owner.includes(pid) {
-            continue;
-        }
-        let Some(stamp) = mac_identity(pid, owner)? else {
-            continue;
-        };
-        if let Some(signal) = signal
-            && mac_identity(pid, owner)? == Some(stamp)
-            && owner.includes(pid)
-        {
-            signal_result(unsafe { libc::kill(pid, signal) })?;
-        }
-        live += 1;
-    }
-    Ok(live)
-}
-
+#[path = "process_darwin.rs"]
+mod darwin;
 #[cfg(target_os = "macos")]
-fn mac_identity(pid: i32, owner: Members) -> io::Result<Option<(u64, u64)>> {
-    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-    let result = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            size,
-        )
-    };
-    if result != size {
-        let error = io::Error::last_os_error();
-        return if owner.includes(pid) {
-            Err(error)
-        } else {
-            Ok(None)
-        };
-    }
-    let info = unsafe { info.assume_init() };
-    const SZOMB: u32 = 5;
-    Ok((info.pbi_status != SZOMB).then_some((info.pbi_start_tvsec, info.pbi_start_tvusec)))
-}
+use darwin::scan_members;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn scan_members(owner: Members, _signal: Option<i32>) -> io::Result<usize> {
+fn scan_members(owner: Members, _signal: Option<i32>) -> io::Result<Scan> {
     let output = std::process::Command::new("ps")
         .args(["-A", "-o", "pid=", "-o", "s="])
         .output()?;
     if !output.status.success() {
         return Err(io::Error::other("ps did not list subprocesses"));
     }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter(|line| {
-            let mut fields = line.split_ascii_whitespace();
-            let pid = fields.next().and_then(|field| field.parse::<i32>().ok());
-            pid.is_some_and(|pid| owner.includes(pid))
-                && fields.next().is_some_and(|state| state != "Z")
-        })
-        .count())
+    Ok(Scan::Count(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| {
+                let mut fields = line.split_ascii_whitespace();
+                let pid = fields.next().and_then(|field| field.parse::<i32>().ok());
+                pid.is_some_and(|pid| owner.includes(pid))
+                    && fields.next().is_some_and(|state| state != "Z")
+            })
+            .count(),
+    ))
 }
 
 pub(super) fn signal_group(group: i32, signal: i32) -> io::Result<()> {

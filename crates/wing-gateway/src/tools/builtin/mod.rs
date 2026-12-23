@@ -375,6 +375,10 @@ impl ToolExecutor for Builtins {
 }
 
 impl Builtins {
+    pub(super) async fn wait_for_pending_cleanup(&self) -> GatewayError {
+        self.state.cleanup.wait_for_pending().await
+    }
+
     pub(super) async fn drain(&self) -> Result<Option<GatewayError>> {
         self.stop();
         let result = self.state.cleanup.drain(&self.state.tasks).await?;

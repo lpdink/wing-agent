@@ -2900,15 +2900,23 @@ async fn bash_drain_retains_the_group_and_permit_across_failed_cleanup() {
     let resume = CancellationToken::new();
     let _resume_on_drop = resume.clone().drop_guard();
     *rig.tools.state.cleanup_gate.lock().unwrap() = Some(resume.clone());
+    let cancel = CancellationToken::new();
     let call = rig
         .launch(
             rig.request("Bash", json!({"command": TREE}), true),
-            CancellationToken::new(),
+            cancel.clone(),
         )
         .await;
     let ids = pids(&rig).await;
-    call.abort();
-    assert!(call.await.err().unwrap().is_cancelled());
+    cancel.cancel();
+    let reported = time::timeout(Duration::from_secs(2), rig.tools.wait_for_pending_cleanup())
+        .await
+        .unwrap();
+    assert_eq!(reported.kind, ErrorKind::Unavailable);
+    assert!(
+        !call.is_finished(),
+        "invocation released ownership before its process group settled"
+    );
     let pending = time::timeout(Duration::from_secs(2), rig.tools.drain())
         .await
         .unwrap()
@@ -2943,6 +2951,7 @@ async fn bash_drain_retains_the_group_and_permit_across_failed_cleanup() {
             .detail
             .contains("subprocess cleanup temporarily blocked")
     );
+    expect_error(call.await.unwrap(), ErrorKind::Internal);
     reclaimed(ids, &rig).await;
     assert_eq!(rig.tools.state.processes.available_permits(), MAX_PROCESSES);
 }

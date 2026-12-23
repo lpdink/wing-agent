@@ -1,9 +1,9 @@
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     io,
     path::PathBuf,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -74,13 +74,15 @@ pub struct Terminals {
     cleanup: Arc<Cleanup>,
     #[cfg(test)]
     cleanup_gate: Mutex<Option<CancellationToken>>,
+    #[cfg(test)]
+    io_panic: Mutex<Option<CancellationToken>>,
     pub(super) viewers: Arc<Semaphore>,
 }
 
 #[derive(Default)]
 struct Registry {
     live: IndexMap<String, Arc<Terminal>>,
-    closing: HashSet<String>,
+    closing: HashMap<String, Arc<Terminal>>,
 }
 
 #[derive(Clone, Copy)]
@@ -153,7 +155,7 @@ pub(super) struct Viewer {
 
 impl Drop for Viewer {
     fn drop(&mut self) {
-        let mut screen = self.terminal.screen.lock().unwrap();
+        let mut screen = self.terminal.screen();
         if screen
             .viewer
             .as_ref()
@@ -169,9 +171,14 @@ pub(super) struct Terminal {
     screen: Mutex<Screen>,
     close: CancellationToken,
     reap_reason: Mutex<Option<ReapReason>>,
-    close_result: watch::Sender<Option<std::result::Result<(), String>>>,
+    close_result: watch::Sender<Option<CloseProgress>>,
     input: mpsc::Sender<Input>,
     resize: watch::Sender<(Size, bool)>,
+}
+
+enum CloseProgress {
+    Pending(String),
+    Settled,
 }
 
 struct Input {
@@ -196,6 +203,8 @@ impl Terminals {
             cleanup: Arc::default(),
             #[cfg(test)]
             cleanup_gate: Mutex::default(),
+            #[cfg(test)]
+            io_panic: Mutex::default(),
             viewers: Arc::new(Semaphore::new(32)),
         })
     }
@@ -261,7 +270,7 @@ impl Terminals {
             .unwrap()
             .live
             .values()
-            .map(|term| term.screen.lock().unwrap().info.clone())
+            .map(|term| term.screen().info.clone())
             .collect()
     }
 
@@ -374,7 +383,7 @@ impl Terminals {
             let mut registry = self.registry.lock().unwrap();
             let id = loop {
                 let id = format!("t-{}", &Uuid::new_v4().simple().to_string()[..8]);
-                if !registry.live.contains_key(&id) && !registry.closing.contains(&id) {
+                if !registry.live.contains_key(&id) && !registry.closing.contains_key(&id) {
                     break id;
                 }
             };
@@ -404,7 +413,7 @@ impl Terminals {
                 term.begin_close();
             }
             if term.close.is_cancelled() {
-                registry.closing.insert(id.clone());
+                registry.closing.insert(id.clone(), term.clone());
             }
             (id, term, workers)
         };
@@ -413,16 +422,31 @@ impl Terminals {
         let cleanup = self.cleanup.clone();
         #[cfg(test)]
         let gate = self.cleanup_gate.lock().unwrap().clone();
+        #[cfg(test)]
+        let io_panic = self.io_panic.lock().unwrap().clone();
         drop(self);
-        let run = io_attempt(
-            term.io(&mut pty, workers, &stop),
-            "terminal I/O task panicked",
-        )
-        .await;
+        let run = term.io(&mut pty, workers, &stop);
+        #[cfg(test)]
+        let run = async {
+            let panic_requested = async {
+                match io_panic {
+                    Some(panic_requested) => panic_requested.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                result = run => result,
+                () = panic_requested => {
+                    let _screen = term.screen();
+                    panic!("terminal I/O panic with screen locked");
+                }
+            }
+        };
+        let run = io_attempt(run, "terminal I/O task panicked").await;
         let gateway = if let Some(service) = service.upgrade() {
             let mut registry = service.registry.lock().unwrap();
             if run.is_err() && registry.live.shift_remove(&id).is_some() {
-                registry.closing.insert(id.clone());
+                registry.closing.insert(id.clone(), term.clone());
             }
             stop.is_cancelled() && !term.close.is_cancelled()
         } else {
@@ -436,7 +460,7 @@ impl Terminals {
             term.close_viewer(Close(1011, "terminal I/O failed"));
         }
         let owner = Uuid::new_v4();
-        loop {
+        let exit = loop {
             let attempt = io_attempt(
                 async {
                     #[cfg(test)]
@@ -450,29 +474,28 @@ impl Terminals {
             .await;
             match attempt {
                 Ok((exit, diagnostic)) => {
-                    term.exited(exit);
                     if let Some(error) = diagnostic {
                         warning
                             .get_or_insert_with(|| format!("terminal {id} reap failed: {error}"));
                     }
-                    break;
+                    break exit;
                 }
                 Err(error) => {
-                    let detail = format!("terminal {id} cleanup failed: {error}");
+                    let detail = format!("terminal {id} cleanup is pending: {error}");
                     cleanup.pending(owner, &detail);
                     warning.get_or_insert_with(|| detail.clone());
-                    term.close_result.send_replace(Some(Err(detail)));
+                    term.close_result
+                        .send_replace(Some(CloseProgress::Pending(detail)));
                     tokio::time::sleep(RETRY_INTERVAL).await;
                 }
             }
-        }
+        };
         cleanup.settled(owner, warning.as_deref().filter(|_| stop.is_cancelled()));
-        let result = warning.map_or(Ok(()), Err);
+        term.exited(exit);
+        drop(slot);
         if let Some(service) = service.upgrade() {
             service.registry.lock().unwrap().closing.remove(&id);
-            if result.is_ok()
-                && let Some(reason) = *term.reap_reason.lock().unwrap()
-            {
+            if let Some(reason) = *term.reap_reason.lock().unwrap() {
                 let (counter, reason) = match reason {
                     ReapReason::Exited => (&service.reaped_exited, "exited"),
                     ReapReason::Idle => (&service.reaped_idle, "idle"),
@@ -481,20 +504,24 @@ impl Terminals {
                 tracing::info!(terminal_id = %id, reason, "terminal reaped");
             }
         }
-        if let Err(error) = &result {
+        if let Some(error) = warning {
             tracing::error!(%error, "terminal owner settled with an error");
         }
-        drop(slot);
-        term.close_result.send_replace(Some(result));
+        term.close_result.send_replace(Some(CloseProgress::Settled));
     }
 
     pub(super) async fn close(&self, id: &str) -> Result<bool> {
         let terminal = {
             let mut registry = self.registry.lock().unwrap();
             let Some(terminal) = registry.live.shift_remove(id) else {
+                if let Some(term) = registry.closing.get(id)
+                    && let Some(CloseProgress::Pending(error)) = term.close_result.borrow().as_ref()
+                {
+                    return Err(GatewayError::new(ErrorKind::Unavailable, error.clone()));
+                }
                 return Ok(false);
             };
-            registry.closing.insert(id.to_owned());
+            registry.closing.insert(id.to_owned(), terminal.clone());
             terminal.begin_close();
             terminal
         };
@@ -524,7 +551,7 @@ impl Terminals {
             let mut registry = self.registry.lock().unwrap();
             let mut victims = Vec::new();
             registry.live.retain(|id, terminal| {
-                let screen = terminal.screen.lock().unwrap();
+                let screen = terminal.screen();
                 if screen.viewer.is_some()
                     || (screen.info.alive && now.saturating_duration_since(screen.detached) < IDLE)
                 {
@@ -541,9 +568,7 @@ impl Terminals {
                 victims.push((id.clone(), terminal.clone()));
                 false
             });
-            registry
-                .closing
-                .extend(victims.iter().map(|(id, _)| id.clone()));
+            registry.closing.extend(victims.iter().cloned());
             victims
         };
         let mut reaped = Vec::new();
@@ -568,6 +593,10 @@ impl Terminals {
         registry.live.clear();
     }
 
+    pub(in crate::tools) async fn wait_for_pending_cleanup(&self) -> GatewayError {
+        self.cleanup.wait_for_pending().await
+    }
+
     pub(in crate::tools) async fn drain(&self) -> Result<Option<GatewayError>> {
         self.begin_shutdown();
         self.cleanup.drain(&self.tasks).await
@@ -576,6 +605,11 @@ impl Terminals {
     #[cfg(test)]
     pub(in crate::tools) fn block_cleanup(&self, resume: CancellationToken) {
         *self.cleanup_gate.lock().unwrap() = Some(resume);
+    }
+
+    #[cfg(test)]
+    pub(super) fn panic_during_io(&self, panic_requested: CancellationToken) {
+        *self.io_panic.lock().unwrap() = Some(panic_requested);
     }
 }
 
@@ -658,7 +692,7 @@ impl Terminal {
         self: &Arc<Self>,
         size: Size,
     ) -> Option<(Viewer, Info, Replay, mpsc::Receiver<Output>)> {
-        let mut screen = self.screen.lock().unwrap();
+        let mut screen = self.screen();
         if screen.closed {
             return None;
         }
@@ -692,8 +726,15 @@ impl Terminal {
         self.resize.send_replace((size, redraw));
     }
 
+    fn screen(&self) -> MutexGuard<'_, Screen> {
+        // Viewer teardown remains possible if the I/O task unwound while updating history.
+        self.screen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn close_viewer(&self, reason: Close) {
-        self.screen.lock().unwrap().close_viewer(reason);
+        self.screen().close_viewer(reason);
     }
 
     fn begin_close(&self) {
@@ -702,13 +743,13 @@ impl Terminal {
     }
 
     fn push(&self, data: Bytes) {
-        let mut screen = self.screen.lock().unwrap();
+        let mut screen = self.screen();
         screen.history.append(data.clone());
         screen.emit(Output::Data(data));
     }
 
     fn exited(&self, exit: Exit) {
-        let mut screen = self.screen.lock().unwrap();
+        let mut screen = self.screen();
         if screen.info.exit.is_some() {
             return;
         }
@@ -723,11 +764,12 @@ impl Terminal {
             .wait_for(Option::is_some)
             .await
             .expect("terminal completion channel retained");
-        value
-            .as_ref()
-            .unwrap()
-            .clone()
-            .map_err(|error| GatewayError::new(ErrorKind::Internal, error))
+        match value.as_ref().expect("terminal close state published") {
+            CloseProgress::Pending(error) => {
+                Err(GatewayError::new(ErrorKind::Unavailable, error.clone()))
+            }
+            CloseProgress::Settled => Ok(()),
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -833,7 +875,7 @@ impl Screen {
 
 impl Viewer {
     pub fn resize(&self, size: Size) {
-        let mut screen = self.terminal.screen.lock().unwrap();
+        let mut screen = self.terminal.screen();
         if screen
             .viewer
             .as_ref()

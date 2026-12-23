@@ -1,0 +1,109 @@
+use std::{io, process::Command};
+
+use super::{Members, Scan, confirm_empty};
+
+#[repr(C)]
+struct Identity {
+    bsd: libc::proc_bsdinfo,
+    _uuid: [u8; 16],
+    generation: u64,
+    _parent_generation: u64,
+    version: i32,
+    _parent_version: i32,
+    _reserved: [u64; 2],
+}
+
+fn identity(pid: i32) -> io::Result<Identity> {
+    // XNU proc_info_private.h combines BSD state and the process generation in flavor 18.
+    const BSD_WITH_ID: i32 = 18;
+    let mut info = std::mem::MaybeUninit::<Identity>::uninit();
+    let size = std::mem::size_of::<Identity>() as i32;
+    let result = unsafe { libc::proc_pidinfo(pid, BSD_WITH_ID, 0, info.as_mut_ptr().cast(), size) };
+    if result == size {
+        Ok(unsafe { info.assume_init() })
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+pub(super) fn scan_members(owner: Members, signal: Option<i32>) -> io::Result<Scan> {
+    let list = Command::new("/bin/ps")
+        .args(["-ax", "-o", "pid="])
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
+    let generation = identity(list.id() as i32);
+    let output = list.wait_with_output()?;
+    if !output.status.success() {
+        return Err(io::Error::other("ps did not list PTY processes"));
+    }
+    let mut live = 0;
+    for pid in String::from_utf8_lossy(&output.stdout)
+        .split_ascii_whitespace()
+        .filter_map(|pid| pid.parse::<i32>().ok())
+    {
+        if !owner.includes(pid) {
+            continue;
+        }
+        let info = match identity(pid) {
+            Ok(info) => info,
+            Err(_) if !owner.includes(pid) => continue,
+            Err(error) => return Err(error),
+        };
+        const SZOMB: u32 = 5;
+        if info.bsd.pbi_status == SZOMB || !owner.includes(pid) {
+            continue;
+        }
+        if let Some(signal) = signal {
+            signal_member(pid, info.version, signal)?;
+        }
+        live += 1;
+    }
+    if live > 0 {
+        return Ok(Scan::Count(live));
+    }
+    // XNU assigns consecutive unique IDs on fork, including the two observer commands.
+    confirm_empty(0, generation?.generation + 1, || {
+        let mut witness = Command::new("/usr/bin/true").spawn()?;
+        let generation = identity(witness.id() as i32);
+        witness.wait()?;
+        Ok(generation?.generation)
+    })
+}
+
+fn signal_member(pid: i32, version: i32, signal: i32) -> io::Result<()> {
+    type Signal = unsafe extern "C" fn(*mut [u32; 8], i32) -> i32;
+    let symbol =
+        unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"proc_signal_with_audittoken".as_ptr()) };
+    if symbol.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Darwin process identity signalling is unavailable",
+        ));
+    }
+    // XNU validates token.val[5] (PID) and token.val[7] (PID generation) before signalling.
+    let mut token = [0; 8];
+    token[5] = pid as u32;
+    token[7] = version as u32;
+    let send = unsafe { std::mem::transmute::<*mut libc::c_void, Signal>(symbol) };
+    match unsafe { send(&mut token, signal) } {
+        0 | libc::ESRCH => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kernel_rejects_signal_to_recycled_process_identity() {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = child.id() as i32;
+        let info = identity(pid).unwrap();
+        signal_member(pid, info.version.wrapping_add(1), libc::SIGKILL).unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        signal_member(pid, info.version, libc::SIGKILL).unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
+}

@@ -1452,3 +1452,110 @@ async fn scope_lock_proof(root: &std::path::Path) {
     let _reacquired = InstanceLock::acquire(&paths, DEFAULT_HOST, 0).unwrap();
     backing.shutdown.shutdown().await.unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn screen_panic_leaves_the_pty_owner_recoverable() {
+    use crate::config::RuntimeDrain;
+
+    let rig = Rig::start(false).await;
+    let terminals = rig.tools.terminals();
+    let resume = CancellationToken::new();
+    let _resume_on_drop = resume.clone().drop_guard();
+    terminals.block_cleanup(resume.clone());
+    let panic_now = CancellationToken::new();
+    terminals.panic_during_io(panic_now.clone());
+    let terminal = rig.create().await;
+    let sid = terminal["pid"].as_i64().unwrap() as i32;
+    let mut viewer = rig
+        .open(id(&terminal), "80", "24", None, None)
+        .await
+        .unwrap();
+    attached(&mut viewer).await;
+    shell(&mut viewer, "trap '' HUP TERM; nohup sh -c 'echo \"$$\" > panic-job.pid; exec sleep 30' </dev/null >/dev/null 2>&1 &\r").await;
+    let job = find_pid(rig.workspace.join("panic-job.pid")).await;
+    assert_ne!(unsafe { libc::getpgid(job) }, sid);
+    panic_now.cancel();
+    closed(&mut viewer, 1011, "terminal I/O failed").await;
+    let pending = timeout(WAIT, rig.tools.wait_for_pending_cleanup())
+        .await
+        .unwrap();
+    assert_eq!(pending.kind, ErrorKind::Unavailable);
+    assert_eq!(
+        rig.tools.drain().await.unwrap_err().kind,
+        ErrorKind::Unavailable
+    );
+    assert!(live_pid(sid) && live_pid(job));
+    assert_eq!(terminals.slots_in_use(), 1);
+
+    resume.cancel();
+    let warning = timeout(WAIT, async {
+        loop {
+            if let Ok(warning) = rig.tools.drain().await {
+                break warning.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(warning.kind, ErrorKind::Internal);
+    assert!(warning.detail.contains("I/O task panicked"));
+    assert_eq!(unsafe { libc::getsid(sid) }, -1);
+    assert!(!live_pid(job));
+    assert_eq!(terminals.slots_in_use(), 0);
+    rig.finish_with_result().await.unwrap_err();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn reap_counts_one_late_cleanup_after_reporting_pending() {
+    let rig = Rig::start(false).await;
+    let terminals = rig.tools.terminals();
+    let resume = CancellationToken::new();
+    let _resume_on_drop = resume.clone().drop_guard();
+    terminals.block_cleanup(resume.clone());
+    let terminal = rig.create().await;
+    let pid = terminal["pid"].as_i64().unwrap() as i32;
+    let future = Instant::now() + Duration::from_secs(31 * 60);
+    assert!(
+        timeout(WAIT, terminals.reap_at(future))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(terminals.reaped().idle, 0);
+    assert!(live_pid(pid));
+    assert_eq!(terminals.slots_in_use(), 1);
+    let (status, body) = rig
+        .request("/api/terminal/close", Some(json!({"id": id(&terminal)})))
+        .await;
+    assert_eq!(status, 503);
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap()
+            .contains("cleanup is pending")
+    );
+
+    resume.cancel();
+    timeout(WAIT, async {
+        while terminals.reaped().idle == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(unsafe { libc::getsid(pid) }, -1);
+    assert_eq!(terminals.slots_in_use(), 0);
+    assert!(terminals.reap_at(future).await.is_empty());
+    assert_eq!(terminals.reaped().idle, 1);
+    assert!(!terminals.close(id(&terminal)).await.unwrap());
+    assert!(
+        rig.finish_with_result()
+            .await
+            .unwrap_err()
+            .detail
+            .contains("cleanup temporarily blocked")
+    );
+}
