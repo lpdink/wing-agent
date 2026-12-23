@@ -115,6 +115,8 @@ pub trait HistoryOwner: Send + Sync {
 
     fn context_opened(&self, _session_id: &str, _stats: &ContextStats) {}
 
+    fn generation_retry(&self, _exhausted: bool) {}
+
     fn compaction_observed(
         &self,
         _session_id: &str,

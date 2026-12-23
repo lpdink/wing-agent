@@ -682,6 +682,7 @@ impl Runtime {
                             calls,
                             executions,
                             &generation_settings.model.model_name,
+                            cancel,
                         )
                         .await?;
                     }
@@ -732,7 +733,6 @@ impl Runtime {
                 .await;
             let stopped = cancel.is_cancelled();
             if stopped {
-                assistant.dream_confirmed = false;
                 assistant
                     .record
                     .insert("stop_reason".into(), json!("interrupted"));
@@ -744,6 +744,7 @@ impl Runtime {
                     calls,
                     executions,
                     &generation_settings.model.model_name,
+                    cancel,
                 )
                 .await?;
             let mut failure = None;
@@ -1069,6 +1070,7 @@ impl Runtime {
         calls: Vec<ToolCall>,
         executions: Vec<Execution>,
         model: &str,
+        turn_cancel: &CancellationToken,
     ) -> Result<Vec<Execution>> {
         let calls_count = calls.len();
         let model = model.to_owned();
@@ -1107,7 +1109,7 @@ impl Runtime {
             ids,
             prompt_tokens: assistant.prompt_tokens,
             calls_count,
-            dream_confirmed,
+            dream_cancel: dream_confirmed.then(|| turn_cancel.clone()),
         };
         if let Err(mut error) = self.append_tool_pair(&pair).await {
             if error.kind == ErrorKind::WriteUncertain {
@@ -1154,10 +1156,8 @@ impl Runtime {
         if let Some(tokens) = pair.prompt_tokens {
             self.window.anchor = Some((self.window.records.len() - 1 - pair.calls_count, tokens));
         }
-        if pair.dream_confirmed
-            && let Some(dream) = self.control.dream.get()
-        {
-            dream.main_call_committed();
+        if let (Some(dream), Some(turn_cancel)) = (self.control.dream.get(), &pair.dream_cancel) {
+            dream.main_call_committed(turn_cancel);
         }
         Ok(())
     }
@@ -1299,7 +1299,7 @@ struct PendingToolPair {
     ids: Vec<String>,
     prompt_tokens: Option<u64>,
     calls_count: usize,
-    dream_confirmed: bool,
+    dream_cancel: Option<CancellationToken>,
 }
 
 impl PendingToolPair {

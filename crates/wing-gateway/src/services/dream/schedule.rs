@@ -92,9 +92,11 @@ impl DreamSession {
     }
 
     /// Exactly once after a confirmed complete main call and its tool results are committed.
-    pub fn main_call_committed(&self) {
+    pub fn main_call_committed(&self, turn_cancel: &CancellationToken) {
         self.inner.with_state(|state| {
-            state.calls = state.calls.saturating_add(1);
+            if !turn_cancel.is_cancelled() {
+                state.calls = state.calls.saturating_add(1);
+            }
         });
     }
 

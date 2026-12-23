@@ -219,6 +219,9 @@ impl Runtime {
             };
             if attempt == policy.max_retries {
                 self.discard_terminal_draft(context, provider_attempt).await;
+                if let Some(owner) = &self.compaction.owner {
+                    owner.generation_retry(true);
+                }
                 return Err(GatewayError::new(
                     ErrorKind::Unavailable,
                     format!("invalid generation: {problem}"),
@@ -232,6 +235,9 @@ impl Runtime {
                 "notice",
                 retry_fields(problem, attempt + 1, policy.max_retries, delay),
             ))?;
+            if let Some(owner) = &self.compaction.owner {
+                owner.generation_retry(false);
+            }
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Ok(Generation::Interrupted { partial: Generated::default(), terminal_error: None }),

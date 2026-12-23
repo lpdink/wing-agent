@@ -1120,7 +1120,6 @@ impl Sessions {
                 }
                 let dropped = state.drop_queue();
                 state.idle_interrupts += 1;
-                let dream_interrupt = live.dream().map(|dream| dream.interrupting());
                 let controls: Vec<_> = state
                     .compact
                     .iter()
@@ -1130,15 +1129,16 @@ impl Sessions {
                         operation.finished.clone()
                     })
                     .collect();
-                if let Some(active) = &mut state.active {
+                let (idle, turn) = if let Some(active) = &mut state.active {
                     active.dropped.extend(dropped);
                     active.interrupted = true;
-                    let finished = active.finished.clone();
                     active.cancel.cancel();
-                    (None, controls, Some(finished), dream_interrupt)
+                    (None, Some(active.finished.clone()))
                 } else {
-                    (Some(dropped), controls, None, dream_interrupt)
-                }
+                    (Some(dropped), None)
+                };
+                let dream_interrupt = live.dream().map(|dream| dream.interrupting());
+                (idle, controls, turn, dream_interrupt)
             };
             let settled = async {
                 futures_util::future::join_all(controls.iter().map(CancellationToken::cancelled))
