@@ -593,6 +593,23 @@ async fn real_loopback() {
         &retry_frozen.prefix.messages
     ));
     assert!(Arc::ptr_eq(&previous, &boot.source.snapshot().unwrap()));
+    let same_generation = service.current().unwrap().generation();
+    let receipt = retry_runtime
+        .session_control()
+        .queue_configuration(
+            context("same-generation-resources"),
+            ConfigurationUpdate::Resources,
+            token.clone(),
+        )
+        .unwrap();
+    retry_runtime.take_up_configuration().await.unwrap();
+    receipt.confirmed().await.unwrap();
+    let installed = retry_runtime
+        .session_control()
+        .installed_configuration()
+        .unwrap();
+    assert_eq!(installed.resources.generation, Some(same_generation));
+    assert!(installed.resources.system_prompt.contains("new rule"));
     let paused_log = Arc::new(HydrationGate {
         history: refresh_fixture.log.clone(),
         entered: Notify::new(),
@@ -706,7 +723,7 @@ async fn real_loopback() {
     )
     .await;
     agent.close().await.unwrap();
-    let mut reopened = open(factory.as_ref(), &fixture, settings).await;
+    let mut reopened = open(factory.as_ref(), &fixture, settings.clone()).await;
     let restored = reopened.control().request_snapshot().unwrap();
     assert_eq!(restored.prefix.messages.len(), 6);
     assert_eq!(restored.prefix.tools[0].effective_llm_name(), "Bash");
@@ -761,6 +778,63 @@ async fn real_loopback() {
     );
     assert_eq!(metrics.snapshot("dream").started, 0);
     assert_eq!(metrics.snapshot("other").started, 0);
+    let fault_fixture = Fixture::new(vec![]);
+    let mut live = open(factory.as_ref(), &fault_fixture, settings).await;
+    let good = tokio::fs::read_to_string(&config_path).await.unwrap();
+    let route = format!("http://127.0.0.1:{}/hot/v1", server.port);
+    tokio::fs::write(&config_path, good.replacen(&route, "'http://['", 1))
+        .await
+        .unwrap();
+    assert!(service.reload().await.unwrap().ok);
+    server.replies([Reply::text("resident answer", 25, 0)]);
+    let old = settled(
+        live.run_turn(fault_fixture.input("retained-pool"), token.clone())
+            .await,
+    );
+    assert_eq!(old["result"], "resident answer");
+    assert_eq!(server.next().await.0, "/hot");
+    fault_fixture.owner_done(&old).await;
+
+    tokio::fs::write(
+        &config_path,
+        good.replacen(&route, &format!("http://127.0.0.1:{}/v1", server.port), 1),
+    )
+    .await
+    .unwrap();
+    assert!(service.reload().await.unwrap().ok);
+    server.replies([Reply::text("switched answer", 25, 0)]);
+    let new = settled(
+        live.run_turn(fault_fixture.input("switched-pool"), token.clone())
+            .await,
+    );
+    assert_eq!(new["result"], "switched answer");
+    assert!(server.next().await.0.is_empty());
+    fault_fixture.owner_done(&new).await;
+
+    let snapshot = live.control().request_snapshot().unwrap();
+    let rows = fault_fixture.log.all().await;
+    *fault_fixture.bus.reject.lock().unwrap() = Some("aside_done");
+    server.replies([Reply::text("answer with rejected terminal", 30, 0)]);
+    let error = factory
+        .aside(
+            request(&fault_fixture, snapshot, "terminal-rejected"),
+            token.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(server.next().await.0, "");
+    assert_eq!(error.kind, ErrorKind::Lagged);
+    assert!(error.detail.contains("terminal event"));
+    assert_eq!(metrics.snapshot("btw").started, 12);
+    assert_eq!(metrics.snapshot("btw").error, 3);
+    assert_eq!(metrics.snapshot("btw").success, 7);
+    assert_eq!(fault_fixture.log.all().await, rows);
+    assert!(
+        event_rows(&fault_fixture, "terminal-rejected")
+            .iter()
+            .all(|event| event["type"] != "aside_done" && event["type"] != "aside_failed")
+    );
+    live.close().await.unwrap();
     actual_provider.shutdown.shutdown().await.unwrap();
     server.stop().await;
 }

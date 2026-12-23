@@ -642,6 +642,8 @@ providers:
   - name: terminal-failure
   - name: terminal-cancel
   - name: terminal-overflow-cancel
+  - name: final-clipped-text
+  - name: double-overflow-openai
   - name: reload-aside
 - name: retries
   protocol: openai
@@ -674,6 +676,8 @@ providers:
   - name: interrupted-retry
   - name: anthropic-sse-overflow
   - name: terminal-incomplete-cancel
+  - name: final-incomplete-anthropic
+  - name: double-overflow-anthropic
 - name: backed-off
   protocol: openai
   base_url: http://{addr}/v1
@@ -1088,6 +1092,7 @@ agents:
         )
         .await;
     }
+    real_terminal_draft_refresh(&root, &boot.service, &provider.port, &upstream_state).await;
     real_permission_change(&root, &boot.service, &provider.port, &upstream_state).await;
     real_reload_during_tool_reminder(&root, &boot.service, &provider.port, &upstream_state).await;
     real_error_during_cancel(&root, &boot.service, &provider.port, &upstream_state).await;
@@ -3610,4 +3615,141 @@ async fn real_cancel_with_full_retry_queue(
     assert_eq!(upstream.requests_for(model).len(), 1);
     assert!(!fixture.bus.kinds().contains(&"notice".into()));
     managed.shutdown.shutdown().await.unwrap();
+}
+
+async fn real_terminal_draft_refresh(
+    root: &Path,
+    config: &Arc<crate::config::ConfigService>,
+    provider: &Arc<dyn ModelProvider>,
+    upstream: &Upstream,
+) {
+    for model in [
+        "final-clipped-text",
+        "final-incomplete-anthropic",
+        "double-overflow-openai",
+        "double-overflow-anthropic",
+    ] {
+        let fixture = Fixture::new(Vec::new());
+        let owner = Arc::new(RefreshOwner::new(&fixture));
+        let factory = new_integrated(
+            AgentDependencies {
+                config: config.clone(),
+                provider: provider.clone(),
+                tools: fixture.tools.clone(),
+                cache: crate::provider::cache_ledger(Db::open(Path::new(":memory:"))),
+                spills: Arc::new(OptionalPorts {
+                    path: root.join("spill"),
+                    fail_spill: false,
+                }),
+            },
+            config.clone(),
+            owner.clone(),
+            Arc::default(),
+        )
+        .unwrap();
+        *owner.pending.lock().unwrap() = vec!["another-input".into()];
+        let overflow = model.starts_with("double-overflow");
+        let clipped = model == "final-clipped-text";
+        let (replies, cuts) = if overflow {
+            seed(
+                &fixture.log,
+                vec![
+                    storage_user("older context", None),
+                    storage_assistant("old answer", vec![], 25),
+                ],
+            )
+            .await;
+            upstream.script(
+                model,
+                false,
+                vec![Reply::Complete(
+                    "<summary>one confirmed compact</summary>",
+                    23,
+                )],
+            );
+            (
+                vec![
+                    Reply::StreamOverflow { draft: true },
+                    Reply::StreamOverflow { draft: true },
+                ],
+                3,
+            )
+        } else if clipped {
+            let frame = json!({"choices":[{"delta":{"content":"saved clipped text", "tool_calls":[{"index":0,"id":"partial","function":{"name":"Write","arguments":"{"}}]}}]});
+            (vec![Reply::Raw(format!("data: {frame}\n\n"))], 1)
+        } else {
+            let frame = json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"discarded incomplete response"}});
+            let raw = format!("data: {frame}\n\n");
+            (vec![Reply::Raw(raw.clone()), Reply::Raw(raw)], 2)
+        };
+        upstream.script(model, true, replies);
+        let mut opts = settings();
+        opts.model = config.current().unwrap().model(model).unwrap();
+        let cancel = CancellationToken::new();
+        let mut agent = factory
+            .open_controlled(session(&fixture, fixture.log.clone(), opts), &cancel)
+            .await
+            .unwrap();
+        let gate = Arc::new(Gate::default());
+        if clipped {
+            *owner.refresh_gate.lock().unwrap() = Some(gate.clone());
+        }
+        let control = agent.session_control();
+        let input = fixture.input(model);
+        let task = tokio::spawn(async move {
+            let outcome = agent.run_turn(input, cancel).await;
+            Box::new(agent).close().await.unwrap();
+            outcome
+        });
+        if clipped {
+            gate.wait().await;
+            assert!(
+                !fixture
+                    .log
+                    .all()
+                    .await
+                    .iter()
+                    .any(|row| row.get("type").is_some_and(|kind| kind == "turn_result"))
+            );
+            gate.allow();
+        }
+        let result = settled(tokio::time::timeout(TIMEOUT, task).await.unwrap().unwrap());
+        assert_eq!(result["subtype"], "error_during_execution");
+        let detail = result["errors"][0].as_str().unwrap();
+        let (expected_requests, expected_error) = if overflow {
+            (3, "context length exceeded")
+        } else if clipped {
+            (1, "text was saved")
+        } else {
+            (2, "invalid generation")
+        };
+        assert!(detail.contains(expected_error), "{detail}");
+        assert_eq!(upstream.requests_for(model).len(), expected_requests);
+        let rows = fixture.log.all().await;
+        assert_eq!(rows.last().unwrap()["type"], "turn_result");
+        let rows = rows
+            .iter()
+            .map(|row| serde_json::to_string(row).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!rows.contains("discarded"));
+        assert_eq!(rows.contains("saved clipped text"), clipped);
+        assert_eq!(fixture.tools.invocations.load(Ordering::SeqCst), 0);
+        assert!(control.live_snapshot().blocks.is_empty());
+        let refreshes = owner.cuts.lock().unwrap();
+        assert_eq!(refreshes.len(), cuts);
+        assert!(
+            refreshes
+                .iter()
+                .all(|(cut, pending)| cut.committed_input_ids.is_empty()
+                    && pending == &["another-input"])
+        );
+        assert!(matches!(
+            refreshes.last().unwrap().0.cause,
+            RefreshCause::ProviderRetry {
+                attempt: Some(1),
+                ..
+            }
+        ));
+    }
 }

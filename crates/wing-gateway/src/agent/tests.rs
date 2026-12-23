@@ -2938,6 +2938,17 @@ async fn failed_provider_cache_report_still_keeps_assistant_result() {
     );
     assert_eq!(payload["result"], "answer");
     let events = fixture.bus.events.lock().unwrap();
+    let notices: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "notice")
+        .collect();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(
+        notices[0].fields["message"],
+        "Main model cache observation could not be recorded."
+    );
+    assert!(!events.iter().any(|event| event.kind == "error"));
+
     assert_eq!(
         events
             .iter()

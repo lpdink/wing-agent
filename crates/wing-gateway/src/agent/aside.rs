@@ -147,13 +147,23 @@ impl Events {
         }
     }
 
-    fn done(&mut self, fields: Document) {
+    fn done(&mut self, fields: Document) -> Result<()> {
         self.terminal = true;
-        self.metrics
-            .counters(&self.purpose)
-            .success
-            .fetch_add(1, Ordering::Relaxed);
-        self.emit("aside_done", fields);
+        let counters = self.metrics.counters(&self.purpose);
+        match self.publish("aside_done", fields) {
+            Ok(()) => {
+                counters.success.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(error) => {
+                counters.error.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(error_kind = ?error.kind, "aside terminal event publication failed");
+                Err(GatewayError::new(
+                    error.kind,
+                    "aside terminal event could not be published",
+                ))
+            }
+        }
     }
 
     fn failed(&mut self, error: GatewayError) -> GatewayError {
@@ -341,7 +351,7 @@ async fn finish(
             }
         }
     }
-    events.done(done);
+    events.done(done)?;
     Ok(response)
 }
 

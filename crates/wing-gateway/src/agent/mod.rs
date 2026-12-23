@@ -519,6 +519,11 @@ impl Runtime {
                         }
                     }
                 }
+                Err(error) if compact::is_context_overflow(&error) => {
+                    self.discard_terminal_draft(&context, self.provider_attempt)
+                        .await;
+                    return Err(error);
+                }
                 other => other?,
             };
             let generation_settings = self.settings.clone();

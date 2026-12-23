@@ -33,7 +33,8 @@ pub(super) struct Generated {
     pub(super) blocks: Vec<ContentBlock>,
     pub(super) usage: Option<Usage>,
     pub(super) stop_reason: Option<String>,
-    attempted_tools: bool,
+    valid: bool,
+    has_text: bool,
     attempt: Option<u32>,
     pub(super) encoded_bytes: usize,
 }
@@ -117,16 +118,6 @@ impl Generated {
         }
         blocks
     }
-
-    fn valid_calls(&self) -> bool {
-        let mut ids = HashSet::new();
-        self.blocks.iter().all(|block| match block {
-            ContentBlock::ToolUse(call) => {
-                !call.id.is_empty() && ids.len() < MAX_TOOL_CALLS && ids.insert(&call.id)
-            }
-            _ => true,
-        })
-    }
 }
 
 pub(super) enum Generation {
@@ -150,7 +141,7 @@ impl Runtime {
         cancel: &CancellationToken,
     ) -> Result<Generation> {
         self.refresh_request_configuration(None, cancel).await?;
-        let config = self.factory.deps.config.snapshot()?;
+        let (config, _) = self.factory.configuration()?;
         let provider = config.provider(&self.settings.model.provider_name)?;
         let policy = self
             .factory
@@ -172,19 +163,12 @@ impl Runtime {
             self.journal.reset_draft();
             let (problem, provider_attempt) = match self.generate(context, cancel).await? {
                 Generation::Complete(mut generated) => {
-                    let has_calls = generated
-                        .blocks
-                        .iter()
-                        .any(|block| matches!(block, ContentBlock::ToolUse(_)));
-                    let has_text = !generated.text().trim().is_empty();
-                    if (has_calls && generated.valid_calls())
-                        || (has_text && !generated.attempted_tools && !has_calls)
-                    {
+                    if generated.valid {
                         return Ok(Generation::Complete(generated));
                     }
                     turn.record_usage(generated.usage.as_ref());
                     let provider_attempt = generated.attempt;
-                    if has_text {
+                    if generated.has_text {
                         generated
                             .blocks
                             .retain(|block| !matches!(block, ContentBlock::ToolUse(_)));
@@ -208,7 +192,7 @@ impl Runtime {
                 Generation::MaxTurns => unreachable!("only the retry loop checks the turn limit"),
             };
             if attempt == policy.max_retries {
-                self.control.set_progress(None);
+                self.discard_terminal_draft(context, provider_attempt).await;
                 return Err(GatewayError::new(
                     ErrorKind::Unavailable,
                     format!("invalid generation: {problem}"),
@@ -229,6 +213,16 @@ impl Runtime {
             }
         }
         unreachable!("retry budget has at least one attempt")
+    }
+
+    pub(super) async fn discard_terminal_draft(
+        &mut self,
+        context: &RequestContext,
+        attempt: Option<u32>,
+    ) {
+        if let Err(error) = self.reset_provider_draft(context, attempt).await {
+            self.publish_failure(context, &error);
+        }
     }
 
     async fn generate(
@@ -378,7 +372,7 @@ impl Runtime {
                     self.publish_delta(event(
                         context,
                         "text",
-                        object(json!({"content": content})),
+                        Document::from_iter([("content".into(), Value::String(content))]),
                     ))?;
                 }
                 ModelFrame::Reasoning(content) if content.is_empty() => {}
@@ -386,17 +380,19 @@ impl Runtime {
                     self.publish_delta(event(
                         context,
                         "reasoning",
-                        object(json!({"content": content})),
+                        Document::from_iter([("content".into(), Value::String(content))]),
                     ))?;
                 }
                 ModelFrame::ToolDelta(delta) => {
                     self.publish_delta(event(
                         context,
                         "tool_call_stream",
-                        object(json!({
-                            "tool_call_id": delta.id, "tool_name": delta.name,
-                            "args_fragment": delta.args_fragment, "is_final": delta.is_final,
-                        })),
+                        Document::from_iter([
+                            ("tool_call_id".into(), Value::String(delta.id)),
+                            ("tool_name".into(), Value::String(delta.name)),
+                            ("args_fragment".into(), Value::String(delta.args_fragment)),
+                            ("is_final".into(), Value::Bool(delta.is_final)),
+                        ]),
                     ))?;
                 }
                 ModelFrame::Usage(usage) => merge_usage(&mut latest_usage, &mut stop, usage),
@@ -407,7 +403,7 @@ impl Runtime {
                     cache_parts,
                 } => {
                     let progress = call.progress.clone();
-                    let (blocks, encoded_bytes, frozen, unfinished_tools) = compute(
+                    let (blocks, encoded_bytes, frozen, valid, has_text) = compute(
                         &self.factory.workers,
                         &CancellationToken::new(),
                         move || {
@@ -418,12 +414,11 @@ impl Runtime {
                                 blocks: blocks.clone(),
                                 ..StreamSnapshot::default()
                             }));
-                            Ok((
-                                blocks,
-                                encoded_bytes,
-                                frozen,
-                                progress.unfinished_tool_calls,
-                            ))
+                            let (valid, has_text) = validate_blocks(
+                                &blocks,
+                                tool_attempted || progress.unfinished_tool_calls > 0,
+                            );
+                            Ok((blocks, encoded_bytes, frozen, valid, has_text))
                         },
                     )
                     .await?;
@@ -490,7 +485,8 @@ impl Runtime {
                         blocks,
                         usage: latest_usage,
                         stop_reason: stop,
-                        attempted_tools: tool_attempted || unfinished_tools > 0,
+                        valid,
+                        has_text,
                         attempt: seen_attempt,
                         encoded_bytes,
                     }));
@@ -602,6 +598,21 @@ impl ModelProgress for AttemptProgress {
             }
         }
     }
+}
+
+fn validate_blocks(blocks: &[ContentBlock], attempted_tools: bool) -> (bool, bool) {
+    let has_text = blocks
+        .iter()
+        .any(|block| matches!(block, ContentBlock::Text(text) if !text.trim().is_empty()));
+    let mut ids = HashSet::new();
+    for block in blocks {
+        if let ContentBlock::ToolUse(call) = block
+            && (call.id.is_empty() || ids.len() == MAX_TOOL_CALLS || !ids.insert(&call.id))
+        {
+            return (false, has_text);
+        }
+    }
+    (!ids.is_empty() || (has_text && !attempted_tools), has_text)
 }
 
 fn measure_blocks(blocks: &[ContentBlock]) -> Result<usize> {
