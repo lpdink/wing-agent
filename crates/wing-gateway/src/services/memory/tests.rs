@@ -844,3 +844,51 @@ async fn oversized_page_integers_follow_base_validation_without_touching_sqlite(
     );
     memory.shutdown.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn body_slots_reject_before_polling_and_return_on_disconnect() {
+    let temp = tempfile::tempdir().unwrap();
+    let managed = open(FileDb::open(&temp.path().join("memory.db")), false).await;
+    let router = routes(managed.port.clone());
+    let polled = Arc::new(Semaphore::new(0));
+    let request = |body| {
+        Request::post("/api/memory/list")
+            .header("content-type", "application/json")
+            .body(body)
+            .unwrap()
+    };
+    let mut requests = Vec::new();
+    for _ in 0..super::routes::BODY_CAPACITY {
+        let polled = polled.clone();
+        let body = Body::from_stream(futures_util::stream::once(async move {
+            polled.add_permits(1);
+            std::future::pending::<std::result::Result<bytes::Bytes, std::io::Error>>().await
+        }));
+        requests.push(tokio::spawn(router.clone().oneshot(request(body))));
+    }
+    for _ in 0..super::routes::BODY_CAPACITY {
+        tokio::time::timeout(Duration::from_secs(3), polled.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+    }
+    let forbidden = futures_util::stream::poll_fn(
+        |_| -> std::task::Poll<Option<std::result::Result<bytes::Bytes, std::io::Error>>> {
+            panic!("overloaded route polled the new body")
+        },
+    );
+    let reply = router
+        .clone()
+        .oneshot(request(Body::from_stream(forbidden)))
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 503);
+    for task in requests {
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
+    let reply = router.oneshot(request(Body::from("{}"))).await.unwrap();
+    assert_eq!(reply.status(), 200);
+    managed.shutdown.shutdown().await.unwrap();
+}

@@ -597,15 +597,26 @@ pub(super) fn query(
     status: &[String],
     cancel: CancellationToken,
 ) -> Result<Document> {
-    db.progress_handler(1024, Some(move || cancel.is_cancelled()))
-        .map_err(sqlite)?;
-    let result = transaction(db, false, |tx| {
+    read_transaction(db, cancel, |tx| {
         schema::check_current(tx)?;
         match request {
             Query::Get(id) => get(tx, id, index_history, status),
             Query::Browse(request) => browse(tx, request, index_history, status),
         }
-    });
+    })
+}
+
+pub(super) fn read_transaction<T>(
+    db: &mut Connection,
+    cancel: CancellationToken,
+    operation: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    if cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    db.progress_handler(1024, Some(move || cancel.is_cancelled()))
+        .map_err(sqlite)?;
+    let result = transaction(db, false, operation);
     db.progress_handler(0, None::<fn() -> bool>)
         .map_err(sqlite)?;
     result

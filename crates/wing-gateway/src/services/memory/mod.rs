@@ -235,6 +235,16 @@ impl MemoryHandle {
         history: Arc<dyn HistorySource>,
         sessions_root: PathBuf,
     ) -> Result<Option<Arc<TraceIndexer>>> {
+        self.observed_history_index(history, sessions_root, None)
+            .await
+    }
+
+    pub(super) async fn observed_history_index(
+        &self,
+        history: Arc<dyn HistorySource>,
+        sessions_root: PathBuf,
+        metrics: Option<Arc<super::ops::Metrics>>,
+    ) -> Result<Option<Arc<TraceIndexer>>> {
         if !self.0.index_history {
             return Ok(None);
         }
@@ -253,6 +263,7 @@ impl MemoryHandle {
             self.0.clone(),
             Arc::from(root),
             history,
+            metrics,
         ))))
     }
 }
