@@ -326,7 +326,6 @@ impl RuntimeAssembler for Assembler {
             services,
             ready,
             metrics: ops.metrics.clone(),
-            http_metrics: self.context.http_metrics.clone(),
         });
         *self.staged.lock().unwrap() = Arc::downgrade(&runtime);
         Ok(PreparedRuntime {
@@ -400,7 +399,10 @@ impl RuntimeAssembler for Assembler {
                 ready.cancel();
                 maintenance.run(work_stop).await
             },
-        ))
+        ))?;
+        // Request transport pins the published mode before the policy reads this collector.
+        self.context.policy.stage_metrics(&runtime.metrics);
+        Ok(())
     }
 }
 
@@ -429,13 +431,11 @@ struct Runtime {
     services: Arc<Services>,
     ready: Readiness,
     metrics: Arc<Metrics>,
-    http_metrics: Arc<OnceLock<Arc<Metrics>>>,
 }
 
 #[async_trait]
 impl OperationalReload for Runtime {
     async fn configuration_changed(&self, _: &Snapshot, _: &CancellationToken) -> Result<()> {
-        let _ = self.http_metrics.set(self.metrics.clone());
         Ok(())
     }
 

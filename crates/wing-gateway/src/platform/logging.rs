@@ -31,49 +31,66 @@ const LOG_QUEUE: usize = 1024;
 const CONSOLE_QUEUE: usize = 32;
 const LINE_LIMIT: usize = 64 * 1024;
 
-static CONSOLE: OnceLock<Option<Console>> = OnceLock::new();
+static CONSOLE: OnceLock<io::Result<Console>> = OnceLock::new();
 
 struct Console {
     pending: mpsc::SyncSender<ConsoleMessage>,
     dropped: Arc<AtomicU64>,
+    failures: Arc<AtomicU64>,
 }
 
 enum ConsoleMessage {
     Line(Vec<u8>),
-    Flush(tokio::sync::oneshot::Sender<()>),
+    Flush(tokio::sync::oneshot::Sender<io::Result<()>>),
 }
 
 impl Console {
     fn start(mut output: impl Write + Send + 'static, capacity: usize) -> io::Result<Self> {
         let (pending, incoming) = mpsc::sync_channel(capacity);
         let dropped = Arc::new(AtomicU64::new(0));
+        let failures = Arc::new(AtomicU64::new(0));
         let lost = dropped.clone();
+        let failed = failures.clone();
         thread::Builder::new()
             .name("gateway stderr".into())
             .spawn(move || {
+                let mut write_error = None;
                 while let Ok(message) = incoming.recv() {
                     match message {
                         ConsoleMessage::Line(bytes) => {
                             let count = lost.swap(0, Ordering::Relaxed);
-                            if count != 0 {
-                                let _ = writeln!(
+                            if count != 0
+                                && let Err(error) = writeln!(
                                     output,
                                     "wing-gateway: dropped {count} console log lines"
-                                );
+                                )
+                            {
+                                lost.fetch_add(count, Ordering::Relaxed);
+                                failed.fetch_add(1, Ordering::Relaxed);
+                                write_error = Some(error);
                             }
-                            let _ = output.write_all(&bytes);
+                            if let Err(error) = output.write_all(&bytes) {
+                                failed.fetch_add(1, Ordering::Relaxed);
+                                write_error = Some(error);
+                            }
                         }
                         ConsoleMessage::Flush(reply) => {
-                            let _ = output.flush();
-                            let _ = reply.send(());
+                            let flushed = output.flush().inspect_err(|_| {
+                                failed.fetch_add(1, Ordering::Relaxed);
+                            });
+                            let _ = reply.send(flushed.and(write_error.take().map_or(Ok(()), Err)));
                         }
                     }
                 }
             })?;
-        Ok(Self { pending, dropped })
+        Ok(Self {
+            pending,
+            dropped,
+            failures,
+        })
     }
 
-    fn flush(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+    fn flush(&self) -> Option<tokio::sync::oneshot::Receiver<io::Result<()>>> {
         let (send, receive) = tokio::sync::oneshot::channel();
         self.pending.try_send(ConsoleMessage::Flush(send)).ok()?;
         Some(receive)
@@ -103,12 +120,12 @@ impl Write for ConsoleWriter<'_> {
     }
 }
 
+fn console() -> &'static io::Result<Console> {
+    CONSOLE.get_or_init(|| Console::start(io::stderr(), CONSOLE_QUEUE))
+}
+
 fn console_writer() -> ConsoleWriter<'static> {
-    ConsoleWriter(
-        CONSOLE
-            .get_or_init(|| Console::start(io::stderr(), CONSOLE_QUEUE).ok())
-            .as_ref(),
-    )
+    ConsoleWriter(console().as_ref().ok())
 }
 
 pub(super) fn report(message: fmt::Arguments<'_>) {
@@ -188,7 +205,15 @@ impl LogWriter {
                     open: None,
                 };
                 let mut failed = false;
+                let mut console_failures = 0;
+                if let Err(error) = console() {
+                    let _ = daily.append(
+                        format!("wing-gateway: cannot start console log writer: {error}\n")
+                            .as_bytes(),
+                    );
+                }
                 while let Ok(bytes) = incoming.recv() {
+                    daily.report_console_failures(&mut console_failures);
                     if let Err(error) = daily.append(&bytes) {
                         if !failed {
                             report(format_args!("daily log write failed: {error}"));
@@ -198,6 +223,7 @@ impl LogWriter {
                         failed = false;
                     }
                 }
+                daily.report_console_failures(&mut console_failures);
             })?;
         Ok(Arc::new(Self {
             sender: Mutex::new(Some(sender)),
@@ -231,6 +257,7 @@ impl Write for &LogWriter {
 #[async_trait]
 impl Shutdown for LogWriter {
     async fn shutdown(&self) -> Result<()> {
+        flush_console().await;
         self.sender.lock().unwrap().take();
         let thread = self.thread.lock().unwrap().take();
         if let Some(thread) = thread {
@@ -252,6 +279,27 @@ struct DailyLog {
 }
 
 impl DailyLog {
+    fn report_console_failures(&mut self, reported: &mut u64) {
+        if let Ok(console) = console() {
+            self.report_failures(reported, console.failures.load(Ordering::Relaxed));
+        }
+    }
+
+    fn report_failures(&mut self, reported: &mut u64, failures: u64) {
+        if failures > *reported
+            && self
+                .append(
+                    format!(
+                        "wing-gateway: console log writes or flushes failed {failures} times\n"
+                    )
+                    .as_bytes(),
+                )
+                .is_ok()
+        {
+            *reported = failures;
+        }
+    }
+
     fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
         let date = chrono::Local::now().date_naive();
         if self.open.as_ref().is_none_or(|(day, _)| *day != date) {
@@ -344,11 +392,53 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), flushed)
             .await
             .unwrap()
+            .unwrap()
             .unwrap();
         let contents = String::from_utf8(output.lock().unwrap().clone()).unwrap();
         assert_eq!(
             contents,
             "first\nwing-gateway: dropped 1 console log lines\naccepted while blocked\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn console_write_errors_are_acknowledged_and_have_a_file_diagnostic() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let console = Console::start(Broken, 4).unwrap();
+        console.dropped.store(3, Ordering::Relaxed);
+        ConsoleWriter(Some(&console))
+            .write_all(b"will fail")
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), console.flush().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(console.dropped.load(Ordering::Relaxed), 3);
+        let dropped = console.failures.load(Ordering::Relaxed);
+        assert_eq!(dropped, 2);
+        let root = tempfile::tempdir().unwrap();
+        let mut file = DailyLog {
+            dir: root.path().into(),
+            open: None,
+        };
+        let mut reported = 0;
+        file.report_failures(&mut reported, dropped);
+        file.report_failures(&mut reported, dropped);
+        assert_eq!(reported, 2);
+        let entry = fs::read_dir(root.path()).unwrap().next().unwrap().unwrap();
+        assert_eq!(
+            fs::read_to_string(entry.path()).unwrap(),
+            "wing-gateway: console log writes or flushes failed 2 times\n"
         );
     }
 

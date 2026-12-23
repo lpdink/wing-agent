@@ -1,6 +1,6 @@
 use std::{
     net::SocketAddr,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
 use axum::{
@@ -103,7 +103,7 @@ impl AuthPolicy {
 pub struct RequestPolicy {
     installed: Arc<OnceLock<InstalledPolicy>>,
     host: Arc<str>,
-    pub(super) http_metrics: Arc<OnceLock<Arc<Metrics>>>,
+    http_metrics: Arc<Mutex<Weak<Metrics>>>,
 }
 
 struct InstalledPolicy {
@@ -191,8 +191,16 @@ impl RequestPolicy {
         (self.installed.get().ok_or_else(config_unavailable)?.source)()
     }
 
+    pub(super) fn stage_metrics(&self, metrics: &Arc<Metrics>) {
+        *self.http_metrics.lock().unwrap() = Arc::downgrade(metrics);
+    }
+
+    pub(super) fn metrics(&self) -> Option<Arc<Metrics>> {
+        self.http_metrics.lock().unwrap().upgrade()
+    }
+
     fn reject_http(&self, reason: &str, status: StatusCode, detail: &str) -> Response {
-        if let Some(metrics) = self.http_metrics.get() {
+        if let Some(metrics) = self.metrics() {
             metrics.auth_rejected(reason);
         }
         error_response(status, None, Some(detail))
@@ -351,10 +359,12 @@ pub(super) async fn guard(
                         | std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
                 )
             }) {
-                return policy.reject_http(
-                    "setup_non_loopback",
+                return error_response(
                     StatusCode::FORBIDDEN,
-                    "gateway is in setup mode: only loopback clients may read or repair the configuration",
+                    None,
+                    Some(
+                        "gateway is in setup mode: only loopback clients may read or repair the configuration",
+                    ),
                 );
             }
             if !policy.bound_loopback(&request) {

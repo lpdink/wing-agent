@@ -1,4 +1,14 @@
-use std::{io, net::SocketAddr, time::Duration};
+use std::{
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use axum::{
     Extension, Router,
@@ -6,18 +16,21 @@ use axum::{
     extract::{ConnectInfo, Request},
     middleware,
 };
-use hyper::server::conn::http1;
+use hyper::{
+    body::{Body as HttpBody, Frame, SizeHint},
+    server::conn::http1,
+};
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
     task::JoinSet,
-    time::{Instant, timeout_at},
+    time::{Instant, Sleep, sleep, timeout_at},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use tower_http::timeout::TimeoutBody;
 
 use super::ws::UpgradeOwner;
 
@@ -28,6 +41,7 @@ struct ConnectionLimits {
     http: usize,
     head: Duration,
     body_idle: Duration,
+    write_idle: Duration,
 }
 
 impl Default for ConnectionLimits {
@@ -36,6 +50,7 @@ impl Default for ConnectionLimits {
             http: 512,
             head: Duration::from_secs(30),
             body_idle: Duration::from_secs(30),
+            write_idle: Duration::from_secs(30),
         }
     }
 }
@@ -98,7 +113,12 @@ async fn serve_owned(
         .layer(Extension(ListenerAddress(listener.local_addr()?)))
         .layer(middleware::map_request(
             move |request: Request| async move {
-                request.map(|body| Body::new(TimeoutBody::new(limits.body_idle, body)))
+                request.map(|body| {
+                    Body::new(ReadingBody {
+                        body,
+                        idle: IdleDeadline::new(limits.body_idle),
+                    })
+                })
             },
         ));
     let mut connections = JoinSet::new();
@@ -114,7 +134,7 @@ async fn serve_owned(
             }
             result = listener.accept(), if connections.len() < limits.http => match result {
                 Ok((socket, peer)) => {
-                    connections.spawn(serve_connection(socket, peer, router.clone(), stop.clone(), upgrades.clone(), limits.head));
+                    connections.spawn(serve_connection(socket, peer, router.clone(), stop.clone(), upgrades.clone(), limits));
                 }
                 Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset) => {},
                 Err(error) => break Err(error),
@@ -166,15 +186,21 @@ async fn serve_connection(
     router: Router,
     stop: CancellationToken,
     upgrades: TaskTracker,
-    head_timeout: Duration,
+    limits: ConnectionLimits,
 ) {
     let upgrade = UpgradeOwner::new(stop.clone(), upgrades.clone());
     let router = router
         .layer(Extension(ConnectInfo(peer)))
         .layer(Extension(upgrade.clone()));
+    let upgraded = Arc::new(AtomicBool::new(false));
+    let socket = WritingSocket {
+        socket,
+        upgraded: upgraded.clone(),
+        idle: IdleDeadline::new(limits.write_idle),
+    };
     let connection = http1::Builder::new()
         .timer(TokioTimer::new())
-        .header_read_timeout(head_timeout)
+        .header_read_timeout(limits.head)
         .serve_connection(TokioIo::new(socket), TowerToHyperService::new(router))
         .with_upgrades();
     tokio::pin!(connection);
@@ -186,12 +212,148 @@ async fn serve_connection(
         }
     };
     if let Err(error) = result {
-        tracing::debug!(%error, "HTTP connection closed");
+        tracing::debug!(?error, "HTTP connection closed");
         return;
     }
+    upgraded.store(true, Ordering::Relaxed);
     if let Some(job) = upgrade.take() {
         // HTTP can abort while draining. Once upgraded, cleanup belongs to the upgrade tracker.
         drop(upgrades.spawn(job));
+    }
+}
+
+struct IdleDeadline {
+    limit: Duration,
+    waiting: Option<Pin<Box<Sleep>>>,
+}
+
+impl IdleDeadline {
+    fn new(limit: Duration) -> Self {
+        Self {
+            limit,
+            waiting: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.waiting = None;
+    }
+
+    fn expired(&mut self, cx: &mut Context<'_>) -> bool {
+        self.waiting
+            .get_or_insert_with(|| Box::pin(sleep(self.limit)))
+            .as_mut()
+            .poll(cx)
+            .is_ready()
+    }
+}
+
+struct ReadingBody {
+    body: Body,
+    idle: IdleDeadline,
+}
+
+impl HttpBody for ReadingBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match Pin::new(&mut self.body).poll_frame(cx) {
+            frame @ Poll::Ready(_) => {
+                self.idle.reset();
+                frame
+            }
+            Poll::Pending if self.idle.expired(cx) => {
+                self.body = Body::empty();
+                Poll::Ready(Some(Err(axum::Error::new(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "request body timed out waiting for data",
+                )))))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+struct WritingSocket<T> {
+    socket: T,
+    upgraded: Arc<AtomicBool>,
+    idle: IdleDeadline,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for WritingSocket<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_read(cx, buf)
+    }
+}
+
+impl<T> WritingSocket<T> {
+    fn check_progress<R>(
+        &mut self,
+        cx: &mut Context<'_>,
+        result: Poll<io::Result<R>>,
+    ) -> Poll<io::Result<R>> {
+        match result {
+            ready @ Poll::Ready(_) => {
+                self.idle.reset();
+                ready
+            }
+            Poll::Pending if !self.upgraded.load(Ordering::Relaxed) && self.idle.expired(cx) => {
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "HTTP peer stopped reading the response",
+                )))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for WritingSocket<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let written = Pin::new(&mut self.socket).poll_write(cx, data);
+        self.check_progress(cx, written)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.socket.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let written = Pin::new(&mut self.socket).poll_write_vectored(cx, data);
+        self.check_progress(cx, written)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let flushed = Pin::new(&mut self.socket).poll_flush(cx);
+        self.check_progress(cx, flushed)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_shutdown(cx)
     }
 }
 
@@ -377,6 +539,7 @@ mod tests {
                 http: 2,
                 head: Duration::from_millis(100),
                 body_idle: Duration::from_millis(200),
+                ..Default::default()
             },
             || {},
         ));
@@ -397,13 +560,112 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            response.starts_with("HTTP/1.1 400") && response.contains("designated timeout"),
+            response.starts_with("HTTP/1.1 400")
+                && response.contains("request body timed out waiting for data"),
             "{response}"
         );
         release.send(()).unwrap();
         response.clear();
         active.read_to_string(&mut response).await.unwrap();
         assert!(response.starts_with("HTTP/1.1 200") && response.ends_with("finished"));
+        stop.cancel();
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn ingress_distinguishes_empty_fixed_and_chunked_bodies() {
+        use http_body_util::BodyExt;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let server = tokio::spawn(serve(
+            listener,
+            Router::new().route(
+                "/",
+                axum::routing::any(|request: Request| async move {
+                    let body = request.into_body();
+                    let ended = body.is_end_stream();
+                    let size = body.size_hint().exact();
+                    let payload = body.collect().await.unwrap().to_bytes();
+                    format!("{ended}:{size:?}:{}", String::from_utf8_lossy(&payload))
+                }),
+            ),
+            stop.clone(),
+        ));
+        for (request, expected) in [
+            (
+                "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                "true:Some(0):",
+            ),
+            (
+                "POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 4\r\n\r\ndata",
+                "false:Some(4):data",
+            ),
+            (
+                "POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nda\r\n2\r\nta\r\n0\r\n\r\n",
+                "false:None:data",
+            ),
+        ] {
+            let mut socket = TcpStream::connect(address).await.unwrap();
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).await.unwrap();
+            assert!(response.ends_with(expected), "{response}");
+        }
+        stop.cancel();
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_response_without_socket_progress_releases_its_http_slot() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let entering = std::sync::Arc::new(tokio::sync::Notify::new());
+        let entered = entering.clone();
+        let router = Router::new().route("/", get(|| async { "ready" })).route(
+            "/stream",
+            get(move || async move {
+                entered.notify_one();
+                let chunk = Bytes::from_static(&[b'x'; 16384]);
+                Body::from_stream(futures_util::stream::repeat(Ok::<
+                    _,
+                    std::convert::Infallible,
+                >(chunk)))
+            }),
+        );
+        let server = tokio::spawn(serve_owned(
+            listener,
+            router,
+            stop.clone(),
+            SHUTDOWN_TIMEOUT,
+            ConnectionLimits {
+                http: 1,
+                write_idle: Duration::from_millis(150),
+                ..Default::default()
+            },
+            || {},
+        ));
+        let mut stalled = TcpStream::connect(address).await.unwrap();
+        stalled
+            .write_all(b"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), entering.notified())
+            .await
+            .unwrap();
+        let mut queued = TcpStream::connect(address).await.unwrap();
+        queued
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(5), queued.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200") && response.ends_with("ready"));
         stop.cancel();
         server.await.unwrap().unwrap();
     }

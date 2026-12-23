@@ -3,7 +3,7 @@ use std::{
     io,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -202,7 +202,6 @@ pub struct PlatformContext {
     pub stop: CancellationToken,
     attempt_stop: CancellationToken,
     pub(super) background_failed: CancellationToken,
-    pub(super) http_metrics: Arc<OnceLock<Arc<Metrics>>>,
     attempt_cleanup: Arc<StartupCleanup>,
     process_cleanup: Arc<StartupCleanup>,
 }
@@ -678,7 +677,6 @@ where
     let attempt_cleanup = Arc::new(StartupCleanup::new());
     let process_cleanup = Arc::new(StartupCleanup::new());
     let background_failed = CancellationToken::new();
-    let http_metrics = policy.http_metrics.clone();
     let context = PlatformContext {
         paths: boot.paths,
         listen_addr,
@@ -687,7 +685,6 @@ where
         stop: stop.clone(),
         attempt_stop: attempt_stop.clone(),
         background_failed: background_failed.clone(),
-        http_metrics: http_metrics.clone(),
         attempt_cleanup: attempt_cleanup.clone(),
         process_cleanup: process_cleanup.clone(),
     };
@@ -734,12 +731,11 @@ where
             } else {
                 let operational = matches!(startup_access, Ok(AccessMode::Operational(_)));
                 policy.install(boot.origins, access, operational);
-                let mut router = app_router_at(policy, intent.clone(), routes.routers, started);
+                let mut router =
+                    app_router_at(policy.clone(), intent.clone(), routes.routers, started);
                 if let Some(config) = &intent.config {
-                    router = router.layer(middleware::from_fn_with_state(
-                        http_metrics,
-                        observe_process_http,
-                    ));
+                    router =
+                        router.layer(middleware::from_fn_with_state(policy, observe_process_http));
                     router = config.pin_transport(router);
                 }
                 report(format_args!("listening on {listen_addr}"));
@@ -799,15 +795,16 @@ async fn drain_config(config: &ConfigService) -> Result<(), StartupError> {
 }
 
 async fn observe_process_http(
-    State(metrics): State<Arc<OnceLock<Arc<Metrics>>>>,
+    State(policy): State<RequestPolicy>,
     request: Request,
     next: Next,
 ) -> Response {
-    if let Some(metrics) = metrics.get()
+    if request.extensions().get::<ActiveRuntime>().is_some()
+        && let Some(metrics) = policy.metrics()
         && request.extensions().get::<MatchedPath>().is_some()
         && request.uri().path() != "/metrics"
     {
-        observe_http(State(metrics.clone()), request, next).await
+        observe_http(State(metrics), request, next).await
     } else {
         next.run(request).await
     }
