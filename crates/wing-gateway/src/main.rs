@@ -67,6 +67,15 @@ mod tests {
                         "sigterm" => Some(Signal::SIGTERM),
                         _ => None,
                     };
+                    let process_entry = case == "sigterm";
+                    if process_entry {
+                        let paths = wing_gateway::platform::resolve_paths().unwrap();
+                        std::fs::write(
+                            paths.core.join("config.yaml"),
+                            format!("{MINIMAL}\ngateway: {{host: 127.0.0.1, port: {port}}}\n"),
+                        )
+                        .unwrap();
+                    }
                     let (stopped, stop_ack) = std::sync::mpsc::channel();
                     let request = std::thread::spawn(move || {
                         let checked = std::panic::catch_unwind(|| verify_routes(port, &case));
@@ -85,7 +94,7 @@ mod tests {
                             std::panic::resume_unwind(panic);
                         }
                     });
-                    let exit = entry(argv);
+                    let exit = if process_entry { main() } else { entry(argv) };
                     if signal.is_some() {
                         let _ = stopped.send(());
                     }
@@ -132,12 +141,16 @@ mod tests {
             if case != "missing" {
                 std::fs::write(wing.join("core/config.yaml"), yaml).unwrap();
             }
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args([
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            // The SIGTERM case passes the child process's own argv through production main.
+            if case != "sigterm" {
+                child.args([
                     "--exact",
                     "tests::gateway_entry_uses_real_boot_and_releases_port",
                     "--nocapture",
-                ])
+                ]);
+            }
+            let output = child
                 .env(CHILD, case)
                 .env("HOME", root.path())
                 .env("WING_HOME", wing)
