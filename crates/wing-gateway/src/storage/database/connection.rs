@@ -6,7 +6,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{
+    Connection, OpenFlags, TransactionBehavior,
+    hooks::{AuthAction, AuthContext, Authorization},
+};
 
 use super::{check_cancelled, is_busy, sqlite_error, unavailable};
 use crate::boundary::{CancellationToken, ErrorKind, GatewayError, Result};
@@ -30,13 +33,14 @@ const MEMORY_BUSY: Duration = Duration::from_secs(5);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Main,
+    UsageReads,
     Memory,
 }
 
 impl Kind {
     pub(super) fn busy_timeout(self) -> Duration {
         match self {
-            Self::Main => MAIN_BUSY,
+            Self::Main | Self::UsageReads => MAIN_BUSY,
             Self::Memory => MEMORY_BUSY,
         }
     }
@@ -44,6 +48,7 @@ impl Kind {
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Main => "wing.db",
+            Self::UsageReads => "wing.db usage reads",
             Self::Memory => "memory.db",
         }
     }
@@ -51,7 +56,7 @@ impl Kind {
 
 pub(super) fn connect(path: &Path, kind: Kind, cancel: &CancellationToken) -> Result<Connection> {
     let budget = match kind {
-        Kind::Main => MAIN_OPEN_BUDGET,
+        Kind::Main | Kind::UsageReads => MAIN_OPEN_BUDGET,
         Kind::Memory => MEMORY_BUSY,
     };
     let deadline = Instant::now() + budget;
@@ -83,6 +88,9 @@ fn connect_once(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<Connection> {
+    if kind == Kind::UsageReads {
+        return connect_usage_reads(path, timeout);
+    }
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -112,39 +120,71 @@ fn connect_once(
     };
     let mut conn = Connection::open_with_flags(path, flags).map_err(sqlite_error)?;
     conn.busy_timeout(timeout).map_err(sqlite_error)?;
-    let version = if kind == Kind::Main {
-        checked_version(&conn)?
-    } else {
-        0
-    };
     if conn.is_readonly("main").map_err(sqlite_error)? {
         return Err(GatewayError::new(
             ErrorKind::Unavailable,
             "SQLite database is read-only",
         ));
     }
-    let mode: String = conn
-        .pragma_query_value(None, "journal_mode", |row| row.get(0))
-        .map_err(sqlite_error)?;
-    if mode != "wal" {
-        let mode: String = conn
-            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
-            .map_err(sqlite_error)?;
-        if mode != "wal" {
-            return Err(GatewayError::new(
-                ErrorKind::Unavailable,
-                "SQLite could not enable WAL",
-            ));
-        }
-    }
-    let synchronous = if kind == Kind::Main { "NORMAL" } else { "FULL" };
-    conn.pragma_update(None, "synchronous", synchronous)
-        .map_err(sqlite_error)?;
     if kind == Kind::Main {
+        let version = checked_version(&conn)?;
+        if journal_mode(&conn)? != "wal" {
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+                .map_err(sqlite_error)?;
+            if mode != "wal" {
+                return Err(GatewayError::new(
+                    ErrorKind::Unavailable,
+                    "SQLite could not enable WAL",
+                ));
+            }
+        }
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(sqlite_error)?;
         migrate(&mut conn, version, cancel)?;
+    } else {
+        // S8 verifies the Memory schema before changing its persisted journal mode.
+        conn.pragma_update(None, "synchronous", "FULL")
+            .map_err(sqlite_error)?;
     }
     conn.busy_timeout(kind.busy_timeout())
         .map_err(sqlite_error)?;
+    Ok(conn)
+}
+
+fn journal_mode(conn: &Connection) -> Result<String> {
+    conn.pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .map_err(sqlite_error)
+}
+
+pub(super) fn connect_usage_reads(path: &Path, timeout: Duration) -> Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags).map_err(sqlite_error)?;
+    conn.busy_timeout(timeout).map_err(sqlite_error)?;
+    if checked_version(&conn)? != SCHEMA_VERSION || journal_mode(&conn)? != "wal" {
+        return Err(GatewayError::new(
+            ErrorKind::Unavailable,
+            "Usage reads require the migrated wing.db in WAL mode",
+        ));
+    }
+    conn.busy_timeout(Kind::UsageReads.busy_timeout())
+        .map_err(sqlite_error)?;
+    conn.pragma_update(None, "query_only", true)
+        .map_err(sqlite_error)?;
+    conn.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        AuthAction::Read { .. }
+        | AuthAction::Select
+        | AuthAction::Function { .. }
+        | AuthAction::Recursive
+        | AuthAction::Transaction { .. }
+        | AuthAction::Savepoint { .. } => Authorization::Allow,
+        AuthAction::Pragma {
+            pragma_name,
+            pragma_value: None,
+        } if !pragma_name.eq_ignore_ascii_case("wal_checkpoint") => Authorization::Allow,
+        _ => Authorization::Deny,
+    }))
+    .map_err(sqlite_error)?;
     Ok(conn)
 }
 
