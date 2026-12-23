@@ -1,6 +1,7 @@
 //! Configuration discovery, immutable generations and configuration HTTP routes.
 
 mod catalog;
+pub mod fleet;
 mod input;
 mod resources;
 mod routes;
