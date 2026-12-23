@@ -2,15 +2,20 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, RawQuery, State, rejection::BytesRejection},
-    http::StatusCode,
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use futures_util::StreamExt;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tokio::sync::{SemaphorePermit, oneshot};
+use tokio::{
+    io::{AsyncSeekExt, AsyncWriteExt},
+    sync::{SemaphorePermit, oneshot},
+};
+use tokio_util::io::ReaderStream;
 
 use crate::boundary::{CancellationToken, ErrorKind, GatewayError, Result};
 
@@ -101,11 +106,6 @@ struct CreateResponse {
 }
 
 #[derive(Serialize)]
-struct ListResponse {
-    wakes: Vec<WakeInfo>,
-}
-
-#[derive(Serialize)]
 struct CancelResponse {
     ok: bool,
     canceled: bool,
@@ -113,10 +113,12 @@ struct CancelResponse {
 
 async fn create(
     State(service): State<Arc<WakeService>>,
+    headers: HeaderMap,
     body: std::result::Result<Bytes, BytesRejection>,
 ) -> HttpResult<Response> {
     let _slot = request_slot(&service)?;
-    let mut request: CreateRequest = parse_body(body).await?;
+    let mut request: CreateRequest =
+        parse_body(&headers, body, &["kind", "target_session_id"]).await?;
     let stop = CancellationToken::new();
     let _cancel = stop.clone().drop_guard();
     service.store.ready(&stop).await.map_err(db_error)?;
@@ -248,30 +250,96 @@ async fn list(
         .unwrap_or(false);
     let stop = CancellationToken::new();
     let _cancel = stop.clone().drop_guard();
-    let triggers = match service.store.list(all, &stop).await {
-        Ok(triggers) => triggers,
+    let permit = service
+        .listing
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| GatewayError::new(ErrorKind::Overloaded, "wake list capacity exceeded"))?;
+    let first = match service.store.list_page(all, i64::MAX, &stop).await {
+        Ok(page) => page,
         Err(error) if error.kind == ErrorKind::Unavailable => {
             tracing::warn!(error = ?error, "wake: list degraded because wing.db is unavailable");
             Vec::new()
         }
         Err(error) => return Err(db_error(error).into()),
     };
-    encode(move || {
-        let wakes = triggers
-            .into_iter()
-            .map(WakeInfo::try_from)
-            .collect::<Result<_>>()?;
-        Ok(ListResponse { wakes })
-    })
-    .await
+    if first.is_empty() {
+        return Ok(Json(json!({ "wakes": [] })).into_response());
+    }
+    let spool = tokio::task::spawn_blocking(tempfile::tempfile)
+        .await
+        .map_err(worker_error)?
+        .map_err(list_io)?;
+    let mut file = tokio::fs::File::from_std(spool);
+    file.write_all(b"{\"wakes\":[").await.map_err(list_io)?;
+    let mut page = first;
+    let mut comma = false;
+    while let Some(last) = page.last() {
+        let next = last.id.checked_sub(1);
+        let encoded = tokio::task::spawn_blocking(move || encode_page(page, comma))
+            .await
+            .map_err(worker_error)??;
+        file.write_all(&encoded).await.map_err(list_io)?;
+        comma = true;
+        let Some(upper) = next else { break };
+        page = service
+            .store
+            .list_page(all, upper, &stop)
+            .await
+            .map_err(db_error)?;
+    }
+    file.write_all(b"]}").await.map_err(list_io)?;
+    file.flush().await.map_err(list_io)?;
+    let size = file.stream_position().await.map_err(list_io)?;
+    file.rewind().await.map_err(list_io)?;
+    let body = async_stream::stream! {
+        let _permit = permit;
+        let mut chunks = ReaderStream::new(file);
+        while let Some(chunk) = chunks.next().await {
+            if let Err(error) = &chunk {
+                tracing::error!(%error, "wake: list response spool read failed");
+            }
+            yield chunk;
+        }
+    };
+    let mut response = Response::new(Body::from_stream(body));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+        .headers_mut()
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+    Ok(response)
+}
+
+fn encode_page(page: Vec<Trigger>, mut comma: bool) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
+    for trigger in page {
+        if comma {
+            output.push(b',');
+        }
+        serde_json::to_writer(&mut output, &WakeInfo::try_from(trigger)?).map_err(|error| {
+            tracing::error!(%error, "wake: list serialization failed");
+            unavailable("could not encode wake list")
+        })?;
+        comma = true;
+    }
+    Ok(output)
+}
+
+fn list_io(error: std::io::Error) -> GatewayError {
+    tracing::error!(%error, "wake: list response spool failed");
+    unavailable("could not prepare wake list")
 }
 
 async fn cancel(
     State(service): State<Arc<WakeService>>,
+    headers: HeaderMap,
     body: std::result::Result<Bytes, BytesRejection>,
 ) -> HttpResult<Json<CancelResponse>> {
     let _slot = request_slot(&service)?;
-    let CancelRequest { id } = parse_body(body).await?;
+    let CancelRequest { id } = parse_body(&headers, body, &["id"]).await?;
     if !service.running.load(std::sync::atomic::Ordering::Acquire) {
         return Err(unavailable("dispatcher is stopped").into());
     }
@@ -382,7 +450,9 @@ fn request_slot(service: &WakeService) -> Result<SemaphorePermit<'_>> {
 }
 
 async fn parse_body<T: DeserializeOwned + Send + 'static>(
+    headers: &HeaderMap,
     body: std::result::Result<Bytes, BytesRejection>,
+    required: &'static [&'static str],
 ) -> HttpResult<T> {
     let bytes = body.map_err(|error| {
         if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
@@ -395,6 +465,24 @@ async fn parse_body<T: DeserializeOwned + Send + 'static>(
             HttpError::validation("Error reading request body")
         }
     })?;
+    if !bytes.is_empty()
+        && headers.get(header::CONTENT_TYPE).is_some_and(|value| {
+            !value.to_str().ok().is_some_and(|content_type| {
+                let media = content_type
+                    .split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                media == "application/json"
+                    || (media.starts_with("application/") && media.ends_with("+json"))
+            })
+        })
+    {
+        return Err(HttpError::validation(
+            "Input should be a valid dictionary or object to extract fields from",
+        ));
+    }
     tokio::task::spawn_blocking(move || {
         let object: Value = serde_json::from_slice(&bytes).map_err(|error| {
             if error.is_eof() && bytes.is_empty() {
@@ -406,6 +494,15 @@ async fn parse_body<T: DeserializeOwned + Send + 'static>(
         if !object.is_object() {
             return Err(HttpError::validation(
                 "Input should be a valid dictionary or object to extract fields from",
+            ));
+        }
+        let missing = required
+            .iter()
+            .filter(|key| object.get(**key).is_none())
+            .count();
+        if missing != 0 {
+            return Err(HttpError::validation(
+                vec!["Field required"; missing].join("; "),
             ));
         }
         serde_json::from_value(object).map_err(|error| {

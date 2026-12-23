@@ -13,9 +13,8 @@ use super::{SignalKind, unavailable};
 
 const BATCH: i64 = 32;
 const MAX_REVERSE_NODES: usize = 4096;
-const MAX_DONE_EDGES: usize = 16_384;
-const MAX_LIST_ROWS: usize = 4096;
-const MAX_LIST_BYTES: usize = 8 * 1024 * 1024;
+const MAX_REACH_EDGES: i64 = 32_768;
+const LIST_PAGE_BYTES: usize = 1024 * 1024;
 const MAX_ERROR_CHARS: usize = 500;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -185,45 +184,35 @@ impl Store {
         }).await
     }
 
-    pub(super) async fn list(&self, all: bool, cancel: &CancellationToken) -> Result<Vec<Trigger>> {
-        self.execute(
-            move |conn| {
-                let sql = if all {
-                    "SELECT * FROM wake_trigger ORDER BY id DESC LIMIT ?1"
-                } else {
-                    "SELECT * FROM wake_trigger WHERE state='active' ORDER BY id DESC LIMIT ?1"
-                };
-                let mut statement = conn.prepare(sql)?;
-                let mut rows = statement.query([MAX_LIST_ROWS as i64 + 1])?;
-                let mut list = Vec::new();
-                let mut bytes = 0;
-                while let Some(row) = rows.next()? {
-                    let trigger = Trigger::read(row)?;
-                    bytes += 512
-                        + trigger.target.len()
-                        + trigger.events.len()
-                        + trigger.state.len()
-                        + [
-                            &trigger.prompt,
-                            &trigger.spec,
-                            &trigger.source,
-                            &trigger.last_error,
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .map(String::len)
-                        .sum::<usize>();
-                    if bytes > MAX_LIST_BYTES || list.len() == MAX_LIST_ROWS {
-                        return Ok(None);
-                    }
-                    list.push(trigger);
+    pub(super) async fn list_page(
+        &self,
+        all: bool,
+        upper: i64,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Trigger>> {
+        self.execute(move |conn| {
+            let sql = if all {
+                "SELECT * FROM wake_trigger WHERE id<=?1 ORDER BY id DESC LIMIT ?2"
+            } else {
+                "SELECT * FROM wake_trigger WHERE id<=?1 AND state='active' ORDER BY id DESC LIMIT ?2"
+            };
+            let mut statement = conn.prepare(sql)?;
+            let mut rows = statement.query(params![upper, BATCH])?;
+            let mut list = Vec::new();
+            let mut bytes = 0;
+            while let Some(row) = rows.next()? {
+                let trigger = Trigger::read(row)?;
+                let cost = 512 + trigger.target.len() + trigger.events.len() + trigger.state.len()
+                    + [&trigger.prompt, &trigger.spec, &trigger.source, &trigger.last_error]
+                        .into_iter().flatten().map(String::len).sum::<usize>();
+                if !list.is_empty() && bytes + cost > LIST_PAGE_BYTES {
+                    break;
                 }
-                Ok(Some(list))
-            },
-            cancel,
-        )
-        .await?
-        .ok_or_else(|| GatewayError::new(ErrorKind::Overloaded, "wake list exceeds capacity"))
+                bytes += cost;
+                list.push(trigger);
+            }
+            Ok(list)
+        }, cancel).await
     }
 
     pub(super) async fn cancel(&self, id: i64) -> Result<Option<bool>> {
@@ -300,41 +289,50 @@ impl Store {
         blocked: HashSet<String>,
         archives: HashSet<String>,
         cancel: &CancellationToken,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<(String, bool)>> {
         self.execute(move |conn| {
+            let excluded = serde_json::to_string(&excluded).expect("i64 set is JSON serializable");
+            let blocked = serde_json::to_string(&blocked).expect("string set is JSON serializable");
+            let archives = serde_json::to_string(&archives).expect("string set is JSON serializable");
             let mut statement = conn.prepare(
-                "SELECT id,source_session_id,target_session_id FROM wake_trigger WHERE state='active'
-                 AND next_fire_at_ms IS NULL AND kind='session' AND source_session_id IS NOT NULL
-                 AND on_events IN ('done','done,ask') LIMIT ?1",
+                "WITH RECURSIVE edges(src,dst) AS MATERIALIZED (
+                    SELECT source_session_id,target_session_id FROM wake_trigger WHERE state='active'
+                      AND kind='session' AND next_fire_at_ms IS NULL AND source_session_id IS NOT NULL
+                      AND on_events IN ('done','done,ask') AND id NOT IN (SELECT value FROM json_each(?2))
+                      AND source_session_id NOT IN (SELECT value FROM json_each(?3))
+                      AND source_session_id NOT IN (SELECT value FROM json_each(?4))
+                      AND target_session_id NOT IN (SELECT value FROM json_each(?4))
+                 ), reach(sid) AS MATERIALIZED (
+                    VALUES (?1) UNION SELECT e.src FROM reach r JOIN edges e ON e.dst=r.sid LIMIT ?5
+                 ) SELECT r.sid,e.src FROM reach r LEFT JOIN edges e ON e.dst=r.sid LIMIT ?6",
             )?;
-            let mut rows = statement.query([MAX_DONE_EDGES as i64 + 1])?;
-            let mut callers = HashMap::<String, Vec<String>>::new();
-            for read in 0..=MAX_DONE_EDGES {
+            let mut rows = statement.query(params![source, excluded, blocked, archives,
+                MAX_REVERSE_NODES as i64 + 2, MAX_REACH_EDGES + 1])?;
+            let mut reachable = HashSet::new();
+            let mut forward = HashMap::<String, Vec<String>>::new();
+            for count in 0..=MAX_REACH_EDGES {
                 let Some(row) = rows.next()? else { break };
-                if read == MAX_DONE_EDGES {
+                let target: String = row.get(0)?;
+                reachable.insert(target.clone());
+                if count == MAX_REACH_EDGES || reachable.len() > MAX_REVERSE_NODES + 1 {
                     return Ok(None);
                 }
-                let id = row.get(0)?;
-                let source: String = row.get(1)?;
-                let target: String = row.get(2)?;
-                if !(excluded.contains(&id) || blocked.contains(&source)
-                    || archives.contains(&source) || archives.contains(&target)) {
-                    callers.entry(target).or_default().push(source);
+                if let Some(node) = row.get::<_, Option<String>>(1)? {
+                    forward.entry(node).or_default().push(target);
                 }
             }
-            let mut stack = callers.remove(&source).unwrap_or_default();
-            let mut visited = HashSet::from([source]);
-            let mut reachable = Vec::new();
+            let mut cyclic = HashSet::from([source.clone()]);
+            let mut stack = forward.remove(&source).unwrap_or_default();
             while let Some(sid) = stack.pop() {
-                if visited.insert(sid.clone()) {
-                    if reachable.len() == MAX_REVERSE_NODES {
-                        return Ok(None);
-                    }
-                    stack.extend(callers.remove(&sid).unwrap_or_default());
-                    reachable.push(sid);
+                if cyclic.insert(sid.clone()) {
+                    stack.extend(forward.remove(&sid).unwrap_or_default());
                 }
             }
-            Ok(Some(reachable))
+            reachable.remove(&source);
+            Ok(Some(reachable.into_iter().map(|sid| {
+                let in_cycle = cyclic.contains(&sid);
+                (sid, in_cycle)
+            }).collect()))
         }, cancel).await?.ok_or_else(|| GatewayError::new(ErrorKind::Overloaded, "wake done graph exceeds capacity"))
     }
 
@@ -355,6 +353,23 @@ impl Store {
             )?;
             statement.query_map(params![excluded, archives, BATCH], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect()
         }, cancel).await
+    }
+
+    pub(super) async fn state(
+        &self,
+        id: i64,
+        cancel: &CancellationToken,
+    ) -> Result<Option<String>> {
+        self.execute(
+            move |conn| {
+                conn.query_row("SELECT state FROM wake_trigger WHERE id=?1", [id], |row| {
+                    row.get(0)
+                })
+                .optional()
+            },
+            cancel,
+        )
+        .await
     }
 
     pub(super) async fn active(
@@ -427,12 +442,17 @@ impl Store {
         source: String,
         kind: SignalKind,
         reason: &'static str,
+        excluded: HashSet<i64>,
     ) -> Result<usize> {
-        self.write(move |tx| tx.execute(
-            "UPDATE wake_trigger SET state='failed', last_error=?3, next_fire_at_ms=NULL
-             WHERE source_session_id=?1 AND kind='session' AND state='active' AND on_events IN (?2,'done,ask')",
-            params![source, kind.text(), reason],
-        )).await
+        self.write(move |tx| {
+            let excluded = serde_json::to_string(&excluded).expect("i64 set is JSON serializable");
+            tx.execute(
+                "UPDATE wake_trigger SET state='failed', last_error=?3, next_fire_at_ms=NULL
+                 WHERE source_session_id=?1 AND kind='session' AND state='active' AND on_events IN (?2,'done,ask')
+                   AND id NOT IN (SELECT value FROM json_each(?4))",
+                params![source, kind.text(), reason, excluded],
+            )
+        }).await
     }
 }
 

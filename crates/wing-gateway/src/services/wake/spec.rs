@@ -1,7 +1,9 @@
 use std::fmt::Write;
 use std::sync::LazyLock;
 
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
+use chrono::{
+    DateTime, Datelike, Duration, Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone,
+};
 use regex::Regex;
 
 use crate::boundary::Result;
@@ -183,7 +185,7 @@ fn parse_at(text: &str) -> Option<i64> {
         (1..=9999).contains(&date.year()).then_some((date, rest))
     })?;
     if remainder.is_empty() {
-        return local_epoch_ms(date.and_hms_opt(0, 0, 0)?);
+        return local_epoch_ms(date.and_hms_opt(0, 0, 0)?, false);
     }
     let rest = remainder.get(remainder.chars().next()?.len_utf8()..)?;
     let offset_start = rest.find(['+', '-', 'Z']).unwrap_or(rest.len());
@@ -191,7 +193,7 @@ fn parse_at(text: &str) -> Option<i64> {
     let (hour, minute, second, micros) = time_fields(clock)?;
     let wall = date.and_hms_micro_opt(hour, minute, second, micros)?;
     match offset {
-        "" => local_epoch_ms(wall),
+        "" => local_epoch_ms(wall, false),
         "Z" => Some(wall.and_utc().timestamp_micros() / 1000),
         _ => {
             let (hour, minute, second, micros) = time_fields(offset.get(1..)?)?;
@@ -232,23 +234,34 @@ fn time_fields(text: &str) -> Option<(u32, u32, u32, u32)> {
 
 fn daily_after(now: i64, time: NaiveTime) -> Option<i64> {
     let local = local_datetime(now)?.naive_local();
-    let date = if time > local.time() {
-        local.date()
-    } else {
-        local.date().succ_opt()?
+    if time <= local.time() {
+        return local_epoch_ms(local.date().succ_opt()?.and_time(time), false);
+    }
+    let fold = match Local.from_local_datetime(&local) {
+        LocalResult::Ambiguous(first, second) => now >= first.max(second).timestamp_millis(),
+        _ => false,
     };
-    local_epoch_ms(date.and_time(time))
+    local_epoch_ms(local.date().and_time(time), fold)
 }
 
-fn local_epoch_ms(wall: NaiveDateTime) -> Option<i64> {
-    if let Some(instant) = Local.from_local_datetime(&wall).earliest() {
-        return Some(instant.timestamp_micros() / 1000);
+fn local_epoch_ms(wall: NaiveDateTime, fold: bool) -> Option<i64> {
+    match Local.from_local_datetime(&wall) {
+        LocalResult::Single(instant) => return Some(instant.timestamp_micros() / 1000),
+        LocalResult::Ambiguous(first, second) => {
+            let instant = if fold {
+                first.max(second)
+            } else {
+                first.min(second)
+            };
+            return Some(instant.timestamp_micros() / 1000);
+        }
+        LocalResult::None => {}
     }
-    // Python's default fold uses the pre-transition offset for nonexistent local times.
-    let before = wall.checked_sub_signed(Duration::days(1))?;
+    // Python uses the old offset for fold=0 and the new offset for fold=1 in a wall-clock gap.
+    let adjacent = wall.checked_add_signed(Duration::days(if fold { 1 } else { -1 }))?;
     let offset = Local
-        .from_local_datetime(&before)
-        .latest()?
+        .from_local_datetime(&adjacent)
+        .single()?
         .offset()
         .local_minus_utc();
     Some((wall.and_utc().timestamp_micros() - i64::from(offset) * 1_000_000) / 1000)

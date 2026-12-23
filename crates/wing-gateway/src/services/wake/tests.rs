@@ -41,6 +41,7 @@ struct FileDb {
     conn: Arc<Mutex<Connection>>,
     offline: AtomicBool,
     drop_receipt: AtomicBool,
+    drop_write_receipt: AtomicBool,
 }
 
 impl FileDb {
@@ -55,6 +56,7 @@ impl FileDb {
             conn: Arc::new(Mutex::new(conn)),
             offline: AtomicBool::new(false),
             drop_receipt: AtomicBool::new(false),
+            drop_write_receipt: AtomicBool::new(false),
         })
     }
 
@@ -96,10 +98,17 @@ impl Database for FileDb {
             return Err(unavailable("wing.db fixture marked offline"));
         }
         let conn = self.conn.clone();
-        tokio::task::spawn_blocking(move || job(&mut conn.lock().unwrap()))
-            .await
-            .unwrap()?;
-        if self.drop_receipt.swap(false, Ordering::AcqRel) {
+        let written = tokio::task::spawn_blocking(move || {
+            let mut conn = conn.lock().unwrap();
+            let before = conn.total_changes();
+            job(&mut conn)?;
+            Ok::<_, GatewayError>(conn.total_changes() != before)
+        })
+        .await
+        .unwrap()?;
+        if self.drop_receipt.swap(false, Ordering::AcqRel)
+            || (written && self.drop_write_receipt.swap(false, Ordering::AcqRel))
+        {
             return Err(GatewayError::new(
                 ErrorKind::WriteUncertain,
                 "test DB dropped its execution receipt",
@@ -273,14 +282,10 @@ impl Running {
             let stop = stop.clone();
             async move { service.run(stop).await }
         });
-        tokio::time::timeout(TIMEOUT, async {
-            while !service.running.load(Ordering::Acquire) {
-                assert!(!task.is_finished());
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        tokio::time::timeout(TIMEOUT, service.wait_started(&stop))
+            .await
+            .unwrap()
+            .unwrap();
         Self {
             service,
             stop,
@@ -378,7 +383,7 @@ async fn request(
         .unwrap()
         .unwrap();
     let status = response.status();
-    let body = to_bytes(response.into_body(), 10 * 1024 * 1024)
+    let body = to_bytes(response.into_body(), 32 * 1024 * 1024)
         .await
         .unwrap();
     (status, serde_json::from_slice(&body).unwrap())
@@ -428,8 +433,30 @@ fn id(wake: &Value) -> i64 {
     wake["wake"]["id"].as_i64().unwrap()
 }
 
+fn run_in_timezone(test: &str, zone: &str) -> bool {
+    if std::env::var("TZ").ok().as_deref() == Some(zone) {
+        return false;
+    }
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("services::wake::tests::{test}")])
+        .env("TZ", zone)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+    true
+}
+
 #[test]
 fn spec_and_envelopes_match_base_serialization() {
+    if run_in_timezone("spec_and_envelopes_match_base_serialization", "UTC") {
+        return;
+    }
     let base = fixture();
     assert_eq!(
         envelope::session(signal("ask", "source")).unwrap(),
@@ -473,6 +500,9 @@ fn spec_and_envelopes_match_base_serialization() {
 
 #[tokio::test]
 async fn base_migrated_file_reopens_compensates_and_realigns() {
+    if run_in_timezone("base_migrated_file_reopens_compensates_and_realigns", "UTC") {
+        return;
+    }
     let (_dir, path) = file_fixture();
     let db = FileDb::open(&path);
     let sessions = Sessions::standard();
@@ -1294,4 +1324,448 @@ async fn wire_rejects_malformed_bodies_and_keeps_base_coercions() {
     .await;
     assert_eq!(request.0, StatusCode::UNPROCESSABLE_ENTITY);
     run.stop().await;
+}
+
+async fn wait_for(check: impl Fn() -> bool) {
+    tokio::time::timeout(TIMEOUT, async {
+        while !check() {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn result_text(service: &WakeService, sid: &str, text: &str) {
+    let WakeSignal::TurnResult(mut event) = signal("done", sid) else {
+        unreachable!()
+    };
+    event.fields.insert("result".to_owned(), json!(text));
+    service
+        .accept(WakeSignal::TurnResult(event), &CancellationToken::new())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn pending_downstream_admission_holds_done_until_integrated_or_revoked() {
+    for downstream_accepted in [true, false] {
+        let (_dir, db) = empty_db().await;
+        let sessions = Sessions::standard();
+        let gate = Gate::new("middle", false);
+        *sessions.gate.lock().unwrap() = Some(gate.clone());
+        let run = Running::launch(db, &sessions).await;
+        let root = create(&run.service, session("middle", "target")).await;
+        let child = create(&run.service, session("leaf", "middle")).await;
+        result_text(&run.service, "leaf", "child complete").await;
+        tokio::time::timeout(TIMEOUT, gate.entered.notified())
+            .await
+            .unwrap();
+        result_text(&run.service, "middle", "middle early").await;
+        wait_for(|| run.service.metrics.held.load(Ordering::Acquire) != 0).await;
+        assert_eq!(row(&run.service, id(&root)).await["fire_count"], 0);
+        assert!(sessions.contents().is_empty());
+        if downstream_accepted {
+            sessions.set(
+                "middle",
+                WakeSessionState::Live {
+                    will_run_again: true,
+                },
+            );
+            gate.release.add_permits(1);
+            until_row(&run.service, id(&child), |row| row["state"] == "done").await;
+            sessions.set(
+                "middle",
+                WakeSessionState::Live {
+                    will_run_again: false,
+                },
+            );
+            result_text(&run.service, "middle", "middle integrated").await;
+        } else {
+            let (_, cancel) = request(
+                &run.service,
+                "/api/wake/cancel",
+                Some(json!({"id":id(&child)})),
+            )
+            .await;
+            assert_eq!(cancel["canceled"], true);
+        }
+        let final_row = until_row(&run.service, id(&root), |row| row["state"] == "done").await;
+        assert_eq!(final_row["fire_count"], 1);
+        run.stop().await;
+        let messages = sessions.delivered.lock().unwrap();
+        let upstream = messages
+            .iter()
+            .filter(|wake| wake.session_id == "target")
+            .collect::<Vec<_>>();
+        assert_eq!(upstream.len(), 1);
+        let latest = if downstream_accepted {
+            "middle integrated"
+        } else {
+            "middle early"
+        };
+        assert!(
+            upstream[0].content.contains(latest),
+            "{}",
+            upstream[0].content
+        );
+    }
+}
+
+#[tokio::test]
+async fn pending_done_work_in_an_explicit_cycle_converges() {
+    let (_dir, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    let run = Running::launch(db, &sessions).await;
+    let first = create(&run.service, session("source", "target")).await;
+    let second = create(&run.service, session("target", "source")).await;
+    emit(&run.service, "done", "source").await;
+    emit(&run.service, "done", "target").await;
+    for wake in [first, second] {
+        until_row(&run.service, id(&wake), |row| row["state"] == "done").await;
+    }
+    run.stop().await;
+    assert_eq!(sessions.contents().len(), 2);
+}
+
+#[tokio::test]
+async fn stopping_session_dispatch_revokes_unaccepted_work_and_settles_admitted_work() {
+    for accepted in [false, true] {
+        let (_dir, db) = empty_db().await;
+        let sessions = Sessions::standard();
+        let gate = Gate::new("target", accepted);
+        *sessions.gate.lock().unwrap() = Some(gate.clone());
+        let run = Running::launch(db, &sessions).await;
+        let wake = create(&run.service, session("source", "target")).await;
+        emit(&run.service, "done", "source").await;
+        tokio::time::timeout(TIMEOUT, gate.entered.notified())
+            .await
+            .unwrap();
+        emit(&run.service, "done", "source").await;
+        let later = create(&run.service, session("source", "other")).await;
+        let service = run.service.clone();
+        let close = tokio::spawn(run.stop());
+        wait_for(|| service.signals.is_closed()).await;
+        if accepted {
+            assert!(!close.is_finished());
+            assert_eq!(sessions.contents().len(), 1);
+            gate.release.add_permits(1);
+        }
+        tokio::time::timeout(TIMEOUT, close).await.unwrap().unwrap();
+        let lost = row(&service, id(&wake)).await;
+        assert_eq!(lost["state"], "failed");
+        assert_eq!(lost["fire_count"], i64::from(accepted));
+        assert_eq!(sessions.contents().len(), usize::from(accepted));
+        assert_eq!(row(&service, id(&later)).await["state"], "active");
+    }
+}
+
+#[tokio::test]
+async fn lost_signal_revokes_combined_claim_and_old_loss_cannot_fail_new_registration() {
+    for (pending, lost) in [("ask", "done"), ("done", "ask")] {
+        let (_dir, db) = empty_db().await;
+        let sessions = Sessions::standard();
+        let gate = Gate::new("target", false);
+        *sessions.gate.lock().unwrap() = Some(gate.clone());
+        let run = Running::launch(db.clone(), &sessions).await;
+        let old = create(&run.service, session("source", "target")).await;
+        db.sql("CREATE TRIGGER deny_lost BEFORE UPDATE OF state ON wake_trigger WHEN NEW.state='failed' BEGIN SELECT RAISE(ABORT,'deny lost'); END").await;
+        emit(&run.service, pending, "source").await;
+        tokio::time::timeout(TIMEOUT, gate.entered.notified())
+            .await
+            .unwrap();
+        let mut too_big = signal(lost, "source");
+        let (WakeSignal::Ask(event) | WakeSignal::TurnResult(event)) = &mut too_big;
+        event
+            .fields
+            .insert("test_payload".to_owned(), json!("x".repeat(EVENT_BYTES)));
+        let error = run
+            .service
+            .accept(too_big, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Overloaded);
+        wait_for(|| run.service.local().in_flight.is_empty()).await;
+        assert_eq!(row(&run.service, id(&old)).await["state"], "active");
+        assert!(sessions.contents().is_empty());
+        let blocked = request(
+            &run.service,
+            "/api/wake/create",
+            Some(session("source", "target")),
+        )
+        .await;
+        assert_eq!(blocked.0, StatusCode::SERVICE_UNAVAILABLE);
+        db.sql("DROP TRIGGER deny_lost").await;
+        let new = create(&run.service, session("source", "target")).await;
+        assert!(id(&new) > id(&old));
+        assert_eq!(row(&run.service, id(&old)).await["state"], "failed");
+        assert_eq!(row(&run.service, id(&new)).await["state"], "active");
+        run.stop().await;
+        assert!(sessions.contents().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn late_subscription_sees_only_asks_accepted_after_its_activation() {
+    let (_dir, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    let gate = Gate::new("target", false);
+    *sessions.gate.lock().unwrap() = Some(gate.clone());
+    let run = Running::launch(db, &sessions).await;
+    let old = create(&run.service, session("source", "target")).await;
+    emit(&run.service, "ask", "source").await;
+    tokio::time::timeout(TIMEOUT, gate.entered.notified())
+        .await
+        .unwrap();
+    emit(&run.service, "ask", "source").await;
+    let new = create(&run.service, session("source", "other")).await;
+    gate.release.add_permits(2);
+    until_row(&run.service, id(&old), |row| row["fire_count"] == 2).await;
+    assert_eq!(row(&run.service, id(&new)).await["fire_count"], 0);
+    *sessions.gate.lock().unwrap() = None;
+    emit(&run.service, "ask", "source").await;
+    until_row(&run.service, id(&new), |row| row["fire_count"] == 1).await;
+    run.stop().await;
+    assert_eq!(
+        sessions
+            .delivered
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|delivery| delivery.session_id == "other")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn daylight_saving_gap_and_both_folds_match_base() {
+    if run_in_timezone(
+        "daylight_saving_gap_and_both_folds_match_base",
+        "America/New_York",
+    ) {
+        return;
+    }
+    let base = fixture();
+    for row in base["dst"]["daily"].as_array().unwrap() {
+        let spec = spec::Spec::parse(row[0].as_str().unwrap()).unwrap();
+        assert_eq!(
+            spec.schedule(row[1].as_i64().unwrap()).unwrap(),
+            row[2].as_i64().unwrap(),
+            "{row}"
+        );
+    }
+    for row in base["dst"]["at"].as_array().unwrap() {
+        let spec = spec::Spec::parse(row[0].as_str().unwrap()).unwrap();
+        assert_eq!(spec.schedule(0).unwrap(), row[1].as_i64().unwrap(), "{row}");
+    }
+}
+
+#[tokio::test]
+async fn unrelated_large_graph_preserves_quiescence_of_a_small_branch() {
+    let (_dir, db) = empty_db().await;
+    db.sql("WITH RECURSIVE range(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM range WHERE n<17000)
+        INSERT INTO wake_trigger(id,kind,source_session_id,target_session_id,created_at_ms)
+        SELECT 100+n,'session','unrelated-source-'||n,'unrelated-target-'||n,0 FROM range;
+        INSERT INTO wake_trigger(id,kind,source_session_id,target_session_id,remaining_done,created_at_ms)
+        VALUES(1,'session','middle','target',1,0),(2,'session','leaf','middle',1,0);").await;
+    let sessions = Sessions::standard();
+    sessions.set(
+        "leaf",
+        WakeSessionState::Live {
+            will_run_again: true,
+        },
+    );
+    let run = Running::launch(db.clone(), &sessions).await;
+    emit(&run.service, "done", "middle").await;
+    wait_for(|| run.service.metrics.held.load(Ordering::Acquire) > 0).await;
+    assert_eq!(
+        db.number("SELECT fire_count FROM wake_trigger WHERE id=1")
+            .await,
+        0
+    );
+    assert!(sessions.contents().is_empty());
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn list_all_streams_full_history_across_row_and_byte_limits() {
+    let (_dir, db) = empty_db().await;
+    db.sql(
+        "WITH RECURSIVE range(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM range WHERE n<4300)
+        INSERT INTO wake_trigger(kind,target_session_id,state,prompt,created_at_ms)
+        SELECT 'timer','target','canceled',replace(hex(zeroblob(1150)),'0','a'),0 FROM range;",
+    )
+    .await;
+    let service = new_wake(Arc::new(NoConfig), db).unwrap();
+    let (status, history) = request(&service, "/api/wake/list?all=true", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let history = history["wakes"].as_array().unwrap();
+    assert_eq!(history.len(), 4300);
+    for (offset, wake) in history.iter().enumerate() {
+        assert_eq!(wake["id"], 4300 - offset as u64);
+        assert_eq!(wake["prompt"].as_str().unwrap().len(), 2300);
+    }
+    assert_eq!(
+        request(&service, "/api/wake/list", None).await.1,
+        json!({"wakes":[]})
+    );
+}
+
+#[tokio::test]
+async fn uncertain_committed_cancel_revokes_inflight_admission_and_retry_is_idempotent() {
+    let (_dir, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    let gate = Gate::new("target", false);
+    *sessions.gate.lock().unwrap() = Some(gate.clone());
+    let run = Running::launch(db.clone(), &sessions).await;
+    let wake = create(&run.service, session("source", "target")).await;
+    emit(&run.service, "done", "source").await;
+    tokio::time::timeout(TIMEOUT, gate.entered.notified())
+        .await
+        .unwrap();
+    db.drop_write_receipt.store(true, Ordering::Release);
+    let first = request(
+        &run.service,
+        "/api/wake/cancel",
+        Some(json!({"id":id(&wake)})),
+    )
+    .await;
+    assert_eq!(first.0, StatusCode::SERVICE_UNAVAILABLE);
+    wait_for(|| run.service.local().in_flight.is_empty()).await;
+    gate.release.add_permits(1);
+    let retry = request(
+        &run.service,
+        "/api/wake/cancel",
+        Some(json!({"id":id(&wake)})),
+    )
+    .await;
+    assert_eq!(retry, (StatusCode::OK, json!({"ok":true,"canceled":false})));
+    let canceled = row(&run.service, id(&wake)).await;
+    assert_eq!(canceled["state"], "canceled");
+    assert_eq!(canceled["fire_count"], 0);
+    run.stop().await;
+    assert!(sessions.contents().is_empty());
+}
+
+#[tokio::test]
+async fn startup_with_a_directory_for_wing_db_leaves_wake_disarmed() {
+    struct DirectoryDb(std::path::PathBuf);
+    #[async_trait]
+    impl Database for DirectoryDb {
+        async fn execute(&self, job: SqliteJob, _cancel: &CancellationToken) -> Result<()> {
+            let path = self.0.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut conn = Connection::open(path).map_err(|error| GatewayError {
+                    source: Some(error.into()),
+                    ..unavailable("wing.db path is unusable")
+                })?;
+                job(&mut conn)
+            })
+            .await
+            .unwrap()
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wing.db");
+    std::fs::create_dir(&path).unwrap();
+    let sessions = Sessions::standard();
+    let service = new_wake(Arc::new(NoConfig), Arc::new(DirectoryDb(path.clone()))).unwrap();
+    service.attach_sessions(sessions.clone()).unwrap();
+    let run = Running::start(service).await;
+    assert!(run.service.local().disabled);
+    assert_eq!(
+        run.service
+            .accept(signal("done", "source"), &CancellationToken::new())
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unavailable
+    );
+    assert_eq!(
+        request(
+            &run.service,
+            "/api/wake/create",
+            Some(session("source", "target"))
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        request(&run.service, "/api/wake/cancel", Some(json!({"id":1})))
+            .await
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        request(&run.service, "/api/wake/list", None).await.1,
+        json!({"wakes":[]})
+    );
+    assert!(run.service.local().losses.is_empty());
+    assert!(path.is_dir());
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn missing_fields_and_non_json_media_match_base_errors() {
+    let (_dir, db) = empty_db().await;
+    let service = new_wake(Arc::new(NoConfig), db).unwrap();
+    let (status, missing) = request(&service, "/api/wake/create", Some(json!({}))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(missing, fixture()["errors"]["required"]);
+    let request = Request::post("/api/wake/cancel")
+        .header("content-type", "text/plain")
+        .body(Body::from(r#"{"id":1}"#))
+        .unwrap();
+    let response = service.routes().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let media: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap()).unwrap();
+    assert_eq!(media, fixture()["errors"]["media"]);
+}
+
+#[tokio::test]
+async fn queued_downstream_done_holds_its_parent_before_any_claim() {
+    let (_dir, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    let gate = Gate::new("other", false);
+    *sessions.gate.lock().unwrap() = Some(gate.clone());
+    let run = Running::launch(db, &sessions).await;
+    let parent = create(&run.service, session("middle", "target")).await;
+    let child = create(&run.service, json!({"kind":"session","source_session_id":"leaf","target_session_id":"middle","on_events":"done"})).await;
+    create(&run.service, json!({"kind":"session","source_session_id":"leaf","target_session_id":"other","on_events":"ask"})).await;
+    emit(&run.service, "ask", "leaf").await;
+    tokio::time::timeout(TIMEOUT, gate.entered.notified())
+        .await
+        .unwrap();
+    emit(&run.service, "done", "leaf").await;
+    result_text(&run.service, "middle", "premature result").await;
+    wait_for(|| run.service.metrics.held.load(Ordering::Acquire) == 1).await;
+    assert!(!run.service.local().in_flight.contains_key(&id(&child)));
+    assert_eq!(row(&run.service, id(&parent)).await["fire_count"], 0);
+    sessions.set(
+        "middle",
+        WakeSessionState::Live {
+            will_run_again: true,
+        },
+    );
+    gate.release.add_permits(1);
+    until_row(&run.service, id(&child), |row| row["state"] == "done").await;
+    sessions.set(
+        "middle",
+        WakeSessionState::Live {
+            will_run_again: false,
+        },
+    );
+    result_text(&run.service, "middle", "latest result").await;
+    until_row(&run.service, id(&parent), |row| row["state"] == "done").await;
+    run.stop().await;
+    let deliveries = sessions.delivered.lock().unwrap();
+    let root: Vec<_> = deliveries
+        .iter()
+        .filter(|wake| wake.session_id == "target")
+        .collect();
+    assert_eq!(root.len(), 1);
+    assert!(root[0].content.contains("latest result"));
 }
