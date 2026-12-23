@@ -47,6 +47,9 @@ pub type ProviderCommit = Box<dyn FnOnce() -> Result<usize> + Send>;
 /// Runs effects on the actual owners of the operational runtime.
 #[async_trait]
 pub trait OperationalReload: Send + Sync {
+    /// Seal internal delivery at the same ingress boundary used by the transport.
+    fn stop_ingress(&self) {}
+
     /// Publish the configuration at the runtime's read-invalidation boundary.
     fn publish_configuration(&self, publish: Box<dyn FnOnce() -> Result<()> + '_>) -> Result<()> {
         publish()
@@ -1159,9 +1162,15 @@ struct Prepared {
 impl ConfigService {
     /// Call at the ingress stop boundary, before cancelling transport or waiting for it.
     pub fn begin_shutdown(&self) -> Result<()> {
-        let _state = self.state.write().map_err(|_| state_error())?;
-        self.control.stop.cancel();
-        self.control.tasks.close();
+        let runtime = {
+            let state = self.state.write().map_err(|_| state_error())?;
+            self.control.stop.cancel();
+            self.control.tasks.close();
+            state.runtime.clone()
+        };
+        if let Some(runtime) = runtime {
+            runtime.reload.stop_ingress();
+        }
         Ok(())
     }
 

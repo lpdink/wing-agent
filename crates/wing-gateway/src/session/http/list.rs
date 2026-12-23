@@ -43,6 +43,13 @@ struct Reservation {
 impl Reservation {
     fn reserve(state: &HttpState, connection: &Connection, generation: u64) -> HttpResult<Self> {
         let reset = state.list_reset.lock().unwrap();
+        if !state
+            .sessions
+            .list_configuration_current()
+            .map_err(HttpError::list_read)?
+        {
+            return Err(HttpError::invalidated());
+        }
         let bindings = state.bindings.get(connection);
         let mut list = bindings
             .list

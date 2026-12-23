@@ -34,24 +34,28 @@ macro_rules! ops_log {
 pub enum LogSink {
     ConfigWarnings,
     DailyFile,
+    Stderr,
 }
 
 static CONFIG_LOG_DROPS: AtomicU64 = AtomicU64::new(0);
 static FILE_LOG_DROPS: AtomicU64 = AtomicU64::new(0);
+static STDERR_LOG_DROPS: AtomicU64 = AtomicU64::new(0);
 
 impl LogSink {
     pub fn record_drop(self) {
         let counter = match self {
             Self::ConfigWarnings => &CONFIG_LOG_DROPS,
             Self::DailyFile => &FILE_LOG_DROPS,
+            Self::Stderr => &STDERR_LOG_DROPS,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(super) fn drops() -> [u64; 2] {
+    pub(super) fn drops() -> [u64; 3] {
         [
             CONFIG_LOG_DROPS.load(Ordering::Relaxed),
             FILE_LOG_DROPS.load(Ordering::Relaxed),
+            STDERR_LOG_DROPS.load(Ordering::Relaxed),
         ]
     }
 }

@@ -145,6 +145,11 @@ impl SessionHttp for Sessions {
         self.core.list(filter, cancel).await
     }
 
+    fn list_configuration_current(&self) -> Result<bool> {
+        let config = &self.core.deps.config;
+        Ok(config.snapshot()?.generation_id() == config.latest_snapshot()?.generation_id())
+    }
+
     async fn watch_list(&self, cancel: CancellationToken) -> Result<SessionListWatch> {
         self.start_list_watch(cancel).await
     }
@@ -1250,7 +1255,7 @@ impl Core {
             if let Some(retired) = owner.take() {
                 close_replaced(live, retired).await;
             }
-            install_agent(live, &mut owner, replacement);
+            self.install_agent(live, &mut owner, replacement).await;
             Ok(())
         } else if let Some(applied) = applied {
             configuration::settle(live, intent, applied, &meta, &settings, None).await
@@ -1357,7 +1362,7 @@ impl Core {
             Ok(replacement) => {
                 live.state.lock().unwrap().history_marker = false;
                 live.close_dream().await;
-                if let Some(previous) = install_agent(live, &mut owner, replacement) {
+                if let Some(previous) = self.install_agent(live, &mut owner, replacement).await {
                     close_replaced(live, previous).await;
                 }
                 live.attach_dream(self.dream.get());
@@ -1386,7 +1391,7 @@ impl Core {
             .open_replacement(live, settings, live.log.clone(), &cancel)
             .await?;
         live.close_dream().await;
-        if let Some(retired) = install_agent(live, &mut agent, replacement) {
+        if let Some(retired) = self.install_agent(live, &mut agent, replacement).await {
             close_replaced(live, retired).await;
         }
         live.attach_dream(self.dream.get());
@@ -2072,7 +2077,7 @@ impl Core {
                 );
                 aux_failure = Some(error(ErrorKind::Unavailable, detail));
             }
-            if let Some(previous) = install_agent(live, &mut agent, replacement) {
+            if let Some(previous) = self.install_agent(live, &mut agent, replacement).await {
                 close_replaced(live, previous).await;
             }
             live.attach_dream(self.dream.get());
@@ -2598,15 +2603,22 @@ async fn commit_settings(live: &Live, meta: &Document, cancel: &CancellationToke
     live.write_metadata(meta).await
 }
 
-pub(super) fn install_agent(
-    live: &Live,
-    owner: &mut Option<Box<dyn Agent>>,
-    replacement: super::native::OpenedAgent,
-) -> Option<Box<dyn Agent>> {
-    let mut state = live.state.lock().unwrap();
-    replacement.install_projection(&mut state);
-    *live.control.lock().unwrap() = replacement.control;
-    owner.replace(replacement.agent)
+impl Core {
+    async fn install_agent(
+        &self,
+        live: &Live,
+        owner: &mut Option<Box<dyn Agent>>,
+        replacement: super::native::OpenedAgent,
+    ) -> Option<Box<dyn Agent>> {
+        {
+            let mut state = live.state.lock().unwrap();
+            replacement.install_projection(&mut state);
+            *live.control.lock().unwrap() = replacement.control;
+        }
+        let mut writer = replacement.agent;
+        self.sync_installed_resources(live, writer.as_mut()).await;
+        owner.replace(writer)
+    }
 }
 
 pub(super) async fn close_replaced(live: &Live, agent: Box<dyn Agent>) {

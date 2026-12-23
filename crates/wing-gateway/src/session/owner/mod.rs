@@ -66,7 +66,7 @@ struct Core {
     jobs: TaskTracker,
     archives: TaskTracker,
     admission: Mutex<()>,
-    shutdown: tokio::sync::Mutex<()>,
+    shutdown: tokio::sync::Mutex<Option<String>>,
     requests: Arc<Semaphore>,
     controls: Arc<Semaphore>,
     projection: Arc<Semaphore>,
@@ -782,26 +782,8 @@ impl Core {
         let mut writer = live.agent.lock().await;
         live.attach_dream(self.dream.get());
         self.live.lock().unwrap().insert(id, live.clone());
-        let control = live.control.lock().unwrap().native.clone();
-        if let Some(control) = control {
-            let refresh = async {
-                let installed = control.installed_configuration()?;
-                if installed.resources.generation
-                    != self.deps.config.latest_snapshot()?.generation_id()
-                {
-                    let stop = live.stop.clone();
-                    let port = live.control.lock().unwrap().port.clone();
-                    port.refresh_resources(&stop).await?;
-                }
-                Ok(())
-            }
-            .await;
-            if let Err(error) = refresh {
-                live.resource_failure(&error);
-            }
-        }
         if let Some(writer) = writer.as_mut() {
-            live.install_prepared_resources(writer.as_mut()).await;
+            self.sync_installed_resources(&live, writer.as_mut()).await;
         }
         drop(writer);
         *live.worker.lock().unwrap() = Some(tokio::spawn({
@@ -816,6 +798,30 @@ impl Core {
         ));
         live.notify_list();
         Ok(live)
+    }
+
+    async fn sync_installed_resources(
+        &self,
+        live: &Live,
+        writer: &mut dyn crate::boundary::agent::Agent,
+    ) {
+        let control = live.control.lock().unwrap().clone();
+        if let Some(native) = &control.native {
+            let refresh = async {
+                let installed = native.installed_configuration()?;
+                if installed.resources.generation
+                    != self.deps.config.latest_snapshot()?.generation_id()
+                {
+                    control.port.refresh_resources(&live.stop).await?;
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(error) = refresh {
+                live.resource_failure(&error);
+            }
+        }
+        live.install_prepared_resources(writer).await;
     }
 
     async fn publish_fork(
@@ -1542,8 +1548,12 @@ impl Sessions {
 }
 
 impl Sessions {
-    async fn stop_sessions(&self) -> Result<()> {
-        let _guard = self.core.shutdown.lock().await;
+    pub(crate) async fn stop_sessions(&self) -> Result<Option<crate::boundary::GatewayError>> {
+        use futures_util::{FutureExt, StreamExt};
+        let mut incomplete = self.core.shutdown.lock().await;
+        if let Some(detail) = incomplete.as_ref() {
+            return Err(error(ErrorKind::Internal, detail.clone()));
+        }
         {
             let _admission = self.core.admission.lock().unwrap();
             self.core.stop.cancel();
@@ -1551,26 +1561,37 @@ impl Sessions {
         }
         self.core.list.close();
         self.core.jobs.wait().await;
-        let sessions: Vec<_> = self
-            .core
-            .live
-            .lock()
-            .unwrap()
-            .drain()
-            .map(|(_, live)| live)
-            .collect();
-        use futures_util::StreamExt;
-        let mut closing = futures_util::stream::iter(
-            sessions
-                .into_iter()
-                .map(|live| async move { live.close(true).await }),
-        )
+        let sessions: Vec<_> = self.core.live.lock().unwrap().values().cloned().collect();
+        let mut closing = futures_util::stream::iter(sessions.into_iter().map(|live| async move {
+            let closed = std::panic::AssertUnwindSafe(live.close(true))
+                .catch_unwind()
+                .await;
+            (live, closed)
+        }))
         .buffer_unordered(16);
-        let mut result = Ok(());
-        while let Some(closed) = closing.next().await {
-            result = result.and(closed);
+        let mut warning = None;
+        while let Some((live, closed)) = closing.next().await {
+            match closed {
+                Ok(closed) => {
+                    self.core.live.lock().unwrap().remove(live.id());
+                    if let Err(err) = closed {
+                        warning.get_or_insert(err);
+                    }
+                }
+                Err(_) => {
+                    let detail = format!(
+                        "session {} shutdown panicked before confirming cleanup",
+                        live.id()
+                    );
+                    tracing::error!(session_id = live.id(), "{detail}");
+                    incomplete.get_or_insert(detail);
+                }
+            }
         }
-        result
+        match incomplete.as_ref() {
+            Some(detail) => Err(error(ErrorKind::Internal, detail.clone())),
+            None => Ok(warning),
+        }
     }
 }
 
@@ -1619,6 +1640,6 @@ impl WakeSessions for Sessions {
 #[async_trait]
 impl Shutdown for Sessions {
     async fn shutdown(&self) -> Result<()> {
-        self.stop_sessions().await
+        self.stop_sessions().await?.map_or(Ok(()), Err)
     }
 }

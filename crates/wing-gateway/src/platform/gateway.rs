@@ -355,7 +355,7 @@ impl RuntimeAssembler for Assembler {
             sessions: sessions.clone(),
             tools: tools.clone(),
             wake: wake.clone(),
-            task: Mutex::new(None),
+            task: Mutex::new(SessionDrainTask::NotStarted),
         }))?;
         let services = prepared
             .attach_for_runtime(
@@ -519,6 +519,10 @@ struct Runtime {
 
 #[async_trait]
 impl OperationalReload for Runtime {
+    fn stop_ingress(&self) {
+        self.services.wake().stop_dispatch();
+    }
+
     fn publish_configuration(&self, publish: Box<dyn FnOnce() -> Result<()> + '_>) -> Result<()> {
         self.sessions.publish_list_reload(publish)
     }
@@ -785,34 +789,61 @@ struct SessionDrain {
     sessions: Arc<session::Sessions>,
     tools: Arc<tools::Tools>,
     wake: Arc<services::WakeService>,
-    task: Mutex<Option<JoinHandle<Result<()>>>>,
+    task: Mutex<SessionDrainTask>,
+}
+
+enum SessionDrainTask {
+    NotStarted,
+    Running(JoinHandle<Result<Option<GatewayError>>>),
+    Finished,
+    Unconfirmed(String),
 }
 
 #[async_trait]
 impl RuntimeDrain for SessionDrain {
     async fn drain(&self) -> Result<Option<GatewayError>> {
         let mut task = self.task.lock().await;
-        let running = task.get_or_insert_with(|| {
+        if matches!(*task, SessionDrainTask::NotStarted) {
             self.wake.stop_dispatch();
             self.tools.begin_shutdown_reporting();
             let sessions = self.sessions.clone();
-            tokio::spawn(async move { sessions.shutdown().await })
-        });
-        let joined = tokio::select! {
+            *task =
+                SessionDrainTask::Running(tokio::spawn(
+                    async move { sessions.stop_sessions().await },
+                ));
+        }
+        task.wait(self.tools.wait_for_pending_cleanup()).await
+    }
+}
+
+impl SessionDrainTask {
+    async fn wait(
+        &mut self,
+        pending: impl Future<Output = GatewayError>,
+    ) -> Result<Option<GatewayError>> {
+        let running = match self {
+            Self::Running(running) => running,
+            Self::Unconfirmed(detail) => {
+                return Err(GatewayError::new(ErrorKind::Internal, detail.clone()));
+            }
+            Self::Finished => return Ok(None),
+            Self::NotStarted => unreachable!(),
+        };
+        let result = tokio::select! {
             biased;
             result = running => result,
-            pending = self.tools.wait_for_pending_cleanup() => return Err(pending),
+            pending = pending => return Err(pending),
         };
-        task.take();
-        Ok(joined
-            .map_err(|error| {
-                GatewayError::new(
-                    ErrorKind::Internal,
-                    format!("session shutdown task failed: {error}"),
-                )
-            })
-            .and_then(|result| result)
-            .err())
+        let detail = match result {
+            Ok(Ok(warning)) => {
+                *self = Self::Finished;
+                return Ok(warning);
+            }
+            Ok(Err(error)) => error.detail,
+            Err(error) => format!("session shutdown task failed: {error}"),
+        };
+        *self = Self::Unconfirmed(detail.clone());
+        Err(GatewayError::new(ErrorKind::Internal, detail))
     }
 }
 
@@ -914,6 +945,66 @@ mod tests {
         );
         assert!(!failed.is_cancelled());
         worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_drain_retains_the_join_across_pending_and_cancelled_waits() {
+        let finish = CancellationToken::new();
+        let mut drain = SessionDrainTask::Running(tokio::spawn({
+            let finish = finish.clone();
+            async move {
+                finish.cancelled().await;
+                Ok(Some(GatewayError::new(
+                    ErrorKind::Unavailable,
+                    "late flush failed",
+                )))
+            }
+        }));
+        let pending =
+            std::future::ready(GatewayError::new(ErrorKind::Unavailable, "tools pending"));
+        assert_eq!(
+            drain.wait(pending).await.unwrap_err().detail,
+            "tools pending"
+        );
+        {
+            let wait = drain.wait(std::future::pending());
+            tokio::pin!(wait);
+            assert!(futures_util::poll!(&mut wait).is_pending());
+        }
+        finish.cancel();
+        assert_eq!(
+            drain
+                .wait(std::future::pending())
+                .await
+                .unwrap()
+                .unwrap()
+                .detail,
+            "late flush failed"
+        );
+        assert!(drain.wait(std::future::pending()).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn session_drain_keeps_unconfirmed_dependencies_after_task_failure() {
+        let mut abandoned =
+            SessionDrainTask::Running(tokio::spawn(async { panic!("lost session task") }));
+        let mut incomplete = SessionDrainTask::Running(tokio::spawn(async {
+            Err(GatewayError::new(
+                ErrorKind::Internal,
+                "unconfirmed session owner",
+            ))
+        }));
+        for (task, detail) in [
+            (&mut abandoned, "session shutdown task failed"),
+            (&mut incomplete, "unconfirmed session owner"),
+        ] {
+            let first = task.wait(std::future::pending()).await.unwrap_err();
+            assert!(first.detail.contains(detail));
+            assert_eq!(
+                task.wait(std::future::pending()).await.unwrap_err().detail,
+                first.detail
+            );
+        }
     }
 
     #[tokio::test]

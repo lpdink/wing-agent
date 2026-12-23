@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -37,7 +37,6 @@ struct Console {
     pending: mpsc::SyncSender<ConsoleMessage>,
     dropped: Arc<AtomicU64>,
     failures: Arc<AtomicU64>,
-    total_dropped: AtomicU64,
 }
 
 enum ConsoleMessage {
@@ -88,7 +87,6 @@ impl Console {
             pending,
             dropped,
             failures,
-            total_dropped: AtomicU64::new(0),
         })
     }
 
@@ -112,7 +110,7 @@ impl Write for ConsoleWriter<'_> {
                 .is_err()
             {
                 console.dropped.fetch_add(1, Ordering::Relaxed);
-                console.total_dropped.fetch_add(1, Ordering::Relaxed);
+                LogSink::Stderr.record_drop();
             }
         }
         Ok(bytes.len())
@@ -150,7 +148,7 @@ pub(super) struct ConsoleLevel {
 
 #[derive(Default)]
 struct DailyCounts {
-    dropped: AtomicU64,
+    warned_full: AtomicBool,
     errors: AtomicU64,
 }
 
@@ -161,15 +159,8 @@ impl ConsoleLevel {
 
     pub(super) fn samples(&self, output: &mut String) {
         let console = console().as_ref().ok();
-        let daily_dropped = self.daily.dropped.load(Ordering::Relaxed);
-        let stderr_dropped = console.map_or(0, |sink| sink.total_dropped.load(Ordering::Relaxed));
         let daily_errors = self.daily.errors.load(Ordering::Relaxed);
         let stderr_errors = console.map_or(1, |sink| sink.failures.load(Ordering::Relaxed));
-        // Ops declares the drop family in both operational and setup scrapes.
-        let _ = writeln!(
-            output,
-            "wing_log_dropped_total{{sink=\"daily\"}} {daily_dropped}\nwing_log_dropped_total{{sink=\"stderr\"}} {stderr_dropped}"
-        );
         let _ = writeln!(
             output,
             "# TYPE wing_log_write_errors_total counter\nwing_log_write_errors_total{{sink=\"daily\"}} {daily_errors}\nwing_log_write_errors_total{{sink=\"stderr\"}} {stderr_errors}"
@@ -282,7 +273,7 @@ impl Write for &LogWriter {
             let bytes = &bytes[..bytes.len().min(LINE_LIMIT)];
             if sender.try_send(bytes.to_vec()).is_err() {
                 LogSink::DailyFile.record_drop();
-                if self.counts.dropped.fetch_add(1, Ordering::Relaxed) == 0 {
+                if !self.counts.warned_full.swap(true, Ordering::Relaxed) {
                     report(format_args!(
                         "daily log buffer full or unavailable; dropping log lines"
                     ));

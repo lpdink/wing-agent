@@ -128,6 +128,10 @@ pub trait SessionHttp: SessionPort {
         filter: SessionListFilter,
         cancel: &CancellationToken,
     ) -> Result<Vec<SessionListRow>>;
+    fn list_configuration_current(&self) -> Result<bool> {
+        Ok(true)
+    }
+
     async fn watch_list(&self, cancel: CancellationToken) -> Result<SessionListWatch>;
     /// None means absent or invisible. Read failures remain errors.
     async fn list_row(

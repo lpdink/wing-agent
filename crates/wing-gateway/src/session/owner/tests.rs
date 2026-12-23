@@ -512,11 +512,13 @@ impl CacheLedger for Cache {
 struct Factory {
     opens: AtomicUsize,
     closes: Arc<AtomicUsize>,
+    panic_at_close: Mutex<Option<String>>,
 }
 struct TestAgent {
     owned: AgentSession,
     control: Arc<Control>,
     closes: Arc<AtomicUsize>,
+    panic_at_close: bool,
 }
 struct Control {
     settings: Mutex<AgentSettings>,
@@ -531,10 +533,13 @@ impl AgentFactory for Factory {
             settings: Mutex::new(owned.settings.clone()),
             answer: Mutex::default(),
         });
+        let panic_at_close =
+            self.panic_at_close.lock().unwrap().as_deref() == Some(&owned.session_id);
         Ok(Box::new(TestAgent {
             owned,
             control,
             closes: self.closes.clone(),
+            panic_at_close,
         }))
     }
     async fn aside(&self, request: AsideRequest, cancel: CancellationToken) -> Result<Document> {
@@ -713,6 +718,7 @@ impl Agent for TestAgent {
     }
     async fn close(self: Box<Self>) -> Result<()> {
         self.closes.fetch_add(1, Ordering::Relaxed);
+        assert!(!self.panic_at_close, "injected close panic");
         Ok(())
     }
 }
@@ -1718,3 +1724,22 @@ mod repair;
 
 #[cfg(unix)]
 mod real;
+
+#[tokio::test]
+async fn shutdown_retains_the_unconfirmed_owner_and_closes_healthy_peers() {
+    let fixture = Fixture::new();
+    let sessions = fixture.sessions();
+    *fixture.factory.panic_at_close.lock().unwrap() = Some("close-panic".into());
+    fixture.create(&sessions, "close-panic").await;
+    fixture.create(&sessions, "close-healthy").await;
+    let error = sessions.stop_sessions().await.unwrap_err();
+    assert!(error.detail.contains("close-panic"));
+    assert!(sessions.core.live("close-panic").is_some());
+    assert!(sessions.core.live("close-healthy").is_none());
+    assert_eq!(fixture.factory.closes.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        sessions.stop_sessions().await.unwrap_err().detail,
+        error.detail
+    );
+    assert_eq!(fixture.factory.closes.load(Ordering::Relaxed), 2);
+}
