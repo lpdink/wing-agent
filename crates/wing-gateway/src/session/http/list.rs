@@ -1,0 +1,461 @@
+use std::{
+    collections::{HashMap, HashSet},
+    io::{self, Write},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    extract::{OriginalUri, State},
+    http::{StatusCode, header},
+    response::IntoResponse,
+};
+use futures_util::StreamExt;
+use indexmap::IndexSet;
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio_util::sync::DropGuard;
+
+use super::{
+    HttpState, dto,
+    wire::{Body, ClientId, Encoder, HttpError, HttpResult, RequestCancel, ok},
+};
+use crate::{
+    boundary::{
+        CancellationToken, Document, ErrorKind, ResultStream,
+        event::{Connection, ConnectionKey},
+    },
+    session::api::{SessionHttp, SessionListChange, SessionListRow, SessionListWatch},
+};
+
+const COALESCE: Duration = Duration::from_millis(25);
+const ROWS_PER_BATCH: usize = 8;
+const NOTICES_PER_BATCH: usize = 64;
+const FRAME_LIMIT: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Default)]
+pub(super) struct PendingScans(Arc<Mutex<HashMap<ConnectionKey, Arc<Scan>>>>);
+
+struct Scan {
+    generation: u64,
+    cancel: CancellationToken,
+}
+
+struct Reservation {
+    scans: PendingScans,
+    key: ConnectionKey,
+    scan: Arc<Scan>,
+}
+
+impl PendingScans {
+    fn reserve(&self, connection: &Connection, generation: u64) -> HttpResult<Reservation> {
+        let key = connection.key.clone();
+        let mut scans = self.0.lock().expect("session list scans lock poisoned");
+        if scans
+            .get(&key)
+            .is_some_and(|current| current.generation >= generation)
+        {
+            return Err(HttpError::new(
+                StatusCode::CONFLICT,
+                "session list generation is obsolete",
+            ));
+        }
+        let scan = Arc::new(Scan {
+            generation,
+            cancel: connection.closed.child_token(),
+        });
+        if let Some(prior) = scans.insert(key.clone(), scan.clone()) {
+            prior.cancel.cancel();
+        }
+        Ok(Reservation {
+            scans: self.clone(),
+            key,
+            scan,
+        })
+    }
+}
+
+impl Reservation {
+    fn bind(
+        &self,
+        state: &HttpState,
+        frames: ResultStream<Document>,
+        request: &CancellationToken,
+    ) -> HttpResult<()> {
+        // Binding and invalidation share this short critical section. The registry never awaits.
+        let mut scans = self
+            .scans
+            .0
+            .lock()
+            .expect("session list scans lock poisoned");
+        if self.scan.cancel.is_cancelled()
+            || request.is_cancelled()
+            || !scans
+                .get(&self.key)
+                .is_some_and(|scan| Arc::ptr_eq(scan, &self.scan))
+        {
+            return Err(HttpError::invalidated());
+        }
+        state
+            .connections
+            .bind_list(&self.key, self.scan.generation, frames)
+            .map_err(|error| match error.kind {
+                ErrorKind::NotFound | ErrorKind::Cancelled => HttpError::invalidated(),
+                _ => error.into(),
+            })?;
+        scans.remove(&self.key);
+        Ok(())
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut scans = self
+            .scans
+            .0
+            .lock()
+            .expect("session list scans lock poisoned");
+        if scans
+            .get(&self.key)
+            .is_some_and(|scan| Arc::ptr_eq(scan, &self.scan))
+        {
+            scans.remove(&self.key);
+            self.scan.cancel.cancel();
+        }
+    }
+}
+
+fn project(row: SessionListRow, watch: bool) -> Document {
+    let mut fields = row.fields;
+    fields.insert("id".to_owned(), Value::String(row.id));
+    if watch {
+        fields.insert("sort_time".to_owned(), Value::from(row.sort_time));
+    }
+    fields
+}
+
+pub(super) async fn list(
+    State(state): State<HttpState>,
+    request: RequestCancel,
+    OriginalUri(uri): OriginalUri,
+) -> HttpResult {
+    let rows = state
+        .sessions
+        .list(dto::list_filter(&uri)?, &request.token)
+        .await
+        .map_err(HttpError::list_read)?;
+    #[derive(Serialize)]
+    struct OrdinaryList {
+        sessions: Vec<Document>,
+    }
+    state
+        .encoder
+        .encoded(move || OrdinaryList {
+            sessions: rows.into_iter().map(|row| project(row, false)).collect(),
+        })
+        .await
+}
+
+fn authorize(state: &HttpState, client_id: &str, body: &dto::ListWatch) -> HttpResult<Connection> {
+    body.validate()?;
+    state
+        .connections
+        .authorize_list(client_id, &body.token)
+        .map_err(|error| match error.kind {
+            ErrorKind::NotFound => HttpError::bad(error.detail),
+            _ => HttpError::connection(error),
+        })
+}
+
+pub(super) async fn subscribe(
+    State(state): State<HttpState>,
+    request: RequestCancel,
+    ClientId(client_id): ClientId,
+    Body(body): Body<dto::ListWatch>,
+) -> HttpResult {
+    let connection = authorize(&state, &client_id, &body)?;
+    let reservation = state.scans.reserve(&connection, body.generation)?;
+    let cancel = reservation.scan.cancel.clone();
+    let guard = cancel.clone().drop_guard();
+    let generation = body.generation;
+    let SessionListWatch { rows, changes } = tokio::select! {
+        biased;
+        () = request.token.cancelled() => return Err(HttpError::invalidated()),
+        () = cancel.cancelled() => return Err(HttpError::invalidated()),
+        result = state.sessions.watch_list(cancel.clone()) => result.map_err(HttpError::list_read)?,
+    };
+    let prepare = state.encoder.work(move || {
+        #[derive(Serialize)]
+        struct Snapshot {
+            generation: u64,
+            seq: u64,
+            sessions: Vec<Document>,
+        }
+        let visible = rows.iter().map(|row| row.id.clone()).collect();
+        let sessions = rows.into_iter().map(|row| project(row, true)).collect();
+        (
+            serde_json::to_vec(&Snapshot {
+                generation,
+                seq: 0,
+                sessions,
+            }),
+            visible,
+        )
+    });
+    let (snapshot, visible) = tokio::select! {
+        biased;
+        () = request.token.cancelled() => return Err(HttpError::invalidated()),
+        () = cancel.cancelled() => return Err(HttpError::invalidated()),
+        result = prepare => result?,
+    };
+    let snapshot = snapshot.map_err(|_| {
+        HttpError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Session list snapshot could not be encoded",
+        )
+    })?;
+    let frames = frames(
+        state.sessions.clone(),
+        state.encoder.clone(),
+        generation,
+        changes,
+        visible,
+        cancel,
+        guard,
+    );
+    reservation.bind(&state, frames, &request.token)?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], snapshot).into_response())
+}
+
+pub(super) async fn unsubscribe(
+    State(state): State<HttpState>,
+    request: RequestCancel,
+    ClientId(client_id): ClientId,
+    Body(body): Body<dto::ListWatch>,
+) -> HttpResult {
+    let connection = authorize(&state, &client_id, &body)?;
+    request.check()?;
+    let mut scans = state
+        .scans
+        .0
+        .lock()
+        .expect("session list scans lock poisoned");
+    if scans
+        .get(&connection.key)
+        .is_some_and(|scan| scan.generation == body.generation)
+    {
+        let scan = scans
+            .remove(&connection.key)
+            .expect("matching scan present");
+        scan.cancel.cancel();
+    }
+    state
+        .connections
+        .unbind_list(&connection.key, body.generation);
+    Ok(ok())
+}
+
+#[derive(Default)]
+struct Dirty {
+    ids: IndexSet<String>,
+    archive: bool,
+}
+
+impl Dirty {
+    fn accept(&mut self, change: Option<crate::boundary::Result<SessionListChange>>) -> bool {
+        match change {
+            Some(Ok(SessionListChange::Changed(id))) => {
+                self.ids.insert(id);
+                true
+            }
+            Some(Ok(SessionListChange::ArchiveChanged)) => {
+                self.archive = true;
+                true
+            }
+            Some(Ok(SessionListChange::Reset)) => false,
+            Some(Err(error)) => {
+                tracing::warn!(kind = ?error.kind, "Session list invalidation stream failed");
+                false
+            }
+            None => {
+                tracing::warn!("Session list invalidation stream ended");
+                false
+            }
+        }
+    }
+}
+
+async fn next_batch(changes: &mut ResultStream<SessionListChange>) -> Option<Dirty> {
+    let mut dirty = Dirty::default();
+    if !dirty.accept(changes.next().await) {
+        return None;
+    }
+    let wait = tokio::time::sleep(COALESCE);
+    tokio::pin!(wait);
+    for _ in 1..NOTICES_PER_BATCH {
+        if dirty.ids.len() >= ROWS_PER_BATCH {
+            break;
+        }
+        tokio::select! {
+            biased;
+            () = &mut wait => break,
+            change = changes.next() => if !dirty.accept(change) { return None; },
+        }
+    }
+    Some(dirty)
+}
+
+#[derive(Default)]
+struct Delta {
+    upsert: Vec<SessionListRow>,
+    remove: Vec<String>,
+    archive: bool,
+}
+
+async fn resolve(
+    sessions: &dyn SessionHttp,
+    visible: &mut HashSet<String>,
+    dirty: Dirty,
+    cancel: &CancellationToken,
+) -> crate::boundary::Result<Delta> {
+    let mut delta = Delta {
+        archive: dirty.archive,
+        ..Delta::default()
+    };
+    for id in dirty.ids {
+        match sessions.list_row(&id, cancel).await? {
+            Some(row) => {
+                visible.insert(row.id.clone());
+                delta.upsert.push(row);
+            }
+            None if visible.remove(&id) => delta.remove.push(id),
+            None => {}
+        }
+    }
+    Ok(delta)
+}
+
+fn frames(
+    sessions: Arc<dyn SessionHttp>,
+    encoder: Encoder,
+    generation: u64,
+    mut changes: ResultStream<SessionListChange>,
+    mut visible: HashSet<String>,
+    cancel: CancellationToken,
+    guard: DropGuard,
+) -> ResultStream<Document> {
+    Box::pin(async_stream::stream! {
+        let _guard = guard;
+        let mut seq = 0;
+        loop {
+            let dirty = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                batch = next_batch(&mut changes) => batch,
+            };
+            let Some(dirty) = dirty else { break; };
+            let delta = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                result = resolve(sessions.as_ref(), &mut visible, dirty, &cancel) => result,
+            };
+            let delta = match delta {
+                Ok(delta) => delta,
+                Err(error) => {
+                    tracing::warn!(kind = ?error.kind, "Session list row projection failed");
+                    break;
+                }
+            };
+            if delta.upsert.is_empty() && delta.remove.is_empty() && !delta.archive { continue; }
+            let encoded = encoder.work(move || build_deltas(generation, seq, delta, FRAME_LIMIT));
+            let result = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                result = encoded => result,
+            };
+            let Ok(Some(batch)) = result else {
+                tracing::warn!(generation, "Session list delta exceeds its encoding budget");
+                break;
+            };
+            for frame in batch {
+                if cancel.is_cancelled() { return; }
+                seq += 1;
+                yield Ok(frame);
+            }
+        }
+        drop(changes);
+        cancel.cancel();
+        yield Ok(Document::from_iter([
+            ("type".to_owned(), json!("session_list_reset")),
+            ("generation".to_owned(), json!(generation)),
+            ("seq".to_owned(), json!(seq + 1)),
+        ]));
+    })
+}
+
+// BASE measures delta size with ASCII escaping before the WS writer takes ownership.
+#[derive(Default)]
+struct AsciiSize(usize);
+
+impl Write for AsciiSize {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes
+            .iter()
+            .map(|byte| match byte {
+                0..=0x7e => 1,
+                0x7f | 0xc0..=0xef => 6,
+                0xf0..=0xff => 12,
+                _ => 0,
+            })
+            .sum::<usize>();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn build_deltas(generation: u64, seq: u64, delta: Delta, limit: usize) -> Option<Vec<Document>> {
+    let mut stack = vec![(
+        delta
+            .upsert
+            .into_iter()
+            .map(|row| Value::Object(project(row, true)))
+            .collect::<Vec<_>>(),
+        delta.remove,
+        delta.archive,
+    )];
+    let mut batch = Vec::new();
+    while let Some((upsert, remove, archive)) = stack.pop() {
+        let mut frame = Document::from_iter([
+            ("type".to_owned(), json!("session_list_changed")),
+            ("generation".to_owned(), json!(generation)),
+            ("seq".to_owned(), json!(seq + batch.len() as u64 + 1)),
+            ("upsert".to_owned(), Value::Array(upsert)),
+            ("remove".to_owned(), json!(remove)),
+        ]);
+        if archive {
+            frame.insert("archive_changed".to_owned(), Value::Bool(true));
+        }
+        let mut size = AsciiSize::default();
+        serde_json::to_writer(&mut size, &frame).ok()?;
+        if size.0 <= limit {
+            batch.push(frame);
+            continue;
+        }
+        let Value::Array(mut upsert) = frame.swap_remove("upsert")? else {
+            return None;
+        };
+        if upsert.len() < 2 {
+            return None;
+        }
+        let second = upsert.split_off(upsert.len() / 2);
+        stack.push((second, remove, archive));
+        stack.push((upsert, Vec::new(), false));
+    }
+    Some(batch)
+}
+
+#[cfg(test)]
+mod tests;
