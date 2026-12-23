@@ -11,7 +11,8 @@ use crate::boundary::tools::ToolEvent;
 
 use super::{
     Arguments, CancellationToken, Document, ErrorKind, GatewayError, State, Tool, ToolOutput,
-    ToolRequest, ToolResult, check_cancel, output, path_for, rejected, warning,
+    ToolRequest, ToolResult, check_cancel, line_end, output, path_for, python_lines, rejected,
+    warning,
 };
 
 const READ_MAX: usize = 64 << 20;
@@ -84,7 +85,7 @@ pub(super) async fn execute(
         })
         .await?;
     settle_facts(&request, &path, result.facts, &result.content).await?;
-    Ok(output(result.content, true))
+    Ok(output(result.content, result.success))
 }
 
 async fn settle_facts(
@@ -435,35 +436,8 @@ impl Scanner {
     }
 }
 
-fn line_end(ch: char) -> bool {
-    matches!(
-        ch,
-        '\n' | '\r' | '\u{000b}' | '\u{000c}' | '\u{001c}'
-            ..='\u{001e}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
-    )
-}
-
-fn python_lines(text: &str) -> impl Iterator<Item = &str> {
-    let mut cursor = 0;
-    std::iter::from_fn(move || {
-        if cursor == text.len() {
-            return None;
-        }
-        let tail = &text[cursor..];
-        if let Some((end, ch)) = tail.char_indices().find(|(_, ch)| line_end(*ch)) {
-            cursor += end + ch.len_utf8();
-            if ch == '\r' && text[cursor..].starts_with('\n') {
-                cursor += 1;
-            }
-            Some(&tail[..end])
-        } else {
-            cursor = text.len();
-            Some(tail)
-        }
-    })
-}
-
 struct Mutation {
+    success: bool,
     content: String,
     facts: Vec<Document>,
 }
@@ -488,6 +462,10 @@ fn mutate(
     check_cancel(cancel)?;
     let metadata = match fs::symlink_metadata(target) {
         Ok(meta) => {
+            #[cfg(target_os = "linux")]
+            if tool == Tool::Write && !meta.is_file() && !meta.is_dir() {
+                return special_write(path, target, &meta, args.text("content"), id, cancel);
+            }
             require_regular(&meta).map_err(io_error)?;
             Some(meta)
         }
@@ -519,6 +497,7 @@ fn mutate(
         };
         (
             Mutation {
+                success: true,
                 content,
                 facts: vec![diff(&shown, id, old.as_deref(), new, 1, 1)],
             },
@@ -530,6 +509,135 @@ fn mutate(
     };
     atomic_write(path, target, metadata.as_ref(), &text, cancel)?;
     Ok(mutation)
+}
+
+#[cfg(target_os = "linux")]
+fn special_write(
+    path: &Path,
+    target: &Path,
+    expected: &Metadata,
+    text: &str,
+    id: &str,
+    cancel: &CancellationToken,
+) -> ToolResult<Mutation> {
+    use std::os::{
+        fd::AsRawFd,
+        unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+    };
+    use std::time::{Duration, Instant};
+
+    const WAIT: Duration = Duration::from_secs(1);
+    const RETRY: Duration = Duration::from_millis(5);
+    if text.len() > MUTATION_MAX {
+        return Err(rejected("write: content exceeds 16 MiB"));
+    }
+    let error = |error: io::Error| write_error(path, &error);
+    let pinned = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(target)
+        .map_err(error)?;
+    let actual = pinned.metadata().map_err(error)?;
+    if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
+        return Err(GatewayError::new(
+            ErrorKind::Conflict,
+            format!("write target changed for '{}'", path.display()),
+        )
+        .into());
+    }
+    let file_type = actual.file_type();
+    let bounded_device = file_type.is_char_device()
+        && libc::major(actual.rdev()) == 1
+        && matches!(libc::minor(actual.rdev()), 3 | 5 | 7);
+    if !file_type.is_fifo() && !bounded_device {
+        return Err(rejected(format!(
+            "write: cannot write '{}': Not a supported special file",
+            path.display()
+        )));
+    }
+    let descriptor = format!("/proc/self/fd/{}", pinned.as_raw_fd());
+    let deadline = Instant::now() + WAIT;
+    let mut file = loop {
+        check_cancel(cancel)?;
+        match OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&descriptor)
+        {
+            Ok(file) => break file,
+            Err(io)
+                if file_type.is_fifo()
+                    && io.raw_os_error() == Some(libc::ENXIO)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::park_timeout(RETRY);
+            }
+            Err(io) => return Err(error(io)),
+        }
+    };
+    let mut written = 0;
+    let bytes = text.as_bytes();
+    let mut interrupted = None;
+    while written < bytes.len() {
+        if cancel.is_cancelled() {
+            if written == 0 {
+                return Err(super::cancelled().into());
+            }
+            interrupted = Some("cancelled".into());
+            break;
+        }
+        if Instant::now() >= deadline {
+            let reason = "timed out waiting for special file to accept bytes";
+            if written == 0 {
+                return Err(rejected(format!(
+                    "write: cannot write '{}': {reason}",
+                    path.display()
+                )));
+            }
+            interrupted = Some(reason.into());
+            break;
+        }
+        let end = (written + 65_536).min(bytes.len());
+        match file.write(&bytes[written..end]) {
+            Ok(size) if size > 0 => written += size,
+            Err(io)
+                if matches!(
+                    io.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) && Instant::now() < deadline =>
+            {
+                std::thread::park_timeout(RETRY);
+            }
+            result => {
+                let io = result
+                    .err()
+                    .unwrap_or_else(|| io::ErrorKind::WriteZero.into());
+                if written == 0 {
+                    return Err(error(io));
+                }
+                interrupted = Some(file_reason(&io));
+                break;
+            }
+        }
+    }
+    let accepted = String::from_utf8_lossy(&bytes[..written]);
+    let success = interrupted.is_none();
+    let content = match interrupted {
+        Some(reason) => format!(
+            "write: stopped after writing {written}/{} bytes to '{}': {reason}",
+            bytes.len(),
+            path.display()
+        ),
+        None => format!(
+            "write: ok (overwritten)\n  0 → {} lines, {written} bytes",
+            python_lines(text).count()
+        ),
+    };
+    Ok(Mutation {
+        success,
+        content,
+        facts: vec![diff(&path.to_string_lossy(), id, None, &accepted, 1, 1)],
+    })
 }
 
 fn target_path(path: &Path) -> io::Result<PathBuf> {
@@ -725,7 +833,14 @@ fn edit(
             "edit: ok @ line {line}\n  replaced: {old_count} → {new_count} lines\n  file: {old_total} → {new_total} lines"
         )
     };
-    Ok((Mutation { content, facts }, text))
+    Ok((
+        Mutation {
+            success: true,
+            content,
+            facts,
+        },
+        text,
+    ))
 }
 
 struct LineIndex<'a> {

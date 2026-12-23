@@ -1,4 +1,4 @@
-use std::{future::Future, path::PathBuf, time::Duration};
+use std::{future::Future, path::PathBuf, sync::Arc, time::Duration};
 
 use regex::RegexBuilder;
 use serde_json::{Value, json};
@@ -17,7 +17,7 @@ use super::{
     Arguments, CancellationToken, Completion, ErrorKind, GatewayError, Result, SessionYolo, State,
     ToolRequest, ToolResult, admitted, ask, cancelled, check_cancel, output,
     process::{self, End, Process},
-    rejected,
+    python_lines, python_space, rejected,
 };
 
 const HEADER: &str = "Dangerous command";
@@ -26,7 +26,7 @@ const DRAIN_GRACE: Duration = Duration::from_millis(500);
 const SPILL_BUDGET: Duration = Duration::from_secs(1);
 
 pub(super) async fn execute(
-    state: &State,
+    state: &Arc<State>,
     request: &ToolRequest,
     args: &Arguments,
     session: Option<&dyn SessionYolo>,
@@ -41,12 +41,21 @@ pub(super) async fn execute(
         ));
     }
     let config = state.config.snapshot()?;
-    let effective = config.effective();
-    if !request.yolo
-        && !command.trim().is_empty()
-        && !allowed(command.trim(), effective.get("safe_command_patterns"))
-    {
-        confirm(request, command, session, cancel).await?;
+    let command_for_check = command.trim_matches(python_space);
+    if !request.yolo && !command_for_check.is_empty() {
+        let command_for_check = command_for_check.to_owned();
+        let config = config.clone();
+        let safe = state
+            .blocking(cancel, move || {
+                Ok(allowed(
+                    &command_for_check,
+                    config.effective().get("safe_command_patterns"),
+                ))
+            })
+            .await?;
+        if !safe {
+            confirm(request, command, session, cancel).await?;
+        }
     }
     check_cancel(cancel)?;
     let _permit = admitted(&state.processes, cancel).await?;
@@ -69,24 +78,37 @@ pub(super) async fn execute(
             .current_dir(workspace)
             .env("WING_WORKSPACE", workspace);
     }
-    timing(request, 0, seconds, true, cancel).await?;
     check_cancel(cancel)?;
+    let mut child = Process::spawn(&mut shell)
+        .map_err(|error| rejected(format!("[exit code: -1]\nError executing command: {error}")))?;
     let start = Instant::now();
-    let deadline = start
-        .checked_add(start_budget)
-        .ok_or_else(|| rejected("Bash: timeout is out of range"))?;
-    let mut child = match Process::spawn(&mut shell) {
-        Ok(child) => child,
-        Err(error) => {
-            timing(request, start.elapsed().as_millis(), seconds, false, cancel).await?;
-            return Err(rejected(format!(
-                "[exit code: -1]\nError executing command: {error}"
-            )));
+    let deadline = start + start_budget;
+    let mut started_timing = false;
+    if state.bash_timing && !start_budget.is_zero() {
+        let report_deadline = deadline.min(start + SPILL_BUDGET);
+        match time::timeout_at(report_deadline, timing(request, 0, seconds, true, cancel)).await {
+            Ok(Ok(())) => started_timing = true,
+            Err(_) if report_deadline == deadline => {}
+            result => {
+                let stop = CancellationToken::new();
+                stop.cancel();
+                child.settle(deadline, cancel, &stop).await?;
+                let error = result.err().map_or_else(
+                    || "process timing notice was rejected".to_owned(),
+                    |_| "process timing notice timed out".to_owned(),
+                );
+                check_cancel(cancel)?;
+                return Err(GatewayError::new(
+                    ErrorKind::Unavailable,
+                    format!("Bash started and was stopped: {error}"),
+                )
+                .into());
+            }
         }
-    };
+    }
     let stdout = child.child().stdout.take().expect("piped stdout");
     let stderr = child.child().stderr.take().expect("piped stderr");
-    let limits = Limits::from_config(effective.get("tool_result_truncate"));
+    let limits = Limits::from_config(config.effective().get("tool_result_truncate"));
     let stop = CancellationToken::new();
     let cut = cancel.child_token();
     let drains = async {
@@ -124,11 +146,22 @@ pub(super) async fn execute(
         return Err(cancelled().into());
     }
     let elapsed = start.elapsed();
-    let timing_result = timing(request, elapsed.as_millis(), seconds, false, cancel).await;
-    if let Err(error) = timing_result {
-        out.discard().await;
-        err.discard().await;
-        return Err(error.into());
+    if started_timing {
+        let timing_result = time::timeout(
+            SPILL_BUDGET,
+            timing(request, elapsed.as_millis(), seconds, false, cancel),
+        )
+        .await;
+        if !matches!(timing_result, Ok(Ok(()))) {
+            out.discard().await;
+            err.discard().await;
+            check_cancel(cancel)?;
+            return Err(GatewayError::new(
+                ErrorKind::Unavailable,
+                "Bash exited but its final timing notice could not be published",
+            )
+            .into());
+        }
     }
     if cancel.is_cancelled() {
         out.discard().await;
@@ -163,16 +196,27 @@ pub(super) async fn execute(
 }
 
 fn allowed(command: &str, patterns: Option<&Value>) -> bool {
-    if !command.is_ascii() || command.bytes().any(|byte| (0x1c..=0x1f).contains(&byte)) {
-        return false;
-    }
     patterns.and_then(Value::as_array).into_iter().flatten().any(|value| {
         let Some(pattern) = value.as_str() else { return false; };
-        if !supported_pattern(pattern) {
+        if pattern.len() > 4096 { return false; }
+        if !pattern.contains(['.', '^', '$', '*', '+', '?', '{', '}', '[', ']', '\\', '|', '(', ')']) {
+            return command.contains(pattern);
+        }
+        if !command.is_ascii() || command.bytes().any(|byte| (0x1c..=0x1f).contains(&byte)) {
+            return false;
+        }
+        let (flags, body) = global_flags(pattern);
+        if !supported_pattern(body) {
             tracing::warn!("safe_command_patterns entry is outside the supported Python regex subset");
             return false;
         }
-        match RegexBuilder::new(pattern).size_limit(256 * 1024).build() {
+        match RegexBuilder::new(body)
+            .case_insensitive(flags.contains('i'))
+            .multi_line(flags.contains('m'))
+            .dot_matches_new_line(flags.contains('s'))
+            .size_limit(256 * 1024)
+            .build()
+        {
             Ok(regex) => regex.is_match(command),
             Err(_) => {
                 tracing::warn!("unsupported safe_command_patterns entry, requiring confirmation unless another pattern matches");
@@ -180,6 +224,21 @@ fn allowed(command: &str, patterns: Option<&Value>) -> bool {
             }
         }
     })
+}
+
+fn global_flags(pattern: &str) -> (&str, &str) {
+    if let Some((flags, body)) = pattern
+        .strip_prefix("(?")
+        .and_then(|rest| rest.split_once(')'))
+        && !flags.is_empty()
+        && flags
+            .bytes()
+            .all(|flag| matches!(flag, b'a' | b'i' | b'm' | b's'))
+    {
+        (flags, body)
+    } else {
+        ("", pattern)
+    }
 }
 
 fn supported_pattern(pattern: &str) -> bool {
@@ -285,10 +344,9 @@ async fn confirm(
 }
 
 fn approval(answer: &str) -> Option<String> {
-    let answer = answer.trim();
-    let mut lines = answer
-        .lines()
-        .map(str::trim)
+    let answer = answer.trim_matches(python_space);
+    let mut lines = python_lines(answer)
+        .map(|line| line.trim_matches(python_space))
         .filter(|line| !line.is_empty())
         .peekable();
     if answer == ask::CANCEL_TOKEN
@@ -296,7 +354,7 @@ fn approval(answer: &str) -> Option<String> {
             && lines.clone().all(|line| {
                 line.strip_prefix("Dangerous command: ")
                     .unwrap_or(line)
-                    .trim()
+                    .trim_matches(python_space)
                     == ask::UNANSWERED
             }))
     {
@@ -305,7 +363,7 @@ fn approval(answer: &str) -> Option<String> {
     lines
         .last()
         .and_then(|line| line.strip_prefix("Dangerous command: "))
-        .map(|value| value.trim().to_ascii_lowercase())
+        .map(|value| value.trim_matches(python_space).to_ascii_lowercase())
 }
 
 async fn timing(

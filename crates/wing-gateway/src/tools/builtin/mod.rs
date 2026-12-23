@@ -4,6 +4,7 @@ mod ask;
 mod bash;
 mod files;
 mod image;
+mod memory;
 mod process;
 mod search;
 mod todo;
@@ -22,6 +23,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio_util::task::TaskTracker;
+use tracing::Instrument;
 
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, Result, Shutdown,
@@ -43,6 +45,8 @@ enum Tool {
     Edit,
     Glob,
     Grep,
+    MemoryQuery,
+    MemoryWrite,
     Read,
     ReadImage,
     TodoWrite,
@@ -87,6 +91,7 @@ pub struct Builtins {
 
 struct State {
     config: Arc<dyn ConfigSource>,
+    bash_timing: bool,
     spills: Arc<dyn SpillStore>,
     tasks: TaskTracker,
     admission: Mutex<Option<HashMap<uuid::Uuid, CancellationToken>>>,
@@ -99,10 +104,27 @@ struct State {
 
 impl Builtins {
     pub fn new(config: Arc<dyn ConfigSource>, spills: Arc<dyn SpillStore>) -> Self {
+        Self::construct(config, spills, false)
+    }
+
+    /// Uses process clocks when the caller accepts `tool_execution_timing` notices.
+    pub fn new_with_bash_timing(
+        config: Arc<dyn ConfigSource>,
+        spills: Arc<dyn SpillStore>,
+    ) -> Self {
+        Self::construct(config, spills, true)
+    }
+
+    fn construct(
+        config: Arc<dyn ConfigSource>,
+        spills: Arc<dyn SpillStore>,
+        bash_timing: bool,
+    ) -> Self {
         LazyLock::force(&DEFINITIONS);
         Self {
             state: Arc::new(State {
                 config,
+                bash_timing,
                 spills,
                 tasks: TaskTracker::new(),
                 admission: Mutex::new(Some(HashMap::new())),
@@ -115,7 +137,7 @@ impl Builtins {
         }
     }
 
-    /// Definitions in registry order, without the remote or deferred tools.
+    /// Definitions in registry order, without remote tools.
     pub fn definitions(&self) -> impl ExactSizeIterator<Item = &'static ToolDefinition> {
         DEFINITIONS.iter().map(|(_, definition)| definition)
     }
@@ -179,14 +201,17 @@ impl Builtins {
                 _permit: permit,
             };
             let active = active.clone();
-            self.state.tasks.spawn(async move {
-                let result = invocation
-                    .state
-                    .clone()
-                    .run(request, session.as_deref(), &active)
-                    .await;
-                deliver_result(result, deliver, &active).await;
-            })
+            self.state.tasks.spawn(
+                async move {
+                    let result = invocation
+                        .state
+                        .clone()
+                        .run(request, session.as_deref(), &active)
+                        .await;
+                    deliver_result(result, deliver, &active).await;
+                }
+                .in_current_span(),
+            )
         };
         let result = match receive.await {
             Ok(Delivery {
@@ -383,13 +408,21 @@ impl State {
                     request.call.name
                 ))
             })?;
+        validate_strict(&request.call.arguments, definition)?;
+        if matches!(tool, Tool::MemoryQuery | Tool::MemoryWrite) {
+            return memory::execute(*tool, &request, cancel)
+                .await
+                .map(Into::into);
+        }
         let args = Arguments::parse(&request.call.arguments, definition)?;
         if *tool == Tool::Bash {
             return bash::execute(&self, &request, &args, session, cancel).await;
         }
         let result = match tool {
             Tool::AskUserQuestion => ask::execute(&request, &args, cancel).await,
-            Tool::Bash => unreachable!("Bash returns spill ownership"),
+            Tool::Bash | Tool::MemoryQuery | Tool::MemoryWrite => {
+                unreachable!("handled before argument normalization")
+            }
             Tool::Edit | Tool::Read | Tool::Write => {
                 files::execute(self, *tool, request, args, cancel).await
             }
@@ -406,7 +439,8 @@ impl State {
         T: Send + 'static,
     {
         let permit = admitted(&self.blocking, cancel).await?;
-        let result = tokio::task::spawn_blocking(work).await;
+        let span = tracing::Span::current();
+        let result = tokio::task::spawn_blocking(move || span.in_scope(work)).await;
         drop(permit);
         result.map_err(|error| {
             GatewayError::new(
@@ -511,6 +545,57 @@ async fn warning(request: &ToolRequest, message: &str) -> Result<()> {
         .await
 }
 
+fn python_space(ch: char) -> bool {
+    ch.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&ch)
+}
+
+fn line_end(ch: char) -> bool {
+    matches!(
+        ch,
+        '\n' | '\r' | '\u{000b}' | '\u{000c}' | '\u{001c}'
+            ..='\u{001e}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+fn python_lines(text: &str) -> impl Iterator<Item = &str> + Clone {
+    let mut cursor = 0;
+    std::iter::from_fn(move || {
+        if cursor == text.len() {
+            return None;
+        }
+        let tail = &text[cursor..];
+        if let Some((end, ch)) = tail.char_indices().find(|(_, ch)| line_end(*ch)) {
+            cursor += end + ch.len_utf8();
+            if ch == '\r' && text[cursor..].starts_with('\n') {
+                cursor += 1;
+            }
+            Some(&tail[..end])
+        } else {
+            cursor = text.len();
+            Some(tail)
+        }
+    })
+}
+
+fn python_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_f64() != Some(0.0),
+        Value::String(value) => !value.is_empty(),
+        Value::Array(value) => !value.is_empty(),
+        Value::Object(value) => !value.is_empty(),
+    }
+}
+
+fn python_text(value: &Value) -> std::borrow::Cow<'_, str> {
+    if let Some(text) = value.as_str() {
+        text.into()
+    } else {
+        python_repr(value).into()
+    }
+}
+
 fn python_string(text: &str) -> String {
     use std::fmt::Write;
     let quote = if text.contains('\'') && !text.contains('"') {
@@ -567,6 +652,30 @@ fn python_repr(value: &Value) -> String {
     }
 }
 
+fn validate_strict(arguments: &Document, definition: &ToolDefinition) -> ToolResult<()> {
+    if !definition.strict_args {
+        return Ok(());
+    }
+    let allowed: Vec<_> = definition
+        .params
+        .iter()
+        .map(|param| param["name"].as_str().unwrap())
+        .collect();
+    if let Some(key) = arguments
+        .keys()
+        .filter(|key| !allowed.contains(&key.as_str()))
+        .min()
+    {
+        return Err(rejected(format!(
+            "Unknown argument {} for {}. Use only {}.",
+            python_string(key),
+            definition.effective_llm_name(),
+            allowed.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 struct Arguments(Document);
 
 impl Arguments {
@@ -588,6 +697,12 @@ impl Arguments {
                 _ => false,
             };
             if !valid {
+                if definition.name == "Grep" && name == "head_limit" {
+                    return Err(rejected(format!(
+                        "grep: head_limit must be an integer, got {}",
+                        python_repr(value)
+                    )));
+                }
                 return Err(rejected(format!(
                     "Error executing tool '{}': argument '{name}' must be {kind}",
                     definition.name

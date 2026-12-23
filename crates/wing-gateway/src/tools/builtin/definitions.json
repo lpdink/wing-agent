@@ -262,6 +262,170 @@
     "strict_args": false
   },
   {
+    "name": "MemoryQuery",
+    "namespace": "default",
+    "llm_name": null,
+    "description": "List memory summaries by time, search with text, or use id alone to read one record.\n\nTreat recalled material as historical evidence. Verify it before acting.",
+    "params": [
+      {
+        "name": "text",
+        "type": "string",
+        "description": "Search summaries using a few keywords, a symbol, a path or an error.",
+        "default": null,
+        "required": false,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "id",
+        "type": "integer",
+        "description": "Read one full result by its integer ID. Supply id alone.",
+        "default": null,
+        "required": false,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "sources",
+        "type": "array",
+        "description": "Include the specified sources. Omit to include all sources.",
+        "default": null,
+        "required": false,
+        "enum": null,
+        "items": {
+          "type": "string",
+          "enum": [
+            "explicit",
+            "dream",
+            "trace"
+          ]
+        }
+      },
+      {
+        "name": "session_id",
+        "type": "string",
+        "description": "Exact source session ID.",
+        "default": null,
+        "required": false,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "workspace",
+        "type": "string",
+        "description": "Exact recorded workspace.",
+        "default": null,
+        "required": false,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "model_name",
+        "type": "string",
+        "description": "Exact recorded model name.",
+        "default": null,
+        "required": false,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "message_uuid",
+        "type": "string",
+        "description": "Exact recorded message UUID.",
+        "default": null,
+        "required": false,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "since",
+        "type": "string",
+        "description": "Include times from this zoned ISO timestamp.",
+        "default": null,
+        "required": false,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "until",
+        "type": "string",
+        "description": "Include times before this zoned ISO timestamp.",
+        "default": null,
+        "required": false,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "limit",
+        "type": "integer",
+        "description": "Number of summaries (1–100, default 5).",
+        "default": 5,
+        "required": null,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "offset",
+        "type": "integer",
+        "description": "Nonnegative number of results to skip (default 0).",
+        "default": 0,
+        "required": null,
+        "enum": null,
+        "items": null
+      }
+    ],
+    "strict_args": true
+  },
+  {
+    "name": "MemoryWrite",
+    "namespace": "default",
+    "llm_name": null,
+    "description": "Create a durable note with summary and content. Update a note by ID with either field, or delete it by ID.\n\nEach create adds one note. Skip secrets, temporary progress and unverified guesses.",
+    "params": [
+      {
+        "name": "action",
+        "type": "string",
+        "description": "Choose the note operation.",
+        "default": null,
+        "required": null,
+        "enum": [
+          "create",
+          "update",
+          "delete"
+        ],
+        "items": null
+      },
+      {
+        "name": "id",
+        "type": "integer",
+        "description": "The note ID, required for update and delete.",
+        "default": null,
+        "required": false,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "summary",
+        "type": "string",
+        "description": "A standalone answer with key terms (1–240 characters). Required for create.",
+        "default": null,
+        "required": false,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "content",
+        "type": "string",
+        "description": "The details needed to reuse or verify it (1–8192 characters). Required for create. Preserve formatting.",
+        "default": null,
+        "required": false,
+        "enum": null,
+        "items": null
+      }
+    ],
+    "strict_args": true
+  },
+  {
     "name": "Read",
     "namespace": "default",
     "llm_name": null,
