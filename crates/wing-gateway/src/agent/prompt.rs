@@ -125,6 +125,50 @@ pub(super) fn load(settings: &AgentSettings) -> Result<Prompt> {
     })
 }
 
+pub(super) fn from_resources(
+    settings: &AgentSettings,
+    resources: crate::config::Resources,
+) -> Result<Prompt> {
+    let append = settings
+        .append_system_prompt
+        .as_deref()
+        .unwrap_or_default()
+        .trim();
+    let system = resources.system_prompt(&settings.system_prompt, append);
+    if system.len() > MAX_PROMPT_BYTES {
+        return Err(budget_error());
+    }
+    let mut parts = Vec::new();
+    for (label, text) in [
+        ("system:base", settings.system_prompt.as_str()),
+        ("system:append", append),
+    ] {
+        if !text.is_empty() {
+            parts.push(cache_part(label.into(), text, None));
+        }
+    }
+    for rule in resources.rules {
+        let text = format!("{}\n\n{}", rule.source.path, rule.content);
+        parts.push(cache_part(
+            format!("rules:{}", rule.source.path),
+            &text,
+            Some(rule.source),
+        ));
+    }
+    for skill in resources.skills {
+        let text = skill.prompt_block();
+        parts.push(cache_part(
+            format!("skills:{}", skill.name),
+            &text,
+            Some(skill.source),
+        ));
+    }
+    Ok(Prompt {
+        system: system.into(),
+        parts: parts.into(),
+    })
+}
+
 fn paths(patterns: &[String], workspace: Option<&Path>) -> Result<Vec<PathBuf>> {
     if patterns.len() > MAX_RESOURCES {
         return Err(budget_error());

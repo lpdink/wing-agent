@@ -104,18 +104,35 @@ fn with_limits(
     reuse_request_policy: bool,
 ) -> (Router, Arc<Registry>) {
     let registry = Arc::new(Registry::new(limits));
+    (
+        mount(dependencies, registry.clone(), limits, reuse_request_policy),
+        registry,
+    )
+}
+
+pub(super) fn process_registry() -> Arc<Registry> {
+    Arc::new(Registry::new(Limits::default()))
+}
+
+pub(super) fn runtime_route(dependencies: Dependencies, registry: Arc<Registry>) -> Router {
+    mount(dependencies, registry, Limits::default(), true)
+}
+
+fn mount(
+    dependencies: Dependencies,
+    registry: Arc<Registry>,
+    limits: Limits,
+    reuse_request_policy: bool,
+) -> Router {
     let state = Arc::new(Transport {
         dependencies,
-        registry: registry.clone(),
+        registry,
         encode: Arc::new(Semaphore::new(2)),
         decode: Arc::new(Semaphore::new(2)),
         limits,
         reuse_request_policy,
     });
-    (
-        Router::new().route("/ws", get(upgrade)).with_state(state),
-        registry,
-    )
+    Router::new().route("/ws", get(upgrade)).with_state(state)
 }
 
 type UpgradeJob = Pin<Box<dyn Future<Output = ()> + Send>>;

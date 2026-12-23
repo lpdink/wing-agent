@@ -61,6 +61,15 @@ pub trait ConfigSnapshot: Send + Sync {
     fn provider(&self, name: &str) -> Result<Arc<ProviderConfig>>;
     fn template(&self, name: Option<&str>) -> Result<AgentTemplate>;
     fn expand_prompt(&self, name: &str, arguments: &str) -> Option<String>;
+    fn restore_recorded_model(
+        &self,
+        _id: Option<&str>,
+        _provider: Option<&str>,
+        _name: Option<&str>,
+        _fallback: &ModelBinding,
+    ) -> Option<ModelBinding> {
+        None
+    }
     /// Validated effective configuration for domain-specific policies. May contain secrets.
     fn effective(&self) -> &Document;
 }
@@ -68,6 +77,10 @@ pub trait ConfigSnapshot: Send + Sync {
 pub trait ConfigSource: Send + Sync {
     /// Returns one immutable generation. New reads after reload obtain the new generation.
     fn snapshot(&self) -> Result<Arc<dyn ConfigSnapshot>>;
+
+    fn prompt_source(&self) -> Option<&dyn PromptSource> {
+        None
+    }
 }
 
 /// Send admission reads the latest command file and distinguishes a missing command from an error.

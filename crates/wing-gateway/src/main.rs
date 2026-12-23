@@ -228,11 +228,39 @@ mod tests {
                     wing_gateway::platform::InstanceLock::acquire(&paths, "127.0.0.1", port)
                         .is_err()
                 );
+                let status: serde_json::Value =
+                    serde_json::from_str(status.split_once("\r\n\r\n").unwrap().1).unwrap();
+                let document: serde_json::Value = serde_yaml_ng::from_str(MINIMAL).unwrap();
+                let receipt = send_http(
+                    port,
+                    "POST",
+                    "/api/settings/set",
+                    &serde_json::json!({
+                        "base": status["fingerprint"], "document": document,
+                    })
+                    .to_string(),
+                );
+                assert!(
+                    receipt.starts_with("HTTP/1.1 200")
+                        && receipt.contains("\"setup_mode_exited\":true"),
+                    "{receipt}"
+                );
+                let tools = http_request(port, "GET", "/api/tools");
+                assert!(
+                    tools.starts_with("HTTP/1.1 200") && tools.contains("Bash"),
+                    "{tools}"
+                );
+                let reload = http_request(port, "POST", "/api/system/reload");
+                assert!(reload.contains("rebuilt 1 provider(s)"), "{reload}");
             }
         }
     }
 
     fn http_request(port: u16, method: &str, path: &str) -> String {
+        send_http(port, method, path, "")
+    }
+
+    fn send_http(port: u16, method: &str, path: &str, body: &str) -> String {
         use std::io::{Read, Write};
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut socket = loop {
@@ -247,7 +275,7 @@ mod tests {
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        write!(socket, "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+        write!(socket, "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
         response

@@ -274,23 +274,32 @@ pub(super) fn template_settings(
         }
         result => result?,
     };
-    let model = match str_field(meta, "model_id").map(|id| config.model(id)) {
-        Some(Ok(model)) => model,
-        Some(Err(e)) if !matches!(e.kind, ErrorKind::InvalidInput | ErrorKind::NotFound) => {
-            return Err(e);
-        }
-        _ => {
-            if let (Some(name), Some(provider)) = (
-                str_field(meta, "model_name"),
-                str_field(meta, "provider_name"),
-            ) {
-                if let Some(model) = find_binding(config, provider, name)? {
-                    model
+    let id = str_field(meta, "model_id");
+    let provider = str_field(meta, "provider_name");
+    let name = str_field(meta, "model_name");
+    let model = if let Some(binding) =
+        config.restore_recorded_model(id, provider, name, &template.model)
+    {
+        binding
+    } else {
+        match id.map(|id| config.model(id)) {
+            Some(Ok(model)) => model,
+            Some(Err(e)) if !matches!(e.kind, ErrorKind::InvalidInput | ErrorKind::NotFound) => {
+                return Err(e);
+            }
+            _ => {
+                if let (Some(name), Some(provider)) = (
+                    str_field(meta, "model_name"),
+                    str_field(meta, "provider_name"),
+                ) {
+                    if let Some(model) = find_binding(config, provider, name)? {
+                        model
+                    } else {
+                        template.model
+                    }
                 } else {
                     template.model
                 }
-            } else {
-                template.model
             }
         }
     };

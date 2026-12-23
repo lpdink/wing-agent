@@ -3,7 +3,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -12,10 +12,14 @@ use std::{
 
 use async_trait::async_trait;
 use tracing::Level;
-use tracing_subscriber::{Registry, filter::filter_fn, prelude::*};
+use tracing_subscriber::{
+    Registry,
+    filter::{dynamic_filter_fn, filter_fn},
+    prelude::*,
+};
 
 use crate::{
-    boundary::{ErrorKind, GatewayError, Result, Shutdown, config::ConfigSource},
+    boundary::{ErrorKind, GatewayError, Result, Shutdown},
     services::ops::{CorrelationFormat, CorrelationLayer, keep_correlation},
 };
 
@@ -24,26 +28,26 @@ use super::PlatformContext;
 const LOG_QUEUE: usize = 1024;
 const LINE_LIMIT: usize = 64 * 1024;
 
-pub(super) fn install(config: &dyn ConfigSource, context: &PlatformContext) -> Result<()> {
-    let level = config
-        .snapshot()
-        .ok()
-        .map_or(Some(Level::INFO), |snapshot| {
-            console_level(
-                snapshot
-                    .effective()
-                    .get("log")
-                    .and_then(|log| log.get("level"))
-                    .and_then(serde_json::Value::as_str),
-            )
-        });
+pub(super) struct ConsoleLevel(Arc<RwLock<Option<Level>>>);
+
+impl ConsoleLevel {
+    pub(super) fn set(&self, level: &str) {
+        *self.0.write().unwrap() = console_level(Some(level));
+    }
+}
+
+pub(super) fn install(context: &PlatformContext) -> Result<ConsoleLevel> {
+    let level = Arc::new(RwLock::new(Some(Level::INFO)));
+    let filter_level = level.clone();
     let console = tracing_subscriber::fmt::layer()
         .event_format(CorrelationFormat)
         .with_ansi(false)
         .with_writer(std::io::stderr)
-        .with_filter(filter_fn(move |meta| match level {
-            Some(level) => keep_correlation(meta, level),
-            None => meta.is_span() && keep_correlation(meta, Level::ERROR),
+        .with_filter(dynamic_filter_fn(move |meta, _| {
+            match *filter_level.read().unwrap() {
+                Some(level) => keep_correlation(meta, level),
+                None => meta.is_span() && keep_correlation(meta, Level::ERROR),
+            }
         }));
     let subscriber = Registry::default().with(CorrelationLayer).with(console);
     match LogWriter::start(context.paths.core.join("logs")) {
@@ -61,7 +65,7 @@ pub(super) fn install(config: &dyn ConfigSource, context: &PlatformContext) -> R
             let _ = tracing::subscriber::set_global_default(subscriber);
         }
     }
-    Ok(())
+    Ok(ConsoleLevel(level))
 }
 
 fn console_level(level: Option<&str>) -> Option<Level> {

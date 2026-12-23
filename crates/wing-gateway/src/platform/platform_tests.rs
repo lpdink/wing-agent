@@ -791,6 +791,16 @@ async fn fleet_upgrade_keeps_base_status_and_error_shape() {
         CancellationToken::new(),
         vec![test_routes()],
     );
+    let unknown = call(
+        &router,
+        Method::GET,
+        "/m/remote/ws/future?api_key=admin-key",
+        &basic_headers,
+        None,
+    )
+    .await;
+    assert_eq!(unknown.status(), 403);
+    assert_eq!(as_json(unknown).await, json!({"error":"forbidden"}));
     for (query, status, code) in [
         ("?api_key=wrong", 401, "unauthorized"),
         ("?api_key=tools-only", 403, "forbidden"),

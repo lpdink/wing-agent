@@ -268,7 +268,8 @@ fn query_key(uri: &Uri) -> Option<String> {
 }
 
 fn fleet_suffix(path: &str) -> Option<&str> {
-    let (alias, suffix) = path.strip_prefix("/m/")?.split_once('/')?;
+    let tail = path.strip_prefix("/m/")?;
+    let (alias, suffix) = tail.split_once('/').unwrap_or((tail, ""));
     (!alias.is_empty()).then_some(suffix)
 }
 
@@ -283,8 +284,7 @@ fn allows_query_key(path: &str) -> bool {
 pub(super) fn is_ws_upgrade(request: &Request) -> bool {
     let path = request.uri().path();
     request.method() == Method::GET
-        && (matches!(path, "/ws" | "/ws/term")
-            || matches!(fleet_suffix(path), Some("ws" | "ws/term")))
+        && (matches!(path, "/ws" | "/ws/term") || fleet_suffix(path).is_some())
         && request
             .headers()
             .get(header::UPGRADE)
@@ -304,6 +304,11 @@ pub(super) async fn guard(
     next: Next,
 ) -> Response {
     if is_ws_upgrade(&request) {
+        if let Some(suffix) = fleet_suffix(request.uri().path())
+            && !matches!(suffix, "ws" | "ws/term")
+        {
+            return WsDenied::Role.response(true);
+        }
         let tool_only = match policy.check_ws(request.headers(), request.uri()) {
             Ok(tool_only) => tool_only,
             Err(denial) => return denial.response(fleet_suffix(request.uri().path()).is_some()),

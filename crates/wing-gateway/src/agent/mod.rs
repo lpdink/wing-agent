@@ -19,6 +19,7 @@ use crate::boundary::{
         Agent, AgentControl, AgentDependencies, AgentFactory, AgentRequestSnapshot, AgentSession,
         AgentSettings, AsideRequest, SteerDisposition, TurnInput, TurnOutcome,
     },
+    config::ResourceSource,
     message::{InboundMessage, MessageSender, RequestContext},
     model::{ModelMessage, RequestSnapshot, ToolCall, ToolDefinition},
     provider::Usage,
@@ -41,17 +42,32 @@ const MAX_TOOL_DEFINITIONS: usize = 512;
 const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INPUTS: usize = 1024;
 
+type PromptResources = Arc<dyn ResourceSource<Resources = crate::config::Resources>>;
+
 pub fn new(deps: AgentDependencies) -> Result<Arc<dyn AgentFactory>> {
-    Ok(Arc::new(Factory {
+    Ok(factory(deps, None))
+}
+
+pub(crate) fn with_resources(
+    deps: AgentDependencies,
+    resources: PromptResources,
+) -> Arc<dyn AgentFactory> {
+    factory(deps, Some(resources))
+}
+
+fn factory(deps: AgentDependencies, resources: Option<PromptResources>) -> Arc<dyn AgentFactory> {
+    Arc::new(Factory {
         deps: Arc::new(deps),
         workers: Arc::new(Semaphore::new(2)),
-    }))
+        resources,
+    })
 }
 
 #[derive(Clone)]
 struct Factory {
     deps: Arc<AgentDependencies>,
     workers: Arc<Semaphore>,
+    resources: Option<PromptResources>,
 }
 
 struct Runtime {
@@ -85,8 +101,7 @@ impl AgentFactory for Factory {
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let tools = self.resolve_tools(&session.settings)?;
-        let settings = session.settings.clone();
-        let prompt = compute(&self.workers, cancel, move || prompt::load(&settings)).await?;
+        let prompt = self.load_prompt(&session.settings, cancel).await?;
         let history = hydrate(session.history.as_ref(), &self.workers, cancel).await?;
         let mut runtime = Runtime {
             factory: self.clone(),
@@ -125,6 +140,32 @@ impl AgentFactory for Factory {
 }
 
 impl Factory {
+    async fn load_prompt(
+        &self,
+        settings: &AgentSettings,
+        cancel: &CancellationToken,
+    ) -> Result<prompt::Prompt> {
+        let settings = settings.clone();
+        let resources = match &self.resources {
+            Some(source) => Some(
+                source
+                    .clone()
+                    .load_resources(
+                        settings.workspace.clone(),
+                        settings.skill_patterns.clone(),
+                        settings.rule_patterns.clone(),
+                    )
+                    .await?,
+            ),
+            None => None,
+        };
+        compute(&self.workers, cancel, move || match resources {
+            Some(resources) => prompt::from_resources(&settings, resources),
+            None => prompt::load(&settings),
+        })
+        .await
+    }
+
     fn resolve_tools(&self, settings: &AgentSettings) -> Result<Arc<[ToolDefinition]>> {
         if settings.tool_refs.len() > MAX_TOOL_DEFINITIONS {
             return Err(GatewayError::new(
@@ -170,9 +211,8 @@ impl Agent for Runtime {
         let tools = self.factory.resolve_tools(&settings)?;
         let request = self.control.request_snapshot()?;
         let messages = request.prefix.messages;
-        let incoming = settings.clone();
+        let prompt = self.factory.load_prompt(&settings, cancel).await?;
         let (prompt, messages) = compute(&self.factory.workers, cancel, move || {
-            let prompt = prompt::load(&incoming)?;
             let messages = std::iter::once(prompt.message())
                 .chain(messages.iter().skip(1).cloned())
                 .collect();
