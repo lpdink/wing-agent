@@ -1644,7 +1644,7 @@ async fn usage_reads_confirmed_facts_after_a_definite_rollback() {
     let response = get(&router, "/api/usage?since=all").await;
     assert_eq!(response.status(), StatusCode::OK);
     let report: Value = serde_json::from_slice(&body(response).await).unwrap();
-    let committed: u64 = db
+    let committed: i64 = db
         .open()
         .query_row(
             "SELECT COUNT(*) FROM audit_user_message WHERE tool_call_id IS NULL",
