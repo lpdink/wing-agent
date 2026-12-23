@@ -65,6 +65,7 @@ struct ObservedDisk {
     fail_unlink: AtomicBool,
     fail_write_aux: AtomicBool,
     fail_discard_marker: AtomicBool,
+    fail_guard_write: AtomicBool,
     torn_rows: AtomicUsize,
 }
 
@@ -79,6 +80,7 @@ impl ObservedDisk {
             fail_unlink: AtomicBool::new(false),
             fail_write_aux: AtomicBool::new(false),
             fail_discard_marker: AtomicBool::new(false),
+            fail_guard_write: AtomicBool::new(false),
             torn_rows: AtomicUsize::new(0),
         }
     }
@@ -149,6 +151,11 @@ impl HistoryLog for ObservedDisk {
     }
 
     async fn write_aux(&self, key: &str, data: Document, cancel: &CancellationToken) -> Result<()> {
+        if key == "pending_compact_write" && self.fail_guard_write.load(Ordering::SeqCst) {
+            return Err(io_error(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied,
+            )));
+        }
         if key == AUX
             && data.contains_key("discarded")
             && self.fail_discard_marker.load(Ordering::SeqCst)
@@ -1105,9 +1112,19 @@ async fn manual_discard_fences_pending_when_unlink_and_marker_both_fail() {
         .compact(context("manual"), None, cancel.clone())
         .await
         .unwrap_err();
-    assert_eq!(failure.kind, ErrorKind::WriteUncertain);
-    assert!(failure.detail.contains("marker:"));
-    assert!(agent.control().request_snapshot().is_err());
+    assert_eq!(failure.kind, ErrorKind::Conflict);
+    assert_eq!(
+        failure.detail,
+        "could not confirm pending compaction discard; retry"
+    );
+    assert!(agent.control().request_snapshot().is_ok());
+    assert!(
+        agent
+            .pending_cut(&context("live"), 0, true, &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(log.read_aux(AUX, &cancel).await.unwrap(), Some(pending));
     assert!(
         log.read_aux("pending_compact_write", &cancel)
@@ -1653,6 +1670,51 @@ async fn failed_auto_generation_is_visible_and_next_attempt_uses_local_measureme
     Box::new(agent).close().await.unwrap();
 }
 
+#[tokio::test]
+async fn a_rejected_background_notice_does_not_suppress_the_next_failure() {
+    let f = Fixture::new(vec![vec![], vec![], vec![]]);
+    let cancel = CancellationToken::new();
+    seed(
+        &f.log,
+        vec![
+            storage_user("before", None),
+            storage_assistant("measurement", vec![], 100),
+        ],
+    )
+    .await;
+    let mut agent = factory_for(&f)
+        .open_runtime(session(&f, f.log.clone(), tiny_window()), None, &cancel)
+        .await
+        .unwrap();
+    *f.bus.reject.lock().unwrap() = Some("notice");
+    for request in ["rejected", "delivered", "duplicate"] {
+        let context = context(request);
+        agent
+            .prepare_window(&context, false, &cancel)
+            .await
+            .unwrap();
+        assert!(
+            agent
+                .pending_cut(&context, 0, true, &cancel)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        *f.bus.reject.lock().unwrap() = None;
+    }
+    let events = f.bus.events.lock().unwrap();
+    let warnings = events
+        .iter()
+        .filter(|event| event.kind == "notice")
+        .collect::<Vec<_>>();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].request_id, "delivered");
+    assert_eq!(
+        warnings[0].fields["message"],
+        "后台上下文压缩失败，当前上下文已保留。"
+    );
+}
+
 struct CalledProvider {
     inner: Arc<FakeProvider>,
     called: Notify,
@@ -1873,6 +1935,105 @@ async fn open_ignores_compact_batches_torn_at_root_inside_tool_pair_or_after_inp
             rows.last().unwrap()["uuid"]
         );
     }
+}
+
+#[tokio::test]
+async fn torn_compact_with_an_unwritable_discard_guard_reopens_and_can_apply_a_new_candidate() {
+    let f = Fixture::new(vec![text("<summary>new summary</summary>")]);
+    let cancel = CancellationToken::new();
+    let rows = seed(
+        &f.log,
+        vec![
+            storage_user("keep", None),
+            storage_assistant("measurement", vec![], 100),
+        ],
+    )
+    .await;
+    let pending = aux_for(&rows, "[Compact] interrupted");
+    f.log
+        .write_aux(AUX, pending.clone(), &cancel)
+        .await
+        .unwrap();
+    let log = Arc::new(ObservedDisk::new(f.log.clone()));
+    let factory = factory_for(&f);
+    let mut agent = factory
+        .open_runtime(session(&f, log.clone(), tiny_window()), None, &cancel)
+        .await
+        .unwrap();
+    log.torn_rows.store(1, Ordering::SeqCst);
+    assert!(matches!(
+        agent.run_turn(f.input("torn"), cancel.clone()).await,
+        Err(error) if error.kind == ErrorKind::WriteUncertain
+    ));
+    Box::new(agent).close().await.unwrap();
+    let torn = f.log.all().await[rows.len()]["uuid"].clone();
+    log.fail_guard_write.store(true, Ordering::SeqCst);
+    let mut reopened = factory
+        .open_runtime(session(&f, log.clone(), tiny_window()), None, &cancel)
+        .await
+        .unwrap();
+    let snapshot = reopened.control().request_snapshot().unwrap();
+    assert_eq!(
+        snapshot.prefix.messages[1].uuid.as_deref(),
+        rows[0]["uuid"].as_str()
+    );
+    assert!(
+        reopened
+            .pending_cut(&context("cold"), 0, true, &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(log.read_aux(AUX, &cancel).await.unwrap(), Some(pending));
+    assert!(
+        log.read_aux("pending_compact_write", &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    log.fail_guard_write.store(false, Ordering::SeqCst);
+    let retry = context("fresh");
+    reopened
+        .prepare_window(&retry, false, &cancel)
+        .await
+        .unwrap();
+    let cut = reopened
+        .pending_cut(&retry, 0, true, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    reopened
+        .apply_pending(&retry, cut, Vec::new(), &cancel)
+        .await
+        .unwrap();
+    Box::new(reopened).close().await.unwrap();
+    let physical = f.log.all().await;
+    assert_eq!(&physical[..rows.len()], &rows);
+    let compact = &physical[rows.len() + 1];
+    assert_ne!(compact["uuid"], torn);
+    assert_eq!(compact["sender"], "compaction");
+    let unique = physical
+        .iter()
+        .map(|row| row["uuid"].as_str().unwrap())
+        .collect::<HashSet<_>>();
+    assert_eq!(unique.len(), physical.len());
+    let reopened = factory
+        .open_runtime(session(&f, log, tiny_window()), None, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened
+            .control()
+            .request_snapshot()
+            .unwrap()
+            .prefix
+            .messages[1]
+            .uuid
+            .as_deref(),
+        compact["uuid"].as_str()
+    );
+    Box::new(reopened).close().await.unwrap();
 }
 
 #[tokio::test]

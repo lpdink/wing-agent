@@ -200,12 +200,14 @@ struct Job {
 }
 
 impl Job {
-    async fn finish(mut self) -> Result<Candidate> {
+    async fn finish(mut self, compactor: &Compactor, reported: &AtomicBool) -> Result<Candidate> {
         self.task.take().unwrap().await.map_err(|error| {
-            GatewayError::new(
+            let error = GatewayError::new(
                 ErrorKind::Internal,
                 format!("background compaction worker failed: {error}"),
-            )
+            );
+            report_background_failure(compactor, reported, &error);
+            error
         })?
     }
 }
@@ -222,6 +224,7 @@ pub(super) struct Compaction {
     pending: Option<Candidate>,
     job: Option<Job>,
     reported_failure: Arc<AtomicBool>,
+    reported_capacity: AtomicBool,
     aux_uncertain: bool,
 }
 
@@ -257,11 +260,12 @@ impl Compaction {
             };
             return Ok(());
         }
-        self.aux_uncertain = false;
         let Some(data) = log.read_aux(AUX_KEY, cancel).await? else {
+            self.aux_uncertain = false;
             return Ok(());
         };
         if data.get("discarded").is_some_and(|value| !value.is_null()) {
+            self.aux_uncertain = false;
             cleanup_aux(journal.log(), None).await;
             return Ok(());
         }
@@ -273,21 +277,59 @@ impl Compaction {
             && let Some(cut) = candidate_cut(&candidate, &window.records)
         {
             let id = candidate.id().to_string();
-            if incomplete.contains(&id) {
-                // The deterministic UUID already exists in the rejected physical branch.
-                log.write_aux(AUX_WRITE_GUARD, object(json!({"discarded": id})), cancel)
-                    .await?;
+            if self.aux_uncertain || incomplete.contains(&id) {
+                // The deterministic UUID may already exist in a rejected physical branch.
                 self.aux_uncertain = true;
+                if let Err(error) = log
+                    .write_aux(AUX_WRITE_GUARD, object(json!({"discarded": id})), cancel)
+                    .await
+                {
+                    tracing::warn!(%error, "pending compaction remains fenced in the recovered window");
+                }
+                check_cancel(cancel)?;
             } else {
                 candidate.cut = Some(cut);
                 self.pending = Some(candidate);
             }
         } else {
             tracing::warn!("discarding invalid or consumed pending compaction");
-            invalidate_aux(journal.log(), "invalid").await?;
+            self.aux_uncertain = match invalidate_aux(log, "invalid").await {
+                Ok(()) => false,
+                Err(error) => {
+                    tracing::warn!(%error, "invalid or consumed compaction remains fenced after reopen");
+                    true
+                }
+            };
         }
         Ok(())
     }
+}
+
+fn report_background_failure(compactor: &Compactor, reported: &AtomicBool, error: &GatewayError) {
+    tracing::warn!(session_id = %compactor.context.session_id, %error, "background compact failed");
+    if !reported.swap(true, Ordering::AcqRel)
+        && compactor
+            .journal
+            .publish(history::event(
+                &compactor.context,
+                "notice",
+                object(json!({
+                    "level": "warning",
+                    "message": "后台上下文压缩失败，当前上下文已保留。",
+                })),
+            ))
+            .is_err()
+    {
+        reported.store(false, Ordering::Release);
+    }
+}
+
+fn discard_conflict(error: GatewayError) -> GatewayError {
+    tracing::warn!(%error, "could not confirm pending compaction discard");
+    GatewayError::new(
+        ErrorKind::Conflict,
+        "could not confirm pending compaction discard; retry",
+    )
 }
 
 fn candidate_cut(candidate: &Candidate, records: &[Arc<Document>]) -> Option<usize> {
@@ -527,7 +569,9 @@ impl Runtime {
             Err(error)
                 if error.kind == ErrorKind::HistoryChanged && self.compaction.owner.is_some() =>
             {
-                self.stop_compaction(context, false).await?;
+                if let Err(error) = self.stop_compaction(context, false).await {
+                    self.background_failed(context, &error);
+                }
                 let history = self.journal.reload(cancel).await?;
                 self.install_history(history, cancel).await?;
                 self.report_context_opened();
@@ -627,8 +671,11 @@ impl Runtime {
     }
 
     fn background_failed(&self, context: &RequestContext, error: &GatewayError) {
-        self.compactor(context, "auto")
-            .background_failed(&self.compaction.reported_failure, error);
+        report_background_failure(
+            &self.compactor(context, "auto"),
+            &self.compaction.reported_failure,
+            error,
+        );
     }
 
     async fn collect_candidate(
@@ -645,7 +692,9 @@ impl Runtime {
         }
         let job = self.compaction.job.take().unwrap();
         let stop = job.cancel.clone();
-        let finished = job.finish();
+        let compactor = self.compactor(context, "auto");
+        let reported = self.compaction.reported_failure.clone();
+        let finished = job.finish(&compactor, &reported);
         tokio::pin!(finished);
         let result = tokio::select! {
             biased;
@@ -654,7 +703,9 @@ impl Runtime {
                 let result = finished.await;
                 if let Ok(candidate) = result {
                     self.compaction.pending = Some(candidate);
-                    self.discard_compaction(context).await?;
+                    if let Err(error) = self.discard_compaction(context).await {
+                        self.background_failed(context, &error);
+                    }
                 } else if result.is_err_and(|error| error.kind == ErrorKind::WriteUncertain) {
                     self.compaction.aux_uncertain = true;
                 }
@@ -665,10 +716,7 @@ impl Runtime {
         match result {
             Ok(candidate) => self.compaction.pending = Some(candidate),
             Err(error) => {
-                self.compaction.aux_uncertain = error.kind == ErrorKind::WriteUncertain;
-                if error.kind != ErrorKind::Cancelled {
-                    self.background_failed(context, &error);
-                }
+                self.compaction.aux_uncertain |= error.kind == ErrorKind::WriteUncertain;
             }
         }
         Ok(())
@@ -681,7 +729,11 @@ impl Runtime {
     ) -> Result<()> {
         if let Some(job) = self.compaction.job.take() {
             job.cancel.cancel();
-            match job.finish().await {
+            let compactor = self.compactor(context, "auto");
+            match job
+                .finish(&compactor, &self.compaction.reported_failure)
+                .await
+            {
                 Ok(candidate) => {
                     self.compaction.pending = Some(candidate);
                     if discard {
@@ -690,8 +742,7 @@ impl Runtime {
                 }
                 Err(error) if error.kind == ErrorKind::Cancelled => {}
                 Err(error) => {
-                    self.compaction.aux_uncertain = error.kind == ErrorKind::WriteUncertain;
-                    self.background_failed(context, &error);
+                    self.compaction.aux_uncertain |= error.kind == ErrorKind::WriteUncertain;
                 }
             }
         }
@@ -873,8 +924,8 @@ impl Runtime {
             return Ok(());
         }
         let Ok(slot) = BACKGROUND_SLOTS.try_acquire() else {
-            self.background_failed(
-                context,
+            self.compactor(context, "auto").background_failed(
+                &self.compaction.reported_capacity,
                 &GatewayError::new(
                     ErrorKind::Overloaded,
                     "background compaction capacity exhausted",
@@ -882,6 +933,9 @@ impl Runtime {
             );
             return Ok(());
         };
+        self.compaction
+            .reported_capacity
+            .store(false, Ordering::Release);
         let plan = self.plan_compaction(cut, None)?;
         let compactor = self.compactor(context, "auto");
         let stop = CancellationToken::new();
@@ -898,21 +952,8 @@ impl Runtime {
                         compactor.observe(CompactionSignal::Finished("cancelled"));
                     }
                     Err(error) => {
+                        report_background_failure(&compactor, &reported_failure, error);
                         compactor.observe(CompactionSignal::Finished("failed"));
-                        tracing::warn!(session_id = %compactor.context.session_id, %error, "background compact failed");
-                        if !reported_failure.swap(true, Ordering::AcqRel) {
-                            let notice = history::event(
-                                &compactor.context,
-                                "notice",
-                                object(json!({
-                                    "level": "warning",
-                                    "message": "后台上下文压缩失败，当前上下文已保留。",
-                                })),
-                            );
-                            if compactor.journal.publish(notice).is_err() {
-                                reported_failure.store(false, Ordering::Release);
-                            }
-                        }
                     }
                 }
                 result
@@ -967,7 +1008,9 @@ impl Runtime {
             if cut == 0 {
                 return Ok(false);
             }
-            self.discard_compaction(context).await?;
+            self.discard_compaction(context)
+                .await
+                .map_err(discard_conflict)?;
             let compactor = self.compactor(context, "auto");
             let first = compactor
                 .generate(self.plan_compaction(cut, None)?, cancel)
@@ -1006,16 +1049,12 @@ impl Runtime {
             ));
         }
         check_cancel(cancel)?;
-        self.stop_compaction(context, false).await?;
-        self.discard_compaction(context).await.map_err(|error| {
-            if error.kind == ErrorKind::WriteUncertain {
-                return error;
-            }
-            GatewayError::new(
-                ErrorKind::Conflict,
-                format!("could not confirm pending compaction discard; retry: {error}"),
-            )
-        })?;
+        async {
+            self.stop_compaction(context, false).await?;
+            self.discard_compaction(context).await
+        }
+        .await
+        .map_err(discard_conflict)?;
         if self.reload || self.compaction.owner.is_some() {
             self.reconcile_history(context, cancel).await?;
         }
