@@ -173,7 +173,9 @@ impl Status {
             ));
         }
         if truncated {
-            warnings.push("轨迹索引诊断已达容量，部分来源仅按历史和游标分页重试。".to_owned());
+            warnings.push(
+                "本次运行的轨迹索引诊断已达容量，部分来源仅按历史和游标分页复查。".to_owned(),
+            );
         }
         if paused.total > 0 {
             let ids = paused
@@ -844,7 +846,6 @@ impl State {
             damaged_archives: self.issues.damaged,
             lagging: !self.ready
                 || self.reload_diagnostics
-                || self.issues.truncated
                 || self.issues.unfinished > 0
                 || self.scanning.iter().any(|scan| scan.pending)
                 || !self.active.is_empty()
