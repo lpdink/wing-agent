@@ -34,3 +34,20 @@ fn image_capacity_reads_real_large_gif_and_honors_configured_bytes() {
     );
     eprintln!("image_capacity: legal GIF bytes={size}; old ceiling=67108864");
 }
+
+#[test]
+fn malformed_and_padded_image_headers_have_bounded_dimension_parsing() {
+    assert_eq!(
+        jpeg_dimensions(
+            b"\xff\xd8\xff\xff\xd0\xff\xe0\x00\x02\xff\xc0\x00\x07\x08\x00\x09\x00\x11"
+        ),
+        Some((17, 9))
+    );
+    assert_eq!(jpeg_dimensions(b"\xff\xd8\xff\xe0\x00\x01"), None);
+    assert_eq!(
+        jpeg_dimensions(b"\xff\xd8\xff\xda\xff\xc0\x00\x07\x08\x00\x09\x00\x11"),
+        None
+    );
+    assert_eq!(jpeg_dimensions(b"\xff\xd8\xff\xd9"), None);
+    assert_eq!(webp_dimensions(b"RIFF\0\0\0\0WEBPXXXX"), None);
+}

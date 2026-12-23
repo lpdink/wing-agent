@@ -3366,3 +3366,40 @@ async fn bash_reports_lossy_output_and_rejects_an_unrepresentable_deadline() {
     );
     assert!(!rig.file("output").exists());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn public_write_rechecks_a_symlink_after_awaiting_the_resolved_path_lock() {
+    let rig = Rig::new(json!({}), Ports::default());
+    let first = rig.file("first");
+    let second = rig.file("second");
+    let link = rig.file("link");
+    std::fs::write(&first, b"first revision").unwrap();
+    std::fs::write(&second, b"external retarget").unwrap();
+    std::os::unix::fs::symlink(&first, &link).unwrap();
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    let held = lock.clone().lock_owned().await;
+    rig.tools
+        .state
+        .files
+        .lock()
+        .unwrap()
+        .insert(first.canonicalize().unwrap(), Arc::downgrade(&lock));
+    let request = rig.request("Write", json!({"path":link,"content":"stale write"}), true);
+    let call = rig.launch(request, CancellationToken::new()).await;
+    time::timeout(Duration::from_secs(2), async {
+        while Arc::strong_count(&lock) < 3 {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&second, &link).unwrap();
+    drop(held);
+    let error = call.await.unwrap().err().unwrap();
+    assert_eq!(error.kind, ErrorKind::Conflict);
+    assert_eq!(std::fs::read(first).unwrap(), b"first revision");
+    assert_eq!(std::fs::read(link).unwrap(), b"external retarget");
+    assert!(rig.ports.facts.lock().unwrap().is_empty());
+}

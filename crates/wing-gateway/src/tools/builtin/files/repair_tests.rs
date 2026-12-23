@@ -252,3 +252,24 @@ fn staged_symlink_write_cannot_follow_a_new_link_target_on_commit() {
     assert_eq!(fs::read(&old).unwrap(), b"first revision");
     assert_eq!(fs::read(&link).unwrap(), b"new target");
 }
+
+#[test]
+fn abandoned_write_preserves_an_external_file_in_a_staged_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("created");
+    let target = parent.join("child/target");
+    let cancel = CancellationToken::new();
+    let staged = StagedWrite::prepare(&target, &target, None, "uncommitted", &cancel)
+        .ok()
+        .unwrap();
+    fs::write(parent.join("external"), b"external revision").unwrap();
+    cancel.cancel();
+    assert!(matches!(staged.commit(&target, &target, None, &cancel),
+        Err(super::super::Failure::Infrastructure(error)) if error.kind == ErrorKind::Cancelled));
+    assert!(!target.exists());
+    assert!(!parent.join("child").exists());
+    assert_eq!(
+        fs::read(parent.join("external")).unwrap(),
+        b"external revision"
+    );
+}

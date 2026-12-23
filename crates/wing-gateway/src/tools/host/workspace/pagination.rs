@@ -195,3 +195,7 @@ fn disk_page(
         .map_err(error)?;
     Ok((total, rows.collect::<Result<_, _>>().map_err(error)?))
 }
+
+#[cfg(test)]
+#[path = "pagination/tests.rs"]
+mod tests;

@@ -65,3 +65,18 @@ async fn fallback_group_census_and_signals_stay_with_the_original_group() {
     use std::os::unix::process::ExitStatusExt;
     assert_eq!(child.wait().await.unwrap().signal(), Some(libc::SIGTERM));
 }
+
+#[test]
+fn a_missing_process_is_never_signaled_as_a_membership_match() {
+    let missing = i32::MAX;
+    assert_eq!(
+        exited(missing).err().unwrap().raw_os_error(),
+        Some(libc::ECHILD)
+    );
+    assert_eq!(
+        pidfd(missing).unwrap_err().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    assert!(signal_member(missing, Members::Group(missing), 0).is_ok());
+    assert!(signal_group(missing, 0).is_ok());
+}
