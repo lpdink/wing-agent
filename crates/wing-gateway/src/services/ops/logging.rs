@@ -1,4 +1,7 @@
-use std::fmt;
+use std::{
+    fmt,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use tracing::{
     Event, Id, Span, Subscriber,
@@ -24,6 +27,33 @@ macro_rules! ops_log {
     (session_evicted, $session_id:expr, $reason:expr) => {
         ::tracing::info!("Session evicted: {} ({})", $session_id, $reason)
     };
+}
+
+/// Process-wide counts also include log drops before the operational runtime starts.
+#[derive(Clone, Copy)]
+pub enum LogSink {
+    ConfigWarnings,
+    DailyFile,
+}
+
+static CONFIG_LOG_DROPS: AtomicU64 = AtomicU64::new(0);
+static FILE_LOG_DROPS: AtomicU64 = AtomicU64::new(0);
+
+impl LogSink {
+    pub fn record_drop(self) {
+        let counter = match self {
+            Self::ConfigWarnings => &CONFIG_LOG_DROPS,
+            Self::DailyFile => &FILE_LOG_DROPS,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn drops() -> [u64; 2] {
+        [
+            CONFIG_LOG_DROPS.load(Ordering::Relaxed),
+            FILE_LOG_DROPS.load(Ordering::Relaxed),
+        ]
+    }
 }
 
 const CORRELATION: &str = "wing_session";

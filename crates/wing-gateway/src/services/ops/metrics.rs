@@ -11,7 +11,10 @@ use crate::{
     services::{MemoryMetrics, Services},
 };
 
-use super::usage::{model_spec, provider_spec};
+use super::{
+    logging::LogSink,
+    usage::{model_spec, provider_spec},
+};
 
 const SERIES_LIMIT: usize = 512;
 const LABEL_LIMIT: usize = 256;
@@ -65,6 +68,7 @@ use Kind::{Counter, Gauge, Histogram};
 families! {
     SeriesDropped: "wing_metrics_series_dropped_total", "Series dropped because the metric family reached its limit", ["family"], Counter;
     CollectorErrors: "wing_metrics_collector_errors_total", "Errors while collecting metric samples", ["collector"], Counter;
+    LogDrops: "wing_log_dropped_total", "Log records dropped by the output owner", ["sink"], Counter;
     Build: "wing_build_info", "Gateway build information", ["version", "commit"], Gauge;
     Uptime: "wing_gateway_uptime_seconds", "Gateway uptime in seconds", [], Gauge;
     Setup: "wing_gateway_setup_mode", "Whether the gateway is in setup mode", [], Gauge;
@@ -808,6 +812,9 @@ impl Metrics {
             live.remove(&(family as usize));
             self.increment(Family::CollectorErrors, &[SPECS[family as usize].name], 1);
         }
+        let mut log_drops = counter_samples(["config_warnings", "daily_file"], LogSink::drops());
+        log_drops.retain(|_, sample| !matches!(sample, Sample::Integer(0)));
+        live.insert(Family::LogDrops as usize, log_drops);
         if let Some(counts) = now.ws_recycled {
             let labels = ["backlog_exceeded", "write_timeout", "send_failed"];
             live.insert(Family::Recycled as usize, counter_samples(labels, counts));

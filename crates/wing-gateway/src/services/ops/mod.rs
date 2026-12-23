@@ -21,8 +21,8 @@ use crate::boundary::{
 
 pub use crate::ops_log;
 pub use audit::{Audit, AuditFact, AuditReceipt};
-pub use catalog::{Catalog, CatalogEntry};
-pub use logging::{CorrelationFormat, CorrelationLayer, keep_correlation, session_span};
+pub use catalog::{Catalog, CatalogEntry, CatalogSource};
+pub use logging::{CorrelationFormat, CorrelationLayer, LogSink, keep_correlation, session_span};
 pub use maintenance::{Maintenance, TerminalReaper};
 pub use metrics::{
     AsideCounts, CollectorFailure, ErrorSignal, Metrics, MetricsSource, RuntimeMetrics,
