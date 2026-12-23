@@ -18,7 +18,7 @@ use std::{
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, OwnedMutexGuard, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, OwnedMutexGuard, Semaphore, mpsc};
 use tokio_util::task::TaskTracker;
 
 use crate::boundary::{
@@ -163,7 +163,7 @@ fn invalid(detail: impl Into<String>) -> GatewayError {
     error(ErrorKind::InvalidInput, detail)
 }
 fn inactive_feedback() -> GatewayError {
-    let mut err = invalid("feedback_waiter_inactive: no active waiter for this tool call");
+    let mut err = invalid("no active feedback waiter for this tool_call_id");
     err.source = Some(crate::platform::ws::RequestErrorCode("feedback_waiter_inactive").into());
     err
 }
@@ -440,7 +440,6 @@ impl Core {
             bus,
             stop: self.stop.child_token(),
             ready: Notify::new(),
-            settled: watch::channel(0).0,
             worker: Mutex::default(),
             wake_worker: Mutex::default(),
             wake_stop: CancellationToken::new(),
@@ -771,8 +770,7 @@ impl Sessions {
         let id = session_id.to_owned();
         self.admit(cancel, true, move |core, cancel| async move {
             let live = core.require_live(&id, &cancel).await?;
-            let mut settled = live.settled.subscribe();
-            let (idle, controls) = {
+            let (idle, controls, turn) = {
                 let mut state = live.state.lock().unwrap();
                 if state.closing {
                     return Err(error(ErrorKind::Conflict, "session is closing"));
@@ -788,21 +786,21 @@ impl Sessions {
                         operation.finished.clone()
                     })
                     .collect();
-                let idle = if let Some(active) = &mut state.active {
+                if let Some(active) = &mut state.active {
                     active.dropped.extend(dropped);
                     active.interrupted = true;
+                    let finished = active.finished.clone();
                     active.cancel.cancel();
-                    None
+                    (None, controls, Some(finished))
                 } else {
-                    Some(dropped)
-                };
-                (idle, controls)
+                    (Some(dropped), controls, None)
+                }
             };
             let settled = async {
                 futures_util::future::join_all(controls.iter().map(CancellationToken::cancelled))
                     .await;
-                if idle.is_none() {
-                    let _ = settled.changed().await;
+                if let Some(turn) = turn {
+                    turn.cancelled().await;
                 }
             };
             let outcome = match tokio::time::timeout(CONTROL_TIMEOUT, settled).await {
@@ -985,7 +983,11 @@ async fn validate_media(
             }
         }
         if !live.files.media_exists(&media.id, cancel).await? {
-            return Err(invalid("media object not found in this session"));
+            return Err(invalid(format!(
+                "media reference not found in session '{}': id='{}' (upload the media object before referencing it)",
+                live.id(),
+                media.id,
+            )));
         }
     }
     Ok(())
@@ -1002,22 +1004,14 @@ impl Core {
             live
         };
         let tool_call_id = message.tool_call_id.clone().unwrap_or_default();
-        {
-            let state = live.state.lock().unwrap();
-            if !state.asks.contains(&tool_call_id) {
-                return Err(inactive_feedback());
-            }
-            state.require_open()?;
-            state.check_request_id(&message.context.request_id)?;
-        }
         validate_media(&live, &message, cancel).await?;
         let claim = {
             let mut state = live.state.lock().unwrap();
+            state.check_request_id(&message.context.request_id)?;
             if !state.asks.contains(&tool_call_id) {
                 return Err(inactive_feedback());
             }
             state.require_open()?;
-            state.check_request_id(&message.context.request_id)?;
             InputClaim::register(&live.state, &mut state, &message.context.request_id)
         };
         let control = live.control.lock().unwrap().clone();

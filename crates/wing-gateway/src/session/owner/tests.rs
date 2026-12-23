@@ -59,6 +59,7 @@ struct Faults {
     fail_done: AtomicBool,
     unknown_done: AtomicBool,
     commit_then_uncertain: AtomicBool,
+    fail_interrupted: AtomicBool,
     slow_append: Mutex<Option<String>>,
     slow_save: Mutex<Option<String>>,
     entered: Notify,
@@ -157,6 +158,14 @@ impl HistoryLog for DiskLog {
         if slow {
             self.faults.entered.notify_one();
             self.faults.release.notified().await;
+        }
+        if kind == Some("interrupted")
+            && self.faults.fail_interrupted.swap(false, Ordering::Relaxed)
+        {
+            return Err(error(
+                ErrorKind::Unavailable,
+                "injected interruption report failure",
+            ));
         }
         if kind == Some("done") && self.faults.fail_done.swap(false, Ordering::Relaxed) {
             return Err(error(

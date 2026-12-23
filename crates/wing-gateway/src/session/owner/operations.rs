@@ -793,7 +793,6 @@ impl Core {
                 .restore(id, &commit)
                 .await
                 .map_err(|err| archive_move_error(&gate, err))?;
-            self.notify_archive(id);
             let refresh = async {
                 let found = self.resolved_live(id, &commit).await?;
                 let mut meta = found
@@ -806,8 +805,8 @@ impl Core {
             };
             if let Err(err) = refresh.await {
                 tracing::warn!(session_id=id,%err,"restored session activity save failed");
-                return Err(err);
             }
+            self.notify_archive(id);
         }
         outcome(desired, true, if desired { "archived" } else { "restored" })
     }
@@ -1173,6 +1172,7 @@ impl Core {
         let snapshot = live.control.lock().unwrap().request_snapshot()?;
         {
             let mut state = live.state.lock().unwrap();
+            state.require_open()?;
             if state.idle_interrupts != 0 {
                 return Err(error(
                     ErrorKind::Conflict,

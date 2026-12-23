@@ -75,7 +75,11 @@ impl SessionStore for TestStore {
         entry: &StoredSession,
         cancel: &CancellationToken,
     ) -> Result<Arc<dyn HistoryLog>> {
-        self.0.open_log(entry, cancel).await
+        let log = self.0.open_log(entry, cancel).await?;
+        Ok(Arc::new(TestLog {
+            log,
+            fault: self.1.clone(),
+        }))
     }
     async fn files(
         &self,
@@ -111,5 +115,43 @@ impl SessionStore for TestStore {
         cancel: &CancellationToken,
     ) -> Result<usize> {
         self.0.compress_archived(budget, cancel).await
+    }
+}
+
+struct TestLog {
+    log: Arc<dyn HistoryLog>,
+    fault: Arc<std::sync::atomic::AtomicU8>,
+}
+
+#[async_trait]
+impl HistoryLog for TestLog {
+    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+        self.log.records(cancel).await
+    }
+    async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
+        self.log.append(records, cancel).await?;
+        if self
+            .fault
+            .compare_exchange(7, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return Err(error(
+                ErrorKind::WriteUncertain,
+                "history batch acknowledgement lost",
+            ));
+        }
+        Ok(())
+    }
+    async fn read_aux(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Document>> {
+        self.log.read_aux(key, cancel).await
+    }
+    async fn write_aux(&self, key: &str, doc: Document, cancel: &CancellationToken) -> Result<()> {
+        self.log.write_aux(key, doc, cancel).await
+    }
+    async fn delete_aux(&self, key: &str, cancel: &CancellationToken) -> Result<()> {
+        self.log.delete_aux(key, cancel).await
+    }
+    async fn seal(&self) -> Result<()> {
+        self.log.seal().await
     }
 }

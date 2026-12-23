@@ -47,7 +47,12 @@ impl ConfigSnapshot for Config {
         }
         Ok(ModelBinding {
             model_id: Some(id.into()),
-            model_name: format!("model-{id}"),
+            model_name: if id == "one" {
+                str_field(&self.0, "renamed_model")
+                    .map_or_else(|| "model-one".into(), str::to_owned)
+            } else {
+                "model-two".into()
+            },
             provider_name: "probe".into(),
             display_name: Some(format!("Display {id}")),
             vision: true,
@@ -1884,11 +1889,36 @@ async fn compact_report_failure_is_visible_without_claiming_a_durable_event() {
 
 #[tokio::test]
 async fn interrupt_waits_for_two_registered_asides_to_settle() {
+    interrupt_with_pending_asides(false).await;
+    interrupt_with_pending_asides(true).await;
+}
+
+async fn interrupt_with_pending_asides(active_turn: bool) {
     let f = Fixture::open(json!({})).await;
     let (sessions, faults) = controlled(&f);
     f.create(&sessions, "controls", Some("Controls"), None)
         .await;
     let mut watch = f.sub(&sessions, "controls").await;
+    if active_turn {
+        f.provider.1.store(true, Ordering::Release);
+        sessions
+            .post(
+                InboundMessage {
+                    context: context("controls", "active"),
+                    content: "working".into(),
+                    media: Vec::new(),
+                    tool_call_id: None,
+                    origin_session_id: None,
+                    sender: None,
+                },
+                &f.stop,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), f.provider.2.notified())
+            .await
+            .unwrap();
+    }
     faults.hold_aside_settlement.store(true, Ordering::Release);
     let mut pending = Vec::new();
     for id in ["first", "second"] {
@@ -1917,7 +1947,12 @@ async fn interrupt_waits_for_two_registered_asides_to_settle() {
     .unwrap()
     .forget();
     assert!(!interrupt.is_finished());
-    assert!(!f.dir("controls").join("history.jsonl").exists());
+    let before = std::fs::read_to_string(f.dir("controls").join("history.jsonl"));
+    if active_turn {
+        assert!(!before.unwrap().contains("\"type\":\"interrupted\""));
+    } else {
+        assert_eq!(before.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
     assert_eq!(
         sessions
             .release("controls", &f.stop)
@@ -2097,6 +2132,30 @@ async fn cold_writes_keep_the_confirmed_store_boundary_after_acknowledgement_los
             .kind,
         ErrorKind::WriteUncertain
     );
+    let refresh = "restore-activity-ack";
+    f.claim(refresh, json!({"session_name":"Refresh"})).await;
+    sessions.set_archived(refresh, true, &f.stop).await.unwrap();
+    f.archive_fault.store(4, Ordering::Release);
+    assert_eq!(
+        sessions
+            .set_archived(refresh, false, &f.stop)
+            .await
+            .unwrap()["changed"],
+        true
+    );
+    assert!(
+        f.dir(refresh)
+            .join("owner_metadata_uncertain.json")
+            .is_file()
+    );
+    assert_eq!(
+        sessions
+            .tag(refresh, vec!["blocked".into()], vec![], &f.stop)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
     assert_eq!(
         sessions.shutdown().await.unwrap_err().kind,
         ErrorKind::WriteUncertain
@@ -2133,6 +2192,196 @@ async fn cold_resume_aligns_a_reidentified_model_and_keeps_unidentified_records(
                 json!(expected)
             }
         );
+    }
+    f.finish(sessions).await;
+}
+
+#[tokio::test]
+async fn native_fork_and_rewind_do_not_replay_batches_with_lost_acknowledgement() {
+    let f = Fixture::open(json!({})).await;
+    let sessions = f.sessions_with_store(
+        f.agents.clone(),
+        Arc::new(storage_adapter::TestStore(
+            f.storage.file.clone(),
+            f.archive_fault.clone(),
+        )),
+    );
+    let id = "source";
+    f.create(&sessions, id, Some("Source"), None).await;
+    let mut sub = f.sub(&sessions, id).await;
+    turn(&f, &sessions, &mut sub, id, "original").await;
+    drop(sub);
+    let committed = f.records(&*f.storage.file, id).await;
+    let user = committed
+        .iter()
+        .find(|record| record["role"] == "user")
+        .unwrap();
+    let target = user["uuid"].as_str().unwrap();
+
+    f.archive_fault.store(7, Ordering::Release);
+    assert_eq!(
+        sessions
+            .fork(id, "current", &f.stop)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    let child = std::fs::read_dir(f.dir(id).parent().unwrap())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .find(|entry| entry.path().join("owner_history_uncertain.json").is_file())
+        .unwrap();
+    let child_id = child.file_name().into_string().unwrap();
+    assert!(child.path().join("history.jsonl").is_file());
+    assert!(sessions.core.live(&child_id).is_none());
+    sessions.resume(&child_id, None, &f.stop).await.unwrap();
+    assert_eq!(
+        sessions.get(&child_id, &f.stop).await.unwrap()["messages"],
+        json!([])
+    );
+    assert_eq!(
+        sessions
+            .fork(&child_id, "current", &f.stop)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(
+        sessions
+            .tag(&child_id, vec!["blocked".into()], vec![], &f.stop)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+
+    f.archive_fault.store(7, Ordering::Release);
+    let before = sessions.get(id, &f.stop).await.unwrap();
+    assert_eq!(
+        sessions
+            .rewind(context(id, "rewind"), target, &f.stop)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(
+        sessions.get(id, &f.stop).await.unwrap()["messages"],
+        before["messages"]
+    );
+    assert!(sessions.release(id, &f.stop).await.unwrap().0);
+    sessions.resume(id, None, &f.stop).await.unwrap();
+    assert_eq!(
+        sessions.get(id, &f.stop).await.unwrap()["messages"],
+        before["messages"]
+    );
+    assert!(sessions.fork(id, "current", &f.stop).await.is_err());
+    f.finish(sessions).await;
+}
+
+#[tokio::test]
+async fn fork_uses_the_latest_model_binding_without_reconfiguring_the_live_source() {
+    struct ConfigGeneration(Mutex<Arc<Config>>);
+    impl ConfigSource for ConfigGeneration {
+        fn snapshot(&self) -> Result<Arc<dyn ConfigSnapshot>> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+    }
+
+    let f = Fixture::open(json!({})).await;
+    let config = Arc::new(ConfigGeneration(Mutex::new(f.config.clone())));
+    let sessions = crate::session::new(SessionDependencies {
+        file_store: f.storage.file.clone(),
+        memory_store: f.storage.memory.clone(),
+        config: config.clone(),
+        agents: f.agents.clone(),
+        memory: None,
+        cache: provider::cache_ledger(f.storage.db.clone()),
+        wake: f.wake.clone(),
+    })
+    .unwrap();
+    let source = "frozen-source";
+    f.create(&sessions, source, Some("Old live source"), None)
+        .await;
+    let mut sub = f.sub(&sessions, source).await;
+    turn(&f, &sessions, &mut sub, source, "old model").await;
+    *config.0.lock().unwrap() = Arc::new(Config(object(json!({"renamed_model":"renamed-one"}))));
+    let (child, _) = sessions.fork(source, "current", &f.stop).await.unwrap();
+    assert_eq!(
+        sessions.info(source, &f.stop).await.unwrap()["model"],
+        "model-one"
+    );
+    assert_eq!(
+        sessions.info(&child, &f.stop).await.unwrap()["model"],
+        "renamed-one"
+    );
+    let stored = f
+        .storage
+        .file
+        .resolve(&child, &f.stop)
+        .await
+        .unwrap()
+        .unwrap();
+    let meta = f
+        .storage
+        .file
+        .metadata(&stored, &f.stop)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta["model_name"], "renamed-one");
+    assert_eq!(meta["model_id"], "one");
+    let mut child_sub = f.sub(&sessions, &child).await;
+    turn(&f, &sessions, &mut child_sub, &child, "new binding").await;
+    let requests = f.provider.0.lock().unwrap();
+    assert_eq!(requests[0].model.model_name, "model-one");
+    assert_eq!(requests[1].model.model_name, "renamed-one");
+    drop(requests);
+    f.finish(sessions).await;
+}
+
+#[tokio::test]
+async fn restore_notifies_list_with_final_activity_and_keeps_confirmed_move_on_write_failure() {
+    let f = Fixture::open(json!({})).await;
+    let sessions = f.sessions_with_store(
+        f.agents.clone(),
+        Arc::new(storage_adapter::TestStore(
+            f.storage.file.clone(),
+            f.archive_fault.clone(),
+        )),
+    );
+    let mut watch = sessions.watch_list(f.stop.child_token()).await.unwrap();
+    for (id, rejected) in [("restored-time", false), ("restored-failed-write", true)] {
+        let old = "2000-01-01T00:00:00";
+        f.claim(id, json!({"session_name":id,"last_interaction":old}))
+            .await;
+        sessions.set_archived(id, true, &f.stop).await.unwrap();
+        assert!(
+            matches!(watch.changes.next().await.unwrap().unwrap(), SessionListChange::Changed(ref changed) if changed == id)
+        );
+        assert!(matches!(
+            watch.changes.next().await.unwrap().unwrap(),
+            SessionListChange::ArchiveChanged
+        ));
+        if rejected {
+            f.archive_fault.store(5, Ordering::Release);
+        }
+        assert_eq!(
+            sessions.set_archived(id, false, &f.stop).await.unwrap()["changed"],
+            true
+        );
+        assert!(
+            matches!(watch.changes.next().await.unwrap().unwrap(), SessionListChange::Changed(ref changed) if changed == id)
+        );
+        let row = sessions.list_row(id, &f.stop).await.unwrap().unwrap();
+        assert_eq!(row.fields["status"], "inactive");
+        assert_eq!(row.fields["last_interaction"] == old, rejected);
+        assert!(matches!(
+            watch.changes.next().await.unwrap().unwrap(),
+            SessionListChange::ArchiveChanged
+        ));
     }
     f.finish(sessions).await;
 }

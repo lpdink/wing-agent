@@ -9,7 +9,7 @@ use chrono::{Local, Timelike};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Value, json};
 use tokio::{
-    sync::{Notify, OnceCell, mpsc, watch},
+    sync::{Notify, OnceCell, mpsc},
     task::JoinHandle,
 };
 
@@ -104,6 +104,7 @@ impl ControlOperation {
 
 pub(super) struct Active {
     pub(super) cancel: CancellationToken,
+    pub(super) finished: CancellationToken,
     pub(super) started: String,
     pub(super) request: String,
     pub(super) dropped: Vec<String>,
@@ -800,7 +801,6 @@ pub(super) struct Live {
     pub(super) bus: Arc<Bus>,
     pub(super) stop: CancellationToken,
     pub(super) ready: Notify,
-    pub(super) settled: watch::Sender<u64>,
     pub(super) worker: Mutex<Option<JoinHandle<()>>>,
     pub(super) wake_worker: Mutex<Option<JoinHandle<Result<()>>>>,
     pub(super) wake_stop: CancellationToken,
@@ -923,9 +923,11 @@ impl Live {
                     let messages = state.take_batch();
                     let context = messages[0].context.clone();
                     let cancel = self.stop.child_token();
+                    let finished = CancellationToken::new();
                     state.revision = state.revision.wrapping_add(1);
                     state.active = Some(Active {
                         cancel: cancel.clone(),
+                        finished: finished.clone(),
                         started: chrono::Utc::now().to_rfc3339(),
                         request: context.request_id.clone(),
                         dropped: Vec::new(),
@@ -938,10 +940,11 @@ impl Live {
                             inbox: Box::new(Inbox(self.state.clone())),
                         },
                         cancel,
+                        finished,
                     ))
                 }
             };
-            let Some((input, cancel)) = batch else {
+            let Some((input, cancel, finished)) = batch else {
                 drop(agent_guard);
                 tokio::select! {
                     () = self.stop.cancelled() => break,
@@ -983,7 +986,9 @@ impl Live {
                 }
             };
             drop(agent_guard);
-            if let Some(signal) = self.finish_turn(&request_id, outcome).await {
+            let signal = self.finish_turn(&request_id, outcome).await;
+            finished.cancel();
+            if let Some(signal) = signal {
                 // Both the agent guard and the session gate have been released here.
                 if self.bus.wake.send(signal).await.is_err() {
                     self.wake_failure("turn wake handoff closed before admission");
@@ -1062,15 +1067,23 @@ impl Live {
 
     async fn finish_turn(&self, request: &str, outcome: Result<TurnOutcome>) -> Option<WakeSignal> {
         let mut gate = self.gate.serial.lock().await;
-        let asides: Vec<_> = self
-            .state
-            .lock()
-            .unwrap()
-            .asides
-            .values()
-            .filter(|aside| aside.cancel.is_cancelled())
-            .map(|aside| aside.finished.clone())
-            .collect();
+        let asides = {
+            let state = self.state.lock().unwrap();
+            if state
+                .active
+                .as_ref()
+                .is_some_and(|active| active.interrupted)
+            {
+                state
+                    .asides
+                    .values()
+                    .filter(|aside| aside.cancel.is_cancelled())
+                    .map(|aside| aside.finished.clone())
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            }
+        };
         if !asides.is_empty() {
             drop(gate);
             let settled =
@@ -1134,7 +1147,6 @@ impl Live {
             if let Some(ops) = &self.ops {
                 ops.metrics.interrupted();
             }
-            self.signal_settled();
             return None;
         }
         if !dropped.is_empty() {
@@ -1286,7 +1298,6 @@ impl Live {
                 .unwrap_or_default();
             ops.metrics.turn_completed(subtype, elapsed, rounds);
         }
-        self.signal_settled();
         Some(WakeSignal::TurnResult(result))
     }
 
@@ -1359,11 +1370,6 @@ impl Live {
                 ),
             );
         }
-    }
-
-    fn signal_settled(&self) {
-        self.settled
-            .send_modify(|version| *version = version.wrapping_add(1));
     }
 
     pub(super) async fn close(&self, flush_usage: bool) -> Result<()> {

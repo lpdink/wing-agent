@@ -560,6 +560,50 @@ async fn native_ask_replay_and_stale_feedback_use_the_real_registry() {
     assert_eq!(failure["status_code"], 400);
     assert_eq!(failure["error_code"], "feedback_waiter_inactive");
     assert_eq!(failure["request_id"], "late-answer");
+    assert_eq!(
+        failure["message"],
+        "no active feedback waiter for this tool_call_id"
+    );
+    gateway.bind("late", id, false, json!(["delivered"])).await;
+    frame(&mut late, "session_init").await;
+    frame(&mut late, "context_stats").await;
+    let digest = "b".repeat(64);
+    let missing = format!(
+        "media reference not found in session '{id}': id='{digest}' (upload the media object before referencing it)"
+    );
+    for (request_id, media, expected) in [
+        (
+            "expired",
+            json!([]),
+            "no active feedback waiter for this tool_call_id",
+        ),
+        (
+            "absent-media",
+            json!([{"id":digest,"mime":"image/png","bytes":1,"height":1,"width":1}]),
+            missing.as_str(),
+        ),
+    ] {
+        let rejected = json!({"session_id":id,"request_id":request_id,"tool_call_id":"ask-real","content":"again","media":media});
+        let (status, body) = gateway.post("send", rejected.clone(), "early").await;
+        assert_eq!(status.as_u16(), 400);
+        assert_eq!(body["detail"], expected);
+        early
+            .send(Message::Text(rejected.to_string().into()))
+            .await
+            .unwrap();
+        let failure = frame(&mut early, "error").await;
+        assert_eq!(failure["message"], expected);
+        assert_eq!(failure["request_id"], request_id);
+        assert_eq!(
+            failure.get("error_code").and_then(Value::as_str),
+            (request_id == "expired").then_some("feedback_waiter_inactive")
+        );
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), late.next())
+            .await
+            .is_err()
+    );
     gateway.bind("late", id, true, json!([])).await;
     let committed = frame(&mut late, "sync_session").await;
     assert!(committed.get("uncommitted").is_none());
@@ -628,5 +672,53 @@ async fn in_flight_usage_is_flushed_to_native_storage_before_turn_completion() {
     owner.interrupt(id, &f.cancel).await.unwrap();
     take(&mut watch, "interrupted").await;
     owner.shutdown().await.unwrap();
+    f.close().await;
+}
+
+#[tokio::test]
+async fn shutdown_discards_unstarted_native_inputs_and_persists_last_usage() {
+    let f = Real::open().await;
+    let owner = f.owner(f.agents.clone());
+    let id = "shutdown-usage";
+    owner.create(create(id), &f.cancel).await.unwrap();
+    f.provider.0.lock().unwrap().push_back(Script::Hold);
+    let mut watch = f.sub(&owner, id).await;
+    owner
+        .post(input(id, "active", "in flight"), &f.cancel)
+        .await
+        .unwrap();
+    take(&mut watch, "text").await;
+    owner
+        .post(input(id, "queued", "discard"), &f.cancel)
+        .await
+        .unwrap();
+    let live = owner.core.live(id).unwrap();
+    owner.shutdown().await.unwrap();
+    {
+        let state = live.state.lock().unwrap();
+        assert!(state.queue.is_empty() && state.pending.is_empty());
+    }
+    assert!(
+        !f.rows(id)
+            .await
+            .iter()
+            .any(|record| record.get("origin_request_id") == Some(&json!("queued")))
+    );
+    let meta = f
+        .storage
+        .file
+        .metadata(&live.stored.entry, &f.cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta["usage"]["user_messages"], 1);
+    assert!(!meta.contains_key("last_turn_end"));
+    assert!(
+        live.log
+            .write_aux("late-write", Document::new(), &f.cancel)
+            .await
+            .is_err()
+    );
+    assert!(f.provider.0.lock().unwrap().is_empty());
     f.close().await;
 }

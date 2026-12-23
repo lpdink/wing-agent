@@ -883,3 +883,95 @@ async fn refresh_shares_a_complete_cut_with_large_pending_across_old_subscribers
     sessions.interrupt(sid, &f.cancel).await.unwrap();
     sessions.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn interrupt_settles_the_claimed_turn_before_releasing_later_input() {
+    let f = Fixture::new();
+    let sessions = f.sessions();
+    let id = "turn-identity";
+    f.create(&sessions, id).await;
+    let mut watch = f.sub(&sessions, id, false).await;
+    *f.store.faults.slow_append.lock().unwrap() = Some("turn_result".into());
+    f.send(&sessions, id, "first", "before ask").await.unwrap();
+    bounded(f.store.faults.entered.notified()).await;
+    let live = sessions.core.live(id).unwrap();
+    let previous = live
+        .state
+        .lock()
+        .unwrap()
+        .active
+        .as_ref()
+        .unwrap()
+        .finished
+        .clone();
+    f.send(&sessions, id, "second", "ask").await.unwrap();
+    f.store.faults.release.notify_one();
+    assert_eq!(take(&mut watch, "done").await.request_id, "first");
+    assert_eq!(take(&mut watch, "ask").await.request_id, "second");
+    bounded(previous.cancelled()).await;
+    let running = live
+        .state
+        .lock()
+        .unwrap()
+        .active
+        .as_ref()
+        .unwrap()
+        .finished
+        .clone();
+    *f.store.faults.slow_append.lock().unwrap() = Some("ask_settled".into());
+    let interrupt = tokio::spawn({
+        let sessions = sessions.clone();
+        let cancel = f.cancel.child_token();
+        async move { sessions.interrupt(id, &cancel).await }
+    });
+    bounded(f.store.faults.entered.notified()).await;
+    assert!(!running.is_cancelled());
+    assert!(!interrupt.is_finished());
+    f.send(&sessions, id, "after", "new input after interrupt")
+        .await
+        .unwrap();
+    f.store.faults.release.notify_one();
+    assert_eq!(take(&mut watch, "ask_settled").await.request_id, "second");
+    let interrupted = take(&mut watch, "interrupted").await;
+    assert_eq!(interrupted.request_id, "second");
+    assert_eq!(interrupted.fields["dropped_request_ids"], json!([]));
+    bounded(interrupt).await.unwrap().unwrap();
+    assert!(running.is_cancelled());
+    assert_eq!(take(&mut watch, "done").await.request_id, "after");
+    sessions.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn definite_interruption_report_failure_is_visible_and_leaves_writes_available() {
+    let f = Fixture::new();
+    let sessions = f.sessions();
+    let id = "interrupt-report";
+    f.create(&sessions, id).await;
+    let mut watch = f.sub(&sessions, id, false).await;
+    f.send(&sessions, id, "first", "successful").await.unwrap();
+    take(&mut watch, "done").await;
+    let old = sessions.status(id, &f.cancel).await.unwrap().last_turn_end;
+    f.send(&sessions, id, "interrupted", "ask").await.unwrap();
+    take(&mut watch, "ask").await;
+    f.store
+        .faults
+        .fail_interrupted
+        .store(true, Ordering::Relaxed);
+    sessions.interrupt(id, &f.cancel).await.unwrap();
+    let diagnostic = take(&mut watch, "error").await;
+    assert!(
+        diagnostic.fields["message"]
+            .as_str()
+            .unwrap()
+            .contains("could not commit interruption")
+    );
+    let interrupted = take(&mut watch, "interrupted").await;
+    assert!(interrupted.uuid.is_none());
+    assert_eq!(
+        sessions.status(id, &f.cancel).await.unwrap().last_turn_end,
+        old
+    );
+    f.send(&sessions, id, "next", "continues").await.unwrap();
+    assert_eq!(take(&mut watch, "done").await.request_id, "next");
+    sessions.shutdown().await.unwrap();
+}
