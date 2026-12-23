@@ -1,11 +1,11 @@
 use std::{
     fs::{self, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use flate2::{Compression, write::GzEncoder};
+use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use rusqlite::{
     Connection,
     hooks::{AuthAction, AuthContext, Authorization},
@@ -1670,5 +1670,183 @@ async fn verified_pending_reader_reopen_distinguishes_replacement_removal_and_s2
         stop.cancel();
         task.await.unwrap().unwrap();
         fixture.stop().await;
+    }
+}
+
+fn oversized_after_prefix() -> Vec<u8> {
+    let mut history = Vec::new();
+    GzDecoder::new(&include_bytes!("fixtures/oversized-after-prefix.jsonl.gz")[..])
+        .read_to_end(&mut history)
+        .unwrap();
+    history
+}
+
+#[tokio::test]
+async fn four_partially_saved_oversized_sources_release_readers_and_revalidate_on_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::open(dir.path(), true).await;
+    let history = oversized_after_prefix();
+    let sources = ["s6-one", "s6-two", "s6-three", "s6-four"];
+    for id in sources {
+        fixture.write(id, StorageArea::Live, &history);
+    }
+    let index = fixture.index().await;
+    let mut state = State::default();
+    rounds(&index, &mut state, 14).await;
+    assert_eq!(index.metrics().oversized_sources, 4);
+    assert_eq!(index.worker.plain.available_permits(), SLOTS);
+    assert!(state.active.is_empty());
+    let page = fixture.search("kassiterite").await;
+    let mut ids = items(&page)
+        .iter()
+        .map(|item| item["id"].as_i64().unwrap())
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    assert_eq!(ids.len(), 4);
+    assert!(warning(&page, "有 4 个来源的单条记录或工具组超出读取容量"));
+    assert!(!warning(&page, LAGGING));
+    let cursor = index
+        .worker
+        .store
+        .load(Arc::from(sources[0]), &fixture.token)
+        .await
+        .unwrap();
+    assert_eq!(
+        cursor.point.offset,
+        (history.iter().position(|&byte| byte == b'\n').unwrap() + 1) as u64
+    );
+    assert_eq!(cursor.pending.offset, history.len() as u64);
+    assert!(cursor.pending.prefix.is_some() && !cursor.settled);
+    assert_eq!(cursor.counts.workspace_total, 1);
+    assert_eq!(index.metrics().workspace_total, 4);
+
+    fixture.write(
+        "s6-unrelated",
+        StorageArea::Live,
+        &wire((0..80).map(|i| user(&format!("row-{i}"), "later aquamarine"))),
+    );
+    rounds(&index, &mut state, 6).await;
+    assert_eq!(items(&fixture.search("aquamarine").await).len(), 80);
+    assert_eq!(index.metrics().workspace_total, 84);
+    state.drain(&index.worker).await.unwrap();
+    drop(state);
+    fixture.stop().await;
+
+    let fixture = Fixture::open(dir.path(), true).await;
+    let index = fixture.index().await;
+    let mut state = State::default();
+    rounds(&index, &mut state, 14).await;
+    assert_eq!(index.metrics().oversized_sources, 4);
+    assert_eq!(index.metrics().workspace_total, 84);
+    assert_eq!(index.worker.plain.available_permits(), SLOTS);
+    let mut reopened = items(&fixture.search("kassiterite").await)
+        .iter()
+        .map(|item| item["id"].as_i64().unwrap())
+        .collect::<Vec<_>>();
+    reopened.sort_unstable();
+    assert_eq!(reopened, ids);
+    assert_eq!(
+        index
+            .worker
+            .store
+            .load(Arc::from(sources[0]), &fixture.token)
+            .await
+            .unwrap(),
+        cursor
+    );
+
+    let source = sources[0];
+    let path = fixture.history(source, StorageArea::Live);
+    let replacement = path.with_extension("replacement");
+    let mut changed = history.clone();
+    let position = changed
+        .windows(b"stannite".len())
+        .position(|part| part == b"stannite")
+        .unwrap();
+    changed[position..position + b"stannite".len()].copy_from_slice(b"galenite");
+    fs::write(&replacement, changed).unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    rounds(&index, &mut state, 8).await;
+    let paused = index
+        .worker
+        .store
+        .load(Arc::from(source), &fixture.token)
+        .await
+        .unwrap();
+    assert!(paused.paused);
+    assert_eq!(paused.pending, cursor.pending);
+    assert_eq!(paused.point, cursor.point);
+    assert_eq!(paused.counts, cursor.counts);
+    assert_eq!(items(&fixture.search("kassiterite").await).len(), 3);
+    assert_eq!(index.metrics().oversized_sources, 3);
+    assert!(items(&fixture.search("galenite").await).is_empty());
+
+    fs::write(&replacement, &history).unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    rounds(&index, &mut state, 14).await;
+    let reader = fixture
+        .storage
+        .history
+        .open_reader(source, &fixture.token)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state.issues.get(source),
+        Some(&Issue::Oversized(reader.version().key.clone()))
+    );
+    assert_eq!(index.metrics().oversized_sources, 4);
+    assert_eq!(index.metrics().workspace_total, 84);
+    assert_eq!(index.worker.plain.available_permits(), SLOTS);
+    state.drain(&index.worker).await.unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn draining_a_confirmed_prefix_can_stop_at_a_permanent_capacity_limit() {
+    let evidence = std::env::var_os("TRACE_S6_ROUNDTRIP_DIR").map(PathBuf::from);
+    let dir = match &evidence {
+        Some(output) => tempfile::tempdir_in(output).unwrap(),
+        None => tempfile::tempdir().unwrap(),
+    };
+    let fixture = Fixture::open(dir.path(), true).await;
+    let history = oversized_after_prefix();
+    let id: Arc<str> = "s6-drain".into();
+    fixture.write(&id, StorageArea::Live, &history);
+    let index = fixture.index().await;
+    let mut state = State::default();
+    let mut cursor = Cursor::default();
+    for _ in 0..14 {
+        round(&index, &mut state).await;
+        cursor = index
+            .worker
+            .store
+            .load(id.clone(), &fixture.token)
+            .await
+            .unwrap();
+        if cursor.pending.offset > 0 {
+            break;
+        }
+    }
+    assert_eq!(cursor.pending.offset, history.len() as u64);
+    assert!(state.active.get(&id).is_some_and(worker::Work::accepted));
+    let before = fixture.search("kassiterite").await;
+    assert_eq!(items(&before).len(), 1);
+    state.drain(&index.worker).await.unwrap();
+    state.publish(&index.worker.store.memory.trace_status);
+    let after = fixture.search("kassiterite").await;
+    assert_eq!(items(&after), items(&before));
+    assert!(warning(&after, "超出读取容量"));
+    assert_eq!(index.worker.plain.available_permits(), SLOTS);
+    assert_eq!(
+        index.worker.store.load(id, &fixture.token).await.unwrap(),
+        cursor
+    );
+    let db_path = fixture.db_path();
+    fixture.stop().await;
+    if let Some(output) = evidence {
+        let sessions = dir.keep().join("sessions");
+        fs::copy(db_path, output.join("memory.db")).unwrap();
+        fs::write(output.join("root.txt"), sessions.display().to_string()).unwrap();
     }
 }

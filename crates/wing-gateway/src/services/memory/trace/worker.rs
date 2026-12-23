@@ -61,6 +61,10 @@ impl Work {
             .as_ref()
             .is_some_and(|batch| batch.started || batch.uncertain)
     }
+
+    fn uncertain(&self) -> bool {
+        self.batch.as_ref().is_some_and(|batch| batch.uncertain)
+    }
 }
 
 struct Attempt {
@@ -147,9 +151,11 @@ impl Worker {
                         }
                     }
                 }
-                ErrorKind::HistoryTooLarge if !rejected.is_empty() => {
+                ErrorKind::HistoryTooLarge
+                    if !rejected.is_empty() && !work.as_ref().is_some_and(Work::uncertain) =>
+                {
+                    // A confirmed partial batch is protected by its on-disk pending prefix.
                     outcome.issue = Some(Issue::Oversized(rejected));
-                    retain_accepted(&mut work, &mut outcome);
                 }
                 _ => {
                     retry(&mut outcome, error);
@@ -352,8 +358,13 @@ impl Worker {
         };
         let cancel = CancellationToken::new();
         while work.accepted() {
-            self.save(&id, &mut work, &mut outcome, None, &cancel)
-                .await?;
+            if let Err(error) = self.save(&id, &mut work, &mut outcome, None, &cancel).await {
+                if error.kind != ErrorKind::HistoryTooLarge || work.uncertain() {
+                    return Err(error);
+                }
+                outcome.issue = Some(Issue::Oversized(work.reader.version().key.clone()));
+                break;
+            }
         }
         Ok(outcome)
     }
