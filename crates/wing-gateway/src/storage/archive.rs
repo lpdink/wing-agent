@@ -56,9 +56,10 @@ pub(super) fn unpack(
         return Ok(());
     };
     if file.metadata().map_err(disk::io)?.len() == 0 {
-        return Err(disk::io(io::Error::other(
-            "archived history is an empty gzip file",
-        )));
+        return Err(unreadable_gzip(
+            &zipped,
+            io::Error::new(io::ErrorKind::InvalidData, "empty gzip file"),
+        ));
     }
     let mut temp = tempfile::Builder::new()
         .prefix("history.jsonl.tmp.")
@@ -70,7 +71,9 @@ pub(super) fn unpack(
         if stop.is_cancelled() || cancel.is_cancelled() {
             return Err(cancelled());
         }
-        let count = decoder.read(&mut buffer).map_err(disk::io)?;
+        let count = decoder
+            .read(&mut buffer)
+            .map_err(|error| unreadable_gzip(&zipped, error))?;
         if count == 0 {
             break;
         }
@@ -82,6 +85,16 @@ pub(super) fn unpack(
     sync_dir(directory)?;
     remove(&zipped)?;
     sync_dir(directory)
+}
+
+fn unreadable_gzip(path: &Path, error: io::Error) -> crate::boundary::GatewayError {
+    let mut failure = disk::io(error);
+    failure.detail = format!(
+        "archived history at {} is unreadable: {} — the session was left untouched in the archive; repair or remove the damaged .gz there to restore it",
+        path.display(),
+        failure.detail
+    );
+    failure
 }
 
 struct Candidate {
