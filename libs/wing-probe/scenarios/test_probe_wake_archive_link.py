@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _log_helpers import wait_for_log
 
 from wing_probe import Probe, Turn
 
@@ -104,23 +105,6 @@ async def _wait_archived(probe: Probe, session_id: str) -> None:
     raise AssertionError(
         f"session {session_id} was never archived by the sweep"
         f"（archived={sorted(await _archived_ids(probe))}）"
-    )
-
-
-async def _wait_log_line(probe: Probe, needle: str, *, within: float = 20.0) -> str:
-    """等到后端日志里出现 ``needle``（日志按行缓冲，投递与写入之间没有顺序保证）。"""
-    deadline = time.monotonic() + within
-    text = ""
-    while time.monotonic() < deadline:
-        logs = sorted((probe.env.wing_home / "core" / "logs").glob("wing_*.log"))
-        text = "\n".join(
-            path.read_text(encoding="utf-8", errors="replace") for path in logs
-        )
-        if needle in text:
-            return text
-        await asyncio.sleep(POLL_INTERVAL)
-    raise AssertionError(
-        f"{needle!r} never appeared in the gateway log:\n{text[-2000:]}"
     )
 
 
@@ -244,4 +228,4 @@ async def test_auto_sweep_isolates_a_broken_candidate(probe: Probe) -> None:
     assert (archived_copy / "metadata.json").exists(), "坏候选的归档副本被动了"
 
     # 后端如实留一行"跳过"（不是静默）
-    await _wait_log_line(probe, "Archive sweep: skipping")
+    await wait_for_log(probe, "Archive sweep: skipping", within=20)

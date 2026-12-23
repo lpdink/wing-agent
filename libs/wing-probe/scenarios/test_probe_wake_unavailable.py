@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import pytest
+from _log_helpers import wait_for_log
 
 from wing_probe import Probe, Turn
 from wing_probe.driver import DriverHttpError
@@ -66,10 +67,5 @@ async def test_wake_endpoints_are_503_without_a_usable_db(probe: Probe) -> None:
     session.watch.assert_never("error")
 
     # 启动期如实留痕：唤醒整体不武装
-    logs = sorted((probe.env.wing_home / "core" / "logs").glob("wing_*.log"))
-    assert logs, "后端日志文件缺失"
-    text = "\n".join(
-        path.read_text(encoding="utf-8", errors="replace") for path in logs
-    )
-    assert "wake disabled" in text
+    await wait_for_log(probe, "wake disabled")
     assert db_path.is_dir(), "库位置被改写成文件了"

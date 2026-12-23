@@ -38,6 +38,7 @@ import json
 from typing import Any
 
 import pytest
+from _log_helpers import wait_for_log
 
 from wing_probe import (
     DriverHttp,
@@ -256,7 +257,9 @@ async def test_tool_runtime_role_is_scoped_to_tool_registration(probe: Probe) ->
 
         # ⑤ 网关日志记下"attach 但不收事件"（见文件头"断言强度"：这是本机制在
         #    当前代码库里唯一可观测的表征）。
-        log_text = probe.env.log_path.read_text(encoding="utf-8", errors="replace")
+        log_text = await wait_for_log(
+            probe, f"attached tool host '{TOOL_HOST_ID}'", console=True
+        )
         attach_lines = [
             line for line in log_text.splitlines() if "attached tool host" in line
         ]

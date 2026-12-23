@@ -23,6 +23,8 @@ _KINDS = {
     ),
     "db": frozenset(
         {
+            "audit_dropped",
+            "audit_unavailable",
             "degraded",
             "busy",
             "write_failed",

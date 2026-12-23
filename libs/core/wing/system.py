@@ -6,8 +6,7 @@ commands → provider → skills & rules → log level，逐项独立 try/except
 （后续项不再尝试），其余项失败继续——**步骤顺序与逐项 detail 是对外契约**
 （probe ``test_system_reload`` 抓名字序与逐项 ok）。config 项内部还包含一步
 ``sm.reload_templates()``（模板管理器跟随新 config 重建，见 ``SessionManager.reload_templates``）。
-``log level`` 是**末项**（其余五项的名字与顺序不许动）：``setup_logger`` 幂等重挂
-handler，把声明的 ``log.level: hot`` 兑现到运行期。
+``log level`` 是**末项**（其余五项的名字与顺序不许动）：``setup_logger`` 原地更新控制台级别，把声明的 ``log.level: hot`` 兑现到运行期。
 
 ``ReloadResult`` / ``ReloadResultItem`` 与流程体住这里，``WingRuntime.reload_system()``
 只保留一行委托。函数体内的 import 保持在函数体内（懒加载）——``wing.config.load_config``
@@ -149,14 +148,10 @@ async def reload_system(
     record_step(items, "skills & rules", _reload_skills)
 
     # log level：追加在**末尾**（既有五项的名字与顺序是对外契约，probe 钉住）。
-    # setup_logger 幂等（handlers.clear() 后重挂），所以「保存即生效」——
-    # 这是声明层把 log.level 标成 hot 的运行期依据。
     def _reload_log_level() -> None:
         from wing.common.logger import setup_logger
         from wing.request_context import get_request_context
 
-        # context= 必须重传：日志的 session / request 关联段由 provider 逐条现取，
-        # 而 setup_logger 会 handlers.clear() 后重挂——不传就等于热重载把关联段抹掉。
         setup_logger(level=config.log.level, context=get_request_context)
 
     record_step(items, "log level", _reload_log_level)

@@ -27,14 +27,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import queue
 import re
 import sys
+import threading
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
+from logging.handlers import QueueHandler, QueueListener
 from pathlib import Path
 from typing import IO, Any, Protocol
 
 _LOGGER_NAME = "wing"
+_LOG_CAPACITY = 4096
+_WARNING_RESERVE = 64
 RETENTION_DAYS = 7
 
 #: 每日日志文件名（本地日期）。除它之外没有别的日志命名。
@@ -55,8 +60,7 @@ class LogContext(Protocol):
     实现方是 ``wing.request_context.RequestContext``——logger 住 L0、request
     上下文住 L2，分层规则不允许反向 import（`test_layering.py`），因此这里只声明
     **结构化契约**，接线由组合根完成：``gateway/cli.py`` 把 ``get_request_context``
-    交给 :func:`setup_logger`，formatter 在**每条
-    记录格式化时**（= 调用方协程上下文里）读取，无需把 id 传过来传过去。
+    交给 :func:`setup_logger`，日志入队前在调用方协程里读取。
     """
 
     session_id: str | None
@@ -117,6 +121,25 @@ def source_path(pathname: str, *, root: Path = SOURCE_ROOT) -> str:
         return str(abs_path)
 
 
+def _correlation(provider: LogContextProvider | None, record: logging.LogRecord) -> str:
+    """当前协程关联上下文的渲染段（无值 / 被显式抑制 = 空串，省略整段）。"""
+    if provider is None or getattr(record, NO_CORRELATION, False):
+        return ""
+    try:
+        ctx = provider()
+        ids = [
+            value
+            for value in (
+                getattr(ctx, "session_id", None),
+                getattr(ctx, "request_id", None),
+            )
+            if value
+        ]
+    except Exception:  # noqa: BLE001 - 日志格式化不得外溢（含坏 provider 的属性访问）
+        return ""
+    return f"[{' '.join(ids)}] - " if ids else ""
+
+
 class _PathFormatter(logging.Formatter):
     """行格式：``时间 - 级别 - [关联] - 路径:行号 - 消息``。
 
@@ -154,28 +177,12 @@ class _PathFormatter(logging.Formatter):
         self._rel_paths[pathname] = rel
         return rel
 
-    def _correlation(self, record: logging.LogRecord) -> str:
-        """当前协程关联上下文的渲染段（无值 / 被显式抑制 = 空串，省略整段）。"""
-        provider = self._context
-        if provider is None or getattr(record, NO_CORRELATION, False):
-            return ""
-        try:
-            ctx = provider()
-            ids = [
-                value
-                for value in (
-                    getattr(ctx, "session_id", None),
-                    getattr(ctx, "request_id", None),
-                )
-                if value
-            ]
-        except Exception:  # noqa: BLE001 - 日志格式化不得外溢（含坏 provider 的属性访问）
-            return ""
-        return f"[{' '.join(ids)}] - " if ids else ""
-
     def format(self, record: logging.LogRecord) -> str:
         record.relpath = f"{self._rel_path(record.pathname)}:{record.lineno}"
-        record.correlation = self._correlation(record)
+        if not hasattr(record, "wing_correlation"):
+            record.correlation = _correlation(self._context, record)
+        else:
+            record.correlation = record.wing_correlation
 
         msg = utf8_safe(super().format(record))
         if self._use_color and record.levelname in _COLORS:
@@ -238,14 +245,14 @@ class _DailyFileHandler(logging.Handler):
         self, log_dir: Path, now: Callable[[], datetime] = datetime.now
     ) -> None:
         super().__init__()
-        self._log_dir = log_dir
+        self.directory = log_dir
         self._now = now
         self._day: date | None = None
         self._stream: IO[str] | None = None
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            day = self._now().date()
+            day = getattr(record, "wing_day", None) or self._now().date()
             if day != self._day:
                 self._rotate(day)
             stream = self._stream
@@ -262,12 +269,12 @@ class _DailyFileHandler(logging.Handler):
             except OSError:
                 pass
             self._stream = None
-        self._log_dir.mkdir(parents=True, exist_ok=True)
-        target = _daily_file(self._log_dir, day)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        target = _daily_file(self.directory, day)
         self._stream = target.open("a", encoding="utf-8")
         self._day = day
-        _update_new_symlink(self._log_dir, target)
-        _prune_old_logs(self._log_dir, day)
+        _update_new_symlink(self.directory, target)
+        _prune_old_logs(self.directory, day)
 
     def close(self) -> None:
         if self._stream is not None:
@@ -342,6 +349,113 @@ def install_loop_exception_logger() -> None:
     loop.set_exception_handler(_LoopExceptionLogger(previous))
 
 
+class _LogListener(QueueListener):
+    """Report losses on the consumer after the backlog subsides."""
+
+    def __init__(
+        self, records: queue.Queue[logging.LogRecord], *outputs: logging.Handler
+    ) -> None:
+        super().__init__(records, *outputs, respect_handler_level=True)
+        self._records = records
+        self._lock = threading.Lock()
+        self._dropped = 0
+
+    def offer(self, record: logging.LogRecord) -> None:
+        if (
+            record.levelno >= logging.WARNING
+            or self._records.qsize() < _LOG_CAPACITY - _WARNING_RESERVE
+        ):
+            try:
+                self._records.put_nowait(record)
+                return
+            except queue.Full:
+                pass
+        with self._lock:
+            self._dropped += 1
+
+    def handle(self, record: logging.LogRecord) -> None:
+        super().handle(record)
+        if self._records.qsize() <= _LOG_CAPACITY // 2:
+            with self._lock:
+                dropped, self._dropped = self._dropped, 0
+            if dropped:
+                super().handle(
+                    logging.LogRecord(
+                        _LOGGER_NAME,
+                        logging.WARNING,
+                        __file__,
+                        0,
+                        "log queue overloaded, dropped %d records",
+                        (dropped,),
+                        None,
+                    )
+                )
+
+
+class _LogQueue(QueueHandler):
+    """Capture coroutine-local fields before handing both outputs to one listener."""
+
+    def __init__(
+        self,
+        context: LogContextProvider | None,
+        now: Callable[[], datetime],
+        console: logging.StreamHandler,
+        daily: _DailyFileHandler,
+    ) -> None:
+        self._records: queue.Queue[logging.LogRecord] = queue.Queue(_LOG_CAPACITY)
+        super().__init__(self._records)
+        self._context = context
+        self._now = now
+        self.console = console
+        self.daily = daily
+        self.listener = _LogListener(self._records, console, daily)
+        self.listener.start()
+
+    def reload(
+        self,
+        directory: Path,
+        level: int,
+        context: LogContextProvider | None,
+        now: Callable[[], datetime],
+    ) -> bool:
+        if (
+            self.listener is None
+            or self.daily.directory != directory
+            or self._now != now
+        ):
+            return False
+        self._context = context
+        self.console.setLevel(level)
+        return True
+
+    def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
+        prepared = super().prepare(record)
+        prepared.wing_correlation = _correlation(self._context, record)
+        prepared.wing_day = self._now().date()
+        return prepared
+
+    def enqueue(self, record: logging.LogRecord) -> None:
+        if isinstance(self.listener, _LogListener):
+            self.listener.offer(record)
+
+    def flush(self) -> None:
+        self._records.join()
+
+    def close(self) -> None:
+        # logging.shutdown 逆序关闭 handler，先排空队列，再关两路输出。热重载也走这里。
+        self.acquire()
+        try:
+            listener, self.listener = self.listener, None
+        finally:
+            self.release()
+        if listener is not None:
+            self.flush()  # 停止接收后排空，确保 QueueListener 的停止标记有空位。
+            listener.stop()
+            for output in listener.handlers:
+                output.close()
+        super().close()
+
+
 def setup_logger(
     level: str = "WARNING",
     log_dir: str | Path | None = None,
@@ -362,8 +476,22 @@ def setup_logger(
             缺省 None = 行内不产生关联段（测试 / 嵌入式使用零依赖）。
         now: Clock override for tests.
     """
+    if log_dir is None:
+        from wing.config import get_wing_home
+
+        log_dir = get_wing_home() / "logs"
+    log_dir = Path(log_dir).expanduser()
     logger = logging.getLogger(_LOGGER_NAME)
-    logger.handlers.clear()
+    console_level = getattr(logging, level.upper(), logging.INFO)
+    for handler in logger.handlers:
+        if isinstance(handler, _LogQueue) and handler.reload(
+            log_dir, console_level, context, now
+        ):
+            return logger
+    for handler in logger.handlers[:]:
+        logger.removeHandler(handler)
+        if isinstance(handler, _LogQueue):
+            handler.close()
     logger.setLevel(logging.DEBUG)  # Logger captures all, handlers filter
     logger.propagate = False
 
@@ -375,32 +503,24 @@ def setup_logger(
     # 色码只会污染按行检索。sys.stdout 可能为 None（pythonw / 嵌入式宿主）——`StreamHandler(None)` 本就回落
     # stderr，这里不能把"无 stdout"变成启动崩溃路径。
     console = logging.StreamHandler(sys.stdout)
-    console.setLevel(getattr(logging, level.upper(), logging.INFO))
+    console.setLevel(console_level)
     console.setFormatter(
         _PathFormatter(
             root,
             use_color=sys.stdout is not None and sys.stdout.isatty(),
-            context=context,
         )
     )
-    logger.addHandler(console)
 
     # File handler - always DEBUG level, one file per local day
-    if log_dir is None:
-        from wing.config import get_wing_home
-
-        log_dir = get_wing_home() / "logs"
-    log_dir = Path(log_dir).expanduser()
-
     file_handler = _DailyFileHandler(log_dir, now=now)
     file_handler.setLevel(logging.DEBUG)
-    file_handler.setFormatter(_PathFormatter(root, context=context))
-    logger.addHandler(file_handler)
+    file_handler.setFormatter(_PathFormatter(root))
 
     # Prune stale files at startup, even before the first record.
     log_dir.mkdir(parents=True, exist_ok=True)
     _prune_old_logs(log_dir, now().date())
 
+    logger.addHandler(_LogQueue(context, now, console, file_handler))
     return logger
 
 

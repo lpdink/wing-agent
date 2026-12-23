@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import TYPE_CHECKING
@@ -18,6 +19,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import JSONResponse
 
+from wing.audit import audit_recorder
 from wing.common.logger import install_loop_exception_logger
 from wing.gateway import metrics as gateway_metrics
 from wing.gateway.auth import AuthMiddleware, LOOPBACK_HOSTS
@@ -108,6 +110,7 @@ def create_app(server: GatewayServer, terminals: TerminalService) -> FastAPI:
         """
         install_loop_exception_logger()
         try:
+            audit_recorder.start()
             server.start_background()
             loop_lag_sampler.start()
             await watchdog.start()
@@ -121,6 +124,7 @@ def create_app(server: GatewayServer, terminals: TerminalService) -> FastAPI:
             async with AsyncExitStack() as cleanup:
                 # 逆序收尾。后台任务停稳后再关闭其依赖的存储。
                 cleanup.callback(close_database)
+                cleanup.push_async_callback(asyncio.to_thread, audit_recorder.stop)
                 cleanup.push_async_callback(close_providers)
                 if runtime is not None:
                     cleanup.push_async_callback(runtime.close_memory)

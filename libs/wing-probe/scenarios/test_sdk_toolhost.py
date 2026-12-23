@@ -28,6 +28,7 @@ import typing
 from typing import TYPE_CHECKING
 
 import pytest
+from _log_helpers import wait_for_log
 import websockets
 from wing_sdk import ToolHost
 from wing_sdk.host import ConnectionClosed
@@ -523,22 +524,18 @@ async def test_gateway_death_ends_the_host_loop_and_forces_reregistration(
     await probe.restart_gateway()
     assert await remote_refs(probe, "sdkrestart") == []
     # 截断点之前的 attach 行属于被杀的旧进程——它不能充当"重启后仍挂着"的证据。
-    assert (
-        "attached tool host 'sdkrestart'"
-        not in probe.env.log_path.read_text(encoding="utf-8", errors="replace")[
-            log_offset:
-        ]
-    )
+    with probe.env.log_path.open("rb") as stream:
+        stream.seek(log_offset)
+        assert b"attached tool host 'sdkrestart'" not in stream.read()
 
     # 重新注册必须用**同一个 client_id**：会话绑定的是 `sdkrestart.Echo` 这个引用，
     # 换一个命名空间注册的宿主服务不了它。
     reborn = make("sdkrestart")
     async with host_running(reborn):
         assert await remote_refs(probe, "sdkrestart") == ["sdkrestart.Echo"]
-        new_log = probe.env.log_path.read_text(encoding="utf-8", errors="replace")[
-            log_offset:
-        ]
-        assert "attached tool host 'sdkrestart'" in new_log, new_log[-2000:]
+        await wait_for_log(
+            probe, "attached tool host 'sdkrestart'", console=True, offset=log_offset
+        )
 
         resumed = await probe.resume(session.session_id)
         await resumed.chat("after the restart", within=TURN_WITHIN)

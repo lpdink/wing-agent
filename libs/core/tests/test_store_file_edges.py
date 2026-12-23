@@ -124,7 +124,9 @@ class TestFirstUserMessage:
 
         assert store._first_user_message("sess-1") == IMAGE_ONLY_TITLE
 
-    def test_unreadable_log_returns_none(self, store: FileSessionStore, monkeypatch):
+    def test_list_propagates_history_io_failure(
+        self, store: FileSessionStore, monkeypatch
+    ):
         _write_history(store, "sess-1", '{"role": "user", "content": "ask"}\n')
         log = store.open_log("sess-1")
 
@@ -134,7 +136,8 @@ class TestFirstUserMessage:
         monkeypatch.setattr(log, "iter_all", _boom)
         monkeypatch.setattr(store, "open_log", lambda session_id: log)
 
-        assert store._first_user_message("sess-1") is None
+        with pytest.raises(OSError, match="io error"):
+            store.read_summary("sess-1")
 
 
 class TestAuxEdges:

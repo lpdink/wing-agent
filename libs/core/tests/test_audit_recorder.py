@@ -14,6 +14,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from wing.audit import install
 from wing.audit.recorder import AuditRecorder
 from wing.db import get_database
@@ -311,3 +313,169 @@ class TestEventBusIntegration:
         assert [
             row["tool_name"] for row in db.query("SELECT * FROM audit_tool_call")
         ] == ["Read"]
+
+
+def test_batches_on_writer_thread_and_drains_fifo(tmp_path, monkeypatch):
+    import threading
+    from wing.audit import writer
+
+    recorder, db = _recorder(tmp_path)
+    monkeypatch.setattr(writer, "_BATCH_SECONDS", 60)
+    statements = []
+    assert db._conn is not None
+    db._conn.set_trace_callback(
+        lambda sql: statements.append((threading.get_ident(), sql))
+    )
+    recorder.start()
+    try:
+        for i in range(5):
+            recorder.on_event(_llm_event(prompt_tokens=i))
+        recorder.on_event(_tool_event())
+        recorder.on_event(_user_message_event())
+        recorder.on_event(
+            CompactDoneEvent(session_id="s1", original_tokens=3, compressed_tokens=2)
+        )
+        recorder.flush()
+        assert [sql for _, sql in statements if sql == "COMMIT"] == ["COMMIT"]
+        assert all(tid != threading.get_ident() for tid, _ in statements)
+        recorder.on_event(_llm_event(prompt_tokens=5))
+    finally:
+        recorder.stop()
+    assert [
+        row[0]
+        for row in db.query("SELECT prompt_tokens FROM audit_llm_call ORDER BY id")
+    ] == list(range(6))
+    assert all(db.query(f"SELECT 1 FROM {table}") for table in _TABLES)
+    assert db.query("SELECT SUM(llm_calls) FROM usage_rollup")[0][0] == 6
+    db.close()
+
+
+def test_writer_limits_in_flight_rows_and_recovers(tmp_path, monkeypatch):
+    import threading
+    from unittest.mock import Mock
+    from wing.audit import writer
+
+    recorder, db = _recorder(tmp_path)
+    errors = Mock()
+    warning = Mock()
+    monkeypatch.setattr(writer.log, "warning", warning)
+    monkeypatch.setattr(writer, "record_error", errors)
+    monkeypatch.setattr(writer, "_CAPACITY", 4)
+    monkeypatch.setattr(writer, "_BATCH_SIZE", 1)
+    second, resume = threading.Event(), threading.Event()
+    started = threading.Event()
+    release = threading.Event()
+    write = writer.write_batch
+
+    def block_first(db, rows):
+        if not started.is_set():
+            started.set()
+            release.wait(5)
+            raise RuntimeError("injected failure")
+        second.set()
+        resume.wait(5)
+        write(db, rows)
+
+    monkeypatch.setattr(writer, "write_batch", block_first)
+    recorder.start()
+    try:
+        recorder.on_event(_llm_event())
+        assert started.wait(2)
+        recorder.on_event(_llm_event(prompt_tokens=2))
+        for i in (3, 4, 5):
+            recorder.on_event(_llm_event(prompt_tokens=i))
+        errors.assert_called_once_with("db", "audit_dropped")
+        assert "usage may be incomplete" in warning.call_args.args[0]
+        release.set()
+        assert second.wait(2)
+        recorder.on_event(_llm_event(prompt_tokens=6))
+        recorder.on_event(_llm_event(prompt_tokens=7))
+        assert errors.call_count == 2 and warning.call_count == 1
+    finally:
+        release.set()
+        resume.set()
+        recorder.stop()
+    assert warning.call_count == 2 and "queue recovered" in warning.call_args.args[0]
+    assert warning.call_args.args[1] == 2
+    assert [
+        row[0]
+        for row in db.query("SELECT prompt_tokens FROM audit_llm_call ORDER BY id")
+    ] == [2, 3, 4, 6]
+    db.close()
+
+
+def test_bad_row_cannot_rollback_other_usage(tmp_path, monkeypatch):
+    from wing.audit import writer
+
+    recorder, db = _recorder(tmp_path)
+    monkeypatch.setattr(writer, "_BATCH_SECONDS", 60)
+    assert db.execute(
+        "CREATE TRIGGER fail_call BEFORE INSERT ON audit_llm_call "
+        "WHEN NEW.prompt_tokens = 2 BEGIN SELECT RAISE(ROLLBACK, 'bad row'); END"
+    )
+    recorder.start()
+    try:
+        for i in (1, 2, 3):
+            recorder.on_event(_llm_event(prompt_tokens=i))
+    finally:
+        recorder.stop()
+    assert [
+        row[0]
+        for row in db.query("SELECT prompt_tokens FROM audit_llm_call ORDER BY id")
+    ] == [1, 3]
+    assert db.query("SELECT SUM(prompt_tokens) FROM usage_rollup")[0][0] == 4
+    db.close()
+
+
+def test_gateway_writer_has_its_own_connection(monkeypatch):
+    from wing.audit import writer
+
+    shared = get_database()
+    connections = []
+    write = writer.write_batch
+
+    def observe(db, rows):
+        connections.append(db)
+        write(db, rows)
+
+    monkeypatch.setattr(writer, "write_batch", observe)
+    recorder = AuditRecorder()
+    recorder.start()
+    try:
+        with shared.transaction() as txn:
+            assert txn.live
+            recorder.on_event(_llm_event())
+        recorder.flush()
+        assert shared.query("SELECT COUNT(*) FROM audit_llm_call")[0][0] == 1
+    finally:
+        recorder.stop()
+    assert connections[0] is not shared and not connections[0].ready
+    assert shared.ready
+
+
+def test_usage_barrier_is_bounded_and_wakes_on_writer_failure(tmp_path, monkeypatch):
+    import threading
+    from wing.audit import writer
+
+    recorder, db = _recorder(tmp_path)
+    release = threading.Event()
+
+    def fail(self):
+        release.wait(5)
+        raise RuntimeError("dequeue failed")
+
+    monkeypatch.setattr(writer.AuditWriter, "_take_batch", fail)
+    monkeypatch.setattr(writer, "_FLUSH_TIMEOUT_SECONDS", 0.01)
+    recorder.start()
+    try:
+        recorder.on_event(_llm_event())
+        with pytest.raises(writer.AuditUnavailable, match="timed out"):
+            recorder.flush()
+        monkeypatch.setattr(writer, "_FLUSH_TIMEOUT_SECONDS", 2)
+        release.set()
+        with pytest.raises(writer.AuditUnavailable, match="stopped"):
+            recorder.flush()
+    finally:
+        release.set()
+        recorder.stop()
+        db.close()

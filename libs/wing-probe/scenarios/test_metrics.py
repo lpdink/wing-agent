@@ -6,6 +6,7 @@ import asyncio
 import json
 
 import pytest
+from _log_helpers import wait_for_log
 import yaml
 from _metrics_helpers import scrape_metrics as _scrape
 from _session_helpers import evict_and_wait_inactive
@@ -84,13 +85,8 @@ async def test_completed_turns_increment_scraped_metrics(probe: Probe) -> None:
     # 网关启动时把 fd 软限抬到有限地板（封顶硬限）：启动那行 INFO 交代生效值，
     # /metrics 的 gauge 必须与它同一个数。软限留成无限时该行会整行消失，正是
     # 「有限地板」要钉住的回归；不断言 == 16384 —— CI 的 hard 可能更低，会被封顶。
-    limit_lines = [
-        line
-        for line in probe.env.log_path.read_text(
-            encoding="utf-8", errors="replace"
-        ).splitlines()
-        if "fd soft limit:" in line
-    ]
+    output = await wait_for_log(probe, "fd soft limit:", console=True)
+    limit_lines = [line for line in output.splitlines() if "fd soft limit:" in line]
     assert limit_lines, probe.env.log_tail(max_lines=200)
     limit_line = limit_lines[-1]
     assert "floor=16384" in limit_line, limit_line

@@ -30,6 +30,7 @@ import json
 from collections.abc import Mapping
 
 import pytest
+from _log_helpers import wait_for_log
 from websockets.asyncio.client import connect as ws_connect
 
 from wing_probe import HistoryView, Probe, Turn, read_metadata, ws_url
@@ -412,10 +413,7 @@ async def test_adopt_ignores_parent_and_never_rewrites(probe: Probe) -> None:
     assert rows["lineage-kid"][FIELD] == "lineage-root", rows["lineage-kid"]
 
     # 忽略必须留痕（编排方能在日志里看到 parent 没生效）。
-    log = (probe.env.wing_home / "core" / "logs" / "new.log").read_text(
-        encoding="utf-8"
-    )
-    assert "ignores parent session id" in log, log[-2000:]
+    await wait_for_log(probe, "ignores parent session id")
 
 
 #: 模型请求里的归属行首（`wing/attribution.py` 的同一份字面量；本场景钉的是 wire 形状）。

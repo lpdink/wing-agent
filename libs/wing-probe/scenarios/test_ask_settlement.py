@@ -139,6 +139,8 @@ async def test_answered_ask_leaves_a_self_contained_settlement(probe: Probe) -> 
     assert settled.data["answer"] == "Flavor: mocha", settled.data
     assert settled.data["questions"] == ASK_QUESTIONS, "结算记录自包含"
 
+    usage = await probe.driver_required.http.request("GET", "/api/usage")
+    assert usage["totals"]["user_messages"] == 1
     conn = read_only_connect(probe.env.wing_home / "core" / "wing.db")
     try:
         rows = conn.execute(

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -47,6 +48,20 @@ def test_session_list_http_contract(
                     headers=headers,
                 )
                 assert rejected.status_code == 403
+            with monkeypatch.context() as fault:
+                fault.setattr(
+                    server.runtime, "list_sessions", Mock(side_effect=OSError("I/O"))
+                )
+                assert client.get(BASE).status_code == 503
+                assert (
+                    client.post(
+                        f"{BASE}/subscribe",
+                        json={"generation": 1, "token": token},
+                        headers=headers,
+                    ).status_code
+                    == 503
+                )
+                assert not server.session_list._scans
             result = client.post(
                 f"{BASE}/subscribe",
                 json={"generation": 1, "token": token},
@@ -127,8 +142,8 @@ async def test_session_list_projects_dirty_ids_once_per_batch(
     watch.attach(b)
     watch.changed("unknown")
     read.assert_not_called()
-    watch.subscribe(a, 1, lambda: [row])
-    watch.subscribe(b, 4, list)
+    await watch.subscribe(a, 1, lambda: [row])
+    await watch.subscribe(b, 4, list)
     watch.changed("one")
     watch.changed("one")
     watch.changed("two")
@@ -171,7 +186,7 @@ async def test_session_list_splits_large_batches_and_resets_for_an_oversized_row
     )
     ws = Mock(spec=WebSocket)
     watch.attach(ws)
-    watch.subscribe(ws, 1, list)
+    await watch.subscribe(ws, 1, list)
     watch.changed("one")
     watch.changed("two")
     for seq, sid in [(1, "one"), (2, "two")]:
@@ -273,7 +288,7 @@ async def test_list_watch_continues_in_order_after_a_projection_batch(
     )
     ws = Mock(spec=WebSocket)
     watch.attach(ws)
-    watch.subscribe(ws, 1, list)
+    await watch.subscribe(ws, 1, list)
     ids = [f"session-{i}" for i in range(session_list._ROWS_PER_BATCH + 1)]
     for sid in ids:
         watch.changed(sid)
@@ -300,11 +315,11 @@ async def test_list_watch_cancels_queued_changes_and_resets_after_rejected_send(
     watch = session_list.SessionListWatch(read, send)
     ws = Mock(spec=WebSocket)
     watch.attach(ws)
-    watch.subscribe(ws, 1, list)
+    await watch.subscribe(ws, 1, list)
     watch.changed("old")
     watch.archive_changed()
     watch.unsubscribe(ws, 1)
-    watch.subscribe(ws, 2, list)
+    await watch.subscribe(ws, 2, list)
     watch.changed("new")
     failed = await asyncio.wait_for(sent.get(), 1)
     reset = await asyncio.wait_for(sent.get(), 1)
@@ -312,3 +327,148 @@ async def test_list_watch_cancels_queued_changes_and_resets_after_rejected_send(
     assert "archive_changed" not in failed
     assert (failed["generation"], failed["seq"]) == (2, 1)
     assert reset == {"type": "session_list_reset", "generation": 2, "seq": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "action", ["change", "unsubscribe", "detach", "reset", "replace"]
+)
+async def test_list_scan_keeps_loop_responsive_and_rechecks_subscription(
+    action: str,
+) -> None:
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    sent: asyncio.Queue = asyncio.Queue()
+    watch = session_list.SessionListWatch(
+        lambda sid: None if sid == "old" else SessionInfo(id=sid),
+        lambda _ws, _kind, payload: sent.put_nowait(json.loads(payload)) or True,
+    )
+    ws = Mock(spec=WebSocket)
+    watch.attach(ws)
+
+    def scan() -> list[SessionInfo]:
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        return [SessionInfo(id="old")]
+
+    peer = Mock(spec=WebSocket)
+    watch.attach(peer)
+    await watch.subscribe(peer, 3, list)
+    task = asyncio.create_task(watch.subscribe(ws, 1, scan))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        watch.changed("old")
+        watch.changed("new")
+        watch.archive_changed()
+        first = await asyncio.wait_for(sent.get(), 1)
+        assert first["generation"] == 3 and first["archive_changed"]
+        if action == "unsubscribe":
+            watch.unsubscribe(ws, 1)
+        elif action == "detach":
+            watch.detach(ws)
+        elif action == "reset":
+            watch.reset()
+        elif action == "replace":
+            await watch.subscribe(ws, 2, list)
+    finally:
+        release.set()
+    if action == "change":
+        assert (await task).seq == 0
+        frame = await asyncio.wait_for(sent.get(), 1)
+        assert frame["generation"] == 1 and sent.empty()
+        assert frame["seq"] == 1 and frame["archive_changed"]
+        assert frame["remove"] == ["old"]
+        assert [row["id"] for row in frame["upsert"]] == ["new"]
+    else:
+        with pytest.raises(ValueError, match="invalidated"):
+            await task
+        assert (ws in watch._active) == (action == "replace")
+    assert not watch._scans
+
+
+@pytest.mark.asyncio
+async def test_queued_scan_skips_disk_after_detach(monkeypatch):
+    ready, resume = asyncio.Event(), asyncio.Event()
+
+    async def deferred(func):
+        ready.set()
+        await resume.wait()
+        return func()
+
+    monkeypatch.setattr(asyncio, "to_thread", deferred)
+    read = Mock(return_value=[])
+    watch = session_list.SessionListWatch(Mock(), Mock())
+    ws = Mock(spec=WebSocket)
+    watch.attach(ws)
+    task = asyncio.create_task(watch.subscribe(ws, 1, read))
+    await ready.wait()
+    watch.detach(ws)
+    resume.set()
+    with pytest.raises(ValueError, match="invalidated"):
+        await task
+    read.assert_not_called()
+
+
+def test_list_metadata_stat_failure_is_not_a_removal(tmp_path, monkeypatch):
+    from wing.store import FileSessionStore, SessionMetadata
+
+    store = FileSessionStore(tmp_path)
+    store.save_metadata("live", SessionMetadata(session_name="live"))
+    stat = Path.stat
+
+    def failing_stat(path, **kwargs):
+        if path.name == "metadata.json":
+            raise OSError("injected I/O failure")
+        return stat(path, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(Path, "stat", failing_stat)
+        with pytest.raises(OSError, match="injected"):
+            store.read_summary("live")
+    assert store.read_summary("live") is not None
+
+
+@pytest.mark.asyncio
+async def test_unreadable_history_resets_live_subscribers_without_removing_rows(
+    tmp_path, monkeypatch
+):
+    from wing.store import FileSessionStore
+
+    store = FileSessionStore(tmp_path)
+    (tmp_path / "cold").mkdir()
+    (tmp_path / "cold" / "history.jsonl").write_text(
+        '{"role":"user","content":"title"}\n'
+    )
+
+    def read(sid):
+        summary = store.read_summary(sid)
+        return SessionInfo(id=sid, name=summary.first_user_message) if summary else None
+
+    sent = asyncio.Queue()
+    watch = session_list.SessionListWatch(
+        read, lambda ws, kind, payload: sent.put_nowait((ws, kind)) or True
+    )
+    peers = [Mock(spec=WebSocket), Mock(spec=WebSocket)]
+    for ws in peers:
+        watch.attach(ws)
+        await watch.subscribe(ws, 1, lambda: [read("cold")])
+    stat = Path.stat
+
+    def deny(path, **kwargs):
+        if path.name == "history.jsonl":
+            raise PermissionError("locked history")
+        return stat(path, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(Path, "stat", deny)
+        with pytest.raises(PermissionError):
+            await watch.subscribe(peers[0], 2, lambda: [read("cold")])
+        assert not watch._scans and len(watch._active) == 2
+        watch.changed("cold")
+        frames = [await asyncio.wait_for(sent.get(), 1) for _ in peers]
+        assert set(frames) == {(ws, "session_list_reset") for ws in peers}
+        assert sent.empty()
+    for ws in peers:
+        snapshot = await watch.subscribe(ws, 3, lambda: [read("cold")])
+        assert snapshot.sessions[0].name == "title"
