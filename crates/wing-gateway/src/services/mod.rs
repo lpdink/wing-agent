@@ -24,6 +24,7 @@ pub struct Services {
 
 pub struct OperationalServices {
     pub ops: Arc<Ops>,
+    /// Stop and join maintenance and finish in-flight archives before stopping Wake.
     pub maintenance: Arc<Maintenance>,
     metrics_source: Arc<dyn MetricsSource>,
 }
@@ -92,7 +93,8 @@ impl Services {
         })
     }
 
-    /// Check admission readiness after S0 starts the workers. Wake may settle in BASE degraded mode.
+    /// Check admission readiness while S0 supervises both worker joins.
+    /// Wake may settle in BASE degraded mode.
     pub async fn wait_ready(&self, stop: &CancellationToken) -> Result<()> {
         let operational = self.operational()?;
         let ready = async {
@@ -100,7 +102,8 @@ impl Services {
                 self.wake.wait_started(stop),
                 operational.ops.audit.wait_ready(stop)
             )?;
-            Ok(())
+            self.wake.check_running()?;
+            operational.ops.audit.check_ready()
         };
         tokio::select! {
             biased;

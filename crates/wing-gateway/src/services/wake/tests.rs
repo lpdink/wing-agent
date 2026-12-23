@@ -170,7 +170,7 @@ impl Sessions {
         sessions
     }
 
-    fn set(&self, sid: &str, state: WakeSessionState) {
+    pub(in crate::services) fn set(&self, sid: &str, state: WakeSessionState) {
         self.states.lock().unwrap().insert(sid.to_owned(), state);
     }
 

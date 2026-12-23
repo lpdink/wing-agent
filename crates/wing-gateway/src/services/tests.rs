@@ -11,7 +11,8 @@ use tower::ServiceExt;
 
 use crate::boundary::{
     BackgroundService, Managed, Shutdown,
-    services::{MemoryAccess, WakeEvents},
+    services::{MemoryAccess, SessionMaintenance, WakeEvents, WakeSessionState},
+    storage::{Database, SqliteJob},
 };
 
 use super::{
@@ -98,14 +99,8 @@ impl Assembly {
     }
 
     fn bind(&self, ops: Arc<Ops>) -> Result<()> {
-        self.services.bind_ops(
-            ops,
-            Arc::new(ops_fixtures::Store {
-                directory: tempfile::tempdir().unwrap(),
-                refuse: false.into(),
-            }),
-            ops_fixtures::live(),
-        )
+        self.services
+            .bind_ops(ops, fixture_store(), ops_fixtures::live())
     }
 
     fn dependencies(&self) -> ServiceDependencies {
@@ -119,6 +114,13 @@ impl Assembly {
             memory: self.memory.port.clone(),
         }
     }
+}
+
+fn fixture_store() -> Arc<dyn SessionStore> {
+    Arc::new(ops_fixtures::Store {
+        directory: tempfile::tempdir().unwrap(),
+        refuse: false.into(),
+    })
 }
 
 struct Worker {
@@ -434,7 +436,8 @@ async fn merged_services_confirm_base_wire_and_drain_before_reopening() {
         .await,
         wake_fixtures::fixture()["cancel"]
     );
-    tokio::join!(wake.stop(), maintenance.stop());
+    maintenance.stop().await;
+    wake.stop().await;
     bound
         .maintenance
         .flush_session_usage(&cancel)
@@ -541,7 +544,8 @@ async fn usage_failure_and_wake_cancellation_are_independent_of_memory_and_audit
         .await
         .unwrap();
     timeout(DEADLINE, gate.entered.notified()).await.unwrap();
-    tokio::join!(wake.stop(), maintenance.stop());
+    maintenance.stop().await;
+    wake.stop().await;
     assert!(assembly.sessions.delivered.lock().unwrap().is_empty());
     let lost = settled(&app, id).await;
     assert_eq!(lost["state"], "failed");
@@ -572,6 +576,210 @@ async fn usage_failure_and_wake_cancellation_are_independent_of_memory_and_audit
         ErrorKind::Unavailable
     );
     assert!(failure.committed().await.is_err());
+    audit.join().await;
+    assembly.memory.shutdown.shutdown().await.unwrap();
+}
+
+struct StartingDb {
+    main: Arc<dyn Database>,
+    reached: Semaphore,
+    release: Semaphore,
+}
+
+#[async_trait::async_trait]
+impl Database for StartingDb {
+    async fn execute(&self, job: SqliteJob, cancel: &CancellationToken) -> Result<()> {
+        self.reached.add_permits(1);
+        tokio::select! {
+            () = cancel.cancelled() => Err(GatewayError::new(ErrorKind::Cancelled, "test startup cancelled")),
+            permit = self.release.acquire() => {
+                permit.unwrap().forget();
+                self.main.execute(job, cancel).await
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn readiness_rechecks_audit_after_wake_settles() {
+    let assembly = Assembly::new().await;
+    let database = Arc::new(StartingDb {
+        main: assembly.main.clone(),
+        reached: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    let mut deps = assembly.dependencies();
+    deps.database = database.clone();
+    let wake = new_wake(deps.config.clone(), deps.database.clone()).unwrap();
+    let ops = Ops::new(
+        deps.config.clone(),
+        deps.database.clone(),
+        assembly.reads.clone(),
+    )
+    .unwrap();
+    let services = new(deps, wake.clone()).unwrap();
+    services
+        .bind_ops(ops.clone(), fixture_store(), ops_fixtures::live())
+        .unwrap();
+    let wake = Worker::start(wake);
+    let audit = Worker::start(ops.audit.clone());
+    let startup = CancellationToken::new();
+    timeout(DEADLINE, database.reached.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    timeout(DEADLINE, ops.audit.wait_ready(&startup))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut ready = std::pin::pin!(services.wait_ready(&startup));
+    assert!(futures_util::poll!(&mut ready).is_pending());
+    audit.stop().await;
+    database.release.add_permits(1);
+    let error = timeout(DEADLINE, ready).await.unwrap().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unavailable);
+    assert!(error.detail.contains("audit writer stopped"));
+    wake.stop().await;
+    assembly.memory.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn readiness_rechecks_wake_after_audit_starts() {
+    let assembly = Assembly::new().await;
+    assembly.bind(assembly.ops.clone()).unwrap();
+    let wake = Worker::start(assembly.services.wake().clone());
+    let startup = CancellationToken::new();
+    timeout(DEADLINE, assembly.services.wake().wait_started(&startup))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut ready = std::pin::pin!(assembly.services.wait_ready(&startup));
+    assert!(futures_util::poll!(&mut ready).is_pending());
+    wake.stop().await;
+    let audit = Worker::start(assembly.ops.audit.clone());
+    let error = timeout(DEADLINE, ready).await.unwrap().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unavailable);
+    assert!(error.detail.contains("dispatcher is stopped"));
+    timeout(DEADLINE, assembly.ops.audit.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    audit.join().await;
+    assembly.memory.shutdown.shutdown().await.unwrap();
+}
+
+struct ArchiveWhileDraining {
+    events: Arc<dyn WakeEvents>,
+    sessions: Arc<wake_fixtures::Sessions>,
+    entered: Semaphore,
+    draining: Semaphore,
+    commit: Semaphore,
+}
+
+#[async_trait::async_trait]
+impl SessionMaintenance for ArchiveWhileDraining {
+    async fn evict_idle(&self, _: &CancellationToken) -> Result<Vec<String>> {
+        unreachable!()
+    }
+
+    async fn archive_stale(&self, stop: &CancellationToken) -> Result<Vec<String>> {
+        self.entered.add_permits(1);
+        stop.cancelled().await;
+        self.draining.add_permits(1);
+        self.commit.acquire().await.unwrap().forget();
+        self.sessions.set("target", WakeSessionState::Archived);
+        let count = self
+            .events
+            .cancel_for_session("target", &CancellationToken::new())
+            .await?;
+        assert_eq!(count, 2);
+        Ok(vec!["target".into()])
+    }
+
+    async fn compress_archived(&self, _: &CancellationToken) -> Result<usize> {
+        unreachable!()
+    }
+
+    async fn flush_usage(&self, _: &CancellationToken) -> Result<()> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn archive_finishing_during_maintenance_drain_cancels_both_wake_directions() {
+    let assembly = Assembly::new().await;
+    let wake = new_wake(assembly.config.clone(), assembly.main.clone()).unwrap();
+    let archive = Arc::new(ArchiveWhileDraining {
+        events: wake.clone(),
+        sessions: assembly.sessions.clone(),
+        entered: Semaphore::new(0),
+        draining: Semaphore::new(0),
+        commit: Semaphore::new(0),
+    });
+    let mut deps = assembly.dependencies();
+    deps.maintenance = archive.clone();
+    let services = new(deps, wake.clone()).unwrap();
+    services
+        .bind_ops(assembly.ops.clone(), fixture_store(), ops_fixtures::live())
+        .unwrap();
+    let app = routes(services.clone());
+    let wake = Worker::start(wake);
+    let audit = Worker::start(assembly.ops.audit.clone());
+    timeout(DEADLINE, services.wait_ready(&CancellationToken::new()))
+        .await
+        .unwrap()
+        .unwrap();
+    subscribe(&app).await;
+    wire(
+        &app,
+        "POST",
+        "/api/wake/create",
+        Some(wake_fixtures::session("target", "other")),
+        StatusCode::OK,
+    )
+    .await;
+    let maintenance = Worker::start(services.operational().unwrap().maintenance.clone());
+    timeout(DEADLINE, archive.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    maintenance.stop.cancel();
+    timeout(DEADLINE, archive.draining.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    assert!(!maintenance.task.is_finished());
+    assert_eq!(
+        assembly
+            .reads
+            .number("SELECT count(*) FROM wake_trigger WHERE state = 'active'")
+            .await,
+        2
+    );
+    archive.commit.add_permits(1);
+    maintenance.join().await;
+    wake.stop().await;
+    assert_eq!(
+        assembly
+            .reads
+            .number("SELECT count(*) FROM wake_trigger WHERE state = 'canceled'")
+            .await,
+        2
+    );
+    assert_eq!(
+        assembly
+            .reads
+            .number("SELECT count(*) FROM wake_trigger WHERE state = 'active'")
+            .await,
+        0
+    );
+    timeout(DEADLINE, assembly.ops.audit.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
     audit.join().await;
     assembly.memory.shutdown.shutdown().await.unwrap();
 }

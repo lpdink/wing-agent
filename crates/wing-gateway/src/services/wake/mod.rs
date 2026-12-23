@@ -336,6 +336,13 @@ impl WakeService {
         }
     }
 
+    pub(super) fn check_running(&self) -> Result<()> {
+        if self.running.load(Ordering::Acquire) && !self.archives.is_closed() {
+            return Ok(());
+        }
+        Err(unavailable("dispatcher is stopped"))
+    }
+
     pub fn routes(self: &Arc<Self>) -> axum::Router<()> {
         routes::router(self.clone())
     }

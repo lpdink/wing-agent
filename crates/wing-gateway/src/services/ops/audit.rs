@@ -418,12 +418,16 @@ impl Audit {
 
     pub async fn wait_ready(&self, cancel: &CancellationToken) -> Result<()> {
         let mut receiver = self.progress.subscribe();
-        let result = tokio::select! {
+        tokio::select! {
             biased;
             _ = cancel.cancelled() => return cancelled(cancel),
-            result = receiver.wait_for(|progress| progress.phase != Phase::New) => result,
-        };
-        if matches!(result, Ok(progress) if progress.phase == Phase::Running) {
+            _ = receiver.wait_for(|progress| progress.phase != Phase::New) => {},
+        }
+        self.check_ready()
+    }
+
+    pub(in crate::services) fn check_ready(&self) -> Result<()> {
+        if self.progress.borrow().phase == Phase::Running {
             return Ok(());
         }
         Err(GatewayError::new(
