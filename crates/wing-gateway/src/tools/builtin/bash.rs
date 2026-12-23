@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{future::Future, path::PathBuf, time::Duration};
 
 use regex::RegexBuilder;
 use serde_json::{Value, json};
@@ -14,22 +14,24 @@ use crate::boundary::{
 };
 
 use super::{
-    Arguments, CancellationToken, ErrorKind, State, ToolOutput, ToolRequest, ToolResult, ask,
-    cancelled, check_cancel, output, overloaded,
+    Arguments, CancellationToken, Completion, ErrorKind, GatewayError, Result, SessionYolo, State,
+    ToolRequest, ToolResult, admitted, ask, cancelled, check_cancel, output,
     process::{self, End, Process},
-    rejected, warning,
+    rejected,
 };
 
 const HEADER: &str = "Dangerous command";
 const HARD_CAP: usize = 8 * 1024 * 1024;
 const DRAIN_GRACE: Duration = Duration::from_millis(500);
+const SPILL_BUDGET: Duration = Duration::from_secs(1);
 
 pub(super) async fn execute(
     state: &State,
     request: &ToolRequest,
     args: &Arguments,
+    session: Option<&dyn SessionYolo>,
     cancel: &CancellationToken,
-) -> ToolResult<ToolOutput> {
+) -> ToolResult<Completion> {
     let command = args.text("command");
     let seconds = args.integer("timeout");
     let start_budget = Duration::from_secs(seconds.max(0) as u64);
@@ -44,13 +46,10 @@ pub(super) async fn execute(
         && !command.trim().is_empty()
         && !allowed(command.trim(), effective.get("safe_command_patterns"))
     {
-        confirm(request, command, cancel).await?;
+        confirm(request, command, session, cancel).await?;
     }
     check_cancel(cancel)?;
-    let _permit = state
-        .processes
-        .try_acquire()
-        .map_err(|_| overloaded("builtin subprocesses"))?;
+    let _permit = admitted(&state.processes, cancel).await?;
     let mut shell = Command::new("/bin/sh");
     shell
         .arg("-c")
@@ -70,7 +69,7 @@ pub(super) async fn execute(
             .current_dir(workspace)
             .env("WING_WORKSPACE", workspace);
     }
-    timing(request, 0, seconds, true).await?;
+    timing(request, 0, seconds, true, cancel).await?;
     check_cancel(cancel)?;
     let start = Instant::now();
     let deadline = start
@@ -79,7 +78,7 @@ pub(super) async fn execute(
     let mut child = match Process::spawn(&mut shell) {
         Ok(child) => child,
         Err(error) => {
-            timing(request, start.elapsed().as_millis(), seconds, false).await?;
+            timing(request, start.elapsed().as_millis(), seconds, false, cancel).await?;
             return Err(rejected(format!(
                 "[exit code: -1]\nError executing command: {error}"
             )));
@@ -125,7 +124,7 @@ pub(super) async fn execute(
         return Err(cancelled().into());
     }
     let elapsed = start.elapsed();
-    let timing_result = timing(request, elapsed.as_millis(), seconds, false).await;
+    let timing_result = timing(request, elapsed.as_millis(), seconds, false, cancel).await;
     if let Err(error) = timing_result {
         out.discard().await;
         err.discard().await;
@@ -136,7 +135,11 @@ pub(super) async fn execute(
         err.discard().await;
         return Err(cancelled().into());
     }
-    let (out, err) = tokio::join!(out.finish(), err.finish());
+    let ((out, out_path), (err, err_path)) = tokio::join!(out.finish(), err.finish());
+    let spills: Vec<_> = out_path.into_iter().chain(err_path).collect();
+    if spills.is_empty() {
+        check_cancel(cancel)?;
+    }
     let elapsed = elapsed.as_secs();
     if matches!(end, End::TimedOut) {
         let mut result = format!(
@@ -144,13 +147,19 @@ pub(super) async fn execute(
         );
         append(&mut result, "\n--- partial stdout ---\n", &out);
         append(&mut result, "\n--- partial stderr ---\n", &err);
-        return Ok(output(result, false));
+        return Ok(Completion {
+            output: output(result, false),
+            spills,
+        });
     }
     let code = process::status_code(status);
     let mut result = format!("[exit code: {code} | {elapsed}s]");
     append(&mut result, "", &out);
     append(&mut result, "[stderr] ", &err);
-    Ok(output(result, code == 0))
+    Ok(Completion {
+        output: output(result, code == 0),
+        spills,
+    })
 }
 
 fn allowed(command: &str, patterns: Option<&Value>) -> bool {
@@ -174,26 +183,71 @@ fn allowed(command: &str, patterns: Option<&Value>) -> bool {
 }
 
 fn supported_pattern(pattern: &str) -> bool {
-    let mut class = false;
-    let mut chars = pattern.chars().peekable();
+    if pattern.len() > 4096 || !pattern.is_ascii() {
+        return false;
+    }
+    let mut chars = pattern.bytes().peekable();
+    let mut repeat = false;
     while let Some(ch) = chars.next() {
         match ch {
-            '\\' => {
-                chars.next();
+            b'\\' if !valid_escape(chars.next(), false) => return false,
+            b'[' if !valid_class(&mut chars) => return false,
+            b'(' if chars.next_if_eq(&b'?').is_some() && chars.next() != Some(b':') => {
+                return false;
             }
-            '[' if class => return false,
-            '[' => class = true,
-            ']' => class = false,
-            '&' | '-' | '~' if class && chars.peek() == Some(&ch) => return false,
+            b'*' | b'+' | b'?' | b'{' if repeat => return false,
+            b'{' if !valid_count(&mut chars) => return false,
+            b']' | b'}' => return false,
             _ => {}
         }
+        repeat = matches!(ch, b'*' | b'+' | b'?' | b'{');
     }
     true
+}
+
+fn valid_escape(escaped: Option<u8>, in_class: bool) -> bool {
+    match escaped {
+        Some(b'b' | b'B' | b'A') => !in_class,
+        Some(
+            b'd' | b'D' | b's' | b'S' | b'w' | b'W' | b'n' | b'r' | b't' | b'f' | b'v' | b'\\'
+            | b'.' | b'^' | b'$' | b'*' | b'+' | b'?' | b'{' | b'}' | b'[' | b']' | b'(' | b')'
+            | b'|' | b'-',
+        ) => true,
+        _ => false,
+    }
+}
+
+fn valid_class(chars: &mut std::iter::Peekable<impl Iterator<Item = u8>>) -> bool {
+    chars.next_if_eq(&b'^');
+    let mut nonempty = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            b']' => return nonempty,
+            b'[' => return false,
+            b'\\' if !valid_escape(chars.next(), true) => return false,
+            b'&' | b'-' | b'~' if chars.peek() == Some(&ch) => return false,
+            _ => {}
+        }
+        nonempty = true;
+    }
+    false
+}
+
+fn valid_count(chars: &mut std::iter::Peekable<impl Iterator<Item = u8>>) -> bool {
+    if chars.next_if(u8::is_ascii_digit).is_none() {
+        return false;
+    }
+    while chars.next_if(u8::is_ascii_digit).is_some() {}
+    if chars.next_if_eq(&b',').is_some() {
+        while chars.next_if(u8::is_ascii_digit).is_some() {}
+    }
+    chars.next() == Some(b'}')
 }
 
 async fn confirm(
     request: &ToolRequest,
     command: &str,
+    session: Option<&dyn SessionYolo>,
     cancel: &CancellationToken,
 ) -> ToolResult<()> {
     let mut prompt = format!("⚠️ Dangerous command detected:\n```bash\n{command}\n```\nProceed?");
@@ -217,7 +271,12 @@ async fn confirm(
             Some("n") => return Err(rejected("❌ Command rejected by user.")),
             Some("y") => return Ok(()),
             Some("yolo") => {
-                warning(request, "This command was approved. Session-wide yolo could not be updated by the tool executor.").await?;
+                let session = session.ok_or_else(|| GatewayError::new(
+                    ErrorKind::Unavailable,
+                    "Session-wide yolo is unavailable. Choose 'y' to approve an individual command.",
+                ))?;
+                check_cancel(cancel)?;
+                session.enable(&request.context, cancel).await?;
                 return Ok(());
             }
             _ => prompt = "⚠️ Please choose one of the options.".into(),
@@ -254,14 +313,20 @@ async fn timing(
     elapsed_ms: u128,
     seconds: i64,
     running: bool,
-) -> crate::boundary::Result<()> {
-    request.events.emit(ToolEvent::Notice {
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let event = ToolEvent::Notice {
         kind: "tool_execution_timing".into(),
         fields: json!({
             "tool_call_id": request.call.id,
             "timing": {"elapsed_ms": elapsed_ms, "running": running, "timeout_secs": seconds as f64},
         }).as_object().unwrap().clone(),
-    }).await
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(cancelled()),
+        result = request.events.emit(event) => result,
+    }
 }
 
 fn append(result: &mut String, label: &str, text: &str) {
@@ -322,7 +387,7 @@ impl Capture {
             let keep = self.limits.keep;
             self.tail = buffered[suffix(&buffered, keep)..].into();
             self.head = buffered[..prefix(&buffered, keep)].into();
-            match spills.open(cancel).await {
+            match cancellable_spill(spills.open(cancel), cancel).await {
                 Ok(writer) => self.writer = Some(writer),
                 Err(error) => self.spill_error = Some(error.to_string()),
             }
@@ -339,7 +404,7 @@ impl Capture {
 
     async fn write(&mut self, text: &str, cancel: &CancellationToken) {
         if let Some(writer) = &mut self.writer
-            && let Err(error) = writer.write(text, cancel).await
+            && let Err(error) = cancellable_spill(writer.write(text, cancel), cancel).await
         {
             self.spill_error = Some(error.to_string());
             self.discard().await;
@@ -348,14 +413,19 @@ impl Capture {
 
     async fn discard(&mut self) {
         if let Some(writer) = self.writer.take()
-            && let Err(error) = writer.discard().await
+            && let Err(error) = bounded_spill(writer.discard()).await
         {
             tracing::warn!(%error, "could not discard builtin Bash spill");
-            self.spill_error.get_or_insert_with(|| error.to_string());
+            let detail = format!("spill discard failed: {error}");
+            if let Some(prior) = &mut self.spill_error {
+                prior.push_str(&format!("; {detail}"));
+            } else {
+                self.spill_error = Some(detail);
+            }
         }
     }
 
-    async fn finish(mut self) -> String {
+    async fn finish(mut self) -> (String, Option<PathBuf>) {
         if self.chars <= self.limits.max {
             if let Some(error) = self.pipe_error {
                 self.head.push_str(&format!(
@@ -363,25 +433,35 @@ impl Capture {
                     self.chars
                 ));
             }
-            return self.head;
+            return (self.head, None);
         }
-        let note = match self.writer.take() {
-            Some(writer) => match writer.finish().await {
-                Ok(report) if report.capped => format!(
-                    "full result saved to: {} but capped at the spill limit. Use Read tool to view it.",
-                    report.path.display(),
-                ),
-                Ok(report) => format!(
-                    "full result saved to: {}. Use Read tool to view it.",
-                    report.path.display()
-                ),
-                Err(error) => {
-                    format!("full result could not be saved to disk. Spill error: {error}")
+        let (note, path) = match self.writer.take() {
+            Some(writer) => match bounded_spill(writer.finish()).await {
+                Ok(report) => {
+                    let suffix = if report.capped {
+                        " but capped at the spill limit"
+                    } else {
+                        ""
+                    };
+                    (
+                        format!(
+                            "full result saved to: {}{suffix}. Use Read tool to view it.",
+                            report.path.display()
+                        ),
+                        Some(report.path),
+                    )
                 }
+                Err(error) => (
+                    format!("full result could not be saved to disk. Spill error: {error}"),
+                    None,
+                ),
             },
-            None => format!(
-                "full result could not be saved to disk. Spill error: {}",
-                self.spill_error.as_deref().unwrap_or("spill unavailable")
+            None => (
+                format!(
+                    "full result could not be saved to disk. Spill error: {}",
+                    self.spill_error.as_deref().unwrap_or("spill unavailable")
+                ),
+                None,
             ),
         };
         let note = match self.pipe_error {
@@ -389,13 +469,31 @@ impl Capture {
             None => note,
         };
         let keep = self.limits.keep.min(self.chars / 2);
-        format!(
+        let text = format!(
             "{}\n... [truncated, original length: {} chars, {}]\n{}",
             &self.head[..prefix(&self.head, keep)],
             self.chars,
             note,
             &self.tail[suffix(&self.tail, keep)..]
-        )
+        );
+        (text, path)
+    }
+}
+
+async fn bounded_spill<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    time::timeout(SPILL_BUDGET, work)
+        .await
+        .map_err(|_| GatewayError::new(ErrorKind::TimedOut, "Bash spill operation timed out"))?
+}
+
+async fn cancellable_spill<T>(
+    work: impl Future<Output = Result<T>>,
+    cancel: &CancellationToken,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        result = bounded_spill(work) => result,
+        _ = cancel.cancelled() => Err(cancelled()),
     }
 }
 

@@ -1,12 +1,14 @@
 use std::{io::Read, path::Path, sync::Arc};
 
 use bytes::Bytes;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::boundary::storage::MediaRef;
 
 use super::{
-    Arguments, CancellationToken, State, ToolOutput, ToolRequest, ToolResult, check_cancel,
+    Arguments, CancellationToken, ErrorKind, State, ToolOutput, ToolRequest, ToolResult,
+    check_cancel,
     files::{file_reason, mtime, regular_file, size_label},
     path_for, rejected,
 };
@@ -20,14 +22,16 @@ pub(super) async fn execute(
     args: &Arguments,
     cancel: &CancellationToken,
 ) -> ToolResult<ToolOutput> {
+    check_cancel(cancel)?;
+    let config = state.config.snapshot()?;
     if !request.model.vision {
-        return Err(rejected(format!(
-            "ReadImage: model '{}' does not declare vision capability — images cannot be attached. No file was read.\nTo enable it, declare capabilities: {{vision: true}} for this model in config.yaml.",
-            request.model.model_name
+        return Err(rejected(no_vision(
+            &request.model.model_name,
+            config.effective().get("providers"),
         )));
     }
     let path = path_for(request.workspace.as_deref(), args.text("path"))?;
-    let config = state.config.snapshot()?;
+    let shown = path.to_string_lossy().into_owned();
     let images = config.effective().get("images");
     let max_bytes = images
         .and_then(|images| images.get("max_bytes"))
@@ -40,7 +44,9 @@ pub(super) async fn execute(
         .unwrap_or(8000);
     let active = cancel.clone();
     let (content, media, bytes) = state
-        .blocking(move || read_image(&path, max_bytes, max_edge, &active))
+        .blocking(cancel, move || {
+            read_image(&path, max_bytes, max_edge, &active)
+        })
         .await?;
     let files = request.files.as_ref().ok_or_else(|| {
         rejected(
@@ -48,12 +54,68 @@ pub(super) async fn execute(
         )
     })?;
     check_cancel(cancel)?;
-    files.write_media(&media.id, bytes, cancel).await?;
+    if let Err(error) = files.write_media(&media.id, bytes, cancel).await {
+        let known_io_failure = matches!(error.kind, ErrorKind::Unavailable | ErrorKind::Forbidden)
+            || (error.kind == ErrorKind::Internal
+                && error
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| source.is::<std::io::Error>()));
+        if known_io_failure {
+            return Err(rejected(format!(
+                "ReadImage: {shown}: failed to persist image bytes: {error}"
+            )));
+        }
+        return Err(error.into());
+    }
     Ok(ToolOutput {
         content,
         media: vec![media],
         success: true,
     })
+}
+
+fn no_vision(model: &str, providers: Option<&Value>) -> String {
+    let mut matches = providers
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|provider| models(provider).any(|item| model_name(item) == Some(model)));
+    let first = matches.next();
+    let ambiguous = matches.next().is_some();
+    let unique = first.filter(|_| !ambiguous);
+    let provider = unique
+        .and_then(|provider| provider["name"].as_str())
+        .unwrap_or("<your-provider>");
+    let mut message = format!(
+        "ReadImage: model '{model}' does not declare vision capability — images cannot be attached. No file was read.\nTo enable it, declare vision for '{model}' in config.yaml, e.g.:\n  providers:\n    - name: {provider}\n      models:\n        - name: {}\n          capabilities: {{vision: true}}",
+        serde_json::to_string(model).expect("model name is serializable"),
+    );
+    if let Some(configured) = unique {
+        let sibling = models(configured)
+            .filter(|item| item["capabilities"]["vision"].as_bool() == Some(true))
+            .filter_map(model_name)
+            .find(|other| *other != model);
+        if let Some(sibling) = sibling {
+            message.push_str(&format!("\nAlternatively, switch to a model that declares vision (e.g. '{sibling}' in provider '{provider}')."));
+        }
+    } else {
+        let reason = if ambiguous {
+            "is declared by several providers"
+        } else {
+            "is not declared by any provider in the current config"
+        };
+        message.push_str(&format!("\nNote: '{model}' {reason} — <your-provider> above stands for the provider this session actually uses."));
+    }
+    message
+}
+
+fn models(provider: &Value) -> impl Iterator<Item = &Value> {
+    provider["models"].as_array().into_iter().flatten()
+}
+
+fn model_name(model: &Value) -> Option<&str> {
+    model.as_str().or_else(|| model["name"].as_str())
 }
 
 fn read_image(

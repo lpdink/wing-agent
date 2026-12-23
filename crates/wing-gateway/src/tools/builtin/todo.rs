@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use super::{
     Arguments, CancellationToken, State, ToolOutput, ToolRequest, ToolResult, check_cancel, output,
-    rejected,
+    python_string, rejected,
 };
 
 pub(super) type Sessions = IndexMap<String, Vec<Item>>;
@@ -94,7 +94,7 @@ pub(super) fn execute(
         }
     }
     if !downgraded.is_empty() {
-        warnings.push(format!("Multiple in_progress tasks detected. Downgraded to pending: {}. Only one task can be in_progress at a time.", downgraded.join(", ")));
+        warnings.push(format!("Multiple in_progress tasks detected. Downgraded to pending: [{}]. Only one task can be in_progress at a time.", downgraded.iter().map(|item| python_string(item)).collect::<Vec<_>>().join(", ")));
     }
     let all_done = items.iter().all(|item| item.status == Status::Completed);
     let mut result = if all_done {

@@ -6,7 +6,7 @@ use crate::boundary::tools::Ask;
 
 use super::{
     Arguments, CancellationToken, Document, ErrorKind, Result, ToolOutput, ToolRequest, ToolResult,
-    check_cancel, output, rejected,
+    check_cancel, output, python_repr, rejected,
 };
 
 pub(super) const CANCEL_TOKEN: &str = "__wing_ask_cancelled__";
@@ -103,9 +103,13 @@ fn normalize(questions: &[Value]) -> ToolResult<Vec<Document>> {
         .iter()
         .enumerate()
         .map(|(i, raw)| {
-            let obj = raw
-                .as_object()
-                .ok_or_else(|| rejected(format!("Question #{} is malformed: {raw}", i + 1)))?;
+            let obj = raw.as_object().ok_or_else(|| {
+                rejected(format!(
+                    "Question #{} is malformed: {}",
+                    i + 1,
+                    python_repr(raw)
+                ))
+            })?;
             let default_id = format!("q{}", i + 1);
             let id = obj
                 .get("id")
@@ -169,7 +173,8 @@ fn normalize_options(options: Option<&Value>, id: &str) -> ToolResult<Vec<Value>
                 }
                 _ => {
                     return Err(rejected(format!(
-                        "Question '{id}' has a malformed option: {value}"
+                        "Question '{id}' has a malformed option: {}",
+                        python_repr(value)
                     )));
                 }
             };

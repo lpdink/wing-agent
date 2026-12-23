@@ -2,7 +2,7 @@ use std::{
     fs::{self, File, Metadata, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Weak},
 };
 
 use serde_json::{Value, json};
@@ -34,30 +34,57 @@ pub(super) async fn execute(
         )));
     }
     let path = path_for(request.workspace.as_deref(), raw)?;
-    let worker_cancel = cancel.clone();
-    let worker_state = state.clone();
-    let call_id = request.call.id.clone();
-    let result = state
-        .blocking(move || {
-            check_cancel(&worker_cancel)?;
-            match tool {
-                Tool::Read => Ok((read(&path, &args, &worker_cancel)?, None)),
-                Tool::Write | Tool::Edit => {
-                    let result =
-                        mutate(&worker_state, &path, tool, &args, &call_id, &worker_cancel)?;
-                    Ok((result.content, Some((path, result.facts))))
-                }
-                _ => unreachable!("file operation"),
-            }
+    if tool == Tool::Read {
+        let active = cancel.clone();
+        let content = state
+            .blocking(cancel, move || read(&path, &args, &active))
+            .await?;
+        check_cancel(cancel)?;
+        return Ok(output(content, true));
+    }
+    let requested = path.clone();
+    let target = state
+        .blocking(cancel, move || {
+            target_path(&requested).map_err(|error| mutation_error(tool, &requested, &error))
         })
         .await?;
-    let (content, committed) = result;
-    if let Some((path, facts)) = committed {
-        settle_facts(&request, &path, facts, &content).await?;
-    } else {
-        check_cancel(cancel)?;
-    }
-    Ok(output(content, true))
+    let lock = {
+        let mut files = state.files.lock().unwrap();
+        files.retain(|_, lock| lock.strong_count() > 0);
+        match files.get(&target).and_then(Weak::upgrade) {
+            Some(lock) => lock,
+            None => {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                files.insert(target.clone(), Arc::downgrade(&lock));
+                lock
+            }
+        }
+    };
+    let _owner = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(super::cancelled().into()),
+        owner = lock.lock_owned() => owner,
+    };
+    let active = cancel.clone();
+    let requested = path.clone();
+    let id = request.call.id.clone();
+    let result = state
+        .blocking(cancel, move || {
+            check_cancel(&active)?;
+            if target_path(&requested).map_err(|error| mutation_error(tool, &requested, &error))?
+                != target
+            {
+                return Err(GatewayError::new(
+                    ErrorKind::Conflict,
+                    format!("write target changed for '{}'", requested.display()),
+                )
+                .into());
+            }
+            mutate(&requested, &target, tool, &args, &id, &active)
+        })
+        .await?;
+    settle_facts(&request, &path, result.facts, &result.content).await?;
+    Ok(output(result.content, true))
 }
 
 async fn settle_facts(
@@ -441,42 +468,25 @@ struct Mutation {
     facts: Vec<Document>,
 }
 
+fn mutation_error(tool: Tool, path: &Path, error: &io::Error) -> super::Failure {
+    if tool == Tool::Write {
+        write_error(path, error)
+    } else {
+        rejected(format!("edit: {}: {}", path.display(), file_reason(error)))
+    }
+}
+
 fn mutate(
-    state: &State,
     path: &Path,
+    target: &Path,
     tool: Tool,
     args: &Arguments,
     id: &str,
     cancel: &CancellationToken,
 ) -> ToolResult<Mutation> {
-    let io_error = |error: io::Error| {
-        if tool == Tool::Write {
-            write_error(path, &error)
-        } else {
-            rejected(format!("edit: {}: {}", path.display(), file_reason(&error)))
-        }
-    };
-    let target = target_path(path).map_err(io_error)?;
-    let locked = {
-        let mut files = state.files.lock().unwrap();
-        files.retain(|_, lock| lock.strong_count() > 0);
-        match files.get(&target).and_then(Weak::upgrade) {
-            Some(lock) => lock,
-            None => {
-                let lock = Arc::new(Mutex::new(()));
-                files.insert(target.clone(), Arc::downgrade(&lock));
-                lock
-            }
-        }
-    };
-    let _guard = locked.try_lock().map_err(|_| {
-        GatewayError::new(
-            ErrorKind::Conflict,
-            format!("another tool is modifying '{}'", path.display()),
-        )
-    })?;
+    let io_error = |error: io::Error| mutation_error(tool, path, &error);
     check_cancel(cancel)?;
-    let metadata = match fs::symlink_metadata(&target) {
+    let metadata = match fs::symlink_metadata(target) {
         Ok(meta) => {
             require_regular(&meta).map_err(io_error)?;
             Some(meta)
@@ -485,12 +495,8 @@ fn mutate(
         Err(error) => return Err(io_error(error)),
     };
     let old = if metadata.is_some() {
-        let read = read_limited(&target, MUTATION_MAX, cancel);
-        match read {
-            Ok(text) => Some(text.replace("\r\n", "\n").replace('\r', "\n")),
-            Err(super::Failure::Tool(_)) if tool == Tool::Write => None,
-            Err(error) => return Err(error),
-        }
+        read_limited(target, tool, cancel)?
+            .map(|text| text.replace("\r\n", "\n").replace('\r', "\n"))
     } else {
         None
     };
@@ -522,7 +528,7 @@ fn mutate(
         let old = old.expect("Edit read an existing file");
         edit(&shown, id, &old, args, cancel)?
     };
-    atomic_write(path, &target, metadata.as_ref(), &text, cancel)?;
+    atomic_write(path, target, metadata.as_ref(), &text, cancel)?;
     Ok(mutation)
 }
 
@@ -564,28 +570,41 @@ fn canonical_missing(path: &Path) -> io::Result<PathBuf> {
     Err(io::ErrorKind::NotFound.into())
 }
 
-fn read_limited(path: &Path, max: usize, cancel: &CancellationToken) -> ToolResult<String> {
-    let err =
-        |error: io::Error| rejected(format!("edit: {}: {}", path.display(), file_reason(&error)));
-    let (file, meta) = regular_file(path).map_err(err)?;
-    if meta.len() > max as u64 {
-        return Err(rejected("edit: file exceeds 16 MiB"));
+fn read_limited(path: &Path, tool: Tool, cancel: &CancellationToken) -> ToolResult<Option<String>> {
+    let too_large = || {
+        rejected(format!(
+            "{}: previous file exceeds 16 MiB",
+            if tool == Tool::Write { "write" } else { "edit" }
+        ))
+    };
+    let (file, meta) = match regular_file(path) {
+        Ok(file) => file,
+        Err(_) if tool == Tool::Write => return Ok(None),
+        Err(error) => return Err(mutation_error(tool, path, &error)),
+    };
+    if meta.len() > MUTATION_MAX as u64 {
+        return Err(too_large());
     }
     let mut bytes = Vec::new();
-    let mut file = file.take(max as u64 + 1);
+    let mut file = file.take(MUTATION_MAX as u64 + 1);
     let mut chunk = vec![0; 65_536];
     loop {
         check_cancel(cancel)?;
-        let count = file.read(&mut chunk).map_err(err)?;
-        if count == 0 {
-            break;
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+            Err(_) if tool == Tool::Write => return Ok(None),
+            Err(error) => return Err(mutation_error(tool, path, &error)),
         }
-        bytes.extend_from_slice(&chunk[..count]);
     }
-    if bytes.len() > max {
-        return Err(rejected("edit: file exceeds 16 MiB"));
+    if bytes.len() > MUTATION_MAX {
+        return Err(too_large());
     }
-    String::from_utf8(bytes).map_err(|error| rejected(format!("edit: {}: {error}", path.display())))
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(Some(text)),
+        Err(_) if tool == Tool::Write => Ok(None),
+        Err(error) => Err(rejected(format!("edit: {}: {error}", path.display()))),
+    }
 }
 
 fn diff(
