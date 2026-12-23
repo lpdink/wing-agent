@@ -70,6 +70,8 @@ pub(super) async fn canonical_workspace(workspace: &str) -> Result<String> {
         let home = std::env::var_os("HOME")
             .ok_or_else(|| invalid("cannot expand workspace without a home directory"))?;
         PathBuf::from(home).join(workspace.get(2..).unwrap_or_default())
+    } else if workspace.is_empty() {
+        PathBuf::from(".")
     } else {
         PathBuf::from(workspace)
     };
@@ -93,7 +95,10 @@ pub(super) async fn canonical_workspace(workspace: &str) -> Result<String> {
 
 pub(super) fn title_line(text: &str) -> Option<String> {
     let mut words = text
-        .lines()
+        .split([
+            '\n', '\r', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}',
+            '\u{2029}',
+        ])
         .map(str::split_whitespace)
         .find(|words| words.clone().next().is_some())?;
     let first = words.next()?;
@@ -148,10 +153,16 @@ pub(super) fn tag_meta(meta: &Document, tags: &[String]) -> Document {
         .and_then(Value::as_object)
         .into_iter()
         .flatten()
-        .filter(|(key, value)| {
-            tags.contains(key) && value.get("added_at").is_some_and(Value::is_string)
+        .filter_map(|(key, value)| {
+            tags.contains(key)
+                .then(|| {
+                    value
+                        .get("added_at")?
+                        .as_str()
+                        .map(|stamp| (key.clone(), json!({"added_at": stamp})))
+                })
+                .flatten()
         })
-        .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
 }
 
@@ -228,6 +239,10 @@ pub(super) fn status_name(status: SessionStatus) -> &'static str {
 }
 
 pub(super) fn sort_time(id: &str, meta: &Document) -> f64 {
+    activity_time(id, meta).unwrap_or_default()
+}
+
+pub(super) fn activity_time(id: &str, meta: &Document) -> Option<f64> {
     let parse = |text: &str| {
         chrono::DateTime::parse_from_rfc3339(text)
             .ok()
@@ -239,21 +254,27 @@ pub(super) fn sort_time(id: &str, meta: &Document) -> f64 {
                     .map(|t| t.timestamp_micros())
             })
     };
-    str_field(meta, "last_interaction")
-        .and_then(parse)
+    let epoch = |micros: i64| micros as f64 / 1_000_000.0;
+    meta.get("last_interaction")
+        .and_then(|value| {
+            value
+                .as_f64()
+                .or_else(|| value.as_str().and_then(parse).map(epoch))
+        })
         .or_else(|| {
             meta.get("creation")
                 .and_then(|v| v.get("created_at"))
                 .and_then(Value::as_str)
                 .and_then(parse)
+                .map(epoch)
         })
         .or_else(|| {
             id.get(..15)
                 .and_then(|s| NaiveDateTime::parse_from_str(s, "%Y%m%d-%H%M%S").ok())
                 .and_then(|t| Local.from_local_datetime(&t).earliest())
                 .map(|t| t.timestamp_micros())
+                .map(epoch)
         })
-        .map_or(0.0, |micros| micros as f64 / 1_000_000.0)
 }
 
 pub(super) fn record_model(meta: &mut Document, binding: &ModelBinding) {
