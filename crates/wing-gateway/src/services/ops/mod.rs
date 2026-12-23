@@ -18,10 +18,11 @@ use crate::boundary::{
     storage::{Database, SqliteJob},
 };
 
+pub use crate::ops_log;
 pub use audit::{Audit, AuditFact, AuditReceipt};
 pub use catalog::{Catalog, CatalogEntry};
 pub use logging::{CorrelationFormat, CorrelationLayer, keep_correlation, session_span};
-pub use maintenance::Maintenance;
+pub use maintenance::{Maintenance, TerminalReaper};
 pub use metrics::{CollectorFailure, ErrorSignal, Metrics, MetricsSource, RuntimeMetrics};
 pub(super) use routes::gateway_routes;
 pub use routes::routes;
@@ -51,7 +52,11 @@ impl Ops {
         }
         let metrics = Arc::new(Metrics::new(config.clone()));
         Ok(Arc::new(Self {
-            audit: Arc::new(Audit::new(writes.clone(), metrics.clone())),
+            audit: Arc::new(Audit::new(
+                writes.clone(),
+                usage_reads.clone(),
+                metrics.clone(),
+            )),
             catalog: Arc::new(Catalog::new(writes.clone())),
             rollup: Arc::new(rollup::Rollup::new(writes)),
             metrics,
@@ -86,11 +91,24 @@ async fn query<T: Send + 'static>(
 }
 
 fn sql(error: rusqlite::Error) -> GatewayError {
-    GatewayError {
-        kind: ErrorKind::Unavailable,
-        detail: "operational database query or write failed".into(),
-        source: Some(error.into()),
-    }
+    crate::storage::database::sqlite_error(error)
+}
+
+fn sqlite_busy(error: &GatewayError) -> bool {
+    error.source.as_ref().is_some_and(|source| {
+        source.chain().any(|cause| {
+            cause
+                .downcast_ref::<rusqlite::Error>()
+                .is_some_and(|sqlite| {
+                    matches!(
+                        sqlite.sqlite_error_code(),
+                        Some(
+                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                        )
+                    )
+                })
+        })
+    })
 }
 
 fn uncertain(error: rusqlite::Error) -> GatewayError {

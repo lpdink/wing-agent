@@ -1,0 +1,306 @@
+{
+  "model": {
+    "range": {
+      "since": "2026-02-01",
+      "until": "2026-02-03",
+      "data_since": "2026-02-01"
+    },
+    "group_by": "model",
+    "totals": {
+      "sessions": 3,
+      "user_messages": 3,
+      "human_messages": 1,
+      "llm_calls": 4,
+      "tool_calls": 2,
+      "tool_errors": 1,
+      "prompt_tokens": 138,
+      "completion_tokens": 12,
+      "cached_tokens": 8,
+      "llm_time_ms": 124,
+      "tool_time_ms": 14
+    },
+    "rows": [
+      {
+        "sessions": 1,
+        "user_messages": 0,
+        "human_messages": 0,
+        "llm_calls": 1,
+        "tool_calls": 0,
+        "tool_errors": 0,
+        "prompt_tokens": 20,
+        "completion_tokens": 3,
+        "cached_tokens": 2,
+        "llm_time_ms": 31,
+        "tool_time_ms": 0,
+        "key": "/model-one",
+        "label": null,
+        "parent_session_id": null
+      },
+      {
+        "sessions": 1,
+        "user_messages": 0,
+        "human_messages": 0,
+        "llm_calls": 1,
+        "tool_calls": 0,
+        "tool_errors": 0,
+        "prompt_tokens": 7,
+        "completion_tokens": 3,
+        "cached_tokens": 2,
+        "llm_time_ms": 31,
+        "tool_time_ms": 0,
+        "key": "provider-one/model-two",
+        "label": "Model Two",
+        "parent_session_id": null
+      },
+      {
+        "sessions": 0,
+        "user_messages": 0,
+        "human_messages": 0,
+        "llm_calls": 1,
+        "tool_calls": 0,
+        "tool_errors": 0,
+        "prompt_tokens": 6,
+        "completion_tokens": 3,
+        "cached_tokens": 2,
+        "llm_time_ms": 31,
+        "tool_time_ms": 0,
+        "key": "provider-one/",
+        "label": null,
+        "parent_session_id": null
+      }
+    ],
+    "truncated": false
+  },
+  "tool": {
+    "range": {
+      "since": "2026-02-01",
+      "until": "2026-02-03",
+      "data_since": "2026-02-01"
+    },
+    "group_by": "tool",
+    "totals": {
+      "sessions": 3,
+      "user_messages": 3,
+      "human_messages": 1,
+      "llm_calls": 4,
+      "tool_calls": 2,
+      "tool_errors": 1,
+      "prompt_tokens": 138,
+      "completion_tokens": 12,
+      "cached_tokens": 8,
+      "llm_time_ms": 124,
+      "tool_time_ms": 14
+    },
+    "rows": [
+      {
+        "sessions": 1,
+        "user_messages": 0,
+        "human_messages": 0,
+        "llm_calls": 0,
+        "tool_calls": 1,
+        "tool_errors": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cached_tokens": 0,
+        "llm_time_ms": 0,
+        "tool_time_ms": 9,
+        "key": "Read",
+        "label": null,
+        "parent_session_id": null
+      }
+    ],
+    "truncated": false
+  },
+  "session": {
+    "range": {
+      "since": "2026-02-01",
+      "until": "2026-02-03",
+      "data_since": "2026-02-01"
+    },
+    "group_by": "session",
+    "totals": {
+      "sessions": 3,
+      "user_messages": 3,
+      "human_messages": 1,
+      "llm_calls": 4,
+      "tool_calls": 2,
+      "tool_errors": 1,
+      "prompt_tokens": 138,
+      "completion_tokens": 12,
+      "cached_tokens": 8,
+      "llm_time_ms": 124,
+      "tool_time_ms": 14
+    },
+    "rows": [
+      {
+        "sessions": 1,
+        "user_messages": 2,
+        "human_messages": 1,
+        "llm_calls": 2,
+        "tool_calls": 1,
+        "tool_errors": 0,
+        "prompt_tokens": 27,
+        "completion_tokens": 6,
+        "cached_tokens": 4,
+        "llm_time_ms": 62,
+        "tool_time_ms": 9,
+        "key": "root",
+        "label": null,
+        "parent_session_id": null
+      },
+      {
+        "sessions": 1,
+        "user_messages": 1,
+        "human_messages": 0,
+        "llm_calls": 0,
+        "tool_calls": 1,
+        "tool_errors": 1,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cached_tokens": 0,
+        "llm_time_ms": 0,
+        "tool_time_ms": 5,
+        "key": "child",
+        "label": null,
+        "parent_session_id": "root"
+      }
+    ],
+    "truncated": false
+  },
+  "workspace": {
+    "range": {
+      "since": "2026-02-01",
+      "until": "2026-02-03",
+      "data_since": "2026-02-01"
+    },
+    "group_by": "workspace",
+    "totals": {
+      "sessions": 3,
+      "user_messages": 3,
+      "human_messages": 1,
+      "llm_calls": 4,
+      "tool_calls": 2,
+      "tool_errors": 1,
+      "prompt_tokens": 138,
+      "completion_tokens": 12,
+      "cached_tokens": 8,
+      "llm_time_ms": 124,
+      "tool_time_ms": 14
+    },
+    "rows": [
+      {
+        "sessions": 2,
+        "user_messages": 3,
+        "human_messages": 1,
+        "llm_calls": 2,
+        "tool_calls": 2,
+        "tool_errors": 1,
+        "prompt_tokens": 27,
+        "completion_tokens": 6,
+        "cached_tokens": 4,
+        "llm_time_ms": 62,
+        "tool_time_ms": 14,
+        "key": "/fixture/root",
+        "label": null,
+        "parent_session_id": null
+      }
+    ],
+    "truncated": false
+  },
+  "agent": {
+    "range": {
+      "since": "2026-02-01",
+      "until": "2026-02-03",
+      "data_since": "2026-02-01"
+    },
+    "group_by": "agent",
+    "totals": {
+      "sessions": 3,
+      "user_messages": 3,
+      "human_messages": 1,
+      "llm_calls": 4,
+      "tool_calls": 2,
+      "tool_errors": 1,
+      "prompt_tokens": 138,
+      "completion_tokens": 12,
+      "cached_tokens": 8,
+      "llm_time_ms": 124,
+      "tool_time_ms": 14
+    },
+    "rows": [
+      {
+        "sessions": 2,
+        "user_messages": 3,
+        "human_messages": 1,
+        "llm_calls": 2,
+        "tool_calls": 2,
+        "tool_errors": 1,
+        "prompt_tokens": 27,
+        "completion_tokens": 6,
+        "cached_tokens": 4,
+        "llm_time_ms": 62,
+        "tool_time_ms": 14,
+        "key": "default",
+        "label": null,
+        "parent_session_id": null
+      }
+    ],
+    "truncated": false
+  },
+  "origin": {
+    "range": {
+      "since": "2026-02-01",
+      "until": "2026-02-03",
+      "data_since": "2026-02-01"
+    },
+    "group_by": "origin",
+    "totals": {
+      "sessions": 3,
+      "user_messages": 3,
+      "human_messages": 1,
+      "llm_calls": 4,
+      "tool_calls": 2,
+      "tool_errors": 1,
+      "prompt_tokens": 138,
+      "completion_tokens": 12,
+      "cached_tokens": 8,
+      "llm_time_ms": 124,
+      "tool_time_ms": 14
+    },
+    "rows": [
+      {
+        "sessions": 1,
+        "user_messages": 2,
+        "human_messages": 1,
+        "llm_calls": 2,
+        "tool_calls": 1,
+        "tool_errors": 0,
+        "prompt_tokens": 27,
+        "completion_tokens": 6,
+        "cached_tokens": 4,
+        "llm_time_ms": 62,
+        "tool_time_ms": 9,
+        "key": "me",
+        "label": null,
+        "parent_session_id": null
+      },
+      {
+        "sessions": 1,
+        "user_messages": 1,
+        "human_messages": 0,
+        "llm_calls": 0,
+        "tool_calls": 1,
+        "tool_errors": 1,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cached_tokens": 0,
+        "llm_time_ms": 0,
+        "tool_time_ms": 5,
+        "key": "agents",
+        "label": null,
+        "parent_session_id": null
+      }
+    ],
+    "truncated": false
+  }
+}

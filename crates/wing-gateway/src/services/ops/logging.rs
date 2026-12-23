@@ -12,6 +12,20 @@ use tracing_subscriber::{
     registry::LookupSpan,
 };
 
+/// Emit operational milestones at the producer's Rust file and line.
+#[macro_export]
+macro_rules! ops_log {
+    (openai_stream_headers) => {
+        ::tracing::info!("[DONE] openai_compat response header received")
+    };
+    (openai_sync_completed) => {
+        ::tracing::info!("[DONE] openai_compat sync call")
+    };
+    (session_evicted, $session_id:expr, $reason:expr) => {
+        ::tracing::info!("Session evicted: {} ({})", $session_id, $reason)
+    };
+}
+
 const CORRELATION: &str = "wing_session";
 
 pub fn session_span(session_id: &str, request_id: Option<&str>) -> Span {

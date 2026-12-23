@@ -1,29 +1,35 @@
 use std::{
+    io::{self, BufWriter, Write},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use axum::{
     Json, Router,
+    body::Body,
     extract::{RawQuery, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
+use bytes::Bytes;
+use futures_util::StreamExt;
 use serde_json::{Value, json};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio_stream::wrappers::ReceiverStream;
 
 use crate::boundary::{CancellationToken, ErrorKind, GatewayError};
 
 use crate::services::Services;
 
-use super::{ErrorSignal, MetricsSource, Ops, query, usage};
+use super::{MetricsSource, Ops, query, usage};
 
 #[derive(Clone)]
 struct Routes {
     binding: Binding,
     usage_slots: Arc<Semaphore>,
     scrape_slots: Arc<Semaphore>,
+    stream_slots: Arc<Semaphore>,
 }
 
 #[derive(Clone)]
@@ -71,6 +77,7 @@ fn register_routes(binding: Binding) -> Router<()> {
             binding,
             usage_slots: Arc::new(Semaphore::new(4)),
             scrape_slots: Arc::new(Semaphore::new(2)),
+            stream_slots: Arc::new(Semaphore::new(2)),
         })
 }
 
@@ -163,7 +170,6 @@ async fn usage(State(state): State<Routes>, RawQuery(raw): RawQuery) -> Response
         Err(err) => return gateway_error(err),
     };
     let (report, slot) = if source.database_ready() == Some(false) {
-        ops.metrics.error(ErrorSignal::DatabaseDegraded);
         let empty = tokio::task::spawn_blocking(move || (usage::empty(request), slot)).await;
         match empty {
             Ok(report) => report,
@@ -173,19 +179,6 @@ async fn usage(State(state): State<Routes>, RawQuery(raw): RawQuery) -> Response
         if let Err(err) = ops.audit.flush(&cancel).await {
             return gateway_error(err);
         }
-        let rebuild = cancel.child_token();
-        let rebuild_guard = rebuild.clone().drop_guard();
-        match tokio::time::timeout(Duration::from_millis(500), ops.rollup.advance(8, &rebuild))
-            .await
-        {
-            Ok(Err(err)) => {
-                ops.metrics.error(ErrorSignal::UsageRollupFailed);
-                tracing::warn!(?err, "usage rollup could not advance, querying audit facts");
-            }
-            Err(_) => tracing::debug!("usage rollup still pending, querying audit facts"),
-            Ok(Ok(_)) => {}
-        }
-        drop(rebuild_guard);
         let deadline = Instant::now() + Duration::from_secs(5);
         let reader_cancel = cancel.clone();
         let read = query(ops.usage_reads.as_ref(), &cancel, move |conn| {
@@ -202,6 +195,16 @@ async fn usage(State(state): State<Routes>, RawQuery(raw): RawQuery) -> Response
             Err(err) => return gateway_error(err),
         }
     };
+    if report.cold {
+        ops.rollup.requested.notify_one();
+    }
+    if report.needs_streaming() {
+        let Ok(stream_slot) = state.stream_slots.try_acquire_owned() else {
+            return overloaded();
+        };
+        drop(slot);
+        return stream_usage(report, stream_slot);
+    }
     let encoded = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         encode(&report)
@@ -211,6 +214,52 @@ async fn usage(State(state): State<Routes>, RawQuery(raw): RawQuery) -> Response
     match encoded {
         Ok(body) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
         Err(err) => gateway_error(err),
+    }
+}
+
+fn stream_usage(report: usage::Report, slot: OwnedSemaphorePermit) -> Response {
+    let (send, chunks) = mpsc::channel(2);
+    let worker = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let mut buffer = BufWriter::with_capacity(32 * 1024, UsageChunks(send));
+        let result = serde_json::to_writer(&mut buffer, &report)
+            .map_err(io::Error::other)
+            .and_then(|()| buffer.flush());
+        let _ = buffer.into_parts();
+        result
+    });
+    let settled = futures_util::stream::once(async move {
+        match worker.await {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(error),
+            Err(error) => Some(io::Error::other(encoding_task_error(error))),
+        }
+        .map(|error| {
+            tracing::warn!(%error, "streaming usage response failed");
+            Err(error)
+        })
+    })
+    .filter_map(std::future::ready);
+    let body = Body::from_stream(ReceiverStream::new(chunks).map(Ok).chain(settled));
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+struct UsageChunks(mpsc::Sender<Bytes>);
+
+impl Write for UsageChunks {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let chunk = Bytes::copy_from_slice(bytes);
+        tokio::runtime::Handle::current()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), self.0.send(chunk)).await
+            })
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
