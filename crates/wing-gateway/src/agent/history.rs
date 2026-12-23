@@ -729,7 +729,7 @@ impl History {
                     record
                         .boundary
                         .as_ref()
-                        .is_some_and(|boundary| self.records.contains_key(boundary))
+                        .is_some_and(|boundary| self.descends_from(boundary, id))
                 }) {
                     compactions.insert(uuid);
                 } else {
