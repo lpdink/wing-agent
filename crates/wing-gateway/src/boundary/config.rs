@@ -87,6 +87,11 @@ pub trait ConfigSource: Send + Sync {
         self.snapshot()
     }
 
+    /// Provider defaults come from the generation that can actually accept calls.
+    fn runtime_provider(&self, name: &str) -> Result<Arc<ProviderConfig>> {
+        self.snapshot()?.provider(name)
+    }
+
     fn prompt_source(&self) -> Option<&dyn PromptSource> {
         None
     }

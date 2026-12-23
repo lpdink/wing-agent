@@ -69,9 +69,23 @@ pub(super) fn validate_kinds(kinds: Option<&BTreeSet<String>>) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn executable_tools(installed: &crate::agent::InstalledConfiguration) -> Vec<String> {
+    installed
+        .executable_tools
+        .iter()
+        .map(|tool| tool.effective_llm_name().to_owned())
+        .collect()
+}
+
 pub(super) fn tools(live: &Live, settings: &AgentSettings) -> Vec<String> {
-    let control = live.control.lock().unwrap().port.clone();
-    control.request_snapshot().map_or_else(
+    let control = live.control.lock().unwrap().clone();
+    if let Some(installed) = control
+        .native
+        .and_then(|native| native.installed_configuration().ok())
+    {
+        return executable_tools(&installed);
+    }
+    control.port.request_snapshot().map_or_else(
         |_| settings.tool_refs.clone(),
         |snapshot| {
             snapshot

@@ -123,19 +123,21 @@ impl SessionHttp for Sessions {
         let (snapshot, tools, installed) = {
             let _gate = live.gate.lock(cancel).await?;
             let snapshot = Snapshot::capture(&live.state.lock().unwrap());
-            let tools = projection::tools(&live, &snapshot.settings);
             let control = live.control.lock().unwrap().native.clone();
             let installed = control
                 .map(|control| control.installed_configuration())
                 .transpose()?;
+            let tools = installed.as_ref().map_or_else(
+                || projection::tools(&live, &snapshot.settings),
+                projection::executable_tools,
+            );
             (snapshot, tools, installed)
         };
         let provider = self
             .core
             .deps
             .config
-            .snapshot()?
-            .provider(&snapshot.settings.model.provider_name)?;
+            .runtime_provider(&snapshot.settings.model.provider_name)?;
         let (thinking, effort) = effective_options(&snapshot.settings, &provider);
         self.core
             .project(cancel, move || {
@@ -650,6 +652,7 @@ impl Core {
         let (meta, settings, fields, settings_changed) =
             prepare_update(&*config, meta, previous.clone(), &update).await?;
         check_cancel(cancel)?;
+        let mut resource_error = None;
         if settings_changed {
             let mut owner = if compact_update {
                 live.agent.lock().await
@@ -680,8 +683,9 @@ impl Core {
                 install_agent(live, &mut owner, replacement)
             } else {
                 let agent = owner.as_mut().ok_or_else(missing)?;
-                configure_installed(live, agent.as_mut(), &settings, previous, &meta, cancel)
-                    .await?;
+                resource_error =
+                    configure_installed(live, agent.as_mut(), &settings, previous, &meta, cancel)
+                        .await?;
                 live.control.lock().unwrap().port = agent.control();
                 None
             };
@@ -708,7 +712,7 @@ impl Core {
                 false,
             ),
         );
-        Ok(())
+        resource_error.map_or(Ok(()), Err)
     }
 
     pub(super) async fn recover_history(
@@ -1376,10 +1380,12 @@ impl Core {
     ) -> Result<(i64, i64)> {
         let live = self.require_live(&context.session_id, cancel).await?;
         let gate = live.gate.lock(cancel).await?;
-        let mut agent = live
-            .agent
-            .try_lock()
-            .map_err(|_| error(ErrorKind::Conflict, "session agent is in use"))?;
+        let mut agent = live.agent.try_lock().map_err(|_| {
+            error(
+                ErrorKind::Conflict,
+                "session is not idle; interrupt the running turn before compacting",
+            )
+        })?;
         let agent = agent.as_mut().ok_or_else(missing)?;
         let operation = ControlOperation::new(&live.stop);
         let token = operation.cancel.clone();
@@ -1394,7 +1400,10 @@ impl Core {
                 || !state.queue.is_empty()
                 || state.idle_interrupts != 0
             {
-                return Err(error(ErrorKind::Conflict, "session is busy"));
+                return Err(error(
+                    ErrorKind::Conflict,
+                    "session is not idle; interrupt the running turn before compacting",
+                ));
             }
             state.compact = Some(operation.clone());
             state.compact_invalidated = false;
@@ -1765,18 +1774,22 @@ pub(super) async fn configure_installed(
     previous: AgentSettings,
     meta: &Document,
     cancel: &CancellationToken,
-) -> Result<()> {
+) -> Result<Option<crate::boundary::GatewayError>> {
     let tip = live.state.lock().unwrap().tip.clone();
     let applied = super::native::with_owner(live, agent.configure(settings.clone(), cancel)).await;
     let reminder_confirmed = live.state.lock().unwrap().tip != tip;
-    if let Err(error) = applied
-        && !error
-            .source
-            .as_ref()
-            .is_some_and(|source| source.is::<crate::agent::ConfigurationCommitted>())
-    {
-        return Err(error);
-    }
+    let resource_error = match applied {
+        Ok(()) => None,
+        Err(error)
+            if error
+                .source
+                .as_ref()
+                .is_some_and(|source| source.is::<crate::agent::ConfigurationCommitted>()) =>
+        {
+            Some(error)
+        }
+        Err(error) => return Err(error),
+    };
     let mut committed = if reminder_confirmed {
         live.write_metadata(meta).await
     } else {
@@ -1807,7 +1820,7 @@ pub(super) async fn configure_installed(
         }
         return Err(error);
     }
-    Ok(())
+    Ok(resource_error)
 }
 
 async fn commit_settings(live: &Live, meta: &Document, cancel: &CancellationToken) -> Result<()> {
@@ -2033,7 +2046,7 @@ fn remap(mut records: Vec<Document>) -> (Vec<Document>, HashSet<String>) {
 fn rewind_node(history: &history::History, target: &str) -> Result<(Document, String)> {
     let target = history
         .get(target)
-        .ok_or_else(|| invalid("rewind target not found"))?;
+        .ok_or_else(|| invalid(&format!("rewind target {target:?} not found")))?;
     if str_field(&target, "role") == Some("event") {
         return Err(invalid("rewind target is not a message"));
     }

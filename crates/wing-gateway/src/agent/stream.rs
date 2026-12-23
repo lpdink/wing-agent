@@ -151,8 +151,11 @@ impl Runtime {
         cancel: &CancellationToken,
     ) -> Result<Generation> {
         self.refresh_request_configuration(None, cancel).await?;
-        let config = self.factory.deps.config.snapshot()?;
-        let provider = config.provider(&self.settings.model.provider_name)?;
+        let provider = self
+            .factory
+            .deps
+            .config
+            .runtime_provider(&self.settings.model.provider_name)?;
         let retries = (provider
             .options
             .get("max_retries")

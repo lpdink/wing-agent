@@ -261,6 +261,8 @@ impl Sessions {
                     && let Some(writer) = writer.as_mut()
                 {
                     writer.apply_resource_refresh(cancel).await?;
+                } else {
+                    live.ready.notify_one();
                 }
                 Ok(())
             }
@@ -504,7 +506,7 @@ impl Core {
             }) => (Some((template, settings)), stage),
             None => (None, None),
         };
-        let (template, settings, aligned) = if let Some((template, settings)) = inherited {
+        let (template, mut settings, aligned) = if let Some((template, settings)) = inherited {
             (template, settings, None)
         } else {
             let config = self.deps.config.snapshot()?;
@@ -527,6 +529,37 @@ impl Core {
             };
             (template, settings, aligned)
         };
+        if !creating
+            && meta.get("tools").is_some_and(Value::is_array)
+            && let Some(native) = &self.native
+        {
+            let mut resolved = Vec::with_capacity(settings.tool_refs.len());
+            let had_tools = !settings.tool_refs.is_empty();
+            for reference in std::mem::take(&mut settings.tool_refs) {
+                match native.tools.resolve(&reference) {
+                    Ok(_) => resolved.push(reference),
+                    Err(err)
+                        if matches!(err.kind, ErrorKind::NotFound | ErrorKind::InvalidInput) =>
+                    {
+                        tracing::warn!(
+                            session_id = id,
+                            tool = reference,
+                            "recorded tool is unavailable"
+                        );
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            settings.tool_refs = if had_tools && resolved.is_empty() {
+                self.deps
+                    .config
+                    .snapshot()?
+                    .template(Some(&template))?
+                    .tool_refs
+            } else {
+                resolved
+            };
+        }
         if creating && !meta.contains_key("creation") {
             put(&mut meta, "template_name", template.clone().into());
             let created_at = str_field(&meta, "last_interaction").map_or_else(now, str::to_owned);
@@ -666,7 +699,30 @@ impl Core {
                 ops.metrics.session_hydrated();
             }
         }
+        let mut writer = live.agent.lock().await;
         self.live.lock().unwrap().insert(id, live.clone());
+        let control = live.control.lock().unwrap().native.clone();
+        if let Some(control) = control {
+            let refresh = async {
+                let installed = control.installed_configuration()?;
+                if installed.resources.generation
+                    != self.deps.config.latest_snapshot()?.generation_id()
+                {
+                    let stop = live.stop.clone();
+                    let port = live.control.lock().unwrap().port.clone();
+                    port.refresh_resources(&stop).await?;
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(error) = refresh {
+                live.resource_failure(&error);
+            }
+        }
+        if let Some(writer) = writer.as_mut() {
+            live.install_prepared_resources(writer.as_mut()).await;
+        }
+        drop(writer);
         *live.worker.lock().unwrap() = Some(tokio::spawn({
             let live = live.clone();
             async move {
@@ -819,7 +875,9 @@ impl Core {
         live.state.lock().unwrap().require_open()?;
         let mut meta = (*live.state.lock().unwrap().meta).clone();
         let (_, changed) = metadata::apply_tags(live.id(), &mut meta, request.tags, Vec::new())?;
-        if let Some(agent) = request.agent {
+        if let Some(agent) = request.agent
+            && (agent.model_id.is_some() || agent.effort.is_some() || agent.tools.is_some())
+        {
             let mut settings = live.state.lock().unwrap().settings.clone();
             let config = self.deps.config.snapshot()?;
             if let Some(id) = agent.model_id {
@@ -860,6 +918,7 @@ impl Core {
             }
         }
         let previous = live.state.lock().unwrap().settings.clone();
+        let mut resource_error = None;
         if self.native.is_none() && settings.tool_refs != previous.tool_refs {
             let replacement = self
                 .open_replacement(live, settings.clone(), live.log.clone(), cancel)
@@ -875,7 +934,7 @@ impl Core {
             let agent = agent
                 .as_mut()
                 .ok_or_else(|| error(ErrorKind::Conflict, "session agent closed"))?;
-            operations::configure_installed(
+            resource_error = operations::configure_installed(
                 live,
                 agent.as_mut(),
                 &settings,
@@ -893,7 +952,7 @@ impl Core {
             state.apply_permission = false;
         }
         live.notify_list();
-        Ok(())
+        resource_error.map_or(Ok(()), Err)
     }
 
     async fn normalize_message(&self, message: &mut InboundMessage) -> Result<()> {

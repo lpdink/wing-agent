@@ -118,6 +118,29 @@ struct Assembler {
     staged: SyncMutex<Weak<Runtime>>,
 }
 
+struct SessionConfig {
+    source: Arc<config::RuntimeConfigSource>,
+    provider: Arc<Provider>,
+}
+
+impl crate::boundary::config::ConfigSource for SessionConfig {
+    fn snapshot(&self) -> Result<Arc<dyn crate::boundary::config::ConfigSnapshot>> {
+        self.source.snapshot()
+    }
+
+    fn latest_snapshot(&self) -> Result<Arc<dyn crate::boundary::config::ConfigSnapshot>> {
+        self.source.latest_snapshot()
+    }
+
+    fn prompt_source(&self) -> Option<&dyn crate::boundary::config::PromptSource> {
+        self.source.prompt_source()
+    }
+
+    fn runtime_provider(&self, name: &str) -> Result<Arc<crate::boundary::config::ProviderConfig>> {
+        self.provider.runtime_config(name)
+    }
+}
+
 #[async_trait]
 impl RuntimeAssembler for Assembler {
     async fn configure_log(&self, level: &str, stop: &CancellationToken) -> Result<()> {
@@ -187,7 +210,10 @@ impl RuntimeAssembler for Assembler {
             storage.clone(),
             config.clone(),
             AgentDependencies {
-                config: config.clone(),
+                config: Arc::new(SessionConfig {
+                    source: config.clone(),
+                    provider: provider.clone(),
+                }),
                 provider: managed.port.clone(),
                 tools: tools.clone(),
                 cache,
@@ -196,6 +222,7 @@ impl RuntimeAssembler for Assembler {
             Some(memory.port.clone()),
             wake.clone(),
             ops.clone(),
+            tools.clone(),
         )
         .map_err(|error| assembly_failure("sessions", error))?;
         scope.register_drain(Arc::new(SettledShutdown(sessions.clone())))?;

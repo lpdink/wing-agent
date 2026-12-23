@@ -509,6 +509,18 @@ async fn upstream(
     }
 }
 
+async fn reload_loopback_config(config: &Arc<crate::config::ConfigService>) {
+    let before = config.current().unwrap().generation();
+    let report = config.reload().await.unwrap();
+    assert!(
+        report
+            .results
+            .iter()
+            .any(|step| step.name == "config.yaml" && step.ok)
+    );
+    assert_eq!(config.current().unwrap().generation(), before + 1);
+}
+
 const LOOPBACK_CHILD: &str = "WING_S4_COMPACT_LOOPBACK_SANDBOX";
 
 #[test]
@@ -2162,7 +2174,7 @@ async fn real_retry_and_cancel(
             tokio::fs::write(&rules, "rules loaded during retry")
                 .await
                 .unwrap();
-            assert!(config.reload().await.unwrap().ok);
+            reload_loopback_config(config).await;
         }
         let receipt = if scenario == "incomplete" || scenario == "transport" {
             opts.system_prompt = "settings queued at the draft cut".into();
@@ -2835,7 +2847,7 @@ async fn real_reload_during_tool_reminder(
             .await
             .unwrap();
         }
-        assert!(config.reload().await.unwrap().ok);
+        reload_loopback_config(config).await;
         assert!(config.current().unwrap().generation() > generation);
         assert!(
             control
@@ -2864,7 +2876,7 @@ async fn real_reload_during_tool_reminder(
             assert!(agent.tools.is_empty());
             assert!(control.request_snapshot().is_err());
             tokio::fs::write(&config_path, &valid_config).await.unwrap();
-            assert!(config.reload().await.unwrap().ok);
+            reload_loopback_config(config).await;
             agent
                 .refresh_request_configuration(None, &cancel)
                 .await

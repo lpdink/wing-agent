@@ -24,6 +24,7 @@ use crate::{
         event::Audience,
         services::WakeEvents,
         session::SessionDependencies,
+        tools::{ToolExecutor, ToolOutput, ToolRequest},
     },
     config::RuntimeConfigSource,
     services::ops::Ops,
@@ -45,19 +46,24 @@ pub fn new_integrated(
     memory: Option<Arc<dyn crate::boundary::services::MemoryAccess>>,
     wake: Arc<dyn WakeEvents>,
     ops: Arc<Ops>,
+    tools: Arc<crate::tools::Tools>,
 ) -> Result<Arc<Sessions>> {
     let owner = Arc::new(Owner {
         core: OnceLock::new(),
         ops: ops.clone(),
     });
-    agent.config = config.clone();
+    let tool_bridge = Arc::new(SessionTools {
+        tools,
+        sessions: OnceLock::new(),
+    });
+    agent.tools = tool_bridge.clone();
+    let source = agent.config.clone();
     let cache = agent.cache.clone();
-    let tools = agent.tools.clone();
     let agents = agent::new_staged(agent, config.clone(), owner.clone());
     let deps = SessionDependencies {
         file_store: storage.file.clone(),
         memory_store: storage.memory.clone(),
-        config,
+        config: source,
         agents: agents.clone(),
         memory,
         cache,
@@ -73,11 +79,52 @@ pub fn new_integrated(
         Some(Native {
             agents,
             storage,
-            tools,
+            tools: tool_bridge.clone(),
         }),
     );
     let _ = owner.core.set(Arc::downgrade(&sessions.core));
+    let _ = tool_bridge.sessions.set(Arc::downgrade(&sessions));
     Ok(sessions)
+}
+
+struct SessionTools {
+    tools: Arc<crate::tools::Tools>,
+    sessions: OnceLock<Weak<Sessions>>,
+}
+
+#[async_trait]
+impl ToolExecutor for SessionTools {
+    fn resolve(&self, reference: &str) -> Result<crate::boundary::model::ToolDefinition> {
+        self.tools.resolve(reference)
+    }
+
+    async fn execute(
+        &self,
+        mut request: ToolRequest,
+        cancel: CancellationToken,
+    ) -> Result<ToolOutput> {
+        let sessions =
+            self.sessions.get().and_then(Weak::upgrade).ok_or_else(|| {
+                error(ErrorKind::Unavailable, "tool session owner is unavailable")
+            })?;
+        let context = &request.context;
+        let live = sessions
+            .core
+            .live(&context.session_id)
+            .ok_or_else(|| error(ErrorKind::Unavailable, "tool session is no longer live"))?;
+        {
+            let state = live.state.lock().unwrap();
+            if !state.active.as_ref().is_some_and(|active| {
+                active.request == context.request_id && !active.cancel.is_cancelled()
+            }) {
+                return Err(error(ErrorKind::Cancelled, "tool turn is no longer active"));
+            }
+            request.yolo = state.settings.yolo;
+        }
+        self.tools
+            .execute_with_session_yolo(request, cancel, sessions)
+            .await
+    }
 }
 
 pub(super) struct OpenedAgent {

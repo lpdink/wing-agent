@@ -77,8 +77,12 @@ impl Factory {
     }
 
     pub(super) fn check_provider(&self, config: &dyn ConfigSnapshot, name: &str) -> Result<()> {
+        if self.reload_resources_explicitly {
+            self.deps.config.runtime_provider(name)?;
+            return Ok(());
+        }
         let provider = config.provider(name)?;
-        if self.config_service.is_none() && !self.reload_resources_explicitly {
+        if self.config_service.is_none() {
             return Ok(());
         }
 
@@ -189,11 +193,6 @@ impl Runtime {
             return Ok(());
         };
         let (prompt, steer) = prepared.as_ref();
-        let generation = prompt.resources.generation;
-        if self.factory.deps.config.latest_snapshot()?.generation_id() != generation {
-            refresh.finish(&prepared);
-            return Ok(());
-        }
         let current = self.control.stored_prefix()?.messages;
         let ready = prompt.clone();
         let messages = compute(&self.factory.workers, cancel, move || {
@@ -203,9 +202,7 @@ impl Runtime {
         })
         .await?;
         check_cancel(cancel)?;
-        if self.factory.deps.config.latest_snapshot()?.generation_id() == generation
-            && refresh.finish(&prepared)
-        {
+        if refresh.finish(&prepared) {
             self.prompt = prompt.clone();
             self.steer = *steer;
             self.install_prefix(messages);
@@ -363,7 +360,9 @@ impl Runtime {
         if !active {
             self.declared_tools = tools.clone();
         }
-        if let Some(refresh) = &self.control.resources {
+        if let Some(refresh) = &self.control.resources
+            && prompt_changed
+        {
             refresh.reset(settings.clone());
         }
         self.settings = Arc::new(settings);

@@ -930,6 +930,9 @@ impl Live {
             }
             let notified = self.ready.notified();
             let mut agent_guard = self.agent.lock().await;
+            if let Some(writer) = agent_guard.as_mut() {
+                self.install_prepared_resources(writer.as_mut()).await;
+            }
             let batch = {
                 let mut state = self.state.lock().unwrap();
                 if state.fenced
@@ -1012,6 +1015,7 @@ impl Live {
                         ))
                     }
                 };
+            self.install_prepared_resources(agent.as_mut()).await;
             drop(agent_guard);
             let signal = self.finish_turn(&request_id, outcome).await;
             finished.cancel();
@@ -1047,6 +1051,26 @@ impl Live {
             closing_result = closing_result.and(self.handoff(&*wake, signal).await);
         }
         closing_result
+    }
+
+    pub(super) async fn install_prepared_resources(&self, agent: &mut dyn Agent) {
+        if let Err(error) = agent.apply_resource_refresh(&self.stop).await {
+            self.resource_failure(&error);
+        }
+    }
+
+    pub(super) fn resource_failure(&self, error: &crate::boundary::GatewayError) {
+        tracing::warn!(session_id = self.id(), kind = ?error.kind, "session resource refresh failed");
+        self.bus.send(
+            &Audience::Session,
+            event(
+                self.id(),
+                "",
+                "notice",
+                object(json!({"message": "Could not refresh live session prompt resources"})),
+                false,
+            ),
+        );
     }
 
     fn wake_failure(&self, detail: &str) {

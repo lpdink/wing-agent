@@ -788,10 +788,18 @@ async fn force_failed_switches(
     );
 
     let mut broken = settings.clone();
-    broken.skill_patterns = vec!["[invalid".into()];
+    let oversized_rule = settings
+        .workspace
+        .as_ref()
+        .unwrap()
+        .join("oversized-rule.md");
+    tokio::fs::write(oversized_rule, "x".repeat(256 * 1024 + 1))
+        .await
+        .unwrap();
+    broken.rule_patterns = vec!["oversized-rule.md".into()];
     assert_eq!(
         agent.configure(broken, token).await.unwrap_err().kind,
-        ErrorKind::InvalidInput
+        ErrorKind::Overloaded
     );
 
     let mut bad_workspace = settings.clone();

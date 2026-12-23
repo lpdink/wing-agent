@@ -52,8 +52,10 @@ pub(super) fn validate_request_id(id: &str) -> Result<()> {
 }
 
 pub(super) fn validate_title(title: &str) -> Result<()> {
-    if title.trim().is_empty()
-        || title.chars().count() > 100
+    if title.trim().is_empty() {
+        return Err(invalid("session title must not be blank"));
+    }
+    if title.chars().count() > 100
         || title
             .chars()
             .any(|c| c.is_ascii_control() || matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}'))

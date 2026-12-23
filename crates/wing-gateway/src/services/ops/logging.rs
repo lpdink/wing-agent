@@ -27,7 +27,7 @@ pub fn keep_correlation(metadata: &tracing::Metadata<'_>, level: tracing::Level)
     (metadata.is_span() && metadata.name() == CORRELATION) || *metadata.level() <= level
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Correlation {
     session: String,
     request: String,
@@ -91,16 +91,20 @@ where
             meta.level()
         )?;
         if let Some(scope) = ctx.event_scope() {
-            for span in scope {
-                let extensions = span.extensions();
-                if let Some(correlation) = extensions.get::<Correlation>() {
-                    write!(writer, "[{}", correlation.session)?;
-                    if !correlation.request.is_empty() {
-                        write!(writer, " {}", correlation.request)?;
-                    }
-                    write!(writer, "] - ")?;
-                    break;
+            let mut identities =
+                scope.filter_map(|span| span.extensions().get::<Correlation>().cloned());
+            if let Some(mut identity) = identities.next() {
+                if identity.request.is_empty()
+                    && let Some(parent) = identities.next()
+                    && parent.session == identity.session
+                {
+                    identity.request = parent.request;
                 }
+                write!(writer, "[{}", identity.session)?;
+                if !identity.request.is_empty() {
+                    write!(writer, " {}", identity.request)?;
+                }
+                write!(writer, "] - ")?;
             }
         }
         if let Some(file) = meta.file() {
