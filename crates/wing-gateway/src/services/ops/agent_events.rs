@@ -155,3 +155,6 @@ impl AgentEvents {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
