@@ -1,7 +1,4 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 
 use futures_util::StreamExt;
 use serde_json::json;
@@ -47,15 +44,6 @@ impl Compactor {
         tracing::debug!(session_id = %self.context.session_id, mode = self.mode, ?signal, "agent compaction");
         if let Some(owner) = &self.owner {
             owner.compaction_observed(&self.context.session_id, self.mode, signal);
-        }
-    }
-
-    pub(super) fn background_failed(&self, reported: &AtomicBool, error: &GatewayError) {
-        if !reported.swap(true, Ordering::AcqRel) {
-            tracing::warn!(session_id = %self.context.session_id, %error, "background compact failed");
-            let _ = self.journal.publish(history::event(&self.context, "notice", object(json!({
-                "level": "warning", "message": "Background compaction failed. It will retry when the context is ready.",
-            }))));
         }
     }
 

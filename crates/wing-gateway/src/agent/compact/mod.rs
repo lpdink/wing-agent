@@ -224,7 +224,6 @@ pub(super) struct Compaction {
     pending: Option<Candidate>,
     job: Option<Job>,
     reported_failure: Arc<AtomicBool>,
-    reported_capacity: AtomicBool,
     aux_uncertain: bool,
 }
 
@@ -666,7 +665,7 @@ impl Runtime {
         safe_cut(records, end)
     }
 
-    fn background_failed(&self, context: &RequestContext, error: &GatewayError) {
+    pub(super) fn background_failed(&self, context: &RequestContext, error: &GatewayError) {
         report_background_failure(
             &self.compactor(context, "auto"),
             &self.compaction.reported_failure,
@@ -920,8 +919,8 @@ impl Runtime {
             return Ok(());
         }
         let Ok(slot) = BACKGROUND_SLOTS.try_acquire() else {
-            self.compactor(context, "auto").background_failed(
-                &self.compaction.reported_capacity,
+            self.background_failed(
+                context,
                 &GatewayError::new(
                     ErrorKind::Overloaded,
                     "background compaction capacity exhausted",
@@ -929,9 +928,6 @@ impl Runtime {
             );
             return Ok(());
         };
-        self.compaction
-            .reported_capacity
-            .store(false, Ordering::Release);
         let plan = self.plan_compaction(cut, None)?;
         let compactor = self.compactor(context, "auto");
         let stop = CancellationToken::new();

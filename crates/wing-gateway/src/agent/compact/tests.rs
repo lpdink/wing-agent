@@ -1757,8 +1757,8 @@ async fn failed_auto_generation_is_visible_and_next_attempt_uses_local_measureme
 }
 
 #[tokio::test]
-async fn a_rejected_background_notice_does_not_suppress_the_next_failure() {
-    let f = Fixture::new(vec![vec![], vec![], vec![]]);
+async fn capacity_and_worker_failures_share_one_retryable_background_notice() {
+    let f = Fixture::new(vec![vec![], vec![]]);
     let cancel = CancellationToken::new();
     seed(
         &f.log,
@@ -1772,8 +1772,14 @@ async fn a_rejected_background_notice_does_not_suppress_the_next_failure() {
         .open_runtime(session(&f, f.log.clone(), tiny_window()), None, &cancel)
         .await
         .unwrap();
+    let capacity = GatewayError::new(
+        ErrorKind::Overloaded,
+        "background compaction capacity exhausted",
+    );
     *f.bus.reject.lock().unwrap() = Some("notice");
-    for request in ["rejected", "delivered", "duplicate"] {
+    agent.background_failed(&context("rejected-capacity"), &capacity);
+    *f.bus.reject.lock().unwrap() = None;
+    for request in ["delivered", "duplicate"] {
         let context = context(request);
         agent
             .prepare_window(&context, false, &cancel)
@@ -1786,8 +1792,8 @@ async fn a_rejected_background_notice_does_not_suppress_the_next_failure() {
                 .unwrap()
                 .is_none()
         );
-        *f.bus.reject.lock().unwrap() = None;
     }
+    agent.background_failed(&context("duplicate-capacity"), &capacity);
     let events = f.bus.events.lock().unwrap();
     let warnings = events
         .iter()

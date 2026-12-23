@@ -1122,6 +1122,84 @@ async fn ask_expires_and_keeps_a_tool_result() {
 }
 
 #[tokio::test]
+async fn bash_result_counts_approval_time_without_extending_process_timing() {
+    let mut fixture = Fixture::new(vec![
+        call_script(vec![ContentBlock::ToolUse(ToolCall {
+            id: "bash".into(),
+            name: "Bash".into(),
+            arguments: object(json!({"command": "printf ran > marker", "timeout": 1})),
+            arguments_error: None,
+        })]),
+        text("handled"),
+    ]);
+    let config = Arc::new(Config(object(json!({"steer": true, "retries": 1}))));
+    let optional = Arc::new(OptionalPorts {
+        path: fixture.temp.path().join("spill.txt"),
+        fail_spill: false,
+    });
+    let tools = crate::tools::new_with_bash_timing(config.clone(), optional.clone()).unwrap();
+    fixture.factory = new(AgentDependencies {
+        config,
+        provider: fixture.provider.clone(),
+        tools,
+        cache: optional.clone(),
+        spills: optional,
+    })
+    .unwrap();
+    let mut policy = settings();
+    policy.tool_refs = vec!["Bash".into()];
+    policy.yolo = false;
+    let mut agent = fixture.open(policy).await;
+    let control = agent.control();
+    let input = fixture.input("bash-approval");
+    let task = tokio::spawn(async move { agent.run_turn(input, CancellationToken::new()).await });
+    fixture.bus.wait_for("ask").await;
+    let marker = fixture.temp.path().join("marker");
+    assert!(!marker.exists());
+    assert!(
+        !fixture
+            .bus
+            .kinds()
+            .contains(&"tool_execution_timing".into())
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    control
+        .answer(
+            FeedbackAnswer {
+                context: context("approve"),
+                tool_call_id: "bash".into(),
+                content: "Dangerous command: y".into(),
+                origin_session_id: None,
+            },
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled(task.await.unwrap())["subtype"], "success");
+    assert_eq!(tokio::fs::read_to_string(marker).await.unwrap(), "ran");
+    let events = fixture.bus.events.lock().unwrap();
+    let timings: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "tool_execution_timing")
+        .collect();
+    assert_eq!(timings.len(), 2);
+    assert_eq!(timings[0].fields["timing"]["running"], true);
+    let finish = &timings[1].fields["timing"];
+    assert_eq!(finish["running"], false);
+    assert_eq!(finish["timeout_secs"].as_f64(), Some(1.0));
+    let result = events
+        .iter()
+        .find(|event| event.kind == "tool_call_result")
+        .unwrap();
+    assert_eq!(result.fields["tool_call_id"], "bash");
+    assert_eq!(result.fields["tool_success"], true);
+    assert!(
+        result.fields["duration_ms"].as_u64().unwrap()
+            >= finish["elapsed_ms"].as_u64().unwrap() + 50
+    );
+}
+
+#[tokio::test]
 async fn interruption_waits_for_executor_and_keeps_confirmed_sibling() {
     let fixture = Fixture::new(vec![
         call_script(vec![tool("blocked", "block"), tool("written", "write")]),
@@ -1148,6 +1226,26 @@ async fn interruption_waits_for_executor_and_keeps_confirmed_sibling() {
     assert!(matches!(result.unwrap(), TurnOutcome::Interrupted));
     let mut records = fixture.log.all().await;
     assert_chain(&records);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|row| row["role"] == "tool")
+            .map(|row| row["tool_call_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["blocked", "written"]
+    );
+    {
+        let events = fixture.bus.events.lock().unwrap();
+        let results: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "tool_result_turn")
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].fields["tool_use_id"], "written");
+        assert!(!results[0].fields.contains_key("interrupted"));
+        assert_eq!(results[1].fields["tool_use_id"], "blocked");
+        assert_eq!(results[1].fields["interrupted"], true);
+    }
     assert!(records.iter().any(|r| {
         r.get("tool_call_id").is_some_and(|id| id == "blocked")
             && r.get("content")
@@ -1509,6 +1607,42 @@ async fn fact_failure_and_broadcast_failure_keep_real_effect_but_differ_on_disk(
         );
         assert_chain(&rows);
     }
+}
+
+#[tokio::test]
+async fn rejected_tool_result_publication_does_not_repeat_a_committed_write() {
+    let fixture = Fixture::new(vec![
+        call_script(vec![tool("written", "write")]),
+        text("recovered"),
+    ]);
+    let mut agent = fixture.open(settings()).await;
+    *fixture.bus.reject.lock().unwrap() = Some("tool_call_result");
+    let outcome = agent
+        .run_turn(fixture.input("write"), CancellationToken::new())
+        .await;
+    assert!(
+        matches!(outcome, Err(error) if error.kind == ErrorKind::Lagged
+        && error.detail.contains("tool written result publication failed"))
+    );
+    assert_eq!(
+        tokio::fs::read_to_string(fixture.temp.path().join("written.txt"))
+            .await
+            .unwrap(),
+        "real file output"
+    );
+    let records = fixture.log.all().await;
+    let tool_results: Vec<_> = records.iter().filter(|row| row["role"] == "tool").collect();
+    assert_eq!(tool_results.len(), 1);
+    assert_eq!(tool_results[0]["tool_call_id"], "written");
+    assert_eq!(tool_results[0]["tool_success"], true);
+    assert_chain(&records);
+
+    *fixture.bus.reject.lock().unwrap() = None;
+    let outcome = agent
+        .run_turn(fixture.input("next input"), CancellationToken::new())
+        .await;
+    assert_eq!(settled(outcome)["result"], "recovered");
+    assert_eq!(fixture.tools.invocations.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

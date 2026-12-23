@@ -41,13 +41,7 @@ struct Invocation {
     lifetime: CancellationToken,
     failure: Mutex<Option<GatewayError>>,
     hint: Mutex<Option<String>>,
-    bash_timing: Option<Mutex<BashTiming>>,
-}
-
-#[derive(Default)]
-struct BashTiming {
-    running: Option<(Instant, f64)>,
-    elapsed: Option<u64>,
+    bash_timing: Option<Mutex<Option<(Instant, f64)>>>,
 }
 
 impl Invocation {
@@ -198,10 +192,8 @@ impl Invocation {
             .filter(|value| *value > 0.0)
             .ok_or_else(invalid)?;
         let mut state = state.lock().unwrap();
-        self.publish_timing(running, elapsed, Some(timeout))?;
-        state.running = running.then(|| (Instant::now(), timeout));
-        state.elapsed = Some(elapsed);
-        Ok(())
+        *state = running.then(|| (Instant::now(), timeout));
+        self.publish_timing(running, elapsed, Some(timeout))
     }
 
     fn publish_timing(&self, running: bool, elapsed: u64, timeout: Option<f64>) -> Result<()> {
@@ -215,19 +207,14 @@ impl Invocation {
         ))
     }
 
-    fn finish_timing(&self, started: Instant) -> Option<u64> {
-        let Some(state) = &self.bash_timing else {
-            let elapsed = elapsed_ms(started);
+    fn finish_timing(&self, elapsed: u64) {
+        if let Some(state) = &self.bash_timing {
+            if let Some((process_started, timeout)) = state.lock().unwrap().take() {
+                let _ = self.publish_timing(false, elapsed_ms(process_started), Some(timeout));
+            }
+        } else {
             let _ = self.publish_timing(false, elapsed, None);
-            return Some(elapsed);
-        };
-        let mut state = state.lock().unwrap();
-        if let Some((started, timeout)) = state.running.take() {
-            let elapsed = elapsed_ms(started);
-            let _ = self.publish_timing(false, elapsed, Some(timeout));
-            state.elapsed = Some(elapsed);
         }
-        state.elapsed
     }
 
     async fn ask(&self, request: Ask, cancel: CancellationToken) -> Result<String> {
@@ -515,8 +502,8 @@ impl Runtime {
         calls: &[ToolCall],
         generation: &AgentSettings,
         cancel: &CancellationToken,
-    ) -> Vec<Execution> {
-        let mut executions = stream::iter((0..calls.len()).map(|index| async move {
+    ) -> Vec<(usize, Execution)> {
+        stream::iter((0..calls.len()).map(|index| async move {
             (
                 index,
                 self.execute_tool(context, &calls[index], generation, cancel)
@@ -524,13 +511,8 @@ impl Runtime {
             )
         }))
         .buffer_unordered(TOOL_CONCURRENCY)
-        .collect::<Vec<_>>()
-        .await;
-        executions.sort_unstable_by_key(|(index, _)| *index);
-        executions
-            .into_iter()
-            .map(|(_, execution)| execution)
-            .collect()
+        .collect()
+        .await
     }
 
     async fn execute_tool(
@@ -587,9 +569,20 @@ impl Runtime {
         let bounded = self.limit_tool_result(context, content).await;
         execution.output.content = bounded.live;
         execution.record_content = bounded.record;
-        let _ = self
+        if let Err(error) = self
             .journal
-            .publish(execution.result_event(context, model, call));
+            .publish(execution.result_event(context, model, call))
+        {
+            execution.failure.get_or_insert_with(|| {
+                GatewayError::new(
+                    ErrorKind::Lagged,
+                    format!(
+                        "tool {} result publication failed: {}",
+                        call.id, error.detail
+                    ),
+                )
+            });
+        }
         execution
     }
 
@@ -687,7 +680,9 @@ impl Runtime {
             ))
         });
         let failure = invocation.close().await;
-        let elapsed = invocation.finish_timing(started);
+        let elapsed = elapsed_ms(started);
+        invocation.finish_timing(elapsed);
+        let elapsed = Some(elapsed);
         let hint = invocation.hint.lock().unwrap().take();
         match result {
             Ok(output) => Execution {

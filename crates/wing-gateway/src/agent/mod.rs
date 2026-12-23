@@ -533,10 +533,9 @@ impl Runtime {
                     }
                     if !partial.blocks.is_empty() {
                         let calls = partial.calls();
-                        let executions = calls
-                            .iter()
-                            .map(|_| Execution::interrupted(None))
-                            .collect::<Vec<_>>();
+                        let executions = (0..calls.len())
+                            .map(|index| (index, Execution::interrupted(None)))
+                            .collect();
                         self.commit_assistant(
                             &context,
                             partial,
@@ -897,7 +896,7 @@ impl Runtime {
         context: &RequestContext,
         generated: Generated,
         calls: Vec<ToolCall>,
-        executions: Vec<Execution>,
+        executions: Vec<(usize, Execution)>,
         generation_settings: &AgentSettings,
         cancel: &CancellationToken,
     ) -> Result<Vec<Execution>> {
@@ -911,14 +910,21 @@ impl Runtime {
                 "content_blocks": generated.wire_blocks(), "ts": record.get("ts"),
                 "model": model, "stop_reason": generated.wire_stop_reason(), "usage": generated.usage_wire(),
             }))));
-            let records = std::iter::once(record).chain(calls.iter().zip(&executions).map(|(call, execution)| execution.record(call))).collect();
             let mut events = vec![assistant];
-            for (call, execution) in calls.iter().zip(&executions) {
+            for (index, execution) in &executions {
+                let call = &calls[*index];
                 if execution.interrupted && !execution.executed {
                     events.push(execution.result_event(&ctx, &model, call));
                 }
                 events.push(execution.committed_event(&ctx, call));
             }
+            // Live results follow completion order while history pairs in model call order.
+            let mut executions = executions;
+            executions.sort_unstable_by_key(|(index, _)| *index);
+            let executions: Vec<_> = executions.into_iter().map(|(_, execution)| execution).collect();
+            let records = std::iter::once(record)
+                .chain(calls.iter().zip(&executions).map(|(call, execution)| execution.record(call)))
+                .collect();
             let tokens = prompt_tokens(&generated);
             Ok((records, events, executions, tokens))
         }).await?;
