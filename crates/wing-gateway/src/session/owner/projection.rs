@@ -1,0 +1,400 @@
+use std::{collections::BTreeSet, sync::Arc};
+
+use serde_json::{Value, json};
+
+use crate::boundary::{
+    Document, Result, agent::AgentSettings, event::Event, session::SessionStatus,
+};
+use crate::session::api::{SessionIdentity, SessionListRow};
+
+use super::{
+    history::{self, History},
+    invalid,
+    live::{Live, State, event},
+    metadata::{object, sort_time, status_name, str_field, tag_meta, tags},
+};
+
+pub(super) fn validate_kinds(kinds: Option<&BTreeSet<String>>) -> Result<()> {
+    const KINDS: &[&str] = &[
+        "aside_delta",
+        "aside_done",
+        "aside_failed",
+        "aside_started",
+        "ask",
+        "ask_settled",
+        "assistant_turn",
+        "branch_targets",
+        "compact_done",
+        "context_stats",
+        "delivered",
+        "diff_content",
+        "done",
+        "error",
+        "interrupted",
+        "llm_call_finished",
+        "llm_call_metrics",
+        "notice",
+        "reasoning",
+        "session_history_refreshed",
+        "session_init",
+        "session_state_changed",
+        "settings_changed",
+        "sync_session",
+        "text",
+        "tool_call",
+        "tool_call_result",
+        "tool_call_stream",
+        "tool_execution_timing",
+        "tool_result_turn",
+        "turn_result",
+        "turn_started",
+        "user_message_accepted",
+        "user_message_committed",
+        "user_message_queued",
+        "user_messages_dropped",
+    ];
+    if let Some(kind) = kinds
+        .into_iter()
+        .flatten()
+        .find(|kind| !KINDS.contains(&kind.as_str()))
+    {
+        return Err(invalid(format!("unknown event kind: {kind:?}")));
+    }
+    Ok(())
+}
+
+pub(super) fn tools(live: &Live, settings: &AgentSettings) -> Vec<String> {
+    let control = live.control.lock().unwrap().clone();
+    control.request_snapshot().map_or_else(
+        |_| settings.tool_refs.clone(),
+        |snapshot| {
+            snapshot
+                .prefix
+                .tools
+                .iter()
+                .map(|tool| tool.effective_llm_name().to_owned())
+                .collect()
+        },
+    )
+}
+
+pub(super) fn identity(live: &Live) -> SessionIdentity {
+    let state = live.state.lock().unwrap();
+    let field = |name| str_field(&state.meta, name).map(str::to_owned);
+    SessionIdentity {
+        session_id: live.id().into(),
+        template_name: field("template_name"),
+        workspace: field("workspace"),
+        backend: live.stored.backend.into(),
+        parent_session_id: field("parent_session_id"),
+        title: field("session_name"),
+    }
+}
+
+pub(super) fn replayed_facts(sync: &Event) -> std::collections::HashSet<String> {
+    sync.fields
+        .get("events")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|fact| fact.get("uuid")?.as_str().map(str::to_owned))
+        .collect()
+}
+
+pub(super) struct Snapshot {
+    meta: Arc<Document>,
+    pub(super) settings: AgentSettings,
+    pub(super) history: Arc<History>,
+    pub(super) tip: Option<String>,
+    status: SessionStatus,
+    started: Option<String>,
+    asks: Vec<String>,
+    assistant: Option<Arc<Document>>,
+    reasoning: String,
+    text: String,
+    uncommitted_tools: Vec<Document>,
+    timings: Document,
+    pending: Vec<Document>,
+    stats: Document,
+    pub(super) usage: Document,
+}
+
+impl Snapshot {
+    pub(super) fn capture(state: &State) -> Self {
+        Self {
+            meta: state.meta.clone(),
+            settings: state.settings.clone(),
+            history: state.history.clone(),
+            tip: state.tip.clone(),
+            status: state.status(),
+            started: state.active.as_ref().map(|active| active.started.clone()),
+            asks: state.asks.iter().cloned().collect(),
+            assistant: state.assistant.clone(),
+            reasoning: state.reasoning.clone(),
+            text: state.text.clone(),
+            uncommitted_tools: state.tools.values().cloned().collect(),
+            timings: state.timings.clone(),
+            pending: state
+                .pending
+                .values()
+                .map(|(value, _)| value.clone())
+                .collect(),
+            stats: state.stats.clone(),
+            usage: state.usage.clone(),
+        }
+    }
+
+    fn stats(&self, chain: Option<&[Arc<Document>]>) -> Document {
+        let count = self
+            .stats
+            .get("message_count")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| {
+                chain.map_or(0, |records| {
+                    records
+                        .iter()
+                        .filter(|doc| str_field(doc, "role") != Some("event"))
+                        .count() as u64
+                })
+            });
+        object(
+            json!({"message_count":count,"total_tokens":self.stats.get("total_tokens").and_then(Value::as_u64).unwrap_or_default(),
+            "context_window_tokens":self.settings.model.context_window_tokens,"system_prompt_parts":self.stats.get("system_prompt_parts").cloned().unwrap_or_else(||json!([]))}),
+        )
+    }
+
+    fn agent(&self, tools: &[String]) -> Document {
+        let model = &self.settings.model;
+        object(
+            json!({"model_name":model.model_name,"model_id":model.model_id,"provider_name":model.provider_name,
+            "model_display_name":model.display_name,"system_prompt":self.settings.system_prompt,"tools":tools,
+            "skills":[],"rules":[],"workspace":self.settings.workspace}),
+        )
+    }
+
+    pub(super) fn get(&self, id: &str, tools: &[String]) -> Document {
+        let chain = self.history.chain(self.tip.clone(), false);
+        object(
+            json!({"session_id":id,"name":self.meta.get("session_name"),"template_name":self.meta.get("template_name"),
+            "workspace":self.settings.workspace,"status":status_name(self.status),"messages":history::messages(&chain),"agent":self.agent(tools)}),
+        )
+    }
+
+    pub(super) fn info(
+        &self,
+        tools: &[String],
+        url: &str,
+        thinking: bool,
+        effort: Option<&str>,
+    ) -> Document {
+        let chain = self.history.chain(self.tip.clone(), false);
+        let stats = self.stats(Some(&chain));
+        let model = &self.settings.model;
+        let tags = tags(&self.meta);
+        object(
+            json!({"model":model.model_name,"model_id":model.model_id,"provider_name":model.provider_name,"model_display_name":model.display_name,
+            "thinking":thinking,"reasoning_effort":effort,"api_url":url,"yolo":self.settings.yolo,"tools":tools,
+            "context_window_tokens":model.context_window_tokens,"keep_recent_tokens":model.keep_recent_tokens,"system_prompt":self.settings.system_prompt,
+            "skills_info":"","skills":[],"rules":[],"context_stats":{"message_count":stats.get("message_count"),"total_tokens":stats.get("total_tokens")},"total_tokens":stats.get("total_tokens"),
+            "template_name":self.meta.get("template_name"),"session_name":self.meta.get("session_name"),"workdir":self.settings.workspace,
+            "parent_session_id":self.meta.get("parent_session_id"),"status":status_name(self.status),"last_turn_end":self.meta.get("last_turn_end"),
+            "last_turn_subtype":self.meta.get("last_turn_subtype"),"tags":tags,"tag_meta":tag_meta(&self.meta,&tags),"usage":self.usage}),
+        )
+    }
+
+    pub(super) fn branches(&self) -> Document {
+        let mut targets: Vec<_> = self
+            .history
+            .chain(self.tip.clone(), true)
+            .iter()
+            .filter_map(|record| {
+                if str_field(record, "role") != Some("user") {
+                    return None;
+                }
+                let content = str_field(record, "content").filter(|s| !s.is_empty())?;
+                Some(json!({"uuid":record.get("uuid"),"role":"user","content":content.chars().take(100).collect::<String>()}))
+            })
+            .collect();
+        targets.push(json!({"uuid":"current","content":"(current)","role":"user"}));
+        object(json!({"targets":targets}))
+    }
+
+    fn sync(
+        &self,
+        id: &str,
+        request: &str,
+        tools: &[String],
+        chain: &[Arc<Document>],
+        agent: bool,
+        draft: Option<String>,
+    ) -> Event {
+        let uncommitted = if let Some(record) = &self.assistant {
+            Some(history::message(record))
+        } else if self.text.is_empty() && self.reasoning.is_empty() {
+            None
+        } else {
+            Some(history::message(&object(
+                json!({"role":"assistant","content":self.text,"reasoning_content":self.reasoning}),
+            )))
+        };
+        let mut fields = object(
+            json!({"messages":history::messages(chain),"events":history::facts(chain,&self.asks),"uncommitted":uncommitted,
+            "uncommitted_tools":self.uncommitted_tools,"tool_execution_timings":self.timings,"pending_user_messages":self.pending,
+            "status":status_name(self.status),"turn_started_at":self.started,"usage":self.usage,"draft":draft}),
+        );
+        if agent {
+            fields.insert("agent".into(), Value::Object(self.agent(tools)));
+            if let Some(name) = self.meta.get("session_name") {
+                fields.insert("name".into(), name.clone());
+            }
+        }
+        fields.retain(|_, value| !value.is_null());
+        event(id, request, "sync_session", fields, false)
+    }
+
+    pub(super) fn initial(&self, id: &str, tools: Vec<String>, replay: bool) -> Vec<Event> {
+        let request = uuid::Uuid::new_v4().simple().to_string();
+        let chain = replay.then(|| self.history.chain(self.tip.clone(), false));
+        let mut events = Vec::new();
+        if let Some(chain) = &chain {
+            events.push(self.sync(id, &request, &tools, chain, true, None));
+        }
+        events.push(event(
+            id,
+            &request,
+            "session_init",
+            object(json!({"tools":tools,"model":self.settings.model.model_name,
+            "permission_mode":if self.settings.yolo { "bypassPermissions" } else { "default" },
+            "cwd":self.settings.workspace.as_deref().unwrap_or(std::path::Path::new(""))})),
+            true,
+        ));
+        events.push(event(
+            id,
+            &request,
+            "context_stats",
+            self.stats(chain.as_deref()),
+            false,
+        ));
+        events
+    }
+
+    pub(super) fn recompute_stats(&mut self) -> Document {
+        self.stats = cold_stats(&self.history, self.tip.clone());
+        self.stats.clone()
+    }
+
+    pub(super) fn rewind(&self, id: &str, request: &str, draft: Option<String>) -> [Event; 3] {
+        let chain = self.history.chain(self.tip.clone(), false);
+        [
+            event(
+                id,
+                request,
+                "context_stats",
+                self.stats(Some(&chain)),
+                false,
+            ),
+            self.sync(id, request, &[], &chain, false, draft),
+            event(id, request, "branch_targets", self.branches(), false),
+        ]
+    }
+}
+
+pub(super) fn row(
+    id: String,
+    meta: &Document,
+    settings: &AgentSettings,
+    status: SessionStatus,
+    first: Option<&str>,
+) -> Option<SessionListRow> {
+    let name = str_field(meta, "session_name")
+        .filter(|name| !name.is_empty())
+        .or(first.filter(|name| !name.is_empty()));
+    let tags = tags(meta);
+    if name.is_none() && tags.is_empty() {
+        return None;
+    }
+    let model = &settings.model;
+    Some(SessionListRow {
+        sort_time: sort_time(&id, meta),
+        id,
+        fields: object(json!({"name":name,
+        "created_at":meta.get("creation").and_then(|v| v.get("created_at")),"template_name":null,
+        "workspace":meta.get("workspace"),"parent_session_id":meta.get("parent_session_id"),"last_interaction":meta.get("last_interaction"),
+        "last_turn_end":meta.get("last_turn_end"),"last_turn_subtype":meta.get("last_turn_subtype"),"status":status_name(status),
+        "tags":tags,"tag_meta":tag_meta(meta,&tags),"model_id":model.model_id,"model_name":model.model_name,"provider_name":model.provider_name,
+        "model_display_name":model.display_name})),
+    })
+}
+
+pub(super) fn cold_stats(history: &History, tip: Option<String>) -> Document {
+    let chain = history.chain(tip, false);
+    let boundary = chain
+        .iter()
+        .rev()
+        .find_map(|record| str_field(record, "usage_boundary_uuid"));
+    let trusted = match boundary {
+        Some(uuid) => chain
+            .iter()
+            .position(|record| str_field(record, "uuid") == Some(uuid))
+            .map(|index| &chain[index + 1..]),
+        None => Some(chain.as_slice()),
+    };
+    let server = trusted.into_iter().flatten().rev().find_map(|record| {
+        record
+            .get("usage")?
+            .get("prompt_tokens")?
+            .as_u64()
+            .filter(|count| *count > 0)
+    });
+    let messages: Vec<_> = chain
+        .iter()
+        .filter(|record| str_field(record, "role") != Some("event"))
+        .collect();
+    let tokens = server.unwrap_or_else(|| messages.iter().map(|record| estimate(record)).sum());
+    object(json!({"message_count":messages.len(),"total_tokens":tokens}))
+}
+
+fn estimate(record: &Document) -> u64 {
+    use std::fmt::Write;
+    let projected = history::message(record);
+    let role = str_field(record, "role").unwrap_or_default();
+    let mut text = format!("Message({role}");
+    if let Some(id) = str_field(&projected, "tool_call_id") {
+        let _ = write!(text, " tool_call_id={id}");
+    }
+    for (name, key) in [("reasoning", "reasoning_content"), ("content", "content")] {
+        if let Some(value) = str_field(&projected, key).filter(|text| !text.is_empty()) {
+            let _ = write!(text, " {name}={value:?}");
+        }
+    }
+    if let Some(calls) = projected.get("tool_calls").and_then(Value::as_array) {
+        text.push_str(" tool_calls=[");
+        for (index, call) in calls.iter().enumerate() {
+            if index != 0 {
+                text.push_str(", ");
+            }
+            if let (Some(name), Some(arguments)) = (
+                call.get("name").and_then(Value::as_str),
+                call.get("arguments"),
+            ) {
+                let _ = write!(text, "{name}({arguments})");
+            }
+        }
+        text.push(']');
+    }
+    text.push(')');
+    let weighted: u64 = text.chars().map(|ch| if matches!(ch,'\u{4e00}'..='\u{9fff}'|'\u{3400}'..='\u{4dbf}'|'\u{f900}'..='\u{faff}'|'\u{2e80}'..='\u{2eff}') {7} else {3}).sum();
+    let images: u64 = record
+        .get("media")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|media| {
+            let dimension = |name| media.get(name).and_then(Value::as_u64).unwrap_or_default();
+            dimension("width")
+                .saturating_mul(dimension("height"))
+                .div_ceil(750)
+        })
+        .sum();
+    weighted / 10 + images
+}
