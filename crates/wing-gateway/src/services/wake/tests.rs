@@ -2556,3 +2556,320 @@ async fn verified_archive_concurrent_settlement_observes_one_completion() {
     assert_eq!(row(&run.service, id(&wake)).await["state"], "canceled");
     run.stop().await;
 }
+
+#[tokio::test]
+async fn archive_freeze_revokes_both_prevalidated_registrations_and_keeps_the_cutoff() {
+    let (_dir, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    let run = Running::launch(db, &sessions).await;
+    let old = create(&run.service, session("source", "target")).await;
+    let gate = Gate::new("target", false);
+    *sessions.state_gate.lock().unwrap() = Some(gate.clone());
+    let waiting = [("other", "target"), ("target", "leaf")].map(|(source, target)| {
+        let service = run.service.clone();
+        tokio::spawn(async move {
+            request(&service, "/api/wake/create", Some(session(source, target))).await
+        })
+    });
+    wait_for(|| run.service.local().checking.len() == 2).await;
+    let cancel = CancellationToken::new();
+    let operation = Uuid::new_v4();
+    let cutoff = run
+        .service
+        .freeze_archive_registrations("target", operation, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(cutoff, id(&old));
+    let unaffected = create(&run.service, session("source", "other")).await;
+    assert!(id(&unaffected) > cutoff);
+    assert_eq!(
+        run.service
+            .freeze_archive_registrations("target", operation, &cancel)
+            .await
+            .unwrap(),
+        cutoff
+    );
+    assert_eq!(
+        request(
+            &run.service,
+            "/api/wake/create",
+            Some(session("target", "other"))
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    gate.release.add_permits(2);
+    for task in waiting {
+        assert_eq!(task.await.unwrap().0, StatusCode::NOT_FOUND);
+    }
+    assert_eq!(
+        run.service
+            .release_rolled_back_archive("target", Uuid::new_v4(), cutoff)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    assert_eq!(
+        run.service
+            .cancel_verified_archive("target", operation, cutoff)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(row(&run.service, id(&old)).await["state"], "canceled");
+    assert_eq!(row(&run.service, id(&unaffected)).await["state"], "active");
+    *sessions.state_gate.lock().unwrap() = None;
+    let rolled_back = Uuid::new_v4();
+    let bound = run
+        .service
+        .freeze_archive_registrations("target", rolled_back, &cancel)
+        .await
+        .unwrap();
+    run.service
+        .release_rolled_back_archive("target", rolled_back, bound)
+        .await
+        .unwrap();
+    assert!(id(&create(&run.service, session("target", "other")).await) > bound);
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn ignored_or_reverted_registration_and_cancel_writes_surface_errors() {
+    let (_dir, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    let run = Running::launch(db.clone(), &sessions).await;
+    let created = create(&run.service, session("source", "target")).await;
+    db.sql("CREATE TRIGGER ignored_new BEFORE INSERT ON wake_trigger BEGIN SELECT RAISE(IGNORE); END;
+        CREATE TRIGGER ignored_refresh BEFORE UPDATE OF prompt ON wake_trigger BEGIN SELECT RAISE(IGNORE); END;
+        CREATE TRIGGER reverted_cancel AFTER UPDATE OF state ON wake_trigger WHEN NEW.state='canceled'
+        BEGIN UPDATE wake_trigger SET state='active' WHERE id=NEW.id; END").await;
+    for (path, body) in [
+        ("/api/wake/create", session("other", "target")),
+        ("/api/wake/create", session("source", "target")),
+        ("/api/wake/cancel", json!({"id":id(&created)})),
+    ] {
+        assert_eq!(
+            request(&run.service, path, Some(body)).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    assert_eq!(
+        db.number("SELECT count(*) FROM wake_trigger WHERE state='active'")
+            .await,
+        1
+    );
+    db.sql("DROP TRIGGER ignored_new; DROP TRIGGER ignored_refresh; DROP TRIGGER reverted_cancel")
+        .await;
+    let response = request(
+        &run.service,
+        "/api/wake/cancel",
+        Some(json!({"id":id(&created)})),
+    )
+    .await;
+    assert_eq!(
+        response,
+        (StatusCode::OK, json!({"ok":true,"canceled":true}))
+    );
+    assert_eq!(row(&run.service, id(&created)).await["state"], "canceled");
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn ignored_failure_and_realign_leave_due_timers_stalled_while_neighbor_fires() {
+    let (_dir, db) = empty_db().await;
+    db.sql("INSERT INTO wake_trigger(kind,target_session_id,spec,next_fire_at_ms,prompt,remaining_done,created_at_ms)
+        VALUES ('timer','target','in:1s',1,'one',1,0), ('timer','other','every:1h',2,'two',NULL,0),
+               ('timer','cold','in:1s',3,'three',1,0);
+        CREATE TRIGGER ignore_failed BEFORE UPDATE OF state ON wake_trigger WHEN OLD.id=1 AND NEW.state='failed'
+          BEGIN SELECT RAISE(IGNORE); END;
+        CREATE TRIGGER ignore_realign BEFORE UPDATE OF next_fire_at_ms ON wake_trigger WHEN OLD.id=2
+          BEGIN SELECT RAISE(IGNORE); END").await;
+    let sessions = Sessions::standard();
+    sessions.set("target", WakeSessionState::Missing);
+    let run = Running::launch(db.clone(), &sessions).await;
+    until_row(&run.service, 3, |row| row["state"] == "done").await;
+    wait_for(|| run.service.local().stalled.len() == 2).await;
+    assert_eq!(run.service.metrics.timer_failed.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        db.number("SELECT sum(next_fire_at_ms) FROM wake_trigger WHERE state='active'")
+            .await,
+        3
+    );
+    assert_eq!(sessions.contents().len(), 1);
+    db.sql("DROP TRIGGER ignore_failed; DROP TRIGGER ignore_realign")
+        .await;
+    for wake in [1, 2] {
+        assert_eq!(
+            request(&run.service, "/api/wake/cancel", Some(json!({"id":wake})))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(row(&run.service, wake).await["state"], "canceled");
+    }
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn ignored_loss_retains_fence_until_matching_sqlite_rows_settle() {
+    let (_dir, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    let run = Running::launch(db.clone(), &sessions).await;
+    let wake = create(&run.service, session("source", "target")).await;
+    let unaffected = create(&run.service, session("other", "target")).await;
+    db.sql(
+        "CREATE TRIGGER ignore_loss BEFORE UPDATE OF state ON wake_trigger WHEN NEW.state='failed'
+        BEGIN SELECT RAISE(IGNORE); END",
+    )
+    .await;
+    run.service.report_rejected_ask("source").unwrap();
+    wait_for(|| run.service.metrics.write_lost.load(Ordering::Relaxed) > 0).await;
+    assert_eq!(row(&run.service, id(&wake)).await["state"], "active");
+    assert!(
+        run.service
+            .local()
+            .losses
+            .keys()
+            .any(|scope| scope.source == "source")
+    );
+    emit(&run.service, "done", "other").await;
+    until_row(&run.service, id(&unaffected), |row| row["state"] == "done").await;
+    db.sql("DROP TRIGGER ignore_loss").await;
+    until_row(&run.service, id(&wake), |row| row["state"] == "failed").await;
+    assert_eq!(sessions.contents().len(), 1);
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn oversized_wake_neighborhoods_fail_without_stopping_other_work() {
+    let (_dir, db) = empty_db().await;
+    db.sql("WITH RECURSIVE range(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM range WHERE n<4200)
+        INSERT INTO wake_trigger(kind,source_session_id,target_session_id,created_at_ms)
+        SELECT 'session','target','n-'||n,0 FROM range UNION ALL SELECT 'session','m-'||n,'middle',0 FROM range;").await;
+    let sessions = Sessions::standard();
+    let run = Running::launch(db.clone(), &sessions).await;
+    let guarded = request(&run.service, "/api/wake/create", Some(json!({"kind":"session","source_session_id":"source","target_session_id":"target","cycle_guard":true}))).await;
+    assert_eq!(guarded.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(db.number("SELECT count(*) FROM wake_trigger").await, 8400);
+    let excessive = create(&run.service, session("middle", "other")).await;
+    let healthy = create(&run.service, session("source", "cold")).await;
+    emit(&run.service, "done", "middle").await;
+    emit(&run.service, "done", "source").await;
+    until_row(&run.service, id(&excessive), |row| row["state"] == "failed").await;
+    until_row(&run.service, id(&healthy), |row| row["state"] == "done").await;
+    assert_eq!(sessions.contents().len(), 1);
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn timers_refill_across_busy_target_pages_and_drain_the_admitted_claim() {
+    let (_dir, db) = empty_db().await;
+    db.sql("WITH RECURSIVE range(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM range WHERE n<70)
+        INSERT INTO wake_trigger(kind,target_session_id,spec,next_fire_at_ms,prompt,remaining_done,created_at_ms)
+        SELECT 'timer',CASE WHEN n<=34 THEN 'target' ELSE 'timer-'||n END,'in:1s',n,'ready',1,0 FROM range").await;
+    let sessions = Sessions::standard();
+    for n in 35..=70 {
+        sessions.set(
+            &format!("timer-{n}"),
+            WakeSessionState::Live {
+                will_run_again: false,
+            },
+        );
+    }
+    let gate = Gate::new("target", true);
+    *sessions.gate.lock().unwrap() = Some(gate.clone());
+    let run = Running::launch(db, &sessions).await;
+    tokio::time::timeout(TIMEOUT, gate.entered.notified())
+        .await
+        .unwrap();
+    until_row(&run.service, 70, |row| row["state"] == "done").await;
+    let newer = create(
+        &run.service,
+        json!({"kind":"timer","target_session_id":"other","spec":"in:1s","prompt":"new timer"}),
+    )
+    .await;
+    until_row(&run.service, id(&newer), |row| row["state"] == "done").await;
+    assert_eq!(row(&run.service, 1).await["fire_count"], 0);
+    let service = run.service.clone();
+    let close = tokio::spawn(run.stop());
+    wait_for(|| service.signals.is_closed()).await;
+    assert!(!close.is_finished());
+    gate.release.add_permits(1);
+    tokio::time::timeout(TIMEOUT, close).await.unwrap().unwrap();
+    assert_eq!(row(&service, 1).await["fire_count"], 1);
+    assert_eq!(row(&service, 2).await["fire_count"], 0);
+}
+
+#[tokio::test]
+async fn request_overload_rejects_before_polling_the_body() {
+    let (_dir, db) = empty_db().await;
+    let service = new_wake(Arc::new(NoConfig), db).unwrap();
+    let slots = service
+        .requests
+        .clone()
+        .acquire_many_owned(CONTROL_LIMIT as u32)
+        .await
+        .unwrap();
+    let body = Body::from_stream(futures_util::stream::poll_fn(
+        |_| -> std::task::Poll<Option<std::io::Result<axum::body::Bytes>>> {
+            panic!("body was polled without admission")
+        },
+    ));
+    let incoming = Request::post("/api/wake/create").body(body).unwrap();
+    assert_eq!(
+        service.routes().oneshot(incoming).await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(slots);
+    let response = request(&service, "/api/wake/create", Some(json!({}))).await;
+    assert_eq!(response.0, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn confirmed_done_after_dispatch_stop_is_settled_before_receipt_lane_closes() {
+    let (dir, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    let run = Running::launch(db.clone(), &sessions).await;
+    let wake = create(&run.service, session("source", "target")).await;
+    run.service.stop_dispatch();
+    wait_for(|| run.service.signals.is_closed()).await;
+    result_text(&run.service, "source", "confirmed during shutdown").await;
+    let settled = until_row(&run.service, id(&wake), |row| row["state"] == "failed").await;
+    assert_eq!(settled["fire_count"], 0);
+    let service = run.service.clone();
+    run.stop().await;
+    assert!(
+        service
+            .accept(signal("done", "source"), &CancellationToken::new())
+            .await
+            .is_err()
+    );
+    drop(service);
+    drop(db);
+    let reopened = Running::launch(FileDb::open(&dir.path().join("wing.db")), &sessions).await;
+    assert_eq!(row(&reopened.service, id(&wake)).await["state"], "failed");
+    assert!(sessions.contents().is_empty());
+    reopened.stop().await;
+}
+
+#[tokio::test]
+async fn uncertain_committed_realign_is_read_back_without_a_second_claim() {
+    let (_dir, db) = empty_db().await;
+    db.sql(
+        "INSERT INTO wake_trigger(kind,target_session_id,spec,next_fire_at_ms,prompt,created_at_ms)
+        VALUES ('timer','target','every:1h',1,'later',0)",
+    )
+    .await;
+    db.drop_write_receipt.store(true, Ordering::Release);
+    let sessions = Sessions::standard();
+    let run = Running::launch(db.clone(), &sessions).await;
+    wait_for(|| run.service.metrics.write_lost.load(Ordering::Relaxed) == 1).await;
+    let deadline = db.number("SELECT next_fire_at_ms FROM wake_trigger").await;
+    assert!(deadline > spec::now_ms());
+    assert!(!run.service.local().stalled.contains(&1));
+    assert!(sessions.contents().is_empty());
+    assert_eq!(row(&run.service, 1).await["fire_count"], 0);
+    run.stop().await;
+}

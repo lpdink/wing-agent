@@ -3,8 +3,8 @@ use std::sync::Arc;
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, RawQuery, State, rejection::BytesRejection},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    extract::{DefaultBodyLimit, FromRequest, RawQuery, Request, State},
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -13,7 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncSeekExt, AsyncWriteExt},
-    sync::{SemaphorePermit, oneshot},
+    sync::{OwnedSemaphorePermit, oneshot},
 };
 use tokio_util::io::ReaderStream;
 
@@ -27,6 +27,7 @@ use super::{
 };
 
 const BODY_LIMIT: usize = 512 * 1024;
+const LIST_SPOOL_LIMIT: usize = 64 * 1024 * 1024;
 
 pub(super) fn router(wake: Arc<WakeService>) -> Router<()> {
     Router::new()
@@ -111,14 +112,10 @@ struct CancelResponse {
     canceled: bool,
 }
 
-async fn create(
-    State(service): State<Arc<WakeService>>,
-    headers: HeaderMap,
-    body: std::result::Result<Bytes, BytesRejection>,
-) -> HttpResult<Response> {
-    let _slot = request_slot(&service)?;
+async fn create(State(service): State<Arc<WakeService>>, body: Request) -> HttpResult<Response> {
+    let slot = request_slot(&service)?;
     let mut request: CreateRequest =
-        parse_body(&headers, body, &["kind", "target_session_id"]).await?;
+        parse_body(&service, body, &slot, &["kind", "target_session_id"]).await?;
     let stop = CancellationToken::new();
     let _cancel = stop.clone().drop_guard();
     service.store.ready(&stop).await.map_err(db_error)?;
@@ -132,9 +129,7 @@ async fn create(
         .require_session(&request.target_session_id, "target_session_id", &stop)
         .await?;
     let raw_events = request.on_events.take();
-    let on_events = tokio::task::spawn_blocking(move || parse_events(raw_events.as_deref()))
-        .await
-        .map_err(worker_error)??;
+    let on_events = blocking_request(&slot, move || parse_events(raw_events.as_deref())).await??;
     if request.kind == Kind::Session {
         let source = source
             .filter(|sid| !sid.is_empty())
@@ -149,15 +144,14 @@ async fn create(
             .require_session(source, "source_session_id", &stop)
             .await?;
     }
-    let registration = tokio::task::spawn_blocking(move || request.registration(on_events))
-        .await
-        .map_err(worker_error)??;
+    let registration = blocking_request(&slot, move || request.registration(on_events)).await??;
     let (reply, confirmed) = oneshot::channel();
     service
         .controls
         .try_send(Control::Create {
             check,
             registration,
+            cancel: stop.clone(),
             reply,
         })
         .map_err(control_error)?;
@@ -166,6 +160,7 @@ async fn create(
         .map_err(|_| unavailable("dispatcher did not confirm registration"))?
         .map_err(db_error)?;
     encode(move || {
+        let _slot = slot;
         Ok(CreateResponse {
             wake: trigger.try_into()?,
             created,
@@ -250,11 +245,10 @@ async fn list(
         .unwrap_or(false);
     let stop = CancellationToken::new();
     let _cancel = stop.clone().drop_guard();
-    let permit = service
-        .listing
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| GatewayError::new(ErrorKind::Overloaded, "wake list capacity exceeded"))?;
+    let permit =
+        Arc::new(service.listing.clone().try_acquire_owned().map_err(|_| {
+            GatewayError::new(ErrorKind::Overloaded, "wake list capacity exceeded")
+        })?);
     let first = match service.store.list_page(all, i64::MAX, &stop).await {
         Ok(page) => page,
         Err(error) if error.kind == ErrorKind::Unavailable => {
@@ -266,19 +260,23 @@ async fn list(
     if first.is_empty() {
         return Ok(Json(json!({ "wakes": [] })).into_response());
     }
-    let spool = tokio::task::spawn_blocking(tempfile::tempfile)
-        .await
-        .map_err(worker_error)?
+    let spool = blocking_request(&permit, tempfile::tempfile)
+        .await?
         .map_err(list_io)?;
     let mut file = tokio::fs::File::from_std(spool);
     file.write_all(b"{\"wakes\":[").await.map_err(list_io)?;
+    let mut remaining = LIST_SPOOL_LIMIT - b"{\"wakes\":[]}".len();
     let mut page = first;
     let mut comma = false;
     while let Some(last) = page.last() {
         let next = last.id.checked_sub(1);
-        let encoded = tokio::task::spawn_blocking(move || encode_page(page, comma))
-            .await
-            .map_err(worker_error)??;
+        let encoded = blocking_request(&permit, move || encode_page(page, comma)).await??;
+        remaining = remaining.checked_sub(encoded.len()).ok_or_else(|| {
+            GatewayError::new(
+                ErrorKind::Overloaded,
+                "wake list response exceeds spool capacity",
+            )
+        })?;
         file.write_all(&encoded).await.map_err(list_io)?;
         comma = true;
         let Some(upper) = next else { break };
@@ -335,11 +333,10 @@ fn list_io(error: std::io::Error) -> GatewayError {
 
 async fn cancel(
     State(service): State<Arc<WakeService>>,
-    headers: HeaderMap,
-    body: std::result::Result<Bytes, BytesRejection>,
+    body: Request,
 ) -> HttpResult<Json<CancelResponse>> {
-    let _slot = request_slot(&service)?;
-    let CancelRequest { id } = parse_body(&headers, body, &["id"]).await?;
+    let slot = request_slot(&service)?;
+    let CancelRequest { id } = parse_body(&service, body, &slot, &["id"]).await?;
     if !service.running.load(std::sync::atomic::Ordering::Acquire) {
         return Err(unavailable("dispatcher is stopped").into());
     }
@@ -442,19 +439,23 @@ fn optional_int<'de, D: Deserializer<'de>>(de: D) -> std::result::Result<Option<
     }
 }
 
-fn request_slot(service: &WakeService) -> Result<SemaphorePermit<'_>> {
+fn request_slot(service: &WakeService) -> Result<Arc<OwnedSemaphorePermit>> {
     service
         .requests
-        .try_acquire()
+        .clone()
+        .try_acquire_owned()
+        .map(Arc::new)
         .map_err(|_| GatewayError::new(ErrorKind::Overloaded, "wake request capacity exceeded"))
 }
 
 async fn parse_body<T: DeserializeOwned + Send + 'static>(
-    headers: &HeaderMap,
-    body: std::result::Result<Bytes, BytesRejection>,
+    service: &Arc<WakeService>,
+    body: Request,
+    slot: &Arc<OwnedSemaphorePermit>,
     required: &'static [&'static str],
 ) -> HttpResult<T> {
-    let bytes = body.map_err(|error| {
+    let content_type = body.headers().get(header::CONTENT_TYPE).cloned();
+    let bytes = Bytes::from_request(body, service).await.map_err(|error| {
         if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
             HttpError::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -466,7 +467,7 @@ async fn parse_body<T: DeserializeOwned + Send + 'static>(
         }
     })?;
     if !bytes.is_empty()
-        && headers.get(header::CONTENT_TYPE).is_some_and(|value| {
+        && content_type.is_some_and(|value| {
             !value.to_str().ok().is_some_and(|content_type| {
                 let media = content_type
                     .split(';')
@@ -483,7 +484,7 @@ async fn parse_body<T: DeserializeOwned + Send + 'static>(
             "Input should be a valid dictionary or object to extract fields from",
         ));
     }
-    tokio::task::spawn_blocking(move || {
+    blocking_request(slot, move || {
         let object: Value = serde_json::from_slice(&bytes).map_err(|error| {
             if error.is_eof() && bytes.is_empty() {
                 HttpError::validation("Field required")
@@ -519,8 +520,20 @@ async fn parse_body<T: DeserializeOwned + Send + 'static>(
             HttpError::validation(detail)
         })
     })
+    .await?
+}
+
+async fn blocking_request<T: Send + 'static>(
+    slot: &Arc<OwnedSemaphorePermit>,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> HttpResult<T> {
+    let slot = slot.clone();
+    Ok(tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        job()
+    })
     .await
-    .map_err(worker_error)?
+    .map_err(worker_error)?)
 }
 
 async fn encode<T: Serialize>(
