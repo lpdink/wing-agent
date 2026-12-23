@@ -663,7 +663,8 @@ impl Store {
             }
             if let Some((path, info)) = owner.owned_dir(&name, StorageArea::Live)? {
                 let metadata = disk::json_object(&path.join(disk::METADATA))?;
-                presence.archivable = content_on_disk(&path, metadata.as_ref())?;
+                presence.archivable = !super::publication::incomplete(state, &path, &name)?
+                    && content_on_disk(&path, metadata.as_ref())?;
                 presence.live =
                     Some(owner.stamp(state, &name, StorageArea::Live, disk::entry_id(&info)));
             }

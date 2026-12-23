@@ -690,3 +690,74 @@ async fn cold_short_foreign_tail_and_legacy_writer_remain_fenced() {
     );
     cold.shutdown.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn first_inode_without_intent_is_hidden_until_a_cold_retry_publishes_history() {
+    let (_root, paths, storage, token) = fixture().await;
+    let id = "20240101-020304-uncommitted";
+    storage.file.claim(id, &token).await.unwrap();
+    let path = paths.sessions.join(id);
+    drop(open_history(&path).unwrap());
+    assert!(!path.join(INTENT).exists());
+    storage.shutdown.shutdown().await.unwrap();
+    let storage = open(paths.clone(), CancellationToken::new()).await.unwrap();
+    assert!(storage.file.resolve(id, &token).await.unwrap().is_none());
+    assert!(
+        storage
+            .file
+            .summaries(StorageArea::Live, token.clone())
+            .await
+            .unwrap()
+            .try_next()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !storage
+            .presence(SessionBackend::File, id, &token)
+            .await
+            .unwrap()
+            .archivable
+    );
+    storage.file.archive(id, &token).await.unwrap();
+    assert!(path.is_dir());
+    let before = storage
+        .history
+        .directory_version(StorageArea::Live, &token)
+        .await
+        .unwrap();
+    let entry = storage.file.claim(id, &token).await.unwrap();
+    storage
+        .file
+        .open_log(&entry, &token)
+        .await
+        .unwrap()
+        .append(vec![record("retry")], &token)
+        .await
+        .unwrap();
+    assert_ne!(
+        storage
+            .history
+            .directory_version(StorageArea::Live, &token)
+            .await
+            .unwrap(),
+        before
+    );
+    assert_eq!(
+        storage.file.resolve(id, &token).await.unwrap().unwrap().id,
+        id
+    );
+    assert!(
+        storage
+            .file
+            .summaries(StorageArea::Live, token.clone())
+            .await
+            .unwrap()
+            .try_next()
+            .await
+            .unwrap()
+            .is_some()
+    );
+    storage.shutdown.shutdown().await.unwrap();
+}

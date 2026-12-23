@@ -55,6 +55,7 @@ pub(super) struct Store {
     lanes: Arc<Mutex<HashMap<String, LaneEntry>>>,
     sequence: Arc<AtomicU64>,
     visibility_epoch: uuid::Uuid,
+    history_visibility: Arc<AtomicU64>,
     moves: Arc<NamespaceMoves>,
     move_journal_ready: Arc<AtomicBool>,
     forks: Arc<Semaphore>,
@@ -195,6 +196,7 @@ pub(super) struct State {
     move_sync: bool,
     move_read_checked: bool,
     prepared_move: Option<uuid::Uuid>,
+    history_became_visible: bool,
     aborting_move: Option<MoveReceipt>,
     intent: Option<append::Proof>,
 }
@@ -295,6 +297,7 @@ impl Store {
             lanes: Arc::default(),
             sequence: Arc::new(AtomicU64::new(uuid::Uuid::new_v4().as_u128() as u64)),
             visibility_epoch: uuid::Uuid::new_v4(),
+            history_visibility: Arc::default(),
             moves: Arc::default(),
             move_journal_ready: Arc::default(),
             forks: Arc::new(Semaphore::new(16)),
@@ -312,8 +315,9 @@ impl Store {
 
     pub(super) fn visibility_key(&self, metadata: &Metadata) -> String {
         format!(
-            "{}:{}:{}",
+            "{}:{}:{}:{}",
             self.visibility_epoch,
+            self.history_visibility.load(Ordering::SeqCst),
             self.moves.revision.load(Ordering::SeqCst),
             disk::file_key(metadata)
         )
@@ -369,11 +373,15 @@ impl Store {
             _ = cancel.cancelled() => return Err(cancelled()),
             guard = lease.lane.order.clone().lock_owned() => guard,
         };
+        let history_visibility = self.history_visibility.clone();
         self.jobs
             .accepted(cancel, admission, false, move || {
                 let (_order, _queued) = (order, queued);
                 let mut state = lock(&lease.lane.data)?;
                 let result = operation(&mut state);
+                if std::mem::take(&mut state.history_became_visible) {
+                    history_visibility.fetch_add(1, Ordering::SeqCst);
+                }
                 lease
                     .lane
                     .retained
@@ -737,8 +745,13 @@ fn has_file_history_or_metadata(path: &Path) -> Result<bool> {
 }
 
 fn content_on_disk(path: &Path, metadata: Option<&Document>) -> Result<bool> {
-    Ok(listed(metadata)
-        || disk::regular(&path.join(HISTORY), false)?.is_some()
+    if listed(metadata) {
+        return Ok(true);
+    }
+    if append::initial_hidden(path)? {
+        return Ok(false);
+    }
+    Ok(disk::regular(&path.join(HISTORY), false)?.is_some()
         || disk::regular(&path.join(GZIP), false)?.is_some())
 }
 

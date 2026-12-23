@@ -298,6 +298,7 @@ fn write_marked(
         remove_first(path, proof)?;
     }
     clear_proof(path, proof.first)?;
+    state.history_became_visible |= proof.first && attempted.is_ok();
     state.intent = None;
     attempted
 }
@@ -528,6 +529,7 @@ fn recover(
         return Ok(AppendOutcome::Uncertain);
     };
     clear_proof(path, proof.first)?;
+    state.history_became_visible |= proof.first && outcome == AppendOutcome::Committed;
     state.intent = None;
     state.confirmed = None;
     state.lineage = None;
