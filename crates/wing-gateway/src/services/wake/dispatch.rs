@@ -80,17 +80,8 @@ impl WakeService {
                 }) else {
                     break;
                 };
-                let (signal, deferred) = pending.remove(position).unwrap();
+                let (signal, _) = pending.remove(position).unwrap();
                 let source = signal.scope.source.clone();
-                if deferred.is_some()
-                    && self
-                        .local()
-                        .latest_done
-                        .get(&source)
-                        .is_some_and(|latest| *latest > signal.sequence.number)
-                {
-                    continue;
-                }
                 active.insert(source.clone());
                 processing.push(Box::pin(async move {
                     let deferred = self.dispatch_signal(signal, stop).await;
@@ -130,16 +121,18 @@ impl WakeService {
     ) -> Option<Signal> {
         let scope = &signal.scope;
         let number = signal.sequence.number;
-        if signal.revoked.load(Ordering::Acquire) || self.scope_blocked(scope, number) {
+        if signal.revoked.load(Ordering::Acquire) || self.scope_blocked(scope, number, signal.held)
+        {
             return None;
         }
         if stop.is_cancelled() {
             self.mark_loss_through(scope.clone(), STOPPED_SIGNAL, number);
             return None;
         }
+        let superseded = self.local().superseded_done(scope, number);
         let through = match self
             .store
-            .fence(scope.source.clone(), scope.kind, stop)
+            .fence(scope.source.clone(), scope.kind, superseded, stop)
             .await
         {
             Ok(Some(through)) => through,
@@ -197,7 +190,7 @@ impl WakeService {
             event,
             revoked,
             sequence: _sequence,
-            held: _,
+            held,
             _count,
             _bytes,
         } = signal;
@@ -216,7 +209,7 @@ impl WakeService {
         };
         let mut after = None;
         loop {
-            if revoked.load(Ordering::Acquire) || self.scope_blocked(&scope, number) {
+            if revoked.load(Ordering::Acquire) || self.scope_blocked(&scope, number, held) {
                 return None;
             }
             if stop.is_cancelled() {
@@ -259,7 +252,8 @@ impl WakeService {
                         if revoked.load(Ordering::Acquire) {
                             return true;
                         }
-                        if let Some(claim) = self.claim(id, Some((scope, number)), stop).await {
+                        if let Some(claim) = self.claim(id, Some((scope, number, held)), stop).await
+                        {
                             let content = claim
                                 .trigger
                                 .prompt
@@ -299,9 +293,10 @@ impl WakeService {
         }
     }
 
-    fn scope_blocked(&self, scope: &Scope, number: u64) -> bool {
+    fn scope_blocked(&self, scope: &Scope, number: u64, held: bool) -> bool {
         let local = self.local();
         local.disabled
+            || (held && local.superseded_done(scope, number))
             || local
                 .losses
                 .get(scope)
@@ -403,13 +398,13 @@ impl WakeService {
     async fn claim<'a>(
         &'a self,
         id: i64,
-        signal: Option<(&Scope, u64)>,
+        signal: Option<(&Scope, u64, bool)>,
         stop: &CancellationToken,
     ) -> Option<Claim<'a>> {
         let _serial = self.mutation.lock().await;
         if stop.is_cancelled()
             || self.local().disabled
-            || signal.is_some_and(|(scope, number)| self.scope_blocked(scope, number))
+            || signal.is_some_and(|(scope, number, held)| self.scope_blocked(scope, number, held))
         {
             return None;
         }
@@ -521,59 +516,69 @@ impl WakeService {
     pub(super) async fn run_timers(&self, stop: &CancellationToken) -> Result<()> {
         let startup = now_ms();
         let mut backoff = DB_BACKOFF;
+        let mut busy = HashSet::new();
+        let mut work = FuturesUnordered::<BoxFuture<'_, String>>::new();
+        let mut delay = Duration::ZERO;
         loop {
             if stop.is_cancelled() || self.local().disabled {
-                return Ok(());
+                break;
             }
-            let (stalled, archives) = {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => break,
+                Some(target) = work.next() => {
+                    busy.remove(&target);
+                    delay = Duration::ZERO;
+                    continue;
+                }
+                () = self.timers_changed.notified(), if work.len() < TIMER_WORKERS => {},
+                () = tokio::time::sleep(delay), if work.len() < TIMER_WORKERS => {},
+            }
+            let (stalled, blocked) = {
                 let local = self.local();
-                (
-                    local.stalled.clone(),
-                    local.archives.keys().cloned().collect::<HashSet<_>>(),
-                )
+                let mut blocked: HashSet<_> = local.archives.keys().cloned().collect();
+                blocked.extend(busy.iter().cloned());
+                (local.stalled.clone(), blocked)
             };
-            let batch = match self.store.timer_batch(stalled, archives, stop).await {
+            let batch = match self.store.timer_batch(stalled, blocked, stop).await {
                 Ok(batch) => {
                     backoff = DB_BACKOFF;
                     batch
                 }
-                Err(_) if stop.is_cancelled() => return Ok(()),
+                Err(_) if stop.is_cancelled() => break,
                 Err(error) => {
                     self.metrics.dispatch_failed();
                     tracing::warn!(error = ?error, "wake: failed to query wing.db schedule");
-                    wait(stop, backoff).await;
+                    delay = backoff;
                     backoff = (backoff * 2).min(Duration::from_secs(30));
                     continue;
                 }
             };
             let now = now_ms();
-            if let Some((_, at, _)) = batch.first()
-                && *at <= now
-            {
-                let mut targets = HashMap::<String, Vec<i64>>::new();
-                for (id, _, target) in batch.into_iter().take_while(|(_, at, _)| *at <= now) {
-                    targets.entry(target).or_default().push(id);
+            delay = Duration::from_millis(CLOCK_RECHECK_MS as u64);
+            for (id, at, target) in batch {
+                if at > now {
+                    delay =
+                        Duration::from_millis(at.saturating_sub(now).min(CLOCK_RECHECK_MS) as u64);
+                    break;
                 }
-                stream::iter(targets.into_values())
-                    .for_each_concurrent(TIMER_WORKERS, |ids| async move {
-                        for id in ids {
-                            if let Some(claim) = self.claim(id, None, stop).await {
-                                self.dispatch_timer(&claim, startup).await;
-                            }
+                if work.len() == TIMER_WORKERS {
+                    break;
+                }
+                if busy.insert(target.clone()) {
+                    work.push(Box::pin(async move {
+                        if let Some(claim) = self.claim(id, None, stop).await {
+                            self.dispatch_timer(&claim, startup).await;
                         }
-                    })
-                    .await;
-                continue;
-            }
-            let delay = batch.first().map_or(CLOCK_RECHECK_MS, |(_, at, _)| {
-                at.saturating_sub(now).clamp(1, CLOCK_RECHECK_MS)
-            });
-            tokio::select! {
-                () = stop.cancelled() => return Ok(()),
-                () = self.timers_changed.notified() => {},
-                () = tokio::time::sleep(Duration::from_millis(delay as u64)) => {},
+                        target
+                    }));
+                }
+                // A page can contain one busy target. Refill with that target excluded.
+                delay = Duration::ZERO;
             }
         }
+        while work.next().await.is_some() {}
+        Ok(())
     }
 
     async fn dispatch_timer(&self, claim: &Claim<'_>, startup: i64) {
@@ -600,8 +605,22 @@ impl WakeService {
         };
         if missed && let Some(next) = next {
             let _serial = self.mutation.lock().await;
-            if let Err(error) = self.store.reschedule(trigger.id, next).await {
-                self.note_stall(trigger.id, "realign recurring timer", &error);
+            if let Err(error) = self.store.reschedule(trigger.id, at, next).await {
+                self.metrics.write_lost();
+                if error.kind == ErrorKind::WriteUncertain
+                    && self
+                        .store
+                        .confirmed_realign(trigger.id, next)
+                        .await
+                        .unwrap_or(false)
+                {
+                    tracing::warn!(
+                        trigger_id = trigger.id,
+                        "wake: confirmed recurring schedule after an uncertain receipt"
+                    );
+                } else {
+                    self.stall(trigger.id, "realign recurring timer", &error);
+                }
             }
             return;
         }

@@ -1,3 +1,4 @@
+mod archive;
 mod dispatch;
 mod envelope;
 mod routes;
@@ -30,7 +31,7 @@ use crate::boundary::{
     storage::Database,
 };
 
-use self::store::{Created, Kind, Registration, Store, Trigger};
+use self::store::{ArchiveCancellation, Created, Kind, Registration, Store, Trigger};
 
 const EVENT_LIMIT: usize = 256;
 const EVENT_BYTES: usize = 512 * 1024;
@@ -148,13 +149,22 @@ struct Loss {
     through: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArchiveFence {
+    Confirmed(Uuid),
+    Verified { operation: Uuid, through: i64 },
+    Unverified,
+}
+
 #[derive(Default)]
 struct Local {
     disabled: bool,
     startup_disabled: bool,
     losses_closed: bool,
+    dispatch_quiescing: bool,
     checking: HashMap<Uuid, PendingCreate>,
-    archives: HashMap<String, Uuid>,
+    archives: HashMap<String, ArchiveFence>,
+    archive_registrations: HashMap<String, (Uuid, i64)>,
     in_flight: HashMap<i64, InFlight>,
     stalled: HashSet<i64>,
     activated_after: HashMap<i64, u64>,
@@ -166,7 +176,15 @@ struct Local {
 }
 
 impl Local {
-    fn blocks(&self, trigger: &Trigger, signal: Option<(&Scope, u64)>) -> bool {
+    fn superseded_done(&self, scope: &Scope, sequence: u64) -> bool {
+        scope.kind == SignalKind::Done
+            && self
+                .latest_done
+                .get(&scope.source)
+                .is_some_and(|latest| *latest > sequence)
+    }
+
+    fn blocks(&self, trigger: &Trigger, signal: Option<(&Scope, u64, bool)>) -> bool {
         let activated = self.activated_after.get(&trigger.id).copied();
         self.disabled
             || self.stalled.contains(&trigger.id)
@@ -176,8 +194,11 @@ impl Local {
                 .source
                 .as_ref()
                 .is_some_and(|source| self.archives.contains_key(source))
-            || signal.is_some_and(|(scope, sequence)| {
-                activated.is_some_and(|fence| sequence <= fence)
+            || signal.is_some_and(|(scope, sequence, held)| {
+                // The final quota unit must see the latest acknowledgement.
+                ((held || trigger.remaining_done == Some(1))
+                    && self.superseded_done(scope, sequence))
+                    || activated.is_some_and(|fence| sequence <= fence)
                     || self.losses.iter().any(|(lost, loss)| {
                         lost.source == scope.source
                             && includes_event(&trigger.events, lost.kind)
@@ -245,6 +266,7 @@ enum Control {
     Create {
         check: CreateCheck,
         registration: Registration,
+        cancel: CancellationToken,
         reply: oneshot::Sender<Result<(Trigger, bool)>>,
     },
     Cancel {
@@ -274,10 +296,11 @@ pub struct WakeService {
     archives: mpsc::Sender<Control>,
     receivers: Mutex<Option<Receivers>>,
     running: AtomicBool,
+    delivery_stop: CancellationToken,
     started: Notify,
     event_slots: Arc<Semaphore>,
     event_bytes: Arc<Semaphore>,
-    requests: Semaphore,
+    requests: Arc<Semaphore>,
     mutation: tokio::sync::Mutex<()>,
     timers_changed: Notify,
     losses_changed: Notify,
@@ -304,10 +327,11 @@ pub fn new_wake(_config: Arc<dyn ConfigSource>, db: Arc<dyn Database>) -> Result
             archives: archived,
         })),
         running: AtomicBool::new(false),
+        delivery_stop: CancellationToken::new(),
         started: Notify::new(),
         event_slots: Arc::new(Semaphore::new(EVENT_LIMIT)),
         event_bytes: Arc::new(Semaphore::new(QUEUE_BYTES)),
-        requests: Semaphore::new(CONTROL_LIMIT),
+        requests: Arc::new(Semaphore::new(CONTROL_LIMIT)),
         mutation: tokio::sync::Mutex::new(()),
         timers_changed: Notify::new(),
         losses_changed: Notify::new(),
@@ -445,11 +469,11 @@ impl WakeService {
 
     fn check_create(&self, target: &str, source: Option<&str>) -> Result<CreateCheck> {
         let mut local = self.local();
-        if !self.running.load(Ordering::Acquire) || local.disabled {
+        if !self.running.load(Ordering::Acquire) || local.disabled || local.dispatch_quiescing {
             return Err(unavailable("dispatcher is stopped"));
         }
-        if local.archives.contains_key(target)
-            || source.is_some_and(|sid| local.archives.contains_key(sid))
+        if local.archive_blocks_registration(target)
+            || source.is_some_and(|sid| local.archive_blocks_registration(sid))
         {
             return Err(unavailable("archive wake cancellations are pending"));
         }
@@ -512,6 +536,7 @@ impl WakeService {
         &self,
         check: CreateCheck,
         wake: Registration,
+        cancel: &CancellationToken,
     ) -> Result<(Trigger, bool)> {
         let _serial = self.mutation.lock().await;
         if let Some(source) = &wake.source {
@@ -524,7 +549,7 @@ impl WakeService {
         }
         let fence = {
             let mut local = self.local();
-            if local.disabled {
+            if local.disabled || local.dispatch_quiescing {
                 return Err(unavailable("dispatcher is stopped"));
             }
             if local
@@ -555,7 +580,7 @@ impl WakeService {
         };
         let source = wake.source.clone();
         let target = wake.target.clone();
-        match self.store.create(wake).await? {
+        match self.store.create(wake, cancel).await? {
             Created::Saved(trigger, created) => {
                 {
                     let mut local = self.local();
@@ -624,45 +649,55 @@ impl WakeService {
 
     async fn commit_archive(&self, sid: String, generation: Uuid) -> Result<usize> {
         let _serial = self.mutation.lock().await;
-        let (result, witnessed) = self.store.archive(sid.clone()).await;
-        let result = match result {
-            Err(error) if error.kind == ErrorKind::WriteUncertain => {
-                self.metrics.write_lost();
-                match self.store.has_active_for_session(sid.clone()).await {
-                    Ok(false) => {
-                        self.finish_archive(&sid, generation);
-                        return witnessed.ok_or(error);
-                    }
-                    Ok(true) => self.store.archive(sid.clone()).await.0,
-                    Err(check) => {
-                        tracing::warn!(
-                            session_id = sid,
-                            ?check,
-                            "wake: cannot confirm archive cancellation"
-                        );
-                        return Err(error);
-                    }
+        if self.local().archives.get(&sid) != Some(&ArchiveFence::Confirmed(generation)) {
+            return Ok(0);
+        }
+        let archive = ArchiveCancellation::new(&sid, generation);
+        let result = async {
+            let through = match self.store.remember_archive(&archive).await {
+                Err(error) if error.kind == ErrorKind::WriteUncertain => {
+                    self.metrics.write_lost();
+                    self.store.confirm_archive(&archive).await?.ok_or(error)?
                 }
-            }
-            result => result,
-        };
+                result => result.inspect_err(|_| self.metrics.write_lost())?,
+            };
+            self.settle_archive(&archive, through).await
+        }
+        .await;
         match result {
             Ok(count) => {
-                self.finish_archive(&sid, generation);
+                self.finish_archive(&sid, ArchiveFence::Confirmed(generation));
                 Ok(count)
             }
             Err(error) => {
-                self.metrics.write_lost();
                 tracing::warn!(session_id = sid, error = ?error, "wake: archive cancellation could not be confirmed");
                 Err(error)
             }
         }
     }
 
-    fn finish_archive(&self, sid: &str, generation: Uuid) {
+    async fn settle_archive(&self, archive: &ArchiveCancellation, through: i64) -> Result<usize> {
+        let (result, witnessed) = self.store.settle_archive(archive, through, false).await;
+        let Err(error) = result else { return result };
+        self.metrics.write_lost();
+        if error.kind == ErrorKind::WriteUncertain
+            && let Some(count) = witnessed
+            && self.store.archive_settled(archive, through).await?
+        {
+            return Ok(count);
+        }
+        Err(error)
+    }
+
+    fn finish_archive(&self, sid: &str, fence: ArchiveFence) {
         let mut local = self.local();
-        if local.archives.get(sid) == Some(&generation) {
+        if local.archives.get(sid) == Some(&fence) {
             local.archives.remove(sid);
+        }
+        if let ArchiveFence::Verified { operation, through } = fence
+            && local.archive_registrations.get(sid) == Some(&(operation, through))
+        {
+            local.archive_registrations.remove(sid);
         }
         self.timers_changed.notify_one();
         self.activity.advance();
@@ -673,9 +708,10 @@ impl WakeService {
             Control::Create {
                 check,
                 registration,
+                cancel,
                 reply,
             } => {
-                let _ = reply.send(self.commit_registration(check, registration).await);
+                let _ = reply.send(self.commit_registration(check, registration, &cancel).await);
             }
             Control::Cancel { id, reply } => {
                 let _ = reply.send(self.commit_cancel(id).await);
@@ -703,10 +739,6 @@ impl WakeService {
         while let Some(command) = controls.recv().await {
             self.run_control(command).await;
         }
-    }
-
-    fn mark_lost(&self, scope: Scope, reason: &'static str) {
-        self.mark_loss_through(scope, reason, u64::MAX);
     }
 
     fn mark_loss_through(&self, scope: Scope, reason: &'static str, through: u64) {
@@ -831,6 +863,13 @@ impl WakeService {
 }
 
 impl WakeService {
+    /// Stops delivery while keeping the internal failure-receipt lane available. The runtime
+    /// drains session owners after this call and only then stops this service and its database.
+    pub fn stop_dispatch(&self) {
+        self.local().dispatch_quiescing = true;
+        self.delivery_stop.cancel();
+    }
+
     fn enqueue_signal(
         &self,
         signal: WakeSignal,
@@ -848,34 +887,7 @@ impl WakeService {
             source: source.to_owned(),
             kind,
         };
-        {
-            let local = self.local();
-            if !current() {
-                return Err(GatewayError::new(
-                    ErrorKind::Cancelled,
-                    "Ask wake handoff was revoked",
-                ));
-            }
-            if local.startup_disabled {
-                return Ok(());
-            }
-            if local.disabled
-                || local.losses.contains_key(&scope)
-                || local.archives.contains_key(source)
-            {
-                return Err(unavailable(
-                    "wake signal is suppressed after a failed handoff or archive",
-                ));
-            }
-        }
-        if cancel.is_cancelled() {
-            self.mark_lost(scope, "wake signal handoff canceled");
-            return Err(GatewayError::new(
-                ErrorKind::Cancelled,
-                "wake signal handoff canceled",
-            ));
-        }
-        match signal_cost(event).and_then(|bytes| {
+        let permits = signal_cost(event).and_then(|bytes| {
             let count = self.event_slots.clone().try_acquire_owned().ok()?;
             let bytes = self
                 .event_bytes
@@ -883,72 +895,101 @@ impl WakeService {
                 .try_acquire_many_owned(bytes)
                 .ok()?;
             Some((count, bytes))
-        }) {
-            Some((_count, _bytes)) => {
-                let mut local = self.local();
-                if !current() {
-                    return Err(GatewayError::new(
-                        ErrorKind::Cancelled,
-                        "Ask wake handoff was revoked",
-                    ));
-                }
-                if local.disabled
-                    || local.losses.contains_key(&scope)
-                    || local.archives.contains_key(source)
-                {
-                    return Err(unavailable(
-                        "wake signal is suppressed after a failed handoff or archive",
-                    ));
-                }
-                local.queued.retain(|_, flag| flag.strong_count() != 0);
-                let revoked = local
-                    .queued
-                    .get(&scope)
-                    .and_then(Weak::upgrade)
-                    .unwrap_or_else(|| {
-                        let flag = Arc::new(AtomicBool::new(false));
-                        local.queued.insert(scope.clone(), Arc::downgrade(&flag));
-                        flag
-                    });
-                local.last_sequence += 1;
-                let number = local.last_sequence;
-                local.pending_sequences.insert(number, scope.clone());
-                if kind == SignalKind::Done {
-                    local.latest_done.insert(scope.source.clone(), number);
-                }
-                transferred();
-                let sequence = SignalSequence {
-                    number,
-                    local: self.local.clone(),
-                    activity: self.activity.clone(),
-                };
-                drop(local);
-                if self
-                    .signals
-                    .try_send(Signal {
-                        scope: scope.clone(),
+        });
+        let mut local = self.local();
+        if !current() {
+            return Err(GatewayError::new(
+                ErrorKind::Cancelled,
+                "Ask wake handoff was revoked",
+            ));
+        }
+        if local.startup_disabled {
+            return Ok(());
+        }
+        if local.losses_closed {
+            return Err(unavailable("dispatcher is stopped"));
+        }
+        if local.dispatch_quiescing {
+            local.last_sequence += 1;
+            let through = local.last_sequence;
+            self.record_loss(
+                &mut local,
+                scope,
+                "wake stopped before signal delivery completed",
+                through,
+            )?;
+            transferred();
+            return Ok(());
+        }
+        if local.disabled
+            || local.losses.contains_key(&scope)
+            || local.archives.contains_key(source)
+        {
+            return Err(unavailable(
+                "wake signal is suppressed after a failed handoff or archive",
+            ));
+        }
+        if cancel.is_cancelled() {
+            let _ = self.record_loss(&mut local, scope, "wake signal handoff canceled", u64::MAX);
+            return Err(GatewayError::new(
+                ErrorKind::Cancelled,
+                "wake signal handoff canceled",
+            ));
+        }
+        if let Some((_count, _bytes)) = permits {
+            match self.signals.try_reserve() {
+                Ok(permit) => {
+                    local.queued.retain(|_, flag| flag.strong_count() != 0);
+                    let revoked = local
+                        .queued
+                        .get(&scope)
+                        .and_then(Weak::upgrade)
+                        .unwrap_or_else(|| {
+                            let flag = Arc::new(AtomicBool::new(false));
+                            local.queued.insert(scope.clone(), Arc::downgrade(&flag));
+                            flag
+                        });
+                    local.last_sequence += 1;
+                    let number = local.last_sequence;
+                    local.pending_sequences.insert(number, scope.clone());
+                    if kind == SignalKind::Done {
+                        local.latest_done.insert(scope.source.clone(), number);
+                    }
+                    transferred();
+                    let sequence = SignalSequence {
+                        number,
+                        local: self.local.clone(),
+                        activity: self.activity.clone(),
+                    };
+                    drop(local);
+                    permit.send(Signal {
+                        scope,
                         event: signal,
                         revoked,
                         sequence,
                         held: false,
                         _count,
                         _bytes,
-                    })
-                    .is_ok()
-                {
+                    });
                     if kind == SignalKind::Done {
                         self.activity.advance();
                     }
                     return Ok(());
                 }
-                if self.signals.is_closed() {
+                Err(mpsc::error::TrySendError::Closed(())) => {
                     return Err(unavailable("dispatcher is stopped"));
                 }
+                Err(mpsc::error::TrySendError::Full(())) => {}
             }
-            None if self.signals.is_closed() => return Err(unavailable("dispatcher is stopped")),
-            None => {}
+        } else if self.signals.is_closed() {
+            return Err(unavailable("dispatcher is stopped"));
         }
-        self.mark_lost(scope, "wake signal exceeds handoff capacity");
+        let _ = self.record_loss(
+            &mut local,
+            scope,
+            "wake signal exceeds handoff capacity",
+            u64::MAX,
+        );
         Err(GatewayError::new(
             ErrorKind::Overloaded,
             "wake signal exceeds handoff capacity",
@@ -956,26 +997,12 @@ impl WakeService {
     }
 
     async fn cancel_session_wakes(&self, sid: &str) -> Result<usize> {
-        let generation = Uuid::new_v4();
-        {
+        let generation = {
             let mut local = self.local();
-            for (scope, flag) in &local.queued {
-                if scope.source == sid
-                    && let Some(flag) = flag.upgrade()
-                {
-                    flag.store(true, Ordering::Release);
-                }
-            }
-            local.queued.retain(|scope, _| scope.source != sid);
-            for check in local.checking.values_mut() {
-                if check.target == sid || check.source.as_deref() == Some(sid) {
-                    check.revoked = true;
-                }
-            }
-            for attempt in local.in_flight.values() {
-                if attempt.target == sid || attempt.source.as_deref() == Some(sid) {
-                    attempt.cancel.cancel();
-                }
+            if local.archive_registrations.contains_key(sid) {
+                return Err(unavailable(
+                    "archive cleanup requires the operation's verified move receipt",
+                ));
             }
             if local.archives.len() == LOSS_LIMIT && !local.archives.contains_key(sid) {
                 tracing::error!(
@@ -983,10 +1010,23 @@ impl WakeService {
                     "wake disabled: archive cancellation ledger exceeds capacity"
                 );
                 local.disable();
-            } else {
-                local.archives.insert(sid.to_owned(), generation);
+                return Err(GatewayError::new(
+                    ErrorKind::Overloaded,
+                    "archive cancellation ledger exceeds capacity",
+                ));
             }
-        }
+            let fence = local
+                .archives
+                .entry(sid.to_owned())
+                .or_insert_with(|| ArchiveFence::Confirmed(Uuid::new_v4()));
+            let ArchiveFence::Confirmed(generation) = *fence else {
+                return Err(unavailable(
+                    "archive cleanup requires a verified move receipt",
+                ));
+            };
+            local.revoke_archive_work(sid, i64::MAX);
+            generation
+        };
         self.activity.advance();
         if !self.running.load(Ordering::Acquire) {
             tracing::error!(
@@ -1053,19 +1093,40 @@ pub(crate) struct WakeStartup {
 impl WakeService {
     pub(crate) async fn prepare_start(&self, stop: &CancellationToken) -> Result<WakeStartup> {
         self.sessions()?;
-        let readiness = self.store.ready(stop).await;
+        let _serial = tokio::select! {
+            biased;
+            () = stop.cancelled() => return Err(GatewayError::new(ErrorKind::Cancelled, "wake startup cancelled")),
+            serial = self.mutation.lock() => serial,
+        };
+        let pending_archives = self.store.startup_archives(stop).await;
         if stop.is_cancelled() {
             return Err(GatewayError::new(
                 ErrorKind::Cancelled,
                 "wake startup cancelled",
             ));
         }
-        if let Err(error) = &readiness {
-            tracing::error!(error = ?error, "wake disabled: wing.db unavailable at startup");
+        match pending_archives {
+            Ok(pending) => {
+                let mut local = self.local();
+                for sid in pending {
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        local.archives.entry(sid)
+                    {
+                        self.metrics.dispatch_failed();
+                        tracing::error!(
+                            session_id = entry.key(),
+                            "wake blocked for session: archive cleanup requires a verified move receipt"
+                        );
+                        entry.insert(ArchiveFence::Unverified);
+                    }
+                }
+                Ok(WakeStartup { disabled: false })
+            }
+            Err(error) => {
+                tracing::error!(?error, "wake disabled: wing.db startup inspection failed");
+                Ok(WakeStartup { disabled: true })
+            }
         }
-        Ok(WakeStartup {
-            disabled: readiness.is_err(),
-        })
     }
 
     pub(crate) async fn run_prepared(
@@ -1101,17 +1162,26 @@ impl WakeService {
         self.started.notify_waiters();
         let losses_stop = CancellationToken::new();
         let dispatch = async {
-            let (_, timers) =
-                tokio::join!(self.run_signals(signals, &stop), self.run_timers(&stop),);
+            let (_, timers) = tokio::join!(
+                self.run_signals(signals, &self.delivery_stop),
+                self.run_timers(&self.delivery_stop),
+            );
+            stop.cancelled().await;
             self.local().losses_closed = true;
+            tracing::info!("Wake internal signal admission closed");
             losses_stop.cancel();
             timers
         };
-        let (timers, _, _, losses) = tokio::join!(
+        let stop_delivery = async {
+            stop.cancelled().await;
+            self.stop_dispatch();
+        };
+        let (timers, _, _, losses, ()) = tokio::join!(
             dispatch,
             self.run_controls(controls, &stop),
             self.run_controls(archives, &stop),
             self.run_losses(&losses_stop),
+            stop_delivery,
         );
         self.running.store(false, Ordering::Release);
         self.started.notify_waiters();

@@ -258,13 +258,37 @@ const TOOL: &str =
     "COUNT(DISTINCT NULLIF(f.session_id, '')), 0, 0, 0, SUM(f.tool_calls), SUM(f.tool_errors),
     0, 0, 0, 0, SUM(f.tool_time_ms)";
 
+#[derive(Debug, thiserror::Error)]
+#[error("usage aggregate exceeds the signed 64-bit range")]
+struct AggregateOverflow;
+
+fn aggregate_error(error: rusqlite::Error) -> GatewayError {
+    let overflow = match &error {
+        rusqlite::Error::SqliteFailure(_, Some(message)) => message == "integer overflow",
+        rusqlite::Error::FromSqlConversionFailure(_, _, cause) => cause.is::<AggregateOverflow>(),
+        _ => false,
+    };
+    if overflow {
+        return GatewayError::new(ErrorKind::Unavailable, AggregateOverflow.to_string());
+    }
+    sql(error)
+}
+
 impl Measures {
     fn from_row(row: &Row<'_>, offset: usize) -> rusqlite::Result<Self> {
         fn count(row: &Row<'_>, index: usize) -> rusqlite::Result<i64> {
             use rusqlite::types::ValueRef;
+            const MIN: f64 = i64::MIN as f64;
             Ok(match row.get_ref(index)? {
                 ValueRef::Integer(value) => value,
-                ValueRef::Real(value) => value as i64,
+                ValueRef::Real(value) if (MIN..-MIN).contains(&value) => value as i64,
+                ValueRef::Real(_) => {
+                    return Err(rusqlite::Error::FromSqlConversionFailure(
+                        index,
+                        rusqlite::types::Type::Real,
+                        Box::new(AggregateOverflow),
+                    ));
+                }
                 _ => 0,
             })
         }
@@ -504,7 +528,7 @@ pub(super) fn report(
             params_from_iter(&params[..statement.parameter_count()]),
             |row| Measures::from_row(row, 0),
         )
-        .map_err(sql)?;
+        .map_err(aggregate_error)?;
     drop(statement);
     let (mut rows, truncated) = buckets(&tx, &source, &params, &request, config)?;
     tx.commit().map_err(sql)?;
@@ -663,7 +687,7 @@ fn buckets(
         )
         .map_err(sql)?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql)?;
+        .map_err(aggregate_error)?;
     let truncated =
         !matches!(request.group, Group::Day | Group::Origin) && result.len() > request.limit;
     if truncated {

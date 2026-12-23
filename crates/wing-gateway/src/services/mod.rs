@@ -160,9 +160,10 @@ impl ServiceAssembly {
             self.cache.clone(),
         )?;
         let trace = memory
-            .history_index(
+            .observed_history_index(
                 storage.storage.history.clone(),
                 storage.sessions_root.clone(),
+                Some(self.ops.metrics.clone()),
             )
             .await?;
         let memory = MemoryServices {

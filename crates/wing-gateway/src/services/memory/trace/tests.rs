@@ -1793,7 +1793,7 @@ async fn four_partially_saved_oversized_sources_release_readers_and_revalidate_o
         .unwrap();
     assert_eq!(
         state.issues.get(source),
-        Some(&Issue::Oversized(reader.version().key.clone()))
+        Some(Issue::Oversized(reader.version().key.clone()))
     );
     assert_eq!(index.metrics().oversized_sources, 4);
     assert_eq!(index.metrics().workspace_total, 84);
@@ -1849,4 +1849,156 @@ async fn draining_a_confirmed_prefix_can_stop_at_a_permanent_capacity_limit() {
         fs::copy(db_path, output.join("memory.db")).unwrap();
         fs::write(output.join("root.txt"), sessions.display().to_string()).unwrap();
     }
+}
+
+#[tokio::test]
+async fn cold_paused_census_and_transient_issues_use_bounded_samples() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::open(dir.path(), true).await;
+    fixture.handle.0.ensure_ready(&fixture.token).await.unwrap();
+    let index = fixture.index().await;
+    let root = &index.worker.store.root;
+    let mut connection = Connection::open(fixture.db_path()).unwrap();
+    let tx = connection.transaction().unwrap();
+    let count = ISSUE_LIMIT * 12;
+    for index in 0..count {
+        tx.execute(
+            "INSERT INTO trace_cursors
+                (root, session_id, offset, settled, paused, bad, unmatched,
+                 model_known, model_total, workspace_known, workspace_total)
+             VALUES (?1, ?2, 0, 1, 1, 0, 0, 0, 0, 0, 0)",
+            (root.as_ref(), format!("paused-{index:05}")),
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    drop(connection);
+    let mut state = State::default();
+    state
+        .load_diagnostics(&index.worker.store, &fixture.token)
+        .await
+        .unwrap();
+    assert_eq!(state.paused.total, count);
+    assert_eq!(state.paused.sample.len(), PAUSED_SAMPLE);
+    assert!(state.paused.sample.contains("paused-00000"));
+    for index in 0..count {
+        state.issues.update(
+            Arc::from(format!("bad-{index:05}")),
+            Some(Issue::Oversized("immutable version".into())),
+        );
+    }
+    state
+        .issues
+        .update(Arc::from("missing"), Some(Issue::Missing));
+    assert_eq!(state.issues.sampled.len(), ISSUE_LIMIT);
+    assert_eq!(state.issues.retry_page()[0].as_ref(), "missing");
+    state.publish(&index.worker.store.memory.trace_status);
+    assert_eq!(index.metrics().oversized_sources, ISSUE_LIMIT);
+    assert_eq!(index.metrics().paused_sources, count);
+    fixture.write(
+        "new-healthy",
+        StorageArea::Live,
+        &wire([user("healthy", "xenotime")]),
+    );
+    rounds(&index, &mut state, 2).await;
+    let page = fixture.search("xenotime").await;
+    assert_eq!(items(&page).len(), 1);
+    assert!(warning(&page, "诊断已达容量"));
+    fixture.stop().await;
+}
+
+struct PendingHistory {
+    inner: Arc<dyn HistorySource>,
+    pending: AtomicBool,
+}
+
+#[async_trait]
+impl HistorySource for PendingHistory {
+    async fn directory_version(
+        &self,
+        area: StorageArea,
+        stop: &CancellationToken,
+    ) -> Result<Option<String>> {
+        self.inner.directory_version(area, stop).await
+    }
+
+    async fn sessions(
+        &self,
+        area: StorageArea,
+        stop: CancellationToken,
+    ) -> Result<ResultStream<String>> {
+        self.inner.sessions(area, stop).await
+    }
+
+    async fn open_reader(
+        &self,
+        id: &str,
+        stop: &CancellationToken,
+    ) -> Result<Option<Box<dyn HistoryReader>>> {
+        if self.pending.load(Ordering::Acquire) && matches!(id, "unconfirmed" | "known") {
+            return Err(GatewayError::new(
+                ErrorKind::WriteUncertain,
+                "history publication is pending",
+            ));
+        }
+        self.inner.open_reader(id, stop).await
+    }
+}
+
+#[tokio::test]
+async fn pending_source_retries_without_publishing_or_pausing_confirmed_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::open(dir.path(), true).await;
+    let source = Arc::new(PendingHistory {
+        inner: fixture.storage.history.clone(),
+        pending: false.into(),
+    });
+    let index = fixture
+        .handle
+        .history_index(source.clone(), fixture.paths.sessions.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut state = State::default();
+    fixture.write(
+        "known",
+        StorageArea::Live,
+        &wire([user("known", "anglesite")]),
+    );
+    rounds(&index, &mut state, 2).await;
+    assert_eq!(items(&fixture.search("anglesite").await).len(), 1);
+    source.pending.store(true, Ordering::Release);
+    fixture.write(
+        "unconfirmed",
+        StorageArea::Live,
+        &wire([user("pending", "realgar")]),
+    );
+    rounds(&index, &mut state, 3).await;
+    assert_eq!(items(&fixture.search("anglesite").await).len(), 1);
+    assert!(items(&fixture.search("realgar").await).is_empty());
+    assert_eq!(
+        index
+            .worker
+            .store
+            .load("unconfirmed".into(), &fixture.token)
+            .await
+            .unwrap(),
+        Cursor::default()
+    );
+    assert_eq!(
+        index
+            .worker
+            .store
+            .ids(String::new(), &fixture.token)
+            .await
+            .unwrap(),
+        ["known"]
+    );
+    assert_eq!(index.metrics().paused_sources, 0);
+    assert_eq!(index.metrics().retrying_sources, 2);
+    source.pending.store(false, Ordering::Release);
+    rounds(&index, &mut state, 3).await;
+    assert_eq!(items(&fixture.search("realgar").await).len(), 1);
+    assert_eq!(index.metrics().retrying_sources, 0);
+    fixture.stop().await;
 }

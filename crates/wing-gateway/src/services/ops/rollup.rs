@@ -51,7 +51,7 @@ pub(super) fn upsert_values() -> String {
 
 impl Cell<'_> {
     pub fn write(&self, statement: &mut rusqlite::Statement<'_>) -> rusqlite::Result<()> {
-        statement.execute(named_params! {
+        let changed = statement.execute(named_params! {
             ":day": self.day.to_string(), ":sid": self.session_id, ":provider": self.provider,
             ":model": self.model, ":tool": self.tool_name, ":llm_calls": self.llm_calls,
             ":tool_calls": self.tool_calls, ":tool_errors": self.tool_errors,
@@ -59,6 +59,9 @@ impl Cell<'_> {
             ":prompt": self.prompt_tokens, ":completion": self.completion_tokens,
             ":cached": self.cached_tokens, ":llm_time": self.llm_time_ms, ":tool_time": self.tool_time_ms,
         })?;
+        if changed != 1 {
+            return Err(rusqlite::Error::StatementChangedRows(changed));
+        }
         Ok(())
     }
 }
@@ -162,6 +165,14 @@ fn step(conn: &mut rusqlite::Connection, cursor: Cursor) -> Result<Cursor> {
                 )
                 .map_err(sql)?;
             if deleted == 0 {
+                let remaining: bool = tx
+                    .query_row("SELECT EXISTS(SELECT 1 FROM usage_rollup)", [], |row| {
+                        row.get(0)
+                    })
+                    .map_err(sql)?;
+                if remaining {
+                    return Err(sql(rusqlite::Error::StatementChangedRows(deleted)));
+                }
                 Cursor::Replay(Default::default())
             } else {
                 Cursor::Clear
@@ -175,11 +186,15 @@ fn step(conn: &mut rusqlite::Connection, cursor: Cursor) -> Result<Cursor> {
             if advanced {
                 Cursor::Replay(offsets)
             } else {
-                tx.execute(
-                    "INSERT OR REPLACE INTO usage_rollup_meta (id, built) VALUES (1, 1)",
-                    [],
-                )
-                .map_err(sql)?;
+                let changed = tx
+                    .execute(
+                        "INSERT OR REPLACE INTO usage_rollup_meta (id, built) VALUES (1, 1)",
+                        [],
+                    )
+                    .map_err(sql)?;
+                if changed != 1 || !built(&tx).map_err(sql)? {
+                    return Err(sql(rusqlite::Error::StatementChangedRows(changed)));
+                }
                 Cursor::Ready
             }
         }
@@ -218,7 +233,15 @@ fn replay(
         "SELECT substr(ts, 1, 10), COALESCE(session_id, ''), {projection}
         FROM {table} WHERE {bound} AND id <= ?2{filter}"
     ));
-    conn.execute(&statement, params![*offset, end])?;
+    let expected = conn.query_row(
+        &format!("SELECT COUNT(*) FROM {table} WHERE {bound} AND id <= ?2{filter}"),
+        params![*offset, end],
+        |row| row.get::<_, i64>(0),
+    )?;
+    let changed = conn.execute(&statement, params![*offset, end])?;
+    if changed as i64 != expected {
+        return Err(rusqlite::Error::StatementChangedRows(changed));
+    }
     *offset = Some(end);
     Ok(true)
 }
