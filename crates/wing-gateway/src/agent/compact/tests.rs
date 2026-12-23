@@ -1077,6 +1077,72 @@ async fn failed_manual_compact_replaces_undeletable_candidate_and_recovers_witho
 }
 
 #[tokio::test]
+async fn manual_discard_fences_pending_when_unlink_and_marker_both_fail() {
+    let f = Fixture::new(vec![]);
+    let cancel = CancellationToken::new();
+    let rows = seed(
+        &f.log,
+        vec![
+            storage_user("kept", None),
+            storage_assistant("before compaction", vec![], 100),
+        ],
+    )
+    .await;
+    let pending = aux_for(&rows, "[Compact] must not return");
+    f.log
+        .write_aux(AUX, pending.clone(), &cancel)
+        .await
+        .unwrap();
+    let log = Arc::new(ObservedDisk::new(f.log.clone()));
+    let factory = factory_for(&f);
+    let mut agent = factory
+        .open_runtime(session(&f, log.clone(), tiny_window()), None, &cancel)
+        .await
+        .unwrap();
+    log.fail_unlink.store(true, Ordering::SeqCst);
+    log.fail_discard_marker.store(true, Ordering::SeqCst);
+    let failure = agent
+        .compact(context("manual"), None, cancel.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(failure.kind, ErrorKind::WriteUncertain);
+    assert!(failure.detail.contains("marker:"));
+    assert!(agent.control().request_snapshot().is_err());
+    assert_eq!(log.read_aux(AUX, &cancel).await.unwrap(), Some(pending));
+    assert!(
+        log.read_aux("pending_compact_write", &cancel)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(f.provider.requests.lock().unwrap().is_empty());
+    drop(agent);
+
+    let mut reopened = factory
+        .open_runtime(session(&f, log.clone(), tiny_window()), None, &cancel)
+        .await
+        .unwrap();
+    assert!(
+        reopened
+            .pending_cut(&context("reopen"), 0, true, &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(f.log.all().await, rows);
+    log.fail_unlink.store(false, Ordering::SeqCst);
+    log.fail_discard_marker.store(false, Ordering::SeqCst);
+    Box::new(reopened).close().await.unwrap();
+    assert!(log.read_aux(AUX, &cancel).await.unwrap().is_none());
+    assert!(
+        log.read_aux("pending_compact_write", &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn compact_input_rollback_preserves_candidate_and_uncertain_commit_fences_until_reopen() {
     let f = Fixture::new(vec![text("first after compaction")]);
     let rows = seed(
@@ -1788,6 +1854,13 @@ async fn open_ignores_compact_batches_torn_at_root_inside_tool_pair_or_after_inp
             rows.last().unwrap()["uuid"].as_str().map(str::to_owned)
         );
         assert_eq!(log.read_aux(AUX, &cancel).await.unwrap(), Some(data));
+        assert_eq!(
+            log.read_aux("pending_compact_write", &cancel)
+                .await
+                .unwrap()
+                .unwrap()["discarded"],
+            f.log.all().await[rows.len()]["uuid"]
+        );
         let request = reopened.control().request_snapshot().unwrap();
         assert_eq!(request.prefix.messages.len(), rows.len() + 1);
         assert!(

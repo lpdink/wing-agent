@@ -890,15 +890,14 @@ fn assert_chain(records: &[Document]) {
     }
 }
 
-async fn run_roundtrip(base: Option<&Path>) {
+async fn run_roundtrip(base: Option<&[u8]>) {
     let fixture = Fixture::new(vec![
         call_script(vec![tool("fresh-call", "write")]),
         text("file read and saved"),
         text("continued after reopening"),
     ]);
     if let Some(base) = base {
-        let bytes = tokio::fs::read(base).await.unwrap();
-        tokio::fs::write(&fixture.log.path, bytes).await.unwrap();
+        tokio::fs::write(&fixture.log.path, base).await.unwrap();
     }
     let mut agent = fixture.open(settings()).await;
     let mut request = fixture.input("s4-first");
@@ -1009,12 +1008,14 @@ async fn run_roundtrip(base: Option<&Path>) {
             assert!(messages.iter().any(|m| matches!(&m.content, ModelContent::Assistant(blocks) if blocks.iter().any(|block| matches!(block, ContentBlock::Text(body) if body == text)))));
         }
     }
-    if base.is_some()
-        && let Some(out) = std::env::var_os("WING_S4_EVIDENCE")
-    {
-        let path = PathBuf::from(out).join("roundtrip.jsonl");
-        tokio::fs::copy(&fixture.log.path, &path).await.unwrap();
-        println!("Rust candidate appended history at {}", path.display());
+    if let Some(base) = base {
+        let history = tokio::fs::read(&fixture.log.path).await.unwrap();
+        assert!(history.starts_with(base));
+        if let Some(out) = std::env::var_os("WING_S4_EVIDENCE") {
+            let path = PathBuf::from(out).join("roundtrip.jsonl");
+            tokio::fs::write(&path, history).await.unwrap();
+            println!("Rust candidate appended history at {}", path.display());
+        }
     }
 }
 
@@ -1024,11 +1025,12 @@ async fn full_turn_real_file_and_cold_reopen() {
 }
 
 #[tokio::test]
-#[ignore = "requires the real BASE Python gateway sample at WING_S4_BASE_HISTORY"]
 async fn base_python_history_roundtrip() {
-    let path =
-        PathBuf::from(std::env::var_os("WING_S4_BASE_HISTORY").expect("BASE disk sample path"));
-    run_roundtrip(Some(&path)).await;
+    run_roundtrip(Some(include_bytes!("fixtures/base-history.jsonl"))).await;
+    if let Some(path) = std::env::var_os("WING_S4_BASE_HISTORY") {
+        let original = tokio::fs::read(path).await.unwrap();
+        run_roundtrip(Some(&original)).await;
+    }
 }
 
 #[tokio::test]
@@ -2704,6 +2706,35 @@ async fn tool_output_beyond_live_budget_uses_same_spill_preview() {
         .unwrap();
     assert_eq!(receipt.fields["tool_result"], record);
     assert!(record.contains("... [truncated"));
+}
+
+#[tokio::test]
+async fn compact_boundary_on_another_branch_cannot_replace_confirmed_history() {
+    let fixture = Fixture::new(vec![]);
+    let agent = fixture.open(settings()).await;
+    let mut prior = message_record("user", object(json!({"content": "confirmed"})));
+    prior.insert("uuid".into(), json!("old"));
+    let mut candidate = message_record(
+        "user",
+        object(json!({
+            "sender": "compaction",
+            "content": "[Compact] incomplete",
+            "unzip_last_uuid": "old",
+            "usage_boundary_uuid": "old",
+        })),
+    );
+    candidate.insert("uuid".into(), json!("195e87f8-23f4-544e-9f72-69e0cdb4b13e"));
+    let cancel = CancellationToken::new();
+    fixture
+        .log
+        .append(vec![prior, candidate], &cancel)
+        .await
+        .unwrap();
+    agent.close().await.unwrap();
+    let reopened = fixture.open(settings()).await;
+    let snapshot = reopened.control().request_snapshot().unwrap();
+    assert_eq!(snapshot.prefix.messages.len(), 2);
+    assert_eq!(snapshot.prefix.messages[1].uuid.as_deref(), Some("old"));
 }
 
 #[tokio::test]
