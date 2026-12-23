@@ -182,7 +182,7 @@ impl Transport {
         let mut attempt = 1;
         loop {
             let budget = Arc::new(ResponseBudget::new(call.incoming_bytes.clone()));
-            let slot = call.frames.reserve().await.map_err(|_| disconnected())?;
+            let slot = call.reserve().await?;
             {
                 let mut state = call.progress.0.lock().expect("model progress lock");
                 *state = Default::default();
@@ -213,14 +213,16 @@ impl Transport {
                     };
                     if call.acknowledge_retry {
                         let (delivery, accepted) = RetryDelivery::new(notice.clone());
-                        call.frames
-                            .send(QueuedFrame {
-                                frame: ProviderFrame::Retry(delivery),
-                                _budget: budget.clone(),
-                            })
+                        call.send(ProviderFrame::Retry(delivery), &budget).await?;
+                        timeout(FRAME_STALL, accepted)
                             .await
+                            .map_err(|_| {
+                                GatewayError::new(
+                                    ErrorKind::TimedOut,
+                                    "model retry acknowledgement stalled",
+                                )
+                            })?
                             .map_err(|_| disconnected())?;
-                        accepted.await.map_err(|_| disconnected())?;
                     }
                     call.observation.report(CallObservation::Retry(&notice));
                     tracing::warn!(attempt, retries = self.retry_policy.max_retries, delay_seconds = delay.as_secs_f64(), class = notice.class.as_str(), error = %notice.detail, "upstream model request will retry");
@@ -336,7 +338,7 @@ impl Transport {
                     return Err(Failure::protocol("invalid upstream JSON response"));
                 }
                 let mut state = Attempt::default();
-                state.sync(&parsed, raw, anthropic, &decode_budget);
+                state.sync(&parsed, raw, anthropic, &decode_budget)?;
                 if let Some(error) = event_failure("", &parsed) {
                     tracing::warn!(detail = %error.error.detail, "upstream sent an error in a successful model response");
                 }
@@ -398,17 +400,19 @@ fn disconnected() -> GatewayError {
 }
 
 impl Call<'_> {
-    async fn send(&self, frame: ModelFrame, budget: &Arc<ResponseBudget>) -> AttemptResult<()> {
-        timeout(
-            FRAME_STALL,
-            self.frames.send(QueuedFrame {
-                frame: ProviderFrame::Model(frame),
-                _budget: budget.clone(),
-            }),
-        )
-        .await
-        .map_err(|_| Failure::new(ErrorKind::TimedOut, "model frame delivery stalled", false))?
-        .map_err(|_| disconnected().into())
+    async fn reserve(&self) -> Result<mpsc::Permit<'_, QueuedFrame>> {
+        timeout(FRAME_STALL, self.frames.reserve())
+            .await
+            .map_err(|_| GatewayError::new(ErrorKind::TimedOut, "model frame delivery stalled"))?
+            .map_err(|_| disconnected())
+    }
+
+    async fn send(&self, frame: ProviderFrame, budget: &Arc<ResponseBudget>) -> Result<()> {
+        self.reserve().await?.send(QueuedFrame {
+            frame,
+            _budget: budget.clone(),
+        });
+        Ok(())
     }
 
     async fn offload<T: Send + 'static>(
@@ -1063,9 +1067,9 @@ async fn stream_response(
                     finals
                         .into_iter()
                         .map(|tool| tool.parse(&tool_budget))
-                        .collect()
+                        .collect::<Result<_>>()
                 })
-                .await?;
+                .await??;
             finalized_extra += finals.iter().map(|tool| tool.extra_bytes).sum::<usize>();
             if progress_bytes + finalized_extra > PROGRESS_BYTES {
                 return Err(progress_limit());
@@ -1101,7 +1105,7 @@ async fn stream_response(
                     "upstream deltas exceed the agent stream budget",
                 ));
             }
-            call.send(frame, budget).await?;
+            call.send(ProviderFrame::Model(frame), budget).await?;
         }
     }
     if anthropic {

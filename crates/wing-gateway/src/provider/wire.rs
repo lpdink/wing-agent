@@ -304,7 +304,7 @@ pub(super) fn cache_parts_bytes(parts: &[CachePart]) -> usize {
 pub(super) fn projection_bytes(
     request: &ModelRequest,
     config: &ProviderConfig,
-    policy: super::media::ImagePolicy,
+    encoded_media_bytes: usize,
 ) -> Result<usize> {
     fn text(value: &str) -> usize {
         let escapes = value
@@ -342,7 +342,7 @@ pub(super) fn projection_bytes(
     fn footprint(
         request: &ModelRequest,
         config: &ProviderConfig,
-        image_bytes: u64,
+        encoded_media_bytes: usize,
     ) -> Option<usize> {
         let mut work = 8192 + text(&request.model.model_name);
         for label in [
@@ -354,7 +354,6 @@ pub(super) fn projection_bytes(
         {
             work = work.saturating_add(text(label));
         }
-        let mut encoded = 0u64;
         for message in request.snapshot.messages.iter().chain(request.tail.iter()) {
             work = work.saturating_add(1024 + text(message.uuid.as_deref().unwrap_or_default()));
             work = work.saturating_add(match &message.content {
@@ -387,7 +386,6 @@ pub(super) fn projection_bytes(
                 }
             });
             for media in super::media::attachments(&message.content).0 {
-                encoded = encoded.saturating_add((media.bytes.max(0) as u64).div_ceil(3) * 4);
                 work = work.saturating_add(1024 + text(&media.mime) + text(&media.id));
             }
         }
@@ -412,11 +410,11 @@ pub(super) fn projection_bytes(
             .map_or(Some(0), |extra| value(extra, 0))?;
         Some(
             work.saturating_add(extras)
-                .saturating_add(encoded.min(image_bytes) as usize * 5),
+                .saturating_add(encoded_media_bytes.saturating_mul(5)),
         )
     }
 
-    footprint(request, config, policy.bytes).ok_or_else(|| {
+    footprint(request, config, encoded_media_bytes).ok_or_else(|| {
         GatewayError::new(
             ErrorKind::InvalidInput,
             "model request exceeds the provider structure limit",

@@ -159,6 +159,10 @@ async fn provider_real_config_storage_seam() {
     assert!(reload.results[1].ok);
     assert_eq!(reload.results[2].name, "provider");
     assert!(!reload.results[2].ok);
+    assert_eq!(
+        reload.results[2].detail.as_deref(),
+        Some("configuration step has no runtime owner")
+    );
     let invalid = boot.service.current().unwrap();
     assert!(invalid.generation() > first.generation());
     let failure = provider
@@ -194,6 +198,10 @@ async fn provider_real_config_storage_seam() {
     assert!(reload.results[1].ok);
     assert_eq!(reload.results[2].name, "provider");
     assert!(!reload.results[2].ok);
+    assert_eq!(
+        reload.results[2].detail.as_deref(),
+        Some("configuration step has no runtime owner")
+    );
     let candidate = boot.service.current().unwrap();
     let ticket = provider
         .prepare_reload(
@@ -295,13 +303,16 @@ async fn provider_real_config_storage_seam() {
         .generate_observed(make(), Some("seam-lease".into()), cancel.clone())
         .await
         .unwrap();
+    let mut completions = 0;
     while let Some(frame) = timeout(WAIT, leased.frames.next()).await.unwrap() {
         if let ProviderFrame::Model(ModelFrame::Completed { blocks, .. }) = frame.unwrap() {
             assert!(
                 matches!(blocks.as_slice(), [ContentBlock::Text(text)] if text == "leased before reload")
             );
+            completions += 1;
         }
     }
+    assert_eq!(completions, 1);
     let seen = old.seen().await;
     assert_eq!(seen.path, "/original/v1/chat/completions?route=old-only");
     assert_eq!(seen.headers["authorization"], format!("Bearer {SECRET}"));

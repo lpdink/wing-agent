@@ -30,7 +30,7 @@ use crate::boundary::{
 
 use self::{
     decode::Progress,
-    media::ImagePolicy,
+    media::{ImagePolicy, MediaPlan},
     observe::Observation,
     pool::Registry,
     transport::{Call, Transport},
@@ -336,21 +336,22 @@ impl Provider {
                     let streaming = request.stream;
                     let prep_slot = preparation.clone().acquire_owned().await.expect("preparation remains open");
                     let build_transport = transport.clone();
-                    let (request, projected) = tracker.spawn_blocking(move || {
+                    let (request, plan, projected) = tracker.spawn_blocking(move || {
                         let _prep_slot = prep_slot;
                         if outgoing_bytes.available_permits() == 0 {
                             return Err(GatewayError::new(ErrorKind::Overloaded, "model provider request byte budget is full"));
                         }
-                        let bytes = wire::projection_bytes(&request, &build_transport.config, policy)?;
+                        let plan = MediaPlan::new(&request, &build_transport.config, policy);
+                        let bytes = wire::projection_bytes(&request, &build_transport.config, plan.encoded_bytes)?;
                         let projected = u32::try_from(bytes.div_ceil(budget::UNIT)).ok()
                             .and_then(|units| outgoing_bytes.try_acquire_many_owned(units).ok())
                             .ok_or_else(|| GatewayError::new(ErrorKind::Overloaded, "model provider request byte budget is full"))?;
-                        Ok::<_, GatewayError>((request, projected))
+                        Ok::<_, GatewayError>((request, plan, projected))
                     }).await.map_err(|_| GatewayError::new(ErrorKind::Internal, "model request preflight task failed"))??;
-                    let media_slot = if media::has_attachments(&request) {
+                    let media_slot = if !plan.is_empty() {
                         Some(media_load.acquire_owned().await.expect("media loading remains open"))
                     } else { None };
-                    let slots = media::load(&request, &transport.config, policy, &call_stop).await;
+                    let slots = media::load(&request, plan, &call_stop).await;
                     let prep_slot = preparation.clone().acquire_owned().await.expect("preparation remains open");
                     let build_transport = transport.clone();
                     let (payload, _body_slot) = tracker.spawn_blocking(move || {

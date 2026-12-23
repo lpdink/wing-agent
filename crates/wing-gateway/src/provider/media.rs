@@ -18,7 +18,7 @@ const UNAVAILABLE: &str = "(image unavailable: stored image bytes could not be r
 pub(super) struct ImagePolicy {
     count: u64,
     count_quantum: u64,
-    pub(super) bytes: u64,
+    bytes: u64,
     byte_quantum: u64,
 }
 
@@ -70,7 +70,7 @@ fn plan(
         .enumerate()
         .filter_map(|(index, plan)| {
             plan.is_none()
-                .then_some((index, (sizes[index].max(0) as u64).div_ceil(3) * 4))
+                .then_some((index, encoded_size(sizes[index])))
         })
         .collect();
     let count_drops = if policy.count > 0 {
@@ -108,49 +108,77 @@ pub(super) fn attachments(content: &ModelContent) -> (&[MediaRef], bool) {
     }
 }
 
-pub(super) fn has_attachments(request: &ModelRequest) -> bool {
-    request
-        .snapshot
-        .messages
-        .iter()
-        .chain(request.tail.iter())
-        .any(|message| !attachments(&message.content).0.is_empty())
+pub(super) struct MediaPlan {
+    omissions: Vec<Option<Omission>>,
+    pub(super) encoded_bytes: usize,
+}
+
+impl MediaPlan {
+    pub(super) fn new(
+        request: &ModelRequest,
+        provider: &ProviderConfig,
+        policy: ImagePolicy,
+    ) -> Self {
+        let sizes: Vec<_> = request
+            .snapshot
+            .messages
+            .iter()
+            .chain(request.tail.iter())
+            .flat_map(|message| {
+                attachments(&message.content)
+                    .0
+                    .iter()
+                    .map(|media| media.bytes)
+            })
+            .collect();
+        let vision = provider
+            .options
+            .get("models")
+            .and_then(Value::as_array)
+            .map_or(request.model.vision, |models| {
+                models
+                    .iter()
+                    .find(|model| model["name"].as_str() == Some(&request.model.model_name))
+                    .is_some_and(|model| model["capabilities"]["vision"].as_bool() == Some(true))
+            });
+        let omissions = plan(
+            &sizes,
+            policy,
+            vision,
+            provider
+                .options
+                .get("image_max_bytes")
+                .and_then(Value::as_i64),
+        );
+        let encoded = sizes
+            .into_iter()
+            .zip(&omissions)
+            .filter(|(_, omission)| omission.is_none())
+            .fold(0u64, |sum, (size, _)| {
+                sum.saturating_add(encoded_size(size))
+            });
+        Self {
+            omissions,
+            encoded_bytes: usize::try_from(encoded).unwrap_or(usize::MAX),
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.omissions.is_empty()
+    }
+}
+
+fn encoded_size(size: i64) -> u64 {
+    (size.max(0) as u64).div_ceil(3) * 4
 }
 
 pub(super) async fn load(
     request: &ModelRequest,
-    provider: &ProviderConfig,
-    policy: ImagePolicy,
+    plan: MediaPlan,
     stop: &CancellationToken,
 ) -> Vec<Vec<MediaSlot>> {
     let messages = || request.snapshot.messages.iter().chain(request.tail.iter());
-    let sizes: Vec<_> = messages()
-        .flat_map(|message| {
-            attachments(&message.content)
-                .0
-                .iter()
-                .map(|media| media.bytes)
-        })
-        .collect();
-    let vision = provider
-        .options
-        .get("models")
-        .and_then(Value::as_array)
-        .map_or(request.model.vision, |models| {
-            models
-                .iter()
-                .find(|model| model["name"].as_str() == Some(&request.model.model_name))
-                .is_some_and(|model| model["capabilities"]["vision"].as_bool() == Some(true))
-        });
-    let plans = plan(
-        &sizes,
-        policy,
-        vision,
-        provider
-            .options
-            .get("image_max_bytes")
-            .and_then(Value::as_i64),
-    );
+    let plans = plan.omissions;
     let mut accepted_lengths = HashMap::<&str, i64>::new();
     for (reference, plan) in messages()
         .flat_map(|message| attachments(&message.content).0)

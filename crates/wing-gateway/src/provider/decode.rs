@@ -8,10 +8,10 @@ use std::{
 use indexmap::IndexMap;
 use serde_json::{Value, value::RawValue};
 
-use super::budget::ResponseBudget;
+use super::budget::{JSON_STRUCTURE_LIMIT, ResponseBudget, json_nodes};
 
 use crate::boundary::{
-    Document,
+    Document, Result,
     model::{ContentBlock, ToolCall},
     provider::{ModelFrame, ModelProgress, StreamSnapshot, ToolDelta, Usage},
 };
@@ -109,7 +109,7 @@ impl Pending {
         }))
     }
 
-    fn finish(self, budget: &ResponseBudget) -> ContentBlock {
+    fn finish(self, budget: &ResponseBudget) -> Result<ContentBlock> {
         let (arguments, arguments_error) = if let Some(error) = self.error {
             (Document::new(), Some(error.into()))
         } else if self.args.trim().is_empty() {
@@ -118,14 +118,14 @@ impl Pending {
                 self.initial_error.map(str::to_owned),
             )
         } else {
-            parse_tool_arguments(&self.args, budget)
+            parse_tool_arguments(&self.args, budget)?
         };
-        ContentBlock::ToolUse(ToolCall {
+        Ok(ContentBlock::ToolUse(ToolCall {
             id: self.id,
             name: self.name,
             arguments,
             arguments_error,
-        })
+        }))
     }
 }
 
@@ -147,27 +147,27 @@ impl FinalTool {
 }
 
 impl ToolFinal {
-    pub(super) fn parse(self, budget: &ResponseBudget) -> FinalTool {
+    pub(super) fn parse(self, budget: &ResponseBudget) -> Result<FinalTool> {
         if self.1.id.is_empty() {
             tracing::warn!("upstream returned a tool call without a pairing ID");
-            return FinalTool {
+            return Ok(FinalTool {
                 index: self.0,
                 block: None,
                 extra_bytes: 0,
-            };
+            });
         }
         let raw_bytes = if self.1.args.trim().is_empty() {
             self.1.initial_bytes
         } else {
             self.1.args.len()
         };
-        let block = self.1.finish(budget);
+        let block = self.1.finish(budget)?;
         let bytes = tool_arg_size(&block);
-        FinalTool {
+        Ok(FinalTool {
             index: self.0,
             block: Some(block),
             extra_bytes: bytes.saturating_sub(raw_bytes),
-        }
+        })
     }
 }
 
@@ -355,14 +355,15 @@ fn oversized_integer(raw: &str) -> bool {
     false
 }
 
-fn parse_tool_arguments(raw: &str, budget: &ResponseBudget) -> (Document, Option<String>) {
-    if let Err(error) = budget.charge_json(raw) {
-        return (Document::new(), Some(error.detail));
-    }
+fn parse_tool_arguments(raw: &str, budget: &ResponseBudget) -> Result<(Document, Option<String>)> {
+    let Some(nodes) = json_nodes(raw) else {
+        return Ok((Document::new(), Some(JSON_STRUCTURE_LIMIT.into())));
+    };
+    budget.charge_nodes(nodes)?;
     if raw.trim_start().starts_with('{') && oversized_integer(raw) {
-        return (Document::new(), Some(TOOL_NUMBER_RANGE.into()));
+        return Ok((Document::new(), Some(TOOL_NUMBER_RANGE.into())));
     }
-    match serde_json::from_str::<Value>(raw) {
+    Ok(match serde_json::from_str::<Value>(raw) {
         Ok(Value::Object(fields)) => (fields, None),
         Ok(_) => (
             Document::new(),
@@ -380,7 +381,7 @@ fn parse_tool_arguments(raw: &str, budget: &ResponseBudget) -> (Document, Option
             };
             (Document::new(), Some(description))
         }
-    }
+    })
 }
 
 impl Progress {
@@ -663,7 +664,7 @@ impl Attempt {
         raw: &str,
         anthropic: bool,
         budget: &ResponseBudget,
-    ) {
+    ) -> Result<()> {
         if anthropic {
             self.anthropic_usage(&data["usage"]);
             self.usage.stop_reason = data["stop_reason"].as_str().map(str::to_owned);
@@ -676,7 +677,7 @@ impl Attempt {
                     let raw_input = inputs.get(index).and_then(|raw| block_input(raw));
                     self.anthropic_blocks.insert(
                         index as u64,
-                        Pending::with_input(block, raw_input).finish(budget),
+                        Pending::with_input(block, raw_input).finish(budget)?,
                     );
                 } else if block["type"] == "server_tool_use" {
                     self.tool_attempted = true;
@@ -697,11 +698,12 @@ impl Attempt {
                     ..Pending::default()
                 };
                 pending.append(&function["arguments"]);
-                self.openai_tools.push(pending.finish(budget));
+                self.openai_tools.push(pending.finish(budget)?);
             }
             self.openai_usage(&data["usage"]);
             self.usage.stop_reason = choice["finish_reason"].as_str().map(str::to_owned);
         }
+        Ok(())
     }
 
     pub(super) fn openai(&mut self, data: &Value, frames: &mut Vec<ModelFrame>) -> Vec<ToolFinal> {

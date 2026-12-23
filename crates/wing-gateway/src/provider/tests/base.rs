@@ -172,13 +172,12 @@ async fn provider_base_loopback_and_sqlite_interop() {
         let admin = new_with_admin(snap.clone(), 1, None);
         let provider = admin.managed();
         let req = fixture_request(&model, media.clone());
-        let slots = media::load(
+        let plan = MediaPlan::new(
             &req,
             &snap.config,
             ImagePolicy::from_config(&snap.effective),
-            &stop,
-        )
-        .await;
+        );
+        let slots = media::load(&req, plan, &stop).await;
         let built = wire::build(req, &snap.config, slots, MAX_REQUEST_BYTES).unwrap();
         assert_eq!(body(&built), fixture["protocols"][name]["body"]);
         let mut call = start(

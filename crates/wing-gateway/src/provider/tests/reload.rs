@@ -1078,3 +1078,80 @@ async fn public_call_paths_preserve_sid_rid_and_settle_once() {
     );
     provider.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn retained_retry_delivery_and_full_queue_settle_without_retrying() {
+    async fn check(hold_ack: bool) {
+        let mut packets = if hold_ack {
+            Vec::new()
+        } else {
+            (1..FRAME_CAPACITY)
+                .map(|_| delta(json!({"content":"prefix"})))
+                .collect()
+        };
+        packets.push(event(json!({"error":{"message":"overloaded"}})));
+        let mut server = Server::start([Reply::sse(packets)]).await;
+        let observations = Arc::new(ObservationLog::default());
+        let cfg = config(
+            &server.url("/v1"),
+            Protocol::OpenAi,
+            json!({"max_connections":1,"max_retries":1,"max_retry_delay":0}),
+        );
+        let mut provider = Provider::make(None, Registry::new(cfg, 1), Some(observations.clone()));
+        provider.admission = Arc::new(Semaphore::new(1));
+        let provider = Arc::new(provider);
+        let mut call = observed(&provider, "stalled-retry", CancellationToken::new()).await;
+        server.seen().await;
+        let delivery = if hold_ack {
+            assert!(matches!(
+                next_observed(&mut call).await.unwrap().unwrap(),
+                ProviderFrame::Model(ModelFrame::AttemptStarted(1))
+            ));
+            let ProviderFrame::Retry(delivery) = next_observed(&mut call).await.unwrap().unwrap()
+            else {
+                panic!("missing retry delivery");
+            };
+            Some(delivery)
+        } else {
+            None
+        };
+        assert_eq!(provider.inflight()["test-provider"], 1);
+        let slot = timeout(Duration::from_secs(10), provider.admission.acquire())
+            .await
+            .expect("stalled call retained its admission slot")
+            .unwrap();
+        assert_eq!(provider.inflight()["test-provider"], 0);
+        assert!(server.seen.try_recv().is_err());
+        if !hold_ack {
+            assert!(matches!(
+                next_observed(&mut call).await.unwrap().unwrap(),
+                ProviderFrame::Model(ModelFrame::AttemptStarted(1))
+            ));
+            for _ in 1..FRAME_CAPACITY {
+                assert!(matches!(
+                    next_observed(&mut call).await.unwrap().unwrap(),
+                    ProviderFrame::Model(ModelFrame::Text(text)) if text == "prefix"
+                ));
+            }
+        }
+        let error = next_observed(&mut call).await.unwrap().err().unwrap();
+        assert_eq!(error.kind, ErrorKind::TimedOut);
+        assert_eq!(
+            error.detail,
+            if hold_ack {
+                "model retry acknowledgement stalled"
+            } else {
+                "model frame delivery stalled"
+            }
+        );
+        assert!(next_observed(&mut call).await.is_none());
+        assert!(
+            matches!(observations.0.lock().unwrap().as_slice(), [Seen::Failed(model, _)] if model == "stalled-retry")
+        );
+        drop(delivery);
+        drop(slot);
+        provider.shutdown().await.unwrap();
+    }
+
+    tokio::join!(check(false), check(true));
+}

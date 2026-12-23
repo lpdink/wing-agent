@@ -6,6 +6,7 @@ use crate::boundary::{ErrorKind, GatewayError, Result};
 
 pub(super) const UNIT: usize = 64 << 10;
 pub(super) const RESPONSE_UNITS: usize = (512 << 20) / UNIT;
+pub(super) const JSON_STRUCTURE_LIMIT: &str = "upstream JSON exceeds the provider structure limit";
 
 // Charge the wire body, decoded state, copies retained for progress, and queued frames together.
 const RESPONSE_WEIGHT: usize = 8;
@@ -34,12 +35,12 @@ impl ResponseBudget {
     }
 
     pub(super) fn charge_json(&self, raw: &str) -> Result<()> {
-        let nodes = json_nodes(raw).ok_or_else(|| {
-            GatewayError::new(
-                ErrorKind::Overloaded,
-                "upstream JSON exceeds the provider structure limit",
-            )
-        })?;
+        let nodes = json_nodes(raw)
+            .ok_or_else(|| GatewayError::new(ErrorKind::Overloaded, JSON_STRUCTURE_LIMIT))?;
+        self.charge_nodes(nodes)
+    }
+
+    pub(super) fn charge_nodes(&self, nodes: usize) -> Result<()> {
         self.charge_memory(nodes * 192)
     }
 

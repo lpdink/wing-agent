@@ -653,3 +653,131 @@ async fn provider_lease_pins_metadata_and_real_transport_across_reload() {
         ErrorKind::Unavailable
     );
 }
+
+#[tokio::test]
+async fn tool_capacity_failure_is_visible_and_distinct_from_bad_arguments() {
+    for stream in [false, true] {
+        let hold = Arc::new(Notify::new());
+        let mut active = final_text("hold one response permit");
+        active.after_first = Some(hold);
+        let reply = |arguments: &str| {
+            let tool = json!({"id":"paired","type":"function","function":{"name":"Demo","arguments":arguments}});
+            if stream {
+                Reply::sse([
+                    delta(json!({"tool_calls":[tool]})),
+                    stop("tool_calls"),
+                    "data: [DONE]\n\n".into(),
+                ])
+            } else {
+                Reply::json(json!({"choices":[{"message":{"tool_calls":[tool]}}]}), 200)
+            }
+        };
+        let valid = format!("{{\"items\":[{}0]}}", "0,".repeat(450));
+        let deep = format!("{{\"items\":{}0{}}}", "[".repeat(97), "]".repeat(97));
+        let mut server = Server::start([active, reply(&valid), reply(&valid), reply(&deep)]).await;
+        let cfg = config(&server.url(""), Protocol::OpenAi, json!({"max_retries":0}));
+        let provider = bounded_test_provider(cfg, 2, 4, 2);
+        let hold_stop = CancellationToken::new();
+        let mut holder = start(&provider, request("hold", vec![]), hold_stop.clone()).await;
+        assert!(matches!(
+            next(&mut holder).await.unwrap().unwrap(),
+            ModelFrame::AttemptStarted(1)
+        ));
+        assert!(matches!(
+            next(&mut holder).await.unwrap().unwrap(),
+            ModelFrame::Text(_)
+        ));
+        assert_eq!(server.seen().await.body["model"], "hold");
+        let make = || {
+            let mut req = request("arguments", vec![]);
+            req.stream = stream;
+            req
+        };
+        let token = CancellationToken::new();
+        let mut overloaded = start(&provider, make(), token.clone()).await;
+        let error = failure(&mut overloaded).await;
+        assert_eq!(error.kind, ErrorKind::Overloaded);
+        assert_eq!(error.detail, "model provider response byte budget is full");
+        assert!(overloaded.progress.snapshot().blocks.is_empty());
+        server.seen().await;
+        drop(overloaded);
+        hold_stop.cancel();
+        assert_eq!(failure(&mut holder).await.kind, ErrorKind::Cancelled);
+        drop(holder);
+        let mut recovered = start(&provider, make(), token.clone()).await;
+        let (blocks, _, _, _) = completed(&mut recovered).await;
+        assert!(matches!(blocks.as_slice(), [ContentBlock::ToolUse(call)]
+            if call.id == "paired" && call.arguments_error.is_none()
+            && call.arguments["items"].as_array().unwrap().len() == 451));
+        assert!(next(&mut recovered).await.is_none());
+        server.seen().await;
+        drop(recovered);
+        let (blocks, _, _, _) = completed(&mut start(&provider, make(), token).await).await;
+        assert!(matches!(blocks.as_slice(), [ContentBlock::ToolUse(call)]
+            if call.id == "paired" && call.arguments.is_empty()
+            && call.arguments_error.as_deref() == Some(budget::JSON_STRUCTURE_LIMIT)));
+        server.seen().await;
+        assert!(server.seen.try_recv().is_err());
+        provider.shutdown.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn projection_reserves_encoded_bytes_only_for_retained_images() {
+    let mut server = Server::start([
+        final_text("text only"),
+        final_text("size limit"),
+        final_text("eviction"),
+    ])
+    .await;
+    for (vision, per_image_cap, count, placeholder, expected_reads) in [
+        (false, None, 0, "does not accept image input", 0),
+        (true, Some(2), 0, "per-image size limit", 0),
+        (true, None, 1, "context image budget", 1),
+    ] {
+        let options = per_image_cap.map_or_else(|| json!({}), |cap| json!({"image_max_bytes":cap}));
+        let mut cfg = config(&server.url(""), Protocol::OpenAi, options);
+        Arc::get_mut(&mut cfg).unwrap().effective.insert(
+            "images".into(),
+            json!({
+                "request_budget_bytes": MAX_REQUEST_BYTES,
+                "max_images": count,
+                "count_quantum": 1,
+            }),
+        );
+        let reader = Arc::new(CountingMedia(AtomicUsize::new(0)));
+        let references = (0..80)
+            .map(|i| MediaRef {
+                id: format!("image-{i}"),
+                mime: "image/png".into(),
+                bytes: if i == 79 { 3 } else { 1 << 20 },
+                width: 1,
+                height: 1,
+                name: None,
+            })
+            .collect();
+        let mut req = request("media", vec![user("u", "keep the text", references)]);
+        req.model.vision = vision;
+        req.media = Some(reader.clone());
+        let provider = bounded_test_provider(cfg, 1, 4, 4);
+        let mut call = start(&provider, req, CancellationToken::new()).await;
+        completed(&mut call).await;
+        let sent = server.seen().await;
+        let content = sent.body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(content[0]["text"], "keep the text");
+        assert_eq!(content.len(), 81);
+        assert!(
+            content[1..81 - expected_reads]
+                .iter()
+                .all(|part| { part["text"].as_str().unwrap().contains(placeholder) })
+        );
+        if expected_reads == 1 {
+            assert_eq!(
+                content[80]["image_url"]["url"],
+                "data:image/png;base64,cG5n"
+            );
+        }
+        assert_eq!(reader.0.load(Ordering::SeqCst), expected_reads);
+        provider.shutdown.shutdown().await.unwrap();
+    }
+}
