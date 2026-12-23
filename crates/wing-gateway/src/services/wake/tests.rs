@@ -1787,12 +1787,18 @@ async fn startup_with_a_directory_for_wing_db_leaves_wake_disarmed() {
     let run = Running::start(service).await;
     assert!(run.service.local().disabled);
     let cancel = CancellationToken::new();
-    for event in ["done", "ask"] {
+    assert_eq!(
         run.service
-            .accept(signal(event, "source"), &cancel)
+            .accept(signal("done", "source"), &cancel)
             .await
-            .unwrap();
-    }
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unavailable
+    );
+    run.service
+        .accept(signal("ask", "source"), &cancel)
+        .await
+        .unwrap();
     run.service.report_rejected_ask("source").unwrap();
     assert!(sessions.contents().is_empty());
     assert_eq!(
@@ -2871,5 +2877,465 @@ async fn uncertain_committed_realign_is_read_back_without_a_second_claim() {
     assert!(!run.service.local().stalled.contains(&1));
     assert!(sessions.contents().is_empty());
     assert_eq!(row(&run.service, 1).await["fire_count"], 0);
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn unconfirmed_done_is_rejected_before_normal_or_shutdown_handoff() {
+    let (_dir, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    let run = Running::launch(db, &sessions).await;
+    let wake = create(&run.service, session("source", "target")).await;
+    let late = create(&run.service, session("other", "target")).await;
+    let cancel = CancellationToken::new();
+    for (sid, uuid) in [("source", None), ("other", Some(String::new()))] {
+        let WakeSignal::TurnResult(mut event) = signal("done", sid) else {
+            unreachable!()
+        };
+        event.uuid = uuid;
+        let mut transferred = false;
+        assert_eq!(
+            run.service
+                .accept_done(event.clone(), &cancel, &mut || transferred = true)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::WriteUncertain
+        );
+        assert_eq!(
+            run.service
+                .accept(WakeSignal::TurnResult(event.clone()), &cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::WriteUncertain
+        );
+        assert_eq!(
+            run.service.report_rejected_done(&event).unwrap_err().kind,
+            ErrorKind::WriteUncertain
+        );
+        assert!(!transferred);
+        assert_eq!(
+            run.service.error_counts(),
+            [("write_lost", 0), ("dispatch_failed", 0)]
+        );
+        if sid == "source" {
+            assert_eq!(row(&run.service, id(&wake)).await["fire_count"], 0);
+            result_text(&run.service, "source", "confirmed failed turn").await;
+            until_row(&run.service, id(&wake), |row| row["fire_count"] == 1).await;
+            run.service.stop_dispatch();
+        }
+    }
+    assert_eq!(row(&run.service, id(&late)).await["state"], "active");
+    assert_eq!(row(&run.service, id(&late)).await["fire_count"], 0);
+    let WakeSignal::TurnResult(confirmed) = signal("done", "other") else {
+        unreachable!()
+    };
+    run.service.report_rejected_done(&confirmed).unwrap();
+    assert_eq!(
+        until_row(&run.service, id(&late), |row| row["state"] == "failed").await["fire_count"],
+        0
+    );
+    assert_eq!(sessions.contents().len(), 1);
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn cold_archive_freeze_defers_both_endpoints_and_resumes_only_undelivered_fanout() {
+    let (_dir, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    let run = Running::launch(db.clone(), &sessions).await;
+    let outgoing = create(&run.service, session("target", "leaf")).await;
+    let paused = create(&run.service, session("source", "target")).await;
+    let healthy = create(&run.service, session("source", "other")).await;
+    let timer = create(&run.service, json!({"kind":"timer","target_session_id":"target","spec":"in:30m","prompt":"paused timer"})).await;
+    let operation = Uuid::new_v4();
+    let cancel = CancellationToken::new();
+    let through = run
+        .service
+        .freeze_archive_registrations("target", operation, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(through, id(&timer));
+    run.stop().await;
+    db.sql("UPDATE wake_trigger SET next_fire_at_ms=1 WHERE kind='timer'")
+        .await;
+    let run = Running::launch(db, &sessions).await;
+    assert_eq!(
+        run.service
+            .archive_operation_cutoff("target", operation, &cancel)
+            .await
+            .unwrap(),
+        Some(through)
+    );
+    emit(&run.service, "done", "target").await;
+    emit(&run.service, "done", "source").await;
+    until_row(&run.service, id(&healthy), |row| row["fire_count"] == 1).await;
+    for wake in [&paused, &outgoing, &timer] {
+        assert_eq!(row(&run.service, id(wake)).await["fire_count"], 0);
+    }
+    run.service
+        .release_rolled_back_archive("target", operation, through)
+        .await
+        .unwrap();
+    for wake in [&paused, &outgoing, &timer] {
+        until_row(&run.service, id(wake), |row| row["fire_count"] == 1).await;
+    }
+    wait_for(|| run.service.local().pending_sequences.is_empty()).await;
+    assert_eq!(row(&run.service, id(&healthy)).await["fire_count"], 1);
+    assert_eq!(sessions.contents().len(), 4);
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn archive_cannot_freeze_either_endpoint_of_an_admitted_claim() {
+    let (_dir, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    let gate = Gate::new("target", true);
+    *sessions.gate.lock().unwrap() = Some(gate.clone());
+    let run = Running::launch(db, &sessions).await;
+    let wake = create(&run.service, session("source", "target")).await;
+    emit(&run.service, "done", "source").await;
+    tokio::time::timeout(TIMEOUT, gate.entered.notified())
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let operation = Uuid::new_v4();
+    for sid in ["source", "target"] {
+        assert_eq!(
+            run.service
+                .freeze_archive_registrations(sid, operation, &cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::Unavailable
+        );
+        assert_eq!(
+            run.service
+                .archive_operation_cutoff(sid, operation, &cancel)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+    gate.release.add_permits(1);
+    until_row(&run.service, id(&wake), |row| row["fire_count"] == 1).await;
+    wait_for(|| run.service.local().in_flight.is_empty()).await;
+    assert_eq!(
+        run.service
+            .freeze_archive_registrations("target", operation, &cancel)
+            .await
+            .unwrap(),
+        id(&wake)
+    );
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn archive_freeze_rechecks_writes_and_bounds_prepared_operations() {
+    let (_dir, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    let run = Running::launch(db.clone(), &sessions).await;
+    let cancel = CancellationToken::new();
+    let operation = Uuid::new_v4();
+    run.service
+        .freeze_archive_registrations("other", Uuid::new_v4(), &cancel)
+        .await
+        .unwrap();
+    db.sql("CREATE TRIGGER ignore_freeze BEFORE INSERT ON wake_archive_freezes BEGIN SELECT RAISE(IGNORE); END").await;
+    assert!(
+        run.service
+            .freeze_archive_registrations("target", operation, &cancel)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        run.service
+            .archive_operation_cutoff("target", operation, &cancel)
+            .await
+            .unwrap(),
+        None
+    );
+    db.sql("DROP TRIGGER ignore_freeze").await;
+    db.drop_write_receipt.store(true, Ordering::Release);
+    let through = run
+        .service
+        .freeze_archive_registrations("target", operation, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        run.service
+            .archive_operation_cutoff("target", operation, &cancel)
+            .await
+            .unwrap(),
+        Some(through)
+    );
+    assert_eq!(
+        run.service
+            .freeze_archive_registrations("leaf", operation, &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    db.sql(
+        "CREATE TRIGGER revert_release AFTER UPDATE ON wake_archive_freezes WHEN NEW.released=1
+        BEGIN UPDATE wake_archive_freezes SET released=0 WHERE operation=NEW.operation; END",
+    )
+    .await;
+    assert!(
+        run.service
+            .release_rolled_back_archive("target", operation, through)
+            .await
+            .is_err()
+    );
+    assert!(run.service.local().archive_preparing("target"));
+    db.sql("DROP TRIGGER revert_release").await;
+    db.drop_write_receipt.store(true, Ordering::Release);
+    run.service
+        .release_rolled_back_archive("target", operation, through)
+        .await
+        .unwrap();
+    assert!(!run.service.local().archive_preparing("target"));
+    assert_eq!(
+        run.service
+            .freeze_archive_registrations("target", operation, &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    let next = Uuid::new_v4();
+    run.service
+        .freeze_archive_registrations("target", next, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        run.service
+            .replay_verified_archive("target", operation, through)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    run.service
+        .release_rolled_back_archive("target", operation, through)
+        .await
+        .unwrap();
+    assert!(run.service.local().archive_preparing("target"));
+    for i in 2..LOSS_LIMIT {
+        run.service
+            .freeze_archive_registrations(&format!("frozen-{i}"), Uuid::new_v4(), &cancel)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        run.service
+            .freeze_archive_registrations("leaf", Uuid::new_v4(), &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Overloaded
+    );
+    run.service
+        .release_rolled_back_archive("target", next, through)
+        .await
+        .unwrap();
+    run.service
+        .freeze_archive_registrations("leaf", Uuid::new_v4(), &cancel)
+        .await
+        .unwrap();
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn wake_replays_a_real_s2_archive_ticket_across_cold_open_and_lost_ack() {
+    use crate::{
+        boundary::config::Paths,
+        storage::{self, MoveDirection},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        core: dir.path().join("core"),
+        sessions: dir.path().join("sessions"),
+    };
+    let cancel = CancellationToken::new();
+    let sessions = Sessions::standard();
+    let disk = storage::open(paths.clone(), CancellationToken::new())
+        .await
+        .unwrap();
+    let service = new_wake(Arc::new(NoConfig), disk.db.clone()).unwrap();
+    service.attach_sessions(sessions.clone()).unwrap();
+    let run = Running::start(service).await;
+    let live = disk.file.claim("target", &cancel).await.unwrap();
+    disk.file
+        .save_metadata(
+            &live,
+            serde_json::from_value(
+                json!({"session_name":"target", "creation":{"created_at":"2020-01-01T00:00:00"}}),
+            )
+            .unwrap(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let old = create(&run.service, session("source", "target")).await;
+    let move_ticket = disk
+        .begin_move(&live, MoveDirection::Archive, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let cutoff = run
+        .service
+        .prepare_archive_move(&move_ticket, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(cutoff, id(&old));
+    let later = create(&run.service, session("source", "other")).await;
+    run.stop().await;
+    disk.shutdown.shutdown().await.unwrap();
+    drop(disk);
+
+    let disk = storage::open(paths.clone(), CancellationToken::new())
+        .await
+        .unwrap();
+    let service = new_wake(Arc::new(NoConfig), disk.db.clone()).unwrap();
+    service.attach_sessions(sessions.clone()).unwrap();
+    let run = Running::start(service).await;
+    let cold_ticket = disk.pending_move("target", &cancel).await.unwrap().unwrap();
+    assert_eq!(cold_ticket, move_ticket);
+    disk.settle_move(&cold_ticket, &cancel).await.unwrap();
+    assert_eq!(
+        run.service
+            .replay_archive_move(&cold_ticket, &cancel)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(row(&run.service, id(&old)).await["state"], "canceled");
+    assert_eq!(row(&run.service, id(&later)).await["state"], "active");
+    run.stop().await;
+    disk.shutdown.shutdown().await.unwrap();
+    drop(disk);
+
+    let disk = storage::open(paths, CancellationToken::new())
+        .await
+        .unwrap();
+    let service = new_wake(Arc::new(NoConfig), disk.db.clone()).unwrap();
+    service.attach_sessions(sessions).unwrap();
+    let cold_ticket = disk.pending_move("target", &cancel).await.unwrap().unwrap();
+    assert_eq!(cold_ticket, move_ticket);
+    let archived = disk
+        .settle_move(&cold_ticket, &cancel)
+        .await
+        .unwrap()
+        .session;
+    assert_eq!(
+        service
+            .replay_archive_move(&cold_ticket, &cancel)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(disk.acknowledge_move(&cold_ticket, &cancel).await.unwrap());
+    let reverse = disk
+        .begin_move(&archived, MoveDirection::Restore, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        service
+            .prepare_archive_move(&reverse, &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        service
+            .replay_archive_move(&reverse, &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidInput
+    );
+    disk.cancel_move(&reverse, &cancel).await.unwrap();
+    disk.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn prepared_archive_recovers_a_rolled_back_first_receipt_after_restart() {
+    let (_dir, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    let run = Running::launch(db.clone(), &sessions).await;
+    let cancel = CancellationToken::new();
+    let old = create(&run.service, session("source", "target")).await;
+    let operation = Uuid::new_v4();
+    let through = run
+        .service
+        .freeze_archive_registrations("target", operation, &cancel)
+        .await
+        .unwrap();
+    run.service
+        .cancel_verified_archive("other", Uuid::new_v4(), through)
+        .await
+        .unwrap();
+    db.sql(
+        "CREATE TRIGGER refuse_pending BEFORE INSERT ON wake_archive_cancellation
+        BEGIN SELECT RAISE(ROLLBACK, 'first receipt failed'); END;
+        INSERT INTO wake_trigger(kind,target_session_id,source_session_id,created_at_ms)
+        VALUES ('session','target','leaf',0)",
+    )
+    .await;
+    let later = db.number("SELECT max(id) FROM wake_trigger").await;
+    assert!(later > through);
+    assert!(
+        run.service
+            .replay_verified_archive("target", operation, through)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        run.service
+            .release_rolled_back_archive("target", operation, through)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    assert_eq!(row(&run.service, id(&old)).await["state"], "active");
+    run.stop().await;
+    db.sql("DROP TRIGGER refuse_pending").await;
+    let run = Running::launch(db.clone(), &sessions).await;
+    assert_eq!(
+        run.service
+            .archive_operation_cutoff("target", operation, &cancel)
+            .await
+            .unwrap(),
+        Some(through)
+    );
+    assert_eq!(
+        run.service
+            .replay_verified_archive("target", operation, later)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    assert_eq!(
+        run.service
+            .replay_verified_archive("target", operation, through)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(row(&run.service, id(&old)).await["state"], "canceled");
+    assert_eq!(row(&run.service, later).await["state"], "active");
+    assert_eq!(
+        db.number("SELECT count(*) FROM wake_archive_freezes WHERE released=0")
+            .await,
+        0
+    );
     run.stop().await;
 }

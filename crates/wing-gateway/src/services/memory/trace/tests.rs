@@ -548,6 +548,7 @@ struct GatedHistory {
     started: Arc<Notify>,
     release: Arc<Semaphore>,
     scan_failure: AtomicBool,
+    pause_before_read: bool,
     archive_gate: Option<(Arc<Notify>, Arc<Semaphore>)>,
 }
 
@@ -596,6 +597,7 @@ impl HistorySource for GatedHistory {
                     reader,
                     started: self.started.clone(),
                     release: self.release.clone(),
+                    before_read: self.pause_before_read,
                 }) as Box<dyn HistoryReader>
             })
         } else {
@@ -608,6 +610,7 @@ struct GatedReader {
     reader: Box<dyn HistoryReader>,
     started: Arc<Notify>,
     release: Arc<Semaphore>,
+    before_read: bool,
 }
 
 #[async_trait]
@@ -627,17 +630,99 @@ impl HistoryReader for GatedReader {
         lines: usize,
         cancel: &CancellationToken,
     ) -> Result<HistoryBatch> {
-        let actual = self.reader.read(bytes, lines, cancel).await?;
+        let actual = if self.before_read {
+            None
+        } else {
+            Some(self.reader.read(bytes, lines, cancel).await?)
+        };
         self.started.notify_one();
         tokio::select! {
             biased;
-            () = cancel.cancelled() => Err(cancelled()),
-            gate = self.release.acquire() => {
-                gate.unwrap().forget();
-                Ok(actual)
-            }
+            () = cancel.cancelled() => return Err(cancelled()),
+            gate = self.release.acquire() => gate.unwrap().forget(),
+        }
+        if let Some(actual) = actual {
+            Ok(actual)
+        } else {
+            self.reader.read(bytes, lines, cancel).await
         }
     }
+}
+
+#[tokio::test]
+async fn truncated_first_snapshot_is_retried_without_creating_a_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::open(dir.path(), true).await;
+    let bytes = wire([user("new", "celestine")]);
+    let path = fixture.write("slow", StorageArea::Live, &bytes);
+    assert!(items(&fixture.search("celestine").await).is_empty());
+    let source = Arc::new(GatedHistory {
+        delegate: fixture.storage.history.clone(),
+        started: Arc::new(Notify::new()),
+        release: Arc::new(Semaphore::new(0)),
+        scan_failure: false.into(),
+        pause_before_read: true,
+        archive_gate: None,
+    });
+    let index = fixture
+        .handle
+        .history_index(source.clone(), fixture.paths.sessions.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let attempt = tokio::spawn({
+        let worker = index.worker.clone();
+        let token = fixture.token.clone();
+        async move {
+            worker
+                .visit(
+                    "slow".into(),
+                    None,
+                    None,
+                    Arc::new(store::SaveBudget::new()),
+                    &token,
+                )
+                .await
+        }
+    });
+    timeout(Duration::from_secs(5), source.started.notified())
+        .await
+        .unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    source.release.add_permits(1);
+    let outcome = timeout(Duration::from_secs(5), attempt)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        index
+            .worker
+            .store
+            .ids(String::new(), &fixture.token)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(outcome.issue, Some(Issue::Retry(ErrorKind::HistoryShrank)));
+    assert!(items(&fixture.search("celestine").await).is_empty());
+    fs::write(&path, bytes).unwrap();
+    source.release.add_permits(1);
+    timeout(
+        Duration::from_secs(5),
+        rounds(&index, &mut State::default(), 2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        items(&fixture.search("celestine").await)[0]["session_id"],
+        "slow"
+    );
+    fixture.stop().await;
 }
 
 #[tokio::test]
@@ -658,6 +743,7 @@ async fn slow_read_isolation_capacity_fairness_scan_errors_and_shutdown() {
         started: Arc::new(Notify::new()),
         release: Arc::new(Semaphore::new(0)),
         scan_failure: AtomicBool::new(true),
+        pause_before_read: false,
         archive_gate: None,
     });
     let index = fixture
@@ -1316,6 +1402,7 @@ async fn held_archive_listing_and_held_live_read_allow_new_and_multibatch_live_h
         started: Arc::new(Notify::new()),
         release: Arc::new(Semaphore::new(0)),
         scan_failure: AtomicBool::new(false),
+        pause_before_read: false,
         archive_gate: Some((Arc::new(Notify::new()), Arc::new(Semaphore::new(0)))),
     });
     let index = fixture
@@ -1904,6 +1991,78 @@ async fn cold_paused_census_and_transient_issues_use_bounded_samples() {
     let page = fixture.search("xenotime").await;
     assert_eq!(items(&page).len(), 1);
     assert!(warning(&page, "诊断已达容量"));
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn discarded_fork_never_indexes_and_same_id_can_be_published_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::open(dir.path(), true).await;
+    let index = fixture.index().await;
+    let mut state = State::default();
+    fixture.write(
+        "parent",
+        StorageArea::Live,
+        &wire([user("old", "anglesite")]),
+    );
+    rounds(&index, &mut state, 3).await;
+    let original = items(&fixture.search("anglesite").await)[0]["id"].clone();
+
+    let stage = fixture
+        .storage
+        .begin_fork(storage::SessionBackend::File, "child", &fixture.token)
+        .await
+        .unwrap();
+    stage
+        .save_metadata(as_doc(json!({"session_name": "fork"})), &fixture.token)
+        .await
+        .unwrap();
+    stage
+        .history
+        .append(vec![user("discarded", "realgar")], &fixture.token)
+        .await
+        .unwrap();
+    rounds(&index, &mut state, 3).await;
+    assert!(items(&fixture.search("realgar").await).is_empty());
+    stage.discard().await.unwrap();
+    rounds(&index, &mut state, 3).await;
+    assert_eq!(
+        index
+            .worker
+            .store
+            .ids(String::new(), &fixture.token)
+            .await
+            .unwrap(),
+        ["parent"]
+    );
+    assert_eq!(items(&fixture.search("anglesite").await)[0]["id"], original);
+    fixture.stop().await;
+
+    let fixture = Fixture::open(dir.path(), true).await;
+    let index = fixture.index().await;
+    let mut state = State::default();
+    let stage = fixture
+        .storage
+        .begin_fork(storage::SessionBackend::File, "child", &fixture.token)
+        .await
+        .unwrap();
+    stage
+        .save_metadata(as_doc(json!({"session_name": "fork"})), &fixture.token)
+        .await
+        .unwrap();
+    stage
+        .history
+        .append(vec![user("confirmed", "azurite")], &fixture.token)
+        .await
+        .unwrap();
+    stage.publish(&fixture.token).await.unwrap();
+    rounds(&index, &mut state, 3).await;
+    assert!(items(&fixture.search("realgar").await).is_empty());
+    assert_eq!(
+        items(&fixture.search("azurite").await)[0]["session_id"],
+        "child"
+    );
+    assert_eq!(items(&fixture.search("anglesite").await)[0]["id"], original);
     fixture.stop().await;
 }
 

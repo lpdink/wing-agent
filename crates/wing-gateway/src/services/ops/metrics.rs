@@ -741,7 +741,19 @@ impl Metrics {
         *lag = Some((delay, lag.map_or(delay, |(_, max)| max.max(delay))));
     }
 
-    pub(super) fn render(&self, source: &dyn MetricsSource, services: Option<&Services>) -> String {
+    pub(super) fn render(&self, source: &dyn MetricsSource) -> String {
+        self.render_metrics(source, None)
+    }
+
+    pub(super) fn render_gateway(
+        &self,
+        source: &dyn MetricsSource,
+        services: Option<&Services>,
+    ) -> String {
+        self.render_metrics(source, services)
+    }
+
+    fn render_metrics(&self, source: &dyn MetricsSource, services: Option<&Services>) -> String {
         let began = Instant::now();
         let now = source.snapshot();
         let mut live = BTreeMap::<usize, Series>::new();

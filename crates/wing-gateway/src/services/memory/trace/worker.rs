@@ -133,7 +133,7 @@ impl Worker {
             match error.kind {
                 ErrorKind::Cancelled if cancel.is_cancelled() => {}
                 ErrorKind::HistoryChanged | ErrorKind::HistoryShrank | ErrorKind::Conflict
-                    if cursor.is_some() =>
+                    if cursor.is_some_and(|cursor| *cursor != Cursor::default()) =>
                 {
                     let before = cursor.expect("known checkpoint").clone();
                     let mut paused = before.clone();
