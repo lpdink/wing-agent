@@ -28,7 +28,7 @@ use crate::boundary::{
 
 use super::{
     Gate, Resolved, error,
-    history::{History, ObservedLog, event_record},
+    history::{History, ObservedLog},
     metadata::{default_usage, now, object, str_field},
     stream::Hub,
 };
@@ -53,10 +53,13 @@ pub(super) struct State {
     pub(super) history: Arc<History>,
     pub(super) tip: Option<String>,
     pub(super) queue: VecDeque<InboundMessage>,
-    pub(super) pending: IndexMap<String, Document>,
+    pub(super) pending: IndexMap<String, (Document, usize)>,
     pending_bytes: usize,
-    preparing: Vec<String>,
-    recent: IndexSet<String>,
+    pub(super) preparing: Vec<String>,
+    pub(super) uncertain: IndexSet<String>,
+    pub(super) idle_interrupts: usize,
+    pub(super) revision: u64,
+    pub(super) recent: IndexSet<String>,
     pub(super) asks: IndexSet<String>,
     pub(super) text: String,
     pub(super) reasoning: String,
@@ -104,6 +107,9 @@ impl State {
             pending: IndexMap::new(),
             pending_bytes: 0,
             preparing: Vec::new(),
+            uncertain: IndexSet::new(),
+            idle_interrupts: 0,
+            revision: 0,
             recent: IndexSet::new(),
             asks: IndexSet::new(),
             text: String::new(),
@@ -150,6 +156,12 @@ impl State {
     }
 
     pub(super) fn check_request_id(&self, request_id: &str) -> Result<()> {
+        if self.uncertain.contains(request_id) {
+            return Err(error(
+                ErrorKind::WriteUncertain,
+                "this request may already have been committed",
+            ));
+        }
         if self.recent.contains(request_id) || self.pending.contains_key(request_id) {
             return Err(error(
                 ErrorKind::InvalidInput,
@@ -162,6 +174,12 @@ impl State {
     pub(super) fn preflight(&self, message: &InboundMessage) -> Result<()> {
         self.require_open()?;
         self.check_request_id(&message.context.request_id)?;
+        if self.uncertain.len() >= RECENT_IDS {
+            return Err(error(
+                ErrorKind::WriteUncertain,
+                "session has too many unresolved input commits",
+            ));
+        }
         if self.pending.len() >= INBOX_ITEMS
             || self.pending_bytes.saturating_add(input_size(message)) > INBOX_BYTES
         {
@@ -183,23 +201,17 @@ impl State {
             json!({"origin_request_id":message.context.request_id,"content":message.content,
             "media":message.media,"origin_session_id":message.origin_session_id,"sender":sender}),
         );
-        self.pending_bytes += input_size(&message);
+        let bytes = input_size(&message);
+        self.pending_bytes += bytes;
         self.pending
-            .insert(message.context.request_id.clone(), view.clone());
+            .insert(message.context.request_id.clone(), (view.clone(), bytes));
         self.queue.push_back(message);
         view
     }
 
     fn remove_pending(&mut self, id: &str) {
-        if let Some(value) = self.pending.shift_remove(id) {
-            self.pending_bytes -= value
-                .get("content")
-                .and_then(Value::as_str)
-                .map_or(0, str::len)
-                + value
-                    .get("media")
-                    .and_then(Value::as_array)
-                    .map_or(0, |media| media.len() * 256);
+        if let Some((_, bytes)) = self.pending.shift_remove(id) {
+            self.pending_bytes -= bytes;
         }
     }
 
@@ -213,8 +225,15 @@ impl State {
     }
 
     pub(super) fn commit_preparing(&mut self) {
-        for id in std::mem::take(&mut self.preparing) {
-            self.remove_pending(&id);
+        let ids = std::mem::take(&mut self.preparing);
+        for id in &ids {
+            self.remove_pending(id);
+        }
+        self.remember(ids);
+    }
+
+    pub(super) fn remember(&mut self, ids: Vec<String>) {
+        for id in ids {
             self.recent.insert(id);
             if self.recent.len() > RECENT_IDS {
                 self.recent.shift_remove_index(0);
@@ -272,7 +291,17 @@ impl State {
 }
 
 fn input_size(message: &InboundMessage) -> usize {
-    message.content.len() + 256 * message.media.len()
+    message.content.len()
+        + message
+            .media
+            .iter()
+            .map(|media| {
+                std::mem::size_of_val(media)
+                    + media.id.len()
+                    + media.mime.len()
+                    + media.name.as_deref().map_or(0, str::len)
+            })
+            .sum::<usize>()
 }
 
 struct Inbox(Arc<Mutex<State>>);
@@ -405,6 +434,7 @@ impl EventSink for Bus {
         event.session_id = Some(self.id.clone());
         let mut state = self.state.lock().unwrap();
         state.touched = Instant::now();
+        state.revision = state.revision.wrapping_add(1);
         let status = state.status();
         let ask = if event.kind == "ask" {
             let id = str_field(&event.fields, "tool_call_id")
@@ -535,7 +565,7 @@ impl EventSink for Bus {
         if status != state.status()
             || matches!(
                 event.kind.as_str(),
-                "user_message_committed" | "session_state_changed"
+                "user_message_committed" | "session_state_changed" | "ask_settled"
             )
         {
             changed(&self.list, &self.id);
@@ -585,8 +615,9 @@ pub(super) struct Live {
     pub(super) ready: Notify,
     pub(super) settled: watch::Sender<u64>,
     pub(super) worker: Mutex<Option<JoinHandle<()>>>,
-    pub(super) wake_worker: Mutex<Option<JoinHandle<()>>>,
+    pub(super) wake_worker: Mutex<Option<JoinHandle<Result<()>>>>,
     pub(super) wake_stop: CancellationToken,
+    pub(super) wake_abort: CancellationToken,
 }
 
 impl Live {
@@ -631,13 +662,7 @@ impl Live {
     }
 
     pub(super) async fn persist_event(&self, event: &Event) -> Result<()> {
-        let tip = self.state.lock().unwrap().tip.clone();
-        self.log
-            .append(
-                vec![event_record(event, tip.as_deref())],
-                &CancellationToken::new(),
-            )
-            .await
+        self.log.append_event(event).await
     }
 
     pub(super) async fn run(self: Arc<Self>) {
@@ -651,6 +676,7 @@ impl Live {
                 let mut state = self.state.lock().unwrap();
                 if state.fenced
                     || state.closing
+                    || state.idle_interrupts != 0
                     || state.queue.is_empty()
                     || state.compact.is_some()
                 {
@@ -659,6 +685,7 @@ impl Live {
                     let messages = state.take_batch();
                     let context = messages[0].context.clone();
                     let cancel = self.stop.child_token();
+                    state.revision = state.revision.wrapping_add(1);
                     state.active = Some(Active {
                         cancel: cancel.clone(),
                         started: chrono::Utc::now().to_rfc3339(),
@@ -717,20 +744,25 @@ impl Live {
         self: Arc<Self>,
         wake: Arc<dyn WakeEvents>,
         mut signals: mpsc::Receiver<WakeSignal>,
-    ) {
+    ) -> Result<()> {
+        let mut closing_result = Ok(());
         loop {
             tokio::select! {
-                signal = signals.recv() => {
-                    let Some(signal) = signal else { break; };
-                    self.handoff(&*wake, signal).await;
-                }
                 () = self.wake_stop.cancelled() => {
                     signals.close();
-                    while let Some(signal) = signals.recv().await { self.handoff(&*wake, signal).await; }
                     break;
+                }
+                signal = signals.recv() => {
+                    let Some(signal) = signal else { return closing_result; };
+                    let result = self.handoff(&*wake, signal).await;
+                    if self.wake_abort.is_cancelled() { closing_result = closing_result.and(result); }
                 }
             }
         }
+        while let Some(signal) = signals.recv().await {
+            closing_result = closing_result.and(self.handoff(&*wake, signal).await);
+        }
+        closing_result
     }
 
     fn wake_failure(&self, detail: &str) {
@@ -747,9 +779,17 @@ impl Live {
         );
     }
 
-    async fn handoff(&self, wake: &dyn WakeEvents, signal: WakeSignal) {
-        let cancel = CancellationToken::new();
-        let handoff = wake.accept(signal, &cancel);
+    async fn handoff(&self, wake: &dyn WakeEvents, signal: WakeSignal) -> Result<()> {
+        let event = match &signal {
+            WakeSignal::Ask(event) | WakeSignal::TurnResult(event) => event,
+        };
+        let (request_id, kind, uuid) = (
+            event.request_id.clone(),
+            event.kind.clone(),
+            event.uuid.clone(),
+        );
+        let tool_call_id = str_field(&event.fields, "tool_call_id").map(str::to_owned);
+        let handoff = wake.accept(signal, &self.wake_abort);
         tokio::pin!(handoff);
         let result = match tokio::time::timeout(Duration::from_secs(5), &mut handoff).await {
             Ok(result) => result,
@@ -761,9 +801,11 @@ impl Live {
                 handoff.await
             }
         };
-        if let Err(err) = result {
-            self.wake_failure(&err.to_string());
+        if let Err(err) = &result {
+            tracing::error!(session_id=self.id(), %request_id, %kind, ?uuid, ?tool_call_id, %err, "wake signal rejected");
+            self.wake_failure(&format!("{kind} for {request_id}: {err}"));
         }
+        result
     }
 
     async fn finish_turn(&self, request: &str, outcome: Result<TurnOutcome>) -> Option<WakeSignal> {
@@ -795,16 +837,20 @@ impl Live {
             (interrupted, dropped)
         };
         if interrupted {
-            let notice = event(
+            let mut notice = event(
                 self.id(),
                 request,
                 "interrupted",
                 object(json!({"dropped_request_ids":dropped})),
                 true,
             );
-            self.report_append(&notice).await;
-            self.complete_state();
+            let persistence = self.persist_report(&mut notice).await;
+            let late = self.complete_state();
+            if let Err(err) = persistence {
+                self.publish_error(request, format!("could not commit interruption: {err}"));
+            }
             self.bus.send(&Audience::Session, notice);
+            self.report_dropped(request, late);
             self.signal_settled();
             return None;
         }
@@ -852,7 +898,7 @@ impl Live {
     }
 
     async fn failed_turn(&self, request: &str, detail: String) -> Option<WakeSignal> {
-        let report = event(
+        let mut report = event(
             self.id(),
             request,
             "turn_result",
@@ -861,11 +907,34 @@ impl Live {
             ),
             true,
         );
-        self.report_append(&report).await;
+        let _ = self.persist_report(&mut report).await;
         self.settle_result(report, Some(detail)).await
     }
 
-    async fn settle_result(&self, result: Event, failure: Option<String>) -> Option<WakeSignal> {
+    async fn settle_result(
+        &self,
+        mut result: Event,
+        mut failure: Option<String>,
+    ) -> Option<WakeSignal> {
+        let mut done = event(self.id(), &result.request_id, "done", Document::new(), true);
+        if let Err(err) = self.persist_event(&done).await {
+            let detail = format!("could not commit session done: {err}");
+            tracing::error!(session_id=self.id(), %err, "session terminal persistence failed");
+            done.uuid = None;
+            result.uuid = None;
+            result.fields.shift_remove("result");
+            result
+                .fields
+                .insert("subtype".into(), "error_during_execution".into());
+            result.fields.insert("is_error".into(), true.into());
+            let errors = result.fields.entry("errors").or_insert_with(|| json!([]));
+            if let Some(errors) = errors.as_array_mut() {
+                errors.push(detail.clone().into());
+            } else {
+                *errors = json!([detail]);
+            }
+            failure = Some(detail);
+        }
         let end = now();
         let subtype = str_field(&result.fields, "subtype").unwrap_or("success");
         let metadata = {
@@ -880,43 +949,72 @@ impl Live {
         };
         if let Err(err) = self.save(metadata).await {
             tracing::error!(session_id = self.id(), %err, "turn metadata persistence failed");
+            let detail = format!("could not commit turn metadata: {err}");
+            failure =
+                Some(failure.map_or_else(|| detail.clone(), |prior| format!("{prior}. {detail}")));
         } else {
             self.state.lock().unwrap().dirty = false;
         }
-        let done = event(self.id(), &result.request_id, "done", Document::new(), true);
-        self.report_append(&done).await;
-        self.complete_state();
+        let late = self.complete_state();
+        self.report_dropped(&result.request_id, late);
         self.bus.send(&Audience::Session, result.clone());
         if let Some(message) = failure {
-            self.bus.send(
-                &Audience::Session,
-                event(
-                    self.id(),
-                    &result.request_id,
-                    "error",
-                    object(json!({"message":message})),
-                    false,
-                ),
-            );
+            self.publish_error(&result.request_id, message);
         }
         self.bus.send(&Audience::Session, done);
         self.signal_settled();
         Some(WakeSignal::TurnResult(result))
     }
 
-    async fn report_append(&self, event: &Event) {
-        if let Err(err) = self.persist_event(event).await {
+    pub(super) async fn persist_report(&self, event: &mut Event) -> Result<()> {
+        let result = self.persist_event(event).await;
+        if let Err(err) = &result {
+            event.uuid = None;
             tracing::error!(session_id = self.id(), kind = event.kind, %err, "session event persistence failed");
         }
+        result
     }
 
-    fn complete_state(&self) {
+    fn publish_error(&self, request: &str, message: String) {
+        self.bus.send(
+            &Audience::Session,
+            event(
+                self.id(),
+                request,
+                "error",
+                object(json!({"message":message})),
+                false,
+            ),
+        );
+    }
+
+    fn complete_state(&self) -> Vec<String> {
         let mut state = self.state.lock().unwrap();
-        state.active = None;
+        let dropped = state
+            .active
+            .take()
+            .map_or_else(Vec::new, |active| active.dropped);
         state.asks.clear();
         state.clear_stream();
         state.touched = Instant::now();
+        state.revision = state.revision.wrapping_add(1);
         self.notify_list();
+        dropped
+    }
+
+    fn report_dropped(&self, request: &str, ids: Vec<String>) {
+        if !ids.is_empty() {
+            self.bus.send(
+                &Audience::Session,
+                event(
+                    self.id(),
+                    request,
+                    "user_messages_dropped",
+                    object(json!({"origin_request_ids":ids})),
+                    false,
+                ),
+            );
+        }
     }
 
     fn signal_settled(&self) {
@@ -948,25 +1046,36 @@ impl Live {
                 ),
             );
         }
-        let worker = self.worker.lock().unwrap().take();
-        let joined = if let Some(worker) = worker {
-            worker
-                .await
-                .map_err(|e| error(ErrorKind::Internal, format!("session worker failed: {e}")))
-        } else {
-            Ok(())
+        let workers = async {
+            let worker = self.worker.lock().unwrap().take();
+            let joined = if let Some(worker) = worker {
+                worker
+                    .await
+                    .map_err(|e| error(ErrorKind::Internal, format!("session worker failed: {e}")))
+            } else {
+                Ok(())
+            };
+            self.wake_stop.cancel();
+            let wake_worker = self.wake_worker.lock().unwrap().take();
+            let wake_result = if let Some(wake_worker) = wake_worker {
+                wake_worker.await.map_err(|err| {
+                    error(
+                        ErrorKind::Internal,
+                        format!("session wake worker failed: {err}"),
+                    )
+                })?
+            } else {
+                Ok(())
+            };
+            joined.and(wake_result)
         };
-        self.wake_stop.cancel();
-        let wake_worker = self.wake_worker.lock().unwrap().take();
-        let wake_result = if let Some(wake_worker) = wake_worker {
-            wake_worker.await.map_err(|err| {
-                error(
-                    ErrorKind::Internal,
-                    format!("session wake worker failed: {err}"),
-                )
-            })
-        } else {
-            Ok(())
+        tokio::pin!(workers);
+        let joined = match tokio::time::timeout(Duration::from_secs(5), &mut workers).await {
+            Ok(result) => result,
+            Err(_) => {
+                self.wake_abort.cancel();
+                workers.await
+            }
         };
         self.bus.subscribers.close();
         let close = if let Some(agent) = self.agent.lock().await.take() {
@@ -975,6 +1084,6 @@ impl Live {
             Ok(())
         };
         let sealed = self.log.seal().await;
-        joined.and(wake_result).and(close).and(sealed)
+        joined.and(close).and(sealed)
     }
 }

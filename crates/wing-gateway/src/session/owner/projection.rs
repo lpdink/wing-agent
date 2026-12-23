@@ -91,6 +91,16 @@ pub(super) fn identity(live: &Live) -> SessionIdentity {
     }
 }
 
+pub(super) fn replayed_facts(sync: &Event) -> std::collections::HashSet<String> {
+    sync.fields
+        .get("events")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|fact| fact.get("uuid")?.as_str().map(str::to_owned))
+        .collect()
+}
+
 pub(super) struct Snapshot {
     meta: Arc<Document>,
     pub(super) settings: AgentSettings,
@@ -124,7 +134,11 @@ impl Snapshot {
             text: state.text.clone(),
             uncommitted_tools: state.tools.values().cloned().collect(),
             timings: state.timings.clone(),
-            pending: state.pending.values().cloned().collect(),
+            pending: state
+                .pending
+                .values()
+                .map(|(value, _)| value.clone())
+                .collect(),
             stats: state.stats.clone(),
             usage: state.usage.clone(),
         }
@@ -262,6 +276,11 @@ impl Snapshot {
             false,
         ));
         events
+    }
+
+    pub(super) fn recompute_stats(&mut self) -> Document {
+        self.stats = cold_stats(&self.history, self.tip.clone());
+        self.stats.clone()
     }
 
     pub(super) fn rewind(&self, id: &str, request: &str, draft: Option<String>) -> [Event; 3] {

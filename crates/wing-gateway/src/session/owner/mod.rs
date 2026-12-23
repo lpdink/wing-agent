@@ -172,6 +172,7 @@ impl Drop for Core {
     fn drop(&mut self) {
         self.stop.cancel();
         for live in self.live.get_mut().unwrap().values() {
+            live.wake_abort.cancel();
             live.wake_stop.cancel();
             live.bus.subscribers.close();
         }
@@ -304,6 +305,7 @@ impl Core {
         };
         let mut state = State::new(meta.clone(), settings.clone(), history, tip);
         state.stats = stats;
+        ObservedLog::recover_inbox(&*raw_log, &mut state, cancel).await?;
         let state = Arc::new(Mutex::new(state));
         let log = Arc::new(ObservedLog {
             storage: raw_log,
@@ -345,6 +347,7 @@ impl Core {
             worker: Mutex::default(),
             wake_worker: Mutex::default(),
             wake_stop: CancellationToken::new(),
+            wake_abort: CancellationToken::new(),
         });
         if creating {
             if cancel.is_cancelled() || self.stop.is_cancelled() {
@@ -507,6 +510,29 @@ impl Core {
         Ok(())
     }
 
+    fn normalize_message(&self, message: &mut InboundMessage) -> Result<()> {
+        if let Some(command) = message.content.strip_prefix('/') {
+            let command = command.trim_start_matches('/').trim();
+            if !command.is_empty() {
+                let (name, arguments) = command
+                    .split_once(char::is_whitespace)
+                    .unwrap_or((command, ""));
+                if let Some(text) = self
+                    .deps
+                    .config
+                    .snapshot()?
+                    .expand_prompt(name, arguments.trim_start())
+                {
+                    message.content = text;
+                }
+            }
+        }
+        if message.content.trim().is_empty() && message.media.is_empty() {
+            return Err(invalid("empty message"));
+        }
+        Ok(())
+    }
+
     async fn project<T: Send + 'static>(
         &self,
         cancel: &CancellationToken,
@@ -539,6 +565,7 @@ impl SessionPort for Sessions {
             cancel,
             message.tool_call_id.is_some(),
             move |core, cancel| async move {
+                core.normalize_message(&mut message)?;
                 if message.tool_call_id.is_some() {
                     return core.answer(message, &cancel).await;
                 }
@@ -546,25 +573,6 @@ impl SessionPort for Sessions {
                     .load_locked(&message.context.session_id, &cancel)
                     .await?;
                 message.context.session_id = live.id().into();
-                if let Some(command) = message.content.strip_prefix('/') {
-                    let command = command.trim_start_matches('/').trim();
-                    if !command.is_empty() {
-                        let (name, arguments) = command
-                            .split_once(char::is_whitespace)
-                            .unwrap_or((command, ""));
-                        if let Some(text) = core
-                            .deps
-                            .config
-                            .snapshot()?
-                            .expand_prompt(name, arguments.trim_start())
-                        {
-                            message.content = text;
-                        }
-                    }
-                }
-                if message.content.trim().is_empty() && message.media.is_empty() {
-                    return Err(invalid("empty message"));
-                }
                 if message.sender.is_none() {
                     message.sender = Some(if message.origin_session_id.is_some() {
                         MessageSender::Agent
@@ -651,11 +659,12 @@ impl SessionPort for Sessions {
                     active.cancel.cancel();
                     None
                 } else {
+                    state.idle_interrupts += 1;
                     Some(dropped)
                 }
             };
             if let Some(dropped) = active {
-                let event = event(
+                let mut event = event(
                     live.id(),
                     "",
                     "interrupted",
@@ -663,10 +672,11 @@ impl SessionPort for Sessions {
                     true,
                 );
                 let _gate = live.gate.serial.lock().await;
-                if let Err(err) = live.persist_event(&event).await {
-                    tracing::warn!(%err, "idle interrupt persistence failed");
-                }
+                let persistence = live.persist_report(&mut event).await;
                 live.bus.send(&Audience::Session, event);
+                live.state.lock().unwrap().idle_interrupts -= 1;
+                live.ready.notify_one();
+                persistence?;
             } else if tokio::time::timeout(std::time::Duration::from_secs(18), settled.changed())
                 .await
                 .is_err()
@@ -726,7 +736,26 @@ impl SessionPort for Sessions {
             if cancel.is_cancelled() {
                 return Err(error(ErrorKind::Cancelled, "subscription cancelled"));
             }
-            use futures_util::StreamExt;
+            let mut replayed = events
+                .iter()
+                .find(|event| event.kind == "sync_session")
+                .map(projection::replayed_facts)
+                .unwrap_or_default();
+            use futures_util::{StreamExt, future::ready};
+            let stream = stream.filter_map(move |item| {
+                if let Ok(event) = &item {
+                    if event.kind == "sync_session" {
+                        replayed = projection::replayed_facts(event);
+                    } else if event
+                        .uuid
+                        .as_ref()
+                        .is_some_and(|uuid| replayed.contains(uuid))
+                    {
+                        return ready(None);
+                    }
+                }
+                ready(Some(item))
+            });
             Ok(EventSubscription {
                 session_id,
                 events: Box::pin(
@@ -756,6 +785,17 @@ async fn validate_media(
             )
         {
             return Err(invalid("invalid media reference"));
+        }
+        for (field, value, maximum) in [
+            ("width", media.width, i64::from(u32::MAX)),
+            ("height", media.height, i64::from(u32::MAX)),
+            ("bytes", media.bytes, (1_i64 << 53) - 1),
+        ] {
+            if !(0..=maximum).contains(&value) {
+                return Err(invalid(format!(
+                    "media reference {field} must be in 0..{maximum}"
+                )));
+            }
         }
         if !live.files.media_exists(&media.id, cancel).await? {
             return Err(invalid("media object not found in this session"));

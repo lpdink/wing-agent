@@ -552,3 +552,160 @@ async fn composed_wake_retains_terminal_under_pressure_and_past_five_seconds() {
     assert_eq!(last.request_id, "retained");
     assert_eq!(last.fields["result"], "reply ✓");
 }
+
+#[tokio::test]
+async fn composed_shutdown_cancels_stalled_wake_admission_and_drains_original_queue() {
+    let fixture = Fixture::new();
+    let wake = Arc::new(SlowWake::default());
+    let owner = fixture.sessions_with_wake(wake.clone());
+    let registry = Registry::new();
+    let app = routes(owner.clone(), registry.clone());
+    for sid in ["stalled", "peer"] {
+        assert_eq!(
+            post(&app, "create", json!({"session_id":sid})).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            post(&app, "subscribe", json!({"session_id":sid,"replay":false}))
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
+    let live = owner.core.live("stalled").unwrap();
+    for i in 0..=32 {
+        live.bus
+            .publish(
+                Audience::Session,
+                event(
+                    "stalled",
+                    "ask",
+                    "ask",
+                    object(json!({"tool_call_id":format!("ask-{i}")})),
+                    true,
+                ),
+            )
+            .unwrap();
+        if i == 0 {
+            tokio::time::timeout(Duration::from_secs(2), wake.started.notified())
+                .await
+                .unwrap();
+        }
+    }
+    let mut stalled = registry.take("stalled");
+    let mut peer = registry.take("peer");
+    for sid in ["stalled", "peer"] {
+        assert_eq!(
+            post(
+                &app,
+                "send",
+                json!({"session_id":sid,"request_id":sid,"content":"work"})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(take(&mut peer, "done").await.request_id, "peer");
+    assert_eq!(take(&mut stalled, "done").await.request_id, "stalled");
+    let shutdown = tokio::time::timeout(Duration::from_secs(8), owner.shutdown());
+    let notice = async {
+        loop {
+            let event = stalled.events.next().await.unwrap().unwrap();
+            if event.kind == "notice" {
+                break event;
+            }
+        }
+    };
+    let (shutdown, notice) = tokio::join!(
+        shutdown,
+        tokio::time::timeout(Duration::from_secs(8), notice)
+    );
+    assert_eq!(shutdown.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
+    assert!(
+        notice.unwrap().fields["message"]
+            .as_str()
+            .unwrap()
+            .contains("ask for ask")
+    );
+    let signals = wake.completed.lock().unwrap();
+    assert!(signals.iter().any(|signal| matches!(signal,WakeSignal::TurnResult(event) if event.request_id == "stalled" && event.fields["result"] == "reply ✓")));
+    assert!(signals.iter().any(
+        |signal| matches!(signal,WakeSignal::TurnResult(event) if event.request_id == "peer")
+    ));
+}
+
+#[tokio::test]
+async fn composed_rewind_refreshes_after_cancelled_http_and_recomputes_cold_stats() {
+    let f = Fixture::new();
+    let registry = Registry::new();
+    let owner = f.sessions();
+    let app = routes(owner.clone(), registry.clone());
+    let sid = "rewind-cancel";
+    assert_eq!(
+        post(&app, "create", json!({"session_id":sid})).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post(&app, "subscribe", json!({"session_id":sid,"replay":false}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let mut watch = registry.take(sid);
+    assert_eq!(
+        post(
+            &app,
+            "send",
+            json!({"session_id":sid,"request_id":"to-rewind","content":"remove this turn"})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    take(&mut watch, "done").await;
+    owner.shutdown().await.unwrap();
+    let restarted = f.sessions();
+    let app = routes(restarted.clone(), registry.clone());
+    assert_eq!(
+        post(&app, "subscribe", json!({"session_id":sid,"replay":true}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let mut watch = registry.take(sid);
+    let sync = take(&mut watch, "sync_session").await;
+    let target = sync.fields["messages"][0]["uuid"].clone();
+    let before = take(&mut watch, "context_stats").await;
+    assert_eq!(before.fields["message_count"], 2);
+    *f.store.faults.slow_append.lock().unwrap() = Some("rewind".into());
+    let pending = tokio::spawn({
+        let app = app.clone();
+        async move {
+            post(
+                &app,
+                "rewind",
+                json!({"session_id":sid,"target_uuid":target}),
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), f.store.faults.entered.notified())
+        .await
+        .unwrap();
+    pending.abort();
+    assert!(pending.await.unwrap_err().is_cancelled());
+    f.store.faults.release.notify_one();
+    let after = take(&mut watch, "context_stats").await;
+    assert_eq!(after.fields["message_count"], 1);
+    let sync = take(&mut watch, "sync_session").await;
+    assert_eq!(sync.fields["draft"], "remove this turn");
+    assert!(
+        !sync.fields["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "user")
+    );
+    restarted.shutdown().await.unwrap();
+}

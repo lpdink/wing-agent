@@ -5,6 +5,7 @@ use std::{
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::boundary::{
@@ -82,18 +83,70 @@ pub(super) struct ObservedLog {
     pub(super) cpu: Arc<tokio::sync::Semaphore>,
 }
 
-#[async_trait]
-impl HistoryLog for ObservedLog {
-    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
-        self.storage.records(cancel).await
+const INBOX_CHECKPOINT: &str = "owner_inbox.json";
+
+#[derive(Deserialize, Serialize)]
+struct InboxCheckpoint {
+    recent: Vec<String>,
+    uncertain: Vec<String>,
+    candidate_ids: Vec<String>,
+    candidate_records: Vec<String>,
+}
+
+impl ObservedLog {
+    pub(super) async fn recover_inbox(
+        log: &dyn HistoryLog,
+        state: &mut State,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let Some(doc) = log.read_aux(INBOX_CHECKPOINT, cancel).await? else {
+            return Ok(());
+        };
+        let checkpoint: InboxCheckpoint =
+            serde_json::from_value(Value::Object(doc)).map_err(|err| {
+                error(
+                    ErrorKind::WriteUncertain,
+                    format!("invalid inbox checkpoint: {err}"),
+                )
+            })?;
+        state.remember(checkpoint.recent);
+        state.uncertain.extend(checkpoint.uncertain);
+        if checkpoint
+            .candidate_records
+            .iter()
+            .all(|uuid| state.history.get(uuid).is_some())
+        {
+            state.remember(checkpoint.candidate_ids);
+        } else {
+            state.uncertain.extend(checkpoint.candidate_ids);
+        }
+        Ok(())
     }
 
-    async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
+    pub(super) async fn append_event(&self, event: &Event) -> Result<()> {
         let _writer = self.writer.lock().await;
-        let state = self
-            .state
+        let state = self.state()?;
+        let parent = state.lock().unwrap().tip.clone();
+        self.append_locked(
+            &state,
+            vec![event_record(event, parent.as_deref())],
+            &CancellationToken::new(),
+        )
+        .await
+    }
+
+    fn state(&self) -> Result<Arc<Mutex<State>>> {
+        self.state
             .upgrade()
-            .ok_or_else(|| error(ErrorKind::Cancelled, "session history is closed"))?;
+            .ok_or_else(|| error(ErrorKind::Cancelled, "session history is closed"))
+    }
+
+    async fn append_locked(
+        &self,
+        state: &Mutex<State>,
+        records: Vec<Document>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         if state.lock().unwrap().fenced {
             return Err(error(
                 ErrorKind::WriteUncertain,
@@ -130,14 +183,44 @@ impl HistoryLog for ObservedLog {
                 format!("history batch preparation failed: {err}"),
             )
         })?;
+        let mut checkpoint = {
+            let state = state.lock().unwrap();
+            (!state.preparing.is_empty() && mirror.iter().any(is_input)).then(|| InboxCheckpoint {
+                recent: state.recent.iter().cloned().collect(),
+                uncertain: state.uncertain.iter().cloned().collect(),
+                candidate_ids: state.preparing.clone(),
+                candidate_records: mirror
+                    .iter()
+                    .filter_map(|record| str_field(record, "uuid").map(str::to_owned))
+                    .collect(),
+            })
+        };
+        if let Some(candidate) = &checkpoint {
+            self.write_checkpoint(candidate, cancel).await?;
+        }
         // Storage owns already started writes until the append outcome is known.
         if let Err(err) = self.storage.append(storage, cancel).await {
             if err.kind == ErrorKind::WriteUncertain {
                 state.lock().unwrap().fenced = true;
+            } else if let Some(candidate) = &mut checkpoint {
+                candidate.candidate_ids.clear();
+                candidate.candidate_records.clear();
+                if let Err(cleanup) = self
+                    .write_checkpoint(candidate, &CancellationToken::new())
+                    .await
+                {
+                    state.lock().unwrap().fenced = true;
+                    return Err(error(
+                        ErrorKind::WriteUncertain,
+                        format!(
+                            "failed to settle inbox checkpoint after append rejection: {cleanup}"
+                        ),
+                    ));
+                }
             }
             return Err(err);
         }
-        let history = state.lock().unwrap().history.clone();
+        let mut state = state.lock().unwrap();
         let mut tip = None;
         let mut stream_committed = false;
         let mut input_committed = false;
@@ -145,17 +228,18 @@ impl HistoryLog for ObservedLog {
             tip = str_field(&record, "uuid").map(str::to_owned);
             match str_field(&record, "role") {
                 Some("assistant" | "tool") => stream_committed = true,
-                Some("user")
-                    if !matches!(str_field(&record, "sender"), Some("compaction" | "system")) =>
-                {
-                    input_committed = true
-                }
+                _ if is_input(&record) => input_committed = true,
                 _ => {}
             }
-            history.insert(record);
+            if str_field(&record, "type") == Some("ask_settled")
+                && let Some(id) = str_field(&record, "tool_call_id")
+            {
+                state.asks.shift_remove(id);
+            }
+            state.history.insert(record);
         }
-        let mut state = state.lock().unwrap();
         state.tip = tip;
+        state.revision = state.revision.wrapping_add(1);
         if stream_committed {
             state.clear_stream();
         }
@@ -163,6 +247,35 @@ impl HistoryLog for ObservedLog {
             state.commit_preparing();
         }
         Ok(())
+    }
+
+    async fn write_checkpoint(
+        &self,
+        checkpoint: &InboxCheckpoint,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let data = serde_json::to_value(checkpoint)
+            .map_err(|err| error(ErrorKind::Internal, err.to_string()))?;
+        self.storage
+            .write_aux(INBOX_CHECKPOINT, object(data), cancel)
+            .await
+    }
+}
+
+fn is_input(record: &Document) -> bool {
+    str_field(record, "role") == Some("user")
+        && !matches!(str_field(record, "sender"), Some("compaction" | "system"))
+}
+
+#[async_trait]
+impl HistoryLog for ObservedLog {
+    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+        self.storage.records(cancel).await
+    }
+
+    async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
+        let _writer = self.writer.lock().await;
+        self.append_locked(&*self.state()?, records, cancel).await
     }
 
     async fn read_aux(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Document>> {
@@ -179,6 +292,9 @@ impl HistoryLog for ObservedLog {
                 "session history requires recovery",
             ));
         }
+        if key == INBOX_CHECKPOINT {
+            return Err(error(ErrorKind::InvalidInput, "reserved inbox checkpoint"));
+        }
         self.storage.write_aux(key, data, cancel).await
     }
     async fn delete_aux(&self, key: &str, cancel: &CancellationToken) -> Result<()> {
@@ -191,6 +307,9 @@ impl HistoryLog for ObservedLog {
                 ErrorKind::WriteUncertain,
                 "session history requires recovery",
             ));
+        }
+        if key == INBOX_CHECKPOINT {
+            return Err(error(ErrorKind::InvalidInput, "reserved inbox checkpoint"));
         }
         self.storage.delete_aux(key, cancel).await
     }

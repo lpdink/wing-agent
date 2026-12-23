@@ -257,7 +257,10 @@ impl SessionHttp for Sessions {
                 "workspace":meta.get("workspace"),"template_name":meta.get("template_name"),"last_interaction":meta.get("last_interaction"),"archived_at":meta.get("archived_at"),"tags":tags,
                 "model_id":settings.model.model_id,"model_name":settings.model.model_name,"provider_name":settings.model.provider_name,"model_display_name":settings.model.display_name}))));
         }
-        rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+        rows.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| str_field(&a.1, "id").cmp(&str_field(&b.1, "id")))
+        });
         Ok(rows.into_iter().map(|(_, row)| row).collect())
     }
 
@@ -524,12 +527,16 @@ impl Core {
         if let Some(id) = &update.model_id {
             metadata::record_model(&mut meta, &config.model(id)?);
         }
+        let workspace = match update.workspace.as_deref() {
+            Some(workspace) => Some(metadata::canonical_workspace(workspace).await?),
+            None => None,
+        };
         for (key, value) in [
             ("session_name", json!(update.title)),
             ("thinking", json!(update.thinking)),
             ("reasoning_effort", json!(update.reasoning_effort)),
             ("yolo", json!(update.yolo)),
-            ("workspace", json!(update.workspace)),
+            ("workspace", json!(workspace)),
             ("tools", json!(update.tools)),
         ] {
             if !value.is_null() {
@@ -573,6 +580,15 @@ impl Core {
     }
 
     async fn evict(&self, live: Arc<Live>) -> Result<()> {
+        if self
+            .live(live.id())
+            .is_none_or(|current| !Arc::ptr_eq(&current, &live))
+        {
+            return Err(error(
+                ErrorKind::Conflict,
+                "session owner changed before release",
+            ));
+        }
         {
             let mut state = live.state.lock().unwrap();
             if live.stored.backend != "file"
@@ -580,6 +596,7 @@ impl Core {
                 || state.compact.is_some()
                 || state.aside.is_some()
                 || !state.queue.is_empty()
+                || state.idle_interrupts != 0
                 || live.bus.subscribers.has_subscribers()
             {
                 return Err(error(
@@ -615,6 +632,23 @@ impl Core {
                 json!({"session_id":id,"archived":archived,"changed":changed,"detail":detail}),
             ))
         };
+        if auto_cutoff.is_some() && self.live(id).is_some() {
+            return outcome(false, false, "session is loaded");
+        }
+        if !already && found.backend == "file" && auto_cutoff.is_none() {
+            let mut summaries = found
+                .store
+                .summaries(StorageArea::Archived, cancel.child_token())
+                .await?;
+            while let Some(summary) = summaries.next().await {
+                if summary?.session.id == *id {
+                    return Err(error(
+                        ErrorKind::Conflict,
+                        "session exists in both live and archive",
+                    ));
+                }
+            }
+        }
         if already == desired {
             return outcome(
                 already,
@@ -784,6 +818,7 @@ impl Core {
             }
             Snapshot::capture(&state)
         };
+        let mut configure_error = None;
         let draft = if target == "current" {
             None
         } else {
@@ -798,6 +833,12 @@ impl Core {
                 .agent
                 .try_lock()
                 .map_err(|_| error(ErrorKind::Conflict, "session agent is in use"))?;
+            if cancel.is_cancelled() {
+                return Err(error(
+                    ErrorKind::Cancelled,
+                    "rewind cancelled before commit",
+                ));
+            }
             live.log
                 .append(vec![node], &CancellationToken::new())
                 .await?;
@@ -809,22 +850,49 @@ impl Core {
                 .await;
             if let Err(err) = result {
                 live.state.lock().unwrap().fenced = true;
-                return Err(err);
+                configure_error = Some(err);
             }
             Some(draft)
         };
-        let snapshot = Snapshot::capture(&live.state.lock().unwrap());
-        let id = live.id().to_owned();
-        let captured = draft.clone();
-        for event in self
-            .project(cancel, move || {
-                snapshot.rewind(&id, &context.request_id, captured)
-            })
-            .await?
-        {
-            live.bus.send(&Audience::Session, event);
+        let durable = CancellationToken::new();
+        let cancel = if draft.is_some() { &durable } else { cancel };
+        for _ in 0..4 {
+            let (snapshot, revision) = {
+                let state = live.state.lock().unwrap();
+                if state.snapshot_overflow {
+                    return Err(error(
+                        ErrorKind::Overloaded,
+                        "live session snapshot is too large",
+                    ));
+                }
+                (Snapshot::capture(&state), state.revision)
+            };
+            let id = live.id().to_owned();
+            let request = context.request_id.clone();
+            let captured = draft.clone();
+            let (events, stats) = self
+                .project(cancel, move || {
+                    let mut snapshot = snapshot;
+                    let stats = captured.as_ref().map(|_| snapshot.recompute_stats());
+                    (snapshot.rewind(&id, &request, captured), stats)
+                })
+                .await?;
+            let mut state = live.state.lock().unwrap();
+            if state.revision != revision && draft.is_none() {
+                continue;
+            }
+            if let Some(stats) = stats {
+                state.stats = stats;
+            }
+            for event in events {
+                live.bus.send(&Audience::Session, event);
+            }
+            return configure_error.map_or(Ok(draft), Err);
         }
-        Ok(draft)
+        Err(error(
+            ErrorKind::Conflict,
+            "session changed while preparing refresh",
+        ))
     }
 
     async fn compact(

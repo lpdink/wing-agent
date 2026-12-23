@@ -54,6 +54,9 @@ fn io(err: std::io::Error) -> crate::boundary::GatewayError {
 struct Faults {
     fail_save: Mutex<Option<String>>,
     fail_append: AtomicBool,
+    fail_done: AtomicBool,
+    commit_then_uncertain: AtomicBool,
+    slow_append: Mutex<Option<String>>,
     slow_save: Mutex<Option<String>>,
     entered: Notify,
     release: Notify,
@@ -134,6 +137,34 @@ impl HistoryLog for DiskLog {
                 "test append outcome unknown",
             ));
         }
+        let kind = records.last().and_then(|record| {
+            str_field(record, "type").or_else(|| {
+                record
+                    .contains_key("usage_boundary_uuid")
+                    .then_some("rewind")
+            })
+        });
+        let slow = self
+            .faults
+            .slow_append
+            .lock()
+            .unwrap()
+            .take_if(|value| Some(value.as_str()) == kind)
+            .is_some();
+        if slow {
+            self.faults.entered.notify_one();
+            self.faults.release.notified().await;
+        }
+        if kind == Some("done") && self.faults.fail_done.swap(false, Ordering::Relaxed) {
+            return Err(error(
+                ErrorKind::Unavailable,
+                "injected done append failure",
+            ));
+        }
+        let committed_uncertain = self
+            .faults
+            .commit_then_uncertain
+            .swap(false, Ordering::Relaxed);
         let mut file = tokio::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -145,7 +176,14 @@ impl HistoryLog for DiskLog {
             file.write_all(text.as_bytes()).await.map_err(io)?;
             file.write_all(b"\n").await.map_err(io)?;
         }
-        file.sync_all().await.map_err(io)
+        file.sync_all().await.map_err(io)?;
+        if committed_uncertain {
+            return Err(error(
+                ErrorKind::WriteUncertain,
+                "test append committed before acknowledgement failed",
+            ));
+        }
+        Ok(())
     }
     async fn read_aux(&self, key: &str, _: &CancellationToken) -> Result<Option<Document>> {
         read_json(&self.dir.join(key)).await
@@ -286,11 +324,19 @@ impl SessionStore for Store {
             if id.starts_with('.') {
                 continue;
             }
-            if let Some(session) = self
-                .resolve(&id, &cancel)
-                .await?
-                .filter(|found| found.area == area)
+            let dir = self.path(&id, area);
+            if tokio::fs::try_exists(dir.join("metadata.json"))
+                .await
+                .map_err(io)?
+                || tokio::fs::try_exists(dir.join("history.jsonl"))
+                    .await
+                    .map_err(io)?
             {
+                let session = StoredSession {
+                    id,
+                    area,
+                    generation: 1,
+                };
                 let metadata = self.metadata(&session, &cancel).await?.unwrap_or_default();
                 rows.push(Ok(StoredSummary {
                     session,
@@ -667,13 +713,21 @@ impl Fixture {
     }
 
     fn sessions_with_wake(&self, wake: Arc<dyn WakeEvents>) -> Arc<Sessions> {
+        self.sessions_with_config(wake, Document::new())
+    }
+
+    fn sessions_with_config(
+        &self,
+        wake: Arc<dyn WakeEvents>,
+        effective: Document,
+    ) -> Arc<Sessions> {
         new(SessionDependencies {
             file_store: self.store.clone(),
             memory_store: Arc::new(Store {
                 root: self.root.path().join("memory"),
                 faults: Arc::default(),
             }),
-            config: Arc::new(Config(Document::new())),
+            config: Arc::new(Config(effective)),
             agents: self.factory.clone(),
             memory: None,
             cache: Arc::new(Cache),
@@ -921,9 +975,13 @@ async fn ask_steer_backlog_interrupt_and_dropped_ids() {
     f.send(&sessions, "ask-session", "late", "steered content")
         .await
         .unwrap();
-    let mut answer = input("ask-session", "reply-1", "yes");
+    let mut answer = input("ask-session", "reply-1", "/test yes");
     answer.tool_call_id = Some("ask-1".into());
     sessions.post(answer, &f.cancel).await.unwrap();
+    assert_eq!(
+        take(&mut watch, "ask_settled").await.fields["answer"],
+        "test yes"
+    );
     take(&mut watch, "done").await;
     assert_eq!(
         sessions.get("ask-session", &f.cancel).await.unwrap()["messages"][1]["content"],
@@ -1027,11 +1085,28 @@ async fn write_failure_retries_and_unknown_append_is_fenced() {
     drop(watch);
     assert!(sessions.release("rollback", &f.cancel).await.unwrap().0);
     let mut watch = f.sub(&sessions, "rollback", true).await;
+    assert_eq!(
+        f.send(&sessions, "rollback", "fail", "ambiguous retry")
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
     f.send(&sessions, "rollback", "recovered", "retry")
         .await
         .unwrap();
     assert_eq!(take(&mut watch, "done").await.request_id, "recovered");
     sessions.shutdown().await.unwrap();
+    let restarted = f.sessions();
+    let _watch = f.sub(&restarted, "rollback", true).await;
+    assert_eq!(
+        f.send(&restarted, "rollback", "fail", "ambiguous after restart")
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    restarted.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1544,3 +1619,5 @@ fn metadata_and_history_cover_legacy_projection_and_pending_values() {
 }
 
 mod composed;
+
+mod repair;

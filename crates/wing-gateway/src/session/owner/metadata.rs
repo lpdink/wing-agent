@@ -65,6 +65,32 @@ pub(super) fn validate_title(title: &str) -> Result<()> {
     Ok(())
 }
 
+pub(super) async fn canonical_workspace(workspace: &str) -> Result<String> {
+    let path = if workspace == "~" || workspace.starts_with("~/") {
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| invalid("cannot expand workspace without a home directory"))?;
+        PathBuf::from(home).join(workspace.get(2..).unwrap_or_default())
+    } else {
+        PathBuf::from(workspace)
+    };
+    let resolved = tokio::fs::canonicalize(path)
+        .await
+        .map_err(|err| invalid(format!("invalid workspace path {workspace:?}: {err}")))?;
+    let attrs = tokio::fs::metadata(&resolved)
+        .await
+        .map_err(|err| invalid(format!("invalid workspace path {workspace:?}: {err}")))?;
+    if !attrs.is_dir() {
+        return Err(invalid(format!(
+            "workspace path is not a directory: {}",
+            resolved.display()
+        )));
+    }
+    resolved
+        .into_os_string()
+        .into_string()
+        .map_err(|_| invalid("workspace path must be UTF-8"))
+}
+
 pub(super) fn title_line(text: &str) -> Option<String> {
     let mut words = text
         .lines()
@@ -306,24 +332,56 @@ fn find_binding(
     provider: &str,
     name: &str,
 ) -> Result<Option<ModelBinding>> {
-    let Ok(configured) = config.provider(provider) else {
-        return Ok(None);
+    let configured = match config.provider(provider) {
+        Ok(configured) => configured,
+        Err(err) if matches!(err.kind, ErrorKind::NotFound | ErrorKind::InvalidInput) => {
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
     };
-    let models = configured.options.get("models").and_then(Value::as_array);
-    let id = models
+    let spec = configured
+        .options
+        .get("models")
+        .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .find(|model| {
             model.as_str() == Some(name) || model.get("name").and_then(Value::as_str) == Some(name)
-        })
-        .and_then(|model| model.get("id").and_then(Value::as_str).or(Some(name)));
-    match id.map(|id| config.model(id)) {
-        Some(Ok(model)) if model.provider_name == provider && model.model_name == name => {
-            Ok(Some(model))
+        });
+    if let Some(spec) = spec {
+        let id = spec.get("id").and_then(Value::as_str).unwrap_or(name);
+        match config.model(id) {
+            Ok(model) if model.provider_name == provider && model.model_name == name => {
+                return Ok(Some(model));
+            }
+            Err(err) if !matches!(err.kind, ErrorKind::NotFound | ErrorKind::InvalidInput) => {
+                return Err(err);
+            }
+            _ => {}
         }
-        Some(Err(e)) if !matches!(e.kind, ErrorKind::NotFound | ErrorKind::InvalidInput) => Err(e),
-        _ => Ok(None),
     }
+    let field = |key| spec.and_then(|value| value.get(key));
+    let tokens = |key, default| {
+        field(key)
+            .and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or(default)
+    };
+    Ok(Some(ModelBinding {
+        model_id: None,
+        model_name: name.into(),
+        provider_name: provider.into(),
+        display_name: field("display_name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned),
+        vision: field("capabilities")
+            .and_then(|value| value.get("vision"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        context_window_tokens: tokens("context_window_tokens", 256_000),
+        keep_recent_tokens: tokens("keep_recent_tokens", 50_000),
+    }))
 }
 
 pub(super) fn overrides(
