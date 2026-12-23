@@ -505,3 +505,169 @@ async fn actual_s8_memory_rejects_legacy_before_wal_and_enables_wal_after_valida
     mem.shutdown.shutdown().await.unwrap();
     db.shutdown.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn stopping_between_statements_interrupts_a_later_ops_style_query() {
+    let (_dir, db) = test_db().await;
+    let cancel = CancellationToken::new();
+    let (at_gap, gap) = oneshot::channel();
+    let (interrupted, observed) = oneshot::channel();
+    let progress_token = cancel.clone();
+    let mut reading = db.usage_reads.execute(
+        Box::new(move |conn| {
+            conn.progress_handler(1024, Some(move || progress_token.is_cancelled()))
+                .map_err(sqlite_error)?;
+            conn.query_row("SELECT 1", [], |_| Ok(()))
+                .map_err(sqlite_error)?;
+            at_gap.send(()).unwrap();
+            let deadline = Instant::now() + DEADLINE;
+            while !conn.is_interrupted() {
+                assert!(
+                    Instant::now() < deadline,
+                    "first interrupt did not reach the reader"
+                );
+                std::thread::yield_now();
+            }
+            let result = conn.query_row(LONG_SQL, [], |_| Ok(()));
+            interrupted
+                .send(
+                    result
+                        .as_ref()
+                        .err()
+                        .and_then(rusqlite::Error::sqlite_error_code),
+                )
+                .unwrap();
+            result.map_err(sqlite_error)
+        }),
+        &cancel,
+    );
+    assert!(poll!(&mut reading).is_pending());
+    timeout(DEADLINE, gap).await.unwrap().unwrap();
+    timeout(DEADLINE, db.shutdown.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        observed.await.unwrap(),
+        Some(rusqlite::ErrorCode::OperationInterrupted)
+    );
+    assert_eq!(reading.await.unwrap_err().kind, ErrorKind::Cancelled);
+}
+
+#[tokio::test]
+async fn parent_cancel_revokes_existing_readiness_before_inflight_write_settles() {
+    let dir = tempfile::tempdir().unwrap();
+    let stop = CancellationToken::new();
+    let db = open(dir.path().into(), stop.clone()).await.unwrap();
+    let previously_issued = db.database_readiness();
+    let (entered, inside) = oneshot::channel();
+    let (release, gate) = oneshot::channel();
+    let cancel = CancellationToken::new();
+    let mut writing = db.main.execute(Box::new(move |conn| transaction(conn, |tx| {
+        tx.execute_batch("INSERT INTO audit_llm_call(ts_ms,ts,model) VALUES (1,'2025-01-01','in-flight')")?;
+        entered.send(()).unwrap();
+        gate.blocking_recv().unwrap();
+        Ok(())
+    })), &cancel);
+    assert!(poll!(&mut writing).is_pending());
+    timeout(DEADLINE, inside).await.unwrap().unwrap();
+    assert!(previously_issued.is_ready());
+    stop.cancel();
+    assert!(!previously_issued.is_ready());
+    assert!(!db.database_ready());
+    assert_eq!(
+        sql(&*db.main, "SELECT 1").await.unwrap_err().kind,
+        ErrorKind::Unavailable
+    );
+    release.send(()).unwrap();
+    writing.await.unwrap();
+    db.shutdown.shutdown().await.unwrap();
+    assert_eq!(
+        audit_count(&Connection::open(dir.path().join("wing.db")).unwrap()),
+        1
+    );
+}
+
+#[tokio::test]
+async fn rollback_failure_quarantines_writer_until_hot_reader_closes() {
+    let (dir, db) = test_db().await;
+    sql(
+        &*db.main,
+        "INSERT INTO audit_llm_call(ts_ms,ts,model) VALUES (1,'2025-01-01','committed')",
+    )
+    .await
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let (reader_entered, snapshot) = oneshot::channel();
+    let (release_reader, reader_gate) = oneshot::channel();
+    let mut reader = db.usage_reads.execute(
+        Box::new(move |conn| {
+            conn.execute_batch("BEGIN").map_err(sqlite_error)?;
+            assert_eq!(audit_count(conn), 1);
+            reader_entered.send(()).unwrap();
+            reader_gate.blocking_recv().unwrap();
+            Ok(())
+        }),
+        &cancel,
+    );
+    assert!(poll!(&mut reader).is_pending());
+    timeout(DEADLINE, snapshot).await.unwrap().unwrap();
+    let (writer_entered, pending) = oneshot::channel();
+    let (release_writer, writer_gate) = oneshot::channel();
+    let mut writer = db.main.execute(Box::new(move |conn| {
+        conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO audit_llm_call(ts_ms,ts,model) VALUES(2,'2025-01-01','uncommitted')").map_err(sqlite_error)?;
+        conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Transaction { operation: TransactionOperation::Rollback } => Authorization::Deny,
+            _ => Authorization::Allow,
+        })).map_err(sqlite_error)?;
+        writer_entered.send(()).unwrap();
+        writer_gate.blocking_recv().unwrap();
+        Ok(())
+    }), &cancel);
+    assert!(poll!(&mut writer).is_pending());
+    timeout(DEADLINE, pending).await.unwrap().unwrap();
+    let mut shutdown = db.shutdown.shutdown();
+    assert!(poll!(&mut shutdown).is_pending());
+    release_writer.send(()).unwrap();
+    assert_eq!(
+        timeout(DEADLINE, writer).await.unwrap().unwrap_err().kind,
+        ErrorKind::WriteUncertain
+    );
+    assert!(poll!(&mut shutdown).is_pending());
+    release_reader.send(()).unwrap();
+    assert_eq!(reader.await.unwrap_err().kind, ErrorKind::Cancelled);
+    timeout(DEADLINE, shutdown).await.unwrap().unwrap();
+    for name in ["wing.db-wal", "wing.db-shm"] {
+        assert!(!dir.path().join(name).exists(), "{name} was left behind");
+    }
+    assert_eq!(
+        audit_count(&Connection::open(dir.path().join("wing.db")).unwrap()),
+        1
+    );
+}
+
+#[tokio::test]
+async fn memory_cold_open_keeps_sqlite_busy_source_and_can_retry() {
+    let (dir, db) = test_db().await;
+    let memory = dir.path().join("memory");
+    fs::create_dir(&memory).unwrap();
+    let lock = Connection::open(memory.join("memory.db")).unwrap();
+    lock.execute_batch("CREATE TABLE existing(x); BEGIN EXCLUSIVE")
+        .unwrap();
+    let error = timeout(DEADLINE, sql(&*db.memory, "SELECT 1"))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::TimedOut);
+    let cause = error.source.unwrap();
+    assert!(super::super::is_busy(
+        cause.downcast_ref::<rusqlite::Error>().unwrap()
+    ));
+    assert!(db.database_ready());
+    lock.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(
+        integer(&*db.memory, "SELECT count(*) FROM existing").await,
+        0
+    );
+    db.shutdown.shutdown().await.unwrap();
+}

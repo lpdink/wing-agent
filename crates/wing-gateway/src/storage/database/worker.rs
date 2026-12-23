@@ -31,6 +31,7 @@ use crate::boundary::{
 
 pub(super) const QUEUE_CAPACITY: usize = 64;
 const MAIN_QUEUE_WAIT: Duration = Duration::from_secs(1);
+const READ_INTERRUPT_INTERVAL: Duration = Duration::from_millis(10);
 
 type Thread = JoinHandle<Result<()>>;
 
@@ -105,8 +106,13 @@ impl Database for FailedPort {
 }
 
 pub(super) enum CloseOrder {
-    Writer(CancellationToken),
-    Reader(DropGuard),
+    Writer {
+        reader_stop: CancellationToken,
+        reader_closed: CancellationToken,
+    },
+    Reader {
+        _closed: DropGuard,
+    },
     Independent,
 }
 
@@ -120,6 +126,7 @@ pub(super) fn start(
     let (ready, started) = oneshot::channel();
     let readiness = DatabaseReadiness {
         ready: Arc::new(AtomicBool::new(false)),
+        stop: stop.clone(),
     };
     let port = Arc::new(Port {
         tx,
@@ -144,7 +151,10 @@ pub(super) fn start(
 
 enum State {
     Active(Option<Connection>),
-    Disabled(Arc<GatewayError>),
+    Disabled {
+        error: Arc<GatewayError>,
+        quarantined: Option<Connection>,
+    },
 }
 
 impl State {
@@ -156,7 +166,9 @@ impl State {
     ) -> Result<()> {
         let slot = match self {
             Self::Active(slot) => slot,
-            Self::Disabled(error) => return Err(unavailable(error.detail.clone(), error.clone())),
+            Self::Disabled { error, .. } => {
+                return Err(unavailable(error.detail.clone(), error.clone()));
+            }
         };
         let conn = match slot {
             Some(conn) => conn,
@@ -194,7 +206,14 @@ impl State {
     fn disable(&mut self, owner: &Worker, error: GatewayError) {
         owner.set_ready(false);
         tracing::error!(path = %owner.path.display(), owner = owner.kind.name(), cause = ?error, "SQLite connection disabled");
-        *self = Self::Disabled(Arc::new(error));
+        let quarantined = match self {
+            Self::Active(connection) => connection.take(),
+            Self::Disabled { quarantined, .. } => quarantined.take(),
+        };
+        *self = Self::Disabled {
+            error: Arc::new(error),
+            quarantined,
+        };
     }
 }
 
@@ -244,6 +263,7 @@ impl Worker {
             }
         }
         let _ = ready.send(());
+        let mut close_failure = None;
         while let Some(work) = self.runtime.block_on(async {
             tokio::select! {
                 biased;
@@ -258,20 +278,33 @@ impl Worker {
             {
                 tracing::warn!(database = self.kind.name(), cause = %error, "SQLite job failed after the waiter dropped");
             }
+            if let State::Disabled { quarantined, .. } = &mut state
+                && let Some(conn) = quarantined.take()
+                && let Err(error) = self.close(conn, &close_order)
+            {
+                tracing::error!(?error, "Failed to close quarantined SQLite connection");
+                close_failure = Some(error);
+            }
         }
         self.set_ready(false);
-        if let CloseOrder::Writer(reader_closed) = &close_order {
+        if let State::Active(Some(conn)) = state {
+            self.close(conn, &close_order)?;
+        }
+        close_failure.map_or(Ok(()), Err)
+    }
+
+    fn close(&self, conn: Connection, close_order: &CloseOrder) -> Result<()> {
+        if let CloseOrder::Writer {
+            reader_stop,
+            reader_closed,
+        } = close_order
+        {
             // The last writable connection can checkpoint a hot WAL on close.
+            reader_stop.cancel();
             self.runtime.block_on(reader_closed.cancelled());
         }
-        if let State::Active(Some(conn)) = state {
-            conn.close()
-                .map_err(|(_, error)| unavailable("Cannot close SQLite connection", error))?;
-        }
-        if let CloseOrder::Reader(closed) = close_order {
-            drop(closed);
-        }
-        Ok(())
+        conn.close()
+            .map_err(|(_, error)| unavailable("Cannot close SQLite connection", error))
     }
 
     fn execute(
@@ -309,7 +342,13 @@ impl Worker {
                 () = stop.cancelled() => (),
                 () = request.cancelled() => (),
             }
-            interrupt.interrupt();
+            // SQLite consumes interrupts at statement boundaries. Ops owns its progress handler.
+            let mut retry = tokio::time::interval(READ_INTERRUPT_INTERVAL);
+            retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                retry.tick().await;
+                interrupt.interrupt();
+            }
         });
         // Ops may replace this default handler with one that also enforces its own deadline.
         let request = cancel.clone();

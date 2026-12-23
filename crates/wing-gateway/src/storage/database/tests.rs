@@ -799,9 +799,10 @@ async fn shutdown_surfaces_owner_panic_after_joining_both_threads() {
     timeout(DEADLINE, inside).await.unwrap().unwrap();
     let failed = std::thread::spawn(|| panic!("SQLite thread exited unexpectedly"));
     let owners = super::worker::Owners::new(
-        stop,
+        stop.clone(),
         super::DatabaseReadiness {
             ready: Default::default(),
+            stop: stop.clone(),
         },
         failed,
         None,

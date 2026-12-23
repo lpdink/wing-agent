@@ -33,15 +33,16 @@ pub struct Databases {
     readiness: DatabaseReadiness,
 }
 
-/// Lock-free status of the main writer. Reader and Memory failures do not change it.
+/// Main writer readiness and admission state, independent of reader and Memory failures.
 #[derive(Clone)]
 pub struct DatabaseReadiness {
     ready: Arc<AtomicBool>,
+    stop: CancellationToken,
 }
 
 impl DatabaseReadiness {
     pub fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Acquire)
+        self.ready.load(Ordering::Acquire) && !self.stop.is_cancelled()
     }
 }
 
@@ -62,13 +63,17 @@ pub async fn open(core: PathBuf, stop: CancellationToken) -> Result<Databases> {
     let stop = stop.child_token();
     let startup = stop.clone().drop_guard();
     let path = core.join("wing.db");
+    let reader_stop = stop.child_token();
     let reader_closed = CancellationToken::new();
     let close_reader = reader_closed.clone().drop_guard();
     let (main, main_thread, main_started) = worker::start(
         path.clone(),
         connection::Kind::Main,
         stop.clone(),
-        worker::CloseOrder::Writer(reader_closed),
+        worker::CloseOrder::Writer {
+            reader_stop: reader_stop.clone(),
+            reader_closed,
+        },
     )?;
     let readiness = main.readiness();
     let memory = Arc::new(worker::Memory::new(
@@ -80,8 +85,10 @@ pub async fn open(core: PathBuf, stop: CancellationToken) -> Result<Databases> {
         worker::start(
             path,
             connection::Kind::UsageReads,
-            stop.clone(),
-            worker::CloseOrder::Reader(close_reader),
+            reader_stop,
+            worker::CloseOrder::Reader {
+                _closed: close_reader,
+            },
         )
     } else {
         drop(close_reader);
