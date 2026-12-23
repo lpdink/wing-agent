@@ -1725,21 +1725,47 @@ async fn accepts_a_normal_parallel_read_batch_with_bounded_workers() {
 }
 
 #[tokio::test]
-async fn write_over_limit_preserves_existing_text_and_empty_text_remains_a_fact() {
+async fn write_large_old_file_has_bounded_fact_and_rejection_preserves_target() {
     let rig = Rig::new(json!({}), Ports::default());
-    std::fs::write(rig.file("large"), "x".repeat((16 << 20) + 1)).unwrap();
-    let out = rig
+    let old = "x".repeat((16 << 20) + 1);
+    std::fs::write(rig.file("large"), &old).unwrap();
+    let rejected = rig
+        .call("Write", json!({"path":"large", "content":old}))
+        .await;
+    assert!(!rejected.success && rejected.content.contains("content exceeds 16 MiB"));
+    assert_eq!(std::fs::read(rig.file("large")).unwrap(), old.as_bytes());
+    assert!(rig.ports.facts.lock().unwrap().is_empty());
+
+    let written = rig
         .call("Write", json!({"path":"large", "content":"small"}))
         .await;
-    assert!(!out.success && out.content.contains("previous file exceeds 16 MiB"));
-    assert_eq!(rig.file("large").metadata().unwrap().len(), (16 << 20) + 1);
-    assert!(rig.ports.facts.lock().unwrap().is_empty());
-    std::fs::write(rig.file("empty"), "").unwrap();
+    assert!(written.success && written.content.contains("1 → 1 lines, 5 bytes"));
+    assert!(
+        written
+            .content
+            .contains("first 64 KiB of the previous file")
+    );
+    assert_eq!(std::fs::read(rig.file("large")).unwrap(), b"small");
+    {
+        let facts = rig.ports.facts.lock().unwrap();
+        assert_eq!(facts.len(), 1);
+        let (kind, fields) = &facts[0];
+        assert_eq!(kind, "diff_content");
+        assert_eq!(fields["old_text"], &old[..64 << 10]);
+        assert_eq!(fields["new_text"], "small");
+        assert_eq!(fields["old_start_line"], 1);
+        assert_eq!(fields["new_start_line"], 1);
+    }
+    std::fs::write(rig.file("empty"), b"").unwrap();
     let out = rig
         .call("Write", json!({"path":"empty", "content":"small"}))
         .await;
-    assert!(out.success && out.content.contains("0 → 1 lines"));
-    assert_eq!(rig.ports.facts.lock().unwrap()[0].1["old_text"], "");
+    assert!(out.success && out.content.contains("0 → 1 lines, 5 bytes"));
+    assert_eq!(std::fs::read(rig.file("empty")).unwrap(), b"small");
+    let facts = rig.ports.facts.lock().unwrap();
+    assert_eq!(facts.len(), 2);
+    assert_eq!(facts[1].1["old_text"], "");
+    assert_eq!(facts[1].1["new_text"], "small");
 }
 
 #[cfg(unix)]
