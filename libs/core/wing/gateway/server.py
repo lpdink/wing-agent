@@ -336,8 +336,6 @@ class GatewayServer:
         items.append(ReloadResultItem(name="config.yaml", ok=True))
 
         # ② 日志级别（config 已进单例；此后所有日志按新级别走）。
-        # context= 必须重传：setup_logger 会 handlers.clear() 后重挂，不传就等于
-        # 把 #179 的 session / request 关联段抹掉（cli.py 的正常启动路径同样传它）。
         def _apply_log_level() -> None:
             setup_logger(level=config.log.level, context=get_request_context)
 

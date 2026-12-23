@@ -127,7 +127,8 @@ def test_rotation_at_local_midnight(tmp_path: Path, _restore_logger) -> None:
 def test_restart_appends_to_same_day_file(tmp_path: Path, _restore_logger) -> None:
     now = datetime(2026, 9, 8, 10, 0, 0)
     setup_logger(log_dir=tmp_path, now=lambda: now)
-    _log("before restart")
+    logging.getLogger("wing").info("before restart")
+    _queue().close()
 
     # Simulate a gateway restart on the same day.
     setup_logger(log_dir=tmp_path, now=lambda: now)
@@ -520,6 +521,14 @@ def test_slow_output_does_not_block_producers(
         logger.info("first")
         assert entered.wait(2)
         assert threads[0] != threading.get_ident()
+        active = _queue()
+        setup_logger(
+            level="ERROR",
+            log_dir=tmp_path,
+            context=get_request_context,
+            now=active._now,
+        )
+        assert _queue() is active and active.console.level == logging.ERROR
         token = set_request_context(session_id="caller")
         try:
             logger.info("queued")
@@ -533,3 +542,28 @@ def test_slow_output_does_not_block_producers(
     yesterday = (tmp_path / "wing_2026-09-08.log").read_text()
     assert "[caller]" in yesterday and yesterday.endswith("queued\n")
     assert (tmp_path / "new.log").read_text().endswith("tomorrow\n")
+
+
+def test_full_log_queue_reserves_warnings_and_reports_drops(
+    tmp_path, _restore_logger, monkeypatch
+):
+    from wing.common import logger as module
+
+    monkeypatch.setattr(module, "_LOG_CAPACITY", 3)
+    monkeypatch.setattr(module, "_WARNING_RESERVE", 1)
+    logger = setup_logger(log_dir=tmp_path)
+    handler = _queue()
+    handler.daily.acquire()
+    try:
+        for i in range(20):
+            logger.debug("debug %d", i)
+        logger.warning("reserved")
+        for i in range(20):
+            logger.error("overload %d", i)
+        assert handler._records.qsize() <= 3
+    finally:
+        handler.daily.release()
+    handler.close()
+    text = (tmp_path / "new.log").read_text()
+    assert "reserved" in text
+    assert text.count("log queue overloaded, dropped") == 1

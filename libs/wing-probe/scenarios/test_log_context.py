@@ -84,9 +84,7 @@ async def test_turn_logs_carry_correlation_and_relative_path(probe: Probe) -> No
     # turn 级绑定同样生效（不止 provider 层）：react_loop 的行也带同一条关联段。
     content = await _wait_for_lines(
         probe,
-        re.compile(
-            rf"{correlation} - wing/provider/openai/provider\.py:\d+ - \[DONE\]"
-        ),
+        re.compile(rf"{correlation} - wing/agent/react_loop\.py:\d+ - "),
     )
     assert re.search(
         rf"^{_STAMP} - INFO - {correlation} - wing/agent/react_loop\.py:\d+ - ",

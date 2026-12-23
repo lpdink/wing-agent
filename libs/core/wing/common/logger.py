@@ -30,6 +30,7 @@ import logging
 import queue
 import re
 import sys
+import threading
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from logging.handlers import QueueHandler, QueueListener
@@ -37,6 +38,8 @@ from pathlib import Path
 from typing import IO, Any, Protocol
 
 _LOGGER_NAME = "wing"
+_LOG_CAPACITY = 4096
+_WARNING_RESERVE = 64
 RETENTION_DAYS = 7
 
 #: 每日日志文件名（本地日期）。除它之外没有别的日志命名。
@@ -346,6 +349,49 @@ def install_loop_exception_logger() -> None:
     loop.set_exception_handler(_LoopExceptionLogger(previous))
 
 
+class _LogListener(QueueListener):
+    """Report losses on the consumer after the backlog subsides."""
+
+    def __init__(
+        self, records: queue.Queue[logging.LogRecord], *outputs: logging.Handler
+    ) -> None:
+        super().__init__(records, *outputs, respect_handler_level=True)
+        self._records = records
+        self._lock = threading.Lock()
+        self._dropped = 0
+
+    def offer(self, record: logging.LogRecord) -> None:
+        if (
+            record.levelno >= logging.WARNING
+            or self._records.qsize() < _LOG_CAPACITY - _WARNING_RESERVE
+        ):
+            try:
+                self._records.put_nowait(record)
+                return
+            except queue.Full:
+                pass
+        with self._lock:
+            self._dropped += 1
+
+    def handle(self, record: logging.LogRecord) -> None:
+        super().handle(record)
+        if self._records.qsize() <= _LOG_CAPACITY // 2:
+            with self._lock:
+                dropped, self._dropped = self._dropped, 0
+            if dropped:
+                super().handle(
+                    logging.LogRecord(
+                        _LOGGER_NAME,
+                        logging.WARNING,
+                        __file__,
+                        0,
+                        "log queue overloaded, dropped %d records",
+                        (dropped,),
+                        None,
+                    )
+                )
+
+
 class _LogQueue(QueueHandler):
     """Capture coroutine-local fields before handing both outputs to one listener."""
 
@@ -353,16 +399,34 @@ class _LogQueue(QueueHandler):
         self,
         context: LogContextProvider | None,
         now: Callable[[], datetime],
-        *outputs: logging.Handler,
+        console: logging.StreamHandler,
+        daily: _DailyFileHandler,
     ) -> None:
-        self._records: queue.Queue[logging.LogRecord] = queue.Queue()
+        self._records: queue.Queue[logging.LogRecord] = queue.Queue(_LOG_CAPACITY)
         super().__init__(self._records)
         self._context = context
         self._now = now
-        self.listener = QueueListener(
-            self._records, *outputs, respect_handler_level=True
-        )
+        self.console = console
+        self.daily = daily
+        self.listener = _LogListener(self._records, console, daily)
         self.listener.start()
+
+    def reload(
+        self,
+        directory: Path,
+        level: int,
+        context: LogContextProvider | None,
+        now: Callable[[], datetime],
+    ) -> bool:
+        if (
+            self.listener is None
+            or self.daily._log_dir != directory
+            or self._now != now
+        ):
+            return False
+        self._context = context
+        self.console.setLevel(level)
+        return True
 
     def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
         prepared = super().prepare(record)
@@ -371,8 +435,8 @@ class _LogQueue(QueueHandler):
         return prepared
 
     def enqueue(self, record: logging.LogRecord) -> None:
-        if self.listener is not None:
-            super().enqueue(record)
+        if isinstance(self.listener, _LogListener):
+            self.listener.offer(record)
 
     def flush(self) -> None:
         self._records.join()
@@ -385,6 +449,7 @@ class _LogQueue(QueueHandler):
         finally:
             self.release()
         if listener is not None:
+            self.flush()  # 停止接收后排空，确保 QueueListener 的停止标记有空位。
             listener.stop()
             for output in listener.handlers:
                 output.close()
@@ -411,7 +476,18 @@ def setup_logger(
             缺省 None = 行内不产生关联段（测试 / 嵌入式使用零依赖）。
         now: Clock override for tests.
     """
+    if log_dir is None:
+        from wing.config import get_wing_home
+
+        log_dir = get_wing_home() / "logs"
+    log_dir = Path(log_dir).expanduser()
     logger = logging.getLogger(_LOGGER_NAME)
+    console_level = getattr(logging, level.upper(), logging.INFO)
+    for handler in logger.handlers:
+        if isinstance(handler, _LogQueue) and handler.reload(
+            log_dir, console_level, context, now
+        ):
+            return logger
     for handler in logger.handlers[:]:
         logger.removeHandler(handler)
         if isinstance(handler, _LogQueue):
@@ -427,7 +503,7 @@ def setup_logger(
     # 色码只会污染按行检索。sys.stdout 可能为 None（pythonw / 嵌入式宿主）——`StreamHandler(None)` 本就回落
     # stderr，这里不能把"无 stdout"变成启动崩溃路径。
     console = logging.StreamHandler(sys.stdout)
-    console.setLevel(getattr(logging, level.upper(), logging.INFO))
+    console.setLevel(console_level)
     console.setFormatter(
         _PathFormatter(
             root,
@@ -436,12 +512,6 @@ def setup_logger(
     )
 
     # File handler - always DEBUG level, one file per local day
-    if log_dir is None:
-        from wing.config import get_wing_home
-
-        log_dir = get_wing_home() / "logs"
-    log_dir = Path(log_dir).expanduser()
-
     file_handler = _DailyFileHandler(log_dir, now=now)
     file_handler.setLevel(logging.DEBUG)
     file_handler.setFormatter(_PathFormatter(root))
