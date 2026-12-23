@@ -359,3 +359,194 @@ async fn cache_fork_retains_removed_source_and_known_prefix_cost() {
         ErrorKind::InvalidInput
     );
 }
+
+#[tokio::test]
+async fn cache_report_degrades_only_when_database_is_known_unavailable() {
+    struct Unreadable {
+        readiness: Option<bool>,
+        latched: Option<ErrorKind>,
+    }
+
+    #[async_trait]
+    impl Database for Unreadable {
+        fn readiness(&self) -> Option<bool> {
+            self.readiness
+        }
+
+        async fn execute(&self, _: SqliteJob, cancel: &CancellationToken) -> Result<()> {
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            let mut failure = GatewayError::new(ErrorKind::Unavailable, "cache query failed");
+            failure.source = self
+                .latched
+                .map(|kind| Arc::new(GatewayError::new(kind, "latched database failure")).into());
+            Err(failure)
+        }
+    }
+
+    let cancel = CancellationToken::new();
+    let ledger = cache_ledger(Arc::new(Unreadable {
+        readiness: Some(false),
+        latched: Some(ErrorKind::Unavailable),
+    }));
+    let empty = ledger.report("degraded", 20, &cancel).await.unwrap();
+    assert_eq!(empty["session_id"], "degraded");
+    assert_eq!(empty["summary"]["calls"], 0);
+    for field in ["theory_rate", "actual_rate", "provider_debt_rate"] {
+        assert_eq!(empty["summary"][field], Value::Null);
+    }
+    assert_eq!(empty["calls"], json!([]));
+    assert_eq!(empty["forks"], json!([]));
+
+    for (readiness, latched) in [
+        (None, None),
+        (Some(true), None),
+        (Some(false), None),
+        (Some(false), Some(ErrorKind::WriteUncertain)),
+    ] {
+        let ledger = cache_ledger(Arc::new(Unreadable { readiness, latched }));
+        let failure = ledger.report("unreadable", 20, &cancel).await.unwrap_err();
+        assert_eq!(failure.kind, ErrorKind::Unavailable);
+        assert_eq!(failure.detail, "cache query failed");
+    }
+    cancel.cancel();
+    assert_eq!(
+        ledger
+            .report("cancelled", 20, &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn long_cache_record_serializes_clear_and_rejects_an_oversized_stored_blob() {
+    use crate::storage::database;
+
+    let temp = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let stores = database::open(temp.path().into(), cancel.child_token())
+        .await
+        .unwrap();
+    let ledger = cache_ledger(stores.main.clone());
+    let parts: Vec<_> = (0..13_000)
+        .map(|n| cache_part(&format!("history:{n}:user"), "context for projection"))
+        .collect();
+    let large = observation("long", "main", parts.clone(), 50_000, 0);
+    ledger.record(large, &cancel).await.unwrap().unwrap();
+    let changed = {
+        let mut changed = parts.clone();
+        changed[0] = cache_part("system:changed", "different source");
+        observation("long", "main", changed, 50_000, 0)
+    };
+    let (updated, short) = tokio::join!(
+        ledger.record(changed, &cancel),
+        stores.main.execute(
+            Box::new(|conn| {
+                assert!(
+                    conn.query_row("SELECT count(*) FROM cache_call", [], |row| row
+                        .get::<_, i64>(0))
+                        .unwrap()
+                        > 0
+                );
+                Ok(())
+            }),
+            &cancel
+        )
+    );
+    assert_eq!(updated.unwrap().unwrap()["diverged"], "system:changed");
+    short.unwrap();
+    stores
+        .main
+        .execute(
+            Box::new(|conn| {
+                conn.execute(
+                    "UPDATE cache_head SET segments=zeroblob(34000000) WHERE session_id='long'",
+                    [],
+                )
+                .unwrap();
+                Ok(())
+            }),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let recovered = ledger
+        .record(
+            observation("long", "main", parts.clone(), 50_000, 0),
+            &cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered["verdict"], "prefix_broken");
+    assert_eq!(recovered["diverged"], "");
+    let (cleared, rerecorded) = tokio::join!(
+        ledger.clear("long", &cancel),
+        ledger.record(observation("long", "main", parts, 50_000, 0), &cancel)
+    );
+    cleared.unwrap();
+    assert_eq!(rerecorded.unwrap().unwrap()["verdict"], "cold");
+    assert_eq!(
+        ledger.report("long", 2, &cancel).await.unwrap()["summary"]["calls"],
+        1
+    );
+    stores.shutdown.shutdown().await.unwrap();
+    let restored = database::open(temp.path().into(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        cache_ledger(restored.main)
+            .report("long", 2, &cancel)
+            .await
+            .unwrap()["summary"]["calls"],
+        1
+    );
+    restored.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cache_optimistic_revision_does_not_commit_stale_attribution() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct IndependentWrite {
+        database: Arc<TestDb>,
+        jobs: AtomicUsize,
+    }
+    #[async_trait]
+    impl Database for IndependentWrite {
+        async fn execute(&self, job: SqliteJob, cancel: &CancellationToken) -> Result<()> {
+            if self.jobs.fetch_add(1, Ordering::SeqCst) == 1 {
+                self.database.execute(Box::new(|db| {
+                    db.execute_batch("INSERT INTO cache_call(session_id,ts,fp,purpose,model,provider,prompt,cached,verdict,segment_count) VALUES('race','2026-01-01T00:00:00','other','main','m','p',40,0,'cold',1)").unwrap();
+                    Ok(())
+                }), cancel).await?;
+            }
+            self.database.execute(job, cancel).await
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let native = init(&temp.path().join("wing.db"));
+    let ledger = cache_ledger(Arc::new(IndependentWrite {
+        database: native.clone(),
+        jobs: AtomicUsize::new(0),
+    }));
+    let cancel = CancellationToken::new();
+    let data = observation(
+        "race",
+        "main",
+        vec![cache_part("system:base", "content")],
+        100,
+        0,
+    );
+    let error = ledger.record(data, &cancel).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Conflict);
+    let report = cache_ledger(native)
+        .report("race", 10, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(report["summary"]["calls"], 1);
+    assert_eq!(report["calls"][0]["fp"], "other");
+}

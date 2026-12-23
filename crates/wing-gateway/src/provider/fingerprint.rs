@@ -26,6 +26,22 @@ pub(super) fn keys<'a>(items: impl IntoIterator<Item = (&'a str, &'a str)>) -> S
     short_hash(hasher.finalize())
 }
 
+pub(super) fn prefixes(parts: &[CachePart]) -> Vec<String> {
+    let mut hasher = Sha256::new();
+    let mut prefixes = vec![short_hash(hasher.clone().finalize())];
+    prefixes.reserve(parts.len());
+    for (index, part) in parts.iter().enumerate() {
+        if index != 0 {
+            hasher.update(b"|");
+        }
+        hasher.update(part.label.as_bytes());
+        hasher.update(b":");
+        hasher.update(part.sha.as_bytes());
+        prefixes.push(short_hash(hasher.clone().finalize()));
+    }
+    prefixes
+}
+
 fn short_hash(hash: impl AsRef<[u8]>) -> String {
     hash.as_ref()[..8]
         .iter()

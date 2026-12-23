@@ -47,9 +47,26 @@ impl Registry {
             .current
             .as_deref()
             .expect("provider configuration initialized");
-        let transport = Arc::new(Transport::new(snapshot.provider(name)?, preset(snapshot))?);
+        let transport = Arc::new(Transport::new(
+            snapshot.provider(name)?,
+            preset(snapshot),
+            self.generation,
+        )?);
         self.transports.insert(name.into(), transport.clone());
         Ok(transport)
+    }
+
+    pub(super) fn view(&self, name: &str) -> Result<super::ProviderView> {
+        if let Some(transport) = self.transports.get(name) {
+            return Ok(super::provider_view(transport));
+        }
+        let snapshot = self
+            .current
+            .as_deref()
+            .expect("provider configuration initialized");
+        let configured =
+            Transport::new(snapshot.provider(name)?, preset(snapshot), self.generation)?;
+        Ok(super::provider_view(&configured))
     }
 
     fn replace(
@@ -203,7 +220,7 @@ impl Provider {
                 .try_acquire_owned()
                 .map_err(|_| reloading())?;
             (
-                self.build_job(permit, snapshot.clone(), build_cancel),
+                self.build_job(permit, snapshot.clone(), build_cancel, Some(generation)),
                 revoked,
             )
         };
@@ -312,7 +329,7 @@ impl Provider {
             let Ok(permit) = self.reload.clone().try_acquire_owned() else {
                 return Ok(());
             };
-            self.build_job(permit, target.clone(), build_cancel)
+            self.build_job(permit, target.clone(), build_cancel, None)
         };
         let prepared = self.await_build(job, cancel).await;
         let latest = source.snapshot()?;
@@ -345,6 +362,7 @@ impl Provider {
         permit: OwnedSemaphorePermit,
         snapshot: Arc<dyn ConfigSnapshot>,
         cancel: CancellationToken,
+        generation: Option<u64>,
     ) -> JoinHandle<Build> {
         let stopping = self.stopping.clone();
         self.workers.spawn_blocking(move || {
@@ -376,8 +394,7 @@ impl Provider {
                         "inconsistent provider catalog",
                     ));
                 }
-                let transport = Transport::new(config, preset(snapshot.as_ref()))?;
-                transport.prepare()?;
+                let transport = Transport::prepared(config, preset(snapshot.as_ref()), generation)?;
                 prepared.insert(name.to_owned(), Arc::new(transport));
             }
             Ok((permit, prepared))
