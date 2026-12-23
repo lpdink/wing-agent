@@ -6,7 +6,10 @@ use std::{
 };
 
 use flate2::{Compression, write::GzEncoder};
-use rusqlite::Connection;
+use rusqlite::{
+    Connection,
+    hooks::{AuthAction, AuthContext, Authorization},
+};
 use serde_json::{Value, json};
 use tokio::{sync::Notify, time::timeout};
 
@@ -148,7 +151,7 @@ async fn round(index: &TraceIndexer, state: &mut State) {
         .step(&index.worker, &CancellationToken::new())
         .await
         .unwrap();
-    state.publish(&index.worker.store.memory.trace_status, false);
+    state.publish(&index.worker.store.memory.trace_status);
 }
 
 async fn rounds(index: &TraceIndexer, state: &mut State, steps: usize) {
@@ -235,6 +238,13 @@ async fn python_projection_wire_and_storage_round_trip() {
     ] {
         assert!(items(&fixture.search(token).await).is_empty(), "{token}");
     }
+    let exact = fixture.query(json!({"text":"magnetite", "since":"2026-01-01T21:33:49.5Z", "until":"2026-01-01T21:33:49.500001Z"})).await.unwrap();
+    assert_eq!(items(&exact).len(), 1);
+    let after = fixture
+        .query(json!({"text":"magnetite", "since":"2026-01-01T21:33:49.500001Z"}))
+        .await
+        .unwrap();
+    assert!(items(&after).is_empty());
     let metrics = index.metrics();
     let counts = &expected["counts"];
     assert_eq!(json!(metrics.bad_records), counts["bad"]);
@@ -357,7 +367,7 @@ async fn long_live_history_restarts_after_partial_segment_commit_and_detects_rep
     );
     assert!(items(&fixture.search("onyx").await).is_empty());
     fs::write(&path, &bytes).unwrap();
-    rounds(&index, &mut state, 35).await;
+    rounds(&index, &mut state, 150).await;
     let cursor = index
         .worker
         .store
@@ -538,6 +548,7 @@ struct GatedHistory {
     started: Arc<Notify>,
     release: Arc<Semaphore>,
     scan_failure: AtomicBool,
+    archive_gate: Option<(Arc<Notify>, Arc<Semaphore>)>,
 }
 
 #[async_trait]
@@ -552,6 +563,15 @@ impl HistorySource for GatedHistory {
                 ErrorKind::Unavailable,
                 "injected directory I/O failure",
             ));
+        }
+        if area == StorageArea::Archived
+            && let Some((arrived, release)) = &self.archive_gate
+        {
+            arrived.notify_one();
+            tokio::select! {
+                () = cancel.cancelled() => return Err(cancelled()),
+                permit = release.acquire() => permit.unwrap().forget(),
+            }
         }
         self.delegate.directory_version(area, cancel).await
     }
@@ -638,6 +658,7 @@ async fn slow_read_isolation_capacity_fairness_scan_errors_and_shutdown() {
         started: Arc::new(Notify::new()),
         release: Arc::new(Semaphore::new(0)),
         scan_failure: AtomicBool::new(true),
+        archive_gate: None,
     });
     let index = fixture
         .handle
@@ -795,7 +816,12 @@ async fn cancellation_waits_for_admitted_real_sqlite_commit_and_recovers_uncerta
     fixture.write(
         "admitted",
         StorageArea::Live,
-        &wire([user("admitted", "admitted-garnet")]),
+        &wire([user(
+            "admitted",
+            &"admitted-garnet
+"
+            .repeat(13_000),
+        )]),
     );
     let join = tokio::spawn({
         let index = index.clone();
@@ -809,7 +835,15 @@ async fn cancellation_waits_for_admitted_real_sqlite_commit_and_recovers_uncerta
         .await
         .unwrap();
     // The durable row is visible before this owner receives the commit's reply.
-    assert_eq!(items(&fixture.search("garnet").await).len(), 1);
+    let sid = Arc::<str>::from("admitted");
+    let partial = index
+        .worker
+        .store
+        .load(sid.clone(), &fixture.token)
+        .await
+        .unwrap();
+    assert!(!items(&fixture.search("garnet").await).is_empty());
+    assert!(partial.pending.offset > 0);
     let closing = memory.shutdown.shutdown();
     tokio::pin!(closing);
     assert!(
@@ -821,12 +855,15 @@ async fn cancellation_waits_for_admitted_real_sqlite_commit_and_recovers_uncerta
     db.release.add_permits(1);
     closing.await.unwrap();
     join.await.unwrap().unwrap();
-    assert_eq!(db.writes.load(Ordering::Relaxed), 1);
+    assert!(db.writes.load(Ordering::Relaxed) > 1);
+    let committed = index.worker.store.load(sid, &fixture.token).await.unwrap();
+    assert_eq!(committed.pending.offset, 0);
+    assert!(committed.settled);
     let index = fixture.index().await;
     let mut state = State::default();
     round(&index, &mut state).await;
     assert_eq!(index.metrics().workspace_total, 1);
-    assert_eq!(items(&fixture.search("garnet").await).len(), 1);
+    assert!(items(&fixture.search("garnet").await).len() > 1);
     fixture.stop().await;
 }
 
@@ -910,7 +947,7 @@ async fn paged_discovery_backfills_and_detects_growth_among_saturated_gzip_reade
     assert!(items(&fixture.search("sodalite").await).is_empty());
     assert!(index.metrics().lagging);
     drop(held);
-    rounds(&index, &mut state, 65).await;
+    rounds(&index, &mut state, 190).await;
     assert!(!items(&fixture.search("sodalite").await).is_empty());
     assert!(!index.metrics().lagging);
     assert_eq!(index.metrics().workspace_total, 37);
@@ -954,9 +991,9 @@ async fn diagnostic_faults_are_retried_and_metrics_recount_after_lost_commit() {
         &wire([user("maybe", "durable-sapphire")]),
     );
     round(&index, &mut state).await;
-    assert!(index.metrics().scan_failed);
-    assert_eq!(index.metrics().retrying_sources, 1);
-    assert_eq!(index.metrics().workspace_total, 0);
+    assert!(!index.metrics().scan_failed);
+    assert_eq!(index.metrics().retrying_sources, 0);
+    assert_eq!(index.metrics().workspace_total, 1);
     round(&index, &mut state).await;
     assert_eq!(index.metrics().workspace_total, 1);
     assert_ne!(db.writes.load(Ordering::Acquire), 0);
@@ -1255,4 +1292,380 @@ async fn closing_finishes_only_batches_already_partially_committed() {
     assert_eq!(after.counts.workspace_total, 1);
     assert!(items(&fixture.search("beryllium").await).is_empty());
     fixture.stop().await;
+}
+
+#[tokio::test]
+async fn held_archive_listing_and_held_live_read_allow_new_and_multibatch_live_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::open(dir.path(), true).await;
+    fixture.write(
+        "slow",
+        StorageArea::Live,
+        &wire([user("held", "held-kyanite")]),
+    );
+    fixture.write(
+        "several-batches",
+        StorageArea::Live,
+        &wire((0..80).map(|i| user(&format!("multi-{i}"), "parallel-almandine"))),
+    );
+    let source = Arc::new(GatedHistory {
+        delegate: fixture.storage.history.clone(),
+        started: Arc::new(Notify::new()),
+        release: Arc::new(Semaphore::new(0)),
+        scan_failure: AtomicBool::new(false),
+        archive_gate: Some((Arc::new(Notify::new()), Arc::new(Semaphore::new(0)))),
+    });
+    let index = fixture
+        .handle
+        .history_index(source.clone(), fixture.paths.sessions.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let stop = CancellationToken::new();
+    let run = tokio::spawn({
+        let stop = stop.clone();
+        async move { index.run_every(stop, Duration::from_millis(20)).await }
+    });
+    let (archive_started, _) = source.archive_gate.as_ref().unwrap();
+    timeout(Duration::from_secs(3), async {
+        archive_started.notified().await;
+        source.started.notified().await;
+    })
+    .await
+    .unwrap();
+    fixture.write(
+        "introduced-later",
+        StorageArea::Live,
+        &wire([user("new", "late-lazurite")]),
+    );
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if items(&fixture.search("almandine").await).len() == 80
+                && items(&fixture.search("lazurite").await).len() == 1
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(items(&fixture.search("kyanite").await).is_empty());
+    stop.cancel();
+    timeout(Duration::from_secs(3), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    fixture.stop().await;
+}
+
+struct WriteFault {
+    delegate: Arc<dyn Database>,
+    armed: Arc<AtomicBool>,
+    repeat: Arc<AtomicBool>,
+    paused_reply: AtomicBool,
+    arrived: Notify,
+    release: Semaphore,
+}
+
+#[async_trait]
+impl Database for WriteFault {
+    async fn execute(&self, job: SqliteJob, cancel: &CancellationToken) -> Result<()> {
+        let armed = self.armed.clone();
+        let repeat = self.repeat.clone();
+        let denied = Arc::new(AtomicBool::new(false));
+        let observed = denied.clone();
+        let result = self
+            .delegate
+            .execute(
+                Box::new(move |db| {
+                    db.authorizer(Some(move |ctx: AuthContext<'_>| {
+                        if matches!(
+                            ctx.action,
+                            AuthAction::Insert {
+                                table_name: "memory_documents"
+                            }
+                        ) && (repeat.load(Ordering::Acquire)
+                            || armed.swap(false, Ordering::AcqRel))
+                        {
+                            observed.store(true, Ordering::Release);
+                            Authorization::Deny
+                        } else {
+                            Authorization::Allow
+                        }
+                    }))
+                    .unwrap();
+                    let result = job(db);
+                    db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+                        .unwrap();
+                    result
+                }),
+                cancel,
+            )
+            .await;
+        if denied.load(Ordering::Acquire) && self.paused_reply.swap(false, Ordering::AcqRel) {
+            self.arrived.notify_one();
+            self.release.acquire().await.unwrap().forget();
+        }
+        result
+    }
+}
+
+#[tokio::test]
+async fn partially_committed_batch_retries_or_reports_real_drain_failure() {
+    for repeat in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = Fixture::open(dir.path(), true).await;
+        let db = Arc::new(WriteFault {
+            delegate: fixture.storage.memory_db.clone(),
+            armed: Arc::new(AtomicBool::new(false)),
+            repeat: Arc::new(AtomicBool::new(false)),
+            paused_reply: AtomicBool::new(true),
+            arrived: Notify::new(),
+            release: Semaphore::new(0),
+        });
+        let (memory, handle) = open_memory_with_handle(config(true), db.clone())
+            .await
+            .unwrap();
+        let index = handle
+            .history_index(
+                fixture.storage.history.clone(),
+                fixture.paths.sessions.clone(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let bytes = wire([user("drain", &"subsequent-shattuckite\n".repeat(22_000))]);
+        fixture.write("drain", StorageArea::Live, &bytes);
+        let stop = CancellationToken::new();
+        let run = tokio::spawn({
+            let index = index.clone();
+            let stop = stop.clone();
+            async move { index.run_every(stop, Duration::from_millis(70)).await }
+        });
+        let id = Arc::<str>::from("drain");
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let cursor = index.worker.store.load(id.clone(), &fixture.token).await;
+                if cursor
+                    .as_ref()
+                    .is_ok_and(|cursor| cursor.pending.offset > 0)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        db.armed.store(true, Ordering::Release);
+        db.repeat.store(repeat, Ordering::Release);
+        timeout(Duration::from_secs(3), db.arrived.notified())
+            .await
+            .unwrap();
+        stop.cancel();
+        assert!(!run.is_finished());
+        db.release.add_permits(1);
+        let result = timeout(Duration::from_secs(4), run).await.unwrap().unwrap();
+        if repeat {
+            assert_eq!(result.unwrap_err().kind, ErrorKind::Unavailable);
+        } else {
+            result.unwrap();
+        }
+        let cursor = index
+            .worker
+            .store
+            .load(id.clone(), &fixture.token)
+            .await
+            .unwrap();
+        if repeat {
+            assert!(cursor.pending.offset > 0);
+            db.repeat.store(false, Ordering::Release);
+            let mut state = State::default();
+            rounds(&index, &mut state, 140).await;
+        } else {
+            assert_eq!(cursor.pending.offset, 0);
+        }
+        let cursor = index.worker.store.load(id, &fixture.token).await.unwrap();
+        assert_eq!(cursor.pending.offset, 0);
+        assert_eq!(cursor.point.offset, bytes.len() as u64);
+        assert_eq!(cursor.counts.workspace_total, 1);
+        memory.shutdown.shutdown().await.unwrap();
+        fixture.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn large_unicode_attribution_slices_transactions_and_reports_an_oversized_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::open(dir.path(), true).await;
+    let mut normal = user("large-binding", &"covellite 雪\n".repeat(8_000));
+    normal.insert("workspace".into(), json!("积".repeat(37_000)));
+    fixture.write("large-binding", StorageArea::Live, &wire([normal]));
+    let mut invalid = user("huge-binding", "unindexed-proustite");
+    invalid.insert("workspace".into(), json!("积".repeat(550_000)));
+    fixture.write("huge-binding", StorageArea::Live, &wire([invalid]));
+    let index = fixture.index().await;
+    let mut state = State::default();
+    round(&index, &mut state).await;
+    assert_eq!(items(&fixture.search("covellite").await).len(), 1);
+    let manual = fixture
+        .memory
+        .port
+        .write(
+            "create",
+            as_doc(json!({"summary":"isolated", "content":"explicit continues"})),
+            &fixture.token,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.query(json!({"id":manual["id"]})).await.unwrap()["source"],
+        "explicit"
+    );
+    rounds(&index, &mut state, 24).await;
+    let page = fixture.search("covellite").await;
+    assert!(items(&page).len() > 5);
+    assert_eq!(index.metrics().oversized_sources, 1);
+    assert!(warning(&page, "超出读取容量"));
+    assert!(items(&fixture.search("proustite").await).is_empty());
+    fixture.stop().await;
+}
+
+struct ReopenGate {
+    source: Arc<dyn HistorySource>,
+    opened: AtomicUsize,
+    arrived: Notify,
+    release: Semaphore,
+}
+
+#[async_trait]
+impl HistorySource for ReopenGate {
+    async fn directory_version(
+        &self,
+        area: StorageArea,
+        cancel: &CancellationToken,
+    ) -> Result<Option<String>> {
+        self.source.directory_version(area, cancel).await
+    }
+    async fn sessions(
+        &self,
+        area: StorageArea,
+        cancel: CancellationToken,
+    ) -> Result<ResultStream<String>> {
+        self.source.sessions(area, cancel).await
+    }
+    async fn open_reader(
+        &self,
+        id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Box<dyn HistoryReader>>> {
+        if id == "reopen" && self.opened.fetch_add(1, Ordering::AcqRel) == 1 {
+            self.arrived.notify_one();
+            tokio::select! {
+                () = cancel.cancelled() => return Err(cancelled()),
+                permit = self.release.acquire() => permit.unwrap().forget(),
+            }
+        }
+        self.source.open_reader(id, cancel).await
+    }
+}
+
+#[tokio::test]
+async fn verified_pending_reader_reopen_distinguishes_replacement_removal_and_s2_append() {
+    for action in ["replace", "remove", "append"] {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = Fixture::open(dir.path(), true).await;
+        let body = "before-reopen-azurite\n".repeat(8_000);
+        let bytes = wire([user("old", &body)]);
+        let path = fixture.write("reopen", StorageArea::Live, &bytes);
+        let index = fixture.index().await;
+        let mut state = State::default();
+        round(&index, &mut state).await;
+        let old = fixture.search("azurite").await;
+        let first_id = items(&old)[0]["id"].clone();
+        let pending = index
+            .worker
+            .store
+            .load(Arc::from("reopen"), &fixture.token)
+            .await
+            .unwrap();
+        assert_eq!(pending.pending.offset, bytes.len() as u64);
+        drop(state);
+        fixture.stop().await;
+        let fixture = Fixture::open(dir.path(), true).await;
+        let source = Arc::new(ReopenGate {
+            source: fixture.storage.history.clone(),
+            opened: AtomicUsize::new(0),
+            arrived: Notify::new(),
+            release: Semaphore::new(0),
+        });
+        let index = fixture
+            .handle
+            .history_index(source.clone(), fixture.paths.sessions.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let stop = CancellationToken::new();
+        let task = tokio::spawn({
+            let index = index.clone();
+            let stop = stop.clone();
+            async move { index.run_every(stop, Duration::from_millis(15)).await }
+        });
+        timeout(Duration::from_secs(5), source.arrived.notified())
+            .await
+            .unwrap();
+        match action {
+            "replace" => {
+                let substitute = path.with_extension("replace");
+                fs::write(&substitute, wire([user("replace", "replacement-pyrite")])).unwrap();
+                fs::rename(substitute, &path).unwrap();
+            }
+            "remove" => fs::remove_file(&path).unwrap(),
+            _ => {
+                let resource = fixture
+                    .storage
+                    .file
+                    .resolve("reopen", &fixture.token)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let log = fixture
+                    .storage
+                    .file
+                    .open_log(&resource, &fixture.token)
+                    .await
+                    .unwrap();
+                log.append(vec![user("new", "append-pyrite")], &fixture.token)
+                    .await
+                    .unwrap();
+            }
+        }
+        source.release.add_permits(1);
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if action == "append" {
+                    if !items(&fixture.search("pyrite").await).is_empty() {
+                        break;
+                    }
+                } else if index.metrics().paused_sources == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let old = fixture.query(json!({"id":first_id})).await;
+        if action == "append" {
+            assert_eq!(old.unwrap()["message_uuid"], "old");
+        } else {
+            assert_eq!(old.unwrap_err().kind, ErrorKind::NotFound);
+            assert!(items(&fixture.search("pyrite").await).is_empty());
+        }
+        stop.cancel();
+        task.await.unwrap().unwrap();
+        fixture.stop().await;
+    }
 }

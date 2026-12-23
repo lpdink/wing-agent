@@ -16,3 +16,4 @@
 {"uuid": "agent-input", "role": "user", "origin_session_id": "peer", "content": "notindexedagent"}
 {"uuid": "user-repeat", "role": "user", "content": "Evidence beryllium"}
 {"uuid": "assistant-last", "role": "assistant", "ts": "2026-01-02T03:04:07.123456", "content_blocks": [{"type": "text", "text": "Later hematite"}], "model_name": "fallback"}
+{"uuid": "offset-time", "role": "user", "ts": "2026-01-02T03:04:05+05:30:15.5", "content": "Offset magnetite"}

@@ -5,14 +5,19 @@ mod store;
 mod worker;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Bound::{Excluded, Unbounded},
     sync::{Arc, RwLock},
     time::Duration,
 };
 
 use async_trait::async_trait;
-use futures_util::{StreamExt, stream};
+use futures_util::{
+    FutureExt, StreamExt,
+    future::BoxFuture,
+    stream::{self, FuturesUnordered},
+};
+use indexmap::IndexMap;
 use tokio::sync::Semaphore;
 
 use crate::boundary::{
@@ -26,7 +31,8 @@ use worker::{Issue, Outcome, Work, Worker};
 const PERIOD: Duration = Duration::from_secs(5);
 const PAGE: usize = 16;
 const SLOTS: usize = 4;
-const QUEUE: usize = 4 * PAGE;
+const QUEUE: usize = 8 * PAGE;
+const VISITS: usize = 3 * SLOTS;
 const LAGGING: &str = "轨迹索引尚未追平";
 const SCAN_FAILED: &str = "轨迹索引暂时无法扫描历史，将重试";
 
@@ -228,28 +234,31 @@ impl TraceIndexer {
     async fn drive(&self, stop: &CancellationToken, period: Duration) -> Result<()> {
         let worker = &self.worker;
         let mut state = State::default();
-        state.publish(&worker.store.memory.trace_status, false);
+        let mut jobs = Jobs::new();
+        state.publish(&worker.store.memory.trace_status);
         let mut ticks = tokio::time::interval(period);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 biased;
                 () = stop.cancelled() => break,
-                _ = ticks.tick() => {}
-            }
-            if let Err(error) = state.step(worker, stop).await {
-                if stop.is_cancelled() {
-                    break;
+                _ = ticks.tick() => {
+                    if let Err(error) = state.tick(worker, stop, &mut jobs).await {
+                        state.failed(error, stop);
+                    }
                 }
-                if !state.failed {
-                    tracing::warn!(kind = ?error.kind, "trace reconciliation failed");
+                Some(result) = jobs.next(), if !jobs.is_empty() => {
+                    state.receive(result, stop);
+                    state.dispatch(worker, stop, &mut jobs);
                 }
-                state.failed = true;
             }
-            state.publish(&worker.store.memory.trace_status, false);
+            state.publish(&worker.store.memory.trace_status);
+        }
+        while let Some(result) = jobs.next().await {
+            state.receive(result, stop);
         }
         let drained = state.drain(worker).await;
-        state.publish(&worker.store.memory.trace_status, false);
+        state.publish(&worker.store.memory.trace_status);
         drained
     }
 }
@@ -264,12 +273,15 @@ impl BackgroundService for TraceIndexer {
 #[derive(Default)]
 struct Scan {
     stream: Option<ResultStream<String>>,
-    started_version: Option<String>,
+    started: Option<String>,
     covered: Option<Option<String>>,
+    status: ScanStatus,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ScanStatus {
     pending: bool,
-    changed: bool,
     failed: bool,
-    queue: VecDeque<Arc<str>>,
 }
 
 impl Scan {
@@ -278,19 +290,22 @@ impl Scan {
         source: &dyn HistorySource,
         area: StorageArea,
         stop: &CancellationToken,
-    ) {
-        if self.queue.len() > QUEUE - PAGE {
-            return;
-        }
-        if let Err(error) = self.discover(source, area, stop).await {
-            if !self.failed && !stop.is_cancelled() {
+    ) -> (Vec<String>, bool) {
+        let mut ids = Vec::new();
+        let mut changed = false;
+        if let Err(error) = self
+            .discover(source, area, stop, &mut ids, &mut changed)
+            .await
+        {
+            if !self.status.failed && !stop.is_cancelled() {
                 tracing::warn!(?area, kind = ?error.kind, "trace discovery failed");
             }
-            self.failed = true;
+            self.status.failed = true;
             self.stream = None;
         } else {
-            self.failed = false;
+            self.status.failed = false;
         }
+        (ids, changed)
     }
 
     async fn discover(
@@ -298,13 +313,15 @@ impl Scan {
         source: &dyn HistorySource,
         area: StorageArea,
         stop: &CancellationToken,
+        ids: &mut Vec<String>,
+        changed: &mut bool,
     ) -> Result<()> {
         let revision = source.directory_version(area, stop).await?;
-        self.changed = self.covered.as_ref() != Some(&revision);
-        self.pending = self.changed;
+        *changed = self.covered.as_ref() != Some(&revision);
+        self.status.pending = *changed;
         if self.stream.is_none() {
             self.stream = Some(source.sessions(area, stop.clone()).await?);
-            self.started_version.clone_from(&revision);
+            self.started.clone_from(&revision);
         }
         let entries = self.stream.as_mut().expect("discovery stream open");
         for _ in 0..PAGE {
@@ -312,11 +329,11 @@ impl Scan {
                 break;
             }
             match entries.next().await {
-                Some(id) => self.queue.push_back(id?.into()),
+                Some(id) => ids.push(id?),
                 None => {
                     self.stream = None;
-                    self.pending = self.started_version != revision;
-                    self.covered = Some(self.started_version.take());
+                    self.status.pending = self.started != revision;
+                    self.covered = Some(self.started.take());
                     break;
                 }
             }
@@ -325,51 +342,206 @@ impl Scan {
     }
 }
 
-#[derive(Default)]
+type Jobs<'a> = FuturesUnordered<BoxFuture<'a, Completion>>;
+
+enum Completion {
+    Directory(usize, Scan, Vec<String>, bool),
+    Cursors(Result<Vec<String>>, String),
+    Visit(Box<Outcome>),
+}
+
 struct State {
-    live: Scan,
-    archive: Scan,
-    cursor_queue: VecDeque<Arc<str>>,
-    cursor_after: String,
-    issue_queue: VecDeque<Arc<str>>,
+    scans: [Option<Scan>; 2],
+    scanning: [ScanStatus; 2],
+    cursor_after: Option<String>,
     issue_after: Arc<str>,
-    active: Vec<(Arc<str>, Work)>,
+    active: IndexMap<Arc<str>, Work>,
+    waiting: IndexMap<Arc<str>, bool>,
+    running: HashMap<Arc<str>, bool>,
+    seen: HashSet<Arc<str>>,
     issues: BTreeMap<Arc<str>, Issue>,
     paused: BTreeSet<Arc<str>>,
     counts: Counts,
+    budget: Arc<store::SaveBudget>,
     ready: bool,
     failed: bool,
 }
 
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            scans: std::array::from_fn(|_| {
+                Some(Scan {
+                    status: ScanStatus {
+                        pending: true,
+                        failed: false,
+                    },
+                    ..Scan::default()
+                })
+            }),
+            scanning: [ScanStatus {
+                pending: true,
+                failed: false,
+            }; 2],
+            cursor_after: Some(String::new()),
+            issue_after: Arc::from(""),
+            active: IndexMap::new(),
+            waiting: IndexMap::new(),
+            running: HashMap::new(),
+            seen: HashSet::new(),
+            issues: BTreeMap::new(),
+            paused: BTreeSet::new(),
+            counts: Counts::default(),
+            budget: Arc::new(store::SaveBudget::new()),
+            ready: false,
+            failed: false,
+        }
+    }
+}
+
 impl State {
+    #[cfg(test)]
     async fn step(&mut self, worker: &Worker, stop: &CancellationToken) -> Result<()> {
+        let mut jobs = Jobs::new();
+        self.tick(worker, stop, &mut jobs).await?;
+        while let Some(result) = jobs.next().await {
+            self.receive(result, stop);
+            self.dispatch(worker, stop, &mut jobs);
+        }
+        Ok(())
+    }
+
+    async fn tick<'a>(
+        &mut self,
+        worker: &'a Worker,
+        stop: &'a CancellationToken,
+        jobs: &mut Jobs<'a>,
+    ) -> Result<()> {
+        if stop.is_cancelled() {
+            return Err(super::cancelled());
+        }
         if !self.ready {
             worker.store.memory.ensure_ready(stop).await?;
             self.load_diagnostics(&worker.store, stop).await?;
             self.ready = true;
-        }
-        let collect_cursors = async {
-            if self.cursor_queue.len() <= QUEUE - PAGE {
-                let ids = worker.store.ids(self.cursor_after.clone(), stop).await?;
-                self.cursor_after = next_page(&ids);
-                self.cursor_queue.extend(ids.into_iter().map(Arc::from));
-            }
-            Ok(())
-        };
-        let (_, _, cursor_result) = tokio::join!(
-            self.live
-                .page(worker.source.as_ref(), StorageArea::Live, stop),
-            self.archive
-                .page(worker.source.as_ref(), StorageArea::Archived, stop),
-            collect_cursors,
-        );
-        if cursor_result.is_ok() {
             self.failed = false;
         }
-        self.fill_issues();
-        self.publish(&worker.store.memory.trace_status, true);
-        self.visit(worker, stop).await;
-        cursor_result
+        self.seen.clear();
+        self.budget = Arc::new(store::SaveBudget::new());
+        // Reserve enough queue space for the two discovery pages, cursor page, and issue retries.
+        if self.waiting.len() <= QUEUE - 4 * PAGE {
+            for (index, area) in [StorageArea::Live, StorageArea::Archived]
+                .into_iter()
+                .enumerate()
+            {
+                if let Some(mut scan) = self.scans[index].take() {
+                    jobs.push(
+                        async move {
+                            let (ids, changed) =
+                                scan.page(worker.source.as_ref(), area, stop).await;
+                            Completion::Directory(index, scan, ids, changed)
+                        }
+                        .boxed(),
+                    );
+                }
+            }
+            if let Some(after) = self.cursor_after.take() {
+                jobs.push(
+                    async move {
+                        let ids = worker.store.ids(after.clone(), stop).await;
+                        Completion::Cursors(ids, after)
+                    }
+                    .boxed(),
+                );
+            }
+            self.fill_issues();
+        }
+        self.dispatch(worker, stop, jobs);
+        Ok(())
+    }
+
+    fn receive(&mut self, result: Completion, stop: &CancellationToken) {
+        match result {
+            Completion::Directory(index, scan, ids, changed) => {
+                self.scanning[index] = scan.status;
+                self.scans[index] = Some(scan);
+                for id in ids {
+                    self.enqueue(id.into(), changed);
+                }
+            }
+            Completion::Cursors(Ok(ids), _) => {
+                self.cursor_after = Some(next_page(&ids));
+                self.failed = false;
+                for id in ids {
+                    self.enqueue(id.into(), false);
+                }
+            }
+            Completion::Cursors(Err(error), after) => {
+                self.cursor_after = Some(after);
+                self.failed(error, stop);
+            }
+            Completion::Visit(outcome) => {
+                self.running.remove(&outcome.id);
+                if outcome.deferred {
+                    self.waiting.insert(outcome.id.clone(), true);
+                }
+                self.apply(*outcome, stop);
+            }
+        }
+    }
+
+    fn failed(&mut self, error: GatewayError, stop: &CancellationToken) {
+        if !stop.is_cancelled() {
+            if !self.failed {
+                tracing::warn!(kind = ?error.kind, "trace reconciliation failed");
+            }
+            self.failed = true;
+        }
+    }
+
+    fn enqueue(&mut self, id: Arc<str>, lagging: bool) {
+        if let Some(current) = self.running.get_mut(&id) {
+            *current |= lagging;
+        } else if let Some(current) = self.waiting.get_mut(&id) {
+            *current |= lagging;
+        } else if !self.seen.contains(&id) && !self.active.contains_key(&id) {
+            self.waiting.insert(id, lagging);
+        }
+    }
+
+    fn dispatch<'a>(
+        &mut self,
+        worker: &'a Worker,
+        stop: &'a CancellationToken,
+        jobs: &mut Jobs<'a>,
+    ) {
+        while !stop.is_cancelled() && self.running.len() < VISITS {
+            let parked = self.active.keys().position(|id| !self.seen.contains(id));
+            let (id, work, lagging) = if let Some((id, work)) =
+                parked.and_then(|i| self.active.shift_remove_index(i))
+            {
+                (id, Some(work), true)
+            } else {
+                let Some(index) = self.waiting.keys().position(|id| !self.seen.contains(id)) else {
+                    break;
+                };
+                let (id, lagging) = self
+                    .waiting
+                    .shift_remove_index(index)
+                    .expect("queued trace source");
+                (id, None, lagging)
+            };
+            self.seen.insert(id.clone());
+            self.running.insert(id.clone(), lagging);
+            let prior = self.issues.get(&id).cloned();
+            let budget = self.budget.clone();
+            jobs.push(
+                async move {
+                    Completion::Visit(Box::new(worker.visit(id, work, prior, budget, stop).await))
+                }
+                .boxed(),
+            );
+        }
     }
 
     async fn load_diagnostics(
@@ -399,69 +571,19 @@ impl State {
     }
 
     fn fill_issues(&mut self) {
-        if self.issue_queue.len() > QUEUE - PAGE {
-            return;
-        }
-        let before = self.issue_queue.len();
-        self.issue_queue.extend(
-            self.issues
-                .range((Excluded(self.issue_after.clone()), Unbounded))
-                .take(PAGE)
-                .map(|(id, _)| id.clone()),
-        );
-        self.issue_after = if self.issue_queue.len() == before + PAGE {
-            self.issue_queue.back().expect("one page of issues").clone()
+        let ids = self
+            .issues
+            .range((Excluded(self.issue_after.clone()), Unbounded))
+            .take(PAGE)
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        self.issue_after = if ids.len() == PAGE {
+            ids[PAGE - 1].clone()
         } else {
             Arc::from("")
         };
-    }
-
-    async fn visit(&mut self, worker: &Worker, stop: &CancellationToken) {
-        let mut scheduled = HashSet::new();
-        let mut visits = Vec::new();
-        for (id, work) in self.active.drain(..) {
-            scheduled.insert(id.clone());
-            visits.push((id, Some(work), None));
-        }
-        for (index, queue) in [
-            &mut self.live.queue,
-            &mut self.archive.queue,
-            &mut self.cursor_queue,
-            &mut self.issue_queue,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            for _ in 0..PAGE {
-                let Some(id) = queue.pop_front() else { break };
-                if scheduled.insert(id.clone()) {
-                    visits.push((id, None, Some(index)));
-                }
-            }
-        }
-        let budget = &store::SaveBudget::new();
-        let responses = stream::iter(
-            visits
-                .into_iter()
-                .map(|(id, work, queue)| {
-                    let prior = self.issues.get(&id).cloned();
-                    async move { (queue, worker.visit(id, work, prior, budget, stop).await) }
-                })
-                .collect::<Vec<_>>(),
-        )
-        .buffer_unordered(3 * SLOTS);
-        tokio::pin!(responses);
-        while let Some((queue, outcome)) = responses.next().await {
-            if let Some(index) = queue.filter(|_| outcome.deferred) {
-                [
-                    &mut self.live.queue,
-                    &mut self.archive.queue,
-                    &mut self.cursor_queue,
-                    &mut self.issue_queue,
-                ][index]
-                    .push_back(outcome.id.clone());
-            }
-            self.apply(outcome, stop);
+        for id in ids {
+            self.enqueue(id, false);
         }
     }
 
@@ -490,10 +612,6 @@ impl State {
     }
 
     fn apply(&mut self, outcome: Outcome, stop: &CancellationToken) {
-        if outcome.recount {
-            self.ready = false;
-            self.failed = true;
-        }
         self.counts.add(outcome.counts);
         match outcome.paused {
             Some(true) => {
@@ -518,11 +636,11 @@ impl State {
             self.issues.remove(&outcome.id);
         }
         if let Some(work) = outcome.work {
-            self.active.push((outcome.id, work));
+            self.active.insert(outcome.id, work);
         }
     }
 
-    fn publish(&self, status: &Status, before_visit: bool) {
+    fn publish(&self, status: &Status) {
         let counts = self.counts;
         let mut metrics = TraceMetrics {
             bad_records: counts.bad,
@@ -533,20 +651,11 @@ impl State {
             workspace_total: counts.workspace_total,
             paused_sources: self.paused.len(),
             lagging: !self.ready
-                || self.live.covered.is_none()
-                || self.archive.covered.is_none()
-                || self.live.pending
-                || self.archive.pending
+                || self.scanning.iter().any(|scan| scan.pending)
                 || !self.active.is_empty()
-                || if before_visit {
-                    self.live.changed || self.archive.changed
-                } else {
-                    !self.live.queue.is_empty()
-                        || !self.archive.queue.is_empty()
-                        || !self.cursor_queue.is_empty()
-                        || !self.issue_queue.is_empty()
-                },
-            scan_failed: self.failed || self.live.failed || self.archive.failed,
+                || self.waiting.values().any(|&dirty| dirty)
+                || self.running.values().any(|&dirty| dirty),
+            scan_failed: self.failed || self.scanning.iter().any(|scan| scan.failed),
             ..TraceMetrics::default()
         };
         for issue in self.issues.values() {

@@ -42,6 +42,8 @@ struct Batch {
     partial: bool,
     damaged: bool,
     started: bool,
+    uncertain: bool,
+    prepared: Option<Arc<[store::Segment]>>,
 }
 
 pub(super) struct Work {
@@ -55,7 +57,9 @@ pub(super) struct Work {
 
 impl Work {
     pub fn accepted(&self) -> bool {
-        self.batch.as_ref().is_some_and(|batch| batch.started)
+        self.batch
+            .as_ref()
+            .is_some_and(|batch| batch.started || batch.uncertain)
     }
 }
 
@@ -73,7 +77,6 @@ pub(super) struct Outcome {
     pub deferred: bool,
     pub paused: Option<bool>,
     pub counts: Counts,
-    pub recount: bool,
 }
 
 #[derive(Clone)]
@@ -90,7 +93,7 @@ impl Worker {
         id: Arc<str>,
         work: Option<Work>,
         prior: Option<Issue>,
-        budget: &store::SaveBudget,
+        budget: Arc<store::SaveBudget>,
         cancel: &CancellationToken,
     ) -> Outcome {
         let outcome = Outcome {
@@ -100,7 +103,6 @@ impl Worker {
             deferred: false,
             paused: None,
             counts: Counts::default(),
-            recount: false,
         };
         let mut attempt = Attempt {
             active: work,
@@ -112,7 +114,7 @@ impl Worker {
             .advance(&id, &mut attempt, prior.as_ref(), budget, cancel)
             .await;
         let Attempt {
-            active: work,
+            active: mut work,
             loaded: cursor,
             rejected,
             mut outcome,
@@ -132,20 +134,27 @@ impl Worker {
                     cursor.rejected_version = Some(rejected);
                     match self
                         .store
-                        .commit(id.clone(), Some(cursor), Vec::new(), cancel)
+                        .commit(id.clone(), Some(cursor), Arc::from([]), cancel)
                         .await
                     {
                         Ok(()) => {
                             outcome.paused = Some(true);
                             tracing::warn!(session_id = %id, kind = ?error.kind, "trace source paused");
                         }
-                        Err(error) => retry(&mut outcome, error),
+                        Err(error) => {
+                            retry(&mut outcome, error);
+                            retain_accepted(&mut work, &mut outcome);
+                        }
                     }
                 }
                 ErrorKind::HistoryTooLarge if !rejected.is_empty() => {
                     outcome.issue = Some(Issue::Oversized(rejected));
+                    retain_accepted(&mut work, &mut outcome);
                 }
-                _ => retry(&mut outcome, error),
+                _ => {
+                    retry(&mut outcome, error);
+                    retain_accepted(&mut work, &mut outcome);
+                }
             }
         }
         outcome
@@ -156,7 +165,7 @@ impl Worker {
         id: &Arc<str>,
         attempt: &mut Attempt,
         prior: Option<&Issue>,
-        budget: &store::SaveBudget,
+        budget: Arc<store::SaveBudget>,
         cancel: &CancellationToken,
     ) -> Result<()> {
         let Attempt {
@@ -263,6 +272,8 @@ impl Worker {
                     partial,
                     damaged: lines.damaged_tail,
                     started: false,
+                    uncertain: false,
+                    prepared: None,
                 };
                 Ok((projection, batch))
             })
@@ -270,9 +281,10 @@ impl Worker {
             work.batch = Some(batch);
             work.projection = Some(projection);
         }
+        let previous_offset = work.cursor.point.offset;
         self.save(id, work, outcome, Some(budget), cancel).await?;
         let batch = work.batch.as_ref().expect("batch remains until saved");
-        if !batch.output.evidence.is_empty() {
+        if batch.prepared.is_some() || !batch.output.evidence.is_empty() {
             retain(active, outcome);
         } else if batch.eof {
             if batch.partial || batch.damaged {
@@ -281,6 +293,12 @@ impl Worker {
                     damaged: batch.damaged,
                 });
             }
+        } else if !work.reader.version().compressed
+            && work.cursor.pending.offset == 0
+            && work.reader.at_offset(work.cursor.point.offset)
+            && work.cursor.point.offset > previous_offset
+        {
+            outcome.deferred = true;
         } else {
             work.batch = None;
             retain(active, outcome);
@@ -331,7 +349,6 @@ impl Worker {
             deferred: false,
             paused: Some(work.cursor.paused),
             counts: Counts::default(),
-            recount: false,
         };
         let cancel = CancellationToken::new();
         while work.accepted() {
@@ -346,88 +363,164 @@ impl Worker {
         id: &Arc<str>,
         work: &mut Work,
         outcome: &mut Outcome,
-        budget: Option<&store::SaveBudget>,
+        budget: Option<Arc<store::SaveBudget>>,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let mut batch = work.batch.take().expect("projection produced a batch");
-        let token = if batch.started {
+        let token = if work.accepted() {
             CancellationToken::new()
         } else {
             cancel.clone()
         };
-        let production_token = token.clone();
-        let mut reserved = None;
-        let (prepared, segments, used) = if batch.output.evidence.is_empty() {
-            (batch, Vec::new(), 0)
-        } else {
-            reserved = budget.map(store::SaveBudget::reserve);
-            blocking(move || {
-                let (segments, used) =
-                    store::prepare(&mut batch.output, &production_token, reserved)?;
-                Ok((batch, segments, used))
+        let batch = work.batch.as_ref().expect("projection produced a batch");
+        let already_prepared = batch.prepared.is_some();
+        if batch.prepared.is_none() && !batch.output.evidence.is_empty() {
+            let mut batch = work.batch.take().expect("unprepared trace batch");
+            let token = token.clone();
+            let scope_bytes = id.len() + self.store.root.len();
+            let budget = budget.clone();
+            let (batch, result) = blocking(move || {
+                let result =
+                    store::prepare(&mut batch.output, &token, budget.as_deref(), scope_bytes);
+                Ok((batch, result))
             })
-            .await?
-        };
-        let mut batch = prepared;
-        let complete = batch.output.evidence.is_empty();
-        if let Some((budget, reserved)) = budget.zip(reserved) {
-            budget.release(if complete || work.slot.is_some() {
-                reserved - used
-            } else {
-                reserved
-            });
-        }
-        if !complete && work.slot.is_none() {
+            .await?;
             work.batch = Some(batch);
+            let segments = result?;
+            if segments.is_empty() {
+                return Ok(());
+            }
+            work.batch.as_mut().expect("projection restored").prepared = Some(segments.into());
+        }
+        let batch = work.batch.as_mut().expect("prepared trace batch");
+        let complete = batch.output.evidence.is_empty();
+        if !complete && work.slot.is_none() {
             return Ok(());
         }
-        let advanced = batch.point.offset > work.cursor.point.offset;
-        let version = work.reader.version();
-        let mut cursor = work.cursor.clone();
-        if complete && (advanced || batch.eof) {
-            if cursor.pending.offset <= batch.point.offset {
-                cursor.pending = Point::default();
-            }
-            cursor.point = batch.point.clone();
-            cursor.version = Some(version.key.clone());
-            cursor.lineage = version.lineage.clone();
-            cursor.settled =
-                batch.eof && !batch.partial && !batch.damaged && cursor.pending.offset == 0;
-            cursor.paused = false;
-            cursor.rejected_version = None;
-            cursor.counts.add(batch.output.counts);
-        } else if !segments.is_empty() && batch.point.offset > cursor.pending.offset {
-            cursor.pending = batch.point.clone();
-            cursor.version = Some(version.key.clone());
-            cursor.lineage = version.lineage.clone();
-            cursor.settled = false;
+        let segments = batch.prepared.clone().unwrap_or_else(|| Arc::from([]));
+        if already_prepared
+            && !batch.uncertain
+            && budget.as_ref().is_some_and(|budget| {
+                !budget.take(segments.iter().map(|segment| segment.bytes).sum())
+            })
+        {
+            return Ok(());
         }
-        let changed = cursor != work.cursor
-            && (cursor.point.offset > 0
-                || cursor.pending.offset > 0
-                || cursor.settled
+        let next = next_cursor(
+            &work.cursor,
+            batch,
+            work.reader.version(),
+            complete,
+            !segments.is_empty(),
+        );
+        let changed = next != work.cursor
+            && (next.point.offset > 0
+                || next.pending.offset > 0
+                || next.settled
                 || work.cursor.paused);
         if changed || !segments.is_empty() {
             if !complete || !batch.eof || batch.partial {
                 self.store.memory.trace_status.mark_lagging();
             }
-            self.store
-                .commit(
-                    id.clone(),
-                    changed.then(|| cursor.clone()),
-                    segments,
-                    &token,
-                )
-                .await?;
+            self.commit(
+                id,
+                &work.cursor,
+                changed.then(|| next.clone()),
+                segments,
+                batch,
+                &token,
+            )
+            .await?;
             batch.started = !complete;
+            batch.prepared = None;
             if complete {
                 outcome.counts = batch.output.counts;
             }
-            work.cursor = cursor;
+            work.cursor = next;
         }
         outcome.paused = Some(work.cursor.paused);
-        work.batch = Some(batch);
         Ok(())
+    }
+
+    async fn commit(
+        &self,
+        id: &Arc<str>,
+        previous: &Cursor,
+        next: Option<Cursor>,
+        segments: Arc<[store::Segment]>,
+        batch: &mut Batch,
+        token: &CancellationToken,
+    ) -> Result<()> {
+        if !batch.uncertain {
+            match self
+                .store
+                .commit(id.clone(), next.clone(), segments.clone(), token)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind == ErrorKind::WriteUncertain => batch.uncertain = true,
+                Err(error) => return Err(error),
+            }
+        }
+        // A lost write reply can follow COMMIT. Read the cursor and immutable coordinates together.
+        let recovery = CancellationToken::new();
+        match self
+            .store
+            .confirm(id.clone(), previous.clone(), next, segments, &recovery)
+            .await
+        {
+            Ok(true) => {
+                batch.uncertain = false;
+                Ok(())
+            }
+            Ok(false) => {
+                batch.uncertain = false;
+                Err(GatewayError::new(
+                    ErrorKind::Unavailable,
+                    "Trace write did not commit; retry from its confirmed cursor.",
+                ))
+            }
+            Err(error) => Err(GatewayError {
+                kind: error.kind,
+                detail: "Cannot confirm an accepted trace write.".into(),
+                source: Some(error.into()),
+            }),
+        }
+    }
+}
+
+fn next_cursor(
+    previous: &Cursor,
+    batch: &Batch,
+    version: &HistoryVersion,
+    complete: bool,
+    inserts: bool,
+) -> Cursor {
+    let mut cursor = previous.clone();
+    let advanced = batch.point.offset > cursor.point.offset;
+    if complete && (advanced || batch.eof) {
+        if cursor.pending.offset <= batch.point.offset {
+            cursor.pending = Point::default();
+        }
+        cursor.point = batch.point.clone();
+        cursor.version = Some(version.key.clone());
+        cursor.lineage = version.lineage.clone();
+        cursor.settled =
+            batch.eof && !batch.partial && !batch.damaged && cursor.pending.offset == 0;
+        cursor.paused = false;
+        cursor.rejected_version = None;
+        cursor.counts.add(batch.output.counts);
+    } else if inserts && batch.point.offset > cursor.pending.offset {
+        cursor.pending = batch.point.clone();
+        cursor.version = Some(version.key.clone());
+        cursor.lineage = version.lineage.clone();
+        cursor.settled = false;
+    }
+    cursor
+}
+
+fn retain_accepted(active: &mut Option<Work>, outcome: &mut Outcome) {
+    if active.as_ref().is_some_and(Work::accepted) {
+        outcome.work = active.take();
     }
 }
 
@@ -451,7 +544,6 @@ async fn read(reader: &mut dyn HistoryReader, cancel: &CancellationToken) -> Res
 }
 
 fn retry(outcome: &mut Outcome, error: GatewayError) {
-    outcome.recount = error.kind == ErrorKind::WriteUncertain;
     outcome.issue = Some(Issue::Retry(error.kind));
 }
 

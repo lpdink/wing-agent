@@ -309,6 +309,30 @@
         ]
       },
       "ts_us": 1767323047123456
+    },
+    {
+      "live": {
+        "id": 13,
+        "source": "trace",
+        "ts": "2026-01-02T03:04:05+05:30:15.5",
+        "session_id": "oracle",
+        "message_uuid": "offset-time",
+        "content": "User\nOffset magnetite",
+        "segment": 1
+      },
+      "disabled": {
+        "id": 13,
+        "source": "trace",
+        "ts": "2026-01-02T03:04:05+05:30:15.5",
+        "session_id": "oracle",
+        "message_uuid": "offset-time",
+        "content": "User\nOffset magnetite",
+        "segment": 1,
+        "warnings": [
+          "轨迹采集已关闭，查询使用上次索引快照。"
+        ]
+      },
+      "ts_us": 1767303229500000
     }
   ],
   "counts": {
@@ -317,6 +341,6 @@
     "model_known": 10,
     "model_total": 10,
     "workspace_known": 10,
-    "workspace_total": 12
+    "workspace_total": 13
   }
 }
