@@ -554,6 +554,8 @@ fn live_pid(pid: i32) -> bool {
 
 #[tokio::test]
 async fn terminal_reap_reclaims_capacity_and_exempts_attached_viewer() {
+    let logs = tracing_subscriber::fmt().with_test_writer().finish();
+    let _logs = tracing::subscriber::set_default(logs);
     let rig = Rig::start(false).await;
     let mut terms = Vec::new();
     for _ in 0..8 {

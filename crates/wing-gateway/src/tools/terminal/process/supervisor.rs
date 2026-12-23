@@ -319,7 +319,8 @@ fn supervise(fd: RawFd, shell: i32) -> io::Result<()> {
                 adopted.and_then(|()| session_state(shell, signal))
             };
             match settlement {
-                Ok(Settlement::Empty) => {
+                // The shell can become waitable during the census, after our exit-status poll.
+                Ok(Settlement::Empty) if exiting_at.is_some() => {
                     reap_child(shell)?;
                     done = true;
                 }
