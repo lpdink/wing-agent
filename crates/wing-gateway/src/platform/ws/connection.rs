@@ -31,7 +31,7 @@ use crate::{
 use super::{
     Transport,
     io::{GuardedIo, WriteGate},
-    queue::{Budget, Charge, Pending, Receipt},
+    queue::{Budget, Charge, Pending, QueuedPayload, Receipt},
     registry::{
         Channels, Client, Close, Feed, Lease, PEER_CLOSE, SHUTDOWN, SLOW, Subscription,
         WRITE_FAILED, WRITE_TIMEOUT,
@@ -233,9 +233,9 @@ async fn writer(
             client.stop(WRITE_FAILED);
             break;
         };
-        let measure = payload.is_counted_event();
+        let measure = payload.payload.is_counted_event();
         let frames = prepare(client, state, payload, receipt.as_ref(), cpu).await;
-        let (frames, encoder) = match frames {
+        let (frames, encoder, first_split) = match frames {
             Ok(frames) => frames,
             Err(error) => {
                 if let Some(receipt) = &mut receipt {
@@ -255,6 +255,12 @@ async fn writer(
             receipt.finish(Err(error));
             continue;
         }
+        let metrics = state.metrics.as_deref().filter(|_| measure);
+        if let Some(metrics) = metrics
+            && first_split
+        {
+            metrics.ws_event_chunked();
+        }
         let bytes = frames.iter().map(|frame| frame.len()).sum();
         if let Err(error) = charge.resize(frames.len(), bytes) {
             client.stop(SLOW);
@@ -270,12 +276,6 @@ async fn writer(
         drop(encoder);
         if let Some(receipt) = &receipt {
             gate.begin(deadline, receipt.cancel.clone(), client.closed.clone());
-        }
-        let metrics = state.metrics.as_deref().filter(|_| measure);
-        if let Some(metrics) = metrics
-            && frames.len() > 1
-        {
-            metrics.ws_event_chunked();
         }
         let result = during_write(client, receipt.as_ref(), deadline, async {
             for frame in frames {
@@ -384,10 +384,10 @@ async fn during_write(
 async fn prepare(
     client: &Client,
     state: &Transport,
-    payload: Arc<Payload>,
+    payload: Arc<QueuedPayload>,
     receipt: Option<&Receipt>,
     cpu: &TaskTracker,
-) -> Result<(Vec<Utf8Bytes>, OwnedSemaphorePermit)> {
+) -> Result<(Vec<Utf8Bytes>, OwnedSemaphorePermit, bool)> {
     let permit = tokio::select! {
         biased;
         () = client.closed.cancelled() => return Err(GatewayError::new(ErrorKind::Unavailable, "WebSocket disconnected")),
@@ -403,8 +403,16 @@ async fn prepare(
     let single = receipt.is_some();
     let result = tokio::task::spawn_blocking(move || {
         let _tokens = tokens;
-        encode(&payload, limits.frame_bytes, limits.outbound_bytes, single)
-            .map(|frames| (frames, permit))
+        encode(
+            &payload.payload,
+            limits.frame_bytes,
+            limits.outbound_bytes,
+            single,
+        )
+        .map(|frames| {
+            let first_split = payload.first_split(frames.len());
+            (frames, permit, first_split)
+        })
     })
     .await;
     result.map_err(|error| GatewayError::new(ErrorKind::Internal, error.to_string()))?

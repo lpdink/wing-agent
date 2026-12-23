@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use tokio::{
     sync::{mpsc, oneshot},
@@ -38,6 +41,10 @@ impl Budget {
             max_bytes,
             shared,
         })
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.used.lock().unwrap().bytes
     }
 
     pub(super) fn reserve(self: &Arc<Self>, bytes: usize) -> Result<Charge> {
@@ -137,8 +144,26 @@ impl Drop for Receipt {
     }
 }
 
+pub(super) struct QueuedPayload {
+    pub(super) payload: Payload,
+    chunked: AtomicBool,
+}
+
+impl QueuedPayload {
+    pub(super) fn new(payload: Payload) -> Arc<Self> {
+        Arc::new(Self {
+            payload,
+            chunked: AtomicBool::new(false),
+        })
+    }
+
+    pub(super) fn first_split(&self, frame_count: usize) -> bool {
+        frame_count > 1 && !self.chunked.swap(true, Ordering::Relaxed)
+    }
+}
+
 pub(super) struct Pending {
-    pub(super) payload: Arc<Payload>,
+    pub(super) payload: Arc<QueuedPayload>,
     pub(super) charge: Charge,
     pub(super) receipt: Option<Receipt>,
     pub(super) queued: Instant,
@@ -168,12 +193,12 @@ impl Outbox {
     }
 
     pub(super) fn pending_bytes(&self) -> usize {
-        self.budget.used.lock().unwrap().bytes
+        self.budget.bytes()
     }
 
     pub(super) fn push(
         &self,
-        payload: Arc<Payload>,
+        payload: Arc<QueuedPayload>,
         bytes: usize,
         receipt: Option<Receipt>,
     ) -> Result<()> {
@@ -189,7 +214,7 @@ impl Outbox {
             .map_err(queue_error)
     }
 
-    pub(super) fn push_initial(&self, batch: Vec<(Arc<Payload>, usize)>) -> Result<()> {
+    pub(super) fn push_initial(&self, batch: Vec<(Arc<QueuedPayload>, usize)>) -> Result<()> {
         let _order = self.order.lock().unwrap();
         let pending = batch
             .into_iter()

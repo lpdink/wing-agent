@@ -81,6 +81,8 @@ async fn assemble(boot: Boot, context: PlatformContext) -> Result<PlatformRoutes
     let started = context.started;
     let policy = context.policy.clone();
     let log_metrics = log.clone();
+    let transport_metrics = context.transport_counts.clone();
+    let ws_metrics = registry.clone();
     let setup = ops::setup_routes(boot.source, context.paths.core.clone());
     let assembler = Arc::new(Assembler {
         context,
@@ -117,7 +119,14 @@ async fn assemble(boot: Boot, context: PlatformContext) -> Result<PlatformRoutes
                     .await
                     .unwrap_or_else(|never| match never {})
             };
-            add_platform_metrics(response, &policy, &log_metrics).await
+            add_platform_metrics(
+                response,
+                &policy,
+                &log_metrics,
+                &transport_metrics,
+                &ws_metrics,
+            )
+            .await
         }),
     );
     Ok(PlatformRoutes {
@@ -130,6 +139,8 @@ async fn add_platform_metrics(
     response: Response,
     policy: &super::RequestPolicy,
     logs: &logging::ConsoleLevel,
+    http: &super::http::TransportCounts,
+    websocket: &ws::Registry,
 ) -> Response {
     use axum::{
         body::Body,
@@ -157,6 +168,8 @@ async fn add_platform_metrics(
     let mut text = String::from_utf8_lossy(&bytes).into_owned();
     policy.auth_samples(&mut text);
     logs.samples(&mut text);
+    http.samples(&mut text);
+    websocket.queue_samples(&mut text);
     Response::from_parts(parts, Body::from(text))
 }
 

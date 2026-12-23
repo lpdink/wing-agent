@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    fmt::Write as _,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -23,7 +24,7 @@ use crate::boundary::{
 
 use super::{
     Limits,
-    queue::{Budget, Outbox, Pending, Receipt},
+    queue::{Budget, Outbox, Pending, QueuedPayload, Receipt},
     wire::{Payload, opaque_id},
 };
 
@@ -171,6 +172,15 @@ impl Registry {
         ))
     }
 
+    pub(in crate::platform) fn queue_samples(&self, output: &mut String) {
+        let _ = writeln!(
+            output,
+            "# TYPE wing_ws_queue_reserved_bytes gauge\nwing_ws_queue_reserved_bytes{{direction=\"in\"}} {}\nwing_ws_queue_reserved_bytes{{direction=\"out\"}} {}",
+            self.input.bytes(),
+            self.output.bytes()
+        );
+    }
+
     pub fn metrics(&self) -> MetricsSnapshot {
         let clients: Vec<_> = self
             .entries
@@ -222,8 +232,9 @@ impl Registry {
                 ));
             }
             event.session_id = Some(session_id.clone());
-            let payload = Arc::new(Payload::Event(event));
+            let payload = QueuedPayload::new(Payload::Event(event));
             let bytes = payload
+                .payload
                 .queued_bytes(self.limits.outbound_bytes)
                 .map_err(|_| client.recycle_subscription())?;
             batch.push((payload, bytes));
@@ -331,8 +342,8 @@ impl EventSink for Registry {
         if recipients.is_empty() || event.kind == "llm_call_finished" {
             return Ok(());
         }
-        let payload = Arc::new(Payload::Event(event));
-        let bytes = match payload.queued_bytes(self.limits.outbound_bytes) {
+        let payload = QueuedPayload::new(Payload::Event(event));
+        let bytes = match payload.payload.queued_bytes(self.limits.outbound_bytes) {
             Ok(bytes) => bytes,
             Err(error) => {
                 for client in recipients {
@@ -611,10 +622,15 @@ impl Client {
         let bytes = payload
             .queued_bytes(self.outbound_bytes)
             .inspect_err(|_| self.stop(SLOW))?;
-        self.push(Arc::new(payload), bytes, receipt)
+        self.push(QueuedPayload::new(payload), bytes, receipt)
     }
 
-    fn push(&self, payload: Arc<Payload>, bytes: usize, receipt: Option<Receipt>) -> Result<()> {
+    fn push(
+        &self,
+        payload: Arc<QueuedPayload>,
+        bytes: usize,
+        receipt: Option<Receipt>,
+    ) -> Result<()> {
         self.check_live(ErrorKind::Unavailable)?;
         self.outbox
             .push(payload, bytes, receipt)
@@ -632,7 +648,7 @@ impl Client {
             return Ok(());
         }
         let bytes = bytes.inspect_err(|_| self.stop(SLOW))?;
-        self.push(Arc::new(payload), bytes, None)
+        self.push(QueuedPayload::new(payload), bytes, None)
     }
 
     pub(super) fn fail_subscription(&self, cancel: &CancellationToken, close: Close) {

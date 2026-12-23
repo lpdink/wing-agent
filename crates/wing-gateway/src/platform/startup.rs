@@ -203,6 +203,7 @@ pub struct PlatformContext {
     pub(super) background_failed: CancellationToken,
     data_lock: Weak<Mutex<InstanceLock>>,
     pub(super) log_cleanup: Arc<StartupCleanup>,
+    pub(super) transport_counts: Arc<super::http::TransportCounts>,
     attempt_cleanup: Arc<StartupCleanup>,
     process_cleanup: Arc<StartupCleanup>,
 }
@@ -706,6 +707,7 @@ where
     let process_cleanup = Arc::new(StartupCleanup::new());
     let background_failed = CancellationToken::new();
     let log_cleanup = Arc::new(StartupCleanup::new());
+    let transport_counts = Arc::new(super::http::TransportCounts::default());
     let context = PlatformContext {
         paths: boot.paths,
         listen_addr,
@@ -716,6 +718,7 @@ where
         background_failed: background_failed.clone(),
         data_lock: Arc::downgrade(&lock),
         log_cleanup: log_cleanup.clone(),
+        transport_counts: transport_counts.clone(),
         attempt_cleanup: attempt_cleanup.clone(),
         process_cleanup: process_cleanup.clone(),
     };
@@ -771,10 +774,13 @@ where
                 }
                 report(format_args!("listening on {listen_addr}"));
                 let on_stop = intent.clone();
-                let serving =
-                    super::http::serve_with_shutdown(listener, router, stop.clone(), move || {
-                        on_stop.begin()
-                    });
+                let serving = super::http::serve_with_shutdown(
+                    listener,
+                    router,
+                    stop.clone(),
+                    transport_counts,
+                    move || on_stop.begin(),
+                );
                 tokio::pin!(serving);
                 tokio::select! {
                     biased;

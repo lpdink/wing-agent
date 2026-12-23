@@ -824,6 +824,10 @@ fn shared_budget_counts_pending_and_resized_frames_and_releases_each_lease() {
     assert!(second.reserve(1).is_err());
     drop(frame);
     assert!(second.reserve(100).is_ok());
+    let shared = super::queue::QueuedPayload::new(Payload::Event(record("text", None, "shared")));
+    assert!(!shared.first_split(1));
+    assert!(shared.first_split(2));
+    assert!(!shared.clone().first_split(2));
 }
 
 #[tokio::test]

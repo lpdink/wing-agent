@@ -1,10 +1,11 @@
 use std::{
+    fmt::Write as _,
     io,
     net::SocketAddr,
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -42,13 +43,14 @@ use super::ws::UpgradeOwner;
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ConnectionLimits {
     http: usize,
     data: usize,
     head: Duration,
     body_idle: Duration,
     write_idle: Duration,
+    counts: Arc<TransportCounts>,
 }
 
 impl Default for ConnectionLimits {
@@ -59,7 +61,47 @@ impl Default for ConnectionLimits {
             head: Duration::from_secs(30),
             body_idle: Duration::from_secs(30),
             write_idle: Duration::from_secs(30),
+            counts: Arc::default(),
         }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct TransportCounts {
+    connections: AtomicUsize,
+    refused: AtomicU64,
+    headers: AtomicU64,
+    body: AtomicU64,
+    writes: AtomicU64,
+}
+
+impl TransportCounts {
+    pub(super) fn samples(&self, output: &mut String) {
+        let _ = writeln!(
+            output,
+            "# TYPE wing_http_connections gauge\nwing_http_connections {}\n# TYPE wing_http_admission_rejections_total counter\nwing_http_admission_rejections_total {}\n# TYPE wing_http_transport_timeouts_total counter",
+            self.connections.load(Ordering::Relaxed),
+            self.refused.load(Ordering::Relaxed)
+        );
+        for (phase, count) in [
+            ("headers", &self.headers),
+            ("request_body", &self.body),
+            ("response_write", &self.writes),
+        ] {
+            let _ = writeln!(
+                output,
+                "wing_http_transport_timeouts_total{{phase=\"{phase}\"}} {}",
+                count.load(Ordering::Relaxed)
+            );
+        }
+    }
+}
+
+struct OpenConnection<'a>(&'a AtomicUsize);
+
+impl Drop for OpenConnection<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -71,13 +113,14 @@ pub async fn serve(
     router: Router,
     stop: CancellationToken,
 ) -> io::Result<()> {
-    serve_with_shutdown(listener, router, stop, || {}).await
+    serve_with_shutdown(listener, router, stop, Arc::default(), || {}).await
 }
 
 pub(super) async fn serve_with_shutdown(
     listener: TcpListener,
     router: Router,
     stop: CancellationToken,
+    counts: Arc<TransportCounts>,
     begin_shutdown: impl FnOnce(),
 ) -> io::Result<()> {
     serve_owned(
@@ -85,7 +128,10 @@ pub(super) async fn serve_with_shutdown(
         router,
         stop,
         SHUTDOWN_TIMEOUT,
-        ConnectionLimits::default(),
+        ConnectionLimits {
+            counts,
+            ..Default::default()
+        },
         begin_shutdown,
     )
     .await
@@ -125,6 +171,7 @@ async fn serve_owned(
                 feedback: Arc::new(Semaphore::new(8)),
                 stop: stop.clone(),
                 body_idle: limits.body_idle,
+                counts: limits.counts.clone(),
             },
             admit,
         ));
@@ -141,7 +188,7 @@ async fn serve_owned(
             }
             result = listener.accept(), if connections.len() < limits.http => match result {
                 Ok((socket, peer)) => {
-                    connections.spawn(serve_connection(socket, peer, router.clone(), stop.clone(), upgrades.clone(), limits));
+                    connections.spawn(serve_connection(socket, peer, router.clone(), stop.clone(), upgrades.clone(), limits.clone()));
                 }
                 Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset) => {},
                 Err(error) => break Err(error),
@@ -195,6 +242,9 @@ async fn serve_connection(
     upgrades: TaskTracker,
     limits: ConnectionLimits,
 ) {
+    let count = &limits.counts.connections;
+    count.fetch_add(1, Ordering::Relaxed);
+    let _active = OpenConnection(count);
     let upgrade = UpgradeOwner::new(stop.clone(), upgrades.clone());
     let router = router
         .layer(Extension(ConnectInfo(peer)))
@@ -204,6 +254,7 @@ async fn serve_connection(
         socket,
         upgraded: upgraded.clone(),
         idle: IdleDeadline::new(limits.write_idle),
+        counts: limits.counts.clone(),
     };
     let connection = http1::Builder::new()
         .timer(TokioTimer::new())
@@ -219,6 +270,9 @@ async fn serve_connection(
         }
     };
     if let Err(error) = result {
+        if error.is_timeout() {
+            limits.counts.headers.fetch_add(1, Ordering::Relaxed);
+        }
         tracing::debug!(?error, "HTTP connection closed");
         return;
     }
@@ -235,6 +289,7 @@ struct Ingress {
     feedback: Arc<Semaphore>,
     stop: CancellationToken,
     body_idle: Duration,
+    counts: Arc<TransportCounts>,
 }
 
 fn control_path(path: &str) -> bool {
@@ -265,11 +320,16 @@ async fn admit(State(ingress): State<Ingress>, mut request: Request, next: Next)
         request.extensions_mut().insert(ingress.stop.clone());
     }
     let controls = control_path(request.uri().path());
+    let capacity = || {
+        ingress.counts.refused.fetch_add(1, Ordering::Relaxed);
+        unavailable("HTTP data requests at capacity")
+    };
     let mut request = request.map(|body| {
         Body::new(ReadingBody {
             body,
             idle: IdleDeadline::new(ingress.body_idle),
             stopped: Box::pin(ingress.stop.cancelled_owned()),
+            counts: ingress.counts.clone(),
         })
     });
     let permit = if controls {
@@ -284,7 +344,7 @@ async fn admit(State(ingress): State<Ingress>, mut request: Request, next: Next)
         )
         .await;
         let Ok(Ok(bytes)) = feedback else {
-            return unavailable("HTTP data requests at capacity");
+            return capacity();
         };
         let tool_result = serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|input| {
             input
@@ -293,12 +353,12 @@ async fn admit(State(ingress): State<Ingress>, mut request: Request, next: Next)
                 .is_some_and(|id| !id.is_empty())
         });
         if !tool_result {
-            return unavailable("HTTP data requests at capacity");
+            return capacity();
         }
         request = Request::from_parts(parts, Body::from(bytes));
         Some(permit)
     } else {
-        return unavailable("HTTP data requests at capacity");
+        return capacity();
     };
     let response = next.run(request).await;
     if let Some(permit) = permit {
@@ -415,6 +475,7 @@ struct ReadingBody {
     body: Body,
     idle: IdleDeadline,
     stopped: Pin<Box<WaitForCancellationFutureOwned>>,
+    counts: Arc<TransportCounts>,
 }
 
 impl HttpBody for ReadingBody {
@@ -446,6 +507,7 @@ impl HttpBody for ReadingBody {
                 frame
             }
             Poll::Pending if self.idle.expired(cx) => {
+                self.counts.body.fetch_add(1, Ordering::Relaxed);
                 self.body = Body::empty();
                 Poll::Ready(Some(Err(axum::Error::new(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -461,6 +523,7 @@ struct WritingSocket<T> {
     socket: T,
     upgraded: Arc<AtomicBool>,
     idle: IdleDeadline,
+    counts: Arc<TransportCounts>,
 }
 
 impl<T: AsyncRead + Unpin> AsyncRead for WritingSocket<T> {
@@ -485,6 +548,7 @@ impl<T> WritingSocket<T> {
                 ready
             }
             Poll::Pending if !self.upgraded.load(Ordering::Relaxed) && self.idle.expired(cx) => {
+                self.counts.writes.fetch_add(1, Ordering::Relaxed);
                 Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "HTTP peer stopped reading the response",
