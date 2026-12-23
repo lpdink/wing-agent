@@ -1090,6 +1090,7 @@ async fn run_tui(host: &str, port: u16) -> Result<()> {
     // TUI 会话（raw + stdin 接驳 + SIGPIPE 可恢复）一旦开启就活到进程收尾；本 guard
     // 兜住所有提前返回。
     let _session = TuiSessionGuard::new();
+    let watch = tui::TerminalWatch::new();
 
     // Load user configuration (needed early for api_key). `mut`: setup 阶段会预览
     // Interface 根（颜色等改动当场生效），随后原样交给 run_app。
@@ -1131,26 +1132,40 @@ async fn run_tui(host: &str, port: u16) -> Result<()> {
             let mut terminal = tui::init_terminal(config.colors.preset)?;
             tui::stdin_proxy::settle_paste_channel();
             install_panic_hook();
-            let outcome = setup::run_setup_tui(&mut terminal, &http, &mut config, &endpoint).await;
+            let outcome = watch
+                .run(setup::run_setup_tui(
+                    &mut terminal,
+                    &http,
+                    &mut config,
+                    &endpoint,
+                ))
+                .await;
             restore_panic_hook();
             // 先记下屏恢复的结果；会话收尾按分支单独走（Ready 时留给主 TUI 共用）。
-            let screen = tui::restore_terminal(&mut terminal);
+            let screen = tui::restore_terminal(&mut terminal)
+                .inspect_err(|e| tracing::warn!("screen restore failed: {e}"));
             match outcome {
                 Err(e) => {
-                    tui::end_tui_session()?;
                     return Err(e);
                 }
                 Ok(setup::SetupOutcome::Quit) => {
                     // 终端恢复后打印：配置仍不可用时的出路。路径取后端权威值，
                     // 拿不到就省略那半句。会话必须先收尾，否则 raw mode 下的 eprintln 会
                     // 变成阶梯状输出。
-                    tui::end_tui_session()?;
+                    let session = tui::end_tui_session();
+                    screen?;
+                    session?;
                     let config_path = http
                         .settings_get()
                         .await
                         .ok()
                         .map(|state| state.config_path);
-                    eprintln!("{}", setup::quit_note(config_path.as_deref()));
+                    use std::io::Write;
+                    writeln!(
+                        std::io::stderr(),
+                        "{}",
+                        setup::quit_note(config_path.as_deref())
+                    )?;
                     return Ok(());
                 }
                 Ok(setup::SetupOutcome::Ready) => screen?,
@@ -1162,7 +1177,8 @@ async fn run_tui(host: &str, port: u16) -> Result<()> {
     }
 
     // 1. WS connect (get client_id).
-    let gateway = GatewayClient::connect(&ws_url, api_key_ref)
+    let gateway = watch
+        .run(GatewayClient::connect(&ws_url, api_key_ref))
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -1180,7 +1196,9 @@ async fn run_tui(host: &str, port: u16) -> Result<()> {
     };
     let transport = Transport::new(gateway, http);
     let preset = config.colors.preset;
-    let app = crate::app::new_draft_app(&transport, config, workspace).await?;
+    let app = watch
+        .run(crate::app::new_draft_app(&transport, config, workspace))
+        .await?;
 
     // Initialize terminal（会话已在向导段开启；这里是第二段，只写进入序列）。
     let mut terminal = tui::init_terminal(preset)?;
@@ -1189,29 +1207,22 @@ async fn run_tui(host: &str, port: u16) -> Result<()> {
     install_panic_hook();
 
     // A reconnect can be waiting for a gateway handshake when SSH drops.
-    let result = tokio::select! {
-        result = run_app(&mut terminal, transport, app, endpoint) => result,
-        () = tui::wait_for_hangup() => Err(anyhow::anyhow!("terminal disconnected")),
-    };
-
-    // Restore terminal：屏恢复（离开序列）与会话收尾都要跑，谁都别短路谁。
-    let screen = tui::restore_terminal(&mut terminal);
-    let session = tui::end_tui_session();
+    let result = watch
+        .run(run_app(&mut terminal, transport, app, endpoint))
+        .await;
+    let screen = tui::restore_terminal(&mut terminal)
+        .inspect_err(|e| tracing::warn!("screen restore failed: {e}"));
+    let session = tui::end_tui_session()
+        .inspect_err(|e| tracing::warn!("terminal session restore failed: {e}"));
     restore_panic_hook();
+    let exit = result?;
     screen?;
     session?;
 
-    match result {
-        Ok(exit) => {
-            // 终端恢复**之后**取一次账本并打印退出摘要（仅 TUI 形态；stdio /
-            // acp 的 stdout 是协议通道，绝不到这里）。取数有界（2s）——挂在
-            // 网关上的请求不该让用户对着备用屏等，失败即降级。
-            exit_summary::print_exit_summary(&http_base, api_key.as_deref(), &exit).await;
-            tracing::info!("wing exited cleanly");
-            Ok(())
-        }
-        Err(e) => Err(e),
-    }
+    // 终端恢复之后才取账本，避免不响应的网关冻结备用屏。
+    exit_summary::print_exit_summary(&http_base, api_key.as_deref(), &exit).await;
+    tracing::info!("wing exited cleanly");
+    Ok(())
 }
 
 #[cfg(test)]

@@ -38,9 +38,9 @@ use ratatui::style::Style;
 use super::support::draw;
 use super::support::test_terminal;
 use crate::app::App;
-use crate::app::image_freshness_tick;
 use crate::app::images::FRESHNESS_INTERVAL;
 use crate::app::images::Images;
+use crate::app::wait_for_deadline;
 use crate::config::AppConfig;
 use crate::config::rendering::ImagesMode;
 use crate::render::markdown::CellPixels as LayoutCellPixels;
@@ -1765,14 +1765,14 @@ fn a_same_size_rewrite_is_seen() {
 async fn test_image_freshness_timer_fires_only_when_armed() {
     // Armed with a deadline already reached: the arm completes on its own.
     tokio::select! {
-        () = image_freshness_tick(Some(std::time::Instant::now())) => {}
+        () = wait_for_deadline(Some(std::time::Instant::now())) => {}
         () = tokio::time::sleep(FRESHNESS_INTERVAL * 20) => {
             panic!("an armed timer must fire");
         }
     }
 
     // Parked: it never completes — the loop stays idle instead of polling.
-    let parked = tokio::time::timeout(FRESHNESS_INTERVAL * 3, image_freshness_tick(None)).await;
+    let parked = tokio::time::timeout(FRESHNESS_INTERVAL * 3, wait_for_deadline(None)).await;
     assert!(
         parked.is_err(),
         "a parked timer must not wake the event loop"
@@ -1790,7 +1790,7 @@ async fn test_image_freshness_deadline_survives_busy_iterations() {
     let mut fires = 0;
     while std::time::Instant::now() < stop {
         tokio::select! {
-            () = image_freshness_tick(deadline) => {
+            () = wait_for_deadline(deadline) => {
                 fires += 1;
                 deadline = Some(std::time::Instant::now() + step);
             }

@@ -269,6 +269,7 @@ fn init_terminal_with(
 /// 之间拆接驳会让 crossterm 事件源（进程级单例，就绪源绑定注册时刻的文件描述）与读端
 /// 错配，第二段的输入就永远不来了。
 pub fn restore_terminal(terminal: &mut WingTerminal) -> Result<()> {
+    terminal.backend_mut().begin_leave();
     leave_sequence(terminal.backend_mut())?;
     Ok(())
 }
@@ -345,26 +346,70 @@ where
     Ok(())
 }
 
-/// Detect a lost PTY even when the UI is idle and the input reader is stuck at EOF.
-pub(crate) async fn wait_for_hangup() {
+/// Keep the outer input terminal observable even when fd 0 is replaced by the paste proxy.
+pub(crate) struct TerminalWatch {
     #[cfg(unix)]
-    loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        // The stdin proxy can outlive the outer PTY. Watch stdout without consuming input.
-        let mut fd = libc::pollfd {
-            fd: libc::STDOUT_FILENO,
-            events: libc::POLLIN,
-            revents: 0,
+    input: Option<std::os::fd::OwnedFd>,
+}
+
+impl TerminalWatch {
+    pub(crate) fn new() -> Self {
+        #[cfg(unix)]
+        let input = {
+            use std::io::IsTerminal;
+            use std::os::fd::AsFd;
+            if io::stdin().is_terminal() {
+                io::stdin().as_fd().try_clone_to_owned().ok()
+            } else {
+                std::fs::File::open("/dev/tty").ok().map(Into::into)
+            }
         };
-        // SAFETY: fd is a single writable pollfd, valid for this non-blocking call.
-        if unsafe { libc::poll(&mut fd, 1, 0) } > 0
-            && fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
-        {
-            return;
+        Self {
+            #[cfg(unix)]
+            input,
         }
     }
-    #[cfg(not(unix))]
-    std::future::pending().await
+
+    pub(crate) async fn run<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        tokio::select! {
+            result = work => result,
+            () = self.disconnected() => anyhow::bail!("terminal disconnected"),
+        }
+    }
+
+    async fn disconnected(&self) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            // The clipboard protocol may still own a sender after the keyboard reader fails.
+            if event_task_slot()
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
+            {
+                return;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                let mut fds = [
+                    libc::STDOUT_FILENO,
+                    self.input.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                ]
+                .map(|fd| libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                // SAFETY: poll checks these two descriptors without reading any terminal bytes.
+                if unsafe { libc::poll(fds.as_mut_ptr(), 2, 0) } > 0
+                    && fds.iter().any(|fd| {
+                        fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+                    })
+                {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 /// 事件流的收尾信号（进程内一次性；`end_tui_session` 置位）。

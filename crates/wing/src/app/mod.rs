@@ -1183,16 +1183,11 @@ async fn wait_for_deadline(deadline: Option<std::time::Instant>) {
     }
 }
 
-/// Timer arm of the run loop's `select!` for the thinking label's shimmer.
-///
-/// 与欢迎屏动画同一条契约：**绝对**截止时刻（网格锚在块的起点上，见
-/// `ThinkingBlock::next_frame`），否则流式事件会把"睡 40ms"无限推后、光带卡死；
-/// `None`（没有活跃块 / 块不在视口）park —— 看不见的动画不花钱。
-async fn thinking_sweep_tick(deadline: Option<std::time::Instant>) {
-    match deadline {
-        Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
-        None => std::future::pending::<()>().await,
-    }
+/// Remove a timed overlay on its own wakeup even if no other event requests a frame.
+async fn expire_toast(toast: &mut Option<Toast>, dirty: &mut bool) {
+    wait_for_deadline(toast.as_ref().and_then(Toast::deadline)).await;
+    *toast = None;
+    *dirty = true;
 }
 
 /// 牌子下面那几行的**基线**高度：一格间隔 + 单行输入卡（上下各一道边框）+ 一格。
@@ -1331,21 +1326,6 @@ fn centered_card(block: Rect, width: u16) -> Rect {
 /// [`MIN_FRAME_INTERVAL`] has elapsed since the last draw.
 fn draw_gate(elapsed_since_last_draw: std::time::Duration) -> bool {
     elapsed_since_last_draw >= MIN_FRAME_INTERVAL
-}
-
-/// Timer arm of the run loop's `select!` for the picture freshness check.
-///
-/// Same absolute-deadline contract as the other timer arms: `select!` rebuilds
-/// the future on every loop iteration, so a relative sleep would be pushed back
-/// by every key press and stream event — the deadline has to come from the
-/// lane's own clock (`last_check + FRESHNESS_INTERVAL`). `None` (nothing
-/// anchored, or no pictures at all) parks, so this lane costs an idle session
-/// nothing.
-async fn image_freshness_tick(deadline: Option<std::time::Instant>) {
-    match deadline {
-        Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
-        None => std::future::pending::<()>().await,
-    }
 }
 
 /// TUI 退出时携带出的状态——终端恢复后打印的退出摘要素材。
@@ -1705,10 +1685,7 @@ pub async fn run_app(
                 app.expire_session_snapshot(tokio::time::Instant::now());
                 app.chat_dirty = true;
             }
-            _ = wait_for_deadline(app.toast.as_ref().and_then(Toast::deadline)) => {
-                app.clear_toast();
-                app.chat_dirty = true;
-            }
+            _ = expire_toast(&mut app.toast, &mut app.chat_dirty) => {}
             // Selection edge auto-scroll: one line per *absolute* deadline (`selection_autoscroll_tick` — a relative
             // sleep would be restarted by every incoming event and starve during streaming). The arm carries no state:
             // the deadline is cleared the moment the selection ends or hits the content edge.
@@ -1731,7 +1708,7 @@ pub async fn run_app(
             }
             // Thinking label: 刷光帧驱动（≈25fps）。推进相位 / 秒数并把那一个
             // cell 作废；块冻结、滚出视口或没有任何活跃块时这条臂 park。
-            _ = thinking_sweep_tick(app.chat.reasoning_sweep_deadline(std::time::Instant::now())) => {
+            _ = wait_for_deadline(app.chat.reasoning_sweep_deadline(std::time::Instant::now())) => {
                 if app.chat.tick_active_thinking(std::time::Instant::now()) {
                     app.chat_dirty = true;
                 }
@@ -1758,7 +1735,7 @@ pub async fn run_app(
             // Picture freshness: re-`stat` the pictures on screen at the lane's own cadence and drop the store's
             // memo for the ones whose file changed (`Images::poll_freshness`). This arm is why a rewrite is
             // noticed even in a session that draws no frames; nothing changed → no repaint.
-            _ = image_freshness_tick(app.images.freshness_deadline(std::time::Instant::now())) => {
+            _ = wait_for_deadline(app.images.freshness_deadline(std::time::Instant::now())) => {
                 if app.poll_image_freshness(std::time::Instant::now()) {
                     app.mark_dirty();
                 }

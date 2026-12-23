@@ -229,7 +229,8 @@ pub async fn run_setup_tui<B: Backend>(
     config: &mut AppConfig,
     endpoint: &GatewayEndpoint,
 ) -> Result<SetupOutcome> {
-    run_setup_tui_with(terminal, http, config, endpoint, &mut TerminalEvents).await
+    let mut events = TerminalEvents::new();
+    run_setup_tui_with(terminal, http, config, endpoint, &mut events).await
 }
 
 /// 循环本体：三个依赖都可注入（**单测的全部入口**；生产入口只多接了一个事件源）。
@@ -389,8 +390,7 @@ enum SetupInput {
 /// `Resize` **不是**退出信号：用户在 setup 阶段调整窗口不该把向导连同未保存的编辑
 /// 一起丢掉。布局由下一帧自动跟随（ratatui 的 `autoresize` 看后端尺寸），这里额外
 /// 强制整屏重画一次——终端被 out-of-band 扰动过，diff 残影要靠清屏抹掉（与 `app`
-/// 主循环 `Resize → needs_full_redraw` 同一条处置）。清屏失败只记日志：画面全在下一帧
-/// 重画，不该被一次终端查询打死。
+/// 主循环 `Resize → needs_full_redraw` 同一条处置）。
 async fn next_setup_input<B: Backend, E: SetupEvents>(
     terminal: &mut Terminal<B>,
     events: &mut E,
@@ -399,9 +399,12 @@ async fn next_setup_input<B: Backend, E: SetupEvents>(
         Some(TermEvent::Key(key)) if key.kind == KeyEventKind::Press => Ok(SetupInput::Key(key)),
         // 其余的 `Key`（Release / Repeat）、鼠标、粘贴、focus、tick：setup 不消费。
         Some(TermEvent::Resize(_, _)) => {
-            if let Err(e) = terminal.clear() {
-                tracing::warn!("terminal clear after resize failed: {e}");
-            }
+            let size = terminal
+                .size()
+                .map_err(|e| anyhow!("terminal size failed: {e}"))?;
+            terminal
+                .resize(size.into())
+                .map_err(|e| anyhow!("terminal resize failed: {e}"))?;
             Ok(SetupInput::Handled)
         }
         Some(_) => Ok(SetupInput::Handled),
@@ -560,42 +563,43 @@ trait SetupEvents {
     async fn next_event(&mut self) -> Option<TermEvent>;
 }
 
-/// 生产事件源：`spawn_blocking` 里 poll(100ms) + read，**没有常驻读者**——
-/// 退出即静默，不会像长驻任务那样在 `run_app` 的读者起来之前偷走一个按键。
-struct TerminalEvents;
+/// Read only on demand so setup never competes with the main TUI for the next key.
+/// A blocked crossterm read on hangup must not hold the Tokio blocking pool open.
+struct TerminalEvents(std::sync::mpsc::Sender<tokio::sync::oneshot::Sender<TermEvent>>);
 
-impl SetupEvents for TerminalEvents {
-    async fn next_event(&mut self) -> Option<TermEvent> {
-        tokio::task::spawn_blocking(|| {
-            loop {
-                match crossterm::event::poll(Duration::from_millis(100)) {
-                    Ok(true) => match crossterm::event::read() {
+impl TerminalEvents {
+    fn new() -> Self {
+        let (tx, requests) = std::sync::mpsc::channel::<tokio::sync::oneshot::Sender<TermEvent>>();
+        std::thread::spawn(move || {
+            for reply in requests {
+                while !reply.is_closed() {
+                    let event = match crossterm::event::read() {
                         Ok(crossterm::event::Event::Key(key))
                             if key.kind == KeyEventKind::Press =>
                         {
-                            return Some(TermEvent::Key(key));
+                            TermEvent::Key(key)
                         }
-                        Ok(crossterm::event::Event::Resize(width, height)) => {
-                            return Some(TermEvent::Resize(width, height));
-                        }
-                        // 鼠标 / 粘贴 / focus：setup 不消费，继续等（不做鼠标）。
+                        Ok(crossterm::event::Event::Resize(w, h)) => TermEvent::Resize(w, h),
                         Ok(_) => continue,
                         Err(e) => {
                             tracing::error!("crossterm read error: {e}");
-                            return None;
+                            return;
                         }
-                    },
-                    Ok(false) => continue,
-                    Err(e) => {
-                        tracing::error!("crossterm poll error: {e}");
-                        return None;
-                    }
+                    };
+                    let _ = reply.send(event);
+                    break;
                 }
             }
-        })
-        .await
-        .ok()
-        .flatten()
+        });
+        Self(tx)
+    }
+}
+
+impl SetupEvents for TerminalEvents {
+    async fn next_event(&mut self) -> Option<TermEvent> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.0.send(tx).ok()?;
+        rx.await.ok()
     }
 }
 

@@ -12,11 +12,12 @@ use common::e2e::{
     upgrade_websocket, wait_for_ws_disconnect,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scenario {
     RejectResolve,
     Connected,
     StallReconnect,
+    Setup,
 }
 
 #[derive(Clone)]
@@ -45,7 +46,7 @@ async fn handle_connection(mut stream: TcpStream, gateway: DraftGateway) {
         let response = match path {
             "/ws" => {
                 let mut ws = upgrade_websocket(stream, &head).await.unwrap();
-                if matches!(gateway.scenario, Scenario::StallReconnect) {
+                if gateway.scenario == Scenario::StallReconnect {
                     if !gateway.reconnecting() {
                         // Drop the initial socket, then withhold the next connected frame.
                         send_connected(&mut ws, "tui-draft-test").await.unwrap();
@@ -60,10 +61,20 @@ async fn handle_connection(mut stream: TcpStream, gateway: DraftGateway) {
             "/api/health" => {
                 r#"{"service":"wing-gateway","status":"ok","version":"test","uptime":1}"#
             }
+            "/api/settings/status" if gateway.scenario == Scenario::Setup => {
+                r#"{"valid":false,"setup_mode":true,"problems":[]}"#
+            }
+            "/api/settings/schema" => {
+                r#"{"version":"test","root":{"key":"","path":"","title":"Gateway","doc":"","kind":"object"},"config_path":"fixture","groups":[]}"#
+            }
+            "/api/settings/get" => {
+                r#"{"values":{},"fingerprint":"fixture","config_path":"fixture","setup_mode":true}"#
+            }
+            "/api/commands" => r#"{"commands":[]}"#,
             "/api/settings/status" => {
                 r#"{"valid":true,"setup_mode":false,"fingerprint":"fixture","problems":[]}"#
             }
-            "/api/agent/resolve" if !matches!(gateway.scenario, Scenario::RejectResolve) => {
+            "/api/agent/resolve" if gateway.scenario != Scenario::RejectResolve => {
                 include_str!("../../wing-api-client/tests/fixtures/resolved_agent_v2.json")
             }
             "/api/agent/resolve" => {
@@ -81,7 +92,6 @@ async fn handle_connection(mut stream: TcpStream, gateway: DraftGateway) {
                 stream.write_all(response.as_bytes()).await.unwrap();
                 return;
             }
-            _ if !matches!(gateway.scenario, Scenario::RejectResolve) => "{}",
             _ => panic!("unexpected request: {path}"),
         };
         if send_json(&mut stream, response).await.is_err() {
@@ -124,13 +134,14 @@ async fn interactive_tui_resolves_after_connecting_and_before_any_session_reques
 #[cfg(unix)]
 #[tokio::test]
 async fn closing_the_pty_exits_the_tui_even_without_sighup() {
-    for remote in [true, false] {
-        check_pty_hangup(remote).await;
-    }
+    check_pty_hangup(Scenario::Connected, false).await;
+    check_pty_hangup(Scenario::StallReconnect, false).await;
+    check_pty_hangup(Scenario::StallReconnect, true).await;
+    check_pty_hangup(Scenario::Setup, false).await;
 }
 
 #[cfg(unix)]
-async fn check_pty_hangup(remote: bool) {
+async fn check_pty_hangup(scenario: Scenario, input_only: bool) {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::time::Duration;
 
@@ -139,12 +150,9 @@ async fn check_pty_hangup(remote: bool) {
 
     let gateway = DraftGateway {
         requests: Arc::default(),
-        scenario: if remote {
-            Scenario::StallReconnect
-        } else {
-            Scenario::Connected
-        },
+        scenario,
     };
+    let requests = gateway.requests.clone();
     let (home, _) = start_fake_gateway(
         "wing-tui-draft",
         "hangup",
@@ -152,24 +160,33 @@ async fn check_pty_hangup(remote: bool) {
         handle_connection,
     )
     .await;
-    let (master, slave) = openpty_pair();
-    // Keep the only master in the parent so dropping it really hangs up the slave.
-    let (master, slave) = unsafe {
-        assert_eq!(libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC), 0);
-        let size = libc::winsize {
-            ws_row: 30,
-            ws_col: 100,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        assert_eq!(libc::ioctl(slave, libc::TIOCSWINSZ, &size), 0);
-        (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+    fn pair() -> (OwnedFd, OwnedFd) {
+        let (master, slave) = openpty_pair();
+        // Keep the only master in the parent so dropping it really hangs up the slave.
+        unsafe {
+            assert_eq!(libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+            let size = libc::winsize {
+                ws_row: 30,
+                ws_col: 100,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            assert_eq!(libc::ioctl(slave, libc::TIOCSWINSZ, &size), 0);
+            (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+        }
+    }
+    let (master, slave) = pair();
+    let (input_master, stdin) = if input_only {
+        let (master, slave) = pair();
+        (Some(master), slave)
+    } else {
+        (None, slave.try_clone().unwrap())
     };
     let mut command = wing_command(&["tui"], &home);
     for key in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "MOSH_CONNECTION"] {
         command.env_remove(key);
     }
-    if remote {
+    if scenario != Scenario::Connected {
         command.env("SSH_TTY", "fixture");
     }
     // No controlling terminal: neither SIGHUP nor a fallback to the test runner's /dev/tty.
@@ -181,22 +198,31 @@ async fn check_pty_hangup(remote: bool) {
             Ok(())
         });
     }
-    let mut child = command
-        .stdin(slave.try_clone().unwrap())
-        .stdout(slave.try_clone().unwrap())
-        .stderr(slave)
-        .spawn()
-        .unwrap();
-    tokio::task::spawn_blocking(move || {
-        let output = read_written(master.as_raw_fd(), Duration::from_secs(10), |bytes| {
-            bytes.windows(6).any(|w| w == b"\x1b[?25h")
-        });
+    if scenario != Scenario::StallReconnect {
+        command.stderr(slave.try_clone().unwrap());
+    }
+    let child = command.stdin(stdin).stdout(slave).spawn().unwrap();
+    let _live_output = tokio::task::spawn_blocking(move || {
+        let marker = if scenario == Scenario::Setup {
+            b"setup mode".as_slice()
+        } else {
+            b"\x1b[?25h"
+        };
+        let ready = |bytes: &[u8]| bytes.windows(marker.len()).any(|w| w == marker);
+        let output = read_written(master.as_raw_fd(), Duration::from_secs(10), ready);
         assert!(
-            output.windows(6).any(|w| w == b"\x1b[?25h"),
+            ready(&output),
             "no first frame: {}",
             String::from_utf8_lossy(&output)
         );
-        if remote {
+        if scenario == Scenario::Setup {
+            // Prove the wizard has reached its input loop before hanging up.
+            common::pty::write_all(master.as_raw_fd(), b"\x03");
+            let warned = |bytes: &[u8]| bytes.windows(6).any(|w| w == b"Ctrl+C");
+            let output = read_written(master.as_raw_fd(), Duration::from_secs(5), warned);
+            assert!(warned(&output), "setup never handled Ctrl+C");
+        }
+        if scenario == Scenario::StallReconnect {
             // Keep draining the PTY so rendering the reconnect toast cannot block on a full buffer.
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             while !gateway.reconnecting() {
@@ -207,15 +233,35 @@ async fn check_pty_hangup(remote: bool) {
                 read_written(master.as_raw_fd(), Duration::from_millis(50), |_| false);
             }
         }
-        drop(master);
+        drop(input_master);
+        input_only.then_some(master)
     })
     .await
     .unwrap();
-    let status = tokio::time::timeout(Duration::from_secs(4), child.wait())
+    let output = tokio::time::timeout(Duration::from_secs(4), child.wait_with_output())
         .await
         .expect("orphan TUI after PTY hangup")
         .unwrap();
-    assert_eq!(status.code(), Some(1), "remote={remote}, {status}");
+    assert_eq!(output.status.code(), Some(1), "{scenario:?}, {output:?}");
+    if scenario == Scenario::StallReconnect {
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("terminal disconnected"),
+            "{output:?}"
+        );
+    }
+    let requests = requests.lock().unwrap();
+    assert!(
+        requests.iter().all(|p| matches!(
+            p.as_str(),
+            "/api/settings/status"
+                | "/api/settings/schema"
+                | "/api/settings/get"
+                | "/ws"
+                | "/api/agent/resolve"
+                | "/api/commands"
+        )),
+        "{requests:?}"
+    );
     let draw_errors: usize = std::fs::read_dir(home.join("tui/logs"))
         .unwrap()
         .map(|entry| {
@@ -225,9 +271,6 @@ async fn check_pty_hangup(remote: bool) {
                 .count()
         })
         .sum();
-    assert!(
-        draw_errors <= 1,
-        "remote={remote}, {draw_errors} draw errors"
-    );
+    assert!(draw_errors <= 1, "{scenario:?}, {draw_errors} draw errors");
     std::fs::remove_dir_all(home).unwrap();
 }

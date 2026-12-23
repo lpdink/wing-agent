@@ -67,24 +67,18 @@ async fn only_timed_toasts_wake_the_loop_and_expire() {
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
     app.show_toast(Toast::persistent("Reconnecting", ToastKind::Warning));
     app.draw(&mut terminal).unwrap();
-    let persistent = app.toast.as_ref().unwrap();
-    assert!(
-        timeout(
-            Duration::from_millis(20),
-            wait_for_deadline(persistent.deadline())
-        )
-        .await
-        .is_err()
-    );
+    app.chat_dirty = false;
+    let wait = expire_toast(&mut app.toast, &mut app.chat_dirty);
+    assert!(timeout(Duration::from_millis(20), wait).await.is_err());
+    assert!(app.toast.is_some() && !app.chat_dirty);
 
-    app.show_toast(Toast::info("Connected", Duration::ZERO));
-    timeout(
-        Duration::from_secs(1),
-        wait_for_deadline(app.toast.as_ref().unwrap().deadline()),
-    )
-    .await
-    .unwrap();
+    app.show_toast(Toast::info("Connected", Duration::from_millis(100)));
     app.draw(&mut terminal).unwrap();
+    assert!(app.toast.is_some());
+    app.chat_dirty = false;
+    let wait = expire_toast(&mut app.toast, &mut app.chat_dirty);
+    timeout(Duration::from_secs(1), wait).await.unwrap();
+    assert!(app.chat_dirty);
     assert!(app.toast.is_none());
 }
 
