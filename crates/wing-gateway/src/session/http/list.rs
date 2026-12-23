@@ -7,8 +7,7 @@ use std::{
 
 use axum::{
     extract::{OriginalUri, State},
-    http::{StatusCode, header},
-    response::IntoResponse,
+    http::StatusCode,
 };
 use futures_util::StreamExt;
 use indexmap::IndexSet;
@@ -152,17 +151,18 @@ pub(super) async fn list(
     request: RequestCancel,
     OriginalUri(uri): OriginalUri,
 ) -> HttpResult {
+    let filter = dto::list_filter(&uri)?;
+    let response = state.encoder.reserve_read()?;
     let rows = state
         .sessions
-        .list(dto::list_filter(&uri)?, &request.token)
+        .list(filter, &request.token)
         .await
         .map_err(HttpError::list_read)?;
     #[derive(Serialize)]
     struct OrdinaryList {
         sessions: Vec<Document>,
     }
-    state
-        .encoder
+    response
         .encoded(move || OrdinaryList {
             sessions: rows.into_iter().map(|row| project(row, false)).collect(),
         })
@@ -186,6 +186,7 @@ pub(super) async fn subscribe(
     Body(body): Body<dto::ListWatch>,
 ) -> HttpResult {
     let connection = authorize(&state, &client_id, &body)?;
+    let response = state.encoder.reserve_read()?;
     let reservation = Reservation::reserve(&state, &connection, body.generation)?;
     let cancel = reservation.scan.cancel.clone();
     let guard = cancel.clone().drop_guard();
@@ -197,7 +198,7 @@ pub(super) async fn subscribe(
         () = reservation.scan.reset.cancelled() => return Err(HttpError::invalidated()),
         result = state.sessions.watch_list(cancel.clone()) => result.map_err(HttpError::list_read)?,
     };
-    let prepare = state.encoder.work(move || {
+    let prepare = response.work(move || {
         #[derive(Serialize)]
         struct Snapshot {
             generation: u64,
@@ -207,7 +208,7 @@ pub(super) async fn subscribe(
         let visible = rows.iter().map(|row| row.id.clone()).collect();
         let sessions = rows.into_iter().map(|row| project(row, true)).collect();
         (
-            serde_json::to_vec(&Snapshot {
+            super::budget::encode(&Snapshot {
                 generation,
                 seq: 0,
                 sessions,
@@ -215,19 +216,14 @@ pub(super) async fn subscribe(
             visible,
         )
     });
-    let (snapshot, visible) = tokio::select! {
+    let (response, (snapshot, visible)) = tokio::select! {
         biased;
         () = request.token.cancelled() => return Err(HttpError::invalidated()),
         () = cancel.cancelled() => return Err(HttpError::invalidated()),
         () = reservation.scan.reset.cancelled() => return Err(HttpError::invalidated()),
         result = prepare => result?,
     };
-    let snapshot = snapshot.map_err(|_| {
-        HttpError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Session list snapshot could not be encoded",
-        )
-    })?;
+    let snapshot = snapshot?;
     let frames = frames(
         state.sessions.clone(),
         state.encoder.clone(),
@@ -237,7 +233,7 @@ pub(super) async fn subscribe(
         guard,
     );
     reservation.bind(&state, frames, &request.token)?;
-    Ok(([(header::CONTENT_TYPE, "application/json")], snapshot).into_response())
+    Ok(response.respond(snapshot))
 }
 
 pub(super) async fn unsubscribe(

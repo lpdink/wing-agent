@@ -984,3 +984,178 @@ async fn native_resources_and_list_io_recovery(root: PathBuf) {
     provider.shutdown.shutdown().await.unwrap();
     storage.shutdown.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn composed_session_long_json_events_preserve_live_order_and_other_sessions() {
+    let fixture = Fixture::new();
+    let owner = fixture.sessions();
+    let gateway = Gateway::start(&owner).await;
+    for sid in ["long-input", "other-input"] {
+        let (status, response) = gateway
+            .post("create", json!({"session_id":sid}), "writer")
+            .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+    }
+    let mut active = gateway.connect("active", ADMIN).await.unwrap();
+    let mut other = gateway.connect("other", ADMIN).await.unwrap();
+    for peer in [&mut active, &mut other] {
+        frame(peer, "connected").await;
+    }
+    let whitelist = json!([
+        "delivered",
+        "user_message_queued",
+        "user_message_committed",
+        "turn_result",
+        "done"
+    ]);
+    gateway
+        .bind("active", "long-input", false, whitelist.clone())
+        .await;
+    gateway
+        .bind("other", "other-input", false, json!(["done"]))
+        .await;
+    for peer in [&mut active, &mut other] {
+        frame(peer, "session_init").await;
+        frame(peer, "context_stats").await;
+    }
+    let mut slow = owner
+        .subscribe(
+            SessionSubscription {
+                session_id: "long-input".into(),
+                client_id: "paused-channel".into(),
+                replay: false,
+                kinds: Some(["user_message_queued".into()].into_iter().collect()),
+            },
+            fixture.cancel.child_token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(next(&mut slow).await.unwrap().kind, "session_init");
+    assert_eq!(next(&mut slow).await.unwrap().kind, "context_stats");
+    let ordinary = "a".repeat(3 * 1024 * 1024);
+    let escaped = "x\n\0\\\"雪".repeat(256 * 1024);
+    for (index, content) in [
+        &ordinary, &escaped, &ordinary, &ordinary, &ordinary, &ordinary,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("send-{index}");
+        assert_eq!(
+            gateway
+                .post(
+                    "send",
+                    json!({"session_id":"long-input","request_id":id,"content":content}),
+                    "writer"
+                )
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(frame(&mut active, "delivered").await["request_id"], id);
+        let queued = frame(&mut active, "user_message_queued").await;
+        assert_eq!(queued["request_id"], id);
+        assert!(
+            queued["content"].as_str() == Some(content),
+            "queued message changed"
+        );
+        for kind in ["user_message_committed", "turn_result", "done"] {
+            assert_eq!(frame(&mut active, kind).await["request_id"], id);
+        }
+        if index == 1 {
+            assert_eq!(gateway.post("send", json!({"session_id":"other-input","request_id":"unrelated","content":"healthy"}), "writer").await.0, StatusCode::OK);
+            assert_eq!(frame(&mut other, "done").await["request_id"], "unrelated");
+        }
+    }
+    assert_eq!(next(&mut slow).await.unwrap_err().kind, ErrorKind::Lagged);
+    assert!(slow.events.next().await.is_none());
+    gateway.bind("active", "long-input", false, whitelist).await;
+    frame(&mut active, "session_init").await;
+    frame(&mut active, "context_stats").await;
+    assert_eq!(
+        gateway
+            .post(
+                "send",
+                json!({"session_id":"long-input","request_id":"after-rebind","content":"healthy"}),
+                "writer"
+            )
+            .await
+            .0,
+        StatusCode::OK
+    );
+    for kind in [
+        "delivered",
+        "user_message_queued",
+        "user_message_committed",
+        "turn_result",
+        "done",
+    ] {
+        assert_eq!(frame(&mut active, kind).await["request_id"], "after-rebind");
+    }
+    let result = gateway
+        .call(Method::GET, "get?session_id=long-input", None, "active")
+        .await;
+    assert_eq!(result.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        result.1["detail"],
+        "session snapshot exceeds its byte budget"
+    );
+    let result = gateway
+        .post(
+            "subscribe",
+            json!({"session_id":"long-input","replay":true}),
+            "active",
+        )
+        .await;
+    assert_eq!(result.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        result.1["detail"],
+        "session snapshot exceeds its byte budget"
+    );
+    let mut refresh = gateway.connect("refresh", ADMIN).await.unwrap();
+    frame(&mut refresh, "connected").await;
+    gateway
+        .bind(
+            "refresh",
+            "long-input",
+            false,
+            json!(["session_history_refreshed"]),
+        )
+        .await;
+    frame(&mut refresh, "session_init").await;
+    frame(&mut refresh, "context_stats").await;
+    let live = owner.core.live("long-input").unwrap();
+    live.bus
+        .publish(
+            Audience::Session,
+            event(
+                "long-input",
+                "refresh-large",
+                "session_history_refreshed",
+                Document::new(),
+                false,
+            ),
+        )
+        .unwrap();
+    let close = timeout(WAIT, refresh.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(close, Message::Close(Some(frame)) if u16::from(frame.code) == 1011));
+    assert_eq!(gateway.post("send", json!({"session_id":"long-input","request_id":"after-rejected-replay","content":"still subscribed"}), "writer").await.0, StatusCode::OK);
+    for kind in [
+        "delivered",
+        "user_message_queued",
+        "user_message_committed",
+        "turn_result",
+        "done",
+    ] {
+        assert_eq!(
+            frame(&mut active, kind).await["request_id"],
+            "after-rejected-replay"
+        );
+    }
+    gateway.end().await;
+    owner.shutdown().await.unwrap();
+}

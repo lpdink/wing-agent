@@ -1561,3 +1561,65 @@ async fn session_http_reload_cancels_blocked_scan_and_resets_only_the_bound_gene
     peer.close(None).await.unwrap();
     Arc::try_unwrap(live).ok().unwrap().close().await;
 }
+
+#[tokio::test]
+async fn session_http_read_admission_precedes_owner_and_survives_until_body_drop() {
+    let harness = Harness::new();
+    let mut jobs = Vec::new();
+    let mut gates = Vec::new();
+    for _ in 0..4 {
+        let gate = Arc::new(Gate::default());
+        harness
+            .owner
+            .get_gates
+            .lock()
+            .unwrap()
+            .push_back(gate.clone());
+        let request = Request::builder()
+            .uri("/api/session/get?session_id=held")
+            .body(AxumBody::empty())
+            .unwrap();
+        jobs.push(tokio::spawn(harness.router.clone().oneshot(request)));
+        timeout(LIMIT, gate.entered.notified()).await.unwrap();
+        gates.push(gate);
+    }
+    let refused = (
+        503,
+        json!({"error":"service_unavailable","detail":"session response encoder is busy"}),
+    );
+    assert_eq!(harness.get("get?session_id=unadmitted").await, refused);
+    assert_eq!(harness.owner.get_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(harness.get("status?session_id=other").await.0, 200);
+    assert_eq!(
+        harness
+            .post(
+                "update",
+                json!({"session_id":"working","agent":"default","thinking":true})
+            )
+            .await
+            .0,
+        200
+    );
+    {
+        let updates = harness.owner.updates.lock().unwrap();
+        assert_eq!(updates[0].0.session_id, "working");
+        assert_eq!(updates[0].1.agent.as_deref(), Some("default"));
+        assert_eq!(updates[0].1.thinking, Some(true));
+    }
+    let abandoned = jobs.pop().unwrap();
+    abandoned.abort();
+    assert!(abandoned.await.unwrap_err().is_cancelled());
+    let request = Request::builder()
+        .uri("/api/session/get?session_id=accepted")
+        .body(AxumBody::empty())
+        .unwrap();
+    let response = harness.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(harness.get("get?session_id=unadmitted").await, refused);
+    drop(response);
+    assert_eq!(harness.get("get?session_id=reclaimed").await.0, 200);
+    for (job, gate) in jobs.into_iter().zip(gates) {
+        gate.release.notify_one();
+        assert_eq!(job.await.unwrap().unwrap().status(), StatusCode::OK);
+    }
+}
