@@ -7,11 +7,12 @@ use crate::boundary::{
     storage::SessionStore,
 };
 
+pub mod dream;
 pub mod memory;
 pub mod ops;
 mod wake;
 
-pub use memory::open_memory;
+pub use memory::{open_memory, open_memory_with_dream};
 pub use wake::{WakeService, new_wake};
 
 use ops::{Maintenance, MetricsSource, Ops};

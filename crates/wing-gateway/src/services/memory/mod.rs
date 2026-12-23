@@ -1,6 +1,7 @@
 //! Durable shared memory, backed by the dedicated Memory SQLite database.
 
 mod analyzer;
+mod dream;
 mod request;
 mod routes;
 mod schema;
@@ -8,6 +9,8 @@ mod schema_sql;
 mod sql;
 mod unicode15;
 
+pub use dream::DreamMemory;
+pub(super) use dream::{DreamNote, DreamOrigin, NoteText};
 pub use routes::routes;
 
 use std::{
@@ -160,6 +163,14 @@ pub async fn open_memory(
     config: Arc<dyn ConfigSource>,
     db: Arc<dyn Database>,
 ) -> Result<Managed<dyn MemoryAccess>> {
+    Ok(open_memory_with_dream(config, db).await?.0)
+}
+
+/// Creates both capabilities over the same Memory owner and database.
+pub async fn open_memory_with_dream(
+    config: Arc<dyn ConfigSource>,
+    db: Arc<dyn Database>,
+) -> Result<(Managed<dyn MemoryAccess>, DreamMemory)> {
     let snapshot = config.snapshot()?;
     let index_history = match snapshot.effective().get("memory") {
         None => false,
@@ -179,10 +190,11 @@ pub async fn open_memory(
         jobs: TaskTracker::new(),
         stopping: CancellationToken::new(),
     });
-    Ok(Managed {
+    let managed: Managed<dyn MemoryAccess> = Managed {
         port: Arc::new(Port(Arc::clone(&handle))),
-        shutdown: handle,
-    })
+        shutdown: handle.clone(),
+    };
+    Ok((managed, DreamMemory(handle)))
 }
 
 impl Memory {
@@ -252,41 +264,16 @@ impl Memory {
         let deadline = tokio::time::Instant::now() + timeout;
         let stop = cancel.child_token();
         let _cancel_on_drop = stop.clone().drop_guard();
-        let owner = Arc::clone(self);
-        let job_cancel = stop.clone();
-        let task = {
-            let _admission = self.admission.lock().await;
-            if stop.is_cancelled() {
-                return Err(cancelled());
-            }
-            if self.stopping.is_cancelled() {
-                return Err(unavailable());
-            }
-            let slot = Arc::clone(&self.slots).try_acquire_owned().map_err(|_| {
-                public_error(
-                    GatewayError::new(ErrorKind::Overloaded, "Memory capacity reached."),
-                    operation,
-                    writing,
-                )
+        let task = self
+            .admit(stop.clone(), operation, work)
+            .await
+            .map_err(|error| {
+                if error.kind == ErrorKind::Cancelled {
+                    error
+                } else {
+                    public_error(error, operation, writing)
+                }
             })?;
-            self.jobs.spawn(async move {
-                let _slot = slot;
-                // Initialization can finish after a request times out, or stop between batches at shutdown.
-                owner.ensure_ready(&job_cancel).await.map_err(|error| {
-                    report_failure(operation, "schema", &error);
-                    if error.kind == ErrorKind::WriteUncertain {
-                        unavailable()
-                    } else {
-                        error
-                    }
-                })?;
-                let in_sql = job_cancel.clone();
-                owner
-                    .execute(&job_cancel, move |conn| work(conn, in_sql))
-                    .await
-                    .inspect_err(|error| report_failure(operation, "execute", error))
-            })
-        };
         let outcome = tokio::select! {
             biased;
             result = task => result.unwrap_or_else(|_| Err(if writing { unconfirmed() } else { unavailable() })),
@@ -294,6 +281,41 @@ impl Memory {
             _ = tokio::time::sleep_until(deadline) => Err(GatewayError::new(ErrorKind::TimedOut, "Memory deadline elapsed.")),
         };
         outcome.map_err(|error| public_error(error, operation, writing))
+    }
+
+    async fn admit<T: Send + 'static>(
+        self: &Arc<Self>,
+        cancel: CancellationToken,
+        operation: &'static str,
+        work: impl FnOnce(&mut Connection, CancellationToken) -> Result<T> + Send + 'static,
+    ) -> Result<tokio::task::JoinHandle<Result<T>>> {
+        let _admission = self.admission.lock().await;
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        if self.stopping.is_cancelled() {
+            return Err(unavailable());
+        }
+        let slot = Arc::clone(&self.slots)
+            .try_acquire_owned()
+            .map_err(|_| GatewayError::new(ErrorKind::Overloaded, "Memory capacity reached."))?;
+        let owner = Arc::clone(self);
+        Ok(self.jobs.spawn(async move {
+            let _slot = slot;
+            owner.ensure_ready(&cancel).await.map_err(|error| {
+                report_failure(operation, "schema", &error);
+                if error.kind == ErrorKind::WriteUncertain {
+                    unavailable()
+                } else {
+                    error
+                }
+            })?;
+            let in_sql = cancel.clone();
+            owner
+                .execute(&cancel, move |conn| work(conn, in_sql))
+                .await
+                .inspect_err(|error| report_failure(operation, "execute", error))
+        }))
     }
 }
 
