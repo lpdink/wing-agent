@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::boundary::storage::{StorageArea, StoredSession, StoredSummary};
-use crate::boundary::{CancellationToken, Document, ErrorKind, Result};
+use crate::boundary::{CancellationToken, Document, ErrorKind, Result, ResultStream};
 
 use super::{Store, archive_title, content_on_disk, disk, listed, scan};
 
@@ -202,18 +202,16 @@ fn stamp(path: &Path) -> Result<Option<String>> {
     Ok(Some(value))
 }
 
-fn archive_time(stamp: Option<String>, index: Option<&str>) -> Option<String> {
-    match (stamp, index) {
-        (Some(own), Some(indexed))
-            if indexed > own.as_str()
-                && chrono::NaiveDateTime::parse_from_str(indexed, "%Y-%m-%dT%H:%M:%S%.f")
-                    .is_ok() =>
-        {
-            Some(indexed.into())
-        }
-        (Some(own), _) => Some(own),
-        (None, indexed) => indexed.map(str::to_owned),
+fn archive_time(stamp: Option<&str>, indexed: Option<&str>) -> Option<String> {
+    let indexed = indexed?;
+    if let Some(own) = stamp
+        && indexed != own
+        && (indexed < own
+            || chrono::NaiveDateTime::parse_from_str(indexed, "%Y-%m-%dT%H:%M:%S%.f").is_err())
+    {
+        return None;
     }
+    Some(indexed.to_owned())
 }
 
 impl Store {
@@ -320,33 +318,37 @@ impl Store {
                     let mut missing = Vec::new();
                     for id in ids {
                         let row = exact.remove(&id);
+                        let stamp = stamp(&directory.join(&id))?;
                         let time = archive_time(
-                            stamp(&directory.join(&id))?,
+                            stamp.as_deref(),
                             row.as_ref().and_then(|r| r.archived_at.as_deref()),
                         );
-                        if let Some(row) = row
-                            && row.archived_at == time
-                        {
-                            entries.push(row);
+                        if row.as_ref().is_some_and(|entry| {
+                            entry.archived_at == time && (time.is_some() || stamp.is_none())
+                        }) {
+                            entries.extend(row);
                         } else {
-                            missing.push((id, time));
+                            missing.push((id, row, time));
                         }
                     }
                     Ok((entries, missing, dirty, current.bytes))
                 })
                 .await?;
-            for (id, time) in missing {
+            for (id, indexed, time) in missing {
                 if let Some(summary) = self
                     .summary_id(&id, StorageArea::Archived, None, cancel)
                     .await?
                 {
-                    entries.push(entry(
+                    let current = entry(
                         &summary.stored.metadata,
                         &id,
                         summary.stored.first_user_message,
                         time,
-                    ));
-                    dirty = true;
+                    );
+                    dirty |= indexed.as_ref() != Some(&current);
+                    entries.push(current);
+                } else {
+                    dirty |= indexed.is_some();
                 }
             }
             let store = self.clone();
@@ -377,6 +379,35 @@ impl Store {
             }
         }
         Err(super::overloaded())
+    }
+
+    pub(super) async fn archived_summaries(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<ResultStream<StoredSummary>> {
+        let root = self.area(StorageArea::Archived).expect("file archive");
+        let blocked = self
+            .jobs
+            .background(&cancel, move || {
+                Ok(disk::optional(fs::symlink_metadata(root))?.is_some_and(|info| info.is_file()))
+            })
+            .await?;
+        if blocked {
+            return Ok(Box::pin(futures_util::stream::empty()));
+        }
+        let entries = self.archive_entries(&cancel).await?;
+        let store = self.clone();
+        Ok(Box::pin(async_stream::try_stream! {
+            for row in entries {
+                if let Some(mut summary) = store.summary_id(&row.id, StorageArea::Archived, None, &cancel).await? {
+                    summary.stored.metadata.remove("archived_at");
+                    if let Some(time) = row.archived_at {
+                        summary.stored.metadata.insert("archived_at".into(), time.into());
+                    }
+                    yield summary.stored;
+                }
+            }
+        }))
     }
 
     pub async fn presence(&self, id: &str, cancel: &CancellationToken) -> Result<SessionPresence> {
@@ -562,7 +593,7 @@ impl Store {
                         }
                     }
                     let timestamp = matching.and_then(|row| row.archived_at.as_deref());
-                    Ok(archive_time(stamp(&path)?, timestamp))
+                    Ok(archive_time(stamp(&path)?.as_deref(), timestamp))
                 })
                 .await?
         } else {

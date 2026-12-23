@@ -434,8 +434,12 @@ impl Store {
         let Some(root) = &self.root else {
             return Err(disk::changed("memory sessions cannot be archived"));
         };
-        let existing = self.owned_dir(id, from)?;
-        let destination = self.owned_dir(id, to)?;
+        let existing = self
+            .owned_dir(id, from)
+            .map_err(|error| archive_move_error(id, from, error))?;
+        let destination = self
+            .owned_dir(id, to)
+            .map_err(|error| archive_move_error(id, from, error))?;
         match (&existing, &destination) {
             (Some(_), Some(_)) => {
                 return Err(disk::changed(
@@ -468,7 +472,7 @@ impl Store {
             if !content_on_disk(&path, Some(&metadata))? {
                 return Ok(None);
             }
-            disk::mkdir(&archive)?;
+            disk::mkdir(&archive).map_err(|error| archive_move_error(id, from, error))?;
             let title = if metadata
                 .get("session_name")
                 .and_then(Value::as_str)
@@ -512,7 +516,9 @@ impl Store {
                 return Err(disk::changed("live destination has a different owner"));
             }
             self.jobs.check(cancel)?;
-            self.moves.rename_locked(&path, &target)?;
+            self.moves
+                .rename_locked(&path, &target)
+                .map_err(|error| archive_move_error(id, from, error))?;
         }
         state.entries = [None, None];
         state.lineage = None;
@@ -649,6 +655,24 @@ fn canonical_on_disk(root: &Path, id: &str) -> Result<Option<String>> {
         }
     }
     Ok(None)
+}
+
+fn archive_move_error(id: &str, from: StorageArea, error: GatewayError) -> GatewayError {
+    if !matches!(error.kind, ErrorKind::Conflict | ErrorKind::Unavailable) {
+        return error;
+    }
+    let movement = match from {
+        StorageArea::Live => "to the archive",
+        StorageArea::Archived => "back from the archive",
+    };
+    GatewayError {
+        kind: ErrorKind::Conflict,
+        detail: format!(
+            "session '{id}' could not be moved {movement}: {}",
+            error.detail
+        ),
+        source: Some(error.into()),
+    }
 }
 
 fn archive_title<T>(result: Result<Option<T>>, area: StorageArea, id: &str) -> Result<Option<T>> {
@@ -801,6 +825,9 @@ impl SessionStore for Store {
         area: StorageArea,
         cancel: CancellationToken,
     ) -> Result<ResultStream<StoredSummary>> {
+        if area == StorageArea::Archived && self.root.is_some() {
+            return self.archived_summaries(cancel).await;
+        }
         let store = self.clone();
         let mut names = if let Some(path) = self.area(area) {
             scan::directories(self.jobs.clone(), path, cancel.clone()).await?

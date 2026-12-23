@@ -309,7 +309,7 @@ async fn archive_index_keeps_known_time_heals_stale_rows_without_fabrication_and
             .await
             .unwrap()
             .iter()
-            .all(|entry| entry.archived_at.is_some() == (entry.id == "native"))
+            .all(|entry| entry.archived_at.is_none())
     );
     storage.file.restore("native", &token).await.unwrap();
     assert_eq!(
@@ -353,7 +353,7 @@ async fn archive_index_io_error_preserves_move_and_can_be_rebuilt() {
     fs::remove_dir(&index).unwrap();
     let rows = storage.archive_entries(&token).await.unwrap();
     assert_eq!(rows[0].name.as_deref(), Some("recover"));
-    assert!(rows[0].archived_at.is_some());
+    assert!(rows[0].archived_at.is_none());
     storage.shutdown.shutdown().await.unwrap();
 }
 
@@ -614,4 +614,95 @@ async fn index_move_failure_and_cold_reopen_cannot_reuse_a_stale_archive_snapsho
     assert_ne!(row.archived_at, stale_time);
     assert_eq!(row.name.as_deref(), Some("new snapshot"));
     cold.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn archived_summaries_heal_the_shared_index_and_project_only_indexed_times() {
+    let (_root, paths, storage, token) = fixture().await;
+    let child = storage.file.claim("titled-empty", &token).await.unwrap();
+    storage
+        .file
+        .save_metadata(&child, metadata("named before writing"), &token)
+        .await
+        .unwrap();
+    storage.file.archive(&child.id, &token).await.unwrap();
+    let archive = paths.sessions.join(".archive");
+    let index = archive.join("index.json");
+    let row = storage
+        .file
+        .summaries(StorageArea::Archived, token.clone())
+        .await
+        .unwrap()
+        .try_next()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.metadata["archived_at"].as_str().is_some());
+    assert!(
+        !storage
+            .file
+            .metadata(&row.session, &token)
+            .await
+            .unwrap()
+            .unwrap()
+            .contains_key("archived_at")
+    );
+    assert!(!archive.join(&child.id).join(HISTORY).exists());
+    fs::remove_file(&index).unwrap();
+    let row = storage
+        .file
+        .summaries(StorageArea::Archived, token.clone())
+        .await
+        .unwrap()
+        .try_next()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!row.metadata.contains_key("archived_at"));
+    assert_eq!(row.metadata["session_name"], "named before writing");
+    let rebuilt: serde_json::Value = serde_json::from_slice(&fs::read(index).unwrap()).unwrap();
+    assert_eq!(rebuilt["sessions"][0]["id"], "titled-empty");
+    assert!(rebuilt["sessions"][0].get("archived_at").is_none());
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn archive_blocker_is_absent_from_preflight_but_reports_base_move_conflict() {
+    let (_root, paths, storage, token) = fixture().await;
+    let child = storage.file.claim("blocked-move", &token).await.unwrap();
+    storage
+        .file
+        .save_metadata(&child, metadata("still live"), &token)
+        .await
+        .unwrap();
+    let blocker = paths.sessions.join(".archive");
+    fs::write(&blocker, b"blocking file").unwrap();
+    assert!(
+        storage
+            .file
+            .summaries(StorageArea::Archived, token.clone())
+            .await
+            .unwrap()
+            .try_next()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let error = storage.file.archive(&child.id, &token).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Conflict);
+    assert!(
+        error
+            .detail
+            .starts_with("session 'blocked-move' could not be moved to the archive")
+    );
+    assert_eq!(fs::read(blocker).unwrap(), b"blocking file");
+    assert!(
+        storage
+            .file
+            .resolve(&child.id, &token)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    storage.shutdown.shutdown().await.unwrap();
 }
