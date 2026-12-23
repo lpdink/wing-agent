@@ -962,8 +962,8 @@ async fn run_roundtrip(base: Option<&[u8]>) {
     );
     let position = |kind| kinds.iter().position(|seen| seen == kind).unwrap();
     assert!(position("tool_call") < position("diff_content"));
-    assert!(position("diff_content") < position("assistant_turn"));
-    assert!(position("assistant_turn") < position("tool_result_turn"));
+    assert!(position("assistant_turn") < position("tool_call"));
+    assert!(position("diff_content") < position("tool_result_turn"));
     assert!(
         !kinds
             .iter()
@@ -1121,17 +1121,7 @@ async fn ask_expires_and_keeps_a_tool_result() {
     }));
 }
 
-#[tokio::test]
-async fn bash_result_counts_approval_time_without_extending_process_timing() {
-    let mut fixture = Fixture::new(vec![
-        call_script(vec![ContentBlock::ToolUse(ToolCall {
-            id: "bash".into(),
-            name: "Bash".into(),
-            arguments: object(json!({"command": "printf ran > marker", "timeout": 1})),
-            arguments_error: None,
-        })]),
-        text("handled"),
-    ]);
+fn use_real_builtin_tools(fixture: &mut Fixture) {
     let config = Arc::new(Config(object(json!({"steer": true, "retries": 1}))));
     let optional = Arc::new(OptionalPorts {
         path: fixture.temp.path().join("spill.txt"),
@@ -1146,6 +1136,20 @@ async fn bash_result_counts_approval_time_without_extending_process_timing() {
         spills: optional,
     })
     .unwrap();
+}
+
+#[tokio::test]
+async fn bash_result_counts_approval_time_without_extending_process_timing() {
+    let mut fixture = Fixture::new(vec![
+        call_script(vec![ContentBlock::ToolUse(ToolCall {
+            id: "bash".into(),
+            name: "Bash".into(),
+            arguments: object(json!({"command": "printf ran > marker", "timeout": 1})),
+            arguments_error: None,
+        })]),
+        text("handled"),
+    ]);
+    use_real_builtin_tools(&mut fixture);
     let mut policy = settings();
     policy.tool_refs = vec!["Bash".into()];
     policy.yolo = false;
@@ -1199,6 +1203,144 @@ async fn bash_result_counts_approval_time_without_extending_process_timing() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelling_real_bash_reaps_process_without_an_invented_timing_end() {
+    let mut fixture = Fixture::new(vec![call_script(vec![ContentBlock::ToolUse(ToolCall {
+        id: "bash-cancel".into(),
+        name: "Bash".into(),
+        arguments: object(json!({"command": "printf '%s' $$ > pid; exec sleep 30", "timeout": 30})),
+        arguments_error: None,
+    })])]);
+    use_real_builtin_tools(&mut fixture);
+    let mut policy = settings();
+    policy.tool_refs = vec!["Bash".into()];
+    let mut agent = fixture.open(policy).await;
+    let input = fixture.input("bash-cancel");
+    let cancel = CancellationToken::new();
+    let child = cancel.clone();
+    let task = tokio::spawn(async move { agent.run_turn(input, child).await });
+    fixture.bus.wait_for("tool_execution_timing").await;
+    let pid_file = fixture.temp.path().join("pid");
+    let pid = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(text) = tokio::fs::read_to_string(&pid_file).await
+                && let Ok(pid) = text.parse::<i32>()
+            {
+                break nix::unistd::Pid::from_raw(pid);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    cancel.cancel();
+    assert!(matches!(
+        task.await.unwrap().unwrap(),
+        TurnOutcome::Interrupted
+    ));
+    assert_eq!(
+        nix::sys::signal::kill(pid, None),
+        Err(nix::errno::Errno::ESRCH)
+    );
+    let events = fixture.bus.events.lock().unwrap();
+    let clocks: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "tool_execution_timing")
+        .collect();
+    assert_eq!(clocks.len(), 1);
+    assert_eq!(clocks[0].fields["timing"]["running"], true);
+    let result = events
+        .iter()
+        .find(|e| e.kind == "tool_result_turn")
+        .unwrap();
+    assert_eq!(result.fields["interrupted"], true);
+}
+
+#[tokio::test]
+async fn real_write_keeps_the_original_fact_error_and_confirmed_file() {
+    for fault in [Some(Fault::Rollback), None, Some(Fault::Uncertain)] {
+        let mut fixture = Fixture::new(vec![
+            call_script(vec![ContentBlock::ToolUse(ToolCall {
+                id: "native-write".into(),
+                name: "Write".into(),
+                arguments: object(json!({"path": "native.txt", "content": "native side effect"})),
+                arguments_error: None,
+            })]),
+            text("recovered"),
+        ]);
+        use_real_builtin_tools(&mut fixture);
+        let mut agent = fixture.open(settings()).await;
+        if let Some(fault) = fault {
+            *fixture.log.fault.lock().unwrap() = Some(("diff_content", fault));
+        } else {
+            *fixture.bus.reject.lock().unwrap() = Some("diff_content");
+        }
+        let outcome = agent
+            .run_turn(fixture.input("native-write"), CancellationToken::new())
+            .await;
+        let path = fixture.temp.path().join("native.txt");
+        assert_eq!(
+            tokio::fs::read_to_string(&path).await.unwrap(),
+            "native side effect"
+        );
+        let records = fixture.log.all().await;
+        let results: Vec<_> = records.iter().filter(|row| row["role"] == "tool").collect();
+        let facts = records
+            .iter()
+            .filter(|row| row.get("type").and_then(Value::as_str) == Some("diff_content"))
+            .count();
+        if fault == Some(Fault::Uncertain) {
+            assert!(matches!(outcome, Err(error) if error.kind == ErrorKind::WriteUncertain));
+            assert_eq!(facts, 1);
+            assert!(results.is_empty());
+            assert!(
+                matches!(agent.run_turn(fixture.input("fenced"), CancellationToken::new()).await,
+                Err(error) if error.kind == ErrorKind::WriteUncertain)
+            );
+            continue;
+        }
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["tool_call_id"], "native-write");
+        assert!(
+            results[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("File change already committed")
+        );
+        if fault == Some(Fault::Rollback) {
+            assert_eq!(settled(outcome)["subtype"], "error_during_execution");
+            assert_eq!(facts, 0);
+        } else {
+            assert!(matches!(outcome, Err(error) if error.kind == ErrorKind::Lagged));
+            assert_eq!(facts, 1);
+        }
+        *fixture.bus.reject.lock().unwrap() = None;
+        assert_eq!(
+            settled(
+                agent
+                    .run_turn(fixture.input("real-next"), CancellationToken::new())
+                    .await
+            )["result"],
+            "recovered"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&path).await.unwrap(),
+            "native side effect"
+        );
+        assert_eq!(
+            fixture
+                .log
+                .all()
+                .await
+                .iter()
+                .filter(|row| row["role"] == "tool")
+                .count(),
+            1
+        );
+    }
+}
+
 #[tokio::test]
 async fn interruption_waits_for_executor_and_keeps_confirmed_sibling() {
     let fixture = Fixture::new(vec![
@@ -1217,7 +1359,34 @@ async fn interruption_waits_for_executor_and_keeps_confirmed_sibling() {
     fixture.tools.hold.notified().await;
     assert_eq!(control.live_snapshot().blocks.len(), 2);
     assert_eq!(control.live_snapshot().attempt, Some(1));
-    fixture.bus.wait_for("tool_call_result").await;
+    fixture.bus.wait_for("tool_result_turn").await;
+    {
+        let events = fixture.bus.events.lock().unwrap();
+        let assistant = events
+            .iter()
+            .position(|event| event.kind == "assistant_turn")
+            .unwrap();
+        let started = events
+            .iter()
+            .position(|event| event.kind == "tool_call")
+            .unwrap();
+        let fast = events
+            .iter()
+            .position(|event| event.kind == "tool_call_result")
+            .unwrap();
+        assert!(assistant < started && started < fast);
+        assert_eq!(events[fast].fields["tool_call_id"], "written");
+        assert_eq!(events[fast + 1].kind, "tool_result_turn");
+        assert_eq!(events[fast + 1].fields["tool_use_id"], "written");
+    }
+    assert!(
+        !fixture
+            .log
+            .all()
+            .await
+            .iter()
+            .any(|row| row["role"] == "tool")
+    );
     cancel.cancel();
     fixture.tools.exited.notified().await;
     assert!(!task.is_finished());

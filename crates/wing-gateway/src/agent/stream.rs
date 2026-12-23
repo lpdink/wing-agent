@@ -279,7 +279,7 @@ impl Runtime {
         loop {
             let next = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return self.interrupted_stream(call, child, seen_attempt, waiting_for_retry, latest_usage, None).await,
+                _ = cancel.cancelled() => return self.interrupted_stream(context, call, child, waiting_for_retry, latest_usage, None).await,
                 frame = call.frames.next() => frame,
             };
             let Some(next) = next else {
@@ -292,9 +292,9 @@ impl Runtime {
                     let terminal_error = (error.kind != ErrorKind::Cancelled).then_some(error);
                     return self
                         .interrupted_stream(
+                            context,
                             call,
                             child,
-                            seen_attempt,
                             waiting_for_retry,
                             latest_usage,
                             terminal_error,
@@ -498,7 +498,7 @@ impl Runtime {
             }
         }
     }
-    fn publish_delta(&self, event: crate::boundary::event::Event) -> Result<()> {
+    pub(super) fn publish_delta(&self, event: crate::boundary::event::Event) -> Result<()> {
         self.journal.publish(event).map_err(|error| {
             GatewayError::new(
                 ErrorKind::Lagged,
@@ -509,13 +509,14 @@ impl Runtime {
 
     async fn interrupted_stream(
         &mut self,
+        context: &RequestContext,
         mut call: ProviderCall,
         cancel: CancellationToken,
-        seen_attempt: Option<u32>,
         mut discarded: bool,
         usage: Option<Usage>,
         mut terminal_error: Option<GatewayError>,
     ) -> Result<Generation> {
+        let seen_attempt = self.provider_attempt;
         cancel.cancel();
         while let Some(frame) = call.frames.next().await {
             match frame {
@@ -537,6 +538,12 @@ impl Runtime {
         });
         discarded |= seen_attempt.is_some() && seen_attempt == call.progress.discarded_attempt();
         let partial = if discarded {
+            if let Err(error) = self.reset_provider_draft(context, seen_attempt).await {
+                if terminal_error.is_none() {
+                    return Err(error);
+                }
+                self.publish_failure(context, &error);
+            }
             Generated::default()
         } else {
             compute(

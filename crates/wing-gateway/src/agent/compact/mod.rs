@@ -665,7 +665,7 @@ impl Runtime {
         safe_cut(records, end)
     }
 
-    pub(super) fn background_failed(&self, context: &RequestContext, error: &GatewayError) {
+    fn background_failed(&self, context: &RequestContext, error: &GatewayError) {
         report_background_failure(
             &self.compactor(context, "auto"),
             &self.compaction.reported_failure,
@@ -883,6 +883,17 @@ impl Runtime {
         just_compacted: bool,
         cancel: &CancellationToken,
     ) -> Result<()> {
+        self.prepare_window_with_slots(context, just_compacted, cancel, &BACKGROUND_SLOTS)
+            .await
+    }
+
+    pub(in crate::agent) async fn prepare_window_with_slots(
+        &mut self,
+        context: &RequestContext,
+        just_compacted: bool,
+        cancel: &CancellationToken,
+        slots: &'static Semaphore,
+    ) -> Result<()> {
         check_cancel(cancel)?;
         if just_compacted {
             return Ok(());
@@ -918,7 +929,7 @@ impl Runtime {
         if cut == 0 {
             return Ok(());
         }
-        let Ok(slot) = BACKGROUND_SLOTS.try_acquire() else {
+        let Ok(slot) = slots.try_acquire() else {
             self.background_failed(
                 context,
                 &GatewayError::new(

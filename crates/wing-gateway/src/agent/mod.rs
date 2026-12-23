@@ -522,7 +522,7 @@ impl Runtime {
                 other => other?,
             };
             let generation_settings = self.settings.clone();
-            let mut generated = match generated {
+            let generated = match generated {
                 Generation::Complete(generated) => generated,
                 Generation::Interrupted {
                     partial,
@@ -533,16 +533,17 @@ impl Runtime {
                     }
                     if !partial.blocks.is_empty() {
                         let calls = partial.calls();
-                        let executions = (0..calls.len())
-                            .map(|index| (index, Execution::interrupted(None)))
-                            .collect();
+                        let executions =
+                            calls.iter().map(|_| Execution::interrupted(None)).collect();
+                        let assistant = self
+                            .prepare_assistant(&context, partial, &generation_settings)
+                            .await?;
                         self.commit_assistant(
                             &context,
-                            partial,
+                            assistant,
                             calls,
                             executions,
-                            &generation_settings,
-                            &CancellationToken::new(),
+                            &generation_settings.model.model_name,
                         )
                         .await?;
                     }
@@ -573,22 +574,29 @@ impl Runtime {
                     })
                     .await?;
             }
+            let mut assistant = self
+                .prepare_assistant(&context, generated, &generation_settings)
+                .await?;
+            let used_tools = !calls.is_empty();
+            if used_tools {
+                self.publish_delta(assistant.event.take().unwrap())?;
+            }
             let executions = self
                 .execute_batch(&context, &calls, &generation_settings, cancel)
                 .await;
             let stopped = cancel.is_cancelled();
             if stopped {
-                generated.stop_reason = Some("interrupted".into());
+                assistant
+                    .record
+                    .insert("stop_reason".into(), json!("interrupted"));
             }
-            let used_tools = !calls.is_empty();
             let executions = self
                 .commit_assistant(
                     &context,
-                    generated,
+                    assistant,
                     calls,
                     executions,
-                    &generation_settings,
-                    &CancellationToken::new(),
+                    &generation_settings.model.model_name,
                 )
                 .await?;
             let mut failure = None;
@@ -891,44 +899,58 @@ impl Runtime {
         Ok(())
     }
 
-    async fn commit_assistant(
-        &mut self,
+    async fn prepare_assistant(
+        &self,
         context: &RequestContext,
         generated: Generated,
-        calls: Vec<ToolCall>,
-        executions: Vec<(usize, Execution)>,
         generation_settings: &AgentSettings,
-        cancel: &CancellationToken,
-    ) -> Result<Vec<Execution>> {
-        let calls_count = calls.len();
+    ) -> Result<AssistantOutput> {
         let model = generation_settings.model.model_name.clone();
         let workspace = generation_settings.workspace.clone();
-        let ctx = context.clone();
-        let (records, events, executions, prompt_tokens) = compute(&self.factory.workers, cancel, move || {
+        let context = context.clone();
+        compute(&self.factory.workers, &CancellationToken::new(), move || {
             let record = assistant_record(&generated, &model, workspace.as_deref());
-            let assistant = identified(event(&ctx, "assistant_turn", object(json!({
+            let event = identified(event(&context, "assistant_turn", object(json!({
                 "content_blocks": generated.wire_blocks(), "ts": record.get("ts"),
                 "model": model, "stop_reason": generated.wire_stop_reason(), "usage": generated.usage_wire(),
             }))));
-            let mut events = vec![assistant];
-            for (index, execution) in &executions {
-                let call = &calls[*index];
-                if execution.interrupted && !execution.executed {
-                    events.push(execution.result_event(&ctx, &model, call));
+            Ok(AssistantOutput { record, event: Some(event), prompt_tokens: prompt_tokens(&generated) })
+        }).await
+    }
+
+    async fn commit_assistant(
+        &mut self,
+        context: &RequestContext,
+        assistant: AssistantOutput,
+        calls: Vec<ToolCall>,
+        executions: Vec<Execution>,
+        model: &str,
+    ) -> Result<Vec<Execution>> {
+        let calls_count = calls.len();
+        let model = model.to_owned();
+        let context = context.clone();
+        let cancel = CancellationToken::new();
+        let (records, events, executions, prompt_tokens) =
+            compute(&self.factory.workers, &cancel, move || {
+                let mut events: Vec<_> = assistant.event.into_iter().collect();
+                for (call, execution) in calls.iter().zip(&executions) {
+                    if !execution.notified {
+                        events.push(execution.result_event(&context, &model, call));
+                        events.push(execution.turn_event(&context, call));
+                    }
                 }
-                events.push(execution.committed_event(&ctx, call));
-            }
-            // Live results follow completion order while history pairs in model call order.
-            let mut executions = executions;
-            executions.sort_unstable_by_key(|(index, _)| *index);
-            let executions: Vec<_> = executions.into_iter().map(|(_, execution)| execution).collect();
-            let records = std::iter::once(record)
-                .chain(calls.iter().zip(&executions).map(|(call, execution)| execution.record(call)))
-                .collect();
-            let tokens = prompt_tokens(&generated);
-            Ok((records, events, executions, tokens))
-        }).await?;
-        if let Err(mut error) = self.commit_messages(records, Append::Pair, cancel).await {
+                let records = std::iter::once(assistant.record)
+                    .chain(
+                        calls
+                            .iter()
+                            .zip(&executions)
+                            .map(|(call, execution)| execution.record(call)),
+                    )
+                    .collect();
+                Ok((records, events, executions, assistant.prompt_tokens))
+            })
+            .await?;
+        if let Err(mut error) = self.commit_messages(records, Append::Pair, &cancel).await {
             if executions.iter().any(|execution| execution.executed) {
                 error.detail = format!(
                     "{}; tool execution already began and effects may have been applied",
@@ -1036,6 +1058,12 @@ impl Runtime {
         }
         Ok(TurnOutcome::Settled(payload))
     }
+}
+
+struct AssistantOutput {
+    record: Document,
+    event: Option<crate::boundary::event::Event>,
+    prompt_tokens: Option<u64>,
 }
 
 fn assistant_record(generated: &Generated, model: &str, workspace: Option<&Path>) -> Document {

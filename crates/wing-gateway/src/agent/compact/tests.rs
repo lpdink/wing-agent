@@ -1758,7 +1758,8 @@ async fn failed_auto_generation_is_visible_and_next_attempt_uses_local_measureme
 
 #[tokio::test]
 async fn capacity_and_worker_failures_share_one_retryable_background_notice() {
-    let f = Fixture::new(vec![vec![], vec![]]);
+    static SLOTS: Semaphore = Semaphore::const_new(1);
+    let f = Fixture::new(vec![vec![], text("<summary>ready</summary>"), vec![]]);
     let cancel = CancellationToken::new();
     seed(
         &f.log,
@@ -1772,38 +1773,70 @@ async fn capacity_and_worker_failures_share_one_retryable_background_notice() {
         .open_runtime(session(&f, f.log.clone(), tiny_window()), None, &cancel)
         .await
         .unwrap();
-    let capacity = GatewayError::new(
-        ErrorKind::Overloaded,
-        "background compaction capacity exhausted",
-    );
+    let occupied = SLOTS.try_acquire().unwrap();
     *f.bus.reject.lock().unwrap() = Some("notice");
-    agent.background_failed(&context("rejected-capacity"), &capacity);
+    agent
+        .prepare_window_with_slots(&context("rejected-capacity"), false, &cancel, &SLOTS)
+        .await
+        .unwrap();
+    assert!(f.provider.requests.lock().unwrap().is_empty());
+    drop(occupied);
     *f.bus.reject.lock().unwrap() = None;
-    for request in ["delivered", "duplicate"] {
-        let context = context(request);
+    let failed = context("worker-failed");
+    agent
+        .prepare_window_with_slots(&failed, false, &cancel, &SLOTS)
+        .await
+        .unwrap();
+    assert!(
         agent
-            .prepare_window(&context, false, &cancel)
+            .pending_cut(&failed, 0, true, &cancel)
             .await
-            .unwrap();
-        assert!(
-            agent
-                .pending_cut(&context, 0, true, &cancel)
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
-    agent.background_failed(&context("duplicate-capacity"), &capacity);
+            .unwrap()
+            .is_none()
+    );
+    let occupied = SLOTS.try_acquire().unwrap();
+    agent
+        .prepare_window_with_slots(&context("duplicate-capacity"), false, &cancel, &SLOTS)
+        .await
+        .unwrap();
+    drop(occupied);
+    let restored = context("restored");
+    agent
+        .prepare_window_with_slots(&restored, false, &cancel, &SLOTS)
+        .await
+        .unwrap();
+    let settled_slot = tokio::time::timeout(TIMEOUT, SLOTS.acquire())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(f.log.read_aux(AUX, &cancel).await.unwrap().is_some());
+    agent.stop_compaction(&restored, true).await.unwrap();
+    assert!(f.log.read_aux(AUX, &cancel).await.unwrap().is_none());
+    drop(settled_slot);
+    let next = context("worker-failed-after-success");
+    agent
+        .prepare_window_with_slots(&next, false, &cancel, &SLOTS)
+        .await
+        .unwrap();
+    assert!(
+        agent
+            .pending_cut(&next, 0, true, &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let events = f.bus.events.lock().unwrap();
-    let warnings = events
+    let warnings: Vec<_> = events
         .iter()
         .filter(|event| event.kind == "notice")
-        .collect::<Vec<_>>();
-    assert_eq!(warnings.len(), 1);
-    assert_eq!(warnings[0].request_id, "delivered");
-    assert_eq!(
-        warnings[0].fields["message"],
-        "后台上下文压缩失败，当前上下文已保留。"
+        .collect();
+    assert_eq!(warnings.len(), 2);
+    assert_eq!(warnings[0].request_id, "worker-failed");
+    assert_eq!(warnings[1].request_id, "worker-failed-after-success");
+    assert!(
+        warnings
+            .iter()
+            .all(|warning| warning.fields["message"] == "后台上下文压缩失败，当前上下文已保留。")
     );
 }
 
@@ -3358,6 +3391,8 @@ async fn real_structured_error_during_cancel(
         ("terminal-incomplete-cancel", false),
     ] {
         let fixture = Fixture::new(Vec::new());
+        let owner = Arc::new(RefreshOwner::new(&fixture));
+        owner.pending.lock().unwrap().push("still-queued".into());
         let cancel = CancellationToken::new();
         let factory = integrated_fixture(
             &fixture,
@@ -3372,7 +3407,11 @@ async fn real_structured_error_during_cancel(
         opts.model = config.current().unwrap().model(model).unwrap();
         opts.tool_refs.clear();
         let mut agent = factory
-            .open_controlled(session(&fixture, fixture.log.clone(), opts), &cancel)
+            .open_runtime(
+                session(&fixture, fixture.log.clone(), opts),
+                Some(owner.clone()),
+                &cancel,
+            )
             .await
             .unwrap();
         let reply = if overflow {
@@ -3397,6 +3436,23 @@ async fn real_structured_error_during_cancel(
         }
         assert_eq!(upstream.requests_for(model).len(), 1);
         assert!(fixture.bus.kinds().contains(&"text".into()));
+        {
+            let cuts = owner.cuts.lock().unwrap();
+            let [(cut, pending)] = cuts.as_slice() else {
+                panic!("expected one confirmed draft reset")
+            };
+            assert_eq!(cut.context.request_id, model);
+            assert!(matches!(
+                cut.cause,
+                RefreshCause::ProviderRetry {
+                    attempt: Some(1),
+                    reset: 1
+                }
+            ));
+            assert!(cut.committed_input_ids.is_empty());
+            assert_eq!(pending, &[String::from("still-queued")]);
+        }
+
         assert!(
             fixture
                 .log
@@ -3470,6 +3526,8 @@ async fn real_cancel_with_full_retry_queue(
 ) {
     let model = "transport-full-queue-cancel";
     let fixture = Fixture::new(Vec::new());
+    let owner = Arc::new(RefreshOwner::new(&fixture));
+    owner.pending.lock().unwrap().push("still-queued".into());
     let cancel = CancellationToken::new();
     let provider = crate::provider::new_with_admin(config.current().unwrap(), 1, None);
     let pause = Arc::new(Gate::default());
@@ -3487,7 +3545,11 @@ async fn real_cancel_with_full_retry_queue(
     opts.model = config.current().unwrap().model(model).unwrap();
     opts.tool_refs.clear();
     let mut agent = factory
-        .open_controlled(session(&fixture, fixture.log.clone(), opts), &cancel)
+        .open_runtime(
+            session(&fixture, fixture.log.clone(), opts),
+            Some(owner.clone()),
+            &cancel,
+        )
         .await
         .unwrap();
     // After the consumer takes AttemptStarted and one text frame, eight deltas fill the Provider queue.
@@ -3520,6 +3582,23 @@ async fn real_cancel_with_full_retry_queue(
         .unwrap()
         .unwrap();
     assert!(matches!(outcome, TurnOutcome::Interrupted));
+    {
+        let cuts = owner.cuts.lock().unwrap();
+        let [(cut, pending)] = cuts.as_slice() else {
+            panic!("expected one confirmed draft reset")
+        };
+        assert_eq!(cut.context.request_id, model);
+        assert!(matches!(
+            cut.cause,
+            RefreshCause::ProviderRetry {
+                attempt: Some(1),
+                reset: 1
+            }
+        ));
+        assert!(cut.committed_input_ids.is_empty());
+        assert_eq!(pending, &[String::from("still-queued")]);
+    }
+
     assert!(
         fixture
             .log
