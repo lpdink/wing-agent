@@ -14,11 +14,11 @@ struct Identity {
 }
 
 fn identity(pid: i32) -> io::Result<Identity> {
-    // XNU proc_info_private.h combines BSD state and the process generation in flavor 18.
+    // XNU flavor 18 returns BSD state and generation; arg=1 includes unreaped zombies.
     const BSD_WITH_ID: i32 = 18;
     let mut info = std::mem::MaybeUninit::<Identity>::uninit();
     let size = std::mem::size_of::<Identity>() as i32;
-    let result = unsafe { libc::proc_pidinfo(pid, BSD_WITH_ID, 0, info.as_mut_ptr().cast(), size) };
+    let result = unsafe { libc::proc_pidinfo(pid, BSD_WITH_ID, 1, info.as_mut_ptr().cast(), size) };
     if result == size {
         Ok(unsafe { info.assume_init() })
     } else {
@@ -94,6 +94,19 @@ fn signal_member(pid: i32, version: i32, signal: i32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fork_witness_identity_survives_exit_until_reap() {
+        let mut witness = Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = witness.id() as i32;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while super::super::exited(pid).unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(identity(pid).unwrap().generation > 0);
+        assert!(witness.wait().unwrap().success());
+    }
 
     #[test]
     fn kernel_rejects_signal_to_recycled_process_identity() {

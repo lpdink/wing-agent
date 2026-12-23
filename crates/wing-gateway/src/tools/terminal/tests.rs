@@ -1559,3 +1559,35 @@ async fn reap_counts_one_late_cleanup_after_reporting_pending() {
             .contains("cleanup temporarily blocked")
     );
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn shutdown_kills_the_shell_group_when_hangup_and_term_are_ignored() {
+    use std::os::unix::fs::PermissionsExt;
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("stubborn-shell");
+    std::fs::write(
+        &path,
+        "#!/bin/sh\ntrap '' HUP TERM\nsleep 30 &\nprintf '%s\\n' \"$!\" > child.pid\nwait\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let terminals = super::Terminals::new();
+    let info = terminals
+        .create(super::service::Create {
+            cwd: work.path().to_owned(),
+            shell: path.to_str().unwrap().to_owned(),
+            session_id: None,
+            size: super::process::Size { cols: 80, rows: 24 },
+        })
+        .await
+        .unwrap();
+    let sid = info.pid as i32;
+    let child = find_pid(work.path().join("child.pid")).await;
+    assert_eq!(unsafe { libc::getpgid(child) }, sid);
+    assert!(live_pid(sid) && live_pid(child));
+    timeout(WAIT, terminals.shutdown()).await.unwrap().unwrap();
+    assert_eq!(unsafe { libc::getsid(sid) }, -1);
+    assert!(!live_pid(child));
+    assert_eq!(terminals.slots_in_use(), 0);
+}
