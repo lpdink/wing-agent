@@ -73,7 +73,9 @@ impl From<Agent> for AgentOverrides {
         Self {
             model_id: dto.model_id,
             system_prompt: dto.system_prompt,
-            append_system_prompt: dto.append_system_prompt,
+            append_system_prompt: dto
+                .append_system_prompt
+                .map(|prompt| prompt.trim().to_owned()),
             tools: dto.tools,
             max_turns: dto.max_turns,
             effort: dto.effort,

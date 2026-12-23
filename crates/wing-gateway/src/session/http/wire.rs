@@ -62,9 +62,21 @@ impl HttpError {
         Self::missing(error, "session not found")
     }
 
+    pub(super) fn session_read(error: GatewayError) -> Self {
+        if Self::symbolic_session(&error) {
+            return Self::new(StatusCode::NOT_FOUND, "session not found");
+        }
+        Self::missing_session(error)
+    }
+
+    fn symbolic_session(error: &GatewayError) -> bool {
+        error.kind == ErrorKind::Conflict
+            && error.detail == "storage directory is occupied by a symbolic link"
+    }
+
     pub(super) fn list_read(error: GatewayError) -> Self {
         match error.kind {
-            ErrorKind::Unavailable | ErrorKind::Overloaded => {
+            ErrorKind::Unavailable | ErrorKind::Overloaded | ErrorKind::Conflict => {
                 tracing::warn!(kind = ?error.kind, "Session list is temporarily unavailable");
                 Self::new(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -73,6 +85,23 @@ impl HttpError {
             }
             _ => error.into(),
         }
+    }
+
+    pub(super) fn create(error: GatewayError) -> Self {
+        let occupied_entry = Self::symbolic_session(&error)
+            || (error.kind == ErrorKind::Conflict
+                && error.detail == "storage directory is occupied by a non-directory entry");
+        let denied = error.kind == ErrorKind::Unavailable
+            && error
+                .source
+                .as_ref()
+                .and_then(|source| source.downcast_ref::<std::io::Error>())
+                .is_some_and(|cause| cause.kind() == std::io::ErrorKind::PermissionDenied);
+        if occupied_entry || denied {
+            tracing::warn!(kind = ?error.kind, "Session storage rejected creation");
+            return Self::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error");
+        }
+        error.into()
     }
 
     pub(super) fn connection(error: GatewayError) -> Self {

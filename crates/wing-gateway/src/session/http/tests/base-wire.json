@@ -1,0 +1,484 @@
+{
+  "create": {
+    "status": 200,
+    "body": {
+      "session_id": "wire-review",
+      "template_name": "default",
+      "workspace": null,
+      "backend": "file",
+      "parent_session_id": null,
+      "title": null
+    }
+  },
+  "resume": {
+    "status": 200,
+    "body": {
+      "session_id": "wire-review",
+      "template_name": "default",
+      "workspace": null
+    }
+  },
+  "status": {
+    "status": 200,
+    "body": {
+      "session_id": "wire-review",
+      "status": "idle",
+      "last_turn_end": null,
+      "last_turn_subtype": null
+    }
+  },
+  "get": {
+    "status": 200,
+    "body": {
+      "session_id": "wire-review",
+      "name": null,
+      "template_name": "default",
+      "workspace": null,
+      "status": "idle",
+      "messages": [],
+      "agent": {
+        "model_name": "probe/s3-http-wire",
+        "model_id": "probe/s3-http-wire",
+        "system_prompt": "You are wing's deterministic probe agent. Answer the user's request directly and keep the answer short.",
+        "tools": [
+          "AskUserQuestion",
+          "Bash",
+          "Edit",
+          "Glob",
+          "Grep",
+          "Read",
+          "TodoWrite",
+          "Write"
+        ],
+        "skills": [],
+        "rules": [],
+        "workspace": null,
+        "provider_name": "probe",
+        "model_display_name": null
+      }
+    }
+  },
+  "info": {
+    "status": 200,
+    "body": {
+      "model": "probe/s3-http-wire",
+      "model_id": "probe/s3-http-wire",
+      "provider_name": "probe",
+      "model_display_name": null,
+      "api_url": "http://127.0.0.1:37539/v1",
+      "tools": [
+        "AskUserQuestion",
+        "Bash",
+        "Edit",
+        "Glob",
+        "Grep",
+        "Read",
+        "TodoWrite",
+        "Write"
+      ],
+      "context_window_tokens": 256000,
+      "keep_recent_tokens": 50000,
+      "thinking": true,
+      "reasoning_effort": null,
+      "yolo": false,
+      "skills_info": "\u6682\u65e0\u5df2\u52a0\u8f7d\u7684 Skills",
+      "skills": [],
+      "rules": [],
+      "system_prompt": "You are wing's deterministic probe agent. Answer the user's request directly and keep the answer short.",
+      "template_name": "default",
+      "total_tokens": 0,
+      "session_name": null,
+      "workdir": null,
+      "parent_session_id": null,
+      "last_turn_end": null,
+      "last_turn_subtype": null,
+      "status": "idle",
+      "context_stats": {
+        "message_count": 0,
+        "total_tokens": 0
+      },
+      "tags": [],
+      "tag_meta": {},
+      "usage": {
+        "user_messages": 0,
+        "human_messages": 0,
+        "llm_calls": 0,
+        "tool_calls": 0,
+        "turns": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cached_tokens": 0,
+        "llm_time_ms": 0,
+        "tool_time_ms": 0
+      }
+    }
+  },
+  "branches": {
+    "status": 200,
+    "body": {
+      "targets": [
+        {
+          "uuid": "current",
+          "content": "(current)",
+          "role": "user"
+        }
+      ]
+    }
+  },
+  "cache-empty": {
+    "status": 200,
+    "body": {
+      "session_id": "ghost-wire",
+      "summary": {
+        "calls": 0,
+        "prompt_tokens": 0,
+        "cached_tokens": 0,
+        "expected_tokens": 0,
+        "theory_rate": null,
+        "actual_rate": null,
+        "provider_debt_rate": null
+      },
+      "forks": [],
+      "calls": []
+    }
+  },
+  "cache-low": {
+    "status": 422,
+    "body": {
+      "error": "validation_error",
+      "detail": "Input should be greater than or equal to 1"
+    }
+  },
+  "cache-bad": {
+    "status": 422,
+    "body": {
+      "error": "validation_error",
+      "detail": "Input should be a valid integer, unable to parse string as an integer"
+    }
+  },
+  "no-query": {
+    "status": 422,
+    "body": {
+      "error": "validation_error",
+      "detail": "Field required"
+    }
+  },
+  "invalid-body": {
+    "status": 422,
+    "body": {
+      "error": "validation_error",
+      "detail": "Input should be a valid string"
+    }
+  },
+  "missing-field": {
+    "status": 422,
+    "body": {
+      "error": "validation_error",
+      "detail": "Field required"
+    }
+  },
+  "invalid-json": {
+    "status": 422,
+    "body": {
+      "error": "validation_error",
+      "detail": "JSON decode error"
+    }
+  },
+  "missing-client": {
+    "status": 400,
+    "body": {
+      "error": "bad_request",
+      "detail": "missing X-Client-Id header"
+    }
+  },
+  "unknown-client": {
+    "status": 400,
+    "body": {
+      "error": "bad_request",
+      "detail": "client not connected"
+    }
+  },
+  "idempotent-unbind": {
+    "status": 200,
+    "body": {
+      "ok": true
+    }
+  },
+  "missing": {
+    "status": 404,
+    "body": {
+      "error": "not_found",
+      "detail": "session not found"
+    }
+  },
+  "fork-missing": {
+    "status": 404,
+    "body": {
+      "error": "not_found",
+      "detail": "session or uuid not found"
+    }
+  },
+  "update-empty": {
+    "status": 400,
+    "body": {
+      "error": "bad_request",
+      "detail": "at least one update field is required"
+    }
+  },
+  "list-duplicate": {
+    "status": 400,
+    "body": {
+      "error": "bad_request",
+      "detail": "status filter must be given once"
+    }
+  },
+  "list-bad-status": {
+    "status": 400,
+    "body": {
+      "error": "bad_request",
+      "detail": "unknown status filter value(s): aaa, zzz; available: idle, inactive, waiting, working"
+    }
+  },
+  "list-bad-tag": {
+    "status": 400,
+    "body": {
+      "error": "bad_request",
+      "detail": "tag filter: invalid tag '-bad': must not start with '-'"
+    }
+  },
+  "list-bad-parent": {
+    "status": 400,
+    "body": {
+      "error": "bad_request",
+      "detail": "invalid parent filter: '..' (expect non-empty UTF-8 encodable id, \u2264 128 bytes, no path separator / '..' / control char / leading '.')"
+    }
+  },
+  "list-empty": {
+    "status": 200,
+    "body": {
+      "sessions": []
+    }
+  },
+  "surrogate-tag": {
+    "status": 400,
+    "body": {
+      "error": "bad_request",
+      "detail": "invalid tag '\\ud800': must be UTF-8 encodable (lone surrogates are not valid UTF-8)"
+    }
+  },
+  "surrogate-agent": {
+    "status": 400,
+    "body": {
+      "error": "bad_request",
+      "detail": "agent override must be UTF-8 encodable: tools[0] (lone surrogates are not valid UTF-8)"
+    }
+  },
+  "method": {
+    "status": 405,
+    "body": {
+      "error": "method_not_allowed",
+      "detail": "Method Not Allowed"
+    }
+  },
+  "snapshot": {
+    "status": 200,
+    "body": {
+      "generation": 1,
+      "seq": 0,
+      "sessions": []
+    }
+  },
+  "obsolete": {
+    "status": 409,
+    "body": {
+      "error": "error",
+      "detail": "session list generation is obsolete"
+    }
+  },
+  "generation-low": {
+    "status": 422,
+    "body": {
+      "error": "validation_error",
+      "detail": "Input should be greater than or equal to 1"
+    }
+  },
+  "generation-high": {
+    "status": 422,
+    "body": {
+      "error": "validation_error",
+      "detail": "Input should be less than or equal to 9007199254740991"
+    }
+  },
+  "generation-float": {
+    "status": 422,
+    "body": {
+      "error": "validation_error",
+      "detail": "Input should be a valid integer"
+    }
+  },
+  "token-invalid": {
+    "status": 422,
+    "body": {
+      "error": "validation_error",
+      "detail": "String should match pattern '^[a-f0-9]{32}$'"
+    }
+  },
+  "token-wrong": {
+    "status": 403,
+    "body": {
+      "error": "forbidden",
+      "detail": "invalid session list subscription token"
+    }
+  },
+  "update": {
+    "status": 200,
+    "body": {
+      "ok": true
+    }
+  },
+  "delta": {
+    "body": {
+      "generation": 1,
+      "type": "session_list_changed",
+      "seq": 1,
+      "upsert": [
+        {
+          "id": "wire-review",
+          "name": "wire title",
+          "created_at": "2026-12-23T23:26:10.755832",
+          "template_name": null,
+          "workspace": null,
+          "parent_session_id": null,
+          "last_interaction": null,
+          "last_turn_end": null,
+          "last_turn_subtype": null,
+          "status": "idle",
+          "tags": [],
+          "tag_meta": {},
+          "model_id": "probe/s3-http-wire",
+          "model_name": "probe/s3-http-wire",
+          "provider_name": "probe",
+          "model_display_name": null,
+          "sort_time": 1798039570.755832
+        }
+      ],
+      "remove": []
+    }
+  },
+  "list-unbind": {
+    "status": 200,
+    "body": {
+      "ok": true
+    }
+  },
+  "subscribe": {
+    "status": 200,
+    "body": {
+      "ok": true
+    }
+  },
+  "unsubscribe": {
+    "status": 200,
+    "body": {
+      "ok": true
+    }
+  },
+  "tag": {
+    "status": 200,
+    "body": {
+      "ok": true,
+      "session_id": "wire-review",
+      "tags": [
+        "Wire"
+      ],
+      "added": [
+        "Wire"
+      ],
+      "removed": [],
+      "tag_meta": {
+        "Wire": {
+          "added_at": "2026-12-23T23:26:10.852408"
+        }
+      }
+    }
+  },
+  "send": {
+    "status": 200,
+    "body": {
+      "ok": true,
+      "request_id": "cb99b118091a4c3ca07a3696b7c4e13f"
+    }
+  },
+  "release": {
+    "status": 200,
+    "body": {
+      "ok": true,
+      "released": true,
+      "detail": "released"
+    }
+  },
+  "release-cold": {
+    "status": 200,
+    "body": {
+      "ok": true,
+      "released": false,
+      "detail": "not loaded"
+    }
+  },
+  "status-cold": {
+    "status": 404,
+    "body": {
+      "error": "not_found",
+      "detail": "session not found"
+    }
+  },
+  "archive": {
+    "status": 200,
+    "body": {
+      "ok": true,
+      "session_id": "wire-review",
+      "archived": true,
+      "changed": true,
+      "detail": "archived"
+    }
+  },
+  "archived-list": {
+    "status": 200,
+    "body": {
+      "sessions": [
+        {
+          "id": "wire-review",
+          "name": "wire title",
+          "workspace": null,
+          "template_name": "default",
+          "last_interaction": "2026-12-23T23:26:10.860171",
+          "archived_at": "2026-12-23T23:26:10.930616",
+          "tags": [
+            "Wire"
+          ],
+          "model_id": "probe/s3-http-wire",
+          "model_name": "probe/s3-http-wire",
+          "provider_name": "probe",
+          "model_display_name": null
+        }
+      ]
+    }
+  },
+  "archived-error": {
+    "status": 404,
+    "body": {
+      "error": "session_archived",
+      "detail": "session 'wire-review' is archived; restore it before use"
+    }
+  },
+  "restore": {
+    "status": 200,
+    "body": {
+      "ok": true,
+      "session_id": "wire-review",
+      "archived": false,
+      "changed": true,
+      "detail": "restored"
+    }
+  }
+}

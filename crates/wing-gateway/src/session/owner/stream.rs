@@ -174,3 +174,14 @@ impl<T: Clone + Send + Sync + 'static, F: Send + 'static> Hub<T, F> {
         }
     }
 }
+
+impl super::Sessions {
+    /// Called after reload publishes its configuration so established views can rescan.
+    pub fn reset_list_watchers(&self) {
+        self.core.list.publish(
+            crate::session::api::SessionListChange::Reset,
+            |_| 0,
+            |_| true,
+        );
+    }
+}

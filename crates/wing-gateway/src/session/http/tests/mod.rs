@@ -200,7 +200,7 @@ async fn next<T>(stream: &mut crate::boundary::ResultStream<T>) -> T {
 #[tokio::test]
 async fn session_http_business_success_and_optionals() {
     let harness = Harness::new();
-    let result = harness.post("create", json!({"session_id":"without-template", "thinking":"true", "workspace":"/work", "backend":"preserved", "parent_session_id":"parent", "title":"title", "agent":{"max_turns":"5", "yolo":false, "tools":[]}})).await;
+    let result = harness.post("create", json!({"session_id":"without-template", "thinking":"true", "workspace":"/work", "backend":"preserved", "parent_session_id":"parent", "title":"title", "agent":{"max_turns":"5", "yolo":false, "tools":[], "append_system_prompt":"  first\nsecond  \n"}})).await;
     assert_eq!(
         result,
         (
@@ -222,6 +222,7 @@ async fn session_http_business_success_and_optionals() {
         assert_eq!(supplied.backend.as_deref(), Some("preserved"));
         let agent = supplied.agent.as_ref().unwrap();
         assert_eq!(agent.max_turns, Some(5));
+        assert_eq!(agent.append_system_prompt.as_deref(), Some("first\nsecond"));
         assert_eq!(agent.yolo, Some(false));
         assert_eq!(agent.tools.as_deref(), Some([].as_slice()));
         assert!(creates[1].tags.is_empty());
@@ -893,8 +894,7 @@ async fn session_http_real_tcp_disconnect_cancels_only_unadmitted_request() {
 async fn session_http_base_wire_differential() {
     let harness = Harness::new();
     let live = harness.serve().await;
-    let optional_capture = std::env::var_os("S3_HTTP_BASE_WIRE")
-        .map(|path| serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap());
+    let base: Value = serde_json::from_str(include_str!("base-wire.json")).unwrap();
     let cases = [
         (
             "create",
@@ -1154,15 +1154,7 @@ async fn session_http_base_wire_differential() {
     for (name, method, path, body, client, status) in cases {
         let (actual, value) = live.call(method.parse().unwrap(), path, body, client).await;
         assert_eq!(actual, status, "{name}: {value}");
-        if let Some(base) = &optional_capture {
-            assert_eq!(json!({"status":actual,"body":value}), base[name], "{name}");
-        }
-    }
-    if optional_capture.is_some() {
-        println!(
-            "Compared {} loopback Rust responses to real BASE",
-            cases.len()
-        );
+        assert_eq!(json!({"status":actual,"body":value}), base[name], "{name}");
     }
     live.close().await;
 }
