@@ -666,3 +666,5 @@ fn public_url(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+pub mod settings;

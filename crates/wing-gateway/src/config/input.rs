@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     cell::Cell,
     collections::HashMap,
     fmt,
@@ -8,7 +9,7 @@ use std::{
 };
 
 use indexmap::IndexMap;
-use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
 use serde_json::Value;
 use yaml_edit::{YamlFile, YamlNode};
 
@@ -108,12 +109,32 @@ fn account_home(_: &[u8]) -> io::Result<PathBuf> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum YamlValue {
     Scalar(Value),
     List(Vec<YamlValue>),
-    Mapping(IndexMap<String, YamlValue>),
-    Unsupported,
+    Mapping(YamlMap),
+    RawScalar(String),
+    Tagged(Tag, Box<YamlValue>),
     Merge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Tag {
+    Binary,
+    Timestamp,
+    Set,
+    Omap,
+    Pairs,
+}
+
+pub(super) type YamlMap = IndexMap<YamlKey, YamlValue>;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) enum YamlKey {
+    Text(String),
+    Scalar { yaml: String, text: String },
+    Unsupported,
 }
 
 impl YamlValue {
@@ -123,85 +144,174 @@ impl YamlValue {
             Self::List(list) => Value::Array(list.into_iter().map(Self::json).collect()),
             Self::Mapping(map) => Value::Object(
                 map.into_iter()
-                    .map(|(key, value)| (key, value.json()))
+                    .filter_map(|(key, value)| match key {
+                        YamlKey::Text(key) => Some((key, value.json())),
+                        _ => None,
+                    })
                     .collect(),
             ),
-            Self::Unsupported | Self::Merge => Value::Null,
+            Self::Tagged(..) | Self::RawScalar(_) | Self::Merge => Value::Null,
         }
     }
 }
 
 pub(super) fn yaml(bytes: &[u8]) -> Result<(YamlValue, bool), serde_yaml_ng::Error> {
+    let original =
+        std::str::from_utf8(bytes).map_err(<serde_yaml_ng::Error as de::Error>::custom)?;
+    let source = source_for_serde(original)?;
     let remaining = Cell::new(65_536);
     let non_string_top_key = Cell::new(false);
-    // The CST supplies plain-scalar spans. Serde supplies decoded values and enforces the expansion budget.
-    let styles = std::str::from_utf8(bytes)
-        .ok()
-        .map(plain_scalar_types)
-        .unwrap_or_default();
+    // The CST supplies plain-scalar spans. Serde decodes the values and caps alias expansion.
+    let mut styles = HashMap::new();
+    walk_yaml(&source, &mut |node| {
+        if let YamlNode::Scalar(_) = node {
+            let range = node.byte_range();
+            if let Some(raw) = source.get(range.start as usize..range.end as usize)
+                && let Some(style) = legacy_scalar(raw.trim())
+            {
+                styles.insert(
+                    range.start as usize + raw.len() - raw.trim_start().len(),
+                    style,
+                );
+            }
+        }
+    });
     let reader = YamlReader {
         remaining: &remaining,
         non_string_top_key: &non_string_top_key,
-        source_start: bytes.as_ptr() as usize,
+        source_start: source.as_ptr() as usize,
         styles: &styles,
         top: true,
     };
-    let value = reader.deserialize(serde_yaml_ng::Deserializer::from_slice(bytes))?;
+    let value = reader.deserialize(serde_yaml_ng::Deserializer::from_str(&source))?;
     Ok((value, non_string_top_key.get()))
 }
 
 #[derive(Clone, Copy)]
 enum Plain {
     Bool(bool),
-    Unsupported,
+    RawScalar,
     Merge,
     Integer(i64),
 }
 
-fn plain_scalar_types(source: &str) -> HashMap<usize, Plain> {
+fn walk_yaml(source: &str, visit: &mut impl FnMut(&YamlNode)) {
     let file = YamlFile::parse(source).tree();
-    let mut styles = HashMap::new();
-    let root = file.documents().flat_map(|doc| {
-        doc.as_mapping()
+    for doc in file.documents() {
+        if let Some(node) = doc
+            .as_mapping()
             .map(YamlNode::Mapping)
             .or_else(|| doc.as_sequence().map(YamlNode::Sequence))
             .or_else(|| doc.as_scalar().map(YamlNode::Scalar))
-    });
-    for node in root {
-        collect_styles(node, source, &mut styles);
+            .or_else(|| doc.as_tagged().map(YamlNode::TaggedNode))
+        {
+            visit_yaml(node, visit);
+        }
     }
-    styles
 }
 
-fn collect_styles(node: YamlNode, source: &str, styles: &mut HashMap<usize, Plain>) {
+fn visit_yaml(node: YamlNode, visit: &mut impl FnMut(&YamlNode)) {
+    visit(&node);
     match node {
         YamlNode::Mapping(mapping) => {
             for entry in mapping.entries() {
-                if let Some(key) = entry.key_node() {
-                    collect_styles(key, source, styles);
-                }
-                if let Some(value) = entry.value_node() {
-                    collect_styles(value, source, styles);
+                for node in [entry.key_node(), entry.value_node()].into_iter().flatten() {
+                    visit_yaml(node, visit);
                 }
             }
         }
         YamlNode::Sequence(sequence) => {
             for item in sequence.values() {
-                collect_styles(item, source, styles);
+                visit_yaml(item, visit);
             }
         }
-        YamlNode::Scalar(scalar) => {
-            let range = scalar.byte_range();
-            let Some(text) = source.get(range.start as usize..range.end as usize) else {
-                return;
-            };
-            let start = range.start as usize + text.len() - text.trim_start().len();
-            if let Some(style) = legacy_scalar(text.trim()) {
-                styles.insert(start, style);
+        YamlNode::TaggedNode(tagged) => {
+            if let Some(node) = tagged
+                .as_mapping()
+                .map(YamlNode::Mapping)
+                .or_else(|| tagged.as_sequence().map(YamlNode::Sequence))
+            {
+                visit_yaml(node, visit);
             }
         }
-        YamlNode::Alias(_) | YamlNode::TaggedNode(_) => {}
+        YamlNode::Scalar(_) | YamlNode::Alias(_) => {}
     }
+}
+
+fn source_for_serde(source: &str) -> Result<Cow<'_, str>, serde_yaml_ng::Error> {
+    let mut edits = Vec::new();
+    let mut unknown_tag = false;
+    walk_yaml(source, &mut |node| {
+        let range = node.byte_range();
+        let Some(raw) = source.get(range.start as usize..range.end as usize) else {
+            return;
+        };
+        let value = raw.trim();
+        let start = range.start as usize + raw.len() - raw.trim_start().len();
+        match node {
+            YamlNode::TaggedNode(tagged) => {
+                let replacement = match tagged.resolved_tag().as_deref() {
+                    Some("!!binary") => "!wing-settings-binary",
+                    Some("!!timestamp") => "!wing-settings-timestamp",
+                    Some("!!set") => "!wing-settings-set",
+                    Some("!!omap") => "!wing-settings-omap",
+                    Some("!!pairs") => "!wing-settings-pairs",
+                    Some(
+                        "!!str" | "!!int" | "!!bool" | "!!float" | "!!null" | "!!map" | "!!seq",
+                    ) => return,
+                    _ => {
+                        unknown_tag = true;
+                        return;
+                    }
+                };
+                if let Some(tag) = tagged.tag()
+                    && value.starts_with(&tag)
+                {
+                    edits.push((start, start + tag.len(), replacement.to_owned()));
+                } else {
+                    unknown_tag = true;
+                }
+            }
+            YamlNode::Scalar(_) if yaml_12_only_number(value) => {
+                edits.push((
+                    start,
+                    start + value.len(),
+                    Value::String(value.to_owned()).to_string(),
+                ));
+            }
+            _ => {}
+        }
+    });
+    if unknown_tag {
+        return Err(de::Error::custom("unsupported YAML tag"));
+    }
+    if edits.is_empty() {
+        return Ok(Cow::Borrowed(source));
+    }
+    let mut normalized = String::with_capacity(source.len());
+    let mut copied = 0;
+    edits.sort_unstable_by_key(|(start, _, _)| *start);
+    for (start, end, replacement) in edits {
+        if start < copied || !source.is_char_boundary(end) {
+            return Err(de::Error::custom("invalid YAML scalar span"));
+        }
+        normalized.push_str(&source[copied..start]);
+        normalized.push_str(&replacement);
+        copied = end;
+    }
+    normalized.push_str(&source[copied..]);
+    Ok(Cow::Owned(normalized))
+}
+
+fn yaml_12_only_number(value: &str) -> bool {
+    static NUMBER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let regex = NUMBER.get_or_init(|| {
+        regex::Regex::new(
+            r"^[+-]?(?:0o[0-7]+|0[0-9]*[89][0-9]*|[0-9]+[eE][+-]?[0-9]+|[0-9]*\.[0-9]*[eE][0-9]+)$",
+        )
+        .expect("YAML 1.2 numeric forms absent from PyYAML")
+    });
+    regex.is_match(value)
 }
 
 fn legacy_scalar(value: &str) -> Option<Plain> {
@@ -220,7 +330,7 @@ fn legacy_scalar(value: &str) -> Option<Plain> {
                 .expect("YAML 1.1 timestamp pattern")
             });
             if timestamp.is_match(value) {
-                return Some(Plain::Unsupported);
+                return Some(Plain::RawScalar);
             }
             let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
             if digits.len() > 1
@@ -290,27 +400,33 @@ impl<'de> Visitor<'de> for YamlReader<'_> {
     }
 
     fn visit_i128<E: de::Error>(self, value: i128) -> Result<YamlValue, E> {
-        Ok(
-            i64::try_from(value).map_or(YamlValue::Unsupported, |value| {
-                YamlValue::Scalar(value.into())
-            }),
-        )
+        Ok(i64::try_from(value).map_or_else(
+            |_| YamlValue::RawScalar(value.to_string()),
+            |value| YamlValue::Scalar(value.into()),
+        ))
     }
 
     fn visit_u128<E: de::Error>(self, value: u128) -> Result<YamlValue, E> {
-        Ok(
-            u64::try_from(value).map_or(YamlValue::Unsupported, |value| {
-                YamlValue::Scalar(value.into())
-            }),
-        )
+        Ok(u64::try_from(value).map_or_else(
+            |_| YamlValue::RawScalar(value.to_string()),
+            |value| YamlValue::Scalar(value.into()),
+        ))
     }
 
     fn visit_f64<E: de::Error>(self, value: f64) -> Result<YamlValue, E> {
-        Ok(
-            serde_json::Number::from_f64(value).map_or(YamlValue::Unsupported, |value| {
-                YamlValue::Scalar(Value::Number(value))
-            }),
-        )
+        Ok(serde_json::Number::from_f64(value).map_or_else(
+            || {
+                let text = if value.is_nan() {
+                    ".nan"
+                } else if value.is_sign_negative() {
+                    "-.inf"
+                } else {
+                    ".inf"
+                };
+                YamlValue::RawScalar(text.into())
+            },
+            |value| YamlValue::Scalar(Value::Number(value)),
+        ))
     }
 
     fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<YamlValue, E> {
@@ -320,7 +436,7 @@ impl<'de> Visitor<'de> for YamlReader<'_> {
         match style {
             Some(Plain::Bool(value)) => self.visit_bool(*value),
             Some(Plain::Integer(value)) => self.visit_i64(*value),
-            Some(Plain::Unsupported) => Ok(YamlValue::Unsupported),
+            Some(Plain::RawScalar) => Ok(YamlValue::RawScalar(value.to_owned())),
             Some(Plain::Merge) => Ok(YamlValue::Merge),
             None => self.visit_str(value),
         }
@@ -345,23 +461,72 @@ impl<'de> Visitor<'de> for YamlReader<'_> {
         Ok(YamlValue::List(items))
     }
 
+    fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<YamlValue, A::Error> {
+        let (tag, variant) = data.variant::<String>()?;
+        let (tag, value) = match tag.as_str() {
+            "wing-settings-binary" | "wing-settings-timestamp" => {
+                let text: String = variant.newtype_variant()?;
+                let tag = if tag == "wing-settings-binary" {
+                    Tag::Binary
+                } else {
+                    Tag::Timestamp
+                };
+                (tag, self.visit_str::<A::Error>(&text)?)
+            }
+            "wing-settings-set" => (
+                Tag::Set,
+                variant.newtype_variant_seed(Self { top: false, ..self })?,
+            ),
+            "wing-settings-omap" => (
+                Tag::Omap,
+                variant.newtype_variant_seed(Self { top: false, ..self })?,
+            ),
+            "wing-settings-pairs" => (
+                Tag::Pairs,
+                variant.newtype_variant_seed(Self { top: false, ..self })?,
+            ),
+            _ => return Err(de::Error::custom("unsupported YAML tag")),
+        };
+        Ok(YamlValue::Tagged(tag, Box::new(value)))
+    }
+
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<YamlValue, A::Error> {
         let nested = Self { top: false, ..self };
         let mut object = IndexMap::new();
         let mut merges = Vec::new();
         while let Some(key) = map.next_key_seed(nested)? {
             let value = map.next_value_seed(nested)?;
-            match key {
-                YamlValue::Merge => merges.extend(merge_maps(value)?),
-                YamlValue::Scalar(Value::String(key)) => {
-                    object.insert(key, value);
+            let key = match key {
+                YamlValue::Merge => {
+                    merges.extend(merge_maps(value)?);
+                    continue;
                 }
-                _ if self.top => self.non_string_top_key.set(true),
-                _ => {}
+                YamlValue::Scalar(Value::String(key)) => YamlKey::Text(key),
+                YamlValue::Scalar(key) => YamlKey::Scalar {
+                    yaml: yaml_scalar(&key),
+                    text: match key {
+                        Value::Bool(true) => "True".into(),
+                        Value::Bool(false) => "False".into(),
+                        Value::Null => "None".into(),
+                        _ => key.to_string(),
+                    },
+                },
+                YamlValue::RawScalar(yaml) => YamlKey::Scalar {
+                    text: yaml.clone(),
+                    yaml,
+                },
+                _ => YamlKey::Unsupported,
+            };
+            if self.top && !matches!(key, YamlKey::Text(_)) {
+                self.non_string_top_key.set(true);
             }
+            object.insert(key, value);
         }
         for merged in merges {
             for (key, value) in merged {
+                if self.top && !matches!(key, YamlKey::Text(_)) {
+                    self.non_string_top_key.set(true);
+                }
                 object.entry(key).or_insert(value);
             }
         }
@@ -369,7 +534,7 @@ impl<'de> Visitor<'de> for YamlReader<'_> {
     }
 }
 
-fn merge_maps<E: de::Error>(value: YamlValue) -> Result<Vec<IndexMap<String, YamlValue>>, E> {
+fn merge_maps<E: de::Error>(value: YamlValue) -> Result<Vec<YamlMap>, E> {
     let mapping = |value| match value {
         YamlValue::Mapping(object) => Ok(object),
         _ => Err(E::custom("YAML merge must refer to a mapping")),
@@ -378,4 +543,22 @@ fn merge_maps<E: de::Error>(value: YamlValue) -> Result<Vec<IndexMap<String, Yam
         YamlValue::List(seq) => seq.into_iter().map(mapping).collect(),
         value => Ok(vec![mapping(value)?]),
     }
+}
+
+// Python YAML recognizes scientific notation as a float only with a decimal point and signed exponent.
+pub(super) fn yaml_scalar(value: &Value) -> String {
+    let text = value.to_string();
+    if let Value::Number(number) = value
+        && number.is_f64()
+        && let Some((mantissa, exponent)) = text.split_once('e')
+    {
+        let dot = if mantissa.contains('.') { "" } else { ".0" };
+        let sign = if exponent.starts_with(['+', '-']) {
+            ""
+        } else {
+            "+"
+        };
+        return format!("{mantissa}{dot}e{sign}{exponent}");
+    }
+    text
 }
