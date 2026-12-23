@@ -91,7 +91,7 @@ fn config(url: &str, protocol: Protocol, options: Value) -> Arc<Snap> {
             api_key: SECRET.into(),
             options: document(options),
         }),
-        effective: Document::new(),
+        effective: document(json!({"providers":[{"name":"test-provider"}]})),
     })
 }
 
@@ -1245,21 +1245,17 @@ fn bounded_test_provider(
     request_units: usize,
     response_units: usize,
 ) -> Managed<dyn ModelProvider> {
-    let provider = Arc::new(Provider {
-        config: Arc::new(Source(Mutex::new(snap))),
-        pools: Mutex::new(None),
-        stopping: CancellationToken::new(),
-        workers: TaskTracker::new(),
-        admission: Arc::new(Semaphore::new(call_slots)),
-        preparation: Arc::new(Semaphore::new(2)),
-        media_load: Arc::new(Semaphore::new(2)),
-        outgoing_bytes: Arc::new(Semaphore::new(request_units)),
-        incoming_bytes: Arc::new(Semaphore::new(response_units)),
-    });
-    Managed {
-        port: provider.clone(),
-        shutdown: provider,
-    }
+    let mut provider = Provider::make(
+        Some(Arc::new(Source(Mutex::new(snap)))),
+        Registry::default(),
+        None,
+    );
+    provider.admission = Arc::new(Semaphore::new(call_slots));
+    provider.preparation = Arc::new(Semaphore::new(2));
+    provider.media_load = Arc::new(Semaphore::new(2));
+    provider.outgoing_bytes = Arc::new(Semaphore::new(request_units));
+    provider.incoming_bytes = Arc::new(Semaphore::new(response_units));
+    Arc::new(provider).managed()
 }
 
 #[tokio::test]
@@ -1505,3 +1501,6 @@ async fn provider_admission_bounds_calls_and_outgoing_bodies() {
         matches!(&completed(&mut next).await.0[0], ContentBlock::Text(text) if text == "available")
     );
 }
+
+mod reload;
+mod seam;

@@ -127,7 +127,8 @@ async fn provider_base_loopback_and_sqlite_interop() {
             protocol,
             json!({"max_tokens":8192,"image_delivery":"followup","reasoning_effort":"medium","extra_body":{"temperature":0.2},"max_retries":1,"max_retry_delay":0.01}),
         );
-        let provider = managed(snap.clone());
+        let admin = new_with_admin(snap.clone(), 1, None);
+        let provider = admin.managed();
         let req = fixture_request(&model, media.clone());
         let slots = media::load(
             &req,
@@ -212,8 +213,38 @@ async fn provider_base_loopback_and_sqlite_interop() {
         let usage = assert_text(&mut call, "完成 final \n").await;
         assert_eq!((usage.prompt_tokens, usage.cached_tokens), (120, 80));
 
-        let mut call = start(&provider, read_request(&model), stop.clone()).await;
-        assert_text(&mut call, "完成 final \n").await;
+        let mut call = admin
+            .generate_observed(
+                read_request(&model),
+                Some("base-retry".into()),
+                stop.clone(),
+            )
+            .await
+            .unwrap();
+        let mut sequence = Vec::new();
+        while let Some(frame) = timeout(WAIT, call.frames.next()).await.unwrap() {
+            match frame.unwrap() {
+                ProviderFrame::Model(ModelFrame::AttemptStarted(attempt)) => sequence.push(attempt),
+                ProviderFrame::Retry(notice) => {
+                    sequence.push(0);
+                    let python = &fixture["retry_notice"];
+                    assert_eq!(python["type"], "notice");
+                    assert_eq!(python["level"], "warning");
+                    assert_eq!(python["attempt"], notice.attempt);
+                    assert_eq!(python["max_attempts"], notice.max_attempts);
+                    assert_eq!(python["retry_in_s"], notice.delay.as_secs_f64());
+                    assert_eq!(notice.class, FailureClass::StreamError);
+                }
+                ProviderFrame::Model(ModelFrame::Completed { blocks, .. }) => {
+                    assert!(
+                        matches!(blocks.as_slice(), [ContentBlock::Text(text)] if text == "完成 final \n")
+                    );
+                    sequence.push(3);
+                }
+                _ => (),
+            }
+        }
+        assert_eq!(sequence, [1, 0, 2, 3]);
         assert_eq!(call.progress.snapshot().attempt, Some(2));
 
         let interrupt = stop.child_token();
@@ -248,6 +279,17 @@ async fn provider_base_loopback_and_sqlite_interop() {
         let mut call = start(&provider, request, stop.clone()).await;
         let usage = assert_text(&mut call, "summary").await;
         assert_eq!((usage.prompt_tokens, usage.completion_tokens), (21, 4));
+        for stream in [true, false] {
+            let mut request = read_request(&model);
+            request.stream = stream;
+            let (blocks, _, attempted, _) =
+                completed(&mut start(&provider, request, stop.clone()).await).await;
+            assert!(attempted);
+            assert!(
+                matches!(blocks.as_slice(), [ContentBlock::ToolUse(tool)] if tool.id == "wide-tool" &&
+                tool.arguments.is_empty() && tool.arguments_error.as_ref().unwrap().contains("64-bit"))
+            );
+        }
         provider.shutdown.shutdown().await.unwrap();
         println!(
             "BASE {name} request serialization, SHA segment values, streaming, tool flow, retry, cancel, and sync verified"

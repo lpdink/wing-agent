@@ -32,6 +32,7 @@ pub(super) struct Attempt {
     pub(super) tool_attempted: bool,
     pub(super) usage: Usage,
     pub(super) first: Option<Instant>,
+    pub(super) usage_at: Option<Instant>,
     anthropic_input: u64,
     cache_creation: u64,
 }
@@ -144,29 +145,68 @@ struct RawInput<'a> {
     input: Option<&'a RawValue>,
 }
 
+#[derive(Deserialize)]
+struct RawBlocks<'a> {
+    #[serde(borrow)]
+    content_block: Option<&'a RawValue>,
+    #[serde(borrow)]
+    content: Option<Vec<&'a RawValue>>,
+}
+
+fn block_input(raw: &RawValue) -> Option<&RawValue> {
+    serde_json::from_str::<RawInput<'_>>(raw.get()).ok()?.input
+}
+
 pub(super) fn anthropic_input(raw: &str, data: &Value) -> Option<Pending> {
-    #[derive(Deserialize)]
-    struct Block<'a> {
-        #[serde(borrow)]
-        content_block: RawInput<'a>,
-    }
     let block = &data["content_block"];
     if block["type"] != "tool_use" {
         return None;
     }
-    let input = serde_json::from_str::<Block<'_>>(raw)
+    let input = serde_json::from_str::<RawBlocks<'_>>(raw)
         .ok()
-        .and_then(|block| block.content_block.input);
+        .and_then(|blocks| blocks.content_block)
+        .and_then(block_input);
     Some(Pending::with_input(block, input))
 }
 
 fn anthropic_inputs(raw: &str) -> Vec<&RawValue> {
-    #[derive(Deserialize)]
-    struct Message<'a> {
-        #[serde(borrow)]
-        content: Vec<&'a RawValue>,
+    serde_json::from_str::<RawBlocks<'_>>(raw)
+        .ok()
+        .and_then(|message| message.content)
+        .unwrap_or_default()
+}
+
+pub(super) fn parse_response(raw: &str, anthropic: bool) -> serde_json::Result<Value> {
+    let result = serde_json::from_str(raw);
+    if result.is_ok() || !anthropic {
+        return result;
     }
-    serde_json::from_str::<Message<'_>>(raw).map_or_else(|_| Vec::new(), |message| message.content)
+    let Ok(envelope) = serde_json::from_str::<RawBlocks<'_>>(raw) else {
+        return result;
+    };
+    let mut inputs: Vec<_> = envelope
+        .content
+        .into_iter()
+        .flatten()
+        .chain(envelope.content_block)
+        .filter_map(block_input)
+        .filter(|input| oversized_integer(input.get()))
+        .map(|input| {
+            let text = input.get();
+            let start = text.as_ptr() as usize - raw.as_ptr() as usize;
+            start..start + text.len()
+        })
+        .collect();
+    if inputs.is_empty() {
+        return result;
+    }
+    // Leave routing and pairing fields intact when a tool contains a number beyond JSON Value.
+    inputs.sort_unstable_by_key(|range| range.start);
+    let mut safe = raw.to_owned();
+    for range in inputs.into_iter().rev() {
+        safe.replace_range(range, "{}");
+    }
+    serde_json::from_str(&safe)
 }
 
 fn oversized_integer(raw: &str) -> bool {
@@ -206,10 +246,10 @@ fn oversized_integer(raw: &str) -> bool {
 }
 
 fn parse_tool_arguments(raw: &str) -> (Document, Option<String>) {
+    if raw.trim_start().starts_with('{') && oversized_integer(raw) {
+        return (Document::new(), Some(TOOL_NUMBER_RANGE.into()));
+    }
     match serde_json::from_str::<Value>(raw) {
-        Ok(Value::Object(_)) if oversized_integer(raw) => {
-            (Document::new(), Some(TOOL_NUMBER_RANGE.into()))
-        }
         Ok(Value::Object(fields)) => (fields, None),
         Ok(_) => (
             Document::new(),
@@ -404,10 +444,7 @@ impl Attempt {
                     self.anthropic_blocks.insert(index as u64, block);
                 } else if block["type"] == "tool_use" {
                     self.tool_attempted = true;
-                    let raw_input = inputs
-                        .get(index)
-                        .and_then(|raw| serde_json::from_str::<RawInput<'_>>(raw.get()).ok())
-                        .and_then(|block| block.input);
+                    let raw_input = inputs.get(index).and_then(|raw| block_input(raw));
                     self.anthropic_blocks
                         .insert(index as u64, Pending::with_input(block, raw_input).finish());
                 } else if block["type"] == "server_tool_use" {
