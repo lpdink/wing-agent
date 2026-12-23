@@ -1,0 +1,534 @@
+use std::sync::OnceLock;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{input::YamlValue, public_url};
+use crate::boundary::Document;
+
+// Serialized from the BASE settings catalog. Metadata drives both API projection and normalization.
+const CATALOG: &str = include_str!("catalog.json");
+
+pub(super) fn root() -> &'static Node {
+    #[derive(Deserialize)]
+    struct Catalog {
+        root: Node,
+    }
+    static ROOT: OnceLock<Node> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        serde_json::from_str::<Catalog>(CATALOG)
+            .expect("embedded settings catalog")
+            .root
+    })
+}
+
+pub(super) fn schema() -> Document {
+    static SCHEMA: OnceLock<Document> = OnceLock::new();
+    SCHEMA
+        .get_or_init(|| serde_json::from_str(CATALOG).expect("embedded settings catalog"))
+        .clone()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Problem {
+    pub path: Option<String>,
+    pub kind: &'static str,
+    pub message: String,
+    pub hint: Option<&'static str>,
+}
+
+impl Problem {
+    pub(super) fn document(message: impl Into<String>) -> Self {
+        Self {
+            path: None,
+            kind: "invalid_value",
+            message: clamp(&message.into(), 4096).into_owned(),
+            hint: Some("修复 config.yaml（或从 config.yaml.bak 恢复）后重试"),
+        }
+    }
+
+    pub(super) fn field(path: &str, kind: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            path: Some(clamp(path, 512).into_owned()),
+            kind,
+            message: clamp(&message.into(), 4096).into_owned(),
+            hint: None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Problems {
+    items: Vec<Problem>,
+    omitted: usize,
+}
+
+impl Problems {
+    pub(super) fn push(&mut self, problem: Problem) {
+        if self.items.len() >= 128 {
+            self.omitted += 1;
+        } else if !self
+            .items
+            .iter()
+            .any(|item| item.path == problem.path && item.kind == problem.kind)
+        {
+            self.items.push(problem);
+        }
+    }
+
+    pub(super) fn into_items(mut self) -> Vec<Problem> {
+        if self.omitted != 0 {
+            self.items.push(Problem::document(format!(
+                "另有 {} 条配置问题，诊断已截断",
+                self.omitted
+            )));
+        }
+        self.items
+    }
+}
+
+pub(super) fn clamp(text: &str, chars: usize) -> std::borrow::Cow<'_, str> {
+    match text.char_indices().nth(chars) {
+        Some((end, _)) => format!("{}…", &text[..end]).into(),
+        None => text.into(),
+    }
+}
+
+pub(super) fn project_yaml(
+    value: YamlValue,
+    schema: Option<&Node>,
+    path: &str,
+    problems: &mut Problems,
+) -> Value {
+    match value {
+        YamlValue::Unsupported | YamlValue::Merge => {
+            problems.push(Problem::field(
+                path,
+                "invalid_value",
+                "YAML value cannot be represented as a configuration JSON value",
+            ));
+            Value::Null
+        }
+        YamlValue::Scalar(value) => value,
+        YamlValue::List(items) => {
+            let element = schema.and_then(|schema| schema.element.as_deref());
+            Value::Array(
+                items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, value)| {
+                        project_yaml(
+                            value,
+                            element,
+                            &if schema.is_some() {
+                                format!("{}[{i}]", clamp(path, 512))
+                            } else {
+                                path.to_owned()
+                            },
+                            problems,
+                        )
+                    })
+                    .collect(),
+            )
+        }
+        YamlValue::Mapping(map) => Value::Object(
+            map.into_iter()
+                .filter_map(|(key, value)| {
+                    let (node, child) = match schema {
+                        Some(schema) if schema.kind == Kind::Object => {
+                            let child = schema.children.iter().find(|child| child.key == key)?;
+                            (Some(child), child_path(path, &key))
+                        }
+                        Some(schema) if schema.kind == Kind::Map && schema.element.is_some() => (
+                            schema.element.as_deref(),
+                            map_path(&clamp(path, 512), &clamp(&key, 128)),
+                        ),
+                        _ => (None, path.to_owned()),
+                    };
+                    Some((key, project_yaml(value, node, &child, problems)))
+                })
+                .collect(),
+        ),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    Object,
+    List,
+    Map,
+    Bool,
+    Str,
+    Secret,
+    Int,
+    Float,
+    Enum,
+}
+
+#[derive(Deserialize)]
+struct Choice {
+    value: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Node {
+    key: String,
+    kind: Kind,
+    children: Vec<Node>,
+    element: Option<Box<Node>>,
+    required: bool,
+    nullable: bool,
+    default: Value,
+    min: Option<f64>,
+    max: Option<f64>,
+    exclusive_min: bool,
+    min_length: Option<usize>,
+    min_items: Option<usize>,
+    choices: Vec<Choice>,
+}
+
+impl Node {
+    pub(super) fn effective(
+        &self,
+        value: Option<&Value>,
+        path: &str,
+        problems: &mut Problems,
+    ) -> Value {
+        let Some(value) = value else {
+            if self.required {
+                if matches!(path, "agents" | "providers") {
+                    problems.push(Problem::field(
+                        path,
+                        "empty_list",
+                        format!("{path} list cannot be empty"),
+                    ));
+                } else {
+                    problems.push(Problem::field(path, "missing_required", "Field required"));
+                }
+            }
+            return match self.kind {
+                Kind::Object => self.effective(Some(&json!({})), path, problems),
+                Kind::List => self.effective(Some(&json!([])), path, problems),
+                _ => self.default.clone(),
+            };
+        };
+        if value.is_null() && self.nullable {
+            return Value::Null;
+        }
+        match self.normalize(value, path, problems) {
+            Some(normalized) => normalized,
+            None => {
+                let mut problem = Problem::field(path, "invalid_value", self.expected());
+                if self.kind == Kind::Object
+                    && value.is_string()
+                    && path.starts_with("providers[")
+                    && path.contains("].models[")
+                    && path.bytes().filter(|&c| c == b'.').count() == 1
+                {
+                    problem.hint = Some(
+                        "模型声明只接受对象形态：把 `- dfmodel` 写成 `- name: dfmodel`（id 缺省 = 调用名）",
+                    );
+                }
+                problems.push(problem);
+                Value::Null
+            }
+        }
+    }
+
+    fn normalize(&self, value: &Value, path: &str, problems: &mut Problems) -> Option<Value> {
+        let normalized = match self.kind {
+            Kind::Object => {
+                let input = value.as_object()?;
+                Value::Object(
+                    self.children
+                        .iter()
+                        .map(|child| {
+                            let subpath = child_path(path, &child.key);
+                            let value = child.effective(input.get(&child.key), &subpath, problems);
+                            (child.key.clone(), value)
+                        })
+                        .collect(),
+                )
+            }
+            Kind::List => {
+                let items = value.as_array()?;
+                if let Some(minimum) = self.min_items
+                    && items.len() < minimum
+                {
+                    let kind = if path.ends_with(".models") {
+                        "missing_required"
+                    } else {
+                        "empty_list"
+                    };
+                    let message = if kind == "missing_required" {
+                        "providers[].models must declare at least one model (the model catalog comes from configuration only)".into()
+                    } else {
+                        format!("{path} list cannot be empty")
+                    };
+                    problems.push(Problem::field(path, kind, message));
+                }
+                let element = self.element.as_ref().expect("list element in catalog");
+                Value::Array(
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(index, item)| {
+                            element.effective(Some(item), &format!("{path}[{index}]"), problems)
+                        })
+                        .collect(),
+                )
+            }
+            Kind::Map => {
+                let map = value.as_object()?;
+                match &self.element {
+                    Some(element) => Value::Object(
+                        map.iter()
+                            .map(|(key, value)| {
+                                (
+                                    key.clone(),
+                                    element.effective(Some(value), &map_path(path, key), problems),
+                                )
+                            })
+                            .collect(),
+                    ),
+                    None => value.clone(),
+                }
+            }
+            Kind::Bool => boolean(value, path == "memory.index_history")?.into(),
+            Kind::Int => integer(value)?.into(),
+            Kind::Float => number(value, path == "memory.dream_idle_seconds")?.into(),
+            Kind::Str | Kind::Secret | Kind::Enum => {
+                let text = value.as_str()?;
+                let free_enum = matches!(self.key.as_str(), "reasoning_effort" | "level" | "role");
+                let choice = self.kind != Kind::Enum
+                    || free_enum
+                    || self.choices.iter().any(|choice| choice.value == text);
+                if !choice
+                    || self
+                        .min_length
+                        .is_some_and(|min| text.chars().count() < min)
+                {
+                    return None;
+                }
+                value.clone()
+            }
+        };
+        if let Some(n) = normalized.as_f64()
+            && (self
+                .min
+                .is_some_and(|min| n < min || (self.exclusive_min && n == min))
+                || self.max.is_some_and(|max| n > max))
+        {
+            let range = match (self.min, self.max) {
+                (Some(min), Some(max)) => format!("must be between {min} and {max}"),
+                (Some(min), None) if self.exclusive_min => format!("must be greater than {min}"),
+                (Some(min), None) => format!("must be at least {min}"),
+                (None, Some(max)) => format!("must be at most {max}"),
+                (None, None) => unreachable!("no numeric constraint"),
+            };
+            problems.push(Problem::field(
+                path,
+                "invalid_value",
+                format!("{} {range}", self.key),
+            ));
+        }
+        Some(normalized)
+    }
+
+    fn expected(&self) -> &'static str {
+        match self.kind {
+            Kind::Object | Kind::Map => "Expected a mapping",
+            Kind::List => "Expected a list",
+            Kind::Str | Kind::Secret => "Expected a string",
+            Kind::Enum => "Expected a supported value",
+            Kind::Int => "Expected an integer",
+            Kind::Float => "Expected a finite number",
+            Kind::Bool => "Expected a boolean",
+        }
+    }
+
+    pub(super) fn masked(
+        &self,
+        value: Option<&Value>,
+        path: &str,
+        secrets: &mut Document,
+    ) -> Option<Value> {
+        if self.kind == Kind::Secret {
+            let state = match value {
+                None => "absent",
+                Some(Value::Null) => "empty",
+                Some(Value::String(s)) if s.is_empty() => "empty",
+                Some(_) => "set",
+            };
+            let hint = value.and_then(Value::as_str).and_then(|s| {
+                (s.chars().count() >= 8).then(|| {
+                    s.chars()
+                        .rev()
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<String>()
+                })
+            });
+            secrets.insert(path.into(), json!({"state": state, "hint": hint}));
+            return value.map(|_| Value::Null);
+        }
+        let value = value?;
+        Some(match self.kind {
+            Kind::Object => value.as_object().map_or(Value::Null, |map| {
+                Value::Object(
+                    self.children
+                        .iter()
+                        .filter_map(|child| {
+                            child
+                                .masked(map.get(&child.key), &child_path(path, &child.key), secrets)
+                                .map(|v| (child.key.clone(), v))
+                        })
+                        .collect(),
+                )
+            }),
+            Kind::Map => value
+                .as_object()
+                .map_or(Value::Null, |map| match &self.element {
+                    Some(element) => Value::Object(
+                        map.iter()
+                            .filter_map(|(key, val)| {
+                                element
+                                    .masked(Some(val), &map_path(path, key), secrets)
+                                    .map(|v| (key.clone(), v))
+                            })
+                            .collect(),
+                    ),
+                    None => mask_extensions(map, path, secrets),
+                }),
+            Kind::List => value.as_array().map_or(Value::Null, |items| {
+                let element = self.element.as_ref().expect("list element in catalog");
+                Value::Array(
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(index, item)| {
+                            element
+                                .masked(Some(item), &format!("{path}[{index}]"), secrets)
+                                .unwrap_or(Value::Null)
+                        })
+                        .collect(),
+                )
+            }),
+            _ if self.key == "base_url" => value
+                .as_str()
+                .map_or(Value::Null, |url| public_url(url).into()),
+            _ if value.is_object() || value.is_array() => Value::Null,
+            _ => value.clone(),
+        })
+    }
+}
+
+fn child_path(path: &str, key: &str) -> String {
+    if path.is_empty() {
+        key.to_owned()
+    } else {
+        format!("{path}.{key}")
+    }
+}
+
+fn map_path(path: &str, key: &str) -> String {
+    let mut bytes = key.bytes();
+    if bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        child_path(path, key)
+    } else {
+        format!("{path}[{}]", json!(key))
+    }
+}
+
+fn number(value: &Value, strict: bool) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| {
+            if strict {
+                return None;
+            }
+            value
+                .as_str()
+                .and_then(|s| s.trim().parse().ok())
+                .or_else(|| value.as_bool().map(|b| f64::from(u8::from(b))))
+        })
+        .filter(|f| f.is_finite())
+}
+
+pub(super) fn integer(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
+        .or_else(|| {
+            let f = number(value, false)?;
+            (f.fract() == 0.0 && f >= i64::MIN as f64 && f < -(i64::MIN as f64)).then_some(f as i64)
+        })
+}
+
+pub(super) fn boolean(value: &Value, strict: bool) -> Option<bool> {
+    value.as_bool().or_else(|| {
+        if strict {
+            return None;
+        }
+        match value.as_str().map(str::to_ascii_lowercase).as_deref() {
+            Some("true" | "t" | "yes" | "y" | "on" | "1") => Some(true),
+            Some("false" | "f" | "no" | "n" | "off" | "0") => Some(false),
+            _ => match value.as_f64() {
+                Some(0.0) => Some(false),
+                Some(1.0) => Some(true),
+                _ => None,
+            },
+        }
+    })
+}
+
+fn mask_extensions(map: &Document, path: &str, secrets: &mut Document) -> Value {
+    let mut visible = Document::new();
+    let mut hidden = false;
+    for (key, value) in map {
+        let safe = match key.as_str() {
+            "enable_thinking" | "preserve_thinking" if value.is_boolean() => Some(value.clone()),
+            "temperature" | "top_p" | "top_k" | "max_tokens" if value.is_number() => {
+                Some(value.clone())
+            }
+            "thinking" if value.is_object() => {
+                let mut thinking = Document::new();
+                for (key, value) in value.as_object().expect("checked object") {
+                    match key.as_str() {
+                        "type"
+                            if matches!(
+                                value.as_str(),
+                                Some("enabled" | "disabled" | "adaptive")
+                            ) =>
+                        {
+                            thinking.insert(key.clone(), value.clone());
+                        }
+                        "budget_tokens" if value.is_u64() => {
+                            thinking.insert(key.clone(), value.clone());
+                        }
+                        _ => hidden = true,
+                    }
+                }
+                Some(Value::Object(thinking))
+            }
+            _ => {
+                hidden = true;
+                None
+            }
+        };
+        if let Some(value) = safe {
+            visible.insert(key.clone(), value);
+        }
+    }
+    if hidden {
+        secrets.insert(path.to_owned(), json!({"state":"set", "hint":null}));
+    }
+    Value::Object(visible)
+}

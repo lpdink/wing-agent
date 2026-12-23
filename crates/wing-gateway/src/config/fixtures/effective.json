@@ -1,0 +1,156 @@
+{
+  "providers": [
+    {
+      "name": "probe",
+      "protocol": "openai",
+      "base_url": "http://127.0.0.1:38441/v1",
+      "api_key": "probe-key",
+      "timeout_first_chunk": 30.0,
+      "timeout_total": 120.0,
+      "max_connections": 2000,
+      "max_retries": 2,
+      "max_retry_delay": 1.0,
+      "explicit_cache_mode": true,
+      "reasoning_effort": "low",
+      "max_tokens": 128000,
+      "extra_body": {
+        "enable_thinking": false
+      },
+      "anthropic_version": "2023-06-01",
+      "models": [
+        {
+          "id": null,
+          "name": "probe/default",
+          "display_name": null,
+          "description": null,
+          "context_window_tokens": 256000,
+          "keep_recent_tokens": 50000,
+          "capabilities": {
+            "vision": false
+          }
+        }
+      ],
+      "image_delivery": null,
+      "image_max_bytes": null
+    },
+    {
+      "name": "alt",
+      "protocol": "openai",
+      "base_url": "http://127.0.0.1:38441/alt/v1",
+      "api_key": "probe-key",
+      "timeout_first_chunk": 30.0,
+      "timeout_total": 120.0,
+      "max_connections": 2000,
+      "max_retries": 2,
+      "max_retry_delay": 1.0,
+      "explicit_cache_mode": true,
+      "reasoning_effort": null,
+      "max_tokens": 128000,
+      "extra_body": {},
+      "anthropic_version": "2023-06-01",
+      "models": [
+        {
+          "id": "preview-alt",
+          "name": "upstream-alt",
+          "display_name": "Alternate",
+          "description": null,
+          "context_window_tokens": 256000,
+          "keep_recent_tokens": 50000,
+          "capabilities": {
+            "vision": true
+          }
+        }
+      ],
+      "image_delivery": null,
+      "image_max_bytes": null
+    }
+  ],
+  "agents": [
+    {
+      "name": "default",
+      "model": "probe/default",
+      "default": true,
+      "system_prompt": "You are wing's deterministic probe agent. Answer the user's request directly and keep the answer short.",
+      "tools": [
+        "Read",
+        "Bash"
+      ],
+      "skills": [],
+      "rules": [],
+      "max_turns": null,
+      "yolo": null
+    }
+  ],
+  "safe_command_patterns": [],
+  "yolo": false,
+  "steer": true,
+  "tool_result_truncate": {
+    "max_length": 100000,
+    "keep_chars": 200
+  },
+  "images": {
+    "max_bytes": 4718592,
+    "max_edge": 8000,
+    "max_images": -1,
+    "count_quantum": 8,
+    "request_budget_bytes": 37748736,
+    "evict_quantum_bytes": 18874368
+  },
+  "files": {
+    "max_bytes": 67108864
+  },
+  "sessions": {
+    "eviction": {
+      "enabled": true,
+      "idle_ttl_seconds": 1800.0,
+      "sweep_interval_seconds": 300.0
+    },
+    "archive": {
+      "idle_days": 90.0,
+      "sweep_interval_seconds": 86400.0,
+      "startup_delay_seconds": 60.0
+    }
+  },
+  "memory": {
+    "dream_idle_seconds": null,
+    "index_history": false
+  },
+  "gateway": {
+    "host": "127.0.0.1",
+    "port": 34097,
+    "auth": {
+      "enabled": false,
+      "keys": [
+        {
+          "key": "synthetic-admin-key",
+          "role": "admin"
+        }
+      ]
+    },
+    "cors": {
+      "origins": []
+    },
+    "metrics": {
+      "enabled": true
+    },
+    "remote_tool_timeout": 1800.0
+  },
+  "fleet": {
+    "enabled": true,
+    "include": [],
+    "exclude": [],
+    "remote_port": 32523,
+    "probe_interval_seconds": 60.0,
+    "connect_timeout_seconds": 5.0,
+    "hosts": {}
+  },
+  "commands": {
+    "paths": []
+  },
+  "log": {
+    "level": "INFO"
+  },
+  "user_agent": {
+    "preset": "qwen-code"
+  }
+}

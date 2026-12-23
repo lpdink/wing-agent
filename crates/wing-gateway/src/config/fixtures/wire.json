@@ -1,0 +1,197 @@
+{
+  "models": {
+    "providers": [
+      {
+        "provider": "probe",
+        "models": [
+          {
+            "id": "probe/default",
+            "name": "probe/default",
+            "display_name": null,
+            "description": null,
+            "context_window_tokens": 256000,
+            "keep_recent_tokens": 50000,
+            "capabilities": {
+              "vision": false
+            }
+          }
+        ]
+      },
+      {
+        "provider": "alt",
+        "models": [
+          {
+            "id": "preview-alt",
+            "name": "upstream-alt",
+            "display_name": "Alternate",
+            "description": null,
+            "context_window_tokens": 256000,
+            "keep_recent_tokens": 50000,
+            "capabilities": {
+              "vision": true
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "agents": {
+    "agents": [
+      "default"
+    ],
+    "default_agent": "default"
+  },
+  "commands": {
+    "commands": []
+  },
+  "default": {
+    "model": "probe/default",
+    "model_id": "probe/default",
+    "provider_name": "probe",
+    "model_display_name": null,
+    "api_url": "http://127.0.0.1:38441/v1",
+    "tools": [
+      "Bash",
+      "Read"
+    ],
+    "context_window_tokens": 256000,
+    "keep_recent_tokens": 50000,
+    "thinking": false,
+    "reasoning_effort": "low",
+    "yolo": false,
+    "skills_info": "暂无已加载的 Skills",
+    "skills": [],
+    "rules": [],
+    "system_prompt": "You are wing's deterministic probe agent. Answer the user's request directly and keep the answer short.",
+    "template_name": "default"
+  },
+  "override": {
+    "model": "upstream-alt",
+    "model_id": "preview-alt",
+    "provider_name": "alt",
+    "model_display_name": "Alternate",
+    "api_url": "http://127.0.0.1:38441/alt/v1",
+    "tools": [
+      "Bash",
+      "Read"
+    ],
+    "context_window_tokens": 256000,
+    "keep_recent_tokens": 50000,
+    "thinking": true,
+    "reasoning_effort": "high",
+    "yolo": false,
+    "skills_info": "暂无已加载的 Skills",
+    "skills": [],
+    "rules": [],
+    "system_prompt": "You are wing's deterministic probe agent. Answer the user's request directly and keep the answer short.\n\nextra",
+    "template_name": "default"
+  },
+  "get": {
+    "values": {
+      "providers": [
+        {
+          "name": "probe",
+          "protocol": "openai",
+          "base_url": "http://127.0.0.1:38441/v1",
+          "api_key": null,
+          "timeout_first_chunk": 30.0,
+          "timeout_total": 120.0,
+          "max_retries": 2,
+          "max_retry_delay": 1.0,
+          "explicit_cache_mode": true,
+          "extra_body": {
+            "enable_thinking": false
+          },
+          "models": [
+            {
+              "name": "probe/default"
+            }
+          ],
+          "reasoning_effort": "low"
+        },
+        {
+          "name": "alt",
+          "protocol": "openai",
+          "base_url": "http://127.0.0.1:38441/alt/v1",
+          "api_key": null,
+          "timeout_first_chunk": 30.0,
+          "timeout_total": 120.0,
+          "max_retries": 2,
+          "max_retry_delay": 1.0,
+          "explicit_cache_mode": true,
+          "extra_body": {},
+          "models": [
+            {
+              "id": "preview-alt",
+              "name": "upstream-alt",
+              "display_name": "Alternate",
+              "capabilities": {
+                "vision": true
+              }
+            }
+          ]
+        }
+      ],
+      "agents": [
+        {
+          "name": "default",
+          "model": "probe/default",
+          "default": true,
+          "system_prompt": "You are wing's deterministic probe agent. Answer the user's request directly and keep the answer short.",
+          "tools": [
+            "Read",
+            "Bash"
+          ],
+          "skills": [],
+          "rules": []
+        }
+      ],
+      "hooks": [],
+      "safe_command_patterns": [],
+      "yolo": false,
+      "log": {
+        "level": "INFO"
+      },
+      "gateway": {
+        "host": "127.0.0.1",
+        "port": 34097,
+        "auth": {
+          "enabled": false,
+          "keys": [
+            {
+              "key": null,
+              "role": "admin"
+            }
+          ]
+        }
+      },
+      "commands": {
+        "paths": []
+      }
+    },
+    "secrets": {
+      "providers[0].api_key": {
+        "state": "set",
+        "hint": "-key"
+      },
+      "providers[1].api_key": {
+        "state": "set",
+        "hint": "-key"
+      },
+      "gateway.auth.keys[0].key": {
+        "state": "set",
+        "hint": "-key"
+      }
+    },
+    "fingerprint": "978c49f1db65124b42b37046eceec6aeab5fdeada9cce8572b0cdb12a35b04f1",
+    "problems": [],
+    "setup_mode": false,
+    "config_path": "/home/abiter/.wing/tasks/rg-4c2bbb2d/S7/config/sandbox.pxDgytq1/tmp/base-probe-f9cq862w/wing_home/core/config.yaml"
+  },
+  "status": {
+    "valid": true,
+    "setup_mode": false,
+    "problems": [],
+    "fingerprint": "978c49f1db65124b42b37046eceec6aeab5fdeada9cce8572b0cdb12a35b04f1"
+  }
+}
