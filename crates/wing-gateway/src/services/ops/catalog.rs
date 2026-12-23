@@ -14,9 +14,13 @@ use crate::boundary::{
     storage::{Database, HistorySource, SessionStore, StorageArea, StoredSummary},
 };
 
+use crate::storage::{SessionBackend, Storage};
+
 use super::{cancelled, query, sql, stamp};
 
 const BATCH: usize = 128;
+const HISTORY_PAGE_BYTES: usize = 128 * 1024;
+const HISTORY_PAGES: usize = 256;
 const INSERT: &str = "INSERT INTO session_catalog (session_id, created_at_ms, created_ts,
     created_source, parent_session_id, forked_from, workspace, template_name, model_id)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (session_id) DO NOTHING";
@@ -79,6 +83,30 @@ pub trait CatalogSource: Send + Sync {
         area: StorageArea,
         cancel: CancellationToken,
     ) -> Result<ResultStream<StoredSummary>>;
+}
+
+#[async_trait]
+impl CatalogSource for Storage {
+    async fn confirmed_sessions(
+        &self,
+        area: StorageArea,
+        cancel: CancellationToken,
+    ) -> Result<ResultStream<StoredSummary>> {
+        cancelled(&cancel)?;
+        let as_stream = |result| match result {
+            Ok(stream) => stream,
+            Err(error) => Box::pin(futures_util::stream::iter([Err(error)])) as ResultStream<_>,
+        };
+        let file = as_stream(
+            self.creations(SessionBackend::File, area, cancel.clone())
+                .await,
+        );
+        if area == StorageArea::Archived {
+            return Ok(file);
+        }
+        let memory = as_stream(self.creations(SessionBackend::Memory, area, cancel).await);
+        Ok(Box::pin(file.chain(memory)))
+    }
 }
 
 enum Source<'a> {
@@ -219,8 +247,17 @@ impl Catalog {
                             });
                             continue;
                         }
-                        if let Some(entry) = candidate(summary, history, cancel).await? {
-                            entries.push(entry);
+                        match candidate(summary, history, cancel).await {
+                            Ok(Some(entry)) => entries.push(entry),
+                            Ok(None) => {}
+                            Err(error) => {
+                                cancelled(cancel)?;
+                                tracing::warn!(
+                                    ?error,
+                                    "catalog could not resolve creation evidence"
+                                );
+                                failure = Some(error);
+                            }
                         }
                     }
                     added += self.write(entries, cancel).await?;
@@ -345,6 +382,16 @@ async fn candidate(
     if created.is_none() && summary.session.area == StorageArea::Live {
         match log_time(history, id, cancel).await {
             Ok(time) => created = time.map(|at| (at, "log")),
+            Err(error)
+                if matches!(
+                    error.kind,
+                    ErrorKind::WriteUncertain
+                        | ErrorKind::HistoryChanged
+                        | ErrorKind::HistoryShrank
+                ) =>
+            {
+                return Err(error);
+            }
             Err(error) => {
                 cancelled(cancel)?;
                 tracing::warn!(
@@ -405,22 +452,20 @@ async fn log_time(
     let Some(mut reader) = history.open_reader(id, cancel).await? else {
         return Ok(None);
     };
-    let mut remaining = 32 * 1024 * 1024;
-    while remaining > 0 {
+    for _ in 0..HISTORY_PAGES {
         cancelled(cancel)?;
-        let batch = reader.read(remaining, 1, cancel).await?;
-        let Some(line) = batch.lines.into_iter().next() else {
-            break;
-        };
-        if let Some(record) = line.record {
+        let batch = reader.read(HISTORY_PAGE_BYTES, BATCH, cancel).await?;
+        if let Some(record) = batch.lines.into_iter().find_map(|line| line.record) {
             return Ok(["ts", "created_at"]
                 .into_iter()
                 .find_map(|key| parse_time(record.get(key)?)));
         }
-        remaining = (32 * 1024 * 1024u64).saturating_sub(line.end) as usize;
-        if batch.eof || line.end == 0 {
-            break;
+        if batch.eof {
+            return Ok(None);
         }
     }
-    Ok(None)
+    Err(GatewayError::new(
+        ErrorKind::Unavailable,
+        format!("catalog history scan limit exceeded for {id}"),
+    ))
 }

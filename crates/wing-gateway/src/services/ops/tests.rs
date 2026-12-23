@@ -3074,3 +3074,186 @@ async fn catalog_maintenance_retries_and_keeps_confirmed_initial_fields() {
     stop.cancel();
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn catalog_storage_source_covers_all_areas_and_ignores_unpublished_forks() {
+    use crate::{boundary::config::Paths, storage::SessionBackend};
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        core: root.path().join("core"),
+        sessions: root.path().join("sessions"),
+    };
+    let stop = CancellationToken::new();
+    let storage = Arc::new(
+        crate::storage::open(paths.clone(), stop.clone())
+            .await
+            .unwrap(),
+    );
+    let ops = Ops::new(
+        config(true),
+        storage.db.clone(),
+        storage.usage_reads.clone(),
+    )
+    .unwrap();
+    ops.catalog.bind_source(storage.clone()).unwrap();
+    let metadata = initial_fork();
+    for (sid, port) in [
+        ("file-empty", &storage.file),
+        ("memory-empty", &storage.memory),
+        ("archive-entry", &storage.file),
+    ] {
+        let session = port.claim(sid, &stop).await.unwrap();
+        port.save_metadata(&session, metadata.clone(), &stop)
+            .await
+            .unwrap();
+    }
+    storage.file.archive("archive-entry", &stop).await.unwrap();
+    let staged = storage
+        .begin_fork(SessionBackend::File, "abandoned-fork", &stop)
+        .await
+        .unwrap();
+    staged.save_metadata(metadata.clone(), &stop).await.unwrap();
+    let published = storage
+        .begin_fork(SessionBackend::File, "published-fork", &stop)
+        .await
+        .unwrap();
+    published
+        .save_metadata(metadata.clone(), &stop)
+        .await
+        .unwrap();
+    let legacy_path = paths.sessions.join("legacy-log-time");
+    std::fs::create_dir(&legacy_path).unwrap();
+    let content = json!({"ts":"2024-04-03T02:01:00", "text":"x".repeat(256 * 1024)});
+    std::fs::write(legacy_path.join("history.jsonl"), format!("{content}\n")).unwrap();
+    assert_eq!(
+        ops.catalog
+            .backfill(&[], storage.history.as_ref(), &stop)
+            .await
+            .unwrap(),
+        4
+    );
+    staged.discard().await.unwrap();
+    let child = published.publish(&stop).await.unwrap();
+    let mut changed = metadata.clone();
+    changed.insert("workspace".into(), json!("/new-workspace"));
+    changed.insert("model_id".into(), json!("new-model"));
+    storage
+        .file
+        .save_metadata(&child, changed, &stop)
+        .await
+        .unwrap();
+    assert_eq!(
+        ops.catalog
+            .backfill(&[], storage.history.as_ref(), &stop)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        ops.catalog
+            .backfill(&[], storage.history.as_ref(), &stop)
+            .await
+            .unwrap(),
+        0
+    );
+    let conn = Connection::open(paths.core.join("wing.db")).unwrap();
+    let creations = conn.prepare("SELECT session_id, workspace, model_id FROM session_catalog WHERE created_source='create' ORDER BY session_id").unwrap()
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))
+        .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert_eq!(
+        creations,
+        [
+            "archive-entry",
+            "file-empty",
+            "memory-empty",
+            "published-fork"
+        ]
+        .map(|sid| (
+            sid.to_owned(),
+            "/initial".to_owned(),
+            "initial-model".to_owned()
+        ))
+    );
+    assert_eq!(conn.query_row("SELECT created_ts,created_source FROM session_catalog WHERE session_id='legacy-log-time'", [], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).unwrap(), ("2024-04-03T02:01:00".into(), "log".into()));
+    drop(conn);
+    let neighbor = storage
+        .memory
+        .claim("memory-neighbor", &stop)
+        .await
+        .unwrap();
+    storage
+        .memory
+        .save_metadata(&neighbor, metadata, &stop)
+        .await
+        .unwrap();
+    std::fs::rename(&paths.sessions, root.path().join("held-sessions")).unwrap();
+    std::fs::write(&paths.sessions, "file area cannot be scanned").unwrap();
+    assert!(
+        ops.catalog
+            .backfill(&[], storage.history.as_ref(), &stop)
+            .await
+            .is_err()
+    );
+    let conn = Connection::open(paths.core.join("wing.db")).unwrap();
+    assert_eq!(
+        conn.query_row(
+            "SELECT COUNT(*) FROM session_catalog WHERE session_id='memory-neighbor'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    drop(conn);
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn out_of_range_compaction_keeps_representable_metrics_without_fabricating_audit() {
+    let db = FileDb::empty();
+    let ops = new_ops(db.clone());
+    let (stop, worker) = start(&ops.audit).await;
+    let outlier = 1_u64 << 63;
+    ops.metrics.compaction_generation(
+        false,
+        "generated",
+        Duration::from_secs(1),
+        Some(&Usage {
+            prompt_tokens: outlier,
+            completion_tokens: 7,
+            ..Usage::default()
+        }),
+    );
+    let fact = |original_tokens| AuditFact::Compaction {
+        at: at(),
+        session_id: "compaction".into(),
+        model: Some("model-one".into()),
+        original_tokens,
+        compressed_tokens: 7,
+    };
+    assert!(
+        matches!(ops.audit.submit(fact(outlier), &stop), Err(error) if error.kind == ErrorKind::InvalidInput)
+    );
+    ops.audit
+        .submit(fact(outlier - 1), &stop)
+        .unwrap()
+        .committed()
+        .await
+        .unwrap();
+    let metrics = ops.metrics.render(live().as_ref(), None);
+    assert!(
+        metrics.contains("wing_compaction_tokens_total{mode=\"manual\",kind=\"completion\"} 7\n")
+    );
+    assert!(!metrics.contains("wing_compaction_tokens_total{mode=\"manual\",kind=\"prompt\"}"));
+    let conn = db.open();
+    let rows: (i64, i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*),MAX(original_tokens),MAX(compressed_tokens) FROM audit_compaction",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(rows, (1, i64::MAX, 7));
+    ops.audit.shutdown().await.unwrap();
+    worker.await.unwrap().unwrap();
+}
