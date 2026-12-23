@@ -294,3 +294,50 @@ async fn move_checksum_rejects_parseable_damage_and_torn_confirmation_is_retryab
     assert!(fs::read(&path).unwrap()[boundary..].starts_with(b"\ncommitted:"));
     cold.shutdown.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn missing_archive_index_recovers_an_explicit_time_before_and_after_ack() {
+    let (_tmp, paths, storage, cancel) = fixture().await;
+    let live = storage.file.claim("explicit-time", &cancel).await.unwrap();
+    storage
+        .file
+        .save_metadata(&live, meta(), &cancel)
+        .await
+        .unwrap();
+    let receipt = storage
+        .begin_move(&live, MoveDirection::Archive, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let done = storage.settle_move(&receipt, &cancel).await.unwrap();
+    assert!(done.index_updated);
+    let time = storage.archive_entries(&cancel).await.unwrap()[0]
+        .archived_at
+        .clone()
+        .unwrap();
+    let index = paths.sessions.join(".archive/index.json");
+    for cleaned in [false, true] {
+        if cleaned {
+            assert!(storage.acknowledge_move(&receipt, &cancel).await.unwrap());
+        }
+        fs::remove_file(&index).unwrap();
+        assert_eq!(
+            storage
+                .summary(SessionBackend::File, &done.session, &cancel)
+                .await
+                .unwrap()
+                .unwrap()
+                .archived_at
+                .as_deref(),
+            Some(time.as_str())
+        );
+        assert_eq!(
+            storage.archive_entries(&cancel).await.unwrap()[0]
+                .archived_at
+                .as_deref(),
+            Some(time.as_str())
+        );
+        assert!(index.is_file());
+    }
+    storage.shutdown.shutdown().await.unwrap();
+}

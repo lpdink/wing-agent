@@ -562,7 +562,11 @@ impl Store {
         })
     }
 
-    pub(super) fn move_archive_time(&self, id: &str, path: &Path) -> Result<Option<String>> {
+    pub(super) fn move_archive_time(
+        &self,
+        id: &str,
+        path: &Path,
+    ) -> Result<Option<(String, bool)>> {
         let Some(record) = self.read_move(id)? else {
             return Ok(None);
         };
@@ -575,7 +579,11 @@ impl Store {
         if disk::physical_id(&info) != record.receipt.identity {
             return Err(append::fenced("archived directory was replaced"));
         }
-        Ok(record.receipt.index.and_then(|entry| entry.archived_at))
+        Ok(record
+            .receipt
+            .index
+            .and_then(|entry| entry.archived_at)
+            .map(|time| (time, !record.receipt.legacy)))
     }
 
     pub(super) fn index_move_matches(&self, receipt: &MoveReceipt) -> Result<bool> {

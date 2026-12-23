@@ -250,16 +250,18 @@ enum ArchiveFact {
 
 fn archive_time_with_proof(
     path: &Path,
-    proof: Option<&str>,
+    proof: Option<&(String, bool)>,
     row: Option<&ArchiveEntry>,
 ) -> Result<Option<String>> {
     if let Some(row) = row
         && row.archived_at.is_some()
-        && let Some(indexed) = archive_time(path, proof, row)?
+        && let Some(indexed) = archive_time(path, proof.map(|(time, _)| time.as_str()), row)?
     {
         return Ok(Some(indexed));
     }
-    Ok(proof.map(str::to_owned))
+    Ok(proof
+        .filter(|(_, recoverable)| *recoverable)
+        .map(|(time, _)| time.clone()))
 }
 
 impl ArchiveEntry {
@@ -376,10 +378,10 @@ impl Store {
         Ok(self.archive_snapshot(cancel).await?.0)
     }
 
-    fn archived_time_proof(&self, path: &Path, id: &str) -> Result<Option<String>> {
+    fn archived_time_proof(&self, path: &Path, id: &str) -> Result<Option<(String, bool)>> {
         match self.move_archive_time(id, path)? {
             Some(proof) => Ok(Some(proof)),
-            None => stamp(path),
+            None => Ok(stamp(path)?.map(|time| (time, true))),
         }
     }
 
@@ -441,7 +443,7 @@ impl Store {
                         };
                         let proof = owner.archived_time_proof(&path, &name)?;
                         let time =
-                            archive_time_with_proof(&path, proof.as_deref(), candidate.as_ref())?;
+                            archive_time_with_proof(&path, proof.as_ref(), candidate.as_ref())?;
                         Ok(ArchiveFact::Present(time))
                     })
                     .await;
@@ -455,7 +457,12 @@ impl Store {
                         hidden.extend(row);
                         continue;
                     }
-                    Err(error) if error.kind == ErrorKind::WriteUncertain => {
+                    Err(error)
+                        if matches!(
+                            error.kind,
+                            ErrorKind::WriteUncertain | ErrorKind::Conflict
+                        ) =>
+                    {
                         tracing::warn!(session_id = %id, %error, "unsettled archive omitted from listing");
                         hidden.extend(row);
                         continue;
@@ -778,13 +785,13 @@ impl Store {
                         return Err(disk::changed("archive changed during summary"));
                     }
                     let proof = owner.archived_time_proof(&path, &name)?;
-                    let mut time = archive_time_with_proof(&path, proof.as_deref(), None)?;
+                    let mut time = archive_time_with_proof(&path, proof.as_ref(), None)?;
                     if let Some(index) = read_for_listing(&root) {
                         for row in &index.entries {
                             if row.id == name
                                 || canonical(&root, &row.id)?.as_deref() == Some(name.as_str())
                             {
-                                time = archive_time_with_proof(&path, proof.as_deref(), Some(row))?;
+                                time = archive_time_with_proof(&path, proof.as_ref(), Some(row))?;
                                 break;
                             }
                         }
