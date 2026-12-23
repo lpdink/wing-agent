@@ -16,7 +16,7 @@ use super::{
 use crate::boundary::{
     Document, ErrorKind, GatewayError,
     event::EventSubscription,
-    message::{InboundMessage, MessageSender},
+    message::InboundMessage,
     session::{SessionStatus, SessionSubscription},
 };
 
@@ -75,32 +75,36 @@ pub(super) async fn send(
     Body(body): Body<dto::Send>,
 ) -> HttpResult {
     let context = dto::context(body.session_id, body.request_id);
-    let request_id = context.request_id.clone();
-    let sender = if body
-        .origin_session_id
-        .as_ref()
-        .is_some_and(|sid| !sid.is_empty())
-    {
-        MessageSender::Agent
-    } else {
-        MessageSender::User
+    let content = match body.content {
+        dto::MessageText::Encodable(content) => content,
+        dto::MessageText::Unencodable => {
+            state
+                .sessions
+                .resume(&context.session_id, None, &request.token)
+                .await
+                .map_err(HttpError::missing_session)?;
+            return Err(HttpError::bad(
+                "message content must be UTF-8 encodable (lone surrogates are not valid UTF-8)",
+            ));
+        }
     };
+    let request_id = context.request_id.clone();
     let media = body
         .media
         .unwrap_or_default()
         .into_iter()
-        .map(TryInto::try_into)
-        .collect::<HttpResult<_>>()?;
+        .map(Into::into)
+        .collect();
     state
         .sessions
         .post(
             InboundMessage {
                 context,
-                content: body.content,
+                content,
                 media,
                 tool_call_id: body.tool_call_id,
                 origin_session_id: body.origin_session_id,
-                sender: Some(sender),
+                sender: None,
             },
             &request.token,
         )
@@ -126,11 +130,13 @@ pub(super) async fn subscribe(
             .begin(&body.session_id, true, &connection.closed)?;
     let stream_cancel = change.cancel.clone();
     let guard = stream_cancel.clone().drop_guard();
+    let replay = body.replay;
+    let (kinds, private_assistant) = super::replay::with_pair_marker(replay, body.kinds);
     let subscription = SessionSubscription {
         session_id: body.session_id,
         client_id: connection.key.client_id.clone(),
         replay: body.replay,
-        kinds: body.kinds,
+        kinds,
     };
     let EventSubscription {
         session_id,
@@ -142,6 +148,7 @@ pub(super) async fn subscribe(
         result = state.sessions.subscribe(subscription, stream_cancel.clone()) => result.map_err(HttpError::missing_session)?,
     };
     let events = Box::pin(async_stream::stream! {
+        let mut cut = super::replay::Cut::default();
         let failure = loop {
             let next = tokio::select! {
                 biased;
@@ -149,7 +156,12 @@ pub(super) async fn subscribe(
                 next = events.next() => next,
             };
             match next {
-                Some(Ok(event)) => yield Ok(event),
+                Some(Ok(event)) => {
+                    let repeated = replay && cut.observe(&event);
+                    if !(repeated || private_assistant && event.kind == "assistant_turn") {
+                        yield Ok(event);
+                    }
+                }
                 Some(Err(error)) => break Some(error),
                 None => break Some(GatewayError::new(ErrorKind::Unavailable, "session subscription ended")),
             }
@@ -191,7 +203,12 @@ pub(super) async fn unsubscribe(
 ) -> HttpResult {
     let connection = match state.connections.lookup(&client_id) {
         Ok(connection) => connection,
-        Err(error) if matches!(error.kind, ErrorKind::NotFound | ErrorKind::Cancelled) => {
+        Err(error)
+            if matches!(
+                error.kind,
+                ErrorKind::InvalidInput | ErrorKind::NotFound | ErrorKind::Cancelled
+            ) =>
+        {
             return Ok(ok());
         }
         Err(error) => return Err(error.into()),
@@ -282,14 +299,8 @@ pub(super) async fn cache(
     request: RequestCancel,
     OriginalUri(uri): OriginalUri,
 ) -> HttpResult {
-    let result = state
-        .sessions
-        .cache(
-            &dto::query_sid(&uri)?,
-            dto::cache_limit(&uri)?,
-            &request.token,
-        )
-        .await?;
+    let (sid, limit) = dto::cache_query(&uri)?;
+    let result = state.sessions.cache(&sid, limit, &request.token).await?;
     state.encoder.json(result).await
 }
 
