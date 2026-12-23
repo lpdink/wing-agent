@@ -363,6 +363,12 @@ async fn native_ask_limit_and_permission_change_clear_committed_draft() {
         .post(input(id, "ask-turn", "ask"), &f.cancel)
         .await
         .unwrap();
+    let assistant = take(&mut watch, "assistant_turn").await;
+    assert_eq!(assistant.request_id, "ask-turn");
+    assert_eq!(
+        assistant.fields["content_blocks"][0]["text"],
+        "tool prelude"
+    );
     let ask = take(&mut watch, "ask").await;
     assert_eq!(ask.fields["tool_call_id"], "ask-real");
     let mut midturn = f.sub(&owner, id).await;
@@ -392,7 +398,6 @@ async fn native_ask_limit_and_permission_change_clear_committed_draft() {
         take(&mut watch, "ask_settled").await.fields["state"],
         "answered"
     );
-    take(&mut watch, "assistant_turn").await;
     let result = take(&mut watch, "turn_result").await;
     assert_eq!(result.fields["subtype"], "error_max_turns");
     assert_eq!(watch.events.next().await.unwrap().unwrap().kind, "done");

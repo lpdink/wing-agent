@@ -1,93 +1,9 @@
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
-
-use tokio::sync::oneshot;
+use std::time::{Duration, Instant};
 
 use crate::boundary::{
-    ErrorKind, ResultStream,
-    provider::{ModelFrame, ModelProgress, Usage},
+    ErrorKind,
+    provider::{FailureClass, RetryNotice, Usage},
 };
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FailureClass {
-    Closed,
-    HeaderTimeout,
-    InvalidGeneration,
-    StreamError,
-    StreamIdle,
-    TotalTimeout,
-    Http429,
-    Http5xx,
-    Http4xx,
-    Timeout,
-    Connect,
-    Other,
-}
-
-impl FailureClass {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Closed => "closed",
-            Self::HeaderTimeout => "header_timeout",
-            Self::InvalidGeneration => "invalid_generation",
-            Self::StreamError => "stream_error",
-            Self::StreamIdle => "stream_idle",
-            Self::TotalTimeout => "total_timeout",
-            Self::Http429 => "http_429",
-            Self::Http5xx => "http_5xx",
-            Self::Http4xx => "http_4xx",
-            Self::Timeout => "timeout",
-            Self::Connect => "connect",
-            Self::Other => "other",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RetryPolicy {
-    pub max_retries: u32,
-    pub max_delay: Duration,
-}
-
-impl RetryPolicy {
-    pub fn delay_after(self, attempt: u32) -> Duration {
-        Duration::from_secs(3u64 << attempt.saturating_sub(1).min(40)).min(self.max_delay)
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct RetryNotice {
-    pub attempt: u32,
-    /// BASE notice counts retries available, excluding the initial request.
-    pub max_attempts: u32,
-    pub delay: Duration,
-    pub class: FailureClass,
-    pub detail: String,
-}
-
-pub struct RetryDelivery {
-    pub notice: RetryNotice,
-    pub(super) delivered: oneshot::Sender<()>,
-}
-
-impl RetryDelivery {
-    /// Confirms handoff to the local notice publisher, allowing backoff to begin.
-    pub fn acknowledge(self) {
-        let _ = self.delivered.send(());
-    }
-}
-
-pub enum ProviderFrame {
-    Model(ModelFrame),
-    Retry(RetryDelivery),
-}
-
-pub struct ProviderCall {
-    pub frames: ResultStream<ProviderFrame>,
-    pub progress: Arc<dyn ModelProgress>,
-}
 
 pub struct CallIdentity {
     pub provider: String,

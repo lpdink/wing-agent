@@ -220,20 +220,22 @@ impl Runtime {
         if self.factory.reload_resources_explicitly && incoming.is_none() && !self.request_blocked {
             return Ok(());
         }
-        self.refresh_configuration(incoming, false, cancel).await
+        self.refresh_configuration(incoming, false, false, cancel)
+            .await
     }
 
     pub(super) async fn refresh_configuration(
         &mut self,
         incoming: Option<AgentSettings>,
         rebind_tools: bool,
+        reload_resources: bool,
         cancel: &CancellationToken,
     ) -> Result<()> {
         self.check_not_fenced()?;
         check_cancel(cancel)?;
         let (config, generation) = self.factory.configuration()?;
         let new_generation = self.request_blocked || self.prompt.resources.generation != generation;
-        if incoming.is_none() && !new_generation {
+        if incoming.is_none() && !new_generation && !reload_resources {
             return Ok(());
         }
         let mut enabled_steer = steer(config.as_ref());
@@ -263,6 +265,7 @@ impl Runtime {
         }
         let current = self.control.stored_prefix()?.messages;
         let prompt_changed = new_generation
+            || reload_resources
             || self.settings.system_prompt != settings.system_prompt
             || self.settings.append_system_prompt != settings.append_system_prompt
             || self.settings.workspace != settings.workspace

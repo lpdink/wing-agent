@@ -155,16 +155,15 @@ fn window_estimate_matches_base_token_examples() {
         json!({"content": "混合 escaping 'quote'\n with emoji 🦀 and \\ backslash"}),
     );
     assert_eq!(project(&[record], None).unwrap().1, expected);
-    if let Some(path) = std::env::var_os("WING_COMPACT_BASE_ORACLE") {
-        let value: Vec<Document> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        for entry in &value {
-            let mut record = entry["message"].as_object().unwrap().clone();
-            record.insert("uuid".into(), json!("oracle"));
-            assert_eq!(
-                project(&[Arc::new(record)], None).unwrap().1,
-                entry["tokens"].as_u64().unwrap()
-            );
-        }
-        assert_eq!(value.len(), 5);
+    let value: Vec<Document> =
+        serde_json::from_slice(include_bytes!("../fixtures/base-token-oracle.json")).unwrap();
+    assert_eq!(value.len(), 5);
+    for entry in &value {
+        let mut record = entry["message"].as_object().unwrap().clone();
+        record.insert("uuid".into(), json!("oracle"));
+        assert_eq!(
+            project(&[Arc::new(record)], None).unwrap().1,
+            entry["tokens"].as_u64().unwrap()
+        );
     }
 }

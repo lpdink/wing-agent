@@ -16,7 +16,10 @@ use super::*;
 use crate::agent::compact::{
     CompactionSignal, ContextStats, HistoryOwner, RefreshCause, RefreshCut, TailUpdate,
 };
-use crate::boundary::storage::{Database, SqliteJob};
+use crate::boundary::{
+    provider::{ProviderCall, ProviderFrame},
+    storage::{Database, SqliteJob},
+};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const AUX: &str = "pending_compact";
@@ -65,6 +68,7 @@ struct ObservedDisk {
     fail_unlink: AtomicBool,
     fail_write_aux: AtomicBool,
     fail_discard_marker: AtomicBool,
+    fail_guard_write: AtomicBool,
     torn_rows: AtomicUsize,
 }
 
@@ -79,6 +83,7 @@ impl ObservedDisk {
             fail_unlink: AtomicBool::new(false),
             fail_write_aux: AtomicBool::new(false),
             fail_discard_marker: AtomicBool::new(false),
+            fail_guard_write: AtomicBool::new(false),
             torn_rows: AtomicUsize::new(0),
         }
     }
@@ -149,6 +154,11 @@ impl HistoryLog for ObservedDisk {
     }
 
     async fn write_aux(&self, key: &str, data: Document, cancel: &CancellationToken) -> Result<()> {
+        if key == "pending_compact_write" && self.fail_guard_write.load(Ordering::SeqCst) {
+            return Err(io_error(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied,
+            )));
+        }
         if key == AUX
             && data.contains_key("discarded")
             && self.fail_discard_marker.load(Ordering::SeqCst)
@@ -444,6 +454,7 @@ async fn upstream(
 ) -> Response {
     let model = body["model"].as_str().unwrap();
     let stream = body["stream"].as_bool().unwrap();
+    let anthropic = headers.contains_key("anthropic-version");
     upstream
         .requests
         .lock()
@@ -461,12 +472,26 @@ async fn upstream(
             gate.block().await;
             (body, 19)
         }
-        Some(Reply::Overflow) => return (StatusCode::BAD_REQUEST, Json(json!({"error":{"code":"context_length_exceeded","message":"maximum context length exceeded"}}))).into_response(),
+        Some(Reply::Overflow) => return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":{"code":"context_length_exceeded","message":"maximum context length exceeded"}})),
+        ).into_response(),
         Some(Reply::StreamOverflow { draft }) => {
-            let discarded = if draft { "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"draft from old attempt\"}}]}\n\n" } else { "" };
-            let error = json!({"error":{"code":"context_length_exceeded","message":"context length exceeded"}});
-            return Response::builder().header("content-type", "text/event-stream")
-                .body(Body::from(format!("{discarded}data: {error}\n\n"))).unwrap();
+            let mut frames = Vec::new();
+            if draft {
+                frames.push(if anthropic {
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"draft from old attempt"}})
+                } else {
+                    json!({"choices":[{"index":0,"delta":{"content":"draft from old attempt"}}]})
+                });
+            }
+            frames.push(if anthropic {
+                json!({"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: upstream private context details"}})
+            } else {
+                json!({"error":{"code":"context_length_exceeded","message":"context length exceeded"}})
+            });
+            let events = frames.iter().map(|frame| format!("data: {frame}\n\n")).collect::<String>();
+            return Response::builder().header("content-type", "text/event-stream").body(Body::from(events)).unwrap();
         }
         Some(Reply::ToolAfterGate(gate)) => {
             gate.block().await;
@@ -487,7 +512,26 @@ async fn upstream(
         }
         Some(Reply::Fail) | None => return (StatusCode::INTERNAL_SERVER_ERROR, "synthetic upstream fault").into_response(),
     };
-    if model == "anthropic" {
+    if anthropic && stream {
+        let events = [
+            json!({"type":"message_start","message":{"usage":{"input_tokens":input - 4,"cache_read_input_tokens":4}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}),
+            json!({"type":"message_stop"}),
+        ];
+        return Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(Body::from(
+                events
+                    .iter()
+                    .map(|event| format!("data: {event}\n\n"))
+                    .collect::<String>(),
+            ))
+            .unwrap();
+    }
+    if anthropic {
         let output = if input == 0 { 0 } else { 7 };
         return Json(json!({"type":"message","id":"upstream", "model":model,"role":"assistant", "content":[{"type":"text","text":text}], "usage":{"input_tokens":input,"output_tokens":output},"stop_reason":"end_turn"})).into_response();
     }
@@ -609,6 +653,9 @@ providers:
   - name: revoked-followup
   - name: terminal-failure
   - name: terminal-cancel
+  - name: terminal-overflow-cancel
+  - name: final-clipped-text
+  - name: double-overflow-openai
   - name: reload-aside
 - name: retries
   protocol: openai
@@ -618,18 +665,40 @@ providers:
   max_retry_delay: 0
   timeout_total: 10
   models:
-  - name: incomplete
   - name: truncated-tools
   - name: transport
-  - name: interrupted-retry
   - name: interrupted-stream
 - name: anthropic
   protocol: anthropic
   base_url: http://{addr}
   api_key: compact-test-key
-  max_retries: 0
+  max_retries: 1
+  max_retry_delay: 0
   models:
   - name: anthropic
+- name: anthropic-retries
+  protocol: anthropic
+  base_url: http://{addr}
+  api_key: compact-test-key
+  max_retries: 1
+  max_retry_delay: 0
+  timeout_total: 10
+  models:
+  - name: incomplete
+  - name: interrupted-retry
+  - name: anthropic-sse-overflow
+  - name: terminal-incomplete-cancel
+  - name: final-incomplete-anthropic
+  - name: double-overflow-anthropic
+- name: backed-off
+  protocol: openai
+  base_url: http://{addr}/v1
+  api_key: compact-test-key
+  max_retries: 1
+  max_retry_delay: 5
+  models:
+  - name: transport-backoff-cancel
+  - name: transport-full-queue-cancel
 agents:
 - name: compact
   model: early
@@ -825,7 +894,10 @@ agents:
     upstream_state.script(
         "anthropic",
         false,
-        vec![Reply::Complete("<summary>anthropic summary</summary>", 0)],
+        vec![
+            Reply::Fail,
+            Reply::Complete("<summary>anthropic summary</summary>", 0),
+        ],
     );
     let receipt = agent
         .compact(
@@ -838,6 +910,26 @@ agents:
     assert_eq!(receipt["original_tokens"], 0);
     assert_eq!(receipt["compressed_tokens"], 0);
     let anthropic = upstream_state.requests_for("anthropic");
+    assert_eq!(anthropic.len(), 2);
+    assert_eq!(anthropic[0], anthropic[1]);
+    assert_eq!(anthropic[0]["stream"], false);
+    {
+        let events = fixture.bus.events.lock().unwrap();
+        let notices: Vec<_> = events
+            .iter()
+            .filter(|event| event.request_id == "manual" && event.kind == "notice")
+            .collect();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].fields["attempt"], 1);
+        assert_eq!(notices[0].fields["max_attempts"], 1);
+        assert_eq!(notices[0].fields["retry_in_s"], 0.0);
+        assert!(
+            !notices[0].fields["message"]
+                .as_str()
+                .unwrap()
+                .contains("synthetic upstream fault")
+        );
+    }
     let tail = anthropic[0]["messages"].as_array().unwrap().last().unwrap();
     assert!(tail.to_string().contains("retain build result"));
     assert!(
@@ -945,6 +1037,7 @@ agents:
         ("sse-clear", false, false),
         ("sse-draft", true, true),
         ("sse-draft-no-owner", true, false),
+        ("anthropic-sse-overflow", true, true),
     ] {
         sse_overflow(
             &upstream_state,
@@ -1000,6 +1093,7 @@ agents:
         "transport",
         "interrupted-retry",
         "interrupted-stream",
+        "transport-backoff-cancel",
     ] {
         real_retry_and_cancel(
             scenario,
@@ -1010,9 +1104,13 @@ agents:
         )
         .await;
     }
+    real_terminal_draft_refresh(&root, &boot.service, &provider.port, &upstream_state).await;
     real_permission_change(&root, &boot.service, &provider.port, &upstream_state).await;
     real_reload_during_tool_reminder(&root, &boot.service, &provider.port, &upstream_state).await;
     real_error_during_cancel(&root, &boot.service, &provider.port, &upstream_state).await;
+    real_structured_error_during_cancel(&root, &boot.service, &provider.port, &upstream_state)
+        .await;
+    real_cancel_with_full_retry_queue(&root, &boot.service, &upstream_state).await;
     provider.shutdown.shutdown().await.unwrap();
     stop.cancel();
     server.await.unwrap().unwrap();
@@ -1086,6 +1184,82 @@ async fn failed_manual_compact_replaces_undeletable_candidate_and_recovers_witho
             .is_none_or(|sender| sender != "compaction")
     }));
     reopened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn manual_discard_fences_pending_when_unlink_and_marker_both_fail() {
+    let f = Fixture::new(vec![]);
+    let cancel = CancellationToken::new();
+    let rows = seed(
+        &f.log,
+        vec![
+            storage_user("kept", None),
+            storage_assistant("before compaction", vec![], 100),
+        ],
+    )
+    .await;
+    let pending = aux_for(&rows, "[Compact] must not return");
+    f.log
+        .write_aux(AUX, pending.clone(), &cancel)
+        .await
+        .unwrap();
+    let log = Arc::new(ObservedDisk::new(f.log.clone()));
+    let factory = factory_for(&f);
+    let mut agent = factory
+        .open_runtime(session(&f, log.clone(), tiny_window()), None, &cancel)
+        .await
+        .unwrap();
+    log.fail_unlink.store(true, Ordering::SeqCst);
+    log.fail_discard_marker.store(true, Ordering::SeqCst);
+    let failure = agent
+        .compact(context("manual"), None, cancel.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(failure.kind, ErrorKind::Conflict);
+    assert_eq!(
+        failure.detail,
+        "could not confirm pending compaction discard; retry"
+    );
+    assert!(agent.control().request_snapshot().is_ok());
+    assert!(
+        agent
+            .pending_cut(&context("live"), 0, true, &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(log.read_aux(AUX, &cancel).await.unwrap(), Some(pending));
+    assert!(
+        log.read_aux("pending_compact_write", &cancel)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(f.provider.requests.lock().unwrap().is_empty());
+    drop(agent);
+
+    let mut reopened = factory
+        .open_runtime(session(&f, log.clone(), tiny_window()), None, &cancel)
+        .await
+        .unwrap();
+    assert!(
+        reopened
+            .pending_cut(&context("reopen"), 0, true, &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(f.log.all().await, rows);
+    log.fail_unlink.store(false, Ordering::SeqCst);
+    log.fail_discard_marker.store(false, Ordering::SeqCst);
+    Box::new(reopened).close().await.unwrap();
+    assert!(log.read_aux(AUX, &cancel).await.unwrap().is_none());
+    assert!(
+        log.read_aux("pending_compact_write", &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -1599,6 +1773,152 @@ async fn failed_auto_generation_is_visible_and_next_attempt_uses_local_measureme
     Box::new(agent).close().await.unwrap();
 }
 
+#[tokio::test]
+async fn tool_pair_recovery_waits_for_confirmed_tail_and_reuses_only_results() {
+    let fixture = Fixture::new(vec![
+        call_script(vec![tool("effect", "write")]),
+        text("next"),
+    ]);
+    let owner = Arc::new(RefreshOwner::new(&fixture));
+    let cancel = CancellationToken::new();
+    let mut agent = factory_for(&fixture)
+        .open_runtime(
+            session(&fixture, fixture.log.clone(), settings()),
+            Some(owner.clone()),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    *fixture.log.fault.lock().unwrap() = Some(("assistant", Fault::Rollback));
+    fixture.log.additional_faults.store(1, Ordering::SeqCst);
+    let first = settled(
+        agent
+            .run_turn(fixture.input("failed-pair"), cancel.clone())
+            .await,
+    );
+    assert_eq!(first["subtype"], "error_during_execution");
+    assert!(first["errors"][0].as_str().unwrap().contains("effect"));
+    assert!(agent.control().request_snapshot().is_err());
+    assert_eq!(fixture.tools.invocations.load(Ordering::SeqCst), 1);
+    assert!(
+        fixture
+            .log
+            .all()
+            .await
+            .iter()
+            .all(|record| record["role"] != "tool")
+    );
+    owner.done(&fixture, &first).await;
+    let confirmed = fixture.log.all().await.last().unwrap()["uuid"].clone();
+    let second = settled(agent.run_turn(fixture.input("next-turn"), cancel).await);
+    assert_eq!(second["result"], "next");
+    let records = fixture.log.all().await;
+    let saved = records
+        .iter()
+        .find(|row| row["role"] == "assistant")
+        .unwrap();
+    assert_eq!(saved["parent_uuid"], confirmed);
+    assert_eq!(
+        records.iter().filter(|row| row["role"] == "tool").count(),
+        1
+    );
+    assert_eq!(fixture.tools.invocations.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.provider.requests.lock().unwrap().len(), 2);
+    assert_chain(&records);
+    let cuts = owner.cuts.lock().unwrap();
+    assert_eq!(cuts.len(), 2);
+    assert!(
+        cuts.iter()
+            .all(|(cut, _)| cut.cause == RefreshCause::ToolPair)
+    );
+    assert_eq!(cuts[0].0.context.request_id, "failed-pair");
+    assert_eq!(cuts[1].0.context.request_id, "next-turn");
+}
+
+#[tokio::test]
+async fn capacity_and_worker_failures_share_one_retryable_background_notice() {
+    static SLOTS: Semaphore = Semaphore::const_new(1);
+    let f = Fixture::new(vec![vec![], text("<summary>ready</summary>"), vec![]]);
+    let cancel = CancellationToken::new();
+    seed(
+        &f.log,
+        vec![
+            storage_user("before", None),
+            storage_assistant("measurement", vec![], 100),
+        ],
+    )
+    .await;
+    let mut agent = factory_for(&f)
+        .open_runtime(session(&f, f.log.clone(), tiny_window()), None, &cancel)
+        .await
+        .unwrap();
+    let occupied = SLOTS.try_acquire().unwrap();
+    *f.bus.reject.lock().unwrap() = Some("notice");
+    agent
+        .prepare_window_with_slots(&context("rejected-capacity"), false, &cancel, &SLOTS)
+        .await
+        .unwrap();
+    assert!(f.provider.requests.lock().unwrap().is_empty());
+    drop(occupied);
+    *f.bus.reject.lock().unwrap() = None;
+    let failed = context("worker-failed");
+    agent
+        .prepare_window_with_slots(&failed, false, &cancel, &SLOTS)
+        .await
+        .unwrap();
+    assert!(
+        agent
+            .pending_cut(&failed, 0, true, &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let occupied = SLOTS.try_acquire().unwrap();
+    agent
+        .prepare_window_with_slots(&context("duplicate-capacity"), false, &cancel, &SLOTS)
+        .await
+        .unwrap();
+    drop(occupied);
+    let restored = context("restored");
+    agent
+        .prepare_window_with_slots(&restored, false, &cancel, &SLOTS)
+        .await
+        .unwrap();
+    let settled_slot = tokio::time::timeout(TIMEOUT, SLOTS.acquire())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(f.log.read_aux(AUX, &cancel).await.unwrap().is_some());
+    agent.stop_compaction(&restored, true).await.unwrap();
+    assert!(f.log.read_aux(AUX, &cancel).await.unwrap().is_none());
+    drop(settled_slot);
+    let next = context("worker-failed-after-success");
+    agent
+        .prepare_window_with_slots(&next, false, &cancel, &SLOTS)
+        .await
+        .unwrap();
+    assert!(
+        agent
+            .pending_cut(&next, 0, true, &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let events = f.bus.events.lock().unwrap();
+    let warnings: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "notice")
+        .collect();
+    assert_eq!(warnings.len(), 2);
+    assert_eq!(warnings[0].request_id, "worker-failed");
+    assert_eq!(warnings[1].request_id, "worker-failed-after-success");
+    assert!(
+        warnings
+            .iter()
+            .all(|warning| warning.fields["message"] == "后台上下文压缩失败，当前上下文已保留。")
+    );
+}
+
 struct CalledProvider {
     inner: Arc<FakeProvider>,
     called: Notify,
@@ -1800,6 +2120,13 @@ async fn open_ignores_compact_batches_torn_at_root_inside_tool_pair_or_after_inp
             rows.last().unwrap()["uuid"].as_str().map(str::to_owned)
         );
         assert_eq!(log.read_aux(AUX, &cancel).await.unwrap(), Some(data));
+        assert_eq!(
+            log.read_aux("pending_compact_write", &cancel)
+                .await
+                .unwrap()
+                .unwrap()["discarded"],
+            f.log.all().await[rows.len()]["uuid"]
+        );
         let request = reopened.control().request_snapshot().unwrap();
         assert_eq!(request.prefix.messages.len(), rows.len() + 1);
         assert!(
@@ -1812,6 +2139,105 @@ async fn open_ignores_compact_batches_torn_at_root_inside_tool_pair_or_after_inp
             rows.last().unwrap()["uuid"]
         );
     }
+}
+
+#[tokio::test]
+async fn torn_compact_with_an_unwritable_discard_guard_reopens_and_can_apply_a_new_candidate() {
+    let f = Fixture::new(vec![text("<summary>new summary</summary>")]);
+    let cancel = CancellationToken::new();
+    let rows = seed(
+        &f.log,
+        vec![
+            storage_user("keep", None),
+            storage_assistant("measurement", vec![], 100),
+        ],
+    )
+    .await;
+    let pending = aux_for(&rows, "[Compact] interrupted");
+    f.log
+        .write_aux(AUX, pending.clone(), &cancel)
+        .await
+        .unwrap();
+    let log = Arc::new(ObservedDisk::new(f.log.clone()));
+    let factory = factory_for(&f);
+    let mut agent = factory
+        .open_runtime(session(&f, log.clone(), tiny_window()), None, &cancel)
+        .await
+        .unwrap();
+    log.torn_rows.store(1, Ordering::SeqCst);
+    assert!(matches!(
+        agent.run_turn(f.input("torn"), cancel.clone()).await,
+        Err(error) if error.kind == ErrorKind::WriteUncertain
+    ));
+    Box::new(agent).close().await.unwrap();
+    let torn = f.log.all().await[rows.len()]["uuid"].clone();
+    log.fail_guard_write.store(true, Ordering::SeqCst);
+    let mut reopened = factory
+        .open_runtime(session(&f, log.clone(), tiny_window()), None, &cancel)
+        .await
+        .unwrap();
+    let snapshot = reopened.control().request_snapshot().unwrap();
+    assert_eq!(
+        snapshot.prefix.messages[1].uuid.as_deref(),
+        rows[0]["uuid"].as_str()
+    );
+    assert!(
+        reopened
+            .pending_cut(&context("cold"), 0, true, &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(log.read_aux(AUX, &cancel).await.unwrap(), Some(pending));
+    assert!(
+        log.read_aux("pending_compact_write", &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    log.fail_guard_write.store(false, Ordering::SeqCst);
+    let retry = context("fresh");
+    reopened
+        .prepare_window(&retry, false, &cancel)
+        .await
+        .unwrap();
+    let cut = reopened
+        .pending_cut(&retry, 0, true, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    reopened
+        .apply_pending(&retry, cut, Vec::new(), &cancel)
+        .await
+        .unwrap();
+    Box::new(reopened).close().await.unwrap();
+    let physical = f.log.all().await;
+    assert_eq!(&physical[..rows.len()], &rows);
+    let compact = &physical[rows.len() + 1];
+    assert_ne!(compact["uuid"], torn);
+    assert_eq!(compact["sender"], "compaction");
+    let unique = physical
+        .iter()
+        .map(|row| row["uuid"].as_str().unwrap())
+        .collect::<HashSet<_>>();
+    assert_eq!(unique.len(), physical.len());
+    let reopened = factory
+        .open_runtime(session(&f, log, tiny_window()), None, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened
+            .control()
+            .request_snapshot()
+            .unwrap()
+            .prefix
+            .messages[1]
+            .uuid
+            .as_deref(),
+        compact["uuid"].as_str()
+    );
+    Box::new(reopened).close().await.unwrap();
 }
 
 #[tokio::test]
@@ -2054,6 +2480,7 @@ async fn sse_overflow(
         assert_eq!(cuts[1].0.cause, RefreshCause::Compaction);
     }
     assert!(!f.bus.kinds().contains(&"session_history_refreshed".into()));
+    assert!(!f.bus.kinds().contains(&"notice".into()) || !bridge);
     assert!(!f.log.all().await.iter().any(|row| {
         row.get("content_blocks")
             .is_some_and(|blocks| blocks.to_string().contains("draft from old attempt"))
@@ -2081,6 +2508,13 @@ async fn real_retry_and_cancel(
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"discarded draft\"}}]}\n\n",
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"not-complete\",",
         "\"function\":{\"name\":\"Write\",\"arguments\":\"{\"}}]}}]}\n\n",
+    );
+    const INCOMPLETE_ANTHROPIC: &str = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":12}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"discarded draft\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"not-complete\",\"name\":\"Write\",\"input\":{}}}\n\n",
     );
     let fixture = Fixture::new(Vec::new());
     let owner = Arc::new(RefreshOwner::new(&fixture));
@@ -2122,12 +2556,12 @@ async fn real_retry_and_cancel(
     let refresh = Arc::new(Gate::default());
     let stalled = Arc::new(Gate::default());
     let mut replies = vec![match scenario {
-        "transport" => Reply::Raw(format!(
+        "transport" | "transport-backoff-cancel" => Reply::Raw(format!(
             "{PARTIAL}data: {{\"error\":{{\"message\":\"temporary failure\"}}}}\n\n"
         )),
         "truncated-tools" => Reply::Raw(format!("{PARTIAL}data: [DONE]\n\n")),
         "interrupted-stream" => Reply::Stalled(stalled.clone(), PARTIAL),
-        _ => Reply::Raw(PARTIAL.to_owned()),
+        _ => Reply::Raw(INCOMPLETE_ANTHROPIC.to_owned()),
     }];
     if matches!(scenario, "transport" | "incomplete" | "truncated-tools") {
         replies.push(Reply::Complete("replacement", 15));
@@ -2149,6 +2583,8 @@ async fn real_retry_and_cancel(
         cancel.cancel();
     } else {
         refresh.wait().await;
+        assert_eq!(upstream.requests_for(scenario).len(), 1);
+
         assert!(control.live_snapshot().blocks.is_empty());
         assert_eq!(
             fixture
@@ -2197,6 +2633,11 @@ async fn real_retry_and_cancel(
             None
         };
         refresh.allow();
+        if scenario == "transport-backoff-cancel" {
+            fixture.bus.wait_for("notice").await;
+            assert_eq!(upstream.requests_for(scenario).len(), 1);
+            cancel.cancel();
+        }
         if scenario == "incomplete" {
             tokio::time::timeout(TIMEOUT, receipt.unwrap().confirmed())
                 .await
@@ -2214,7 +2655,7 @@ async fn real_retry_and_cancel(
         .filter(|row| row["role"] == "assistant")
         .collect();
     match scenario {
-        "interrupted-retry" => {
+        "interrupted-retry" | "transport-backoff-cancel" => {
             assert!(matches!(result.unwrap(), TurnOutcome::Interrupted));
             assert_eq!(requests.len(), 1);
             assert!(assistant.is_empty());
@@ -2250,8 +2691,12 @@ async fn real_retry_and_cancel(
             assert!(!visible.contains(&"llm_call_finished".into()));
             assert!(!visible.contains(&"session_history_refreshed".into()));
             assert_eq!(fixture.tools.invocations.load(Ordering::SeqCst), 0);
-            if scenario != "transport" {
+            {
                 let events = fixture.bus.events.lock().unwrap();
+                assert_eq!(
+                    events.iter().filter(|event| event.kind == "notice").count(),
+                    1
+                );
                 let warning = events
                     .iter()
                     .position(|event| event.kind == "notice")
@@ -2263,12 +2708,13 @@ async fn real_retry_and_cancel(
                 assert!(warning < last_text);
                 assert_eq!(events[warning].fields["attempt"], 1);
                 assert_eq!(events[warning].fields["max_attempts"], 1);
+                assert_eq!(events[warning].fields["retry_in_s"], 0.0);
             }
             if scenario == "transport" {
                 assert_eq!(requests[0], requests[1]);
                 agent.take_up_configuration().await.unwrap();
             } else if scenario == "incomplete" {
-                let system = requests[1]["messages"][0].to_string();
+                let system = requests[1]["system"].to_string();
                 assert!(system.contains("settings queued at the draft cut"));
                 assert!(system.contains("rules loaded during retry"));
             } else {
@@ -2921,7 +3367,10 @@ async fn real_reload_during_tool_reminder(
     }
 }
 
-struct BufferedCall(Arc<dyn ModelProvider>);
+struct BufferedCall {
+    provider: Arc<dyn ModelProvider>,
+    cancel_on_error: Option<CancellationToken>,
+}
 
 #[async_trait]
 impl ModelProvider for BufferedCall {
@@ -2930,10 +3379,18 @@ impl ModelProvider for BufferedCall {
         request: ModelRequest,
         cancel: CancellationToken,
     ) -> Result<ModelCall> {
-        let call = self.0.generate(request, cancel).await?;
+        let call = self.provider.generate(request, cancel).await?;
         let frames = call.frames.collect::<Vec<_>>().await;
+        let cancel_on_error = self.cancel_on_error.clone();
+        let frames = stream::iter(frames).inspect(move |frame| {
+            if frame.is_err()
+                && let Some(cancel) = &cancel_on_error
+            {
+                cancel.cancel();
+            }
+        });
         Ok(ModelCall {
-            frames: Box::pin(stream::iter(frames)),
+            frames: Box::pin(frames),
             progress: call.progress,
         })
     }
@@ -2965,7 +3422,10 @@ async fn real_error_during_cancel(
             &fixture,
             root,
             config,
-            Arc::new(BufferedCall(provider.clone())),
+            Arc::new(BufferedCall {
+                provider: provider.clone(),
+                cancel_on_error: None,
+            }),
         );
         let mut opts = settings();
         opts.model = config.current().unwrap().model(model).unwrap();
@@ -2996,5 +3456,374 @@ async fn real_error_during_cancel(
         } else {
             assert!(assistant.is_none());
         }
+    }
+}
+
+async fn real_structured_error_during_cancel(
+    root: &Path,
+    config: &Arc<crate::config::ConfigService>,
+    provider: &Arc<dyn ModelProvider>,
+    upstream: &Upstream,
+) {
+    for (model, overflow) in [
+        ("terminal-overflow-cancel", true),
+        ("terminal-incomplete-cancel", false),
+    ] {
+        let fixture = Fixture::new(Vec::new());
+        let owner = Arc::new(RefreshOwner::new(&fixture));
+        owner.pending.lock().unwrap().push("still-queued".into());
+        let cancel = CancellationToken::new();
+        let factory = integrated_fixture(
+            &fixture,
+            root,
+            config,
+            Arc::new(BufferedCall {
+                provider: provider.clone(),
+                cancel_on_error: Some(cancel.clone()),
+            }),
+        );
+        let mut opts = settings();
+        opts.model = config.current().unwrap().model(model).unwrap();
+        opts.tool_refs.clear();
+        let mut agent = factory
+            .open_runtime(
+                session(&fixture, fixture.log.clone(), opts),
+                Some(owner.clone()),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let reply = if overflow {
+            Reply::StreamOverflow { draft: true }
+        } else {
+            let block = json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"discarded draft"}});
+            Reply::Raw(format!("data: {block}\n\n"))
+        };
+        upstream.script(model, true, vec![reply]);
+        let outcome = agent.run_turn(fixture.input(model), cancel).await.unwrap();
+        if overflow {
+            let payload = settled(Ok(outcome));
+            assert_eq!(payload["subtype"], "error_during_execution");
+            assert!(
+                payload["errors"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("context length exceeded")
+            );
+        } else {
+            assert!(matches!(outcome, TurnOutcome::Interrupted));
+        }
+        assert_eq!(upstream.requests_for(model).len(), 1);
+        assert!(fixture.bus.kinds().contains(&"text".into()));
+        {
+            let cuts = owner.cuts.lock().unwrap();
+            let [(cut, pending)] = cuts.as_slice() else {
+                panic!("expected one confirmed draft reset")
+            };
+            assert_eq!(cut.context.request_id, model);
+            assert!(matches!(
+                cut.cause,
+                RefreshCause::ProviderRetry {
+                    attempt: Some(1),
+                    reset: 1
+                }
+            ));
+            assert!(cut.committed_input_ids.is_empty());
+            assert_eq!(pending, &[String::from("still-queued")]);
+        }
+
+        assert!(
+            fixture
+                .log
+                .all()
+                .await
+                .iter()
+                .all(|row| row["role"] != "assistant")
+        );
+        Box::new(agent).close().await.unwrap();
+    }
+}
+
+struct PauseRetryFrames {
+    provider: Arc<dyn ModelProvider>,
+    pause: Arc<Gate>,
+}
+
+#[async_trait]
+impl ModelProvider for PauseRetryFrames {
+    async fn generate(
+        &self,
+        request: ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<ModelCall> {
+        self.provider.generate(request, cancel).await
+    }
+
+    async fn generate_observed(
+        &self,
+        request: ModelRequest,
+        request_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<ProviderCall> {
+        let ProviderCall {
+            mut frames,
+            progress,
+        } = self
+            .provider
+            .generate_observed(request, request_id, cancel)
+            .await?;
+        let work = progress.clone();
+        let pause = self.pause.clone();
+        let frames = async_stream::stream! {
+            let mut paused = false;
+            while let Some(frame) = frames.next().await {
+                assert!(!matches!(frame, Ok(ProviderFrame::Retry(_))));
+                let text = matches!(frame, Ok(ProviderFrame::Model(ModelFrame::Text(_))));
+                yield frame;
+                if text && !paused {
+                    paused = true;
+                    tokio::time::timeout(TIMEOUT, async {
+                        while work.discarded_attempt() != Some(1) {
+                            tokio::task::yield_now().await;
+                        }
+                    }).await.unwrap();
+                    pause.block().await;
+                }
+            }
+        };
+        Ok(ProviderCall {
+            frames: Box::pin(frames),
+            progress,
+        })
+    }
+}
+
+async fn real_cancel_with_full_retry_queue(
+    root: &Path,
+    config: &Arc<crate::config::ConfigService>,
+    upstream: &Upstream,
+) {
+    let model = "transport-full-queue-cancel";
+    let fixture = Fixture::new(Vec::new());
+    let owner = Arc::new(RefreshOwner::new(&fixture));
+    owner.pending.lock().unwrap().push("still-queued".into());
+    let cancel = CancellationToken::new();
+    let provider = crate::provider::new_with_admin(config.current().unwrap(), 1, None);
+    let pause = Arc::new(Gate::default());
+    let managed = provider.managed();
+    let factory = integrated_fixture(
+        &fixture,
+        root,
+        config,
+        Arc::new(PauseRetryFrames {
+            provider: managed.port,
+            pause: pause.clone(),
+        }),
+    );
+    let mut opts = settings();
+    opts.model = config.current().unwrap().model(model).unwrap();
+    opts.tool_refs.clear();
+    let mut agent = factory
+        .open_runtime(
+            session(&fixture, fixture.log.clone(), opts),
+            Some(owner.clone()),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    // After the consumer takes AttemptStarted and one text frame, eight deltas fill the Provider queue.
+    let mut sse = (0..9)
+        .map(|index| {
+            let delta = json!({"choices":[{"delta":{"content":format!("discarded {index}")}}]});
+            format!("data: {delta}\n\n")
+        })
+        .collect::<String>();
+    sse.push_str("data: {\"error\":{\"type\":\"overloaded_error\"}}\n\n");
+    upstream.script(model, true, vec![Reply::Raw(sse)]);
+    let input = fixture.input(model);
+    let turn_cancel = cancel.clone();
+    let task = tokio::spawn(async move { agent.run_turn(input, turn_cancel).await });
+    pause.wait().await;
+    assert_eq!(provider.inflight()["backed-off"], 1);
+    assert_eq!(upstream.requests_for(model).len(), 1);
+    cancel.cancel();
+    tokio::time::timeout(TIMEOUT, async {
+        while provider.inflight()["backed-off"] != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    pause.allow();
+    let outcome = tokio::time::timeout(TIMEOUT, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Interrupted));
+    {
+        let cuts = owner.cuts.lock().unwrap();
+        let [(cut, pending)] = cuts.as_slice() else {
+            panic!("expected one confirmed draft reset")
+        };
+        assert_eq!(cut.context.request_id, model);
+        assert!(matches!(
+            cut.cause,
+            RefreshCause::ProviderRetry {
+                attempt: Some(1),
+                reset: 1
+            }
+        ));
+        assert!(cut.committed_input_ids.is_empty());
+        assert_eq!(pending, &[String::from("still-queued")]);
+    }
+
+    assert!(
+        fixture
+            .log
+            .all()
+            .await
+            .iter()
+            .all(|row| row["role"] != "assistant")
+    );
+    assert_eq!(upstream.requests_for(model).len(), 1);
+    assert!(!fixture.bus.kinds().contains(&"notice".into()));
+    managed.shutdown.shutdown().await.unwrap();
+}
+
+async fn real_terminal_draft_refresh(
+    root: &Path,
+    config: &Arc<crate::config::ConfigService>,
+    provider: &Arc<dyn ModelProvider>,
+    upstream: &Upstream,
+) {
+    for model in [
+        "final-clipped-text",
+        "final-incomplete-anthropic",
+        "double-overflow-openai",
+        "double-overflow-anthropic",
+    ] {
+        let fixture = Fixture::new(Vec::new());
+        let owner = Arc::new(RefreshOwner::new(&fixture));
+        let factory = new_integrated(
+            AgentDependencies {
+                config: config.clone(),
+                provider: provider.clone(),
+                tools: fixture.tools.clone(),
+                cache: crate::provider::cache_ledger(Db::open(Path::new(":memory:"))),
+                spills: Arc::new(OptionalPorts {
+                    path: root.join("spill"),
+                    fail_spill: false,
+                }),
+            },
+            config.clone(),
+            owner.clone(),
+            Arc::default(),
+        )
+        .unwrap();
+        *owner.pending.lock().unwrap() = vec!["another-input".into()];
+        let overflow = model.starts_with("double-overflow");
+        let clipped = model == "final-clipped-text";
+        let (replies, cuts) = if overflow {
+            seed(
+                &fixture.log,
+                vec![
+                    storage_user("older context", None),
+                    storage_assistant("old answer", vec![], 25),
+                ],
+            )
+            .await;
+            upstream.script(
+                model,
+                false,
+                vec![Reply::Complete(
+                    "<summary>one confirmed compact</summary>",
+                    23,
+                )],
+            );
+            (
+                vec![
+                    Reply::StreamOverflow { draft: true },
+                    Reply::StreamOverflow { draft: true },
+                ],
+                3,
+            )
+        } else if clipped {
+            let frame = json!({"choices":[{"delta":{"content":"saved clipped text", "tool_calls":[{"index":0,"id":"partial","function":{"name":"Write","arguments":"{"}}]}}]});
+            (vec![Reply::Raw(format!("data: {frame}\n\n"))], 1)
+        } else {
+            let frame = json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"discarded incomplete response"}});
+            let raw = format!("data: {frame}\n\n");
+            (vec![Reply::Raw(raw.clone()), Reply::Raw(raw)], 2)
+        };
+        upstream.script(model, true, replies);
+        let mut opts = settings();
+        opts.model = config.current().unwrap().model(model).unwrap();
+        let cancel = CancellationToken::new();
+        let mut agent = factory
+            .open_controlled(session(&fixture, fixture.log.clone(), opts), &cancel)
+            .await
+            .unwrap();
+        let gate = Arc::new(Gate::default());
+        if clipped {
+            *owner.refresh_gate.lock().unwrap() = Some(gate.clone());
+        }
+        let control = agent.session_control();
+        let input = fixture.input(model);
+        let task = tokio::spawn(async move {
+            let outcome = agent.run_turn(input, cancel).await;
+            Box::new(agent).close().await.unwrap();
+            outcome
+        });
+        if clipped {
+            gate.wait().await;
+            assert!(
+                !fixture
+                    .log
+                    .all()
+                    .await
+                    .iter()
+                    .any(|row| row.get("type").is_some_and(|kind| kind == "turn_result"))
+            );
+            gate.allow();
+        }
+        let result = settled(tokio::time::timeout(TIMEOUT, task).await.unwrap().unwrap());
+        assert_eq!(result["subtype"], "error_during_execution");
+        let detail = result["errors"][0].as_str().unwrap();
+        let (expected_requests, expected_error) = if overflow {
+            (3, "context length exceeded")
+        } else if clipped {
+            (1, "text was saved")
+        } else {
+            (2, "invalid generation")
+        };
+        assert!(detail.contains(expected_error), "{detail}");
+        assert_eq!(upstream.requests_for(model).len(), expected_requests);
+        let rows = fixture.log.all().await;
+        assert_eq!(rows.last().unwrap()["type"], "turn_result");
+        let rows = rows
+            .iter()
+            .map(|row| serde_json::to_string(row).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!rows.contains("discarded"));
+        assert_eq!(rows.contains("saved clipped text"), clipped);
+        assert_eq!(fixture.tools.invocations.load(Ordering::SeqCst), 0);
+        assert!(control.live_snapshot().blocks.is_empty());
+        let refreshes = owner.cuts.lock().unwrap();
+        assert_eq!(refreshes.len(), cuts);
+        assert!(
+            refreshes
+                .iter()
+                .all(|(cut, pending)| cut.committed_input_ids.is_empty()
+                    && pending == &["another-input"])
+        );
+        assert!(matches!(
+            refreshes.last().unwrap().0.cause,
+            RefreshCause::ProviderRetry {
+                attempt: Some(1),
+                ..
+            }
+        ));
     }
 }

@@ -1500,5 +1500,64 @@ async fn provider_admission_bounds_calls_and_outgoing_bodies() {
     );
 }
 
+#[tokio::test]
+async fn structured_overflow_is_terminal_and_does_not_expose_upstream_details() {
+    for protocol in [Protocol::OpenAi, Protocol::Anthropic] {
+        let overflow = match protocol {
+            Protocol::OpenAi => json!({"code":"context_length_exceeded","message":SECRET}),
+            Protocol::Anthropic => {
+                json!({"type":"invalid_request_error","message":format!("prompt is too long: {SECRET}")})
+            }
+        };
+        let long = match protocol {
+            Protocol::OpenAi => {
+                json!({"code":"context_length_exceeded","message":SECRET.repeat(500)})
+            }
+            Protocol::Anthropic => {
+                json!({"type":"invalid_request_error","message":format!("prompt is too long: {}", SECRET.repeat(500))})
+            }
+        };
+        let mut server = Server::start([
+            Reply::json(json!({"type":"error","error":overflow}), 400),
+            Reply::sse([event(json!({"type":"error","error":overflow}))]),
+            Reply::json(json!({"type":"error","error":long}), 400),
+            Reply::json(json!({"error":{"type":"authentication_error","message":SECRET},"info":"context_length_exceeded"}), 400),
+        ]).await;
+        let managed = managed(config(
+            &server.url(""),
+            protocol,
+            json!({"max_retries":1,"max_retry_delay":0}),
+        ));
+        for (is_streaming, expected) in [(false, true), (true, true), (false, true), (false, false)]
+        {
+            let mut outbound = request("overflow", vec![]);
+            outbound.stream = is_streaming;
+            let mut call = managed
+                .port
+                .generate_observed(
+                    outbound,
+                    Some("overflow-request".into()),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                call.frames.next().await.unwrap().unwrap(),
+                ProviderFrame::Model(ModelFrame::AttemptStarted(1))
+            ));
+            let error = match call.frames.next().await.unwrap() {
+                Ok(_) => panic!("overflow or terminal 400 re-entered the transport retry stack"),
+                Err(error) => error,
+            };
+            assert_eq!(is_context_overflow(&error), expected);
+            assert!(!error.to_string().contains(SECRET));
+            assert_eq!(error.detail.contains("context length exceeded"), expected);
+            assert!(call.frames.next().await.is_none());
+            assert_eq!(server.seen().await.body["stream"], is_streaming);
+        }
+        managed.shutdown.shutdown().await.unwrap();
+    }
+}
+
 mod reload;
 mod seam;

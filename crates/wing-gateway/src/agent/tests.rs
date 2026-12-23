@@ -890,15 +890,14 @@ fn assert_chain(records: &[Document]) {
     }
 }
 
-async fn run_roundtrip(base: Option<&Path>) {
+async fn run_roundtrip(base: Option<&[u8]>) {
     let fixture = Fixture::new(vec![
         call_script(vec![tool("fresh-call", "write")]),
         text("file read and saved"),
         text("continued after reopening"),
     ]);
     if let Some(base) = base {
-        let bytes = tokio::fs::read(base).await.unwrap();
-        tokio::fs::write(&fixture.log.path, bytes).await.unwrap();
+        tokio::fs::write(&fixture.log.path, base).await.unwrap();
     }
     let mut agent = fixture.open(settings()).await;
     let mut request = fixture.input("s4-first");
@@ -963,8 +962,8 @@ async fn run_roundtrip(base: Option<&Path>) {
     );
     let position = |kind| kinds.iter().position(|seen| seen == kind).unwrap();
     assert!(position("tool_call") < position("diff_content"));
-    assert!(position("diff_content") < position("assistant_turn"));
-    assert!(position("assistant_turn") < position("tool_result_turn"));
+    assert!(position("assistant_turn") < position("tool_call"));
+    assert!(position("diff_content") < position("tool_result_turn"));
     assert!(
         !kinds
             .iter()
@@ -1009,12 +1008,14 @@ async fn run_roundtrip(base: Option<&Path>) {
             assert!(messages.iter().any(|m| matches!(&m.content, ModelContent::Assistant(blocks) if blocks.iter().any(|block| matches!(block, ContentBlock::Text(body) if body == text)))));
         }
     }
-    if base.is_some()
-        && let Some(out) = std::env::var_os("WING_S4_EVIDENCE")
-    {
-        let path = PathBuf::from(out).join("roundtrip.jsonl");
-        tokio::fs::copy(&fixture.log.path, &path).await.unwrap();
-        println!("Rust candidate appended history at {}", path.display());
+    if let Some(base) = base {
+        let history = tokio::fs::read(&fixture.log.path).await.unwrap();
+        assert!(history.starts_with(base));
+        if let Some(out) = std::env::var_os("WING_S4_EVIDENCE") {
+            let path = PathBuf::from(out).join("roundtrip.jsonl");
+            tokio::fs::write(&path, history).await.unwrap();
+            println!("Rust candidate appended history at {}", path.display());
+        }
     }
 }
 
@@ -1024,11 +1025,12 @@ async fn full_turn_real_file_and_cold_reopen() {
 }
 
 #[tokio::test]
-#[ignore = "requires the real BASE Python gateway sample at WING_S4_BASE_HISTORY"]
 async fn base_python_history_roundtrip() {
-    let path =
-        PathBuf::from(std::env::var_os("WING_S4_BASE_HISTORY").expect("BASE disk sample path"));
-    run_roundtrip(Some(&path)).await;
+    run_roundtrip(Some(include_bytes!("fixtures/base-history.jsonl"))).await;
+    if let Some(path) = std::env::var_os("WING_S4_BASE_HISTORY") {
+        let original = tokio::fs::read(path).await.unwrap();
+        run_roundtrip(Some(&original)).await;
+    }
 }
 
 #[tokio::test]
@@ -1119,6 +1121,226 @@ async fn ask_expires_and_keeps_a_tool_result() {
     }));
 }
 
+fn use_real_builtin_tools(fixture: &mut Fixture) {
+    let config = Arc::new(Config(object(json!({"steer": true, "retries": 1}))));
+    let optional = Arc::new(OptionalPorts {
+        path: fixture.temp.path().join("spill.txt"),
+        fail_spill: false,
+    });
+    let tools = crate::tools::new_with_bash_timing(config.clone(), optional.clone()).unwrap();
+    fixture.factory = new(AgentDependencies {
+        config,
+        provider: fixture.provider.clone(),
+        tools,
+        cache: optional.clone(),
+        spills: optional,
+    })
+    .unwrap();
+}
+
+#[tokio::test]
+async fn bash_result_counts_approval_time_without_extending_process_timing() {
+    let mut fixture = Fixture::new(vec![
+        call_script(vec![ContentBlock::ToolUse(ToolCall {
+            id: "bash".into(),
+            name: "Bash".into(),
+            arguments: object(json!({"command": "printf ran > marker", "timeout": 1})),
+            arguments_error: None,
+        })]),
+        text("handled"),
+    ]);
+    use_real_builtin_tools(&mut fixture);
+    let mut policy = settings();
+    policy.tool_refs = vec!["Bash".into()];
+    policy.yolo = false;
+    let mut agent = fixture.open(policy).await;
+    let control = agent.control();
+    let input = fixture.input("bash-approval");
+    let task = tokio::spawn(async move { agent.run_turn(input, CancellationToken::new()).await });
+    fixture.bus.wait_for("ask").await;
+    let marker = fixture.temp.path().join("marker");
+    assert!(!marker.exists());
+    assert!(
+        !fixture
+            .bus
+            .kinds()
+            .contains(&"tool_execution_timing".into())
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    control
+        .answer(
+            FeedbackAnswer {
+                context: context("approve"),
+                tool_call_id: "bash".into(),
+                content: "Dangerous command: y".into(),
+                origin_session_id: None,
+            },
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled(task.await.unwrap())["subtype"], "success");
+    assert_eq!(tokio::fs::read_to_string(marker).await.unwrap(), "ran");
+    let events = fixture.bus.events.lock().unwrap();
+    let timings: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "tool_execution_timing")
+        .collect();
+    assert_eq!(timings.len(), 2);
+    assert_eq!(timings[0].fields["timing"]["running"], true);
+    let finish = &timings[1].fields["timing"];
+    assert_eq!(finish["running"], false);
+    assert_eq!(finish["timeout_secs"].as_f64(), Some(1.0));
+    let result = events
+        .iter()
+        .find(|event| event.kind == "tool_call_result")
+        .unwrap();
+    assert_eq!(result.fields["tool_call_id"], "bash");
+    assert_eq!(result.fields["tool_success"], true);
+    assert!(
+        result.fields["duration_ms"].as_u64().unwrap()
+            >= finish["elapsed_ms"].as_u64().unwrap() + 50
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelling_real_bash_reaps_process_without_an_invented_timing_end() {
+    let mut fixture = Fixture::new(vec![call_script(vec![ContentBlock::ToolUse(ToolCall {
+        id: "bash-cancel".into(),
+        name: "Bash".into(),
+        arguments: object(json!({"command": "printf '%s' $$ > pid; exec sleep 30", "timeout": 30})),
+        arguments_error: None,
+    })])]);
+    use_real_builtin_tools(&mut fixture);
+    let mut policy = settings();
+    policy.tool_refs = vec!["Bash".into()];
+    let mut agent = fixture.open(policy).await;
+    let input = fixture.input("bash-cancel");
+    let cancel = CancellationToken::new();
+    let child = cancel.clone();
+    let task = tokio::spawn(async move { agent.run_turn(input, child).await });
+    fixture.bus.wait_for("tool_execution_timing").await;
+    let pid_file = fixture.temp.path().join("pid");
+    let pid = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(text) = tokio::fs::read_to_string(&pid_file).await
+                && let Ok(pid) = text.parse::<i32>()
+            {
+                break nix::unistd::Pid::from_raw(pid);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    cancel.cancel();
+    assert!(matches!(
+        task.await.unwrap().unwrap(),
+        TurnOutcome::Interrupted
+    ));
+    assert_eq!(
+        nix::sys::signal::kill(pid, None),
+        Err(nix::errno::Errno::ESRCH)
+    );
+    let events = fixture.bus.events.lock().unwrap();
+    let clocks: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "tool_execution_timing")
+        .collect();
+    assert_eq!(clocks.len(), 1);
+    assert_eq!(clocks[0].fields["timing"]["running"], true);
+    let result = events
+        .iter()
+        .find(|e| e.kind == "tool_result_turn")
+        .unwrap();
+    assert_eq!(result.fields["interrupted"], true);
+}
+
+#[tokio::test]
+async fn real_write_keeps_the_original_fact_error_and_confirmed_file() {
+    for fault in [Some(Fault::Rollback), None, Some(Fault::Uncertain)] {
+        let mut fixture = Fixture::new(vec![
+            call_script(vec![ContentBlock::ToolUse(ToolCall {
+                id: "native-write".into(),
+                name: "Write".into(),
+                arguments: object(json!({"path": "native.txt", "content": "native side effect"})),
+                arguments_error: None,
+            })]),
+            text("recovered"),
+        ]);
+        use_real_builtin_tools(&mut fixture);
+        let mut agent = fixture.open(settings()).await;
+        if let Some(fault) = fault {
+            *fixture.log.fault.lock().unwrap() = Some(("diff_content", fault));
+        } else {
+            *fixture.bus.reject.lock().unwrap() = Some("diff_content");
+        }
+        let outcome = agent
+            .run_turn(fixture.input("native-write"), CancellationToken::new())
+            .await;
+        let path = fixture.temp.path().join("native.txt");
+        assert_eq!(
+            tokio::fs::read_to_string(&path).await.unwrap(),
+            "native side effect"
+        );
+        let records = fixture.log.all().await;
+        let results: Vec<_> = records.iter().filter(|row| row["role"] == "tool").collect();
+        let facts = records
+            .iter()
+            .filter(|row| row.get("type").and_then(Value::as_str) == Some("diff_content"))
+            .count();
+        if fault == Some(Fault::Uncertain) {
+            assert!(matches!(outcome, Err(error) if error.kind == ErrorKind::WriteUncertain));
+            assert_eq!(facts, 1);
+            assert!(results.is_empty());
+            assert!(
+                matches!(agent.run_turn(fixture.input("fenced"), CancellationToken::new()).await,
+                Err(error) if error.kind == ErrorKind::WriteUncertain)
+            );
+            continue;
+        }
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["tool_call_id"], "native-write");
+        assert!(
+            results[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("File change already committed")
+        );
+        if fault == Some(Fault::Rollback) {
+            assert_eq!(settled(outcome)["subtype"], "error_during_execution");
+            assert_eq!(facts, 0);
+        } else {
+            assert!(matches!(outcome, Err(error) if error.kind == ErrorKind::Lagged));
+            assert_eq!(facts, 1);
+        }
+        *fixture.bus.reject.lock().unwrap() = None;
+        assert_eq!(
+            settled(
+                agent
+                    .run_turn(fixture.input("real-next"), CancellationToken::new())
+                    .await
+            )["result"],
+            "recovered"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&path).await.unwrap(),
+            "native side effect"
+        );
+        assert_eq!(
+            fixture
+                .log
+                .all()
+                .await
+                .iter()
+                .filter(|row| row["role"] == "tool")
+                .count(),
+            1
+        );
+    }
+}
+
 #[tokio::test]
 async fn interruption_waits_for_executor_and_keeps_confirmed_sibling() {
     let fixture = Fixture::new(vec![
@@ -1137,7 +1359,34 @@ async fn interruption_waits_for_executor_and_keeps_confirmed_sibling() {
     fixture.tools.hold.notified().await;
     assert_eq!(control.live_snapshot().blocks.len(), 2);
     assert_eq!(control.live_snapshot().attempt, Some(1));
-    fixture.bus.wait_for("tool_call_result").await;
+    fixture.bus.wait_for("tool_result_turn").await;
+    {
+        let events = fixture.bus.events.lock().unwrap();
+        let assistant = events
+            .iter()
+            .position(|event| event.kind == "assistant_turn")
+            .unwrap();
+        let started = events
+            .iter()
+            .position(|event| event.kind == "tool_call")
+            .unwrap();
+        let fast = events
+            .iter()
+            .position(|event| event.kind == "tool_call_result")
+            .unwrap();
+        assert!(assistant < started && started < fast);
+        assert_eq!(events[fast].fields["tool_call_id"], "written");
+        assert_eq!(events[fast + 1].kind, "tool_result_turn");
+        assert_eq!(events[fast + 1].fields["tool_use_id"], "written");
+    }
+    assert!(
+        !fixture
+            .log
+            .all()
+            .await
+            .iter()
+            .any(|row| row["role"] == "tool")
+    );
     cancel.cancel();
     fixture.tools.exited.notified().await;
     assert!(!task.is_finished());
@@ -1146,6 +1395,26 @@ async fn interruption_waits_for_executor_and_keeps_confirmed_sibling() {
     assert!(matches!(result.unwrap(), TurnOutcome::Interrupted));
     let mut records = fixture.log.all().await;
     assert_chain(&records);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|row| row["role"] == "tool")
+            .map(|row| row["tool_call_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["blocked", "written"]
+    );
+    {
+        let events = fixture.bus.events.lock().unwrap();
+        let results: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "tool_result_turn")
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].fields["tool_use_id"], "written");
+        assert!(!results[0].fields.contains_key("interrupted"));
+        assert_eq!(results[1].fields["tool_use_id"], "blocked");
+        assert_eq!(results[1].fields["interrupted"], true);
+    }
     assert!(records.iter().any(|r| {
         r.get("tool_call_id").is_some_and(|id| id == "blocked")
             && r.get("content")
@@ -1279,6 +1548,31 @@ async fn invalid_generations_retry_without_saving_reasoning_only() {
             .count(),
         2
     );
+}
+
+#[tokio::test]
+async fn logical_generations_use_the_configured_retry_budget() {
+    let scripts = (0..33)
+        .map(|_| vec![completed(Vec::new(), "stop", false)])
+        .chain(std::iter::once(text("recovered after 33 retries")))
+        .collect();
+    let fixture = Fixture::policy(scripts, true, 33);
+    let mut agent = fixture.open(settings()).await;
+    let result = settled(
+        agent
+            .run_turn(fixture.input("configured-budget"), CancellationToken::new())
+            .await,
+    );
+    assert_eq!(result["result"], "recovered after 33 retries");
+    assert_eq!(fixture.provider.requests.lock().unwrap().len(), 34);
+    let events = fixture.bus.events.lock().unwrap();
+    let notices: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "notice")
+        .collect();
+    assert_eq!(notices.len(), 33);
+    assert_eq!(notices[32].fields["attempt"], 33);
+    assert_eq!(notices[32].fields["max_attempts"], 33);
 }
 
 #[tokio::test]
@@ -1482,6 +1776,102 @@ async fn fact_failure_and_broadcast_failure_keep_real_effect_but_differ_on_disk(
         );
         assert_chain(&rows);
     }
+}
+
+#[tokio::test]
+async fn rejected_tool_result_publication_does_not_repeat_a_committed_write() {
+    let fixture = Fixture::new(vec![
+        call_script(vec![tool("written", "write")]),
+        text("recovered"),
+    ]);
+    let mut agent = fixture.open(settings()).await;
+    *fixture.bus.reject.lock().unwrap() = Some("tool_call_result");
+    let outcome = agent
+        .run_turn(fixture.input("write"), CancellationToken::new())
+        .await;
+    assert!(
+        matches!(outcome, Err(error) if error.kind == ErrorKind::Lagged
+        && error.detail.contains("tool written result publication failed"))
+    );
+    assert_eq!(
+        tokio::fs::read_to_string(fixture.temp.path().join("written.txt"))
+            .await
+            .unwrap(),
+        "real file output"
+    );
+    let records = fixture.log.all().await;
+    let tool_results: Vec<_> = records.iter().filter(|row| row["role"] == "tool").collect();
+    assert_eq!(tool_results.len(), 1);
+    assert_eq!(tool_results[0]["tool_call_id"], "written");
+    assert_eq!(tool_results[0]["tool_success"], true);
+    assert_chain(&records);
+
+    *fixture.bus.reject.lock().unwrap() = None;
+    let outcome = agent
+        .run_turn(fixture.input("next input"), CancellationToken::new())
+        .await;
+    assert_eq!(settled(outcome)["result"], "recovered");
+    assert_eq!(fixture.tools.invocations.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn invalid_steer_releases_to_the_inbox_without_fencing_history() {
+    let fixture = Fixture::new(vec![
+        call_script(vec![tool("executed", "failed")]),
+        text("next"),
+    ]);
+    let mut rejected = message("rejected-steer");
+    rejected.content.clear();
+    fixture.pending.lock().unwrap().messages.push(rejected);
+    let mut agent = fixture.open(settings()).await;
+    let outcome = settled(
+        agent
+            .run_turn(fixture.input("start"), CancellationToken::new())
+            .await,
+    );
+    assert_eq!(outcome["subtype"], "error_during_execution");
+    assert!(
+        outcome["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("message content or media is required")
+    );
+    assert!(agent.control().request_snapshot().is_ok());
+    let dropped = {
+        let mut inbox = fixture.pending.lock().unwrap();
+        assert_eq!(inbox.dispositions, [SteerDisposition::Retry]);
+        std::mem::take(&mut inbox.messages)
+    };
+    assert_eq!(dropped[0].context.request_id, "rejected-steer");
+    fixture.owner_done(&outcome).await;
+    let mut input = fixture.input("rejected-steer");
+    input.messages = dropped;
+    assert_eq!(
+        settled(agent.run_turn(input, CancellationToken::new()).await)["subtype"],
+        "error_during_execution"
+    );
+    assert!(
+        fixture
+            .bus
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "user_messages_dropped"
+                && event.fields["origin_request_ids"] == json!(["rejected-steer"]))
+    );
+    assert_eq!(fixture.provider.requests.lock().unwrap().len(), 1);
+    let result = settled(
+        agent
+            .run_turn(fixture.input("fresh"), CancellationToken::new())
+            .await,
+    );
+    assert_eq!(result["result"], "next");
+    let records = fixture.log.all().await;
+    assert!(records.iter().all(
+        |record| record.get("origin_request_id").and_then(Value::as_str) != Some("rejected-steer")
+    ));
+    assert_chain(&records);
 }
 
 #[tokio::test]
@@ -2112,6 +2502,11 @@ async fn ask_settlement_rollback_reports_the_accepted_answer_once() {
             .any(|r| r["role"] == "tool" && r["content"] == "yes")
     );
     let events = fixture.bus.events.lock().unwrap();
+    assert!(
+        events
+            .iter()
+            .all(|event| event.kind != "tool_execution_timing")
+    );
     let reports = events
         .iter()
         .filter(|event| event.kind == "ask_settled")
@@ -2699,6 +3094,17 @@ async fn failed_provider_cache_report_still_keeps_assistant_result() {
     );
     assert_eq!(payload["result"], "answer");
     let events = fixture.bus.events.lock().unwrap();
+    let notices: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "notice")
+        .collect();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(
+        notices[0].fields["message"],
+        "Main model cache observation could not be recorded."
+    );
+    assert!(!events.iter().any(|event| event.kind == "error"));
+
     assert_eq!(
         events
             .iter()
@@ -2795,6 +3201,35 @@ async fn tool_output_beyond_live_budget_uses_same_spill_preview() {
         .unwrap();
     assert_eq!(receipt.fields["tool_result"], record);
     assert!(record.contains("... [truncated"));
+}
+
+#[tokio::test]
+async fn compact_boundary_on_another_branch_cannot_replace_confirmed_history() {
+    let fixture = Fixture::new(vec![]);
+    let agent = fixture.open(settings()).await;
+    let mut prior = message_record("user", object(json!({"content": "confirmed"})));
+    prior.insert("uuid".into(), json!("old"));
+    let mut candidate = message_record(
+        "user",
+        object(json!({
+            "sender": "compaction",
+            "content": "[Compact] incomplete",
+            "unzip_last_uuid": "old",
+            "usage_boundary_uuid": "old",
+        })),
+    );
+    candidate.insert("uuid".into(), json!("195e87f8-23f4-544e-9f72-69e0cdb4b13e"));
+    let cancel = CancellationToken::new();
+    fixture
+        .log
+        .append(vec![prior, candidate], &cancel)
+        .await
+        .unwrap();
+    agent.close().await.unwrap();
+    let reopened = fixture.open(settings()).await;
+    let snapshot = reopened.control().request_snapshot().unwrap();
+    assert_eq!(snapshot.prefix.messages.len(), 2);
+    assert_eq!(snapshot.prefix.messages[1].uuid.as_deref(), Some("old"));
 }
 
 #[tokio::test]

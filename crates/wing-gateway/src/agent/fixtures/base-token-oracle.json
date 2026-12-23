@@ -1,0 +1,56 @@
+[
+  {
+    "message": {
+      "role": "user",
+      "media": [
+        {
+          "id": "png",
+          "mime": "image/png",
+          "bytes": 10,
+          "width": 1500,
+          "height": 1
+        }
+      ],
+      "content": ""
+    },
+    "tokens": 5
+  },
+  {
+    "message": {
+      "role": "tool",
+      "media": [
+        {
+          "id": "png",
+          "mime": "image/png",
+          "bytes": 10,
+          "width": 1500,
+          "height": 1
+        }
+      ],
+      "tool_call_id": "tool",
+      "content": "visual check"
+    },
+    "tokens": 18
+  },
+  {
+    "message": {
+      "role": "user",
+      "content": "混合 escaping 'quote'\n with emoji 🦀 and \\ backslash"
+    },
+    "tokens": 23
+  },
+  {
+    "message": {
+      "role": "user",
+      "content": "​​​​​​​​​​​​​​​​​​​​​​​​​​​​​​​​"
+    },
+    "tokens": 64
+  },
+  {
+    "message": {
+      "role": "user",
+      "content": "󠀁󠀁󠀁󠀁󠀁󠀁󠀁󠀁󠀁"
+    },
+    "tokens": 34
+  }
+]

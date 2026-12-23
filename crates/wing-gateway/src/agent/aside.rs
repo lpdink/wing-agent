@@ -16,12 +16,13 @@ use crate::boundary::{
     event::{Audience, EventSink},
     message::RequestContext,
     model::{CachePart, ContentBlock, ModelContent, ModelMessage},
-    provider::{CacheObservation, ModelFrame, ModelRequest, Usage},
+    provider::{CacheObservation, ModelFrame, ModelRequest, ProviderFrame, Usage},
 };
 
 use super::{
     Factory,
     history::{compute, event, object},
+    stream::transport_retry_fields,
 };
 
 const MAX_ASIDES: usize = 64;
@@ -129,14 +130,16 @@ struct Events {
 }
 
 impl Events {
-    fn emit(&mut self, kind: &str, mut fields: Document) {
+    fn publish(&self, kind: &str, mut fields: Document) -> Result<()> {
         if kind.starts_with("aside_") {
             fields.insert("purpose".into(), json!(self.purpose));
         }
-        let result = self
-            .sink
-            .publish(Audience::Session, event(&self.context, kind, fields));
-        if let Err(error) = result
+        self.sink
+            .publish(Audience::Session, event(&self.context, kind, fields))
+    }
+
+    fn emit(&mut self, kind: &str, fields: Document) {
+        if let Err(error) = self.publish(kind, fields)
             && (!self.publication_failed || self.terminal)
         {
             tracing::warn!(kind, error_kind = ?error.kind, "aside event publication failed");
@@ -144,13 +147,23 @@ impl Events {
         }
     }
 
-    fn done(&mut self, fields: Document) {
+    fn done(&mut self, fields: Document) -> Result<()> {
         self.terminal = true;
-        self.metrics
-            .counters(&self.purpose)
-            .success
-            .fetch_add(1, Ordering::Relaxed);
-        self.emit("aside_done", fields);
+        let counters = self.metrics.counters(&self.purpose);
+        match self.publish("aside_done", fields) {
+            Ok(()) => {
+                counters.success.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(error) => {
+                counters.error.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(error_kind = ?error.kind, "aside terminal event publication failed");
+                Err(GatewayError::new(
+                    error.kind,
+                    "aside terminal event could not be published",
+                ))
+            }
+        }
     }
 
     fn failed(&mut self, error: GatewayError) -> GatewayError {
@@ -338,7 +351,7 @@ async fn finish(
             }
         }
     }
-    events.done(done);
+    events.done(done)?;
     Ok(response)
 }
 
@@ -357,7 +370,7 @@ async fn generate(
     let mut call = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(interrupted()),
-        call = factory.deps.provider.generate_for_request(request, Some(&events.context.request_id), cancel.clone()) => call?,
+        call = factory.deps.provider.generate_observed(request, Some(events.context.request_id.clone()), cancel.clone()) => call?,
     };
     let mut latest = Usage::default();
     let mut stop_reason = None;
@@ -365,15 +378,19 @@ async fn generate(
     while let Some(next) = call.frames.next().await {
         let frame = match next {
             Err(error) if error.kind == ErrorKind::Cancelled && completed.is_some() => break,
-            frame => frame?,
+            Err(error) => return Err(error),
+            Ok(ProviderFrame::Retry(delivery)) => {
+                if cancel.is_cancelled() {
+                    return Err(interrupted());
+                }
+                events.publish("notice", transport_retry_fields(&delivery.notice))?;
+                delivery.acknowledge();
+                continue;
+            }
+            Ok(ProviderFrame::Model(frame)) => frame,
         };
         match frame {
-            ModelFrame::AttemptStarted(attempt) => {
-                if attempt > 1 && !cancel.is_cancelled() {
-                    events.emit("notice", object(json!({
-                        "level": "warning", "message": format!("Aside provider request is retrying (attempt {attempt}).")
-                    })));
-                }
+            ModelFrame::AttemptStarted(_) => {
                 latest = Usage::default();
                 stop_reason = None;
                 completed = None;
@@ -423,7 +440,7 @@ fn update_usage(latest: &mut Usage, stop_reason: &mut Option<String>, mut usage:
     if let Some(reason) = usage.stop_reason.take() {
         *stop_reason = Some(reason);
     }
-    if usage.prompt_tokens != 0 || usage.completion_tokens != 0 {
+    if usage.prompt_tokens != 0 || usage.completion_tokens != 0 || usage.cached_tokens != 0 {
         *latest = usage;
     }
 }
