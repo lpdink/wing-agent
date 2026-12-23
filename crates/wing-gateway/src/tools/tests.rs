@@ -905,3 +905,38 @@ async fn selected_file_tools_preserve_split_utf8_and_refuse_special_file_replace
     );
     std::os::unix::net::UnixStream::connect(socket).unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_reports_start_and_cleanup_for_immediate_timeouts() {
+    let (f, tools) = Fixture::integrated();
+    for budget in [0, -1] {
+        let ports = BashPorts::new(true, "Dangerous command: y");
+        let mut request = timed_bash(&tools, &f, &ports, "exec sleep 30");
+        request
+            .call
+            .arguments
+            .insert("timeout".into(), json!(budget));
+        let run = launch(&tools, request, CancellationToken::new());
+        timeout(WAIT, ports.entered_ask.notified()).await.unwrap();
+        assert!(ports.notices.lock().unwrap().is_empty());
+        ports.approval.add_permits(1);
+        let output = finish(run).await.unwrap();
+        assert!(!output.success && output.content.contains(&format!("(budget {budget}s)")));
+        assert!(output.content.contains("The process group was killed."));
+        let notices = ports.notices.lock().unwrap();
+        let [start, end] = notices.as_slice() else {
+            panic!("expected timing start and settlement: {notices:?}");
+        };
+        assert_eq!(start["tool_call_id"], "model-call");
+        assert_eq!(end["tool_call_id"], "model-call");
+        assert_eq!(
+            start["timing"],
+            json!({"running": true, "elapsed_ms": 0, "timeout_secs": f64::from(budget)})
+        );
+        assert_eq!(end["timing"]["running"], false);
+        assert_eq!(end["timing"]["timeout_secs"], f64::from(budget));
+        assert!(end["timing"]["elapsed_ms"].as_u64().is_some());
+    }
+    tools.shutdown().await.unwrap();
+}

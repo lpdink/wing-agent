@@ -121,13 +121,7 @@ pub(super) async fn execute(
             }
         }
     };
-    let telemetry = report_timing(
-        state.bash_timing && !start_budget.is_zero(),
-        request,
-        seconds,
-        measured,
-        cancel,
-    );
+    let telemetry = report_timing(state.bash_timing, request, seconds, measured, cancel);
     let (((settled, elapsed), (mut out, mut err)), ()) = tokio::join!(execution, telemetry);
     let (end, status) = match settled {
         Ok(settled) => settled,
