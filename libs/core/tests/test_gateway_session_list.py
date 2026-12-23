@@ -338,12 +338,17 @@ async def test_list_scan_keeps_loop_responsive_and_rechecks_subscription(
         assert release.wait(5)
         return [SessionInfo(id="old")]
 
+    peer = Mock(spec=WebSocket)
+    watch.attach(peer)
+    await watch.subscribe(peer, 3, list)
     task = asyncio.create_task(watch.subscribe(ws, 1, scan))
     try:
         await asyncio.wait_for(started.wait(), 2)
         watch.changed("old")
         watch.changed("new")
         watch.archive_changed()
+        first = await asyncio.wait_for(sent.get(), 1)
+        assert first["generation"] == 3 and first["archive_changed"]
         if action == "unsubscribe":
             watch.unsubscribe(ws, 1)
         elif action == "detach":
@@ -357,6 +362,7 @@ async def test_list_scan_keeps_loop_responsive_and_rechecks_subscription(
     if action == "change":
         assert (await task).seq == 0
         frame = await asyncio.wait_for(sent.get(), 1)
+        assert frame["generation"] == 1 and sent.empty()
         assert frame["seq"] == 1 and frame["archive_changed"]
         assert frame["remove"] == ["old"]
         assert [row["id"] for row in frame["upsert"]] == ["new"]
@@ -365,3 +371,45 @@ async def test_list_scan_keeps_loop_responsive_and_rechecks_subscription(
             await task
         assert (ws in watch._active) == (action == "replace")
     assert not watch._scans
+
+
+@pytest.mark.asyncio
+async def test_queued_scan_skips_disk_after_detach(monkeypatch):
+    ready, resume = asyncio.Event(), asyncio.Event()
+
+    async def deferred(func):
+        ready.set()
+        await resume.wait()
+        return func()
+
+    monkeypatch.setattr(asyncio, "to_thread", deferred)
+    read = Mock(return_value=[])
+    watch = session_list.SessionListWatch(Mock(), Mock())
+    ws = Mock(spec=WebSocket)
+    watch.attach(ws)
+    task = asyncio.create_task(watch.subscribe(ws, 1, read))
+    await ready.wait()
+    watch.detach(ws)
+    resume.set()
+    with pytest.raises(ValueError, match="invalidated"):
+        await task
+    read.assert_not_called()
+
+
+def test_list_metadata_stat_failure_is_not_a_removal(tmp_path, monkeypatch):
+    from wing.store import FileSessionStore, SessionMetadata
+
+    store = FileSessionStore(tmp_path)
+    store.save_metadata("live", SessionMetadata(session_name="live"))
+    stat = Path.stat
+
+    def failing_stat(path, **kwargs):
+        if path.name == "metadata.json":
+            raise OSError("injected I/O failure")
+        return stat(path, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(Path, "stat", failing_stat)
+        with pytest.raises(OSError, match="injected"):
+            store.read_summary("live")
+    assert store.read_summary("live") is not None

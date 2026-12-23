@@ -629,6 +629,10 @@ async def subscribe_session_list(
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(
+            status_code=503, detail="session list temporarily unavailable"
+        ) from exc
 
 
 @router.post("/api/session/list/unsubscribe", response_model=OkResponse)

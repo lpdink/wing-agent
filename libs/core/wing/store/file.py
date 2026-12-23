@@ -575,7 +575,7 @@ class FileSessionStore(SessionStore):
         return self._load_metadata_at(self._session_dir(session_id), session_id)
 
     def _load_metadata_at(
-        self, session_dir: Path, session_id: str
+        self, session_dir: Path, session_id: str, *, strict_io: bool = False
     ) -> SessionMetadata | None:
         """按**目录**读取 metadata（live / 归档区共用；session_id 只用于日志）。
 
@@ -597,10 +597,10 @@ class FileSessionStore(SessionStore):
         path = session_dir / self._METADATA
         try:
             st = path.stat()
-        except OSError:
-            # 文件不存在 / 不可 stat：与旧的 ``path.exists()`` 同一条出口
-            # （None，不打 warning）。目录被删 / 归档 rename 走了 → 顺手把
-            # 旧条目丢掉（否则那个目录的条目要等下一次 list_summaries 裁剪）。
+        except OSError as exc:
+            # 列表投影不能把临时读失败当成会话已删除。
+            if strict_io and not isinstance(exc, FileNotFoundError):
+                raise
             self._forget_metadata(session_dir)
             return None
         key = (st.st_mtime_ns, st.st_size, st.st_ino)
@@ -609,7 +609,12 @@ class FileSessionStore(SessionStore):
         if hit is None or hit[:3] != key:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                self._forget_metadata(session_dir)
+                return None
             except Exception as e:
+                if strict_io and isinstance(e, OSError):
+                    raise
                 # 损坏 → **不入缓存**：每次请求重新解析并重新告警（与缓存之前
                 # 逐字相同），不会变成「每进程只警告一次」。
                 self._corrupt_metadata(session_dir, session_id, path, e)
@@ -1030,7 +1035,10 @@ class FileSessionStore(SessionStore):
 
     def read_summary(self, session_id: str) -> SessionSummary | None:
         session_dir = self._session_dir(session_id)
-        metadata = self.load_metadata(session_id) or SessionMetadata()
+        metadata = (
+            self._load_metadata_at(session_dir, session_id, strict_io=True)
+            or SessionMetadata()
+        )
         if not self._has_session_content(session_dir, metadata):
             return None
         return SessionSummary(

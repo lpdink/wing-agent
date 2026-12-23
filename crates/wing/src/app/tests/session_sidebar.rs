@@ -887,3 +887,38 @@ fn returning_to_a_draft_removes_only_the_synthetic_current_sidebar_row() {
     assert!(visible_hit(&app, "test-session", RowAction::Open).is_none());
     assert!(visible_hit(&app, "another-session", RowAction::Open).is_some());
 }
+
+#[test]
+fn watch_failure_is_visible_with_the_sidebar_closed_until_recovery() {
+    let mut app = test_app();
+    let mut terminal = test_terminal(100, 24);
+    assert_eq!(app.session_sidebar.watch_action(true), Some(1));
+    app.session_sidebar
+        .finish_watch(1, Err("unavailable".into()));
+    draw(&mut app, &mut terminal);
+    assert!(app.session_sidebar.frame.area.is_empty());
+    assert!(
+        frame_text(terminal.backend().buffer())
+            .replace(' ', "")
+            .contains("会话列表更新失败")
+    );
+    feed(
+        &mut app,
+        vec![row("cached", None, "idle", "2026-11-30T12:00:00")],
+    );
+    draw(&mut app, &mut terminal);
+    assert!(
+        !frame_text(terminal.backend().buffer())
+            .replace(' ', "")
+            .contains("会话列表更新失败")
+    );
+    app.input.set_text("/ss");
+    app.update_popup_from_input();
+    app.session_sidebar.reset_watch(Some(2));
+    draw(&mut app, &mut terminal);
+    assert!(
+        frame_text(terminal.backend().buffer())
+            .replace(' ', "")
+            .contains("会话列表更新失败")
+    );
+}

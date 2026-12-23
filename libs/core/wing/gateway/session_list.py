@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from secrets import compare_digest, token_hex
@@ -38,10 +39,11 @@ class _Subscription:
 
 
 @dataclass
-class _Scan:
+class _Generation:
     generation: int
     changed: dict[str, None] = field(default_factory=dict)
     archive_dirty: bool = False
+    cancelled: threading.Event = field(default_factory=threading.Event)
 
 
 class SessionListWatch:
@@ -53,10 +55,9 @@ class SessionListWatch:
         self._read_row = read_row
         self._send = send
         self._connections: dict[WebSocket, _Subscription] = {}
-        self._scans: dict[WebSocket, _Scan] = {}
-        self._active: set[WebSocket] = set()
+        self._scans: dict[WebSocket, _Generation] = {}
+        self._active: dict[WebSocket, _Generation] = {}
         self._pending: dict[str, None] = {}
-        self._archive_dirty = False
         self._flush_handle: asyncio.TimerHandle | None = None
 
     def attach(self, ws: WebSocket) -> str:
@@ -72,11 +73,16 @@ class SessionListWatch:
             raise PermissionError("invalid session list subscription token")
 
     def detach(self, ws: WebSocket) -> None:
-        self._scans.pop(ws, None)
+        self._cancel_scan(ws)
         self._connections.pop(ws, None)
-        self._active.discard(ws)
+        self._active.pop(ws, None)
         if not self._active:
             self._clear_pending()
+
+    def _cancel_scan(self, ws: WebSocket) -> None:
+        scan = self._scans.pop(ws, None)
+        if scan is not None:
+            scan.cancelled.set()
 
     async def subscribe(
         self,
@@ -92,24 +98,28 @@ class SessionListWatch:
             raise ValueError("session list generation is obsolete")
 
         def snapshot() -> list[SessionListRow]:
+            if scan.cancelled.is_set():
+                return []
             return [_list_row(row) for row in read_all()]
 
         # 扫描期间旧订阅照常消费增量。为新快照单独记脏，避免漏掉已 flush 的变更。
-        scan = self._scans[ws] = _Scan(generation)
+        self._cancel_scan(ws)
+        scan = self._scans[ws] = _Generation(generation)
         try:
             rows = await asyncio.to_thread(snapshot)
             if self._scans.get(ws) is not scan:
                 raise ValueError("session list snapshot invalidated")
-        finally:
+        except BaseException:
             if self._scans.get(ws) is scan:
-                del self._scans[ws]
+                self._cancel_scan(ws)
+            raise
+        del self._scans[ws]
         sub.generation = generation
         sub.seq = 0
         sub.visible = {row.id for row in rows}
-        self._active.add(ws)
+        self._active[ws] = scan
         if scan.changed or scan.archive_dirty:
             self._pending.update(scan.changed)
-            self._archive_dirty |= scan.archive_dirty
             self._schedule_flush()
         return SessionListSnapshot(generation=generation, sessions=rows)
 
@@ -117,12 +127,12 @@ class SessionListWatch:
         sub = self._connections.get(ws)
         scan = self._scans.get(ws)
         if scan is not None and scan.generation <= generation:
-            del self._scans[ws]
+            self._cancel_scan(ws)
         if sub is not None and sub.generation <= generation:
             sub.generation = generation
             sub.seq = None
             sub.visible.clear()
-            self._active.discard(ws)
+            self._active.pop(ws, None)
             if not self._active:
                 self._clear_pending()
 
@@ -130,6 +140,8 @@ class SessionListWatch:
         for scan in self._scans.values():
             scan.changed[session_id] = None
         if self._active:
+            for active in self._active.values():
+                active.changed[session_id] = None
             self._pending[session_id] = None
             self._schedule_flush()
 
@@ -137,11 +149,13 @@ class SessionListWatch:
         for scan in self._scans.values():
             scan.archive_dirty = True
         if self._active:
-            self._archive_dirty = True
+            for active in self._active.values():
+                active.archive_dirty = True
             self._schedule_flush()
 
     def reset(self) -> None:
-        self._scans.clear()
+        for ws in tuple(self._scans):
+            self._cancel_scan(ws)
         for ws in tuple(self._active):
             self._reset_subscription(ws)
         self._clear_pending()
@@ -151,7 +165,6 @@ class SessionListWatch:
             self._flush_handle.cancel()
             self._flush_handle = None
         self._pending.clear()
-        self._archive_dirty = False
 
     def _schedule_flush(self, delay: float = _COALESCE_SECONDS) -> None:
         if self._flush_handle is None:
@@ -168,7 +181,6 @@ class SessionListWatch:
                 break
         for session_id in ids:
             del self._pending[session_id]
-        archive_dirty, self._archive_dirty = self._archive_dirty, False
         try:
             upsert = []
             remove = []
@@ -178,15 +190,21 @@ class SessionListWatch:
                     remove.append(session_id)
                 else:
                     upsert.append(_list_row(row))
-            for ws in tuple(self._active):
+            for ws, active in tuple(self._active.items()):
                 sub = self._connections[ws]
+                archive_dirty, active.archive_dirty = active.archive_dirty, False
+                updates = [row for row in upsert if row.id in active.changed]
                 removed = [
-                    session_id for session_id in remove if session_id in sub.visible
+                    sid
+                    for sid in remove
+                    if sid in active.changed and sid in sub.visible
                 ]
-                if upsert or removed or archive_dirty:
-                    if self._send_changes(ws, upsert, removed, archive_dirty):
+                for sid in ids:
+                    active.changed.pop(sid, None)
+                if updates or removed or archive_dirty:
+                    if self._send_changes(ws, updates, removed, archive_dirty):
                         sub.visible.difference_update(removed)
-                        sub.visible.update(row.id for row in upsert)
+                        sub.visible.update(row.id for row in updates)
                     else:
                         self._reset_subscription(ws)
         except Exception:
