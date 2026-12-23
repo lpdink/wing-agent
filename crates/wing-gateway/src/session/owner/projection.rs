@@ -343,7 +343,7 @@ impl Snapshot {
     fn get_with_chain(&self, id: &str, agent: &AgentView, chain: &[Arc<Document>]) -> Document {
         object(
             json!({"session_id":id,"name":self.meta.get("session_name"),"template_name":self.template_name,
-            "workspace":self.settings.workspace,"status":status_name(self.status),"messages":history::messages(chain),"agent":self.agent(agent)}),
+            "workspace":self.settings.workspace,"status":status_name(self.status),"messages":projected_messages(chain),"agent":self.agent(agent)}),
         )
     }
 
@@ -405,7 +405,7 @@ impl Snapshot {
     ) -> Event {
         let (uncommitted, tools_in_progress) = self.draft(chain);
         let mut fields = object(
-            json!({"messages":history::messages(chain),"events":history::facts(chain,&self.asks),"uncommitted":uncommitted,
+            json!({"messages":projected_messages(chain),"events":history::facts(chain,&self.asks),"uncommitted":uncommitted,
             "uncommitted_tools":tools_in_progress,"tool_execution_timings":self.timings,"pending_user_messages":self.pending,
             "status":status_name(self.status),"turn_started_at":self.started,"usage":self.usage,"draft":draft}),
         );
@@ -740,6 +740,19 @@ impl ProjectionPermit {
 pub(super) struct MaterializedRefresh {
     pub(super) event: Event,
     _permit: OwnedSemaphorePermit,
+}
+
+fn projected_messages(chain: &[Arc<Document>]) -> Vec<Document> {
+    let mut messages = history::messages(chain);
+    for message in &mut messages {
+        if let Some(media) = message.get_mut("media").and_then(Value::as_array_mut) {
+            for item in media.iter_mut().filter_map(Value::as_object_mut) {
+                // Persisted media omit optional values. BASE exposes name on each public reference.
+                item.entry("name".to_owned()).or_insert(Value::Null);
+            }
+        }
+    }
+    messages
 }
 
 fn represented_in_history(draft: &Document, chain: &[Arc<Document>]) -> bool {

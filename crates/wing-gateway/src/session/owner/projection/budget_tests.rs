@@ -214,3 +214,41 @@ async fn session_projection_cancellation_does_not_release_running_worker_early()
         .unwrap();
     assert_eq!(result, "next session");
 }
+
+#[tokio::test]
+async fn session_media_projection_preserves_names_and_supplies_the_public_null() {
+    let mut state = state(Vec::new()).await;
+    let unnamed = json!({"id":"a".repeat(64),"mime":"image/png","bytes":79,"width":2,"height":2});
+    let named = json!({"id":"b".repeat(64),"mime":"image/png","bytes":81,"width":3,"height":2,"name":"diagram.png"});
+    let row = object(json!({
+        "uuid":"media-message", "role":"user", "content":"two pictures", "media":[unnamed, named]
+    }));
+    let (history, tip) = History::load(Box::pin(futures_util::stream::iter([Ok(row)])))
+        .await
+        .unwrap();
+    state.history = history;
+    state.tip = tip;
+    let read = Snapshot::capture_read(&state);
+    let replay = Snapshot::capture(&state);
+    let view = AgentView::default();
+    let cancel = CancellationToken::new();
+    let get = read.checked_get("sid", &view, &cancel).unwrap();
+    let initial = replay.checked_initial("sid", &view, true, &cancel).unwrap();
+    let event = event(
+        "sid",
+        "refresh",
+        "session_history_refreshed",
+        Document::new(),
+        false,
+    );
+    let refresh = replay
+        .materialize_refresh(&event, &view, &ProjectionLimits::default(), &cancel)
+        .unwrap();
+    let stored = state.history.get("media-message").unwrap();
+    let mut public_unnamed = unnamed;
+    public_unnamed["name"] = Value::Null;
+    assert_eq!(get["messages"][0]["media"], json!([public_unnamed, named]));
+    assert_eq!(get["messages"], initial[0].fields["messages"]);
+    assert_eq!(get["messages"], refresh.event.fields["messages"]);
+    assert!(!stored["media"][0].as_object().unwrap().contains_key("name"));
+}
