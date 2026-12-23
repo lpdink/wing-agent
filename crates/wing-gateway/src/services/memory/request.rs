@@ -212,6 +212,14 @@ pub(super) struct Browse {
 
 impl Query {
     pub fn parse(mut fields: Document) -> Result<Self> {
+        Self::parse_page(&mut fields, false, false)
+    }
+
+    pub(super) fn parse_page(
+        fields: &mut Document,
+        limit_overflow: bool,
+        offset_overflow: bool,
+    ) -> Result<Self> {
         if let Some(id) = fields.remove("id") {
             if !fields.is_empty() {
                 return Err(invalid(
@@ -222,11 +230,11 @@ impl Query {
         }
         let mut allowed = BROWSE_FIELDS.to_vec();
         allowed.push("text");
-        unknown(&fields, &allowed)?;
+        unknown(fields, &allowed)?;
         if let Some((key, _)) = fields.iter().find(|(_, value)| value.is_null()) {
             return Err(invalid(format!("Omit {key} when unused.")));
         }
-        let text = take_text(&mut fields, "text", Some(512))?;
+        let text = take_text(fields, "text", Some(512))?;
         let sources = match fields.remove("sources") {
             None => SOURCES.into_iter().collect(),
             Some(Value::Array(values)) if !values.is_empty() => values
@@ -245,6 +253,9 @@ impl Query {
             None => None,
             Some(_) => return Err(invalid("Invalid session_id filter.")),
         };
+        let workspace = take_text(fields, "workspace", None)?;
+        let model_name = take_text(fields, "model_name", None)?;
+        let message_uuid = take_text(fields, "message_uuid", None)?;
         let since = time_field(fields.remove("since"), "since")?;
         let until = time_field(fields.remove("until"), "until")?;
         if let (Some(since), Some(until)) = (since, until)
@@ -252,14 +263,14 @@ impl Query {
         {
             return Err(invalid("since must be earlier than until."));
         }
-        let limit = fields
-            .remove("limit")
-            .map_or(Some(5), |v| v.as_i64())
+        let limit = (!limit_overflow)
+            .then(|| fields.remove("limit").map_or(Some(5), |v| v.as_i64()))
+            .flatten()
             .filter(|n| (1..=100).contains(n))
             .ok_or_else(|| invalid("limit must be an integer from 1 to 100."))?;
-        let offset = fields
-            .remove("offset")
-            .map_or(Some(0), |v| v.as_i64())
+        let offset = (!offset_overflow)
+            .then(|| fields.remove("offset").map_or(Some(0), |v| v.as_i64()))
+            .flatten()
             .filter(|&n| n >= 0)
             .ok_or_else(|| invalid("offset must be an integer from 0 to 9223372036854775807."))?;
         Ok(Self::Browse(Browse {
@@ -270,9 +281,9 @@ impl Query {
             until,
             limit,
             offset,
-            workspace: take_text(&mut fields, "workspace", None)?,
-            model_name: take_text(&mut fields, "model_name", None)?,
-            message_uuid: take_text(&mut fields, "message_uuid", None)?,
+            workspace,
+            model_name,
+            message_uuid,
         }))
     }
 }

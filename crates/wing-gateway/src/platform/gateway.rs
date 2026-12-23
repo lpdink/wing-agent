@@ -35,10 +35,10 @@ use crate::{
     provider::{self, CallIdentity, CallObservation, Provider, ProviderObserver},
     services::{
         self, Services,
-        ops::{self, Metrics, MetricsSource, Ops, RuntimeMetrics},
+        ops::{self, ErrorSignal, Metrics, MetricsSource, Ops, RuntimeMetrics},
     },
     session,
-    storage::{self, database::DatabaseReadiness},
+    storage::database::DatabaseReadiness,
     tools,
 };
 
@@ -134,10 +134,15 @@ impl RuntimeAssembler for Assembler {
         candidate: &PendingRuntime,
         scope: &mut RuntimeScope,
     ) -> Result<PreparedRuntime> {
+        let config = candidate.source.clone();
         let storage_stop = CancellationToken::new();
-        let opening = storage::open(self.context.paths.clone(), storage_stop.clone());
+        let opening = services::open_service_storage(
+            config.clone(),
+            self.context.paths.clone(),
+            storage_stop.clone(),
+        );
         tokio::pin!(opening);
-        let storage = tokio::select! {
+        let opened = tokio::select! {
             result = &mut opening => result,
             () = scope.stop().cancelled() => {
                 storage_stop.cancel();
@@ -145,19 +150,26 @@ impl RuntimeAssembler for Assembler {
             }
         }
         .map_err(|error| assembly_failure("storage", error))?;
+        let storage = opened.storage();
+        let memory = opened.memory();
         scope.register_drain(Arc::new(SettledShutdown(storage.shutdown.clone())))?;
+        scope.register_drain(Arc::new(SettledShutdown(memory.shutdown.clone())))?;
 
-        let config = candidate.source.clone();
-        let memory = services::open_memory(config.clone(), storage.memory_db.clone())
-            .await
-            .map_err(|error| assembly_failure("memory", error))?;
-        scope.register(memory.shutdown)?;
         let ops = Ops::new(
             config.clone(),
             storage.db.clone(),
             storage.usage_reads.clone(),
         )
         .map_err(|error| assembly_failure("operations", error))?;
+        let database_readiness = storage.database_readiness();
+        if !database_readiness.is_ready() {
+            ops.metrics.error(ErrorSignal::DatabaseDegraded);
+            let path = self.context.paths.core.join("wing.db");
+            tracing::error!(
+                "wing.db disabled at {}: main database unavailable",
+                path.display()
+            );
+        }
         let generation = candidate.snapshot.generation();
         let provider = provider::new_with_admin(
             candidate.snapshot.clone(),
@@ -166,18 +178,33 @@ impl RuntimeAssembler for Assembler {
         );
         let managed = provider.managed();
         scope.register(managed.shutdown)?;
-        let database_readiness = storage.database_readiness();
         let cache = provider::cache_ledger(storage.db.clone());
         let tools = tools::new(config.clone(), storage.spills.clone())
             .map_err(|error| assembly_failure("tools", error))?;
         scope.register(tools.clone())?;
+        let prepared = services::ServiceAssembly {
+            storage: opened.clone(),
+            cache: cache.clone(),
+            ops: ops.clone(),
+            metrics_source: Arc::new(LiveMetrics {
+                websocket: self.registry.clone(),
+                core: self.context.paths.core.clone(),
+                database_readiness,
+                provider: provider.clone(),
+                tools: tools.clone(),
+            }),
+            terminals: None,
+        }
+        .prepare(managed.port.clone())
+        .await
+        .map_err(|error| assembly_failure("operations", error))?;
         let agents = agent::with_resources(
             AgentDependencies {
                 config: config.clone(),
                 provider: managed.port.clone(),
                 tools: tools.clone(),
                 cache: cache.clone(),
-                spills: storage.spills,
+                spills: storage.spills.clone(),
             },
             config.clone(),
         );
@@ -195,7 +222,7 @@ impl RuntimeAssembler for Assembler {
         }))?;
         let sessions = session::new(SessionDependencies {
             file_store: storage.file.clone(),
-            memory_store: storage.memory,
+            memory_store: storage.memory.clone(),
             config: config.clone(),
             agents,
             memory: Some(memory.port.clone()),
@@ -204,31 +231,26 @@ impl RuntimeAssembler for Assembler {
         })
         .map_err(|error| assembly_failure("sessions", error))?;
         scope.register_drain(Arc::new(SettledShutdown(sessions.clone())))?;
-        let services = services::new(
-            ServiceDependencies {
-                config,
-                database: storage.db,
-                history: storage.history,
-                provider: managed.port,
-                wake_sessions: sessions.clone(),
-                maintenance: sessions.clone(),
-                memory: memory.port,
-            },
-            wake,
-        )
-        .map_err(|error| assembly_failure("services", error))?;
-        services
-            .bind_ops(
-                ops.clone(),
-                storage.file,
-                Arc::new(LiveMetrics {
-                    websocket: self.registry.clone(),
-                    core: self.context.paths.core.clone(),
-                    database_readiness,
-                    provider: provider.clone(),
-                }),
+        let services = prepared
+            .attach(
+                ServiceDependencies {
+                    config,
+                    database: storage.db.clone(),
+                    history: storage.history.clone(),
+                    provider: managed.port,
+                    wake_sessions: sessions.clone(),
+                    maintenance: sessions.clone(),
+                    memory: memory.port.clone(),
+                },
+                wake,
             )
-            .map_err(|error| assembly_failure("operations", error))?;
+            .map_err(|error| assembly_failure("services", error))?;
+        scope.register_drain(Worker::gated(
+            "terminal-reap",
+            tools.terminals(),
+            scope.gate(),
+            self.context.background_failed.clone(),
+        ))?;
 
         let ready = Readiness {
             ready: CancellationToken::new(),
@@ -300,6 +322,21 @@ impl RuntimeAssembler for Assembler {
             failed.clone(),
             Some(scope.gate()),
             async move { wake.run_prepared(work_stop, startup).await },
+        ))?;
+        let memory_stop = CancellationToken::new();
+        let work_stop = memory_stop.clone();
+        let memory_services = services.clone();
+        scope.register_drain(Worker::spawn(
+            "memory",
+            memory_stop,
+            failed.clone(),
+            Some(scope.gate()),
+            async move {
+                let workers = memory_services.memory_workers().ok_or_else(|| {
+                    GatewayError::new(ErrorKind::Internal, "Memory workers are unbound")
+                })?;
+                workers.run(work_stop).await
+            },
         ))?;
         scope.register(Arc::new(ArchiveDrain(runtime.sessions.clone())))?;
         let ready = runtime.ready.ready.clone();
@@ -422,14 +459,23 @@ struct LiveMetrics {
     core: PathBuf,
     database_readiness: DatabaseReadiness,
     provider: Arc<Provider>,
+    tools: Arc<tools::Tools>,
 }
 
 impl MetricsSource for LiveMetrics {
     fn snapshot(&self) -> RuntimeMetrics {
         let ws = self.websocket.metrics();
+        let terminals = self.tools.terminals();
+        let reaped = terminals.reaped();
+        let media = self.tools.media_upload_counts();
         RuntimeMetrics {
             ws_clients: Some(ws.visible_clients),
             ws_backlog: Some((ws.pending_bytes as u64, ws.largest_pending_bytes as u64)),
+            ws_recycled: Some([ws.backlog_exceeded, ws.write_timeout, ws.send_failed]),
+            remote_tool_hosts: Some(self.tools.remote_tool_host_count() as u64),
+            terminals: Some(terminals.count() as u64),
+            terminals_reaped: Some([reaped.exited, reaped.idle]),
+            media_uploads: Some((media.uploads, media.bytes)),
             core_path: Some(self.core.clone()),
             provider_inflight: self.provider.inflight().into_iter().collect(),
             ..RuntimeMetrics::default()

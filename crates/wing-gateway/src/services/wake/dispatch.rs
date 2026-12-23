@@ -418,7 +418,8 @@ impl WakeService {
             Ok(None) => return None,
             Err(error) if error.kind == ErrorKind::Cancelled && stop.is_cancelled() => return None,
             Err(error) => {
-                self.note_stall(id, "load before delivery", &error);
+                self.metrics.dispatch_failed();
+                self.stall(id, "load before delivery", &error);
                 return None;
             }
         };
@@ -538,6 +539,7 @@ impl WakeService {
                 }
                 Err(_) if stop.is_cancelled() => return Ok(()),
                 Err(error) => {
+                    self.metrics.dispatch_failed();
                     tracing::warn!(error = ?error, "wake: failed to query wing.db schedule");
                     wait(stop, backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(30));
@@ -621,13 +623,13 @@ impl WakeService {
         }
     }
 
-    pub(super) async fn run_losses(&self, stop: &CancellationToken) {
+    pub(super) async fn run_losses(&self, stop: &CancellationToken) -> Result<()> {
         loop {
             let stopping = stop.is_cancelled();
             let losses = self.local().losses.clone();
             if losses.is_empty() {
                 if stopping {
-                    return;
+                    return Ok(());
                 }
                 tokio::select! {
                     () = stop.cancelled() => {},
@@ -635,18 +637,18 @@ impl WakeService {
                 }
                 continue;
             }
-            let mut retry = false;
+            let mut failure = None;
             for (scope, loss) in losses {
                 let _serial = self.mutation.lock().await;
                 if let Err(error) = self.settle_loss(&scope, loss).await {
                     tracing::error!(session_id = scope.source, error = ?error, "wake: lost signal remains suppressed after wing.db failure");
-                    retry = true;
+                    failure.get_or_insert(error);
                 }
             }
             if stopping {
-                return;
+                return failure.map_or(Ok(()), Err);
             }
-            if retry {
+            if failure.is_some() {
                 wait(stop, DB_BACKOFF).await;
             }
         }

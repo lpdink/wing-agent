@@ -1,19 +1,26 @@
 //! Durable shared memory, backed by the dedicated Memory SQLite database.
 
 mod analyzer;
+mod dream;
 mod request;
 mod routes;
 mod schema;
 mod schema_sql;
 mod sql;
+mod trace;
 mod unicode15;
 
+pub use dream::DreamMemory;
+pub(super) use dream::{DreamNote, DreamOrigin, NoteText};
+pub(super) use routes::observed_routes;
 pub use routes::routes;
+pub use trace::{TraceIndexer, TraceMetrics};
 
 use std::{
+    path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -26,7 +33,9 @@ use tokio_util::task::TaskTracker;
 
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, Managed, Result, Shutdown,
-    config::ConfigSource, services::MemoryAccess, storage::Database,
+    config::ConfigSource,
+    services::MemoryAccess,
+    storage::{Database, HistorySource},
 };
 
 const CAPACITY: usize = 32;
@@ -146,8 +155,13 @@ fn report_failure(operation: &'static str, phase: &'static str, error: &GatewayE
 }
 
 struct Memory {
+    config: Arc<dyn ConfigSource>,
     db: Arc<dyn Database>,
+    counters: ReadCounters,
     index_history: bool,
+    trace_status: trace::Status,
+    trace_running: Mutex<()>,
+    assembled: AtomicBool,
     ready: Mutex<bool>,
     admission: Mutex<()>,
     slots: Arc<Semaphore>,
@@ -160,6 +174,93 @@ pub async fn open_memory(
     config: Arc<dyn ConfigSource>,
     db: Arc<dyn Database>,
 ) -> Result<Managed<dyn MemoryAccess>> {
+    open_memory_with_handle(config, db)
+        .await
+        .map(|(managed, _)| managed)
+}
+
+/// Creates the explicit and Dream capabilities over one Memory owner.
+pub async fn open_memory_with_dream(
+    config: Arc<dyn ConfigSource>,
+    db: Arc<dyn Database>,
+) -> Result<(Managed<dyn MemoryAccess>, DreamMemory)> {
+    let (managed, handle) = open_memory_with_handle(config, db).await?;
+    Ok((managed, handle.dream()))
+}
+
+/// A domain handle for background work using the same durable Memory object as the tools.
+#[derive(Clone)]
+pub struct MemoryHandle(Arc<Memory>, Arc<dyn MemoryAccess>);
+
+impl MemoryHandle {
+    pub(super) fn dream(&self) -> DreamMemory {
+        DreamMemory(self.0.clone())
+    }
+
+    pub(super) fn matches(
+        &self,
+        config: &Arc<dyn ConfigSource>,
+        db: &Arc<dyn Database>,
+        port: &Arc<dyn MemoryAccess>,
+    ) -> bool {
+        Arc::ptr_eq(&self.1, port)
+            && Arc::ptr_eq(&self.0.config, config)
+            && Arc::ptr_eq(&self.0.db, db)
+    }
+
+    pub(super) fn reserve_assembly(&self) -> Result<()> {
+        if self.0.stopping.is_cancelled() {
+            return Err(unavailable());
+        }
+        if self.0.assembled.swap(true, Ordering::AcqRel) {
+            return Err(GatewayError::new(
+                ErrorKind::Conflict,
+                "Memory already assembled",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn undo_assembly(&self) {
+        self.0.assembled.store(false, Ordering::Release);
+    }
+
+    pub(super) fn read_metrics(&self) -> ReadMetrics {
+        self.0.counters.snapshot()
+    }
+
+    /// Use the file session root corresponding to the injected S2 history source.
+    pub async fn history_index(
+        &self,
+        history: Arc<dyn HistorySource>,
+        sessions_root: PathBuf,
+    ) -> Result<Option<Arc<TraceIndexer>>> {
+        if !self.0.index_history {
+            return Ok(None);
+        }
+        let root = tokio::fs::canonicalize(sessions_root)
+            .await
+            .map_err(|error| GatewayError {
+                kind: ErrorKind::Unavailable,
+                detail: "Cannot resolve the trace sessions root.".into(),
+                source: Some(error.into()),
+            })?;
+        let root = root
+            .to_str()
+            .filter(|root| request::check_text("history_root", root, None).is_ok())
+            .ok_or_else(|| request::invalid("Trace sessions root must be a UTF-8 path."))?;
+        Ok(Some(Arc::new(TraceIndexer::new(
+            self.0.clone(),
+            Arc::from(root),
+            history,
+        ))))
+    }
+}
+
+pub async fn open_memory_with_handle(
+    config: Arc<dyn ConfigSource>,
+    db: Arc<dyn Database>,
+) -> Result<(Managed<dyn MemoryAccess>, MemoryHandle)> {
     let snapshot = config.snapshot()?;
     let index_history = match snapshot.effective().get("memory") {
         None => false,
@@ -171,18 +272,25 @@ pub async fn open_memory(
         Some(_) => return Err(request::invalid("memory configuration must be an object.")),
     };
     let handle = Arc::new(Memory {
+        config,
         db,
+        counters: ReadCounters::default(),
         index_history,
+        trace_status: trace::Status::new(index_history),
+        trace_running: Mutex::new(()),
+        assembled: AtomicBool::new(false),
         ready: Mutex::new(false),
         admission: Mutex::new(()),
         slots: Arc::new(Semaphore::new(CAPACITY)),
         jobs: TaskTracker::new(),
         stopping: CancellationToken::new(),
     });
-    Ok(Managed {
-        port: Arc::new(Port(Arc::clone(&handle))),
-        shutdown: handle,
-    })
+    let managed: Managed<dyn MemoryAccess> = Managed {
+        port: Arc::new(Port(handle.clone())),
+        shutdown: handle.clone(),
+    };
+    let port = managed.port.clone();
+    Ok((managed, MemoryHandle(handle, port)))
 }
 
 impl Memory {
@@ -252,41 +360,16 @@ impl Memory {
         let deadline = tokio::time::Instant::now() + timeout;
         let stop = cancel.child_token();
         let _cancel_on_drop = stop.clone().drop_guard();
-        let owner = Arc::clone(self);
-        let job_cancel = stop.clone();
-        let task = {
-            let _admission = self.admission.lock().await;
-            if stop.is_cancelled() {
-                return Err(cancelled());
-            }
-            if self.stopping.is_cancelled() {
-                return Err(unavailable());
-            }
-            let slot = Arc::clone(&self.slots).try_acquire_owned().map_err(|_| {
-                public_error(
-                    GatewayError::new(ErrorKind::Overloaded, "Memory capacity reached."),
-                    operation,
-                    writing,
-                )
+        let task = self
+            .admit(stop.clone(), operation, work)
+            .await
+            .map_err(|error| {
+                if error.kind == ErrorKind::Cancelled {
+                    error
+                } else {
+                    public_error(error, operation, writing)
+                }
             })?;
-            self.jobs.spawn(async move {
-                let _slot = slot;
-                // Initialization can finish after a request times out, or stop between batches at shutdown.
-                owner.ensure_ready(&job_cancel).await.map_err(|error| {
-                    report_failure(operation, "schema", &error);
-                    if error.kind == ErrorKind::WriteUncertain {
-                        unavailable()
-                    } else {
-                        error
-                    }
-                })?;
-                let in_sql = job_cancel.clone();
-                owner
-                    .execute(&job_cancel, move |conn| work(conn, in_sql))
-                    .await
-                    .inspect_err(|error| report_failure(operation, "execute", error))
-            })
-        };
         let outcome = tokio::select! {
             biased;
             result = task => result.unwrap_or_else(|_| Err(if writing { unconfirmed() } else { unavailable() })),
@@ -295,13 +378,47 @@ impl Memory {
         };
         outcome.map_err(|error| public_error(error, operation, writing))
     }
+
+    async fn admit<T: Send + 'static>(
+        self: &Arc<Self>,
+        cancel: CancellationToken,
+        operation: &'static str,
+        work: impl FnOnce(&mut Connection, CancellationToken) -> Result<T> + Send + 'static,
+    ) -> Result<tokio::task::JoinHandle<Result<T>>> {
+        let _admission = self.admission.lock().await;
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        if self.stopping.is_cancelled() {
+            return Err(unavailable());
+        }
+        let slot = Arc::clone(&self.slots)
+            .try_acquire_owned()
+            .map_err(|_| GatewayError::new(ErrorKind::Overloaded, "Memory capacity reached."))?;
+        let owner = Arc::clone(self);
+        Ok(self.jobs.spawn(async move {
+            let _slot = slot;
+            owner.ensure_ready(&cancel).await.map_err(|error| {
+                report_failure(operation, "schema", &error);
+                if error.kind == ErrorKind::WriteUncertain {
+                    unavailable()
+                } else {
+                    error
+                }
+            })?;
+            let in_sql = cancel.clone();
+            owner
+                .execute(&cancel, move |conn| work(conn, in_sql))
+                .await
+                .inspect_err(|error| report_failure(operation, "execute", error))
+        }))
+    }
 }
 
 struct Port(Arc<Memory>);
 
-#[async_trait]
-impl MemoryAccess for Port {
-    async fn write(
+impl Port {
+    async fn write_note(
         &self,
         action: &str,
         options: Document,
@@ -320,27 +437,95 @@ impl MemoryAccess for Port {
             .await
     }
 
-    async fn query(&self, options: Document, cancel: &CancellationToken) -> Result<Document> {
+    async fn read_memory(&self, options: Document, cancel: &CancellationToken) -> Result<Document> {
         let request = request::Query::parse(options)?;
-        let index_history = self.0.index_history;
-        self.0
+        let detail = matches!(request, request::Query::Get(_));
+        let owner = self.0.clone();
+        let result = self
+            .0
             .run(cancel, "query", false, move |conn, cancel| {
-                sql::query(conn, request, index_history, cancel)
+                let warnings = owner.trace_status.warnings();
+                sql::query(conn, request, owner.index_history, &warnings, cancel)
             })
-            .await
+            .await?;
+        self.0.counters.record(&result, detail);
+        Ok(result)
     }
 }
 
 #[async_trait]
-impl Shutdown for Memory {
-    async fn shutdown(&self) -> Result<()> {
+impl MemoryAccess for Port {
+    async fn write(
+        &self,
+        action: &str,
+        options: Document,
+        cancel: &CancellationToken,
+    ) -> Result<Value> {
+        self.write_note(action, options, cancel).await
+    }
+
+    async fn query(&self, options: Document, cancel: &CancellationToken) -> Result<Document> {
+        self.read_memory(options, cancel).await
+    }
+}
+
+pub(super) type ReadMetrics = [(&'static str, u64, u64); request::SOURCES.len()];
+
+#[derive(Default)]
+pub(super) struct ReadCounters {
+    reads: [AtomicU64; request::SOURCES.len()],
+    hits: [AtomicU64; request::SOURCES.len()],
+}
+
+impl ReadCounters {
+    pub(super) fn record(&self, result: &Document, detail: bool) {
+        // Read counts describe successful results, including the final page after lookahead is removed.
+        if detail {
+            count_read(result.get("source"), &self.reads);
+        } else if let Some(Value::Array(items)) = result.get("items") {
+            for item in items {
+                count_read(item.get("source"), &self.hits);
+            }
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> ReadMetrics {
+        std::array::from_fn(|i| {
+            (
+                request::SOURCES[i],
+                self.reads[i].load(Ordering::Relaxed),
+                self.hits[i].load(Ordering::Relaxed),
+            )
+        })
+    }
+}
+
+fn count_read(source: Option<&Value>, counters: &[AtomicU64; request::SOURCES.len()]) {
+    if let Some(index) = request::SOURCES
+        .iter()
+        .position(|&kind| source.and_then(Value::as_str) == Some(kind))
+    {
+        counters[index].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Memory {
+    async fn drain(&self) -> Result<()> {
         {
             let _admission = self.admission.lock().await;
             self.stopping.cancel();
             self.jobs.close();
         }
         self.jobs.wait().await;
+        let _trace_finished = self.trace_running.lock().await;
         Ok(())
+    }
+}
+
+#[async_trait]
+impl Shutdown for Memory {
+    async fn shutdown(&self) -> Result<()> {
+        self.drain().await
     }
 }
 

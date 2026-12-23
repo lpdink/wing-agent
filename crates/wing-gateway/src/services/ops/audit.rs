@@ -6,7 +6,7 @@ use std::{
 
 use async_trait::async_trait;
 use chrono::NaiveDateTime;
-use rusqlite::{TransactionBehavior, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use tokio::{
     sync::{Notify, oneshot, watch},
     time::{Instant, sleep_until, timeout},
@@ -149,8 +149,17 @@ impl AuditFact {
         Ok(())
     }
 
-    fn write(&self, conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    fn table(&self) -> &'static str {
         match self {
+            Self::Llm { .. } => "audit_llm_call",
+            Self::Tool { .. } => "audit_tool_call",
+            Self::UserMessage { .. } => "audit_user_message",
+            Self::Compaction { .. } => "audit_compaction",
+        }
+    }
+
+    fn write(&self, conn: &rusqlite::Connection) -> rusqlite::Result<i64> {
+        let inserted = match self {
             Self::Llm {
                 at,
                 session_id,
@@ -171,7 +180,7 @@ impl AuditFact {
                     duration_ms, stop_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     params![epoch, time, session_id, request_id, model, provider, *prompt_tokens as i64,
                         *completion_tokens as i64, *cached_tokens as i64, first_chunk_rt_ms, tokens_per_sec, *duration_ms as i64,
-                        stop_reason])?;
+                        stop_reason])?
             }
             Self::Tool {
                 at,
@@ -196,7 +205,7 @@ impl AuditFact {
                         success,
                         *duration_ms as i64
                     ],
-                )?;
+                )?
             }
             Self::UserMessage {
                 at,
@@ -217,7 +226,7 @@ impl AuditFact {
                         sender.map(sender_name),
                         tool_call_id
                     ],
-                )?;
+                )?
             }
             Self::Compaction {
                 at,
@@ -238,10 +247,13 @@ impl AuditFact {
                         *original_tokens as i64,
                         *compressed_tokens as i64
                     ],
-                )?;
+                )?
             }
+        };
+        if inserted != 1 {
+            return Err(rusqlite::Error::StatementChangedRows(inserted));
         }
-        Ok(())
+        Ok(conn.last_insert_rowid())
     }
 
     fn contribution(&self) -> Option<rollup::Cell<'_>> {
@@ -350,10 +362,12 @@ struct Queue {
     progress: Progress,
     pending: VecDeque<Pending>,
     flush_to: u64,
+    warned_dropped: bool,
 }
 
 pub struct Audit {
     database: Arc<dyn Database>,
+    reads: Arc<dyn Database>,
     metrics: Arc<Metrics>,
     queue: Mutex<Queue>,
     progress: watch::Sender<Progress>,
@@ -361,9 +375,14 @@ pub struct Audit {
 }
 
 impl Audit {
-    pub(super) fn new(database: Arc<dyn Database>, metrics: Arc<Metrics>) -> Self {
+    pub(super) fn new(
+        database: Arc<dyn Database>,
+        reads: Arc<dyn Database>,
+        metrics: Arc<Metrics>,
+    ) -> Self {
         Self {
             database,
+            reads,
             metrics,
             queue: Mutex::default(),
             progress: watch::channel(Progress::default()).0,
@@ -399,8 +418,15 @@ impl Audit {
             None
         };
         if let Some(error) = error {
+            let first = !std::mem::replace(&mut queue.warned_dropped, true);
             drop(queue);
             self.metrics.error(ErrorSignal::AuditDropped);
+            if first {
+                tracing::warn!(
+                    ?error,
+                    "audit queue unavailable, dropping rows (usage may be incomplete)"
+                );
+            }
             return Err(error);
         }
         let (send, receive) = oneshot::channel();
@@ -562,7 +588,8 @@ impl Audit {
         range: std::ops::Range<usize>,
         invalidate: bool,
     ) -> Result<Outcome> {
-        super::query(
+        let (witness, mut prepared) = oneshot::channel();
+        let outcome = super::query(
             self.database.as_ref(),
             &CancellationToken::new(),
             move |conn| {
@@ -571,14 +598,34 @@ impl Audit {
                     .map_err(sql)?
                     .into();
                 conn.busy_timeout(Duration::from_millis(250)).map_err(sql)?;
-                let outcome = write_transaction(conn, &facts[range], invalidate);
+                let outcome = write_transaction(conn, &facts[range], invalidate, witness);
                 if let Err(error) = conn.busy_timeout(Duration::from_millis(previous)) {
                     tracing::error!(%error, "audit could not restore SQLite busy timeout");
                 }
                 outcome
             },
         )
-        .await
+        .await;
+        if let Err(error) = &outcome
+            && error.kind == ErrorKind::WriteUncertain
+            && let Ok(rows) = prepared.try_recv()
+        {
+            match confirm_batch(self.reads.as_ref(), rows).await {
+                Ok(Some(true)) => {
+                    tracing::warn!("audit commit acknowledgement recovered from SQLite");
+                    return Ok(Outcome::Committed);
+                }
+                Ok(Some(false)) => {
+                    return Err(GatewayError::new(
+                        ErrorKind::Unavailable,
+                        "audit batch rolled back",
+                    ));
+                }
+                Ok(None) => tracing::error!("audit transaction has a partial SQLite witness"),
+                Err(error) => tracing::error!(?error, "audit transaction could not be verified"),
+            }
+        }
+        outcome
     }
 
     fn settle(
@@ -595,7 +642,11 @@ impl Audit {
             }
         };
         if let Some(error) = &error {
-            self.metrics.error(ErrorSignal::AuditWriteFailed);
+            self.metrics.error(if super::sqlite_busy(error) {
+                ErrorSignal::DatabaseBusy
+            } else {
+                ErrorSignal::AuditWriteFailed
+            });
             tracing::error!(?error, count, "audit write failed");
         }
         {
@@ -622,32 +673,77 @@ enum Outcome {
     ProjectionFailed(GatewayError),
 }
 
+struct InsertedRow {
+    table: &'static str,
+    id: i64,
+}
+
+async fn confirm_batch(database: &dyn Database, rows: Vec<InsertedRow>) -> Result<Option<bool>> {
+    super::query(database, &CancellationToken::new(), move |conn| {
+        // The sole audit writer never starts a later batch until these reserved IDs settle.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(sql)?;
+        let mut present = 0;
+        for row in &rows {
+            let mut statement = tx
+                .prepare_cached(&format!("SELECT 1 FROM {} WHERE id = ?", row.table))
+                .map_err(sql)?;
+            present += usize::from(
+                statement
+                    .query_row([row.id], |_| Ok(()))
+                    .optional()
+                    .map_err(sql)?
+                    .is_some(),
+            );
+        }
+        tx.commit().map_err(sql)?;
+        Ok(if present == rows.len() {
+            Some(true)
+        } else if present == 0 {
+            Some(false)
+        } else {
+            None
+        })
+    })
+    .await
+}
+
 fn write_transaction(
     conn: &mut rusqlite::Connection,
     facts: &[AuditFact],
     invalidate: bool,
+    witness: oneshot::Sender<Vec<InsertedRow>>,
 ) -> Result<Outcome> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql)?;
+    let mut inserted = Vec::with_capacity(facts.len());
     for fact in facts {
-        if let Err(error) = fact.write(&tx) {
-            let can_split = matches!(
-                error.sqlite_error_code(),
-                Some(
-                    rusqlite::ErrorCode::ConstraintViolation
-                        | rusqlite::ErrorCode::TypeMismatch
-                        | rusqlite::ErrorCode::TooBig
-                        | rusqlite::ErrorCode::Unknown
-                )
-            );
-            let rolled_back = super::abort_write(tx, error)?;
-            return if can_split {
-                Ok(Outcome::Split(rolled_back))
-            } else {
-                Err(rolled_back)
-            };
-        }
+        let id = match fact.write(&tx) {
+            Ok(id) => id,
+            Err(error) => {
+                let can_split = matches!(
+                    error.sqlite_error_code(),
+                    Some(
+                        rusqlite::ErrorCode::ConstraintViolation
+                            | rusqlite::ErrorCode::TypeMismatch
+                            | rusqlite::ErrorCode::TooBig
+                            | rusqlite::ErrorCode::Unknown
+                    )
+                );
+                let rolled_back = super::abort_write(tx, error)?;
+                return if can_split {
+                    Ok(Outcome::Split(rolled_back))
+                } else {
+                    Err(rolled_back)
+                };
+            }
+        };
+        inserted.push(InsertedRow {
+            table: fact.table(),
+            id,
+        });
     }
     let projection = if invalidate {
         tx.execute("DELETE FROM usage_rollup_meta WHERE id = 1", [])
@@ -663,6 +759,7 @@ fn write_transaction(
             Ok(Outcome::ProjectionFailed(rolled_back))
         };
     }
+    let _ = witness.send(inserted);
     super::commit_write(tx)?;
     Ok(Outcome::Committed)
 }
@@ -699,9 +796,8 @@ impl Drop for Worker<'_> {
     }
 }
 
-#[async_trait]
-impl BackgroundService for Audit {
-    async fn run(&self, stop: CancellationToken) -> Result<()> {
+impl Audit {
+    async fn write_pending(&self, stop: CancellationToken) -> Result<()> {
         {
             let mut queue = self.queue.lock().unwrap();
             if queue.progress.phase != Phase::New {
@@ -726,8 +822,14 @@ impl BackgroundService for Audit {
 }
 
 #[async_trait]
-impl Shutdown for Audit {
-    async fn shutdown(&self) -> Result<()> {
+impl BackgroundService for Audit {
+    async fn run(&self, stop: CancellationToken) -> Result<()> {
+        self.write_pending(stop).await
+    }
+}
+
+impl Audit {
+    async fn drain(&self) -> Result<()> {
         let mut receiver = self.progress.subscribe();
         self.close_admission();
         if matches!(receiver.wait_for(|p| p.phase == Phase::Closed).await,
@@ -739,5 +841,42 @@ impl Shutdown for Audit {
             ErrorKind::Unavailable,
             "audit shutdown included failed writes",
         ))
+    }
+}
+
+#[async_trait]
+impl Shutdown for Audit {
+    async fn shutdown(&self) -> Result<()> {
+        self.drain().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::ops::tests::FileDb;
+
+    #[tokio::test]
+    async fn batch_witness_distinguishes_absent_partial_and_unreadable_rows() {
+        let db = FileDb::fixture();
+        let row = |id| InsertedRow {
+            table: "audit_user_message",
+            id,
+        };
+        assert_eq!(
+            confirm_batch(db.as_ref(), vec![row(5)]).await.unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            confirm_batch(db.as_ref(), vec![row(1), row(5)])
+                .await
+                .unwrap(),
+            None
+        );
+        let vanished = InsertedRow {
+            table: "audit_missing",
+            id: 1,
+        };
+        assert!(confirm_batch(db.as_ref(), vec![vanished]).await.is_err());
     }
 }
