@@ -76,7 +76,7 @@ async fn new_main_and_lazy_memory_keep_distinct_paths_pragmas_and_schema() {
     assert!(!memory_dir.exists());
     let paths = [dir.path().join("wing.db"), memory_dir.join("memory.db")];
     for (port, path, version, sync, busy, journal) in [
-        (&db.main, &paths[0], 8, 1, 250, "wal"),
+        (&db.main, &paths[0], 8, 1, 5000, "wal"),
         (&db.memory, &paths[1], 0, 2, 5000, "delete"),
     ] {
         assert_eq!(integer(&**port, "PRAGMA user_version").await, version);
@@ -369,7 +369,7 @@ async fn external_writer_lock_reports_busy_and_other_database_stays_available() 
             .unwrap();
     });
     assert_eq!(blocked.unwrap_err().kind, ErrorKind::TimedOut);
-    assert_eq!(integer(&*db.main, "PRAGMA busy_timeout").await, 250);
+    assert_eq!(integer(&*db.main, "PRAGMA busy_timeout").await, 5000);
     blocker.execute_batch("ROLLBACK").unwrap();
     sql(&*db.main, "CREATE TABLE resumed(x)").await.unwrap();
     db.shutdown.shutdown().await.unwrap();

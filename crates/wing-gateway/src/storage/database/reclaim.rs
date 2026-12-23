@@ -4,9 +4,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rusqlite::Connection;
+use rusqlite::{Connection, ErrorCode};
 
-use super::sqlite_error;
+use super::{cancelled_error, check_cancelled, sqlite_error};
 use crate::boundary::{CancellationToken, ErrorKind, GatewayError, Result, storage::Database};
 
 const MIN_FREE_BYTES: u64 = 64 << 20;
@@ -15,10 +15,13 @@ const BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 /// Runs one BASE main-database space-reclaim pass on the connection owner.
 /// Scheduling and maintenance error reporting belong to the background service.
 pub async fn reclaim_main(db: &dyn Database, cancel: &CancellationToken) -> Result<()> {
-    db.execute(Box::new(reclaim), cancel).await
+    let maintenance = cancel.clone();
+    db.execute(Box::new(move |conn| reclaim(conn, maintenance)), cancel)
+        .await
 }
 
-fn reclaim(conn: &mut Connection) -> Result<()> {
+fn reclaim(conn: &mut Connection, cancel: CancellationToken) -> Result<()> {
+    check_cancelled(&cancel)?;
     let path = database_path(conn)?;
     let file_bytes = || match fs::metadata(&path) {
         Ok(metadata) => Some(metadata.len()),
@@ -40,10 +43,27 @@ fn reclaim(conn: &mut Connection) -> Result<()> {
     if !vacuum && tail < MIN_FREE_BYTES {
         return Ok(());
     }
+    check_cancelled(&cancel)?;
     let started = Instant::now();
     conn.busy_timeout(BUSY_TIMEOUT).map_err(sqlite_error)?;
     if vacuum {
-        conn.execute_batch("VACUUM").map_err(sqlite_error)?;
+        let token = cancel.clone();
+        conn.progress_handler(1024, Some(move || token.is_cancelled()))
+            .map_err(sqlite_error)?;
+        let result = conn.execute_batch("VACUUM");
+        conn.progress_handler(0, None::<fn() -> bool>)
+            .map_err(sqlite_error)?;
+        if let Err(error) = result {
+            return Err(
+                if error.sqlite_error_code() == Some(ErrorCode::OperationInterrupted)
+                    && cancel.is_cancelled()
+                {
+                    cancelled_error()
+                } else {
+                    sqlite_error(error)
+                },
+            );
+        }
     }
     let busy: bool = conn
         .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
