@@ -301,7 +301,7 @@ fn begin_tui_session(preset: crate::config::ColorPreset) -> io::Result<()> {
 /// 顺序是硬约束：
 /// 1. [`stop_event_stream`] 最先——事件任务若正卡在对 fd 0 的阻塞读上（或将被卡上），
 ///    `restore` 的 `dup2` 会让它「读的是新 tty、就绪源却还指着旧 slave」，永远退不出来，
-///    进程收尾挂在 `Runtime::drop` 等 worker 上（用户可见：双击 Ctrl+C 不退，按 Enter 才退）。
+///    读者会与 shell 抢下一次输入。
 /// 2. `disable_raw_mode` 是把 termios 写回 **fd 0** 的，而 TUI 段里 fd 0 是内层 pty 的
 ///    slave，所以 `restore` 必须在前。
 ///
@@ -345,6 +345,28 @@ where
     Ok(())
 }
 
+/// Detect a lost PTY even when the UI is idle and the input reader is stuck at EOF.
+pub(crate) async fn wait_for_hangup() {
+    #[cfg(unix)]
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // The stdin proxy can outlive the outer PTY. Watch stdout without consuming input.
+        let mut fd = libc::pollfd {
+            fd: libc::STDOUT_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: fd is a single writable pollfd, valid for this non-blocking call.
+        if unsafe { libc::poll(&mut fd, 1, 0) } > 0
+            && fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+        {
+            return;
+        }
+    }
+    #[cfg(not(unix))]
+    std::future::pending().await
+}
+
 /// 事件流的收尾信号（进程内一次性；`end_tui_session` 置位）。
 ///
 /// 必须用独立 flag 而不是「通道关闭」：panic hook 在 unwind **之前**跑，彼时接收端还
@@ -352,7 +374,7 @@ where
 static EVENT_STOP: AtomicBool = AtomicBool::new(false);
 
 /// 事件流任务的句柄（`spawn_event_stream` 全进程只调一次；收尾时取走）。
-static EVENT_TASK: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
+static EVENT_TASK: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
 /// 收尾等待事件任务退出的上限：正常是毫秒级（唤醒字节 → 任务在循环顶 / send 前看到
 /// flag）。上限只用于「不让收尾无限期停在一个坏掉的读上」；到点记 warn 后照常收尾，
@@ -362,16 +384,16 @@ const EVENT_STOP_WAIT: Duration = Duration::from_millis(200);
 /// 有界等待期间的唤醒字节重投间隔（见 [`stop_event_stream`] 的「半截序列」一段）。
 const EVENT_WAKE_REPOST: Duration = Duration::from_millis(20);
 
-fn event_task_slot() -> std::sync::MutexGuard<'static, Option<tokio::task::JoinHandle<()>>> {
+fn event_task_slot() -> std::sync::MutexGuard<'static, Option<std::thread::JoinHandle<()>>> {
     EVENT_TASK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// 转发一个事件：停止信号已置 / 通道已断都返回 `false`（调用方退出循环）。
-async fn forward(tx: &mpsc::Sender<TermEvent>, event: TermEvent) -> bool {
+fn forward(tx: &mpsc::Sender<TermEvent>, event: TermEvent) -> bool {
     if EVENT_STOP.load(Ordering::SeqCst) {
         return false;
     }
-    tx.send(event).await.is_ok()
+    tx.blocking_send(event).is_ok()
 }
 
 /// 停止事件流并**有界**等待它退出（[`end_tui_session`] 的第一步；幂等）。
@@ -385,14 +407,10 @@ async fn forward(tx: &mpsc::Sender<TermEvent>, event: TermEvent) -> bool {
 /// 必然产出事件并把任务带回 flag 检查。CSI 分支由
 /// `tests/stdin_proxy_teardown_partial_seq.rs` 钉住。
 ///
-/// 重投够不到的可达形态有二：① panic 展开路径上任务停在 `tx.send(...).await`（通道满、
-/// rx 还活着，唤醒字节无处着力）；② 等待窗口内新字节持续到达，解析器被一直喂成半截。
-/// 两种都在 200ms 上限到点后照常收尾；②留下的读者会继续在 crossterm 的读循环里，
-/// `dup2` 之后它阻塞读的是**真实 tty**——用户回 shell 后的第一下按键会被它吃掉
-/// （与旧症状同源，只是不再挂住进程）。
+/// 通道满时的 `blocking_send`、持续输入的半截序列以及 tty 挂断后的 EOF 读循环，都可能
+/// 让唤醒失效。达到上限仍继续收尾，避免读者拖住进程退出。
 ///
-/// 不能 `.join()` / `.await()`：本函数是同步函数、也会从 panic hook 走到，在 runtime
-/// worker 上同步 join 有自锁风险。
+/// 不能无界 join：读者可能卡在 crossterm 内，panic hook 还可能在读者自己身上调用收尾。
 fn stop_event_stream() {
     let handle = event_task_slot().take();
     let Some(handle) = handle else {
@@ -455,7 +473,9 @@ pub fn spawn_event_stream() -> mpsc::Receiver<TermEvent> {
         let _ = out.flush();
         clipboard_protocol::spawn(sequences, tx.clone());
     }
-    let handle = tokio::spawn(async move {
+    // crossterm 0.29 can loop inside poll on EOF. Keep it off Tokio workers so the
+    // bounded stop also bounds process teardown when the PTY disappears.
+    let handle = std::thread::spawn(move || {
         loop {
             // 收尾信号先于一切：置位后连一次 poll 都不再进（见 `stop_event_stream`）。
             if EVENT_STOP.load(Ordering::SeqCst) {
@@ -466,32 +486,30 @@ pub fn spawn_event_stream() -> mpsc::Receiver<TermEvent> {
             match crossterm::event::poll(timeout) {
                 Ok(true) => match crossterm::event::read() {
                     Ok(crossterm::event::Event::Key(key)) => {
-                        if key.kind == KeyEventKind::Press
-                            && !forward(&tx, TermEvent::Key(key)).await
-                        {
+                        if key.kind == KeyEventKind::Press && !forward(&tx, TermEvent::Key(key)) {
                             break;
                         }
                     }
                     Ok(crossterm::event::Event::Mouse(mouse)) => {
-                        if !forward(&tx, TermEvent::Mouse(mouse)).await {
+                        if !forward(&tx, TermEvent::Mouse(mouse)) {
                             break;
                         }
                     }
                     Ok(crossterm::event::Event::Resize(w, h)) => {
-                        if !forward(&tx, TermEvent::Resize(w, h)).await {
+                        if !forward(&tx, TermEvent::Resize(w, h)) {
                             break;
                         }
                     }
                     Ok(crossterm::event::Event::Paste(text)) => {
-                        if !forward(&tx, TermEvent::Paste(text)).await {
+                        if !forward(&tx, TermEvent::Paste(text)) {
                             break;
                         }
                     }
                     Ok(crossterm::event::Event::FocusGained) => {
-                        let _ = forward(&tx, TermEvent::Focus(true)).await;
+                        let _ = forward(&tx, TermEvent::Focus(true));
                     }
                     Ok(crossterm::event::Event::FocusLost) => {
-                        let _ = forward(&tx, TermEvent::Focus(false)).await;
+                        let _ = forward(&tx, TermEvent::Focus(false));
                     }
                     Err(e) => {
                         tracing::error!("crossterm read error: {e}");
@@ -499,7 +517,7 @@ pub fn spawn_event_stream() -> mpsc::Receiver<TermEvent> {
                     }
                 },
                 Ok(false) => {
-                    if !forward(&tx, TermEvent::Tick).await {
+                    if !forward(&tx, TermEvent::Tick) {
                         break;
                     }
                 }

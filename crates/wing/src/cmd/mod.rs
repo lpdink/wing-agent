@@ -830,13 +830,7 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
                     let gw = backend_config::read_backend_gateway_config();
                     let host = host.unwrap_or(gw.host);
                     let port = port.unwrap_or(gw.port);
-                    match run_tui(&host, port).await {
-                        Ok(()) => ExitCode::SUCCESS,
-                        Err(e) => {
-                            eprintln!("wing error: {e}");
-                            ExitCode::FAILURE
-                        }
-                    }
+                    tui_exit_code(run_tui(&host, port).await)
                 }
             }
             Command::Start { host, port } => {
@@ -976,15 +970,19 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
         },
         None => {
             // Smart default: auto-start gateway if needed, then enter TUI.
-            match smart_default_tui().await {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("wing error: {e}");
-                    ExitCode::FAILURE
-                }
-            }
+            tui_exit_code(smart_default_tui().await)
         }
     }
+}
+
+fn tui_exit_code(result: Result<()>) -> ExitCode {
+    use std::io::Write;
+    if let Err(error) = result {
+        // stderr may point at the same hung-up PTY as stdout.
+        let _ = writeln!(std::io::stderr(), "wing error: {error}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 /// Dispatch to stdio mode.
@@ -1190,7 +1188,11 @@ async fn run_tui(host: &str, port: u16) -> Result<()> {
     // Set up panic hook to restore terminal on panic (see `install_panic_hook`).
     install_panic_hook();
 
-    let result = run_app(&mut terminal, transport, app, endpoint).await;
+    // A reconnect can be waiting for a gateway handshake when SSH drops.
+    let result = tokio::select! {
+        result = run_app(&mut terminal, transport, app, endpoint) => result,
+        () = tui::wait_for_hangup() => Err(anyhow::anyhow!("terminal disconnected")),
+    };
 
     // Restore terminal：屏恢复（离开序列）与会话收尾都要跑，谁都别短路谁。
     let screen = tui::restore_terminal(&mut terminal);

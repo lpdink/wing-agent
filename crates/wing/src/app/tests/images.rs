@@ -17,7 +17,7 @@
 //!    never reaches the gutter, the composer or the status bar;
 //! 4. a drag selection keeps the frame text-only and the picture comes back
 //!    after the release;
-//! 5. a full redraw (`terminal.clear()` / resize / focus regain) invalidates
+//! 5. a full redraw (screen clear / resize / focus regain) invalidates
 //!    the store — the old protocol is never reused, and a fresh encode paints;
 //! 6. the streaming engine and the reference render lay the same picture out
 //!    identically (they share one `CellContext`).
@@ -1110,7 +1110,7 @@ fn a_drag_selection_keeps_the_frame_text_only() {
 
 // ── 5. invalidation ─────────────────────────────────────────────
 
-/// `needs_full_redraw` is the one flag `terminal.clear()`, a resize and a
+/// `needs_full_redraw` is the one flag screen clear, a resize and a
 /// focus regain all set: it must drop the store's encodings (the terminal no
 /// longer holds them) and the very next encode must paint again.
 #[test]

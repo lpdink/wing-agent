@@ -179,7 +179,7 @@ pub struct App {
     /// value changed. When the physical terminal is disturbed out-of-band
     /// (focus regain, resize), its screen no longer matches ratatui's back
     /// buffer and the diff leaves stale glyphs behind ("rendering residue").
-    /// Setting this flag makes the next draw call `Terminal::clear` first,
+    /// Setting this flag makes the next draw call `Terminal::resize` first,
     /// which resets the back buffer so the whole screen is repainted.
     needs_full_redraw: bool,
     /// Chat (or any non-input UI state) changed since the last draw —
@@ -699,14 +699,12 @@ impl App {
         }
     }
 
-    /// Show a toast notification. Returns remaining duration for timer setup.
-    pub fn show_toast(&mut self, toast: Toast) -> std::time::Duration {
-        let remaining = toast.remaining();
+    /// Show a toast notification.
+    pub fn show_toast(&mut self, toast: Toast) {
         self.toast = Some(toast);
         // A toast IS a visible change — always schedule a draw (the frame
         // gate coalesces bursts).
         self.chat_dirty = true;
-        remaining
     }
 
     /// Clear the active toast (including persistent toasts).
@@ -817,11 +815,14 @@ impl App {
         B: ratatui::backend::Backend,
         B::Error: std::error::Error + Send + Sync + 'static,
     {
-        // Out-of-band terminal disturbance (focus regain / resize) — see
-        // `needs_full_redraw`. Reset the back buffer so this draw repaints
-        // the whole screen and resyncs with the terminal.
+        if self.toast.as_ref().is_some_and(Toast::is_expired) {
+            self.clear_toast();
+        }
+
         if self.needs_full_redraw {
-            terminal.clear()?;
+            // Fullscreen resize clears both screen and diff history, even at the same size.
+            // Terminal::clear also queries the cursor via stdin, racing the event reader on hangup.
+            terminal.resize(terminal.size()?.into())?;
             self.needs_full_redraw = false;
             // The same three triggers mean the terminal may have dropped the pictures it was showing (cleared
             // screen, re-laid-out window, a tab the compositor forgot): drop every encoding and revoke the
@@ -1110,9 +1111,7 @@ impl App {
 
             // Toast overlay (rendered last, on top of everything).
             let mut toast_area: Option<Rect> = None;
-            if let Some(ref toast) = self.toast
-                && !toast.is_expired()
-            {
+            if let Some(ref toast) = self.toast {
                 toast_area = render_toast(toast, main, frame.buffer_mut(), &palette);
                 // The toast paints over the chat band (top-right, below the
                 // status bar): its cells are gone, so the link hit boxes under
@@ -1162,11 +1161,6 @@ impl App {
             }
         })?;
 
-        // Lazy cleanup expired toast after draw closure.
-        if self.toast.as_ref().is_some_and(|t| t.is_expired()) {
-            self.toast = None;
-        }
-
         // Image half of the frame boundary, second pass: the cells just rendered discovered their candidates,
         // so probe anything new here — the worker answering is what wakes the loop (`ImageStoreConfig::waker`).
         // Anything that landed this late makes the frame just drawn stale, so ask for another one.
@@ -1181,9 +1175,8 @@ impl App {
 /// Minimum spacing between chat-dirty draws (≈60fps frame budget).
 const MIN_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
 
-/// Wait for an absolute deadline so key and stream events cannot delay the animation.
-/// The timer parks when the welcome block leaves the viewport.
-async fn welcome_tick(deadline: Option<std::time::Instant>) {
+/// Wait for an absolute deadline across loop iterations. No deadline parks the timer.
+async fn wait_for_deadline(deadline: Option<std::time::Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
         None => std::future::pending::<()>().await,
@@ -1467,9 +1460,9 @@ pub async fn run_app(
         // Draw — frame-gated: streaming deltas coalesce, input draws
         // immediately, idle iterations skip the draw entirely.
         if app.should_draw_now() {
-            if let Err(e) = app.draw(terminal) {
-                tracing::error!("draw error: {e}");
-            }
+            // A failed clear or flush can leave the screen out of sync with both buffers.
+            app.draw(terminal)
+                .inspect_err(|e| tracing::error!("draw error: {e}"))?;
             app.last_draw = std::time::Instant::now();
         }
 
@@ -1494,13 +1487,6 @@ pub async fn run_app(
             break;
         }
 
-        // Compute toast expiry sleep for the select below.
-        let toast_remaining = app
-            .toast
-            .as_ref()
-            .filter(|t| !t.is_expired())
-            .map(|t| t.remaining());
-
         // Retry sleep (fires when disconnected or session recovery is pending).
         let need_retry = transport.is_none() || recovery_pending;
         let retry_sleep = async {
@@ -1518,7 +1504,10 @@ pub async fn run_app(
         let sidebar_deadline = app.session_sidebar_deadline(transport.as_ref());
         // Select from term events and gateway events.
         tokio::select! {
-            Some(term_event) = term_events.recv() => {
+            term_event = term_events.recv() => {
+                let Some(term_event) = term_event else {
+                    anyhow::bail!("terminal event stream closed");
+                };
                 match term_event {
                     TermEvent::Key(key) => {
                         app.handle_key(key);
@@ -1716,15 +1705,8 @@ pub async fn run_app(
                 app.expire_session_snapshot(tokio::time::Instant::now());
                 app.chat_dirty = true;
             }
-            // Toast expiry: trigger a redraw to clear the toast overlay.
-            _ = async {
-                if let Some(d) = toast_remaining {
-                    tokio::time::sleep(d).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {
-                // Toast expired — next draw() will lazy-cleanup.
+            _ = wait_for_deadline(app.toast.as_ref().and_then(Toast::deadline)) => {
+                app.clear_toast();
                 app.chat_dirty = true;
             }
             // Selection edge auto-scroll: one line per *absolute* deadline (`selection_autoscroll_tick` — a relative
@@ -1737,7 +1719,7 @@ pub async fn run_app(
             }
             // Welcome: repaint when the wordmark or mascot changes. The timer
             // parks while the header is outside the viewport.
-            _ = welcome_tick(app.welcome.as_ref().and_then(|w| {
+            _ = wait_for_deadline(app.welcome.as_ref().and_then(|w| {
                 w.next_frame(
                     std::time::Instant::now(),
                     app.last_draw + MIN_FRAME_INTERVAL,

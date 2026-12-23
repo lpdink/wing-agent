@@ -161,7 +161,7 @@ impl App {
         // 选区锚在内容坐标：overlay 期间的帧几何与内容都变了，留着只会指向别的文本。
         self.cancel_selection();
         // v2 的卡片是**浮层**：四周露出聊天背景，于是"卡片底下那张图"成了新问题——图形协议画上去的像素不会
-        // 因为这一帧不画它就消失（sixel 尤其如此）。打开时整屏重画一次（`terminal.clear()` + `images.invalidate()`
+        // 因为这一帧不画它就消失（sixel 尤其如此）。打开时整屏重画一次（清屏 + `images.invalidate()`
         // 是既有配对），与 `close_settings_panel` 的那一次对称：进出面板各擦一次屏幕。
         self.needs_full_redraw = true;
         self.chat_dirty = true;

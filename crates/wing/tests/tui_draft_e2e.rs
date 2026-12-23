@@ -1,4 +1,4 @@
-//! Check the real binary's interactive gateway handshake before terminal setup.
+//! Real interactive binary against a fake gateway, from handshake to terminal teardown.
 
 use std::sync::{Arc, Mutex};
 
@@ -12,17 +12,48 @@ use common::e2e::{
     upgrade_websocket, wait_for_ws_disconnect,
 };
 
-type Requests = Arc<Mutex<Vec<String>>>;
+#[derive(Clone, Copy)]
+enum Scenario {
+    RejectResolve,
+    Connected,
+    StallReconnect,
+}
 
-async fn handle_connection(mut stream: TcpStream, requests: Requests) {
+#[derive(Clone)]
+struct DraftGateway {
+    requests: Arc<Mutex<Vec<String>>>,
+    scenario: Scenario,
+}
+
+impl DraftGateway {
+    fn reconnecting(&self) -> bool {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| *p == "/ws")
+            .count()
+            > 1
+    }
+}
+
+async fn handle_connection(mut stream: TcpStream, gateway: DraftGateway) {
     let mut buffer = Vec::new();
     while let Some((head, body)) = read_request(&mut stream, &mut buffer).await {
         let path = request_path(&head);
-        requests.lock().unwrap().push(path.to_owned());
+        gateway.requests.lock().unwrap().push(path.to_owned());
         let response = match path {
             "/ws" => {
                 let mut ws = upgrade_websocket(stream, &head).await.unwrap();
-                send_connected(&mut ws, "tui-draft-test").await.unwrap();
+                if matches!(gateway.scenario, Scenario::StallReconnect) {
+                    if !gateway.reconnecting() {
+                        // Drop the initial socket, then withhold the next connected frame.
+                        send_connected(&mut ws, "tui-draft-test").await.unwrap();
+                        return;
+                    }
+                } else {
+                    send_connected(&mut ws, "tui-draft-test").await.unwrap();
+                }
                 wait_for_ws_disconnect(ws).await;
                 return;
             }
@@ -31,6 +62,9 @@ async fn handle_connection(mut stream: TcpStream, requests: Requests) {
             }
             "/api/settings/status" => {
                 r#"{"valid":true,"setup_mode":false,"fingerprint":"fixture","problems":[]}"#
+            }
+            "/api/agent/resolve" if !matches!(gateway.scenario, Scenario::RejectResolve) => {
+                include_str!("../../wing-api-client/tests/fixtures/resolved_agent_v2.json")
             }
             "/api/agent/resolve" => {
                 assert!(head.starts_with("POST "));
@@ -47,6 +81,7 @@ async fn handle_connection(mut stream: TcpStream, requests: Requests) {
                 stream.write_all(response.as_bytes()).await.unwrap();
                 return;
             }
+            _ if !matches!(gateway.scenario, Scenario::RejectResolve) => "{}",
             _ => panic!("unexpected request: {path}"),
         };
         if send_json(&mut stream, response).await.is_err() {
@@ -57,11 +92,14 @@ async fn handle_connection(mut stream: TcpStream, requests: Requests) {
 
 #[tokio::test]
 async fn interactive_tui_resolves_after_connecting_and_before_any_session_request() {
-    let requests = Requests::default();
+    let requests = Arc::default();
     let (home, _) = start_fake_gateway(
         "wing-tui-draft",
         "startup",
-        requests.clone(),
+        DraftGateway {
+            requests: Arc::clone(&requests),
+            scenario: Scenario::RejectResolve,
+        },
         handle_connection,
     )
     .await;
@@ -81,4 +119,115 @@ async fn interactive_tui_resolves_after_connecting_and_before_any_session_reques
             .any(|path| path.starts_with("/api/session/")),
         "{requests:?}"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn closing_the_pty_exits_the_tui_even_without_sighup() {
+    for remote in [true, false] {
+        check_pty_hangup(remote).await;
+    }
+}
+
+#[cfg(unix)]
+async fn check_pty_hangup(remote: bool) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::time::Duration;
+
+    use common::e2e::wing_command;
+    use common::pty::{openpty_pair, read_written};
+
+    let gateway = DraftGateway {
+        requests: Arc::default(),
+        scenario: if remote {
+            Scenario::StallReconnect
+        } else {
+            Scenario::Connected
+        },
+    };
+    let (home, _) = start_fake_gateway(
+        "wing-tui-draft",
+        "hangup",
+        gateway.clone(),
+        handle_connection,
+    )
+    .await;
+    let (master, slave) = openpty_pair();
+    // Keep the only master in the parent so dropping it really hangs up the slave.
+    let (master, slave) = unsafe {
+        assert_eq!(libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+        let size = libc::winsize {
+            ws_row: 30,
+            ws_col: 100,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        assert_eq!(libc::ioctl(slave, libc::TIOCSWINSZ, &size), 0);
+        (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+    };
+    let mut command = wing_command(&["tui"], &home);
+    for key in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "MOSH_CONNECTION"] {
+        command.env_remove(key);
+    }
+    if remote {
+        command.env("SSH_TTY", "fixture");
+    }
+    // No controlling terminal: neither SIGHUP nor a fallback to the test runner's /dev/tty.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave)
+        .spawn()
+        .unwrap();
+    tokio::task::spawn_blocking(move || {
+        let output = read_written(master.as_raw_fd(), Duration::from_secs(10), |bytes| {
+            bytes.windows(6).any(|w| w == b"\x1b[?25h")
+        });
+        assert!(
+            output.windows(6).any(|w| w == b"\x1b[?25h"),
+            "no first frame: {}",
+            String::from_utf8_lossy(&output)
+        );
+        if remote {
+            // Keep draining the PTY so rendering the reconnect toast cannot block on a full buffer.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !gateway.reconnecting() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "gateway reconnect never started"
+                );
+                read_written(master.as_raw_fd(), Duration::from_millis(50), |_| false);
+            }
+        }
+        drop(master);
+    })
+    .await
+    .unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(4), child.wait())
+        .await
+        .expect("orphan TUI after PTY hangup")
+        .unwrap();
+    assert_eq!(status.code(), Some(1), "remote={remote}, {status}");
+    let draw_errors: usize = std::fs::read_dir(home.join("tui/logs"))
+        .unwrap()
+        .map(|entry| {
+            std::fs::read_to_string(entry.unwrap().path())
+                .unwrap()
+                .matches("draw error:")
+                .count()
+        })
+        .sum();
+    assert!(
+        draw_errors <= 1,
+        "remote={remote}, {draw_errors} draw errors"
+    );
+    std::fs::remove_dir_all(home).unwrap();
 }
