@@ -489,7 +489,7 @@ impl App {
     pub(super) fn finish_compaction(&mut self) {
         self.compacting = false;
         if self.toast.as_ref().is_some_and(|toast| {
-            toast.persistent && toast.message.starts_with(COMPACT_TOAST_PREFIX)
+            toast.deadline().is_none() && toast.message.starts_with(COMPACT_TOAST_PREFIX)
         }) {
             self.clear_toast();
         }

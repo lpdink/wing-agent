@@ -1598,7 +1598,7 @@ fn a_picture_outside_the_card_is_still_painted() {
         gateway_state(sample_values(), "fp-1"),
         Some(interface_source("magenta")),
     );
-    // 打开面板会整屏重画一次（`needs_full_redraw` ⇒ `terminal.clear()` +
+    // 打开面板会整屏重画一次（`needs_full_redraw` ⇒ 清屏 +
     // `images.invalidate()`），编码要过一两个 worker 轮次才回来 —— 所以这里等到它回来，
     // 断言的是"背景那张图最终照画"，而不是"同一帧内不闪"。
     let buf = draw_until(&mut app, &mut terminal, "the picture is back", |_, buf| {

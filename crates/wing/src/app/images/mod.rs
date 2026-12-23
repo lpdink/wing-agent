@@ -485,7 +485,7 @@ impl Images {
         self.media.requests()
     }
 
-    /// The terminal may no longer show what we sent it (`terminal.clear()`,
+    /// The terminal may no longer show what we sent it (screen clear,
     /// resize, focus regain): drop every encoding and revoke the handles.
     ///
     /// Metadata is kept — the files on disk did not change — so the next frame

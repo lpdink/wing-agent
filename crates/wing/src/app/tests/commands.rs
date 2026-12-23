@@ -1924,7 +1924,10 @@ fn test_compact_starts_with_a_persistent_toast() {
     );
     assert!(app.compacting, "压缩在飞：发送要被拦下");
     let toast = app.toast.as_ref().expect("进行中提示");
-    assert!(toast.persistent, "压缩可能跑几十秒，提示不能自己过期");
+    assert!(
+        toast.deadline().is_none(),
+        "压缩可能跑几十秒，提示不能自己过期"
+    );
     assert_eq!(toast.message, "Compacting context…");
 }
 

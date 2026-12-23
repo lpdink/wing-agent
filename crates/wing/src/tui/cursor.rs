@@ -37,18 +37,26 @@ struct CursorState {
 pub struct CursorGate<B> {
     inner: B,
     state: Cell<CursorState>,
+    leaving: bool,
 }
 
 impl<B> CursorGate<B> {
     pub const fn new(inner: B) -> Self {
         Self {
             inner,
+            leaving: false,
             state: Cell::new(CursorState {
                 visible: None,
                 position: None,
                 size: None,
             }),
         }
+    }
+
+    /// The leave sequence owns cursor restoration. Ratatui's Drop would retry on a
+    /// hidden cursor and use eprintln! on failure, which panics if stderr shares the PTY.
+    pub(super) fn begin_leave(&mut self) {
+        self.leaving = true;
     }
 
     fn state(&self) -> CursorState {
@@ -102,7 +110,8 @@ impl<B: Backend> Backend for CursorGate<B> {
     }
 
     fn show_cursor(&mut self) -> Result<(), Self::Error> {
-        if self.state().visible == Some(true) {
+        // The panic hook already attempted the leave sequence before unwinding.
+        if self.leaving || std::thread::panicking() || self.state().visible == Some(true) {
             return Ok(());
         }
         self.inner.show_cursor()?;
@@ -429,6 +438,28 @@ mod tests {
             writes[0].ends_with(&cup(8, 2)),
             "CUP 是这一帧的最后一条（diff 之后）：{writes:?}"
         );
+    }
+
+    #[test]
+    fn dropping_a_hidden_cursor_after_leave_does_not_write_again() {
+        let mut fixture = Fixture::new(20, 4);
+        fixture.settle("settings", None);
+        fixture.terminal.backend_mut().begin_leave();
+        drop(fixture.terminal);
+        assert!(fixture.wire.take().is_empty());
+    }
+
+    #[test]
+    fn unwinding_with_a_hidden_cursor_does_not_retry_the_panic_hook_write() {
+        let mut fixture = Fixture::new(20, 4);
+        fixture.settle("settings", None);
+        let wire = fixture.wire.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _terminal = fixture.terminal;
+            panic!("test unwind");
+        }));
+        assert!(result.is_err());
+        assert!(wire.take().is_empty());
     }
 
     #[test]

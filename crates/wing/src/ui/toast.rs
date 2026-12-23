@@ -1,7 +1,7 @@
 //! Toast — transient notification overlay.
 //!
 //! Lightweight, self-contained toast component. No external deps, no channels.
-//! `App` holds `Option<Toast>`; `draw()` checks expiry (lazy cleanup).
+//! `App` waits for a timed notification’s deadline and checks expiry before drawing.
 
 use std::time::{Duration, Instant};
 
@@ -55,8 +55,7 @@ impl ToastKind {
 pub struct Toast {
     pub message: String,
     pub kind: ToastKind,
-    pub persistent: bool,
-    expires_at: Instant,
+    expires_at: Option<Instant>,
 }
 
 impl Toast {
@@ -81,8 +80,7 @@ impl Toast {
         Self {
             message: message.into(),
             kind,
-            persistent: true,
-            expires_at: Instant::now(), // ignored when persistent
+            expires_at: None,
         }
     }
 
@@ -90,20 +88,17 @@ impl Toast {
         Self {
             message,
             kind,
-            persistent: false,
-            expires_at: Instant::now() + duration,
+            expires_at: Some(Instant::now() + duration),
         }
     }
 
-    /// Whether this toast has expired.
-    /// Persistent toasts never expire — they must be cleared explicitly.
-    pub fn is_expired(&self) -> bool {
-        !self.persistent && Instant::now() >= self.expires_at
+    /// Persistent toasts have no deadline and must never arm an expiry timer.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.expires_at
     }
 
-    /// Remaining duration until expiry.
-    pub fn remaining(&self) -> Duration {
-        self.expires_at.saturating_duration_since(Instant::now())
+    pub fn is_expired(&self) -> bool {
+        self.expires_at.is_some_and(|at| Instant::now() >= at)
     }
 }
 
@@ -229,12 +224,12 @@ mod tests {
     }
 
     #[test]
-    fn test_toast_remaining_decreases() {
-        let toast = Toast::info("test", Duration::from_secs(10));
-        let r1 = toast.remaining();
-        std::thread::sleep(Duration::from_millis(10));
-        let r2 = toast.remaining();
-        assert!(r2 < r1);
+    fn timed_toast_has_a_fixed_deadline() {
+        let before = Instant::now();
+        let duration = Duration::from_secs(10);
+        let toast = Toast::info("test", duration);
+        let deadline = toast.deadline().unwrap();
+        assert!((before + duration..=Instant::now() + duration).contains(&deadline));
     }
 
     #[test]
@@ -311,7 +306,7 @@ mod tests {
         let toast = Toast::persistent("Reconnecting...", ToastKind::Warning);
         assert_eq!(toast.message, "Reconnecting...");
         assert_eq!(toast.kind, ToastKind::Warning);
-        assert!(toast.persistent);
+        assert_eq!(toast.deadline(), None);
     }
 
     #[test]
@@ -326,6 +321,6 @@ mod tests {
     #[test]
     fn test_non_persistent_default() {
         let toast = Toast::info("timed", Duration::from_secs(5));
-        assert!(!toast.persistent);
+        assert!(toast.deadline().is_some());
     }
 }

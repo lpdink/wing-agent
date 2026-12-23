@@ -59,6 +59,40 @@ fn test_should_draw_now_full_redraw_immediate() {
 }
 
 #[test]
+fn a_draw_before_the_timer_runs_removes_an_expired_toast() {
+    let mut app = test_app();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    app.show_toast(Toast::info("expired-notice", std::time::Duration::ZERO));
+    app.draw(&mut terminal).unwrap();
+    assert!(app.toast.is_none());
+    assert!(!terminal.backend().to_string().contains("expired-notice"));
+}
+
+#[tokio::test]
+async fn only_timed_toasts_wake_the_loop_and_expire() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let mut app = test_app();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    app.show_toast(Toast::persistent("Reconnecting", ToastKind::Warning));
+    app.draw(&mut terminal).unwrap();
+    app.chat_dirty = false;
+    let wait = expire_toast(&mut app.toast, &mut app.chat_dirty);
+    assert!(timeout(Duration::from_millis(20), wait).await.is_err());
+    assert!(app.toast.is_some() && !app.chat_dirty);
+
+    app.show_toast(Toast::info("Connected", Duration::from_millis(100)));
+    app.draw(&mut terminal).unwrap();
+    assert!(app.toast.is_some());
+    app.chat_dirty = false;
+    let wait = expire_toast(&mut app.toast, &mut app.chat_dirty);
+    timeout(Duration::from_secs(1), wait).await.unwrap();
+    assert!(app.chat_dirty);
+    assert!(app.toast.is_none());
+}
+
+#[test]
 fn test_invalidate_session_cache_clears_sessions() {
     let mut app = test_app();
     // Populate cache with a dummy session.
