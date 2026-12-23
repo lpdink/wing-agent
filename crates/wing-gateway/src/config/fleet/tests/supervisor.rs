@@ -55,3 +55,36 @@ async fn unexpected_worker_exit_settles_pending_refresh_and_restarts() {
     };
     tokio::join!(guard, assertions);
 }
+
+#[tokio::test]
+async fn configuration_reaches_fleet_with_a_full_refresh_queue() {
+    let root = tempfile::tempdir().unwrap();
+    let ssh_config = root.path().join("config");
+    std::fs::write(&ssh_config, "Host managed\n HostName 127.0.0.1\n Port 1\n").unwrap();
+    let fleet = Fleet::with_ssh(
+        Some(ssh_config.clone()),
+        CancellationToken::new(),
+        "/bin/false".into(),
+    );
+    let valid = json!({"fleet":{"connect_timeout_seconds":0.2}});
+    let mut refreshes = Vec::new();
+    for _ in 0..COMMANDS {
+        let (reply, result) = oneshot::channel();
+        fleet.refreshes.try_send(reply).unwrap();
+        refreshes.push(result);
+    }
+    assert_eq!(fleet.refreshes.capacity(), 0);
+    fleet.reconcile(valid.as_object()).await.unwrap();
+    assert_eq!(fleet.hosts()[0].alias, "managed");
+    for refresh in refreshes {
+        assert_eq!(refresh.await.unwrap().unwrap().len(), 1);
+    }
+    std::fs::write(&ssh_config, vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    let changed = json!({"fleet":{"include":["newer"],"connect_timeout_seconds":0.2}});
+    assert!(fleet.reconcile(changed.as_object()).await.is_err());
+    assert_eq!(fleet.hosts()[0].alias, "managed");
+    std::fs::write(&ssh_config, "Host newer\n HostName 127.0.0.1\n Port 1\n").unwrap();
+    fleet.refresh().await.unwrap();
+    assert_eq!(fleet.hosts()[0].alias, "newer");
+    fleet.shutdown().await.unwrap();
+}

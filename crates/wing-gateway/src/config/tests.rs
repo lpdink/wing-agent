@@ -619,7 +619,7 @@ async fn reload_and_disk_work_reject_excess_admission() {
     let permit = boot
         .service
         .control
-        .admission
+        .transaction
         .clone()
         .try_acquire_owned()
         .unwrap();
@@ -1452,7 +1452,9 @@ async fn mounted_reload_wire_matches_base_and_propagates_independent_errors() {
         Some("Plan it")
     );
 
-    for content in ["", "null\n", "{}\n"] {
+    for content in [
+        "", "null\n", "{}\n", "[]\n", "false\n", "0\n", "0.0\n", "''\n",
+    ] {
         sandbox.config(content);
         let (_, reload) = http(&router, "POST", "/api/system/reload", json!({})).await;
         assert_eq!(step_status(&reload), [("config.yaml", false)]);
@@ -1541,38 +1543,165 @@ async fn mounted_reload_wire_matches_base_and_propagates_independent_errors() {
 }
 
 #[tokio::test]
-async fn request_configuration_routes_can_use_the_snapshot_pinned_by_transport() {
+async fn platform_http_and_websocket_keep_their_admitted_configuration_generation() {
+    use axum::{
+        Extension,
+        extract::Request,
+        middleware::{self, Next},
+        response::IntoResponse,
+        routing::get,
+    };
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
     let sandbox = Sandbox::new();
-    sandbox.config(MINIMAL);
-    let boot = sandbox.boot().await;
-    let service = boot.service;
+    let keyed = |model: &str, key: &str| {
+        MINIMAL.replace("probe/default", model)
+            + &format!("gateway: {{auth: {{enabled: true, keys: [{{key: {key}}}]}}}}\n")
+    };
+    sandbox.config("gateway: []\n");
+    let service = sandbox.boot().await.service;
     let trace = Arc::new(ReloadTrace::default());
-    service
-        .install_runtime(Arc::new(TraceOwner(trace)))
+    let policy = crate::platform::RequestPolicy::new(
+        "127.0.0.1".into(),
+        Vec::new(),
+        Arc::new({
+            let config = Arc::downgrade(&service);
+            move || config.upgrade().ok_or_else(state_error)?.access_mode()
+        }),
+    );
+    let (ws, registry) = crate::platform::ws::new(crate::platform::ws::Dependencies {
+        authenticate: policy.ws_authorizer(),
+        sessions: None,
+        tool_hosts: None,
+    });
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let pause = middleware::from_fn({
+        let (entered, release) = (entered.clone(), release.clone());
+        move |request: Request, next: Next| {
+            let (entered, release) = (entered.clone(), release.clone());
+            async move {
+                if request.headers().contains_key("x-test-pause") {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                next.run(request).await
+            }
+        }
+    });
+    let dynamic = Router::new().route(
+        "/api/models",
+        get(
+            |Extension(active): Extension<ActiveRuntime>, request: Request| async move {
+                active
+                    .router
+                    .oneshot(request)
+                    .await
+                    .unwrap()
+                    .into_response()
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop = CancellationToken::new();
+    let ingress =
+        crate::platform::app_router(policy, stop.clone(), vec![dynamic.merge(ws).layer(pause)]);
+    let server = tokio::spawn(crate::platform::serve(
+        listener,
+        service.pin_transport(ingress),
+        stop.clone(),
+    ));
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("http://{address}/api/models");
+    let setup = client.get(&url).send().await.unwrap();
+    assert_eq!(setup.status(), 503);
+    assert!(setup.text().await.unwrap().contains("setup_mode"));
+    sandbox.config(keyed("probe/default", "old-key"));
+    assert!(
+        service
+            .install_runtime(Arc::new(TraceOwner(trace)))
+            .await
+            .unwrap()
+            .setup_mode_exited
+    );
+    let old = tokio::spawn({
+        let request = client
+            .get(&url)
+            .bearer_auth("old-key")
+            .header("x-test-pause", "1");
+        async move { request.send().await.unwrap() }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
         .await
         .unwrap();
-    let (policy, old) = service.transport_view().unwrap();
-    let old = old.unwrap();
-    let crate::platform::AccessMode::Operational(policy) = policy else {
-        panic!("missing policy")
-    };
-    assert!(Arc::ptr_eq(&policy, &old.auth));
-    sandbox.config(MINIMAL.replace("probe/default", "probe/next"));
+    sandbox.config(keyed("probe/new", "new-key"));
     assert!(service.reload().await.unwrap().ok);
-    let new = service.active_runtime().unwrap().unwrap();
-    assert!(!Arc::ptr_eq(&old.auth, &new.auth));
-    for (view, wanted) in [(old, "probe/default"), (new, "probe/next")] {
-        let mut request = axum::http::Request::builder()
-            .uri("/api/models")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        request.extensions_mut().insert(view.snapshot);
-        let response = view.router.oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        assert!(std::str::from_utf8(&body).unwrap().contains(wanted));
-    }
+    release.notify_one();
+    let response = old.await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(response.text().await.unwrap().contains("probe/default"));
+    assert_eq!(
+        client
+            .get(&url)
+            .bearer_auth("old-key")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert!(
+        client
+            .get(&url)
+            .bearer_auth("new-key")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+            .contains("probe/new")
+    );
+
+    let ws_url = format!("ws://{address}/ws?client_id=pinned");
+    let mut request = ws_url.as_str().into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", "Bearer new-key".parse().unwrap());
+    request
+        .headers_mut()
+        .insert("x-test-pause", "1".parse().unwrap());
+    let connect = tokio::spawn(tokio_tungstenite::connect_async(request));
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    sandbox.config(keyed("probe/latest", "latest-key"));
+    assert!(service.reload().await.unwrap().ok);
+    release.notify_one();
+    let (mut socket, response) = connect.await.unwrap().unwrap();
+    assert_eq!(response.status(), 101);
+    let frame = socket.next().await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(frame.to_text().unwrap()).unwrap()["type"],
+        "connected"
+    );
+    drop(socket);
+    let mut denied = ws_url.as_str().into_client_request().unwrap();
+    denied
+        .headers_mut()
+        .insert("authorization", "Bearer new-key".parse().unwrap());
+    assert!(
+        matches!(tokio_tungstenite::connect_async(denied).await, Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status() == 403)
+    );
+    service.begin_shutdown().unwrap();
+    stop.cancel();
+    server.await.unwrap().unwrap();
     crate::boundary::Shutdown::shutdown(service.as_ref())
+        .await
+        .unwrap();
+    crate::boundary::Shutdown::shutdown(registry.as_ref())
         .await
         .unwrap();
 }
@@ -2090,13 +2219,24 @@ async fn teardown_preserves_dependencies_until_a_failed_owner_is_joined() {
         .unwrap();
     trace.take_events();
     trace.configure_failures(&["close jobs"]);
+    let lock = crate::platform::InstanceLock::acquire(&sandbox.paths, "127.0.0.1", 0).unwrap();
+    service.begin_shutdown().unwrap();
     let result = service.drain_runtime().await;
     assert!(matches!(result, Err(error) if error.detail.contains("close jobs")));
     assert_eq!(trace.take_events(), ["close jobs"]);
     assert!(service.active_runtime().unwrap().is_none());
+    assert!(matches!(
+        crate::platform::InstanceLock::acquire(&sandbox.paths, "127.0.0.1", 0),
+        Err(crate::platform::LockError::Occupied(_))
+    ));
     trace.configure_failures(&[]);
     assert!(service.drain_runtime().await.unwrap().is_none());
     assert_eq!(trace.take_events(), ["close jobs", "close runtime"]);
+    drop(lock);
+    crate::platform::InstanceLock::acquire(&sandbox.paths, "127.0.0.1", 0).unwrap();
+    let weak = Arc::downgrade(&service);
+    drop(service);
+    assert!(weak.upgrade().is_none());
 }
 
 struct FlushAfterJoin(Arc<ReloadTrace>);
@@ -2170,6 +2310,7 @@ async fn cancellation_between_assembly_and_background_skips_preparation() {
         }
     });
     entered.await.unwrap();
+    service.begin_shutdown().unwrap();
     let shutdown = service.drain_runtime();
     tokio::pin!(shutdown);
     assert!(futures_util::poll!(&mut shutdown).is_pending());
@@ -2343,7 +2484,7 @@ async fn settings_event_completes_after_disconnect_and_before_a_later_commit() {
     first.abort();
     assert!(matches!(first.await, Err(error) if error.is_cancelled()));
     release.send(()).unwrap();
-    drop(service.control.admission.acquire().await.unwrap());
+    drop(service.control.transaction.acquire().await.unwrap());
     trace.configure_failures(&[]);
     let approval = events.clone();
     let second = service
@@ -2421,7 +2562,9 @@ async fn unchanged_disk_can_retry_setup_without_emitting_a_commit_event() {
 #[tokio::test]
 async fn startup_consumes_the_parsed_boot_configuration_and_source_follows_reload() {
     let sandbox = Sandbox::new();
-    sandbox.config(PROBE);
+    sandbox.config(PROBE.to_owned() + "commands: {paths: ['plan.md']}\n");
+    sandbox.write("plan.md", "---\nname: plan\n---\nOriginal plan\n");
+    sandbox.write("rule.md", "test workspace rule");
     let boot = sandbox.boot().await;
     let startup = boot.bind_endpoint(None, None).unwrap();
     let original = boot.service.current().unwrap();
@@ -2442,6 +2585,20 @@ async fn startup_consumes_the_parsed_boot_configuration_and_source_follows_reloa
         startup.port
     );
     let source = trace.sources.lock().unwrap().last().unwrap().clone();
+    sandbox.write("plan.md", "---\nname: plan\n---\nCurrent plan\n");
+    assert_eq!(
+        source
+            .expand_prompt("plan".into(), String::new())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("Current plan")
+    );
+    let resources = source
+        .load_resources(None, Vec::new(), vec!["rule.md".into()])
+        .await
+        .unwrap();
+    assert_eq!(resources.rules.len(), 1);
     let resumed = source.current().unwrap();
     let fallback = resumed.select_template(None, None).unwrap().model;
     assert_eq!(
@@ -2469,6 +2626,16 @@ async fn startup_consumes_the_parsed_boot_configuration_and_source_follows_reloa
     );
     service.drain_runtime().await.unwrap();
     assert!(source.current().is_err());
+    assert!(
+        source
+            .load_resources(None, Vec::new(), Vec::new())
+            .await
+            .is_err()
+    );
+    let weak = Arc::downgrade(&service);
+    drop(boot.source);
+    drop(service);
+    assert!(weak.upgrade().is_none());
 }
 
 #[cfg(unix)]

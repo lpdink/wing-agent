@@ -47,12 +47,12 @@ impl ConfigService {
     }
 
     pub(super) async fn set(self: &Arc<Self>, request: SetRequest) -> Result<SetResponse> {
-        self.serial(|service| service.apply_settings(request)).await
+        self.submit(true, |service| service.apply_settings(request))
+            .await
     }
 
     async fn apply_settings(self: Arc<Self>, request: SetRequest) -> Result<SetResponse> {
         let path = self.config_path.clone();
-        reload::check_stop(&self.control.stop)?;
         let outcome = blocking(move || save::save(&path, request)).await?;
         let (effective, change, backup_path, mut warnings) = match outcome {
             save::Outcome::Rejected(receipt) => return Ok(receipt),
@@ -73,11 +73,10 @@ impl ConfigService {
         let mut report = activation.reload;
         warnings.append(&mut report.warnings);
         let notification = match self.event_sink() {
-            Ok(Some(events)) => reload::invoke(async { publish(events, &change) })
+            Ok(events) => reload::invoke(async { publish(events.as_ref(), &change) })
                 .await
                 .err()
                 .map(|error| error.kind),
-            Ok(None) => None,
             Err(error) => Some(error.kind),
         };
         if let Some(kind) = notification {

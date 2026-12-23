@@ -170,10 +170,14 @@ async fn saved_wire_shape_matches_observed_base_and_only_reports_executed_steps(
         "changed",
         "restart_required",
         "setup_mode_exited",
-        "warnings",
     ] {
         assert_eq!(saved[key], expected[key], "{key}");
     }
+    assert_eq!(expected["warnings"], json!([]));
+    assert_eq!(
+        saved["warnings"],
+        json!(["settings_changed event failed (Unavailable)"])
+    );
     assert_eq!(saved["backup_path"], json!(sandbox.backup()));
     assert_eq!(fs::read(sandbox.backup()).unwrap(), MINIMAL.as_bytes());
     assert_eq!(
@@ -319,6 +323,7 @@ async fn secrets_follow_provider_identity_and_preserve_typed_map_entries() {
     let initial = MINIMAL.replace("agents:", "- name: second\n  base_url: https://other.example.test\n  api_key: probe-secret-second\n  models: [{name: other}]\nagents:")
         + "fleet: {hosts: {'east.one': {user: builder, api_key: probe-fleet-secret, nested.future: [1, true]}}}\n";
     let sandbox = Sandbox::new(&initial);
+    install(&sandbox, Arc::new(Recorder::default())).await;
     let router = settings_routes(sandbox.config.clone());
     let current = get(&router, "get").await;
     let mut values = current["values"].clone();
@@ -464,7 +469,13 @@ async fn setup_only_exits_after_a_real_published_snapshot() {
                 .iter()
                 .any(|w| w.as_str().unwrap().contains("event failed"))
         );
-        assert_eq!(get(&router, "status").await["valid"], true);
+        let status = get(&router, "status").await;
+        assert_eq!(status["setup_mode"], false);
+        assert_eq!(status["valid"], false);
+        assert_eq!(
+            status["problems"][0]["message"],
+            "settings_changed event failed (Unavailable)"
+        );
         assert_eq!(
             request(&router, "GET", "/api/models", None, Body::empty())
                 .await
@@ -574,6 +585,26 @@ async fn a_disconnected_writer_finishes_and_shutdown_drains_before_returning() {
     assert_eq!(parsed(&sandbox.path)["yolo"], true);
     assert_eq!(sandbox.config.current().unwrap().generation(), 2);
     assert!(events.events.lock().unwrap().is_empty());
+    let mut peers = Vec::new();
+    for _ in 1..reload::SETTINGS_CAPACITY {
+        let router = router.clone();
+        let stale = stale.clone();
+        peers.push(tokio::spawn(async move {
+            post(
+                &router,
+                "/api/settings/set",
+                json!({"base":stale,"document":minimal()}),
+            )
+            .await
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while service.control.settings_slots.available_permits() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(
         post(
             &router,
@@ -589,6 +620,9 @@ async fn a_disconnected_writer_finishes_and_shutdown_drains_before_returning() {
     tokio::pin!(closing);
     assert!(futures_util::poll!(&mut closing).is_pending());
     release.send(()).unwrap();
+    for peer in peers {
+        assert_eq!(peer.await.unwrap().0, 409);
+    }
     closing.await.unwrap();
     assert!(sandbox.config.current().is_err());
     assert_eq!(events.events.lock().unwrap().len(), 1);
@@ -696,6 +730,7 @@ async fn supported_yaml_tags_remain_typed_and_legacy_hook_values_stay_opaque() {
         "{MINIMAL}future:\n  binary: !!binary AA==\n  stamp: !!timestamp 2026-01-01\n  set: !!set {{key: null}}\n  typed: !!str 456\n  big: 18446744073709551616\n  small: -9223372036854775809\n  octal: -077\n  obsolete: 0o77\n  word: ON\n  negative_infinity: -.inf\n  positive_infinity: .inf\n  ? '{long}'\n  : {{null: name}}\nhooks: ['missing-dir/*.py']\n"
     );
     let sandbox = Sandbox::new(&initial);
+    install(&sandbox, Arc::new(Recorder::default())).await;
     let router = settings_routes(sandbox.config);
     let current = get(&router, "get").await;
     assert!(current["values"].get("hooks").is_none());
@@ -825,6 +860,37 @@ async fn failed_staged_runtime_keeps_setup_and_reports_the_latest_named_problem(
             .contains("runtime:")
     );
     assert_eq!(post(&router, "/api/system/reload", json!({})).await.0, 503);
+    fs::write(&sandbox.path, "gateway: [").unwrap();
+    let next = service.activate().await.unwrap();
+    assert_eq!(next.reload.results[0].name, "config.yaml");
+    assert!(!next.reload.ok);
+    let (status, body) = request(&router, "GET", "/api/models", None, Body::empty()).await;
+    assert_eq!(status, 503);
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap()
+            .contains("config.yaml: Could not read config")
+    );
+    assert!(
+        !body["detail"]
+            .as_str()
+            .unwrap()
+            .contains("isolated runtime failure")
+    );
+    let status = get(&router, "status").await;
+    assert!(
+        status["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|problem| {
+                problem["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("config.yaml: Could not read config")
+            })
+    );
     let mut invalid = minimal();
     invalid["commands"] = json!({"paths":["~wing-s7-nonexistent-7c491791/*.md"]});
     let receipt = set(&router, &status["fingerprint"], &invalid).await;
@@ -988,7 +1054,13 @@ async fn detached_save_retains_failure_and_manual_reload_clears_only_activation_
     assert_eq!(sandbox.config.current().unwrap().generation(), 2);
     trace.configure_failures(&[]);
     assert!(settings.reload().await.unwrap().ok);
-    assert_eq!(get(&router, "status").await["valid"], true);
+    let after = get(&router, "status").await;
+    assert_eq!(after["valid"], false);
+    assert_eq!(after["problems"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        after["problems"][0]["message"],
+        "settings_changed event failed (Unavailable)"
+    );
     settings.shutdown().await.unwrap();
     let retained = settings.last_failure().unwrap().unwrap();
     assert_eq!(retained.notification, Some(ErrorKind::Unavailable));

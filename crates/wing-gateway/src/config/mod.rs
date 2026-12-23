@@ -6,6 +6,7 @@ mod input;
 mod resources;
 mod routes;
 mod snapshot;
+mod transport;
 
 use std::{
     env, fs,
@@ -320,7 +321,16 @@ impl ConfigService {
 
     /// Expands a registered prompt from the current file before send admission.
     pub async fn expand_prompt(&self, name: String, arguments: String) -> Result<Option<String>> {
-        let snapshot = self.current()?;
+        self.expand_prompt_for(self.current()?, name, arguments)
+            .await
+    }
+
+    async fn expand_prompt_for(
+        &self,
+        snapshot: Arc<Snapshot>,
+        name: String,
+        arguments: String,
+    ) -> Result<Option<String>> {
         if !snapshot.commands.contains(&name) {
             return Ok(None);
         }
@@ -437,12 +447,14 @@ impl Disk {
                 (YamlValue::Mapping(Default::default()), false)
             }
             Ok((raw @ YamlValue::Mapping(_), non_string_top_key)) => (raw, non_string_top_key),
-            Ok(_) => {
-                return Self::failed(
+            Ok((raw, _)) => {
+                let mut disk = Self::failed(
                     BootFailure::ParseError,
                     fingerprint,
                     "config.yaml 顶层必须是映射",
                 );
+                disk.empty = empty_reload_value(&raw);
+                return disk;
             }
             Err(error) => {
                 let location = error
@@ -573,13 +585,25 @@ fn create_template(path: &Path) -> io::Result<bool> {
     }
 }
 
+fn empty_reload_value(value: &YamlValue) -> bool {
+    match value {
+        YamlValue::Scalar(Value::Bool(false)) => true,
+        YamlValue::Scalar(Value::Number(number)) => number.as_f64() == Some(0.0),
+        YamlValue::Scalar(Value::String(text)) => text.is_empty(),
+        YamlValue::List(values) => values.is_empty(),
+        YamlValue::Mapping(values) => values.is_empty(),
+        YamlValue::Tagged(_, inner) => empty_reload_value(inner),
+        _ => false,
+    }
+}
+
 fn reload_detail(
     reason: Option<BootFailure>,
     empty: bool,
     path: &Path,
     problems: &[Problem],
 ) -> String {
-    if empty && reason == Some(BootFailure::Invalid) {
+    if empty {
         return format!("Config file is empty: {}", path.display());
     }
     let prefix = match reason {

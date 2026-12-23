@@ -218,10 +218,14 @@ async fn settings_read(config: Arc<ConfigService>, include_values: bool) -> ApiR
         let setup_mode = matches!(&mode, BootMode::Setup { .. });
         if let BootMode::Setup { problems: boot_problems, .. } = mode {
             merge_problems(&mut problems, &boot_problems);
-        } else if let Some(failure) = last_failure
-            && failure.fingerprint == fingerprint
-        {
-            problems.extend(failure.activation);
+        }
+        if let Some(failure) = last_failure.filter(|failure| failure.fingerprint == fingerprint) {
+            if !setup_mode {
+                problems.extend(failure.activation);
+            }
+            if let Some(kind) = failure.notification {
+                problems.push(Problem::document(format!("settings_changed event failed ({kind:?})")));
+            }
         }
         if include_values {
             let mut secrets = Document::new();
@@ -312,13 +316,14 @@ fn invalid_body(detail: &str) -> Response {
 }
 
 fn merge_problems(current: &mut Vec<Problem>, boot: &[Problem]) {
-    let mut seen: HashSet<_> = current
-        .iter()
-        .map(|problem| (problem.path.clone(), problem.kind))
-        .collect();
+    let key = |problem: &Problem| {
+        let message = problem.path.is_none().then(|| problem.message.clone());
+        (problem.path.clone(), problem.kind, message)
+    };
+    let mut seen: HashSet<_> = current.iter().map(&key).collect();
     current.extend(
         boot.iter()
-            .filter(|problem| seen.insert((problem.path.clone(), problem.kind)))
+            .filter(|problem| seen.insert(key(problem)))
             .cloned(),
     );
 }

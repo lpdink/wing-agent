@@ -39,7 +39,8 @@ pub struct Fleet {
     hosts: HostMap,
     stop: CancellationToken,
     tasks: TaskTracker,
-    commands: mpsc::Sender<Command>,
+    configuration: mpsc::Sender<Reconcile>,
+    refreshes: mpsc::Sender<Refresh>,
     admission: Mutex<Admission>,
     refresh_limit: Semaphore,
     pub(super) http_limit: Arc<Semaphore>,
@@ -47,13 +48,20 @@ pub struct Fleet {
 }
 
 struct Admission {
-    actor: Option<(Actor, mpsc::Receiver<Command>)>,
+    actor: Option<(Actor, Receivers)>,
     closed: bool,
 }
 
-enum Command {
-    Reconcile(Option<Arc<Settings>>, oneshot::Sender<boundary::Result<()>>),
-    Refresh(oneshot::Sender<boundary::Result<Vec<Pending>>>),
+struct Reconcile {
+    settings: Option<Arc<Settings>>,
+    reply: oneshot::Sender<boundary::Result<()>>,
+}
+
+type Refresh = oneshot::Sender<boundary::Result<Vec<Pending>>>;
+
+struct Receivers {
+    configuration: mpsc::Receiver<Reconcile>,
+    refreshes: mpsc::Receiver<Refresh>,
 }
 
 impl Fleet {
@@ -70,7 +78,12 @@ impl Fleet {
     ) -> Arc<Self> {
         let stop = stop.child_token();
         let hosts = HostMap::default();
-        let (commands, receiver) = mpsc::channel(COMMANDS);
+        let (configuration, config_commands) = mpsc::channel(1);
+        let (refreshes, refresh_commands) = mpsc::channel(COMMANDS);
+        let receivers = Receivers {
+            configuration: config_commands,
+            refreshes: refresh_commands,
+        };
         let actor = Actor {
             hosts: hosts.clone(),
             ssh_config,
@@ -83,9 +96,10 @@ impl Fleet {
             hosts,
             stop,
             tasks: TaskTracker::new(),
-            commands,
+            configuration,
+            refreshes,
             admission: Mutex::new(Admission {
-                actor: Some((actor, receiver)),
+                actor: Some((actor, receivers)),
                 closed: false,
             }),
             refresh_limit: Semaphore::new(COMMANDS),
@@ -103,14 +117,14 @@ impl Fleet {
             .transpose()?
             .filter(|settings| settings.enabled)
             .map(Arc::new);
-        self.submit(|reply| Command::Reconcile(settings, reply))
+        self.submit(&self.configuration, |reply| Reconcile { settings, reply })
             .await
     }
 
     /// Rediscover aliases and wait for a fresh probe of each currently configured host.
     pub async fn refresh(&self) -> boundary::Result<()> {
         let _permit = self.refresh_limit.try_acquire().map_err(|_| overloaded())?;
-        let pending = self.submit(Command::Refresh).await?;
+        let pending = self.submit(&self.refreshes, |reply| reply).await?;
         tokio::select! {
             biased;
             () = self.stop.cancelled() => Err(closing()),
@@ -147,9 +161,10 @@ impl Fleet {
         Ok(())
     }
 
-    async fn submit<T>(
+    async fn submit<T, C>(
         &self,
-        command: impl FnOnce(oneshot::Sender<boundary::Result<T>>) -> Command,
+        queue: &mpsc::Sender<C>,
+        command: impl FnOnce(oneshot::Sender<boundary::Result<T>>) -> C,
     ) -> boundary::Result<T> {
         let (reply, result) = oneshot::channel();
         {
@@ -160,7 +175,7 @@ impl Fleet {
             if let Some((actor, receiver)) = admission.actor.take() {
                 self.tasks.spawn(actor.run(receiver));
             }
-            self.commands.try_send(command(reply)).map_err(|error| {
+            queue.try_send(command(reply)).map_err(|error| {
                 if matches!(error, mpsc::error::TrySendError::Full(_)) {
                     overloaded()
                 } else {
@@ -221,32 +236,27 @@ struct Actor {
 }
 
 impl Actor {
-    async fn run(mut self, mut commands: mpsc::Receiver<Command>) {
+    async fn run(mut self, mut pending: Receivers) {
         loop {
-            let command = tokio::select! {
+            tokio::select! {
                 biased;
                 () = self.stop.cancelled() => break,
-                command = commands.recv() => command,
-            };
-            match command {
-                Some(Command::Reconcile(settings, reply)) => {
+                request = pending.configuration.recv() => {
+                    let Some(Reconcile { settings, reply }) = request else { break };
                     self.settings = settings;
                     let result = self.reconcile(self.settings.clone()).await;
                     let _ = reply.send(result);
                 }
-                Some(Command::Refresh(reply)) => {
+                refresh = pending.refreshes.recv() => {
+                    let Some(reply) = refresh else { break };
                     let result = self.reconcile(self.settings.clone()).await.map(|()| {
-                        self.workers
-                            .values()
-                            .map(|worker| worker.host.probe())
-                            .collect()
+                        self.workers.values().map(|worker| worker.host.probe()).collect()
                     });
                     let _ = reply.send(result);
                 }
-                None => break,
             }
         }
-        drop(commands);
+        drop(pending);
         self.hosts.write().unwrap().clear();
         join_workers(std::mem::take(&mut self.workers).into_values().collect()).await;
     }

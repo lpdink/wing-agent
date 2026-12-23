@@ -458,7 +458,16 @@ fn validate_provider<'a>(
                     "duplicate model id '{shown_id}': declared by provider '{shown_owner}' and provider '{shown_name}'."
                 )
             };
-            problems.push(Problem::field(&id_path, "duplicate", message));
+            let shown_call = clamp(call_name, 128);
+            let mut problem = Problem::field(
+                &id_path,
+                "duplicate",
+                format!(
+                    "{message}\nGive one an explicit id, e.g.:\n  - id: {shown_name}-{shown_call}\n    name: {shown_call}"
+                ),
+            );
+            problem.hint = Some("给其中一个声明显式 id（id 是全局唯一引用词）");
+            problems.push(problem);
         } else {
             models.insert(id, (call_name, name));
         }
