@@ -93,6 +93,11 @@ fn linux_member(pid: i32, owner: Members) -> io::Result<bool> {
         }
         Err(error) => return Err(error),
     };
+    linux_stat_member(&stat, owner)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn linux_stat_member(stat: &[u8], owner: Members) -> io::Result<bool> {
     let end = stat
         .iter()
         .rposition(|&byte| byte == b')')
@@ -101,18 +106,24 @@ fn linux_member(pid: i32, owner: Members) -> io::Result<bool> {
         .split(|byte| byte.is_ascii_whitespace())
         .filter(|field| !field.is_empty());
     let state = fields.next().ok_or_else(bad_stat)?;
-    let member = fields
-        .nth(match owner {
-            Members::Group(_) => 1,
-            Members::Session(_) => 2,
-        })
-        .and_then(|field| std::str::from_utf8(field).ok())
-        .and_then(|field| field.parse::<i32>().ok())
-        .ok_or_else(bad_stat)?;
-    let leader = match owner {
-        Members::Group(id) | Members::Session(id) => id,
+    let (position, leader) = match owner {
+        Members::Group(id) => (1, id),
+        Members::Session(id) => (2, id),
     };
-    Ok(!matches!(state, b"Z" | b"X" | b"x") && member == leader)
+    let member = proc_number(fields.clone().nth(position))?;
+    if member != leader {
+        return Ok(false);
+    }
+    // A dead thread-group leader can still have live threads in the applicable process group.
+    Ok(!matches!(state, b"Z" | b"X" | b"x") || proc_number(fields.nth(16))? > 1)
+}
+
+#[cfg(target_os = "linux")]
+fn proc_number(field: Option<&[u8]>) -> io::Result<i32> {
+    field
+        .and_then(|value| std::str::from_utf8(value).ok())
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(bad_stat)
 }
 
 #[cfg(target_os = "linux")]

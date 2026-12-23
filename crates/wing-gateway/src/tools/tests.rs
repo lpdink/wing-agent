@@ -940,3 +940,39 @@ async fn bash_reports_start_and_cleanup_for_immediate_timeouts() {
     }
     tools.shutdown().await.unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn process_scan_checks_live_threads_and_both_ownership_ids() {
+    use super::process::{Members, linux_stat_member};
+
+    let stat = |state, threads| {
+        format!(
+            "123 (shell with ) in comm) {state} 1 39 23 0 0 0 0 0 0 0 0 0 0 0 0 0 {threads} 0 0"
+        )
+    };
+    let live =
+        |state, threads, owner| linux_stat_member(stat(state, threads).as_bytes(), owner).unwrap();
+    assert!(live('R', 1, Members::Group(39)));
+    assert!(live('Z', 2, Members::Session(23)));
+    assert!(!live('Z', 1, Members::Session(23)));
+    assert!(!live('S', 1, Members::Group(23)));
+    assert!(!live('S', 1, Members::Session(39)));
+    let malformed = linux_stat_member(b"123 (broken) Z 1 39 23", Members::Group(39));
+    assert_eq!(
+        malformed.unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert!(linux_stat_member(b"123 unparseable", Members::Group(39)).is_err());
+}
+
+#[tokio::test]
+async fn panicking_process_operation_is_reported_to_the_owner() {
+    let result: std::io::Result<()> = super::drain::io_attempt(
+        async { panic!("injected cleanup panic") },
+        "cleanup failure",
+    )
+    .await;
+    let error = result.unwrap_err();
+    assert_eq!(error.to_string(), "cleanup failure");
+}

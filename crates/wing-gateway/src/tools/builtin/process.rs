@@ -12,7 +12,7 @@ use tokio::{
 };
 
 use super::{CancellationToken, ErrorKind, GatewayError, Result, State};
-use crate::tools::drain::RETRY_INTERVAL;
+use crate::tools::drain::{RETRY_INTERVAL, io_attempt};
 #[cfg(unix)]
 use crate::tools::process::{Members, exited, live_members, signal_group};
 
@@ -79,6 +79,8 @@ impl Process {
         let tasks = state.tasks.clone();
         tasks.spawn(async move {
             let _permit = permit;
+            #[cfg(test)]
+            let gate = state.cleanup_gate.lock().unwrap().clone();
             let end = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Ok(End::Cancelled),
@@ -92,7 +94,18 @@ impl Process {
                 .err()
                 .map(|error| io::Error::new(error.kind(), error.to_string()));
             let status = loop {
-                match self.try_settle().await {
+                let attempt = io_attempt(
+                    async {
+                        #[cfg(test)]
+                        if gate.as_ref().is_some_and(|gate| !gate.is_cancelled()) {
+                            return Err(io::Error::other("subprocess cleanup temporarily blocked"));
+                        }
+                        self.try_settle().await
+                    },
+                    "subprocess cleanup task panicked",
+                )
+                .await;
+                match attempt {
                     Ok(status) => break status,
                     Err(error) => {
                         let detail =

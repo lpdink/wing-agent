@@ -11,8 +11,6 @@ use std::{
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use futures_util::FutureExt;
 use indexmap::IndexMap;
 use serde::Serialize;
 use tokio::{
@@ -28,7 +26,7 @@ use crate::boundary::{
 
 use crate::tools::drain::Cleanup;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::tools::drain::RETRY_INTERVAL;
+use crate::tools::drain::{RETRY_INTERVAL, io_attempt};
 
 use super::{
     history::{History, Replay},
@@ -416,10 +414,11 @@ impl Terminals {
         #[cfg(test)]
         let gate = self.cleanup_gate.lock().unwrap().clone();
         drop(self);
-        let run = std::panic::AssertUnwindSafe(term.io(&mut pty, workers, &stop))
-            .catch_unwind()
-            .await
-            .unwrap_or_else(|_| Err(io::Error::other("terminal I/O task panicked")));
+        let run = io_attempt(
+            term.io(&mut pty, workers, &stop),
+            "terminal I/O task panicked",
+        )
+        .await;
         let gateway = if let Some(service) = service.upgrade() {
             let mut registry = service.registry.lock().unwrap();
             if run.is_err() && registry.live.shift_remove(&id).is_some() {
@@ -438,13 +437,16 @@ impl Terminals {
         }
         let owner = Uuid::new_v4();
         loop {
-            let attempt = async {
-                #[cfg(test)]
-                if gate.as_ref().is_some_and(|gate| !gate.is_cancelled()) {
-                    return Err(io::Error::other("terminal cleanup temporarily blocked"));
-                }
-                pty.stop(gateway).await
-            }
+            let attempt = io_attempt(
+                async {
+                    #[cfg(test)]
+                    if gate.as_ref().is_some_and(|gate| !gate.is_cancelled()) {
+                        return Err(io::Error::other("terminal cleanup temporarily blocked"));
+                    }
+                    pty.stop(gateway).await
+                },
+                "terminal cleanup task panicked",
+            )
             .await;
             match attempt {
                 Ok((exit, diagnostic)) => {

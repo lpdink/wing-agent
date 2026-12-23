@@ -1,4 +1,6 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, future::Future, io, panic::AssertUnwindSafe, time::Duration};
+
+use futures_util::FutureExt;
 
 use tokio::sync::watch;
 use tokio_util::task::TaskTracker;
@@ -62,4 +64,15 @@ impl Cleanup {
             .as_ref()
             .map(|error| GatewayError::new(ErrorKind::Internal, error.clone())))
     }
+}
+
+// Keep the process owner outside each fallible worker operation so an unwind can be retried.
+pub(super) async fn io_attempt<T>(
+    operation: impl Future<Output = io::Result<T>>,
+    failure: &'static str,
+) -> io::Result<T> {
+    AssertUnwindSafe(operation)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| Err(io::Error::other(failure)))
 }

@@ -2892,3 +2892,57 @@ async fn memory_warning_wait_has_a_bound_without_losing_model_result() {
     .unwrap();
     assert!(!result.success && result.content == "Memory storage is unavailable.");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_drain_retains_the_group_and_permit_across_failed_cleanup() {
+    let rig = Rig::new(json!({}), Ports::default());
+    let resume = CancellationToken::new();
+    let _resume_on_drop = resume.clone().drop_guard();
+    *rig.tools.state.cleanup_gate.lock().unwrap() = Some(resume.clone());
+    let call = rig
+        .launch(
+            rig.request("Bash", json!({"command": TREE}), true),
+            CancellationToken::new(),
+        )
+        .await;
+    let ids = pids(&rig).await;
+    call.abort();
+    assert!(call.await.err().unwrap().is_cancelled());
+    let pending = time::timeout(Duration::from_secs(2), rig.tools.drain())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(pending.kind, ErrorKind::Unavailable);
+    assert!(
+        pending
+            .detail
+            .contains("subprocess cleanup temporarily blocked")
+    );
+    assert_eq!(
+        rig.tools.state.processes.available_permits(),
+        MAX_PROCESSES - 1
+    );
+    assert!(ids.iter().copied().all(running));
+
+    resume.cancel();
+    let warning = time::timeout(Duration::from_secs(3), async {
+        loop {
+            match rig.tools.drain().await {
+                Ok(warning) => break warning.unwrap(),
+                Err(error) => assert_eq!(error.kind, ErrorKind::Unavailable),
+            }
+            time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(warning.kind, ErrorKind::Internal);
+    assert!(
+        warning
+            .detail
+            .contains("subprocess cleanup temporarily blocked")
+    );
+    reclaimed(ids, &rig).await;
+    assert_eq!(rig.tools.state.processes.available_permits(), MAX_PROCESSES);
+}

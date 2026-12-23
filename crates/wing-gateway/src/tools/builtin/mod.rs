@@ -101,6 +101,8 @@ struct State {
     media_writes: Semaphore,
     processes: Arc<Semaphore>,
     cleanup: super::drain::Cleanup,
+    #[cfg(test)]
+    cleanup_gate: Mutex<Option<CancellationToken>>,
     files: Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>,
     todos: Mutex<todo::Sessions>,
 }
@@ -136,6 +138,8 @@ impl Builtins {
                 media_writes: Semaphore::new(MAX_MEDIA_WRITES),
                 processes: Arc::new(Semaphore::new(MAX_PROCESSES)),
                 cleanup: super::drain::Cleanup::default(),
+                #[cfg(test)]
+                cleanup_gate: Mutex::default(),
                 files: Mutex::new(HashMap::new()),
                 todos: Mutex::new(todo::Sessions::default()),
             }),

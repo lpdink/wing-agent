@@ -1338,6 +1338,9 @@ async fn scope_lock_proof(root: &std::path::Path) {
     #[async_trait::async_trait]
     impl Shutdown for ConfigShutdown {
         async fn shutdown(&self) -> Result<()> {
+            let mut first = Box::pin(self.config.drain_runtime());
+            assert!(futures_util::poll!(&mut first).is_pending());
+            drop(first);
             loop {
                 match self.config.drain_runtime().await {
                     Ok(warning) => return warning.map_or(Ok(()), Err),
