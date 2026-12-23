@@ -71,6 +71,7 @@ struct Core {
     controls: Arc<Semaphore>,
     projection: Arc<Semaphore>,
     projection_buffers: Arc<Semaphore>,
+    read_projection: projection::ProjectionLimits,
     history_budget: Arc<Semaphore>,
     history_open_slots: Semaphore,
     fork_slots: Arc<Semaphore>,
@@ -155,12 +156,6 @@ struct Resolved {
     entry: StoredSession,
 }
 
-struct Adoption {
-    meta: Document,
-    settings: Option<AgentSettings>,
-    changed: bool,
-}
-
 struct ForkOpening {
     template: String,
     settings: AgentSettings,
@@ -208,6 +203,7 @@ fn build(
             controls: Arc::new(Semaphore::new(64)),
             projection: Arc::new(Semaphore::new(2)),
             projection_buffers: Arc::new(Semaphore::new(128 * 1024 * 1024)),
+            read_projection: projection::ProjectionLimits::default(),
             history_budget: Arc::new(Semaphore::new(HISTORY_WORKING_SET)),
             history_open_slots: Semaphore::new(4),
             fork_slots: Arc::new(Semaphore::new(16)),
@@ -451,7 +447,7 @@ impl Core {
     }
 
     async fn load_locked(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         cancel: &CancellationToken,
     ) -> Result<(Arc<Live>, OwnedMutexGuard<()>)> {
@@ -476,7 +472,7 @@ impl Core {
     }
 
     async fn open(
-        &self,
+        self: &Arc<Self>,
         resolved: Resolved,
         mut meta: Document,
         gate: Arc<Gate>,
@@ -502,6 +498,50 @@ impl Core {
             } else {
                 None
             };
+        let tracked = self.native.as_ref().map(|native| {
+            StorageHistory::new(
+                native.storage.clone(),
+                resolved.backend(),
+                StoredSession {
+                    id: resolved.entry.id.clone(),
+                    area: resolved.entry.area,
+                    generation: resolved.entry.generation,
+                },
+            )
+        });
+        let storage_fenced = if let Some(tracked) = &tracked
+            && stage.is_none()
+        {
+            tracked.recover(cancel).await?
+        } else {
+            false
+        };
+        let (raw_log, files) = if let Some((stage, _)) = &stage {
+            (stage.history.clone(), stage.files.clone())
+        } else {
+            (
+                resolved.store.open_log(&resolved.entry, cancel).await?,
+                resolved.store.files(&resolved.entry, cancel).await?,
+            )
+        };
+        let cut = ObservedLog::recovery_cut(&*raw_log, cancel).await?;
+        let metadata_fenced = match ObservedLog::check_metadata_write(&*raw_log, cancel).await {
+            Ok(()) => false,
+            Err(err) if err.kind == ErrorKind::WriteUncertain => true,
+            Err(err) => return Err(err),
+        };
+        if !creating && !metadata_fenced {
+            meta = operations::recover_tool_settings(
+                &*resolved.store,
+                &resolved.entry,
+                &*raw_log,
+                &*raw_log,
+                meta,
+                storage_fenced || cut.is_some(),
+                cancel,
+            )
+            .await?;
+        }
         let (template, settings, aligned) = if let Some((template, settings)) = inherited {
             (template, settings, None)
         } else {
@@ -551,38 +591,6 @@ impl Core {
             creation.retain(|_, value| !value.is_null());
             meta.insert("creation".into(), Value::Object(creation));
         }
-        let tracked = self.native.as_ref().map(|native| {
-            StorageHistory::new(
-                native.storage.clone(),
-                resolved.backend(),
-                StoredSession {
-                    id: resolved.entry.id.clone(),
-                    area: resolved.entry.area,
-                    generation: resolved.entry.generation,
-                },
-            )
-        });
-        let storage_fenced = if let Some(tracked) = &tracked
-            && stage.is_none()
-        {
-            tracked.recover(cancel).await?
-        } else {
-            false
-        };
-        let (raw_log, files) = if let Some((stage, _)) = &stage {
-            (stage.history.clone(), stage.files.clone())
-        } else {
-            (
-                resolved.store.open_log(&resolved.entry, cancel).await?,
-                resolved.store.files(&resolved.entry, cancel).await?,
-            )
-        };
-        let cut = ObservedLog::recovery_cut(&*raw_log, cancel).await?;
-        let metadata_fenced = match ObservedLog::check_metadata_write(&*raw_log, cancel).await {
-            Ok(()) => false,
-            Err(err) if err.kind == ErrorKind::WriteUncertain => true,
-            Err(err) => return Err(err),
-        };
         let records =
             history::records_through(&*raw_log, cut.clone(), cancel.child_token()).await?;
         let (history, tip) = History::load_bounded(records, self.history_budget.clone()).await?;
@@ -625,7 +633,7 @@ impl Core {
         let session = || AgentSession {
             session_id: id.clone(),
             settings: settings.clone(),
-            history: log.clone(),
+            history: operations::track_tool_reminders(log.clone()),
             files: files.clone(),
             events: bus.clone(),
             memory: self.deps.memory.clone(),
@@ -746,8 +754,9 @@ impl Core {
         self.live.lock().unwrap().insert(id, live.clone());
         *live.worker.lock().unwrap() = Some(tokio::spawn({
             let live = live.clone();
+            let core = Arc::downgrade(self);
             async move {
-                tokio::join!(live.clone().run(), live.flush_during_turns());
+                tokio::join!(live.clone().run(core), live.flush_during_turns());
             }
         }));
         *live.wake_worker.lock().unwrap() = Some(tokio::spawn(
@@ -808,7 +817,7 @@ impl Core {
     }
 
     async fn create(
-        &self,
+        self: &Arc<Self>,
         request: CreateSession,
         cancel: &CancellationToken,
     ) -> Result<Arc<Live>> {
@@ -831,8 +840,8 @@ impl Core {
             if found.entry.area == StorageArea::Archived {
                 return Err(archived(&found.entry.id));
             }
-            let (live, _guard) = self.load_locked(&found.entry.id, cancel).await?;
-            self.adopt(&live, request, cancel).await?;
+            let (live, guard) = self.load_locked(&found.entry.id, cancel).await?;
+            self.adopt(&live, guard, request, cancel).await?;
             return Ok(live);
         }
         let config = self.deps.config.snapshot()?;
@@ -865,8 +874,8 @@ impl Core {
             if found.entry.area == StorageArea::Archived {
                 return Err(archived(&found.entry.id));
             }
-            let (live, _guard) = self.load_locked(&found.entry.id, cancel).await?;
-            self.adopt(&live, request, cancel).await?;
+            let (live, guard) = self.load_locked(&found.entry.id, cancel).await?;
+            self.adopt(&live, guard, request, cancel).await?;
             return Ok(live);
         }
         if let Err(err) = self.deps.cache.clear(&entry.id, cancel).await {
@@ -890,10 +899,10 @@ impl Core {
     async fn adopt(
         &self,
         live: &Arc<Live>,
+        gate: OwnedMutexGuard<()>,
         request: CreateSession,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        live.state.lock().unwrap().require_open()?;
         if let Some(parent) = request.parent_session_id.as_deref() {
             tracing::info!(
                 session_id = live.id(),
@@ -901,115 +910,14 @@ impl Core {
                 "create_or_adopt ignores parent session id for existing session"
             );
         }
-        let Adoption {
-            meta,
-            settings,
-            changed,
-        } = self.prepare_adoption(live, request)?;
-        if let Some(settings) = settings {
-            self.configure(live, meta, settings, cancel).await?;
-        } else if changed {
-            live.save(meta).await?;
-        }
-        Ok(())
-    }
-
-    fn prepare_adoption(&self, live: &Live, request: CreateSession) -> Result<Adoption> {
-        let (mut meta, mut settings) = {
-            let state = live.state.lock().unwrap();
-            state.require_open()?;
-            ((*state.meta).clone(), state.settings.clone())
-        };
-        let (_, changed) = metadata::apply_tags(live.id(), &mut meta, request.tags, Vec::new())?;
-        let Some(agent) = request.agent.filter(|overrides| {
-            overrides.model_id.is_some() || overrides.effort.is_some() || overrides.tools.is_some()
-        }) else {
-            return Ok(Adoption {
-                meta,
-                settings: None,
-                changed,
-            });
-        };
-        if let Some(id) = agent.model_id {
-            settings.model = self.deps.config.snapshot()?.model(&id)?;
-            metadata::record_model(&mut meta, &settings.model);
-        }
-        if let Some(effort) = agent.effort {
-            put(&mut meta, "reasoning_effort", json!(effort));
-            settings.reasoning_effort = Some(effort);
-        }
-        if let Some(tools) = agent.tools {
-            put(&mut meta, "tools", json!(tools));
-            settings.tool_refs = tools;
-        }
-        Ok(Adoption {
-            meta,
-            settings: Some(settings),
-            changed,
-        })
-    }
-
-    async fn configure(
-        &self,
-        live: &Arc<Live>,
-        meta: Document,
-        settings: AgentSettings,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        live.state.lock().unwrap().require_open()?;
-        let mut agent = live
-            .agent
-            .try_lock()
-            .map_err(|_| error(ErrorKind::Conflict, "session agent is in use"))?;
-        {
-            let state = live.state.lock().unwrap();
-            if state.active.is_some() || state.compact.is_some() || !state.asides.is_empty() {
-                return Err(error(ErrorKind::Conflict, "session agent is in use"));
-            }
-        }
-        let previous = live.state.lock().unwrap().settings.clone();
-        let replacing = self.native.is_none() && settings.tool_refs != previous.tool_refs;
-        if replacing {
-            let replacement = self
-                .open_replacement(live, settings.clone(), live.log.clone(), cancel)
-                .await?;
-            if let Err(err) = live.write_metadata(&meta).await {
-                operations::close_replaced(live, replacement.agent).await;
-                return Err(err);
-            }
-            live.close_dream().await;
-            if let Some(retired) = operations::install_agent(live, &mut agent, replacement) {
-                operations::close_replaced(live, retired).await;
-            }
-        } else {
-            let agent = agent
-                .as_mut()
-                .ok_or_else(|| error(ErrorKind::Conflict, "session agent closed"))?;
-            operations::configure_installed(
-                live,
-                agent.as_mut(),
-                &settings,
-                previous,
-                &meta,
-                cancel,
-            )
-            .await?;
-            live.control.lock().unwrap().port = agent.control();
-        }
-        {
-            let mut state = live.state.lock().unwrap();
-            state.meta = Arc::new(meta);
-            state.settings = settings;
-            state.dream_source = None;
-            state.apply_permission = false;
-        }
-        if replacing {
-            live.attach_dream(self.dream.get());
-        } else if let Some(dream) = live.dream_session() {
-            dream.leave_idle();
-        }
-        live.notify_list();
-        Ok(())
+        self.adopt_settings(
+            live,
+            gate,
+            request.tags,
+            request.agent.unwrap_or_default(),
+            cancel,
+        )
+        .await
     }
 
     async fn normalize_message(&self, message: &mut InboundMessage) -> Result<()> {
@@ -1261,16 +1169,11 @@ impl Sessions {
         projection::validate_kinds(request.kinds.as_ref())?;
         self.job(&cancel, move |core, cancel| async move {
             let (live, _gate) = core.load_locked(&request.session_id, &cancel).await?;
+            let permit = core.read_projection.reserve(&cancel)?;
             let (cut, agent, stream, buffer, history) = {
                 let state = live.state.lock().unwrap();
                 if state.closing {
                     return Err(error(ErrorKind::Conflict, "session is closing"));
-                }
-                if request.replay && state.snapshot_overflow {
-                    return Err(error(
-                        ErrorKind::Overloaded,
-                        "live session snapshot is too large",
-                    ));
                 }
                 let agent = projection::tools(&live, &state.settings);
                 let bytes = state
@@ -1289,23 +1192,22 @@ impl Sessions {
                 } else {
                     None
                 };
-                (
-                    projection::Snapshot::capture(&state),
-                    agent,
-                    stream,
-                    buffer,
-                    history,
-                )
+                let cut = if request.replay {
+                    projection::Snapshot::capture_replay(&state, &cancel)?
+                } else {
+                    projection::Snapshot::capture_read(&state)
+                };
+                (cut, agent, stream, buffer, history)
             };
             drop(_gate);
             let session_id = live.id().to_owned();
             let id = session_id.clone();
             let replay = request.replay;
-            let events = core
-                .project(&cancel, move || {
+            let events = permit
+                .run(&cancel, move |token| {
                     let _buffer = buffer;
                     let _history = history;
-                    cut.initial(&id, agent, replay)
+                    cut.checked_initial(&id, &agent, replay, token)
                 })
                 .await?;
             if cancel.is_cancelled() {
@@ -1324,25 +1226,21 @@ impl Sessions {
                             let captured = refresh.clone();
                             refresh
                                 .frame
-                                .get_or_try_init(|| {
-                                    core.project(&cancel, move || {
-                                        let id = captured
-                                            .event
-                                            .session_id
-                                            .as_deref()
-                                            .unwrap_or_default();
-                                        let mut snapshot = captured
-                                            .snapshot
-                                            .initial(id, captured.agent.clone(), true)
-                                            .remove(0);
-                                        snapshot.kind.clone_from(&captured.event.kind);
-                                        snapshot.request_id.clone_from(&captured.event.request_id);
-                                        snapshot.created_at = captured.event.created_at;
-                                        snapshot
-                                    })
+                                .get_or_try_init(|| async {
+                                    let permit = core.read_projection.reserve(&cancel)?;
+                                    permit
+                                        .run(&cancel, move |token| {
+                                            captured.snapshot.materialize_refresh(
+                                                &captured.event,
+                                                &captured.agent,
+                                                &core.read_projection,
+                                                token,
+                                            )
+                                        })
+                                        .await
                                 })
                                 .await
-                                .cloned()
+                                .map(|frame| frame.event.clone())
                         }
                     }
                 }
@@ -1422,7 +1320,11 @@ async fn validate_media(
 }
 
 impl Core {
-    async fn answer(&self, message: InboundMessage, cancel: &CancellationToken) -> Result<()> {
+    async fn answer(
+        self: &Arc<Self>,
+        message: InboundMessage,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         let live = if let Some(live) = self.live(&message.context.session_id) {
             live
         } else {

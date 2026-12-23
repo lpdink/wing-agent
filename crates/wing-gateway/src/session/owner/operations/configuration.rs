@@ -23,6 +23,7 @@ pub(in crate::session::owner) struct Change {
     pub settings: AgentSettings,
     pub replacing: bool,
     pub yolo_changed: bool,
+    pub changed_fields: Option<Document>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -121,7 +122,11 @@ pub(super) async fn clear_unstarted(live: &Live, intent: Option<ToolSettingsInte
 pub(super) async fn recover_before_release(live: &Live) -> Result<()> {
     let unsettled = {
         let state = live.state.lock().unwrap();
-        if !state.metadata_fenced || state.active.is_some() || state.compact.is_some() {
+        if !state.metadata_fenced
+            || state.active.is_some()
+            || state.compact.is_some()
+            || !state.asides.is_empty()
+        {
             return Ok(());
         }
         state.history_marker || state.history_cut.is_some()
@@ -190,7 +195,7 @@ async fn confirmed_reminder(
         let id = str_field(&row, "uuid");
         if let Some(bound) = intent.reminder_uuid.as_deref() {
             if id == Some(bound) {
-                if reminder_id(&row) == Some(bound) {
+                if past_basis && reminder_id(&row) == Some(bound) {
                     return Ok(true);
                 }
                 return Err(error(
@@ -281,6 +286,10 @@ pub(super) async fn settle(
     }
     if let Some(err) = refresh_error {
         let mut state = live.state.lock().unwrap();
+        if let Some(dream) = live.dream_session_at(state.dream_generation) {
+            dream.leave_idle();
+        }
+        state.dream_source = None;
         state.settings = settings.clone();
         state.meta = Arc::new(meta.clone());
         drop(state);

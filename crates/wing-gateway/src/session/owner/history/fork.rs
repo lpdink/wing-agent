@@ -1,10 +1,15 @@
+#[cfg(test)]
 use futures_util::StreamExt;
+#[cfg(test)]
 use tokio::sync::OwnedSemaphorePermit;
 
-use crate::boundary::{CancellationToken, Document, ErrorKind, Result};
+use crate::boundary::{CancellationToken, ErrorKind, Result};
 
-use super::{ObservedLog, error, message, str_field, topology::merge};
+#[cfg(test)]
+use super::{Document, message, str_field, topology::merge};
+use super::{ObservedLog, error};
 
+#[cfg(test)]
 pub(in crate::session::owner) struct ForkHistory {
     pub(in crate::session::owner) records: Vec<Document>,
     pub(in crate::session::owner) draft: String,
@@ -13,13 +18,7 @@ pub(in crate::session::owner) struct ForkHistory {
 
 impl ObservedLog {
     /// Called with the SID gate and a fork slot. The returned lease covers remapping and staging.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "C connects this fork path after owner integration"
-        )
-    )]
+    #[cfg(test)]
     pub(in crate::session::owner) async fn read_fork_history(
         &self,
         target: &str,
@@ -90,13 +89,6 @@ impl ObservedLog {
     }
 
     /// Called before C derives a rewind node. A rejected or absent target cannot be materialized.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "C connects this rewind path after owner integration"
-        )
-    )]
     pub(in crate::session::owner) async fn load_rewind_payloads(
         &self,
         target: &str,

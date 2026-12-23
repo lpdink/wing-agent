@@ -241,19 +241,9 @@ impl Snapshot {
     pub(super) fn capture(state: &State) -> Self {
         Self::capture_fields(state, true)
     }
-
-    #[allow(
-        dead_code,
-        reason = "read owner switches capture at the integration cut"
-    )]
     pub(super) fn capture_read(state: &State) -> Self {
         Self::capture_fields(state, false)
     }
-
-    #[allow(
-        dead_code,
-        reason = "subscription and refresh owners apply the capture bound at join"
-    )]
     pub(super) fn capture_replay(state: &State, cancel: &CancellationToken) -> Result<Self> {
         check_projection_cancel(cancel)?;
         let pending = state
@@ -350,11 +340,6 @@ impl Snapshot {
         )
     }
 
-    pub(super) fn get(&self, id: &str, agent: &AgentView) -> Document {
-        let chain = self.history.chain(self.tip.clone(), false);
-        self.get_with_chain(id, agent, &chain)
-    }
-
     fn get_with_chain(&self, id: &str, agent: &AgentView, chain: &[Arc<Document>]) -> Document {
         object(
             json!({"session_id":id,"name":self.meta.get("session_name"),"template_name":self.template_name,
@@ -389,21 +374,24 @@ impl Snapshot {
         )
     }
 
-    pub(super) fn branches(&self) -> Document {
-        let mut targets: Vec<_> = self
-            .history
-            .chain(self.tip.clone(), true)
-            .iter()
-            .filter_map(|record| {
-                if str_field(record, "role") != Some("user") {
-                    return None;
-                }
-                let content = str_field(record, "content").filter(|s| !s.is_empty())?;
-                Some(json!({"uuid":record.get("uuid"),"role":"user","content":content.chars().take(100).collect::<String>()}))
-            })
-            .collect();
+    pub(super) fn checked_branches(&self, cancel: &CancellationToken) -> Result<Document> {
+        let mut budget = JsonBudget::new(MAX_SNAPSHOT_BYTES);
+        let mut targets = Vec::new();
+        for record in self.history.chain(self.tip.clone(), true) {
+            check_projection_cancel(cancel)?;
+            if str_field(&record, "role") == Some("user")
+                && let Some(content) = str_field(&record, "content").filter(|s| !s.is_empty())
+            {
+                let target = json!({"uuid":record.get("uuid"),"role":"user","content":content.chars().take(100).collect::<String>()});
+                budget
+                    .spend(1)
+                    .and_then(|()| budget.charge(&target))
+                    .map_err(|_| projection_size())?;
+                targets.push(target);
+            }
+        }
         targets.push(json!({"uuid":"current","content":"(current)","role":"user"}));
-        object(json!({"targets":targets}))
+        Ok(object(json!({"targets":targets})))
     }
 
     fn sync(
@@ -488,11 +476,6 @@ impl Snapshot {
             }
         }
         (message, pending)
-    }
-
-    pub(super) fn initial(&self, id: &str, view: impl Into<AgentView>, replay: bool) -> Vec<Event> {
-        let chain = replay.then(|| self.history.chain(self.tip.clone(), false));
-        self.initial_with_chain(id, &view.into(), chain.as_deref())
     }
 
     fn initial_with_chain(
@@ -580,8 +563,6 @@ impl Snapshot {
             .map_err(|_| projection_size())?;
         Ok(budget)
     }
-
-    #[allow(dead_code, reason = "GET owner switches to checked projection at join")]
     pub(super) fn checked_get(
         &self,
         id: &str,
@@ -596,11 +577,6 @@ impl Snapshot {
             .map_err(|_| projection_size())?;
         Ok(result)
     }
-
-    #[allow(
-        dead_code,
-        reason = "subscription owner switches to checked projection at join"
-    )]
     pub(super) fn checked_initial(
         &self,
         id: &str,
@@ -622,11 +598,6 @@ impl Snapshot {
             .map_err(|_| projection_size())?;
         Ok(initial)
     }
-
-    #[allow(
-        dead_code,
-        reason = "refresh owner stores the measured frame and its permit at join"
-    )]
     pub(super) fn materialize_refresh(
         &self,
         event: &Event,
@@ -670,9 +641,18 @@ impl Snapshot {
         self.stats.clone()
     }
 
-    pub(super) fn rewind(&self, id: &str, request: &str, draft: Option<String>) -> [Event; 3] {
-        let chain = self.history.chain(self.tip.clone(), false);
-        [
+    pub(super) fn rewind(
+        &self,
+        id: &str,
+        request: &str,
+        draft: Option<String>,
+        cancel: &CancellationToken,
+    ) -> Result<[Event; 3]> {
+        let agent = AgentView::default();
+        let mut budget = self.capture_budget(&agent)?;
+        budget.charge(&draft).map_err(|_| projection_size())?;
+        let chain = self.checked_chain(cancel, &mut budget)?;
+        let events = [
             event(
                 id,
                 request,
@@ -680,9 +660,21 @@ impl Snapshot {
                 self.stats(Some(&chain)),
                 false,
             ),
-            self.sync(id, request, &AgentView::default(), &chain, false, draft),
-            event(id, request, "branch_targets", self.branches(), false),
-        ]
+            self.sync(id, request, &agent, &chain, false, draft),
+            event(
+                id,
+                request,
+                "branch_targets",
+                self.checked_branches(cancel)?,
+                false,
+            ),
+        ];
+        let mut budget = JsonBudget::new(MAX_SNAPSHOT_BYTES);
+        events
+            .iter()
+            .try_for_each(|event| budget.charge_event(event))
+            .map_err(|_| projection_size())?;
+        Ok(events)
     }
 }
 
@@ -699,8 +691,6 @@ fn check_projection_cancel(cancel: &CancellationToken) -> Result<()> {
     }
     Ok(())
 }
-
-#[allow(dead_code, reason = "owner mounts dedicated read limits at join")]
 pub(super) struct ProjectionLimits {
     workers: Arc<Semaphore>,
     retained: Arc<Semaphore>,
@@ -716,10 +706,6 @@ impl Default for ProjectionLimits {
 }
 
 impl ProjectionLimits {
-    #[allow(
-        dead_code,
-        reason = "read owners reserve before cloning their cuts at join"
-    )]
     pub(super) fn reserve(&self, cancel: &CancellationToken) -> Result<ProjectionPermit> {
         check_projection_cancel(cancel)?;
         self.workers
@@ -729,15 +715,9 @@ impl ProjectionLimits {
             .map_err(|_| error(ErrorKind::Overloaded, "session read projection is busy"))
     }
 }
-
-#[allow(
-    dead_code,
-    reason = "reserved read jobs replace unbounded waiting at join"
-)]
 pub(super) struct ProjectionPermit(OwnedSemaphorePermit);
 
 impl ProjectionPermit {
-    #[allow(dead_code, reason = "owner invokes the reserved worker at join")]
     pub(super) async fn run<T: Send + 'static>(
         self,
         cancel: &CancellationToken,
@@ -757,11 +737,6 @@ impl ProjectionPermit {
         }
     }
 }
-
-#[allow(
-    dead_code,
-    reason = "refresh OnceCell stores this charge with its event at join"
-)]
 pub(super) struct MaterializedRefresh {
     pub(super) event: Event,
     _permit: OwnedSemaphorePermit,

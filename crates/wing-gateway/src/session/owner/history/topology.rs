@@ -420,6 +420,28 @@ impl History {
         Ok(())
     }
 
+    pub(in crate::session::owner) fn fork_visibility(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<Option<bool>>> {
+        let index = self.index.lock().unwrap();
+        if index.rows > limit {
+            return Err(error(
+                ErrorKind::HistoryTooLarge,
+                "fork source topology exceeds its row budget",
+            ));
+        }
+        let mut rows = vec![None; index.rows];
+        for node in index.by_id.values() {
+            rows[node.row - 1] = if index.rejected.contains(&node.root) {
+                Some(false)
+            } else {
+                node.readable.then_some(true)
+            };
+        }
+        Ok(rows)
+    }
+
     pub(super) fn visibility_at(&self, row: usize, id: &str) -> Option<bool> {
         let index = self.index.lock().unwrap();
         let node = index.by_id.get(id).filter(|node| node.row == row)?;
@@ -430,6 +452,7 @@ impl History {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn reserve_fork(
         &self,
         held: &Option<OwnedSemaphorePermit>,

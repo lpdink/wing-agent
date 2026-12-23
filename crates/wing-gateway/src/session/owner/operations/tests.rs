@@ -2654,21 +2654,47 @@ sessions:
             child.env("LLVM_PROFILE_FILE", profile);
         }
         let module = module_path!().split_once("::").unwrap().1;
-        let result = child
+        child
             .arg("--exact")
             .arg(format!(
                 "{module}::native_session_lifecycle_uses_storage_presence_summary_and_fork_stage"
             ))
-            .arg("--nocapture")
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&result.stdout),
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert!(String::from_utf8_lossy(&result.stdout).contains("native lifecycle confirmed"));
+            .arg("--nocapture");
+        let check = |result: &std::process::Output, marker: &str| {
+            assert!(
+                result.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(String::from_utf8_lossy(&result.stdout).contains(marker));
+        };
+        check(&child.output().unwrap(), "native lifecycle confirmed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            let crashed = child.env(CHILD, "stop-after-reminder").output().unwrap();
+            assert_eq!(
+                crashed.status.signal(),
+                Some(9),
+                "{}\n{}",
+                String::from_utf8_lossy(&crashed.stdout),
+                String::from_utf8_lossy(&crashed.stderr)
+            );
+            let session = root.path().join("sessions/hard-stopped-settings");
+            assert!(session.join("owner_tool_settings.json").is_file());
+            assert!(
+                std::fs::read_to_string(session.join("history.jsonl"))
+                    .unwrap()
+                    .contains("Your available tools have changed")
+            );
+            check(
+                &child.env(CHILD, "reopen-settings").output().unwrap(),
+                "cold adoption settled",
+            );
+            assert!(!session.join("owner_tool_settings.json").exists());
+            check(&child.output().unwrap(), "cold adoption settled");
+        }
         return;
     }
 
@@ -2704,6 +2730,81 @@ sessions:
         ops,
     )
     .unwrap();
+    #[cfg(unix)]
+    match std::env::var(CHILD).as_deref() {
+        Ok("stop-after-reminder") => {
+            native_tool_intent_recovers_confirmed_reminder(
+                &sessions,
+                &storage,
+                &boot.paths.sessions,
+                "hard-stopped-settings",
+                true,
+                &cancel,
+            )
+            .await;
+            panic!("hard-stop test returned before SIGKILL");
+        }
+        Ok("reopen-settings") => {
+            let id = "hard-stopped-settings";
+            let adopt = |tools| CreateSession {
+                session_id: Some(id.into()),
+                agent: Some(crate::boundary::config::AgentOverrides {
+                    tools: Some(tools),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let rejected = sessions
+                .create(adopt(vec!["RemovedTool".into()]), &cancel)
+                .await
+                .err()
+                .expect("invalid adopted tools must be rejected");
+            assert!(matches!(
+                rejected.kind,
+                ErrorKind::InvalidInput | ErrorKind::NotFound
+            ));
+            let info = sessions.info(id, &cancel).await.unwrap();
+            assert_eq!(info["template_name"], "alternate");
+            assert_eq!(info["tools"], json!([]));
+            let entry = storage.file.resolve(id, &cancel).await.unwrap().unwrap();
+            let meta = storage
+                .file
+                .metadata(&entry, &cancel)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(meta["tools"], json!([]));
+            let history =
+                std::fs::read_to_string(boot.paths.sessions.join(id).join("history.jsonl"))
+                    .unwrap();
+            assert_eq!(
+                history.matches("Your available tools have changed").count(),
+                1
+            );
+            sessions.create(adopt(Vec::new()), &cancel).await.unwrap();
+            let mut resumed = native_subscribe(&sessions, id, false, &cancel).await;
+            send_native(&sessions, id, "continue with recovered tools", &cancel).await;
+            event_of(&mut resumed, "done").await;
+            assert!(
+                provider
+                    .0
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .snapshot
+                    .tools
+                    .is_empty()
+            );
+
+            sessions.shutdown().await.unwrap();
+            tools.shutdown().await.unwrap();
+            storage.shutdown.shutdown().await.unwrap();
+            println!("cold adoption settled");
+            return;
+        }
+        _ => {}
+    }
     let file = "source";
     for (id, backend) in [(file, "file"), ("memory", "memory")] {
         sessions
@@ -2958,6 +3059,8 @@ sessions:
         &sessions,
         &storage,
         &boot.paths.sessions,
+        "recover-tool-settings",
+        false,
         &cancel,
     )
     .await;
@@ -3486,6 +3589,73 @@ async fn native_active_settings_and_template_switch(
     event_of(&mut sub, "done").await;
     assert_eq!(sessions.info(id, cancel).await.unwrap()["model_id"], "one");
 
+    let (finish_adopt, wait_adopt) = tokio::sync::oneshot::channel();
+    *provider.3.lock().unwrap() = Some(wait_adopt);
+    provider.1.store(true, Ordering::Release);
+    send_native(sessions, id, "adopting during provider call", cancel).await;
+    tokio::time::timeout(Duration::from_secs(5), provider.2.notified())
+        .await
+        .unwrap();
+    let adopting = tokio::spawn({
+        let sessions = sessions.clone();
+        let cancel = cancel.child_token();
+        async move {
+            sessions
+                .create(
+                    CreateSession {
+                        session_id: Some(id.into()),
+                        tags: vec!["from-adopt".into()],
+                        agent: Some(crate::boundary::config::AgentOverrides {
+                            model_id: Some("two".into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    &cancel,
+                )
+                .await
+                .map(|identity| identity.session_id)
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !live.state.lock().unwrap().compact_tool_update {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let available = live.gate.requests.available_permits();
+    let tagging = tokio::spawn({
+        let sessions = sessions.clone();
+        let cancel = cancel.child_token();
+        async move {
+            sessions
+                .tag(id, vec!["concurrent-tag".into()], Vec::new(), &cancel)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while live.gate.requests.available_permits() == available {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!tagging.is_finished());
+    provider.1.store(false, Ordering::Release);
+    finish_adopt.send(()).unwrap();
+    let adopted = tokio::time::timeout(Duration::from_secs(5), adopting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(adopted, id);
+    tagging.await.unwrap().unwrap();
+    event_of(&mut sub, "done").await;
+    let info = sessions.info(id, cancel).await.unwrap();
+    assert_eq!(info["model_id"], "two");
+    assert_eq!(info["tags"], json!(["from-adopt", "concurrent-tag"]));
+
     provider.1.store(true, Ordering::Release);
     send_native(sessions, id, "stop the old generation", cancel).await;
     tokio::time::timeout(Duration::from_secs(5), provider.2.notified())
@@ -3542,9 +3712,10 @@ async fn native_tool_intent_recovers_confirmed_reminder(
     sessions: &Sessions,
     storage: &storage::Storage,
     root: &Path,
+    id: &str,
+    stop_after_reminder: bool,
     cancel: &CancellationToken,
 ) {
-    let id = "recover-tool-settings";
     create_native(sessions, id, cancel).await;
     sessions
         .update(
@@ -3614,6 +3785,12 @@ async fn native_tool_intent_recovers_confirmed_reminder(
             .get("tools"),
         None
     );
+    #[cfg(unix)]
+    if stop_after_reminder {
+        nix::sys::signal::kill(nix::unistd::getpid(), nix::sys::signal::Signal::SIGKILL).unwrap();
+    }
+    #[cfg(not(unix))]
+    assert!(!stop_after_reminder);
     drop(sub);
     assert!(sessions.release(id, cancel).await.unwrap().0);
     sessions.resume(id, None, cancel).await.unwrap();
@@ -3684,6 +3861,13 @@ async fn native_fork_ignores_torn_compaction_branches(
         let mut source = native_subscribe(sessions, &sid, false, cancel).await;
         send_native(sessions, &sid, "new confirmed branch", cancel).await;
         event_of(&mut source, "done").await;
+        log.delete_aux("pending_compact_apply", cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            sessions.fork(&sid, compact, cancel).await.unwrap_err().kind,
+            ErrorKind::NotFound
+        );
         let (child, _) = sessions.fork(&sid, "current", cancel).await.unwrap();
         let child_entry = storage.file.resolve(&child, cancel).await.unwrap().unwrap();
         let child_log = storage.file.open_log(&child_entry, cancel).await.unwrap();
@@ -3738,13 +3922,8 @@ async fn session_reads_fail_before_snapshot_when_projection_pool_is_full() {
     let sessions = f.sessions();
     f.create(&sessions, "read-budget", Some("Read budget"), None)
         .await;
-    let slots = sessions
-        .core
-        .projection
-        .clone()
-        .acquire_many_owned(2)
-        .await
-        .unwrap();
+    let first = sessions.core.read_projection.reserve(&f.stop).unwrap();
+    let second = sessions.core.read_projection.reserve(&f.stop).unwrap();
     for result in [
         sessions.get("read-budget", &f.stop).await,
         sessions.info("read-budget", &f.stop).await,
@@ -3760,7 +3939,33 @@ async fn session_reads_fail_before_snapshot_when_projection_pool_is_full() {
             .status,
         SessionStatus::Idle
     );
-    drop(slots);
+    assert_eq!(
+        sessions
+            .watch_list(f.stop.child_token())
+            .await
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::Overloaded
+    );
+    assert_eq!(
+        sessions
+            .subscribe(
+                SessionSubscription {
+                    session_id: "read-budget".into(),
+                    client_id: "saturated".into(),
+                    replay: true,
+                    kinds: None,
+                },
+                f.stop.child_token()
+            )
+            .await
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::Overloaded
+    );
+    drop((first, second));
     assert_eq!(
         sessions.info("read-budget", &f.stop).await.unwrap()["session_name"],
         "Read budget"
@@ -3958,7 +4163,7 @@ async fn fork_plan_validates_the_compaction_receipt_and_detects_a_changed_copy()
     ];
     let receive = object(json!({"candidate_uuid":root,"final_uuid":"final"}));
     for guard in [Some(&receive), None] {
-        let indexed = fork::index_source(rows(source.clone()), "current")
+        let indexed = fork::index_source(rows(source.clone()), "current", None)
             .await
             .unwrap();
         let plan = fork::plan(
@@ -3989,7 +4194,7 @@ async fn fork_plan_validates_the_compaction_receipt_and_detects_a_changed_copy()
             ErrorKind::HistoryChanged
         );
     }
-    let indexed = fork::index_source(rows(source.clone()), "current")
+    let indexed = fork::index_source(rows(source.clone()), "current", None)
         .await
         .unwrap();
     let rejected = HashSet::from([root.to_owned()]);
@@ -3997,7 +4202,7 @@ async fn fork_plan_validates_the_compaction_receipt_and_detects_a_changed_copy()
         matches!(fork::plan(indexed, Some("known-event"), "current", None, &rejected), Err(err) if err.kind == ErrorKind::HistoryChanged)
     );
     let broken = object(json!({"candidate_uuid":root,"final_uuid":"previous"}));
-    let indexed = fork::index_source(rows(source.clone()), "current")
+    let indexed = fork::index_source(rows(source.clone()), "current", None)
         .await
         .unwrap();
     let plan = fork::plan(
@@ -4017,7 +4222,7 @@ async fn fork_plan_validates_the_compaction_receipt_and_detects_a_changed_copy()
         1
     );
     assert!(
-        matches!(fork::index_source(rows(source), "known-event").await, Err(err) if err.kind == ErrorKind::NotFound)
+        matches!(fork::index_source(rows(source), "known-event", None).await, Err(err) if err.kind == ErrorKind::NotFound)
     );
 }
 
@@ -4034,8 +4239,12 @@ async fn fork_budgets_identify_an_oversize_draft_record_and_topology() {
         (17, "fork draft exceeds its byte budget"),
         (33, "fork source record exceeds its byte budget"),
     ] {
-        let result =
-            fork::index_source(repeat_values(long(size * 1024 * 1024), 1), "large-target").await;
+        let result = fork::index_source(
+            repeat_values(long(size * 1024 * 1024), 1),
+            "large-target",
+            None,
+        )
+        .await;
         assert!(
             matches!(result, Err(err) if err.kind == ErrorKind::HistoryTooLarge && err.detail == detail)
         );
@@ -4047,7 +4256,7 @@ async fn fork_budgets_identify_an_oversize_draft_record_and_topology() {
         futures_util::stream::iter([Ok(pair)]).chain(repeat_values(Document::new(), 262_145)),
     );
     assert!(
-        matches!(fork::index_source(stream, "current").await, Err(err) if err.kind == ErrorKind::HistoryTooLarge && err.detail.contains("topology"))
+        matches!(fork::index_source(stream, "current", None).await, Err(err) if err.kind == ErrorKind::HistoryTooLarge && err.detail.contains("topology"))
     );
 }
 
@@ -4295,7 +4504,7 @@ async fn fork_copy_rejects_an_unbounded_media_index_before_any_child_publication
         json!({"role":"user","uuid":"media-heavy","content":"bounded reference index",
         "media": (0..16_385).map(|i| json!({"id":format!("media-{i}"),"mime":"image/png","bytes":1,"width":1,"height":1})).collect::<Vec<_>>() }),
     );
-    let cut = fork::index_source(Box::pin(iter([Ok(row.clone())])), "current")
+    let cut = fork::index_source(Box::pin(iter([Ok(row.clone())])), "current", None)
         .await
         .unwrap();
     let plan = fork::plan(cut, Some("media-heavy"), "current", None, &HashSet::new()).unwrap();

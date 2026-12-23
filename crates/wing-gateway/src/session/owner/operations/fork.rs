@@ -10,7 +10,7 @@ use crate::boundary::{
 use super::{canonical_record, error, fork_readable, history, missing, put, str_field};
 
 pub(super) const PERMITS: u32 = 4;
-const MAX_SOURCE_ROWS: usize = 262_144;
+pub(super) const MAX_SOURCE_ROWS: usize = 262_144;
 const MAX_TOPOLOGY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RECORD_BYTES: usize = 32 * 1024 * 1024;
 const MAX_DRAFT_BYTES: usize = 16 * 1024 * 1024;
@@ -30,6 +30,7 @@ struct SourceRow {
     parent: Option<String>,
     compact_boundary: Option<Option<String>>,
     readable: bool,
+    rejected: bool,
 }
 
 pub(super) struct ForkPlan {
@@ -80,6 +81,7 @@ pub(super) fn readable_record(record: &Document, bad_calls: &mut HashSet<String>
 pub(super) async fn index_source(
     mut stream: ResultStream<Document>,
     target: &str,
+    visibility: Option<&[Option<bool>]>,
 ) -> Result<ForkSource> {
     let mut rows = Vec::new();
     let mut target_row = None;
@@ -97,11 +99,22 @@ pub(super) async fn index_source(
         let id = str_field(&row, "uuid");
         let count = bad_calls.len();
         let readable = readable_record(&row, &mut bad_calls);
+        let visible = if let Some(visibility) = visibility {
+            *visibility.get(rows.len()).ok_or_else(|| {
+                error(
+                    ErrorKind::HistoryChanged,
+                    "fork source moved beyond the confirmed history cut",
+                )
+            })?
+        } else {
+            Some(true)
+        };
+        let readable = readable && visible == Some(true);
         if bad_calls.len() != count {
             bytes = bytes.saturating_add(row_bytes);
         }
         if target != "current" && target_row.is_none() && id == Some(target) {
-            if str_field(&row, "role") == Some("event") {
+            if visible == Some(false) || str_field(&row, "role") == Some("event") {
                 return Err(missing());
             }
             let draft = if readable {
@@ -144,7 +157,14 @@ pub(super) async fn index_source(
             parent: parent.map(str::to_owned),
             compact_boundary: boundary.map(|boundary| boundary.map(str::to_owned)),
             readable,
+            rejected: visible == Some(false),
         });
+    }
+    if visibility.is_some_and(|visibility| rows.len() != visibility.len()) {
+        return Err(error(
+            ErrorKind::HistoryChanged,
+            "fork source ended before the confirmed history cut",
+        ));
     }
     Ok(ForkSource {
         rows,
@@ -170,6 +190,11 @@ fn rejected_compaction(
         ))
     });
     let mut rejected = rejected_roots.clone();
+    rejected.extend(
+        rows.iter()
+            .filter(|row| row.rejected)
+            .filter_map(|row| row.id.clone()),
+    );
     for (&uuid, &(_, row)) in &index {
         let Some(boundary) = &row.compact_boundary else {
             continue;
@@ -198,8 +223,8 @@ fn rejected_compaction(
         }
     }
     let mut children = HashMap::<&str, Vec<&str>>::new();
-    for (&id, &(_, row)) in &index {
-        if let Some(parent) = row.parent.as_deref() {
+    for row in rows {
+        if let (Some(id), Some(parent)) = (row.id.as_deref(), row.parent.as_deref()) {
             children.entry(parent).or_default().push(id);
         }
     }
@@ -228,7 +253,9 @@ pub(super) fn plan(
                 source
                     .rows
                     .iter()
-                    .position(|row| row.id.as_deref() == Some(tip) && !rejected.contains(tip))
+                    .position(|row| {
+                        row.readable && row.id.as_deref() == Some(tip) && !rejected.contains(tip)
+                    })
                     .map(|position| position + 1)
                     .ok_or_else(|| {
                         error(

@@ -29,7 +29,7 @@ use super::{
     Gate, Resolved, error,
     history::{History, HistoryPin, ObservedLog},
     metadata::{default_usage, object, str_field},
-    projection::{AgentView, Snapshot},
+    projection::{AgentView, MaterializedRefresh, Snapshot},
     stream::Hub,
 };
 use crate::session::api::SessionListChange;
@@ -86,6 +86,8 @@ pub(super) struct State {
     pub(super) compact: Option<ControlOperation>,
     pub(super) compact_invalidated: bool,
     pub(super) compact_tool_update: bool,
+    pub(super) replacing: bool,
+    pub(super) settings_change_tags: bool,
     pub(super) asides: IndexMap<String, ControlOperation>,
     pub(super) fenced: bool,
     pub(super) metadata_fenced: bool,
@@ -174,6 +176,8 @@ impl State {
             compact: None,
             compact_invalidated: false,
             compact_tool_update: false,
+            replacing: false,
+            settings_change_tags: false,
             asides: IndexMap::new(),
             fenced: false,
             metadata_fenced: false,
@@ -276,6 +280,12 @@ impl State {
 
     pub(super) fn preflight(&self, message: &InboundMessage) -> Result<()> {
         self.require_open()?;
+        if self.replacing {
+            return Err(error(
+                ErrorKind::Conflict,
+                "session agent is being replaced",
+            ));
+        }
         self.check_request_id(&message.context.request_id)?;
         if self.pending.len() >= INBOX_ITEMS
             || self.pending_bytes.saturating_add(input_size(message)) > INBOX_BYTES
@@ -576,7 +586,7 @@ pub(super) enum Delivery {
 impl Delivery {
     fn size(&self) -> usize {
         match self {
-            Self::Event(event) => event_wire_bytes(event),
+            Self::Event(_) => 0,
             Self::Refresh(refresh) => refresh.bytes,
         }
     }
@@ -586,7 +596,7 @@ pub(super) struct Refresh {
     pub(super) event: Event,
     pub(super) snapshot: Arc<Snapshot>,
     pub(super) agent: AgentView,
-    pub(super) frame: OnceCell<Event>,
+    pub(super) frame: OnceCell<MaterializedRefresh>,
     bytes: usize,
     _buffer: OwnedSemaphorePermit,
     _history: Option<HistoryPin>,
@@ -726,15 +736,6 @@ pub(super) fn document_size(doc: &Document) -> usize {
         .map(|(key, value)| json_string_bytes(key) + 2 + estimate(value))
         .sum::<usize>()
         + 2
-}
-
-fn event_wire_bytes(event: &Event) -> usize {
-    document_size(&event.fields)
-        + 128
-        + json_string_bytes(&event.kind)
-        + json_string_bytes(&event.request_id)
-        + event.session_id.as_deref().map_or(0, json_string_bytes)
-        + event.uuid.as_deref().map_or(0, json_string_bytes)
 }
 
 impl EventSink for Bus {
@@ -1061,7 +1062,7 @@ impl Live {
         }
     }
 
-    pub(super) async fn run(self: Arc<Self>) {
+    pub(super) async fn run(self: Arc<Self>, core: std::sync::Weak<super::Core>) {
         loop {
             if self.stop.is_cancelled() {
                 break;
@@ -1154,7 +1155,10 @@ impl Live {
                 active.finishing = true;
             }
             drop(agent_guard);
-            let signal = self.finish_turn(&request_id, outcome).await;
+            let owner = core.upgrade();
+            let signal = self
+                .finish_turn(&request_id, outcome, owner.as_deref())
+                .await;
             finished.cancel();
             if let Some(signal) = signal {
                 // Both the agent guard and the session gate have been released here.
@@ -1216,7 +1220,8 @@ impl Live {
                 let state = self.state.lock().unwrap();
                 let running = !state.closing
                     && !state.fenced
-                    && (state.active.is_some()
+                    && (state.replacing
+                        || state.active.is_some()
                         || !state.queue.is_empty()
                         || !state.asks.is_empty());
                 if running || state.wake_pending > usize::from(state.wake_accepting) {
@@ -1297,9 +1302,10 @@ impl Live {
     }
 
     async fn finish_turn(
-        &self,
+        self: &Arc<Self>,
         request: &str,
         mut outcome: Result<TurnOutcome>,
+        core: Option<&super::Core>,
     ) -> Option<WakeSignal> {
         let mut gate = self.gate.serial.lock().await;
         let asides = {
@@ -1336,8 +1342,9 @@ impl Live {
             gate = self.gate.serial.lock().await;
         }
         let _gate = gate;
-        let (interrupted, mut dropped) = {
+        let (interrupted, mut dropped, renew) = {
             let mut state = self.state.lock().unwrap();
+            let mut renew = false;
             if !state.fenced
                 && outcome
                     .as_ref()
@@ -1348,6 +1355,7 @@ impl Live {
                     .and_then(|active| active.steer_terminal_error.take())
             {
                 outcome = Err(error(kind, detail));
+                renew = self.log.tracked.is_some();
             }
             if outcome
                 .as_ref()
@@ -1370,9 +1378,19 @@ impl Live {
             {
                 active.dropped.append(&mut dropped);
             }
-            (interrupted, dropped)
+            (interrupted, dropped, renew)
         };
         self.log.fence_unproven().await;
+        if renew
+            && !self.stop.is_cancelled()
+            && let Some(core) = core
+            && let Err(err) = core.renew_after_rejected_steer(self).await
+        {
+            let mut state = self.state.lock().unwrap();
+            state.fenced = true;
+            dropped.extend(state.drop_queue());
+            tracing::warn!(session_id = self.id(), %err, "could not renew agent after a rejected steer");
+        }
         if interrupted {
             let (late, interrupt) = self.complete_state(false);
             dropped.extend(late);

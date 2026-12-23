@@ -1476,8 +1476,21 @@ async fn installed_dream_uses_real_confirmed_tool_prefix_and_interrupt_lifetime(
         let live = live.clone();
         let cancel = f.cancel.clone();
         async move {
-            let _gate = live.gate.serial.lock().await;
-            owner.core.configure(&live, meta, settings, &cancel).await
+            let gate = live.gate.serial.clone().lock_owned().await;
+            let before = live.state.lock().unwrap().meta.clone();
+            let change = super::super::operations::SettingsChange {
+                context: context(live.id(), "dream-update"),
+                before,
+                meta,
+                settings,
+                replacing: false,
+                yolo_changed: false,
+                changed_fields: None,
+            };
+            owner
+                .core
+                .apply_settings(&live, gate, change, &cancel)
+                .await
         }
     });
     bounded(async {
@@ -2049,6 +2062,7 @@ async fn native_steer_refuses_a_definitely_unwritten_batch(
     let id = "tracked-steer-budget";
     owner.create(create(id), token).await.unwrap();
     let live = owner.core.live(id).unwrap();
+    let generation = live.state.lock().unwrap().dream_generation;
     live.state.lock().unwrap().history =
         Arc::new(crate::session::owner::history::History::with_limits(
             owner.core.history_budget.clone(),
@@ -2100,23 +2114,9 @@ async fn native_steer_refuses_a_definitely_unwritten_batch(
             .unwrap()
             .is_none()
     );
-    drop(watch);
-    assert!(owner.release(id, token).await.unwrap().0);
-    owner.resume(id, None, token).await.unwrap();
-    let mut watch = owner
-        .subscribe(
-            SessionSubscription {
-                session_id: id.into(),
-                client_id: "after-steer-recovery".into(),
-                replay: false,
-                kinds: None,
-            },
-            token.child_token(),
-        )
-        .await
-        .unwrap();
+    assert_ne!(live.state.lock().unwrap().dream_generation, generation);
     provider.0.lock().unwrap().push_back(Script::CheckText(
-        "recovered",
+        "recovered without release",
         vec!["ask a question".into(), "small".into()],
     ));
     owner
@@ -2125,9 +2125,20 @@ async fn native_steer_refuses_a_definitely_unwritten_batch(
         .unwrap();
     assert_eq!(
         take(&mut watch, "turn_result").await.fields["result"],
-        "recovered"
+        "recovered without release"
     );
     take(&mut watch, "done").await;
+    drop(watch);
+    assert!(owner.release(id, token).await.unwrap().0);
+    owner.resume(id, None, token).await.unwrap();
+    assert_eq!(
+        owner.get(id, token).await.unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["content"],
+        "recovered without release"
+    );
 }
 
 #[cfg(target_os = "linux")]
