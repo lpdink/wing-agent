@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_util::task::TaskTracker;
-use tracing::Instrument;
+use tracing::{Instrument, instrument::WithSubscriber};
 
 use crate::boundary::{
     CancellationToken, ErrorKind, GatewayError, Managed, Result, Shutdown,
@@ -41,7 +41,7 @@ const FRAME_CAPACITY: usize = 8;
 
 pub use observe::{
     CallIdentity, CallObservation, FailureClass, ProviderCall, ProviderFrame, ProviderObserver,
-    RetryNotice,
+    RetryDelivery, RetryNotice, RetryPolicy,
 };
 pub use pool::PreparedReload;
 
@@ -117,6 +117,16 @@ impl Provider {
         request_id: Option<String>,
         cancel: CancellationToken,
     ) -> Result<ProviderCall> {
+        self.generate_call(request, request_id, cancel, true).await
+    }
+
+    async fn generate_call(
+        &self,
+        request: ModelRequest,
+        request_id: Option<String>,
+        cancel: CancellationToken,
+        acknowledge_retry: bool,
+    ) -> Result<ProviderCall> {
         let started = Instant::now();
         let identity = CallIdentity {
             provider: request.model.provider_name.clone(),
@@ -175,11 +185,10 @@ impl Provider {
         let incoming_bytes = self.incoming_bytes.clone();
         let tracker = self.workers.clone();
         let parent = tracing::Span::current();
-        let span = match (&identity.session_id, &identity.request_id) {
-            (Some(session), request) if request.is_some() || parent.is_disabled() => {
-                tracing::info_span!(parent: &parent, "wing_session", session_id = session.as_str(), request_id = request.as_deref().unwrap_or_default())
-            }
-            _ => parent,
+        let span = if let Some(session) = &identity.session_id {
+            tracing::info_span!(parent: &parent, "wing_session", session_id = session.as_str(), request_id = identity.request_id.as_deref().unwrap_or_default())
+        } else {
+            parent
         };
         self.workers.spawn(async move {
             let observation = Observation { observer:observer.as_deref(), identity:&identity, started };
@@ -207,7 +216,7 @@ impl Provider {
                         })?;
                         Ok::<_, GatewayError>((payload, slot))
                     }).await.map_err(|_| GatewayError::new(ErrorKind::Internal, "model request preparation task failed"))??;
-                    transport.run(Call { progress: &worker_progress, frames: &sender, payload: &payload, streaming, tracker: &tracker, preparation: &preparation, incoming_bytes: &incoming_bytes, observation: &observation }).await
+                    transport.run(Call { progress: &worker_progress, frames: &sender, payload: &payload, streaming, tracker: &tracker, preparation: &preparation, incoming_bytes: &incoming_bytes, observation: &observation, acknowledge_retry }).await
                 } => result,
             };
             call_stop.cancel();
@@ -223,7 +232,7 @@ impl Provider {
             };
             drop(sender);
             let _ = settle.send(terminal);
-        }.instrument(span));
+        }.instrument(span).with_current_subscriber());
         drop(registry);
         let frames = async_stream::stream! {
             let _stream_stop = stream_stop;
@@ -263,11 +272,14 @@ impl ModelProvider for Provider {
         cancel: CancellationToken,
     ) -> Result<ModelCall> {
         let ProviderCall { frames, progress } =
-            self.generate_observed(request, None, cancel).await?;
+            self.generate_call(request, None, cancel, false).await?;
         let frames = frames.filter_map(|frame| {
             std::future::ready(match frame {
                 Ok(ProviderFrame::Model(frame)) => Some(Ok(frame)),
-                Ok(ProviderFrame::Retry(_)) => None,
+                Ok(ProviderFrame::Retry(retry)) => {
+                    retry.acknowledge();
+                    None
+                }
                 Err(error) => Some(Err(error)),
             })
         });

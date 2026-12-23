@@ -265,6 +265,18 @@ async fn provider_real_config_storage_seam() {
         ledger.report(&session.id, 2, &cancel).await.unwrap()["summary"]["calls"],
         1
     );
+    store.db.execute(Box::new(|conn| {
+        conn.execute_batch("DROP TRIGGER provider_seam_failure; PRAGMA foreign_keys=ON;
+            CREATE TABLE seam_parent(id INTEGER PRIMARY KEY);
+            CREATE TABLE seam_child(parent INTEGER REFERENCES seam_parent(id) DEFERRABLE INITIALLY DEFERRED);
+            CREATE TRIGGER seam_commit_failure AFTER INSERT ON cache_call BEGIN INSERT INTO seam_child VALUES(1); END;")
+            .map_err(|error| GatewayError::new(ErrorKind::Internal,error.to_string()))
+    }), &cancel).await.unwrap();
+    assert!(ledger.record(write(), &cancel).await.is_err());
+    assert_eq!(
+        ledger.report(&session.id, 2, &cancel).await.unwrap()["summary"]["calls"],
+        1
+    );
     provider.shutdown().await.unwrap();
     store.shutdown.shutdown().await.unwrap();
     assert!(ledger.report(&session.id, 2, &cancel).await.is_err());

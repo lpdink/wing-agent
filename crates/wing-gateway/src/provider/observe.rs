@@ -3,6 +3,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use tokio::sync::oneshot;
+
 use crate::boundary::{
     ErrorKind, ResultStream,
     provider::{ModelFrame, ModelProgress, Usage},
@@ -65,9 +67,21 @@ pub struct RetryNotice {
     pub detail: String,
 }
 
+pub struct RetryDelivery {
+    pub notice: RetryNotice,
+    pub(super) delivered: oneshot::Sender<()>,
+}
+
+impl RetryDelivery {
+    /// Confirms handoff to the local notice publisher, allowing backoff to begin.
+    pub fn acknowledge(self) {
+        let _ = self.delivered.send(());
+    }
+}
+
 pub enum ProviderFrame {
     Model(ModelFrame),
-    Retry(RetryNotice),
+    Retry(RetryDelivery),
 }
 
 pub struct ProviderCall {

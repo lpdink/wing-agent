@@ -225,7 +225,8 @@ async fn provider_base_loopback_and_sqlite_interop() {
         while let Some(frame) = timeout(WAIT, call.frames.next()).await.unwrap() {
             match frame.unwrap() {
                 ProviderFrame::Model(ModelFrame::AttemptStarted(attempt)) => sequence.push(attempt),
-                ProviderFrame::Retry(notice) => {
+                ProviderFrame::Retry(delivery) => {
+                    let notice = &delivery.notice;
                     sequence.push(0);
                     let python = &fixture["retry_notice"];
                     assert_eq!(python["type"], "notice");
@@ -234,6 +235,7 @@ async fn provider_base_loopback_and_sqlite_interop() {
                     assert_eq!(python["max_attempts"], notice.max_attempts);
                     assert_eq!(python["retry_in_s"], notice.delay.as_secs_f64());
                     assert_eq!(notice.class, FailureClass::StreamError);
+                    delivery.acknowledge();
                 }
                 ProviderFrame::Model(ModelFrame::Completed { blocks, .. }) => {
                     assert!(

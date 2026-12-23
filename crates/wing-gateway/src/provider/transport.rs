@@ -10,7 +10,7 @@ use reqwest::{
 };
 use serde_json::Value;
 use tokio::{
-    sync::{Semaphore, mpsc},
+    sync::{Semaphore, mpsc, oneshot},
     time::{Instant as Deadline, timeout, timeout_at},
 };
 use tokio_util::task::TaskTracker;
@@ -25,7 +25,8 @@ use super::{
     budget::ResponseBudget,
     decode::{Attempt, Pending, Progress, anthropic_input, parse_response},
     observe::{
-        CallObservation, FailureClass, Observation, ProviderFrame, RetryNotice, RetryPolicy,
+        CallObservation, FailureClass, Observation, ProviderFrame, RetryDelivery, RetryNotice,
+        RetryPolicy,
     },
     wire::Payload,
 };
@@ -205,13 +206,20 @@ impl Transport {
                         class: failure_class(&failure.error),
                         detail: failure.error.detail,
                     };
-                    call.frames
-                        .send(QueuedFrame {
-                            frame: ProviderFrame::Retry(notice.clone()),
-                            _budget: budget.clone(),
-                        })
-                        .await
-                        .map_err(|_| disconnected())?;
+                    if call.acknowledge_retry {
+                        let (delivered, accepted) = oneshot::channel();
+                        call.frames
+                            .send(QueuedFrame {
+                                frame: ProviderFrame::Retry(RetryDelivery {
+                                    notice: notice.clone(),
+                                    delivered,
+                                }),
+                                _budget: budget.clone(),
+                            })
+                            .await
+                            .map_err(|_| disconnected())?;
+                        accepted.await.map_err(|_| disconnected())?;
+                    }
                     call.observation.report(CallObservation::Retry(&notice));
                     tracing::warn!(attempt, retries = self.retry_policy.max_retries, delay_seconds = delay.as_secs_f64(), class = notice.class.as_str(), error = %notice.detail, "upstream model request will retry");
                     tokio::time::sleep(delay).await;
@@ -233,8 +241,9 @@ impl Transport {
         } else {
             "openai_compat"
         };
-        tracing::info!(provider = %call.observation.identity.provider, model = %call.observation.identity.model,
-            "[BEGIN] {protocol} call {} with {} stream:{}", call.observation.identity.model, call.payload.message_count, call.streaming);
+        let model = safe_model_label(&call.observation.identity.model);
+        tracing::info!(provider = %call.observation.identity.provider.escape_debug(), model = %model,
+            "[BEGIN] {protocol} call {model} with {} stream:{}", call.payload.message_count, call.streaming);
         let sent = Instant::now();
         let deadline = Deadline::now()
             + if call.streaming {
@@ -275,9 +284,7 @@ impl Transport {
                     .saturating_duration_since(Deadline::now())
                     .min(Duration::from_secs(1))
             };
-            return Err(
-                status_failure(response, &call.observation.identity.model, error_budget).await,
-            );
+            return Err(status_failure(response, &model, error_budget).await);
         }
         let anthropic = self.config.protocol == ProviderProtocol::Anthropic;
         if call.streaming {
@@ -308,10 +315,13 @@ impl Transport {
                 .await
                 .map_err(|_| Failure::timeout(stage))??;
             drop(permit);
+            if data.len() > PROGRESS_BYTES {
+                return Err(progress_limit());
+            }
             let decode = call.offload(budget, move || {
                 let raw = std::str::from_utf8(&data)
                     .map_err(|_| Failure::protocol("invalid upstream JSON response"))?;
-                let parsed = parse_response(raw, anthropic)
+                let parsed = parse_response(raw, anthropic, false)
                     .map_err(|_| Failure::protocol("invalid upstream JSON response"))?;
                 if !parsed.is_object() {
                     return Err(Failure::protocol("invalid upstream JSON response"));
@@ -322,6 +332,9 @@ impl Transport {
                 }
                 let mut state = Attempt::default();
                 state.sync(&parsed, raw, anthropic);
+                if !state.checked_sync(PROGRESS_BYTES) {
+                    return Err(progress_limit());
+                }
                 Ok(state)
             });
             let mut parsed = timeout_at(deadline, decode)
@@ -338,10 +351,10 @@ impl Transport {
                 parsed.usage.request_id = std::mem::take(&mut state.usage.request_id);
                 *state = parsed;
             }
-            return complete(call, budget, sent, finished, finished).await;
+            return complete(call, budget, sent, finished, finished, true).await;
         };
         drop(permit);
-        complete(call, budget, sent, headers_arrived, finished).await
+        complete(call, budget, sent, headers_arrived, finished, anthropic).await
     }
 }
 
@@ -359,6 +372,7 @@ pub(super) struct Call<'a> {
     pub(super) tracker: &'a TaskTracker,
     pub(super) preparation: &'a Arc<Semaphore>,
     pub(super) incoming_bytes: &'a Arc<Semaphore>,
+    pub(super) acknowledge_retry: bool,
 }
 
 fn disconnected() -> GatewayError {
@@ -411,7 +425,7 @@ pub(super) struct CompletedCall {
     usage: crate::boundary::provider::Usage,
     tool_attempted: bool,
     cache_parts: Vec<crate::boundary::model::CachePart>,
-    elapsed: Duration,
+    started: Instant,
     usage_elapsed: Option<Duration>,
     budget: Arc<ResponseBudget>,
 }
@@ -420,7 +434,7 @@ impl CompletedCall {
     pub(super) fn publish(self, observation: &Observation<'_>) -> QueuedFrame {
         observation.report(CallObservation::Completed {
             usage: &self.usage,
-            elapsed: self.elapsed,
+            elapsed: self.started.elapsed(),
             usage_elapsed: self.usage_elapsed,
         });
         QueuedFrame {
@@ -441,6 +455,7 @@ async fn complete(
     sent: Instant,
     fallback: Instant,
     finished: Instant,
+    final_usage_at_terminal: bool,
 ) -> AttemptResult<CompletedCall> {
     let state = call.progress.seal();
     let mut usage = state.usage.clone();
@@ -457,10 +472,14 @@ async fn complete(
         0.0
     };
     let started = call.observation.started;
-    let usage_elapsed = state
-        .usage_at
-        .filter(|_| has_usage(&usage))
-        .map(|sample| sample.duration_since(started));
+    let usage_elapsed = has_usage(&usage).then(|| {
+        let sample = if final_usage_at_terminal {
+            finished
+        } else {
+            state.usage_at.unwrap_or(finished)
+        };
+        sample.duration_since(started)
+    });
     let tool_attempted = state.tool_attempted;
     let blocks = call.offload(budget, move || state.blocks()).await?;
     Ok(CompletedCall {
@@ -468,7 +487,7 @@ async fn complete(
         usage,
         tool_attempted,
         cache_parts: call.payload.parts.clone(),
-        elapsed: finished.duration_since(started),
+        started,
         usage_elapsed,
         budget: budget.clone(),
     })
@@ -806,6 +825,8 @@ async fn stream_response(
     let mut progress_bytes = 0usize;
     let mut events = 0usize;
     let mut emitted_bytes = 0usize;
+    let mut frame_count = 2usize;
+    let mut finalized_extra = 0usize;
     while let Some(line) = timeout(STREAM_IDLE, lines.line(budget))
         .await
         .map_err(|_| Failure::timeout("stream idle"))??
@@ -819,12 +840,11 @@ async fn stream_response(
             }
             return Ok(Instant::now());
         }
-        progress_bytes = progress_bytes.saturating_add(event.data.len());
+        let raw_bytes = event.data.len();
+        progress_bytes = progress_bytes.saturating_add(raw_bytes);
         events += 1;
-        if progress_bytes > PROGRESS_BYTES || events > PROGRESS_EVENTS {
-            return Err(Failure::limit(
-                "upstream progress exceeds the agent stream budget",
-            ));
+        if progress_bytes + finalized_extra > PROGRESS_BYTES || events > PROGRESS_EVENTS {
+            return Err(progress_limit());
         }
         let large = event.data.len() > INLINE_EVENT_BYTES;
         let parse = move || parse_event(event, anthropic);
@@ -842,26 +862,31 @@ async fn stream_response(
         let mut frames = Vec::new();
         let finals = {
             let mut state = call.progress.0.lock().expect("model progress lock");
-            let finals = if anthropic {
-                state.anthropic(&kind, &data, initial, &mut frames)
-            } else {
-                state.openai(&data, &mut frames)
-            };
-            if !state.bounded_blocks() {
-                return Err(Failure::limit(
-                    "upstream model response exceeds the block count limit",
-                ));
-            }
             let usage = &data["usage"];
-            let has_usage = if anthropic {
+            let report_usage = if anthropic {
                 kind == "message_delta" && usage.is_object()
             } else {
                 usage["prompt_tokens"].is_u64()
                     || usage["completion_tokens"].is_u64()
                     || usage["prompt_tokens_details"]["cached_tokens"].is_u64()
             };
-            if has_usage {
-                state.usage_at = Some(Instant::now());
+            let (max_frames, carried) = state
+                .estimate_delta(anthropic, &kind, &data)
+                .ok_or_else(progress_limit)?;
+            if frame_count + max_frames + usize::from(report_usage) > PROGRESS_EVENTS
+                || emitted_bytes + raw_bytes + carried > PROGRESS_BYTES
+            {
+                return Err(progress_limit());
+            }
+            let finals = if anthropic {
+                state.anthropic(&kind, &data, initial, &mut frames)
+            } else {
+                state.openai(&data, &mut frames)
+            };
+            if report_usage {
+                if !anthropic {
+                    state.usage_at = Some(Instant::now());
+                }
                 let first = state.first;
                 state.usage.first_chunk_rt_ms =
                     first.unwrap_or(headers).duration_since(sent).as_secs_f64() * 1000.0;
@@ -876,17 +901,22 @@ async fn stream_response(
             finals
         };
         if !finals.is_empty() {
-            let finals = call
+            let finals: Vec<_> = call
                 .offload(budget, move || {
                     finals.into_iter().map(|tool| tool.parse()).collect()
                 })
                 .await?;
+            finalized_extra += finals.iter().map(|tool| tool.extra_bytes).sum::<usize>();
+            if progress_bytes + finalized_extra > PROGRESS_BYTES {
+                return Err(progress_limit());
+            }
             call.progress
                 .0
                 .lock()
                 .expect("model progress lock")
                 .install_finals(finals, anthropic);
         }
+        frame_count += frames.len();
         for frame in frames {
             emitted_bytes = emitted_bytes.saturating_add(match &frame {
                 ModelFrame::Text(text) | ModelFrame::Reasoning(text) => text.len(),
@@ -903,26 +933,26 @@ async fn stream_response(
             call.send(frame, budget).await?;
         }
     }
-    if !anthropic
-        && call
-            .progress
-            .0
-            .lock()
-            .expect("model progress lock")
-            .usage
-            .stop_reason
-            .is_some()
-    {
-        return Ok(Instant::now());
+    if anthropic {
+        Err(Failure::incomplete())
+    } else {
+        Ok(Instant::now())
     }
-    Err(Failure::incomplete())
+}
+
+fn progress_limit() -> Failure {
+    Failure::limit("upstream progress exceeds the agent stream budget")
+}
+
+fn safe_model_label(model: &str) -> String {
+    model.chars().flat_map(char::escape_debug).collect()
 }
 
 fn parse_event(
     event: Event,
     anthropic: bool,
 ) -> AttemptResult<Option<(Value, String, Option<Pending>)>> {
-    let Ok(data) = parse_response(&event.data, anthropic) else {
+    let Ok(data) = parse_response(&event.data, anthropic, true) else {
         if event.kind == "error" {
             return Err(Failure::protocol("upstream model error event"));
         }

@@ -5,6 +5,7 @@ use std::{
 
 use serde_json::Value;
 use tokio::{sync::OwnedSemaphorePermit, task::JoinHandle};
+use tokio_util::sync::DropGuard;
 
 use crate::boundary::{CancellationToken, ErrorKind, GatewayError, Result, config::ConfigSnapshot};
 
@@ -22,6 +23,7 @@ pub(super) struct Registry {
     pub(super) current: Option<Arc<dyn ConfigSnapshot>>,
     pub(super) generation: Option<u64>,
     rejected: Option<Arc<dyn ConfigSnapshot>>,
+    prepared: Option<PendingReload>,
     transports: Transports,
     active: HashMap<String, u64>,
 }
@@ -61,10 +63,22 @@ impl Registry {
             .collect()
     }
 
-    pub(super) fn stop(&mut self) -> Transports {
+    pub(super) fn stop(&mut self) -> (Transports, Option<PendingReload>) {
         self.current = None;
         self.rejected = None;
-        std::mem::take(&mut self.transports)
+        (std::mem::take(&mut self.transports), self.prepared.take())
+    }
+
+    fn take_ticket(&mut self, id: &Arc<()>) -> Option<PendingReload> {
+        if self
+            .prepared
+            .as_ref()
+            .is_some_and(|ticket| Arc::ptr_eq(&ticket.id, id))
+        {
+            self.prepared.take()
+        } else {
+            None
+        }
     }
 
     pub(super) fn admit(&mut self, registry: Arc<Mutex<Self>>, name: String) -> Inflight {
@@ -92,15 +106,21 @@ impl Drop for Inflight {
     }
 }
 
-/// A fully prepared generation. Dropping it leaves the resident pool untouched.
-pub struct PreparedReload {
-    owner: Weak<Provider>,
+pub(super) struct PendingReload {
+    id: Arc<()>,
     expected: u64,
     generation: u64,
     snapshot: Arc<dyn ConfigSnapshot>,
     replacements: Transports,
     cancel: CancellationToken,
-    _permit: OwnedSemaphorePermit,
+    _published_or_revoked: DropGuard,
+}
+
+/// A fully prepared generation. Dropping it leaves the resident pool untouched.
+pub struct PreparedReload {
+    owner: Weak<Provider>,
+    id: Arc<()>,
+    cancel: CancellationToken,
 }
 
 impl PreparedReload {
@@ -110,26 +130,44 @@ impl PreparedReload {
             return Err(cancelled());
         }
         let owner = self.owner.upgrade().ok_or_else(closed)?;
-        let rebuilt = self.replacements.len();
-        let retired = {
+        let (rebuilt, retired) = {
             let mut registry = owner.registry.lock().expect("provider pool lock");
             owner.check_open()?;
             if self.cancel.is_cancelled() {
                 return Err(cancelled());
             }
-            if registry.generation != Some(self.expected) {
+            let ticket = registry.take_ticket(&self.id).ok_or_else(stale)?;
+            if registry.generation != Some(ticket.expected) {
                 return Err(stale());
             }
-            let retired = registry.replace(self.snapshot, self.replacements);
-            registry.generation = Some(self.generation);
-            retired
+            let rebuilt = ticket.replacements.len();
+            let retired = registry.replace(ticket.snapshot, ticket.replacements);
+            registry.generation = Some(ticket.generation);
+            (rebuilt, retired)
         };
         tracing::info!(rebuilt, retired = retired.len(), "provider pool reset");
         Ok(rebuilt)
     }
 }
 
+impl Drop for PreparedReload {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner.upgrade() {
+            owner.revoke(&self.id);
+        }
+    }
+}
+
 impl Provider {
+    fn revoke(&self, id: &Arc<()>) {
+        let revoked = self
+            .registry
+            .lock()
+            .expect("provider pool lock")
+            .take_ticket(id);
+        drop(revoked);
+    }
+
     /// Builds all configured transports without publishing them.
     pub async fn prepare_reload(
         self: &Arc<Self>,
@@ -138,36 +176,72 @@ impl Provider {
         snapshot: Arc<dyn ConfigSnapshot>,
         cancel: &CancellationToken,
     ) -> Result<PreparedReload> {
-        if generation <= expected {
-            return Err(stale());
-        }
-        let permit = self.reload.clone().try_acquire_owned().map_err(|_| {
-            GatewayError::new(
-                ErrorKind::Overloaded,
-                "provider reload is already in progress",
-            )
-        })?;
-        let job = {
-            let registry = self.registry.lock().expect("provider pool lock");
+        let build_cancel = cancel.child_token();
+        let _abandoned = build_cancel.clone().drop_guard();
+        let (job, revoked) = {
+            let mut registry = self.registry.lock().expect("provider pool lock");
             self.check_open()?;
-            if registry.generation != Some(expected) {
-                return Err(stale());
-            }
             if cancel.is_cancelled() {
                 return Err(cancelled());
             }
-            self.build_job(permit, snapshot.clone(), cancel.child_token())
+            if generation <= expected || registry.generation != Some(expected) {
+                return Err(stale());
+            }
+            let revoked = if let Some(ticket) = &registry.prepared {
+                if !ticket.cancel.is_cancelled() {
+                    return Err(reloading());
+                }
+                registry.prepared.take()
+            } else {
+                None
+            };
+            let permit = self
+                .reload
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| reloading())?;
+            (
+                self.build_job(permit, snapshot.clone(), build_cancel),
+                revoked,
+            )
         };
-        let (permit, replacements) = self.await_build(job, cancel).await?;
-        Ok(PreparedReload {
-            owner: Arc::downgrade(self),
+        drop(revoked);
+        let (_permit, replacements) = self.await_build(job, cancel).await?;
+        let closed = CancellationToken::new();
+        let id = Arc::new(());
+        let mut registry = self.registry.lock().expect("provider pool lock");
+        self.check_open()?;
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        if registry.generation != Some(expected) {
+            return Err(stale());
+        }
+        registry.prepared = Some(PendingReload {
+            id: id.clone(),
             expected,
             generation,
             snapshot,
             replacements,
             cancel: cancel.clone(),
-            _permit: permit,
-        })
+            _published_or_revoked: closed.clone().drop_guard(),
+        });
+        let owner = Arc::downgrade(self);
+        let pending = PreparedReload {
+            owner: owner.clone(),
+            id: id.clone(),
+            cancel: cancel.clone(),
+        };
+        let cancel = cancel.clone();
+        self.workers.spawn(async move {
+            tokio::select! {
+                () = closed.cancelled() => (),
+                () = cancel.cancelled() => {
+                    if let Some(owner) = owner.upgrade() { owner.revoke(&id); }
+                }
+            }
+        });
+        Ok(pending)
     }
 
     /// Generation validation uses the same policy as a resident transport.
@@ -214,6 +288,8 @@ impl Provider {
             return Ok(());
         };
         let target = source.snapshot()?;
+        let build_cancel = cancel.child_token();
+        let _abandoned = build_cancel.clone().drop_guard();
         let job = {
             let mut registry = self.registry.lock().expect("provider pool lock");
             self.check_open()?;
@@ -228,7 +304,7 @@ impl Provider {
             let Ok(permit) = self.reload.clone().try_acquire_owned() else {
                 return Ok(());
             };
-            self.build_job(permit, target.clone(), cancel.child_token())
+            self.build_job(permit, target.clone(), build_cancel)
         };
         let prepared = self.await_build(job, cancel).await;
         let latest = source.snapshot()?;
@@ -332,4 +408,11 @@ fn closed() -> GatewayError {
 
 fn stale() -> GatewayError {
     GatewayError::new(ErrorKind::Conflict, "provider reload generation is stale")
+}
+
+fn reloading() -> GatewayError {
+    GatewayError::new(
+        ErrorKind::Overloaded,
+        "provider reload is already in progress",
+    )
 }
