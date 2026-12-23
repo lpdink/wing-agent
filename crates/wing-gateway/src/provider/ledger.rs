@@ -53,14 +53,22 @@ impl CacheLedger for Ledger {
         cancel: &CancellationToken,
     ) -> Result<Document> {
         let sid = session_id.to_owned();
-        self.job(cancel, move |conn| {
-            let tx = conn.transaction().map_err(sql_error)?;
-            let head = head_fp(&tx, &sid)?;
-            let calls = recent(&tx, &sid, head.as_deref())?;
-            tx.commit().map_err(sql_error)?;
-            Ok(report(&sid, limit, &calls))
-        })
-        .await
+        let outcome = self
+            .job(cancel, move |conn| {
+                let tx = conn.transaction().map_err(sql_error)?;
+                let head = head_fp(&tx, &sid)?;
+                let calls = recent(&tx, &sid, head.as_deref())?;
+                tx.commit().map_err(sql_error)?;
+                Ok(report(&sid, limit, &calls))
+            })
+            .await;
+        match outcome {
+            // The main SQLite owner wraps its latched failure. Closure and live query errors lack that cause.
+            Err(error) if self.0.readiness() == Some(false) && disabled_read(&error) => {
+                Ok(report(session_id, limit, &[]))
+            }
+            outcome => outcome,
+        }
     }
 
     async fn clear(&self, session_id: &str, cancel: &CancellationToken) -> Result<()> {
@@ -102,6 +110,15 @@ impl Ledger {
             )
         })
     }
+}
+
+fn disabled_read(error: &GatewayError) -> bool {
+    error.kind == ErrorKind::Unavailable
+        && error
+            .source
+            .as_ref()
+            .and_then(|source| source.downcast_ref::<Arc<GatewayError>>())
+            .is_some_and(|cause| matches!(cause.kind, ErrorKind::Unavailable | ErrorKind::TimedOut))
 }
 
 fn sql_error(error: rusqlite::Error) -> GatewayError {

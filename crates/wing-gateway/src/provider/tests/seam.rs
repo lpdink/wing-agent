@@ -68,8 +68,12 @@ async fn provider_real_config_storage_seam() {
     save_config(
         &config_path,
         vec![
-            provider_entry("main", old.url("/v1"), SECRET),
-            provider_entry("removed", removed.url("/v1"), SECRET),
+            provider_entry("main", old.url("/original/v1?route=old-only#local"), SECRET),
+            provider_entry(
+                "removed",
+                removed.url("/resident/v1?route=resident-only#local"),
+                SECRET,
+            ),
         ],
     )
     .await;
@@ -117,14 +121,20 @@ async fn provider_real_config_storage_seam() {
     let mut req = request(&removed_model.model_name, vec![]);
     req.model = removed_model.clone();
     completed(&mut start(&port, req, cancel.clone()).await).await;
-    removed.seen().await;
+    assert_eq!(
+        removed.seen().await.path,
+        "/resident/v1/chat/completions?route=resident-only"
+    );
     let make = || {
         let mut req = request(&model.model_name, vec![]);
         req.model = model.clone();
         req
     };
     let mut active = start(&port, make(), cancel.clone()).await;
-    old.seen().await;
+    assert_eq!(
+        old.seen().await.path,
+        "/original/v1/chat/completions?route=old-only"
+    );
     let mut queued = start(&port, make(), cancel.clone()).await;
     assert_eq!(provider.inflight()["main"], 2);
     assert!(old.seen.try_recv().is_err());
@@ -161,7 +171,11 @@ async fn provider_real_config_storage_seam() {
     save_config(
         &config_path,
         vec![
-            provider_entry("main", fresh.url("/v1"), "new-synthetic-key"),
+            provider_entry(
+                "main",
+                fresh.url("/replacement/v1?route=new-only#local"),
+                "new-synthetic-key",
+            ),
             extra,
         ],
     )
@@ -181,6 +195,7 @@ async fn provider_real_config_storage_seam() {
     assert_eq!(ticket.commit().unwrap(), 2);
     assert_eq!(provider.inflight()["main"], 2);
     assert_eq!(provider.inflight()["extra"], 0);
+    assert!(candidate.provider("removed").is_err());
     assert_eq!(provider.retry_policy("removed").unwrap().max_retries, 0);
     assert_eq!(
         provider.retry_policy("extra").unwrap().delay_after(1),
@@ -209,6 +224,10 @@ async fn provider_real_config_storage_seam() {
     assert_eq!((usage.prompt_tokens, usage.cached_tokens), (20, 10));
     let fresh_req = fresh.seen().await;
     assert_eq!(
+        fresh_req.path,
+        "/replacement/v1/chat/completions?route=new-only"
+    );
+    assert_eq!(
         fresh_req.headers["authorization"],
         "Bearer new-synthetic-key"
     );
@@ -228,7 +247,10 @@ async fn provider_real_config_storage_seam() {
     assert!(
         matches!(&completed(&mut start(&port, req, cancel.clone()).await).await.0[0], ContentBlock::Text(text) if text == "still resident")
     );
-    removed.seen().await;
+    assert_eq!(
+        removed.seen().await.path,
+        "/resident/v1/chat/completions?route=resident-only"
+    );
     gate.notify_one();
     assert!(
         matches!(&completed(&mut active).await.0[0], ContentBlock::Text(text) if text == "old active")

@@ -359,3 +359,64 @@ async fn cache_fork_retains_removed_source_and_known_prefix_cost() {
         ErrorKind::InvalidInput
     );
 }
+
+#[tokio::test]
+async fn cache_report_degrades_only_when_database_is_known_unavailable() {
+    struct Unreadable {
+        readiness: Option<bool>,
+        latched: Option<ErrorKind>,
+    }
+
+    #[async_trait]
+    impl Database for Unreadable {
+        fn readiness(&self) -> Option<bool> {
+            self.readiness
+        }
+
+        async fn execute(&self, _: SqliteJob, cancel: &CancellationToken) -> Result<()> {
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            let mut failure = GatewayError::new(ErrorKind::Unavailable, "cache query failed");
+            failure.source = self
+                .latched
+                .map(|kind| Arc::new(GatewayError::new(kind, "latched database failure")).into());
+            Err(failure)
+        }
+    }
+
+    let cancel = CancellationToken::new();
+    let ledger = cache_ledger(Arc::new(Unreadable {
+        readiness: Some(false),
+        latched: Some(ErrorKind::Unavailable),
+    }));
+    let empty = ledger.report("degraded", 20, &cancel).await.unwrap();
+    assert_eq!(empty["session_id"], "degraded");
+    assert_eq!(empty["summary"]["calls"], 0);
+    for field in ["theory_rate", "actual_rate", "provider_debt_rate"] {
+        assert_eq!(empty["summary"][field], Value::Null);
+    }
+    assert_eq!(empty["calls"], json!([]));
+    assert_eq!(empty["forks"], json!([]));
+
+    for (readiness, latched) in [
+        (None, None),
+        (Some(true), None),
+        (Some(false), None),
+        (Some(false), Some(ErrorKind::WriteUncertain)),
+    ] {
+        let ledger = cache_ledger(Arc::new(Unreadable { readiness, latched }));
+        let failure = ledger.report("unreadable", 20, &cancel).await.unwrap_err();
+        assert_eq!(failure.kind, ErrorKind::Unavailable);
+        assert_eq!(failure.detail, "cache query failed");
+    }
+    cancel.cancel();
+    assert_eq!(
+        ledger
+            .report("cancelled", 20, &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Cancelled
+    );
+}
