@@ -211,6 +211,12 @@ impl Catalog {
                                 .get("forked_from")
                                 .is_some_and(Value::is_string)
                         {
+                            failure.get_or_insert_with(|| {
+                                GatewayError::new(
+                                    ErrorKind::Unavailable,
+                                    "catalog fork backfill requires confirmed storage enumeration",
+                                )
+                            });
                             continue;
                         }
                         if let Some(entry) = candidate(summary, history, cancel).await? {
@@ -222,6 +228,7 @@ impl Catalog {
                 }
             }
         }
+        cancelled(cancel)?;
         if let Some(error) = failure {
             return Err(error);
         }
@@ -254,7 +261,9 @@ impl Catalog {
         if entries.is_empty() {
             return Ok(0);
         }
+        let cancel_on_start = cancel.clone();
         query(self.database.as_ref(), cancel, move |conn| {
+            cancelled(&cancel_on_start)?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql)?;

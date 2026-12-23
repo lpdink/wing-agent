@@ -31,6 +31,8 @@ const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_RETRY_LIMIT: Duration = Duration::from_secs(5);
 const WRITE_SLICE: Duration = Duration::from_millis(250);
 const WRITE_RETRY_DELAY: Duration = Duration::from_millis(25);
+const WRITE_DEADLINE_ELAPSED: &str =
+    "audit batch write deadline elapsed before starting a transaction";
 
 /// Producers supply facts at their source boundary. Content and tool arguments stay out of audit.
 #[derive(Debug)]
@@ -575,12 +577,15 @@ impl Audit {
         let (facts, receipts): (Vec<_>, Vec<_>) =
             rows.into_iter().map(|row| (row.fact, row.receipt)).unzip();
         let facts: Arc<[AuditFact]> = facts.into();
-        let result = self.persist(facts.clone(), 0..facts.len()).await;
+        let deadline = Instant::now() + WRITE_RETRY_LIMIT;
+        let result = self.persist(facts.clone(), 0..facts.len(), deadline).await;
         match result {
             Ok(Outcome::Split(error)) if facts.len() > 1 => {
-                self.write_failure(&error, facts.len() as u64);
+                self.count_write_failure(&error);
                 for (index, receipt) in receipts.into_iter().enumerate() {
-                    let outcome = self.persist(facts.clone(), index..index + 1).await;
+                    let outcome = self
+                        .persist(facts.clone(), index..index + 1, deadline)
+                        .await;
                     self.settle([receipt], outcome);
                 }
             }
@@ -592,17 +597,17 @@ impl Audit {
         &self,
         facts: Arc<[AuditFact]>,
         range: std::ops::Range<usize>,
+        deadline: Instant,
     ) -> Result<Outcome> {
-        let deadline = Instant::now() + WRITE_RETRY_LIMIT;
         let outcome = self
             .attempt_with_retry(facts.clone(), range.clone(), false, deadline)
             .await?;
         match outcome {
             Outcome::ProjectionFailed(error) => {
                 self.metrics.error(ErrorSignal::UsageRollupFailed);
-                self.write_failure(&error, range.len() as u64);
+                self.count_write_failure(&error);
             }
-            Outcome::Split(error) if range.len() == 1 => self.write_failure(&error, 1),
+            Outcome::Split(error) if range.len() == 1 => self.count_write_failure(&error),
             outcome => return Ok(outcome),
         }
         // A confirmed rollback permits a fact-only retry. Commit the fact and invalidate the rollup together.
@@ -617,7 +622,9 @@ impl Audit {
         deadline: Instant,
     ) -> Result<Outcome> {
         loop {
-            let outcome = self.attempt(facts.clone(), range.clone(), invalidate).await;
+            let outcome = self
+                .attempt(facts.clone(), range.clone(), invalidate, deadline)
+                .await;
             let retry_at = Instant::now() + WRITE_RETRY_DELAY;
             if !matches!(&outcome, Err(error) if error.kind != ErrorKind::WriteUncertain && super::sqlite_busy(error))
                 || retry_at + WRITE_SLICE > deadline
@@ -634,7 +641,9 @@ impl Audit {
         facts: Arc<[AuditFact]>,
         range: std::ops::Range<usize>,
         invalidate: bool,
+        deadline: Instant,
     ) -> Result<Outcome> {
+        before_write_deadline(deadline)?;
         let (witness, mut prepared) = oneshot::channel();
         let outcome = super::query(
             self.database.as_ref(),
@@ -644,7 +653,8 @@ impl Audit {
                     .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, u32>(0))
                     .map_err(sql)?
                     .into();
-                conn.busy_timeout(WRITE_SLICE).map_err(sql)?;
+                conn.busy_timeout(before_write_deadline(deadline)?.min(WRITE_SLICE))
+                    .map_err(sql)?;
                 let outcome = write_transaction(conn, &facts[range], invalidate, witness);
                 if let Err(error) = conn.busy_timeout(Duration::from_millis(previous)) {
                     tracing::error!(%error, "audit could not restore SQLite busy timeout");
@@ -675,13 +685,14 @@ impl Audit {
         outcome
     }
 
-    fn write_failure(&self, error: &GatewayError, count: u64) {
+    fn count_write_failure(&self, error: &GatewayError) {
         self.metrics.error(if super::sqlite_busy(error) {
             ErrorSignal::DatabaseBusy
+        } else if error.detail == WRITE_DEADLINE_ELAPSED {
+            ErrorSignal::AuditUnavailable
         } else {
             ErrorSignal::AuditWriteFailed
         });
-        tracing::error!(?error, count, "audit write failed");
     }
 
     fn settle(
@@ -698,7 +709,10 @@ impl Audit {
             }
         };
         if let Some(error) = &error {
-            self.write_failure(error, count);
+            self.count_write_failure(error);
+            if error.detail != WRITE_DEADLINE_ELAPSED {
+                tracing::error!(?error, count, "audit write failed");
+            }
         }
         {
             let mut queue = self.queue.lock().unwrap();
@@ -719,6 +733,17 @@ impl Audit {
             });
         }
     }
+}
+
+fn before_write_deadline(deadline: Instant) -> Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(GatewayError::new(
+            ErrorKind::TimedOut,
+            WRITE_DEADLINE_ELAPSED,
+        ));
+    }
+    Ok(remaining)
 }
 
 enum Outcome {
@@ -777,15 +802,7 @@ fn write_transaction(
         let id = match fact.write(&tx) {
             Ok(id) => id,
             Err(error) => {
-                let can_split = matches!(
-                    error.sqlite_error_code(),
-                    Some(
-                        rusqlite::ErrorCode::ConstraintViolation
-                            | rusqlite::ErrorCode::TypeMismatch
-                            | rusqlite::ErrorCode::TooBig
-                            | rusqlite::ErrorCode::Unknown
-                    )
-                );
+                let can_split = isolatable(&error);
                 let rolled_back = super::abort_write(tx, error)?;
                 return if can_split {
                     Ok(Outcome::Split(rolled_back))
@@ -801,7 +818,12 @@ fn write_transaction(
     }
     let projection = if invalidate {
         tx.execute("DELETE FROM usage_rollup_meta WHERE id = 1", [])
-            .map(|_| ())
+            .and_then(|_| {
+                if rollup::built(&tx)? {
+                    return Err(rusqlite::Error::StatementChangedRows(0));
+                }
+                Ok(())
+            })
     } else {
         update_projection(&tx, facts)
     };
@@ -814,8 +836,33 @@ fn write_transaction(
         };
     }
     let _ = witness.send(inserted);
-    super::commit_write(tx)?;
-    Ok(Outcome::Committed)
+    match super::commit_write(tx) {
+        Ok(()) => Ok(Outcome::Committed),
+        Err(error)
+            if error.kind != ErrorKind::WriteUncertain
+                && error.source.as_ref().is_some_and(|source| {
+                    source
+                        .downcast_ref::<rusqlite::Error>()
+                        .is_some_and(isolatable)
+                }) =>
+        {
+            Ok(Outcome::Split(error))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn isolatable(error: &rusqlite::Error) -> bool {
+    matches!(error, rusqlite::Error::StatementChangedRows(_))
+        || matches!(
+            error.sqlite_error_code(),
+            Some(
+                rusqlite::ErrorCode::ConstraintViolation
+                    | rusqlite::ErrorCode::TypeMismatch
+                    | rusqlite::ErrorCode::TooBig
+                    | rusqlite::ErrorCode::Unknown
+            )
+        )
 }
 
 fn update_projection(conn: &rusqlite::Connection, facts: &[AuditFact]) -> rusqlite::Result<()> {
@@ -908,7 +955,54 @@ impl Shutdown for Audit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::ops::tests::FileDb;
+    use crate::services::ops::tests::{FileDb, config, message};
+
+    struct DelayedDatabase {
+        start_at: Instant,
+        real: Arc<FileDb>,
+    }
+
+    #[async_trait]
+    impl Database for DelayedDatabase {
+        async fn execute(
+            &self,
+            job: crate::boundary::storage::SqliteJob,
+            cancel: &CancellationToken,
+        ) -> Result<()> {
+            sleep_until(self.start_at).await;
+            self.real.execute(job, cancel).await
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_deadline_checks_queued_transactions_and_subsequent_attempts() {
+        let db = FileDb::fixture();
+        let deadline = Instant::now() + Duration::from_millis(30);
+        let audit = Audit::new(
+            Arc::new(DelayedDatabase {
+                start_at: deadline,
+                real: db.clone(),
+            }),
+            db.clone(),
+            Arc::new(Metrics::new(config(true))),
+        );
+        let facts: Arc<[AuditFact]> = vec![message("deadline", None)].into();
+        for _ in 0..2 {
+            let result = audit.persist(facts.clone(), 0..1, deadline).await;
+            assert!(matches!(result, Err(error) if error.kind == ErrorKind::TimedOut));
+        }
+        let rows = super::super::query(db.as_ref(), &CancellationToken::new(), |conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM audit_user_message WHERE session_id = 'deadline'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(sql)
+        })
+        .await
+        .unwrap();
+        assert_eq!(rows, 0);
+    }
 
     #[tokio::test]
     async fn batch_witness_distinguishes_absent_partial_and_unreadable_rows() {

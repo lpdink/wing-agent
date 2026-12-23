@@ -812,10 +812,9 @@ impl Metrics {
             live.remove(&(family as usize));
             self.increment(Family::CollectorErrors, &[SPECS[family as usize].name], 1);
         }
-        live.insert(
-            Family::LogDrops as usize,
-            counter_samples(["config_warnings", "daily_file"], LogSink::drops()),
-        );
+        let mut log_drops = counter_samples(["config_warnings", "daily_file"], LogSink::drops());
+        log_drops.retain(|_, sample| !matches!(sample, Sample::Integer(0)));
+        live.insert(Family::LogDrops as usize, log_drops);
         if let Some(counts) = now.ws_recycled {
             let labels = ["backlog_exceeded", "write_timeout", "send_failed"];
             live.insert(Family::Recycled as usize, counter_samples(labels, counts));
