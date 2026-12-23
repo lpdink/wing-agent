@@ -143,34 +143,6 @@ impl Generated {
     }
 }
 
-#[cfg(test)]
-mod dream_tests {
-    use super::*;
-
-    #[test]
-    fn only_authoritative_complete_main_batches_count_for_dream() {
-        let mut generated = Generated {
-            stop_reason: Some("tool_use".into()),
-            blocks: vec![ContentBlock::ToolUse(ToolCall {
-                id: "finished".into(),
-                name: "Bash".into(),
-                arguments: Document::new(),
-                arguments_error: None,
-            })],
-            attempted_tools: true,
-            unfinished_tools: 1,
-            ..Generated::default()
-        };
-        assert!(!generated.dream_call_confirmed(&generated.calls()));
-        generated.unfinished_tools = 0;
-        assert!(generated.dream_call_confirmed(&generated.calls()));
-        generated.stop_reason = Some("end_turn".into());
-        assert!(!generated.dream_call_confirmed(&[]));
-        generated.attempted_tools = false;
-        assert!(generated.dream_call_confirmed(&[]));
-    }
-}
-
 pub(super) enum Generation {
     Complete(Generated),
     Interrupted {
@@ -647,5 +619,33 @@ fn partial(mut blocks: Vec<ContentBlock>, usage: Option<Usage>) -> Generated {
         usage,
         stop_reason: Some("interrupted".into()),
         ..Generated::default()
+    }
+}
+
+#[cfg(test)]
+mod dream_tests {
+    use super::*;
+
+    #[test]
+    fn only_authoritative_complete_main_batches_count_for_dream() {
+        let mut generated = Generated {
+            stop_reason: Some("tool_use".into()),
+            blocks: vec![ContentBlock::ToolUse(ToolCall {
+                id: "finished".into(),
+                name: "Bash".into(),
+                arguments: Document::new(),
+                arguments_error: None,
+            })],
+            attempted_tools: true,
+            unfinished_tools: 1,
+            ..Generated::default()
+        };
+        assert!(!generated.dream_call_confirmed(&generated.calls()));
+        generated.unfinished_tools = 0;
+        assert!(generated.dream_call_confirmed(&generated.calls()));
+        generated.stop_reason = Some("end_turn".into());
+        assert!(!generated.dream_call_confirmed(&[]));
+        generated.attempted_tools = false;
+        assert!(generated.dream_call_confirmed(&[]));
     }
 }
