@@ -27,7 +27,8 @@ use super::{
     routes::{HttpResult, RouteError, RouteState, permit, query_value, quoted, required_query},
 };
 
-const MAX_DIR_ENTRIES: usize = 100_000;
+#[path = "workspace/pagination.rs"]
+mod pagination;
 const CHUNK: usize = 64 * 1024;
 const MAX_RANGES: usize = 100;
 const FILENAME_ESCAPE: &AsciiSet = &NON_ALPHANUMERIC
@@ -38,7 +39,7 @@ const FILENAME_ESCAPE: &AsciiSet = &NON_ALPHANUMERIC
 
 pub(super) async fn roots(State(state): State<RouteState>) -> HttpResult<Json<Value>> {
     state
-        .blocking(|| {
+        .blocking(&state.workspace_open, "workspace metadata", || {
             let mut roots = Vec::new();
             let mut last = None;
             for (kind, path) in [
@@ -130,26 +131,45 @@ enum Operation {
     Read,
 }
 
-fn describe(path: &Path, name: &str, meta: &Metadata) -> Value {
-    let (kind, target, broken) = if meta.is_symlink() {
+struct EntryStat {
+    kind: &'static str,
+    size: Option<u64>,
+    modified: DateTime<Utc>,
+}
+
+impl From<&Metadata> for EntryStat {
+    fn from(meta: &Metadata) -> Self {
+        let kind = if meta.is_symlink() {
+            "symlink"
+        } else if meta.is_dir() {
+            "dir"
+        } else if meta.is_file() {
+            "file"
+        } else {
+            "other"
+        };
+        Self {
+            kind,
+            size: meta.is_file().then_some(meta.len()),
+            modified: meta.modified().unwrap_or(UNIX_EPOCH).into(),
+        }
+    }
+}
+
+fn describe(path: &Path, name: &str, stat: &EntryStat) -> Value {
+    let (target, broken) = if stat.kind == "symlink" {
         (
-            "symlink",
             fs::read_link(path)
                 .ok()
                 .and_then(|target| target.into_os_string().into_string().ok()),
             !path.exists(),
         )
-    } else if meta.is_dir() {
-        ("dir", None, false)
-    } else if meta.is_file() {
-        ("file", None, false)
     } else {
-        ("other", None, false)
+        (None, false)
     };
-    json!({"name": name, "path": path, "type": kind,
-        "size": meta.is_file().then_some(meta.len()),
-        "mtime": stat_timestamp(meta.modified().unwrap_or(UNIX_EPOCH).into()),
-        "mime": meta.is_file().then(|| super::mime::guess(name)).flatten(),
+    json!({"name": name, "path": path, "type": stat.kind,
+        "size": stat.size, "mtime": stat_timestamp(stat.modified),
+        "mime": (stat.kind == "file").then(|| super::mime::guess(name)).flatten(),
         "symlink_target": target, "broken": broken,
     })
 }
@@ -170,40 +190,11 @@ pub(super) async fn list(State(state): State<RouteState>, query: RawQuery) -> Ht
     let path = normalize(&required_query(&query, "path")?)?;
     let offset = number(&query, "offset", 0, 0, None)?;
     let limit = number(&query, "limit", 200, 1, Some(1000))?;
+    let cancel = crate::boundary::CancellationToken::new();
+    let _cancel_on_drop = cancel.clone().drop_guard();
     state
-        .blocking(move || {
-            let entries =
-                fs::read_dir(&path).map_err(|err| io_error(Operation::List, &path, err))?;
-            let mut candidates = Vec::new();
-            for (index, entry) in entries.enumerate() {
-                if index >= MAX_DIR_ENTRIES {
-                    return Err(RouteError::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "workspace directory scan limit reached",
-                    ));
-                }
-                let entry = entry.map_err(|err| io_error(Operation::List, &path, err))?;
-                let Ok(name) = entry.file_name().into_string() else {
-                    continue;
-                };
-                if let Ok(meta) = fs::symlink_metadata(entry.path()) {
-                    candidates.push((!meta.is_dir(), case_fold(&name), name, meta));
-                }
-            }
-            candidates.sort_unstable_by(|a, b| (a.0, &a.1, &a.2).cmp(&(b.0, &b.1, &b.2)));
-            let total = candidates.len();
-            let page_end = offset.saturating_add(limit);
-            let entries: Vec<_> = candidates
-                .into_iter()
-                .skip(offset)
-                .take(limit)
-                .map(|(_, _, name, meta)| describe(&path.join(&name), &name, &meta))
-                .collect();
-            Ok(
-                Json(json!({"path": path, "entries": entries, "total": total,
-                "next_offset": (page_end < total).then_some(page_end)}))
-                .into_response(),
-            )
+        .blocking(&state.workspace_lists, "workspace listing", move || {
+            pagination::list(&path, offset, limit, &cancel)
         })
         .await
 }
@@ -242,10 +233,14 @@ pub(super) async fn stat(
 ) -> HttpResult<Json<Value>> {
     let path = normalize(&required_query(&query, "path")?)?;
     state
-        .blocking(move || {
+        .blocking(&state.workspace_open, "workspace metadata", move || {
             let meta =
                 fs::symlink_metadata(&path).map_err(|err| io_error(Operation::Stat, &path, err))?;
-            Ok(Json(describe(&path, basename(&path), &meta)))
+            Ok(Json(describe(
+                &path,
+                basename(&path),
+                &EntryStat::from(&meta),
+            )))
         })
         .await
 }
@@ -288,7 +283,7 @@ pub(super) async fn read(
     let path = normalize(&required_query(&query, "path")?)?;
     let permit = permit(&state.workspace_reads, "workspace read")?;
     let (file, meta, permit, name, mime) = state
-        .blocking(move || {
+        .blocking(&state.workspace_open, "workspace open", move || {
             let (file, meta) = open_file(&path)?;
             let name = basename(&path).to_owned();
             let mime = super::mime::guess(&name).unwrap_or("application/octet-stream");
@@ -417,6 +412,29 @@ pub(super) async fn read(
         .header(header::CONTENT_LENGTH, length)
         .body(body)
         .expect("valid file headers"))
+}
+
+pub(super) fn asset_body(
+    file: File,
+    len: u64,
+    permit: OwnedSemaphorePermit,
+    task: TaskTrackerToken,
+    slots: Arc<Semaphore>,
+) -> Body {
+    Body::from_stream(stream_file(
+        StreamFile {
+            file,
+            _permit: permit,
+            _task: task,
+        },
+        slots,
+        vec![Section {
+            start: 0,
+            end: len,
+            prefix: None,
+        }],
+        None,
+    ))
 }
 
 struct StreamFile {
