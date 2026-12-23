@@ -765,6 +765,12 @@ impl HistorySource for Store {
         let name = id.clone();
         let snapshot = self
             .at(&id, cancel, move |state| {
+                if !store.check_move_read(state, &name)? {
+                    return Err(GatewayError::new(
+                        ErrorKind::WriteUncertain,
+                        "history move is still settling",
+                    ));
+                }
                 if disk::directory(
                     &store
                         .area(StorageArea::Live)

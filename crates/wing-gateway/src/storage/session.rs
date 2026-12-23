@@ -3,7 +3,7 @@ mod archive_index;
 mod fork;
 mod movement;
 mod publication;
-pub use movement::{MoveDirection, MoveReceipt, MoveSettlement};
+pub use movement::{MoveDirection, MoveDisposition, MoveReceipt, MoveSettlement};
 pub use publication::{PublicationKind, PublicationReceipt};
 mod version;
 pub use version::HistoryBoundary;

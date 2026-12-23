@@ -1743,3 +1743,182 @@ async fn shutdown_retains_the_unconfirmed_owner_and_closes_healthy_peers() {
     );
     assert_eq!(fixture.factory.closes.load(Ordering::Relaxed), 2);
 }
+
+async fn physical_archive_owner(
+    paths: crate::boundary::config::Paths,
+    cancel: &CancellationToken,
+) -> (
+    Arc<Sessions>,
+    crate::storage::Storage,
+    Arc<crate::services::WakeService>,
+) {
+    let disk = crate::storage::open(paths, cancel.child_token())
+        .await
+        .unwrap();
+    let config = Arc::new(Config(Document::new()));
+    let wake = crate::services::new_wake(config.clone(), disk.db.clone()).unwrap();
+    let owner = new(SessionDependencies {
+        file_store: disk.file.clone(),
+        memory_store: disk.memory.clone(),
+        config,
+        agents: Arc::new(Factory::default()),
+        memory: None,
+        cache: Arc::new(Cache),
+        wake: wake.clone(),
+    })
+    .unwrap();
+    owner.install_archive_wake(wake.clone()).unwrap();
+    wake.attach_sessions(owner.clone()).unwrap();
+    (owner, disk, wake)
+}
+
+#[tokio::test]
+async fn archive_cancellation_reopens_its_original_proof_and_rejects_the_old_ticket() {
+    use crate::storage::{MoveDirection, MoveDisposition};
+    let root = tempfile::tempdir().unwrap();
+    let paths = crate::boundary::config::Paths {
+        sessions: root.path().join("sessions"),
+        core: root.path().join("core"),
+    };
+    let cancel = CancellationToken::new();
+    let (_, disk, wake) = physical_archive_owner(paths.clone(), &cancel).await;
+    let live = disk.file.claim("rollback", &cancel).await.unwrap();
+    disk.file
+        .save_metadata(&live, object(json!({"session_name":"rollback"})), &cancel)
+        .await
+        .unwrap();
+    let ticket = disk
+        .begin_move(&live, MoveDirection::Archive, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let cutoff = wake.prepare_archive_move(&ticket, &cancel).await.unwrap();
+    disk.retain_move_cancellation(&ticket, &cancel)
+        .await
+        .unwrap();
+    disk.shutdown.shutdown().await.unwrap();
+    drop(disk);
+    drop(wake);
+
+    let (owner, disk, wake) = physical_archive_owner(paths, &cancel).await;
+    wake.prepare_start(&cancel).await.unwrap();
+    let pending = disk
+        .pending_move("rollback", &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending, ticket);
+    assert_eq!(
+        disk.move_disposition(&ticket, &cancel).await.unwrap(),
+        MoveDisposition::Cancelling
+    );
+    assert_eq!(
+        wake.rollback_archive_cutoff(&ticket, &cancel)
+            .await
+            .unwrap(),
+        Some(cutoff)
+    );
+    assert!(
+        !owner
+            .core
+            .recover_move(&disk, &ticket, None, &cancel)
+            .await
+            .unwrap()
+    );
+    assert!(
+        disk.pending_move("rollback", &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        disk.file
+            .resolve("rollback", &cancel)
+            .await
+            .unwrap()
+            .unwrap()
+            .area,
+        StorageArea::Live
+    );
+    assert!(wake.prepare_archive_move(&ticket, &cancel).await.is_err());
+    assert!(disk.settle_move(&ticket, &cancel).await.is_err());
+    disk.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn installed_move_recovery_preserves_cutoff_and_restores_activity_once() {
+    use crate::storage::MoveDirection;
+    let root = tempfile::tempdir().unwrap();
+    let paths = crate::boundary::config::Paths {
+        sessions: root.path().join("sessions"),
+        core: root.path().join("core"),
+    };
+    let cancel = CancellationToken::new();
+    let (owner, disk, wake) = physical_archive_owner(paths, &cancel).await;
+    let live = disk.file.claim("round-trip", &cancel).await.unwrap();
+    disk.file
+        .save_metadata(&live, object(json!({"session_name":"round-trip"})), &cancel)
+        .await
+        .unwrap();
+    let ticket = disk
+        .begin_move(&live, MoveDirection::Archive, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let cutoff = wake.prepare_archive_move(&ticket, &cancel).await.unwrap();
+    let archived = disk.settle_move(&ticket, &cancel).await.unwrap().session;
+    assert_eq!(wake.replay_archive_move(&ticket, &cancel).await.unwrap(), 0);
+    assert!(
+        owner
+            .core
+            .recover_move(&disk, &ticket, Some(MoveDirection::Restore), &cancel)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        wake.archive_operation_cutoff("round-trip", ticket.operation(), &cancel)
+            .await
+            .unwrap(),
+        Some(cutoff)
+    );
+    assert!(
+        disk.pending_move("round-trip", &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let restore = disk
+        .begin_move(&archived, MoveDirection::Restore, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        owner
+            .core
+            .recover_move(&disk, &restore, Some(MoveDirection::Restore), &cancel)
+            .await
+            .unwrap()
+    );
+    let current = disk
+        .file
+        .resolve("round-trip", &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.area, StorageArea::Live);
+    let meta = disk
+        .file
+        .metadata(&current, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(str_field(&meta, "last_interaction"), restore.restore_at());
+    assert!(
+        owner
+            .core
+            .recover_move(&disk, &ticket, None, &cancel)
+            .await
+            .is_err()
+    );
+    disk.shutdown.shutdown().await.unwrap();
+}

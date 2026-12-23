@@ -348,6 +348,7 @@ impl RuntimeAssembler for Assembler {
         sessions
             .install_wake_rejection(wake.clone())
             .map_err(|error| assembly_failure("wake", error))?;
+        sessions.install_archive_wake(wake.clone())?;
         let _ = metrics_source.sessions.set(Arc::downgrade(&sessions));
         let wake_worker = Arc::new(WakeWorker::default());
         scope.register_drain(wake_worker.clone())?;
@@ -432,6 +433,7 @@ impl RuntimeAssembler for Assembler {
         let wake = services.wake().clone();
         let preflight_stop = scope.stop().child_token();
         let startup = await_preflight(wake.prepare_start(&preflight_stop), &preflight_stop).await?;
+        runtime.sessions.recover_storage(&preflight_stop).await?;
         let failed = self.context.background_failed.clone();
         let wake_stop = CancellationToken::new();
         let work_stop = wake_stop.clone();

@@ -19,8 +19,9 @@ use crate::boundary::storage::{Database, HistorySource, SessionStore, SpillStore
 use crate::boundary::{CancellationToken, Document, Result, Shutdown, config::Paths};
 pub use session::{
     AppendAttempt, AppendOutcome, AppendRecovery, AppendTicket, ArchiveEntry, ForkPublishTicket,
-    ForkStage, HistoryBoundary, MoveDirection, MoveReceipt, MoveSettlement, PendingAppend,
-    PublicationKind, PublicationReceipt, SessionPresence, SessionSummary, TrackedHistory,
+    ForkStage, HistoryBoundary, MoveDirection, MoveDisposition, MoveReceipt, MoveSettlement,
+    PendingAppend, PublicationKind, PublicationReceipt, SessionPresence, SessionSummary,
+    TrackedHistory,
 };
 pub use spill::SpillSweep;
 
@@ -191,6 +192,18 @@ impl Storage {
             .await
     }
 
+    pub(crate) async fn begin_move_with_operation(
+        &self,
+        session: &StoredSession,
+        direction: MoveDirection,
+        operation: uuid::Uuid,
+        cancel: &CancellationToken,
+    ) -> Result<Option<MoveReceipt>> {
+        self.file_backend
+            .begin_move_with_operation(session, direction, operation, cancel)
+            .await
+    }
+
     pub async fn pending_move(
         &self,
         id: &str,
@@ -204,6 +217,34 @@ impl Storage {
         cancel: CancellationToken,
     ) -> Result<crate::boundary::ResultStream<MoveReceipt>> {
         self.file_backend.pending_moves(cancel).await
+    }
+
+    pub async fn move_disposition(
+        &self,
+        receipt: &MoveReceipt,
+        cancel: &CancellationToken,
+    ) -> Result<MoveDisposition> {
+        self.file_backend.move_disposition(receipt, cancel).await
+    }
+
+    pub async fn retain_move_cancellation(
+        &self,
+        receipt: &MoveReceipt,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.file_backend
+            .retain_move_cancellation(receipt, cancel)
+            .await
+    }
+
+    pub async fn acknowledge_move_cancellation(
+        &self,
+        receipt: &MoveReceipt,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.file_backend
+            .acknowledge_move_cancellation(receipt, cancel)
+            .await
     }
 
     /// Revokes a prepared move while its original entity is still in the source area.

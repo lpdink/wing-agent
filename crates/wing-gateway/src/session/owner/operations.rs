@@ -12,6 +12,7 @@ use std::{
     sync::Arc,
 };
 
+use crate::storage::MoveDirection;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -605,13 +606,17 @@ impl Sessions {
         };
         self.job(cancel, move |core, cancel| async move {
             let _accepted = accepted;
-            let found = core
-                .lifecycle_resolve(&id, &cancel)
-                .await?
-                .ok_or_else(missing)?;
-            let gate = core.gate(&found.entry.id);
+            if !super::valid_id(&id) {
+                return Err(missing());
+            }
+            let canonical = if let Some(entry) = core.resolve_entries(&id, &cancel).await? {
+                entry.entry.id
+            } else {
+                id
+            };
+            let gate = core.gate(&canonical);
             let _guard = gate.lock(&cancel).await?;
-            core.archive(&found.entry.id, desired, None, &cancel).await
+            core.archive(&canonical, desired, None, &cancel).await
         })
         .await
     }
@@ -1480,6 +1485,26 @@ impl Core {
         auto_cutoff: Option<f64>,
         cancel: &CancellationToken,
     ) -> Result<Document> {
+        let direction = if desired {
+            MoveDirection::Archive
+        } else {
+            MoveDirection::Restore
+        };
+        if let Some(native) = &self.native
+            && self.archive_wake.get().is_some()
+            && let Some(receipt) = native.storage.pending_move(id, cancel).await?
+        {
+            let commit = CancellationToken::new();
+            let applied = self
+                .recover_move(&native.storage, &receipt, Some(direction), &commit)
+                .await?;
+            if applied && receipt.direction() == direction {
+                return Ok(object(
+                    json!({"session_id":id,"archived":desired,"changed":true,
+                    "detail":if desired { "archived" } else { "restored" }}),
+                ));
+            }
+        }
         let found = self
             .lifecycle_resolve(id, cancel)
             .await?
@@ -1581,6 +1606,7 @@ impl Core {
         }
         found.writable_log(&gate, cancel).await?;
         let commit = CancellationToken::new();
+        let mut wake_reservation = None;
         if desired {
             let meta = found
                 .store
@@ -1616,17 +1642,67 @@ impl Core {
                 }
             }
             check_cancel(cancel)?;
+            if let Some(wake) = self.archive_wake.get() {
+                wake_reservation = Some(wake.reserve_archive_preparation(id, cancel).await?);
+            }
             if let Some(live) = self.live(id) {
                 self.evict(live, "archived").await?;
             }
         } else {
             check_cancel(cancel)?;
         }
-        self.move_archive(&found, &gate, desired, &commit).await?;
+        if let Some(native) = &self.native
+            && self.archive_wake.get().is_some()
+        {
+            let receipt = match wake_reservation {
+                Some(reservation) => {
+                    let result = native
+                        .storage
+                        .begin_move_with_operation(
+                            &found.entry,
+                            direction,
+                            reservation.operation(),
+                            &commit,
+                        )
+                        .await;
+                    if result.as_ref().is_ok_and(Option::is_some)
+                        || (result
+                            .as_ref()
+                            .is_err_and(|err| err.kind == ErrorKind::WriteUncertain)
+                            && !native
+                                .storage
+                                .pending_move(id, &commit)
+                                .await
+                                .is_ok_and(|ticket| ticket.is_none()))
+                    {
+                        reservation.retain();
+                    }
+                    result
+                }
+                None => {
+                    native
+                        .storage
+                        .begin_move(&found.entry, direction, &commit)
+                        .await
+                }
+            }
+            .map_err(archive_move_error)?
+            .ok_or_else(|| {
+                error(
+                    ErrorKind::WriteUncertain,
+                    "session move produced no receipt",
+                )
+            })?;
+            self.recover_move(&native.storage, &receipt, Some(direction), &commit)
+                .await
+                .map_err(archive_move_error)?;
+        } else {
+            self.move_archive(&found, &gate, desired, &commit).await?;
+            self.finish_archive(id, &gate, desired, &commit).await?;
+        }
         if desired && let Some(ops) = &self.bridges.ops {
             ops.metrics.session_archived(auto_cutoff.is_some());
         }
-        self.finish_archive(id, &gate, desired, &commit).await?;
         outcome(desired, true, if desired { "archived" } else { "restored" })
     }
 
@@ -1724,7 +1800,7 @@ impl Core {
         Err(archive_move_error(failure))
     }
 
-    fn notify_archive(&self, id: &str) {
+    pub(super) fn notify_archive(&self, id: &str) {
         changed(&self.list, id);
         self.list
             .publish(SessionListChange::ArchiveChanged, |_| 16, |_| true);
@@ -2585,11 +2661,16 @@ fn check_evictable(live: &Live, state: &State) -> Result<()> {
             "session cannot be released while subscribed",
         ));
     }
-    if live.stored.backend != "file"
-        || state.active.is_some()
-        || !state.queue.is_empty()
-        || state.idle_interrupts != 0
-    {
+    if live.stored.backend != "file" {
+        return Err(error(
+            ErrorKind::Conflict,
+            format!(
+                "session cannot be released: non-durable store '{}'",
+                live.stored.backend
+            ),
+        ));
+    }
+    if state.active.is_some() || !state.queue.is_empty() || state.idle_interrupts != 0 {
         return Err(error(
             ErrorKind::Conflict,
             "session cannot be released while pinned",

@@ -78,6 +78,8 @@ pub struct MoveReceipt {
     #[serde(default)]
     had_publication: bool,
     index: Option<ArchiveEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restore_at: Option<String>,
 }
 
 impl MoveReceipt {
@@ -92,6 +94,9 @@ impl MoveReceipt {
     }
     pub(super) fn archive_entry(&self) -> Option<ArchiveEntry> {
         self.index.clone()
+    }
+    pub fn restore_at(&self) -> Option<&str> {
+        self.restore_at.as_deref()
     }
     pub fn source_generation(&self) -> u64 {
         self.source_generation
@@ -115,6 +120,13 @@ pub(super) struct Record {
     receipt_start: usize,
     #[serde(skip)]
     torn_successor: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MoveDisposition {
+    Prepared,
+    Installed,
+    Cancelling,
 }
 
 pub struct MoveSettlement {
@@ -230,7 +242,7 @@ impl Store {
         Ok(())
     }
 
-    pub(super) fn check_move_read(&self, state: &mut State, id: &str) -> Result<bool> {
+    pub(in crate::storage) fn check_move_read(&self, state: &mut State, id: &str) -> Result<bool> {
         if state.move_sync {
             return Ok(false);
         }
@@ -305,6 +317,20 @@ impl Store {
         direction: MoveDirection,
         cancel: &CancellationToken,
     ) -> Result<Option<MoveReceipt>> {
+        self.begin_move_with_operation(session, direction, Uuid::new_v4(), cancel)
+            .await
+    }
+
+    pub async fn begin_move_with_operation(
+        &self,
+        session: &StoredSession,
+        direction: MoveDirection,
+        operation: Uuid,
+        cancel: &CancellationToken,
+    ) -> Result<Option<MoveReceipt>> {
+        if operation.is_nil() {
+            return Err(disk::invalid("move operation must not be nil"));
+        }
         if session.area != direction.from() {
             return Err(disk::changed("move must start in its source area"));
         }
@@ -312,7 +338,13 @@ impl Store {
         let owner = self.clone();
         let (id, generation, request) = (session.id.clone(), session.generation, cancel.clone());
         self.at(&session.id, cancel, move |state| {
-            owner.prepare_move(state, &id, direction, Some(generation), &request)
+            owner.prepare_move(
+                state,
+                &id,
+                direction,
+                Some((generation, operation)),
+                &request,
+            )
         })
         .await
     }
@@ -322,7 +354,7 @@ impl Store {
         state: &mut State,
         id: &str,
         direction: MoveDirection,
-        generation: Option<u64>,
+        generation: Option<(u64, Uuid)>,
         cancel: &CancellationToken,
     ) -> Result<Option<MoveReceipt>> {
         let Some(root) = &self.root else {
@@ -330,12 +362,18 @@ impl Store {
         };
         let from = direction.from();
         if let Some(aborted) = state.aborting_move.clone() {
+            if !aborted.legacy {
+                return Err(append::fenced("archive cancellation awaits acknowledgment"));
+            }
             self.finish_abort(&aborted, state, disk::sync_directory)?;
         }
         let mut predecessor = None;
         if let Some(record) = self.read_move(id)? {
             let receipt = record.receipt;
             if record.abort_started {
+                if !receipt.legacy {
+                    return Err(append::fenced("archive cancellation awaits acknowledgment"));
+                }
                 self.finish_abort(&receipt, state, disk::sync_directory)?;
                 return Err(disk::changed(
                     "previous archive move was revoked; retry the request",
@@ -343,7 +381,10 @@ impl Store {
             }
             let same_direction = receipt.direction == direction;
             if same_direction && (!record.committed || state.move_sync) {
-                if generation.is_none() || generation == Some(receipt.source_generation) {
+                if generation.is_none()
+                    || generation
+                        .is_some_and(|(generation, _)| generation == receipt.source_generation)
+                {
                     return Ok(Some(receipt));
                 }
                 return Err(disk::changed(
@@ -389,7 +430,7 @@ impl Store {
         };
         let identity = disk::physical_id(&meta);
         let origin = self.stamp(state, id, from, disk::entry_id(&meta));
-        if generation.is_some_and(|expected| origin.generation != expected) {
+        if generation.is_some_and(|(expected, _)| origin.generation != expected) {
             return Err(disk::changed("stale move source generation"));
         }
         self.check_incomplete_publication(state, id, &path)?;
@@ -443,13 +484,18 @@ impl Store {
         }
         let receipt = MoveReceipt {
             id: id.into(),
-            operation: Uuid::new_v4(),
+            operation: generation.map_or_else(Uuid::new_v4, |(_, operation)| operation),
             direction,
             source_generation: origin.generation,
             identity,
             legacy: generation.is_none(),
             had_publication: super::publication::has_outcome(&path)?,
             index: entry,
+            restore_at: (direction == MoveDirection::Restore && generation.is_some()).then(|| {
+                chrono::Local::now()
+                    .format("%Y-%m-%dT%H:%M:%S%.6f")
+                    .to_string()
+            }),
         };
         self.write_move(
             &Record {
@@ -497,6 +543,67 @@ impl Store {
             .ok_or_else(|| disk::changed("move receipt is stale or already acknowledged"))
     }
 
+    pub async fn move_disposition(
+        &self,
+        receipt: &MoveReceipt,
+        cancel: &CancellationToken,
+    ) -> Result<MoveDisposition> {
+        let owner = self.clone();
+        let ticket = receipt.clone();
+        self.at(&receipt.id, cancel, move |state| {
+            let installed = owner.current_move_path(&ticket)?.2;
+            if !installed && state.aborting_move.as_ref() == Some(&ticket) {
+                return Ok(MoveDisposition::Cancelling);
+            }
+            let record = owner.require_move(&ticket)?;
+            match (installed, record.abort_started, record.committed) {
+                (false, true, false) => Ok(MoveDisposition::Cancelling),
+                (false, false, false) if !record.partial_confirmation => {
+                    Ok(MoveDisposition::Prepared)
+                }
+                (true, false, _) => Ok(MoveDisposition::Installed),
+                _ => Err(append::fenced(
+                    "archive receipt contradicts the physical location",
+                )),
+            }
+        })
+        .await
+    }
+
+    pub async fn retain_move_cancellation(
+        &self,
+        receipt: &MoveReceipt,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let owner = self.clone();
+        let ticket = receipt.clone();
+        self.at(&receipt.id, cancel, move |state| {
+            if state.aborting_move.as_ref() != Some(&ticket) {
+                owner.require_move(&ticket)?;
+            }
+            owner.abort_move(&ticket, state, disk::sync_directory, true)
+        })
+        .await
+    }
+
+    pub async fn acknowledge_move_cancellation(
+        &self,
+        receipt: &MoveReceipt,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let owner = self.clone();
+        let ticket = receipt.clone();
+        self.at(&receipt.id, cancel, move |state| {
+            if state.aborting_move.as_ref() != Some(&ticket)
+                && !owner.require_move(&ticket)?.abort_started
+            {
+                return Err(append::fenced("archive cancellation has no durable proof"));
+            }
+            owner.finish_abort(&ticket, state, disk::sync_directory)
+        })
+        .await
+    }
+
     pub async fn cancel_move(
         &self,
         receipt: &MoveReceipt,
@@ -518,6 +625,16 @@ impl Store {
         receipt: &MoveReceipt,
         state: &mut State,
         sync: impl Fn(&Path) -> Result<()>,
+    ) -> Result<()> {
+        self.abort_move(receipt, state, sync, false)
+    }
+
+    fn abort_move(
+        &self,
+        receipt: &MoveReceipt,
+        state: &mut State,
+        sync: impl Fn(&Path) -> Result<()>,
+        retain: bool,
     ) -> Result<()> {
         let directory = self.journal_dir().expect("file move journal");
         let journal = directory.join(&receipt.id);
@@ -555,6 +672,9 @@ impl Store {
                 .map_err(disk::io)
                 .map_err(write_uncertain)?;
             sync_file(&file)?;
+            if retain {
+                return sync(&directory).map_err(write_uncertain);
+            }
             fs::remove_file(&journal)
                 .map_err(disk::io)
                 .map_err(write_uncertain)?;
@@ -606,12 +726,12 @@ impl Store {
         sync_archive: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<StoredSession> {
         if state.aborting_move.as_ref() == Some(receipt) {
-            self.finish_abort(receipt, state, &sync)?;
+            self.abort_move(receipt, state, &sync, !receipt.legacy)?;
             return Err(disk::changed("archive move was revoked"));
         }
         let record = self.require_move(receipt)?;
         if record.abort_started {
-            self.finish_abort(receipt, state, &sync)?;
+            self.abort_move(receipt, state, &sync, !receipt.legacy)?;
             return Err(disk::changed("archive move was revoked"));
         }
         let (path, _, installed) = self.current_move_path(receipt)?;
@@ -647,7 +767,7 @@ impl Store {
                 return Err(disk::changed("live destination has a different owner"));
             }
             if let Err(error) = self.jobs.check(cancel) {
-                self.finish_abort(receipt, state, &sync)?;
+                self.abort_move(receipt, state, &sync, !receipt.legacy)?;
                 return Err(error);
             }
             if let Err(error) = self.moves.rename_locked(&path, &destination) {
@@ -656,7 +776,7 @@ impl Store {
                         .current_move_path(receipt)
                         .is_ok_and(|(_, _, installed)| !installed)
                 {
-                    self.finish_abort(receipt, state, &sync)?;
+                    self.abort_move(receipt, state, &sync, !receipt.legacy)?;
                     return Err(archive_move_error(
                         &receipt.id,
                         receipt.direction.from(),
