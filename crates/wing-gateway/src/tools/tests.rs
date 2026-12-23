@@ -1050,3 +1050,109 @@ async fn empty_scan_is_retried_when_a_parent_forks_after_enumeration() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn shutdown_diagnostics_include_current_owners_and_exclude_recovered_history() {
+    use super::drain::Cleanup;
+    use tokio_util::task::TaskTracker;
+    use uuid::Uuid;
+
+    let cleanup = Cleanup::default();
+    let closed = TaskTracker::new();
+    closed.close();
+    let previous = Uuid::new_v4();
+    cleanup.pending(previous, "historical problem");
+    cleanup.settled(previous, None);
+    let carried = Uuid::new_v4();
+    cleanup.pending(carried, "owner still recovering when shutdown began");
+    cleanup.begin_shutdown();
+    assert_eq!(
+        cleanup.drain(&closed).await.unwrap_err().kind,
+        ErrorKind::Unavailable
+    );
+    cleanup.settled(carried, None);
+    cleanup.settled(Uuid::new_v4(), Some("second terminal diagnostic"));
+    let result = cleanup.drain(&closed).await.unwrap().unwrap();
+    assert!(
+        result
+            .detail
+            .contains("owner still recovering when shutdown began")
+    );
+    assert!(result.detail.contains("second terminal diagnostic"));
+    assert!(!result.detail.contains("historical problem"));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn group_anchor_tracks_orphans_after_leader_reap_under_unrelated_churn() {
+    use super::process::{Group, exited};
+    use std::{os::unix::process::CommandExt, process::Stdio};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let mut command = std::process::Command::new("/bin/sh");
+    unsafe {
+        command.pre_exec(|| match libc::setsid() {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    command
+        .args([
+            "-c",
+            "sleep 30 </dev/null >/dev/null 2>&1 & printf '%s\\n' $!",
+        ])
+        .stdout(Stdio::piped());
+    let mut child = tokio::process::Command::from(command).spawn().unwrap();
+    let pid = child.id().unwrap() as i32;
+    let anchor = Group::new(pid);
+    let orphan: i32 = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .next_line()
+        .await
+        .unwrap()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let stop = CancellationToken::new();
+    let _stop_on_drop = stop.clone().drop_guard();
+    let churn = tokio::spawn({
+        let stop = stop.clone();
+        async move {
+            let mut starts = 0;
+            while !stop.is_cancelled() {
+                tokio::process::Command::new("/usr/bin/true")
+                    .status()
+                    .await
+                    .unwrap();
+                starts += 1;
+            }
+            starts
+        }
+    });
+    while exited(pid).unwrap().is_none() {
+        tokio::task::yield_now().await;
+    }
+    let retained = !anchor.survives_leader_reap();
+    eprintln!(
+        "pidfd can observe the original process group after leader reap: {}",
+        !retained
+    );
+    if !retained {
+        child.wait().await.unwrap();
+    }
+    assert_eq!(unsafe { libc::getpgid(orphan) }, pid);
+    assert!(!anchor.is_empty().await.unwrap());
+    anchor.signal(libc::SIGKILL).unwrap();
+    timeout(WAIT, async {
+        while !anchor.is_empty().await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    if retained {
+        child.wait().await.unwrap();
+    }
+    stop.cancel();
+    assert!(churn.await.unwrap() > 0);
+}
