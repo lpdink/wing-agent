@@ -1,0 +1,382 @@
+use std::{
+    fs::{self, File, Metadata, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
+
+use crate::boundary::{Document, ErrorKind, GatewayError, Result};
+use serde_json::Value;
+
+pub const HISTORY: &str = "history.jsonl";
+pub const GZIP: &str = "history.jsonl.gz";
+pub const METADATA: &str = "metadata.json";
+pub const MAX_LINE: usize = 32 * 1024 * 1024;
+
+pub fn io(error: io::Error) -> GatewayError {
+    let mut failure = GatewayError::new(ErrorKind::Unavailable, format!("storage I/O: {error}"));
+    failure.source = Some(error.into());
+    failure
+}
+
+pub fn optional<T>(result: io::Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io(error)),
+    }
+}
+
+pub fn invalid(message: &str) -> GatewayError {
+    GatewayError::new(ErrorKind::InvalidInput, message)
+}
+
+pub fn changed(message: &str) -> GatewayError {
+    GatewayError::new(ErrorKind::Conflict, message)
+}
+
+fn safe_name(name: &str, limit: usize) -> bool {
+    !name.is_empty()
+        && name.len() <= limit
+        && !name.starts_with('.')
+        && !name.contains(['/', '\\'])
+        && !name.contains("..")
+        && !name.bytes().any(|byte| byte.is_ascii_control())
+}
+
+pub fn valid_id(name: &str) -> bool {
+    safe_name(name, 128)
+}
+
+pub fn file_name(name: &str) -> Result<()> {
+    if !safe_name(name, 128) {
+        return Err(invalid(
+            "invalid file name or conflict suffix exceeds the file name limit",
+        ));
+    }
+    Ok(())
+}
+
+pub fn media_id(id: &str) -> Result<()> {
+    if id.len() != 64
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(invalid("invalid media id"));
+    }
+    Ok(())
+}
+
+pub fn aux_name(key: &str) -> Result<String> {
+    if key.is_empty()
+        || key.len() > 100
+        || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || matches!(key, "metadata" | "history")
+    {
+        return Err(invalid("invalid history auxiliary key"));
+    }
+    Ok(format!("{key}.json"))
+}
+
+pub fn directory(path: &Path) -> Result<Option<Metadata>> {
+    let Some(metadata) = optional(fs::symlink_metadata(path))? else {
+        return Ok(None);
+    };
+    if !metadata.is_dir() {
+        return Err(changed(
+            "storage directory is occupied by a non-directory entry",
+        ));
+    }
+    Ok(Some(metadata))
+}
+
+pub fn mkdir(path: &Path) -> Result<()> {
+    match fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            directory(path)?.ok_or_else(|| changed("storage directory disappeared"))?;
+            Ok(())
+        }
+        Err(error) => Err(io(error)),
+    }
+}
+
+pub fn directory_entries(path: &Path) -> Result<Option<fs::ReadDir>> {
+    if directory(path)?.is_none() {
+        return Ok(None);
+    }
+    optional(fs::read_dir(path))
+}
+
+pub fn entry_id(metadata: &Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{}", metadata.dev(), metadata.ino())
+    }
+    #[cfg(not(unix))]
+    format!("{:?}", metadata.created())
+}
+
+pub fn file_key(metadata: &Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{}:{}:{}:{}:{}",
+            metadata.dev(),
+            metadata.ino(),
+            metadata.len(),
+            metadata.mtime() as i128 * 1_000_000_000 + metadata.mtime_nsec() as i128,
+            metadata.ctime() as i128 * 1_000_000_000 + metadata.ctime_nsec() as i128
+        )
+    }
+    #[cfg(not(unix))]
+    format!(
+        "{}:{}:{:?}",
+        entry_id(metadata),
+        metadata.len(),
+        metadata.modified()
+    )
+}
+
+pub fn actual_name(path: &Path, identity: &Metadata) -> Result<String> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| invalid("invalid storage name"))?;
+    let parent = path.parent().expect("storage entry has a parent");
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+        let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        if let Ok(handle) = OpenOptions::new().read(true).custom_flags(flags).open(path)
+            && let Ok(actual) = fs::read_link(format!("/proc/self/fd/{}", handle.as_raw_fd()))
+            && actual.parent() == Some(parent)
+            && let Some(name) = actual.file_name().and_then(|name| name.to_str())
+        {
+            return Ok(name.to_owned());
+        }
+    }
+    let mut alias = None;
+    for entry in fs::read_dir(parent).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        if entry.file_name() == name {
+            return Ok(name.to_owned());
+        }
+        if let Some(metadata) = optional(fs::symlink_metadata(entry.path()))?
+            && entry_id(&metadata) == entry_id(identity)
+        {
+            alias = entry.file_name().into_string().ok();
+        }
+    }
+    alias.ok_or_else(|| changed("could not resolve storage entry's on-disk name"))
+}
+
+pub fn regular(path: &Path, append: bool) -> Result<Option<File>> {
+    let mut options = OpenOptions::new();
+    options.read(true).append(append).create(append);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let Some(file) = optional(options.open(path))? else {
+        return Ok(None);
+    };
+    if !file.metadata().map_err(io)?.is_file() {
+        return Err(changed("storage entry is not a regular file"));
+    }
+    Ok(Some(file))
+}
+
+pub fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    let Some(mut file) = regular(path, false)? else {
+        return Ok(None);
+    };
+    let mut data = Vec::new();
+    file.read_to_end(&mut data).map_err(io)?;
+    Ok(Some(data))
+}
+
+pub fn json_object(path: &Path) -> Result<Option<Document>> {
+    let Some(bytes) = read_bytes(path)? else {
+        return Ok(None);
+    };
+    match super::json::decode(&bytes)? {
+        Some(data) => Ok(Some(data)),
+        None => {
+            tracing::warn!(path = %path.display(), "invalid storage JSON object");
+            Ok(Some(Document::new()))
+        }
+    }
+}
+
+pub fn read_aux(path: &Path, heal: bool) -> Result<Option<Document>> {
+    let Some(bytes) = read_bytes(path)? else {
+        return Ok(None);
+    };
+    match super::json::decode(&bytes)? {
+        Some(data) => Ok(Some(data)),
+        None => {
+            tracing::warn!(path = %path.display(), "corrupted history auxiliary data");
+            if heal {
+                optional(fs::remove_file(path))?;
+            }
+            Ok(None)
+        }
+    }
+}
+
+pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".wing-write-")
+        .tempfile_in(path.parent().expect("storage file has a parent"))
+        .map_err(io)?;
+    tmp.write_all(bytes).map_err(io)?;
+    if let Some(metadata) = optional(fs::symlink_metadata(path))? {
+        if !metadata.is_file() {
+            return Err(changed("storage target is not a regular file"));
+        }
+        tmp.as_file()
+            .set_permissions(metadata.permissions())
+            .map_err(io)?;
+    }
+    tmp.as_file().sync_all().map_err(io)?;
+    tmp.persist(path).map_err(|error| io(error.error))?;
+    Ok(())
+}
+
+pub fn write_object(path: &Path, data: &Document) -> Result<()> {
+    super::json::check_depth(data)?;
+    let bytes =
+        serde_json::to_vec(data).map_err(|_| invalid("cannot encode storage JSON object"))?;
+    atomic(path, &bytes)
+}
+
+pub fn first_title(row: &Document) -> Option<&str> {
+    if row.get("role").and_then(Value::as_str) != Some("user")
+        || matches!(
+            row.get("sender").and_then(Value::as_str),
+            Some("wake" | "system" | "compaction" | "mixed")
+        )
+    {
+        return None;
+    }
+    row.get("content")
+        .and_then(Value::as_str)
+        .and_then(|text| text.lines().find(|line| !line.trim().is_empty()))
+}
+
+pub fn title(rows: impl Iterator<Item = Document>) -> Option<String> {
+    let mut image = false;
+    for row in rows {
+        if let Some(line) = first_title(&row) {
+            return Some(
+                line.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(100)
+                    .collect(),
+            );
+        }
+        image |= row.get("role").and_then(Value::as_str) == Some("user")
+            && !matches!(
+                row.get("sender").and_then(Value::as_str),
+                Some("wake" | "system" | "compaction" | "mixed")
+            )
+            && row
+                .get("media")
+                .and_then(Value::as_array)
+                .is_some_and(|v| !v.is_empty());
+    }
+    image.then(|| "[image message]".into())
+}
+
+pub fn history_payload(records: &[Document]) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for record in records {
+        serde_json::to_writer(&mut bytes, record)
+            .map_err(|_| invalid("cannot encode history batch"))?;
+        bytes.push(b'\n');
+    }
+    Ok(bytes)
+}
+
+pub trait HistoryFile: Read + Write + Seek {
+    fn length(&self) -> io::Result<u64>;
+    fn truncate(&self, at: u64) -> io::Result<()>;
+    fn sync(&mut self) -> io::Result<()>;
+}
+
+impl HistoryFile for File {
+    fn length(&self) -> io::Result<u64> {
+        Ok(self.metadata()?.len())
+    }
+    fn truncate(&self, at: u64) -> io::Result<()> {
+        self.set_len(at)
+    }
+    fn sync(&mut self) -> io::Result<()> {
+        self.sync_all()
+    }
+}
+
+pub fn append(
+    file: &mut impl HistoryFile,
+    payload: &[u8],
+    confirmed: &mut Option<u64>,
+) -> Result<()> {
+    let start = match *confirmed {
+        Some(offset) => {
+            repair(file, offset).map_err(uncertain)?;
+            offset
+        }
+        None => file.length().map_err(io)?,
+    };
+    let separator = if start > 0 {
+        file.seek(SeekFrom::Start(start - 1)).map_err(io)?;
+        let mut byte = [0];
+        file.read_exact(&mut byte).map_err(io)?;
+        byte[0] != b'\n'
+    } else {
+        false
+    };
+    *confirmed = Some(start);
+    let write = if separator {
+        let mut batch = Vec::with_capacity(payload.len() + 1);
+        batch.push(b'\n');
+        batch.extend_from_slice(payload);
+        file.write_all(&batch)
+    } else {
+        file.write_all(payload)
+    };
+    if let Err(error) = write.and_then(|()| file.flush()).and_then(|()| file.sync()) {
+        repair(file, start).map_err(uncertain)?;
+        *confirmed = None;
+        return Err(io(error));
+    }
+    *confirmed = None;
+    Ok(())
+}
+
+fn repair(file: &mut impl HistoryFile, offset: u64) -> io::Result<()> {
+    if file.length()? < offset {
+        return Err(io::Error::other(
+            "history ends before its confirmed boundary",
+        ));
+    }
+    file.truncate(offset)?;
+    file.sync()
+}
+
+pub fn uncertain(error: io::Error) -> GatewayError {
+    let mut failure =
+        GatewayError::new(ErrorKind::WriteUncertain, "history requires tail recovery");
+    failure.source = Some(error.into());
+    failure
+}
+
+pub fn archive_root(root: &Path) -> PathBuf {
+    root.join(".archive")
+}

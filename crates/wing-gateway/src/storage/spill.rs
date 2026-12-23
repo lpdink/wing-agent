@@ -1,0 +1,329 @@
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+
+use async_trait::async_trait;
+use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
+
+use crate::boundary::storage::{SpillReport, SpillStore, SpillWriter};
+use crate::boundary::{CancellationToken, ErrorKind, GatewayError, Result};
+
+use super::{
+    disk,
+    executor::{Jobs, cancelled, overloaded},
+};
+
+const CAP: usize = 64 * 1024 * 1024;
+const WRITERS: usize = 32;
+const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const MAX_RETAINED: u64 = 256 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+pub struct SpillSweep {
+    pub expired: usize,
+    pub evicted: usize,
+    pub kept_bytes: u64,
+}
+
+pub(super) struct Spills {
+    pub directory: PathBuf,
+    jobs: Arc<Jobs>,
+    writers: Arc<Semaphore>,
+}
+
+impl Spills {
+    pub fn new(directory: PathBuf, jobs: Arc<Jobs>) -> Self {
+        Self {
+            directory,
+            jobs,
+            writers: Arc::new(Semaphore::new(WRITERS)),
+        }
+    }
+
+    pub async fn sweep(&self, cancel: &CancellationToken) -> Result<SpillSweep> {
+        let directory = self.directory.clone();
+        let stop = self.jobs.stop.clone();
+        let request = cancel.clone();
+        self.jobs
+            .background(cancel, move || {
+                sweep(&directory, SystemTime::now(), MAX_RETAINED, &stop, &request)
+            })
+            .await
+    }
+}
+
+fn sweep(
+    directory: &Path,
+    now: SystemTime,
+    limit: u64,
+    stop: &CancellationToken,
+    cancel: &CancellationToken,
+) -> Result<SpillSweep> {
+    let Some(entries) = disk::directory_entries(directory)? else {
+        return Ok(SpillSweep::default());
+    };
+    let mut sweep = SpillSweep::default();
+    let mut retained = Vec::new();
+    let cutoff = now.checked_sub(RETENTION).unwrap_or(SystemTime::UNIX_EPOCH);
+    let mut failure = None;
+    for entry in entries {
+        if stop.is_cancelled() || cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        let entry = entry.map_err(disk::io)?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("wing_truncated_")
+            || !(name.ends_with(".txt") || name.ends_with(".pending"))
+        {
+            continue;
+        }
+        let Some(info) = disk::optional(fs::symlink_metadata(&path))? else {
+            continue;
+        };
+        if !info.is_file() {
+            continue;
+        }
+        let modified = info.modified().map_err(disk::io)?;
+        if modified < cutoff {
+            match disk::optional(fs::remove_file(&path)) {
+                Ok(Some(())) => sweep.expired += 1,
+                Ok(None) => {}
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
+            }
+        } else if name.ends_with(".txt") {
+            sweep.kept_bytes += info.len();
+            retained.push((modified, path, info.len()));
+        }
+    }
+    if sweep.kept_bytes > limit {
+        retained.sort_unstable();
+        for (_, path, size) in retained {
+            if stop.is_cancelled() || cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            if sweep.kept_bytes <= limit {
+                break;
+            }
+            match disk::optional(fs::remove_file(path)) {
+                Ok(removed) => {
+                    sweep.evicted += usize::from(removed.is_some());
+                    sweep.kept_bytes -= size;
+                }
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
+            }
+        }
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    Ok(sweep)
+}
+
+struct State {
+    file: Option<tempfile::NamedTempFile>,
+    length: usize,
+    capped: bool,
+}
+
+impl State {
+    fn write(&mut self, text: &str, cap: usize) -> Result<()> {
+        let file = self.file.as_mut().ok_or_else(closed)?;
+        if self.capped {
+            return Ok(());
+        }
+        let mut count = text.len().min(cap - self.length);
+        while !text.is_char_boundary(count) {
+            count -= 1;
+        }
+        let result = file.write_all(&text.as_bytes()[..count]).map_err(disk::io);
+        if result.is_err() {
+            self.discard()
+                .inspect_err(|error| tracing::warn!(%error, "failed to discard a partial spill"))?;
+        }
+        result?;
+        self.length += count;
+        self.capped = count < text.len();
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<SpillReport> {
+        let file = self.file.as_mut().ok_or_else(closed)?;
+        file.flush().map_err(disk::io)?;
+        file.as_file().sync_all().map_err(disk::io)?;
+        let path = file.path().with_extension("txt");
+        self.file
+            .take()
+            .expect("file is present")
+            .persist_noclobber(&path)
+            .map_err(|error| disk::io(error.error))?;
+        Ok(SpillReport {
+            path,
+            capped: self.capped,
+        })
+    }
+
+    fn discard(&mut self) -> Result<()> {
+        if let Some(file) = self.file.take() {
+            file.close().map_err(disk::io)?;
+        }
+        Ok(())
+    }
+}
+
+fn closed() -> GatewayError {
+    GatewayError::new(ErrorKind::Unavailable, "spill writer is closed")
+}
+
+enum Request {
+    Write(String, CancellationToken, oneshot::Sender<Result<()>>),
+    Finish(oneshot::Sender<Result<SpillReport>>),
+    Discard(oneshot::Sender<Result<()>>),
+}
+
+struct Writer(mpsc::Sender<Request>);
+
+#[async_trait]
+impl SpillStore for Spills {
+    async fn open(&self, cancel: &CancellationToken) -> Result<Box<dyn SpillWriter>> {
+        let permit = self
+            .writers
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| overloaded())?;
+        let admission = self.jobs.admit(cancel)?;
+        let directory = self.directory.clone();
+        let jobs = self.jobs.clone();
+        let (tx, rx) = mpsc::channel(1);
+        let (ack, ready) = oneshot::channel();
+        let open_cancel = cancel.clone();
+        self.jobs.register(cancel, |actors| {
+            actors.spawn(async move {
+                let _permit = permit;
+                let file = jobs
+                    .accepted(&open_cancel, admission, false, move || {
+                        disk::mkdir(&directory)?;
+                        tempfile::Builder::new()
+                            .prefix("wing_truncated_")
+                            .suffix(".pending")
+                            .tempfile_in(directory)
+                            .map_err(disk::io)
+                    })
+                    .await;
+                let file = match file {
+                    Ok(file) => {
+                        let _ = ack.send(Ok(()));
+                        file
+                    }
+                    Err(error) => {
+                        let _ = ack.send(Err(error));
+                        return;
+                    }
+                };
+                own_spill(jobs, file, rx).await;
+            })
+        })?;
+        ready.await.map_err(|_| closed())??;
+        Ok(Box::new(Writer(tx)))
+    }
+}
+
+async fn own_spill(
+    jobs: Arc<Jobs>,
+    file: tempfile::NamedTempFile,
+    mut rx: mpsc::Receiver<Request>,
+) {
+    let state = Arc::new(Mutex::new(State {
+        file: Some(file),
+        length: 0,
+        capped: false,
+    }));
+    loop {
+        let request = tokio::select! { biased; _ = jobs.stop.cancelled() => None, entry = rx.recv() => entry };
+        match request {
+            Some(Request::Write(text, cancel, ack)) => {
+                let mut state = state.clone().lock_owned().await;
+                let result = jobs.run(&cancel, move || state.write(&text, CAP)).await;
+                let _ = ack.send(result);
+            }
+            Some(Request::Finish(ack)) => {
+                let mut guard = state.clone().lock_owned().await;
+                let result = jobs
+                    .run(&CancellationToken::new(), move || guard.finish())
+                    .await;
+                if let Err(Ok(report)) = ack.send(result) {
+                    cleanup_path(report.path).await;
+                }
+                break;
+            }
+            Some(Request::Discard(ack)) => {
+                let _ = ack.send(cleanup(state.clone()).await);
+                break;
+            }
+            None => break,
+        }
+    }
+    if let Err(error) = cleanup(state).await {
+        tracing::warn!(%error, "failed to discard incomplete spill");
+    }
+}
+
+async fn cleanup(state: Arc<Mutex<State>>) -> Result<()> {
+    let mut guard = state.lock_owned().await;
+    tokio::task::spawn_blocking(move || guard.discard())
+        .await
+        .map_err(|_| closed())?
+}
+
+async fn cleanup_path(path: PathBuf) {
+    match tokio::task::spawn_blocking(move || disk::optional(std::fs::remove_file(path))).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "failed to remove abandoned spill result"),
+        Err(error) => tracing::warn!(%error, "abandoned spill cleanup worker failed"),
+    }
+}
+
+#[async_trait]
+impl SpillWriter for Writer {
+    async fn write(&mut self, text: &str, cancel: &CancellationToken) -> Result<()> {
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        let (tx, rx) = oneshot::channel();
+        self.0
+            .send(Request::Write(text.into(), cancel.clone(), tx))
+            .await
+            .map_err(|_| closed())?;
+        rx.await.map_err(|_| closed())?
+    }
+
+    async fn finish(self: Box<Self>) -> Result<SpillReport> {
+        let (tx, rx) = oneshot::channel();
+        self.0
+            .send(Request::Finish(tx))
+            .await
+            .map_err(|_| closed())?;
+        rx.await.map_err(|_| closed())?
+    }
+
+    async fn discard(self: Box<Self>) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.0
+            .send(Request::Discard(tx))
+            .await
+            .map_err(|_| closed())?;
+        rx.await.map_err(|_| closed())?
+    }
+}
+
+#[cfg(test)]
+mod tests;
