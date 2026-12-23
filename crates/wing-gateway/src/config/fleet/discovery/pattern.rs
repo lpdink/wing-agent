@@ -12,6 +12,7 @@ pub(super) enum NamePattern {
 pub(super) struct Piece {
     pattern: Pattern,
     width: usize,
+    cost: usize,
 }
 
 impl NamePattern {
@@ -64,6 +65,7 @@ impl NamePattern {
             return Ok(false);
         };
         let Some((last, middle)) = tail.split_last() else {
+            budget.charge(first.cost)?;
             return Ok(first.pattern.matches(value));
         };
         let Some((head, rest)) = first.split(value) else {
@@ -72,13 +74,14 @@ impl NamePattern {
         let Some((mut remaining, end)) = last.split_back(rest) else {
             return Ok(false);
         };
+        budget.charge(first.cost + last.cost)?;
         if !first.pattern.matches(head) || !last.pattern.matches(end) {
             return Ok(false);
         }
         // Each piece has fixed width. The earliest match leaves the most input for later pieces.
         for part in middle {
             loop {
-                budget.charge(part.width.max(1))?;
+                budget.charge(part.cost)?;
                 let Some((prefix, rest)) = part.split(remaining) else {
                     return Ok(false);
                 };
@@ -101,6 +104,7 @@ impl Piece {
         Self {
             pattern: Pattern::new(source).expect("validated glob piece contains no free stars"),
             width,
+            cost: source.len().max(1),
         }
     }
 

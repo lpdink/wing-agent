@@ -65,6 +65,14 @@ fn wildcard_matching_keeps_glob_classes_unicode_and_work_limits() {
         .matches("aaaaaaaaaaaaaaaaaaatail", &mut budget)
         .unwrap_err();
     assert!(error.to_string().contains("work budget"));
+    budget.steps = 4096;
+    let detailed_class = format!("*[{}]x*tail", "a".repeat(256));
+    let detailed_class = NamePattern::compile(&detailed_class, true, &mut budget).unwrap();
+    budget.steps = 300;
+    let error = detailed_class
+        .matches("baaaaaaaaaaaaaaaaatail", &mut budget)
+        .unwrap_err();
+    assert!(error.to_string().contains("work budget"));
     stop.cancel();
     assert_eq!(
         candidate
