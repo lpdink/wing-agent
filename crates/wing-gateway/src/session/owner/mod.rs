@@ -1,5 +1,6 @@
 //! Session coordination over the gateway's storage, agent, and service ports.
 
+mod bridges;
 mod history;
 mod live;
 mod metadata;
@@ -12,7 +13,7 @@ mod tests;
 use std::{
     collections::HashMap,
     future::Future,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex},
 };
 
 use async_trait::async_trait;
@@ -35,12 +36,14 @@ use crate::session::api::CreateSession;
 
 use self::{
     history::{History, ObservedLog},
-    live::{Filter, ListHub, Live, State, event},
+    live::{Delivery, Filter, ListHub, Live, State, event},
     metadata::{
         new_id, now, object, put, str_field, template_settings, title_line, valid_id,
         validate_request_id,
     },
 };
+
+pub use bridges::{FeedbackDelivery, SessionBridges};
 
 pub struct Sessions {
     core: Arc<Core>,
@@ -48,8 +51,9 @@ pub struct Sessions {
 
 struct Core {
     deps: SessionDependencies,
+    bridges: SessionBridges,
     live: Mutex<HashMap<String, Arc<Live>>>,
-    gates: Mutex<HashMap<String, Weak<Gate>>>,
+    gates: Mutex<HashMap<String, Arc<Gate>>>,
     list: Arc<ListHub>,
     stop: CancellationToken,
     jobs: TaskTracker,
@@ -63,6 +67,22 @@ struct Core {
 struct Gate {
     serial: Arc<tokio::sync::Mutex<()>>,
     requests: Semaphore,
+    volatile_fence: Mutex<Option<StorageGeneration>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StorageGeneration {
+    backend: &'static str,
+    number: u64,
+}
+
+impl Resolved {
+    fn generation(&self) -> StorageGeneration {
+        StorageGeneration {
+            backend: self.backend,
+            number: self.entry.generation,
+        }
+    }
 }
 
 impl Gate {
@@ -86,9 +106,17 @@ struct Resolved {
 }
 
 pub fn new(deps: SessionDependencies) -> Result<Arc<Sessions>> {
+    new_with_bridges(deps, SessionBridges::default())
+}
+
+pub fn new_with_bridges(
+    deps: SessionDependencies,
+    bridges: SessionBridges,
+) -> Result<Arc<Sessions>> {
     Ok(Arc::new(Sessions {
         core: Arc::new(Core {
             deps,
+            bridges,
             live: Mutex::default(),
             gates: Mutex::default(),
             list: Arc::default(),
@@ -109,6 +137,12 @@ fn error(kind: ErrorKind, detail: impl Into<String>) -> GatewayError {
 fn invalid(detail: impl Into<String>) -> GatewayError {
     error(ErrorKind::InvalidInput, detail)
 }
+fn inactive_feedback() -> GatewayError {
+    let mut err = invalid("feedback_waiter_inactive: no active waiter for this tool call");
+    err.source = Some(crate::platform::ws::RequestErrorCode("feedback_waiter_inactive").into());
+    err
+}
+
 fn missing() -> GatewayError {
     error(ErrorKind::NotFound, "session not found")
 }
@@ -194,17 +228,20 @@ impl Core {
 
     fn gate(&self, id: &str) -> Arc<Gate> {
         let mut gates = self.gates.lock().unwrap();
-        if let Some(gate) = gates.get(id).and_then(Weak::upgrade) {
-            return gate;
+        if let Some(gate) = gates.get(id) {
+            return gate.clone();
         }
         if gates.len() >= self.live.lock().unwrap().len() + 256 {
-            gates.retain(|_, gate| gate.strong_count() != 0);
+            gates.retain(|_, gate| {
+                Arc::strong_count(gate) > 1 || gate.volatile_fence.lock().unwrap().is_some()
+            });
         }
         let gate = Arc::new(Gate {
             serial: Arc::default(),
             requests: Semaphore::new(16),
+            volatile_fence: Mutex::default(),
         });
-        gates.insert(id.into(), Arc::downgrade(&gate));
+        gates.insert(id.into(), gate.clone());
         gate
     }
 
@@ -278,6 +315,12 @@ impl Core {
         creating: bool,
         cancel: &CancellationToken,
     ) -> Result<Arc<Live>> {
+        if *gate.volatile_fence.lock().unwrap() == Some(resolved.generation()) {
+            return Err(error(
+                ErrorKind::WriteUncertain,
+                "session recovery marker could not be saved",
+            ));
+        }
         let id = resolved.entry.id.clone();
         let config = self.deps.config.snapshot()?;
         let (template, settings) = template_settings(
@@ -305,13 +348,18 @@ impl Core {
         };
         let mut state = State::new(meta.clone(), settings.clone(), history, tip);
         state.stats = stats;
-        ObservedLog::recover_inbox(&*raw_log, &mut state, cancel).await?;
+        ObservedLog::recover(&*raw_log, &mut state, cancel).await?;
+        if creating {
+            state.require_open()?;
+        }
         let state = Arc::new(Mutex::new(state));
         let log = Arc::new(ObservedLog {
             storage: raw_log,
             state: Arc::downgrade(&state),
             writer: Default::default(),
             cpu: self.projection.clone(),
+            generation: resolved.generation(),
+            gate: gate.clone(),
         });
         let (wake_tx, wake_rx) = mpsc::channel(32);
         let bus = Live::bus(state.clone(), self.list.clone(), id.clone(), wake_tx);
@@ -348,18 +396,22 @@ impl Core {
             wake_worker: Mutex::default(),
             wake_stop: CancellationToken::new(),
             wake_abort: CancellationToken::new(),
+            ops: self.bridges.ops.clone(),
         });
         if creating {
             if cancel.is_cancelled() || self.stop.is_cancelled() {
                 live.close().await?;
                 return Err(error(ErrorKind::Cancelled, "session creation cancelled"));
             }
-            if let Err(err) = live.save(meta).await {
+            if let Err(err) = live.save(meta.clone()).await {
                 if let Err(close) = live.close().await {
                     tracing::error!(session_id=id, %close, "failed to close uncommitted session");
                 }
                 return Err(err);
             }
+            self.record_creation(&id, &meta).await;
+        } else if let Some(ops) = &self.bridges.ops {
+            ops.metrics.session_hydrated();
         }
         self.live.lock().unwrap().insert(id, live.clone());
         *live.worker.lock().unwrap() = Some(tokio::spawn(live.clone().run()));
@@ -510,24 +562,28 @@ impl Core {
         Ok(())
     }
 
-    fn normalize_message(&self, message: &mut InboundMessage) -> Result<()> {
+    async fn normalize_message(&self, message: &mut InboundMessage) -> Result<()> {
         if let Some(command) = message.content.strip_prefix('/') {
             let command = command.trim_start_matches('/').trim();
             if !command.is_empty() {
                 let (name, arguments) = command
                     .split_once(char::is_whitespace)
                     .unwrap_or((command, ""));
-                if let Some(text) = self
-                    .deps
-                    .config
-                    .snapshot()?
-                    .expand_prompt(name, arguments.trim_start())
-                {
+                let arguments = arguments.trim_start();
+                let expanded = if let Some(config) = &self.bridges.config {
+                    config.expand_prompt(name.into(), arguments.into()).await?
+                } else {
+                    self.deps.config.snapshot()?.expand_prompt(name, arguments)
+                };
+                if let Some(text) = expanded {
                     message.content = text;
                 }
             }
         }
-        if message.content.trim().is_empty() && message.media.is_empty() {
+        if message.tool_call_id.is_none()
+            && message.content.trim().is_empty()
+            && message.media.is_empty()
+        {
             return Err(invalid("empty message"));
         }
         Ok(())
@@ -565,7 +621,7 @@ impl SessionPort for Sessions {
             cancel,
             message.tool_call_id.is_some(),
             move |core, cancel| async move {
-                core.normalize_message(&mut message)?;
+                core.normalize_message(&mut message).await?;
                 if message.tool_call_id.is_some() {
                     return core.answer(message, &cancel).await;
                 }
@@ -709,7 +765,9 @@ impl SessionPort for Sessions {
             let (live, _gate) = core.load_locked(&request.session_id, &cancel).await?;
             let (cut, stream) = {
                 let state = live.state.lock().unwrap();
-                state.require_open()?;
+                if state.closing {
+                    return Err(error(ErrorKind::Conflict, "session is closing"));
+                }
                 if request.replay && state.snapshot_overflow {
                     return Err(error(
                         ErrorKind::Overloaded,
@@ -736,15 +794,40 @@ impl SessionPort for Sessions {
             if cancel.is_cancelled() {
                 return Err(error(ErrorKind::Cancelled, "subscription cancelled"));
             }
+            let projection_core = core.clone();
+            let projection_cancel = cancel.clone();
+            use futures_util::{StreamExt, future::ready};
+            let stream = stream.then(move |item| {
+                let core = projection_core.clone();
+                let cancel = projection_cancel.clone();
+                async move {
+                    match item? {
+                        Delivery::Event(event) => Ok(event),
+                        Delivery::Refresh(mut event, snapshot, _) => {
+                            core.project(&cancel, move || {
+                                let id = event.session_id.as_deref().unwrap_or_default();
+                                let mut snapshot = snapshot.initial(id, Vec::new(), true).remove(0);
+                                snapshot.fields.shift_remove("agent");
+                                snapshot.fields.shift_remove("name");
+                                event.fields = snapshot.fields;
+                                event
+                            })
+                            .await
+                        }
+                    }
+                }
+            });
             let mut replayed = events
                 .iter()
                 .find(|event| event.kind == "sync_session")
                 .map(projection::replayed_facts)
                 .unwrap_or_default();
-            use futures_util::{StreamExt, future::ready};
             let stream = stream.filter_map(move |item| {
                 if let Ok(event) = &item {
-                    if event.kind == "sync_session" {
+                    if matches!(
+                        event.kind.as_str(),
+                        "sync_session" | "session_history_refreshed"
+                    ) {
                         replayed = projection::replayed_facts(event);
                     } else if event
                         .uuid
@@ -825,31 +908,51 @@ impl Core {
             let state = live.state.lock().unwrap();
             state.check_request_id(&message.context.request_id)?;
             if !state.asks.contains(&tool_call_id) {
-                return Err(invalid("no pending feedback waiter for this tool call"));
+                return Err(inactive_feedback());
             }
             state.require_open()?;
         }
         validate_media(&live, &message, cancel).await?;
         let control = live.control.lock().unwrap().clone();
         let request_id = message.context.request_id.clone();
-        control
-            .answer(
-                FeedbackAnswer {
-                    context: RequestContext {
-                        session_id: live.id().into(),
-                        ..message.context
-                    },
-                    tool_call_id,
-                    content: message.content,
-                    origin_session_id: message.origin_session_id,
-                },
-                cancel,
+        let origin = message.origin_session_id.clone();
+        let sender = message.sender.or(Some(if origin.is_some() {
+            MessageSender::Agent
+        } else {
+            MessageSender::User
+        }));
+        let mut delivered = || {
+            live.bus.send(
+                &Audience::Session,
+                event(live.id(), &request_id, "delivered", Document::new(), false),
             )
-            .await?;
-        live.bus.send(
-            &Audience::Session,
-            event(live.id(), &request_id, "delivered", Document::new(), false),
-        );
+        };
+        let answer = FeedbackAnswer {
+            context: RequestContext {
+                session_id: live.id().into(),
+                ..message.context
+            },
+            tool_call_id: tool_call_id.clone(),
+            content: message.content,
+            origin_session_id: message.origin_session_id,
+        };
+        let result = if let Some(feedback) = &self.bridges.feedback {
+            feedback
+                .answer(control, answer, &mut delivered, cancel)
+                .await
+        } else {
+            control.answer(answer, cancel).await.map(|()| delivered())
+        };
+        result.map_err(|err| {
+            if err.kind == ErrorKind::InvalidInput
+                && err.detail.starts_with("feedback_waiter_inactive:")
+            {
+                inactive_feedback()
+            } else {
+                err
+            }
+        })?;
+        self.audit_feedback(live.id(), tool_call_id, origin, sender);
         let _gate = live.gate.serial.lock().await;
         let mut meta = (*live.state.lock().unwrap().meta).clone();
         meta.insert("last_interaction".into(), now().into());

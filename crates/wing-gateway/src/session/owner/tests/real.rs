@@ -1,0 +1,456 @@
+use std::{collections::VecDeque, os::unix::fs::PermissionsExt};
+
+use crate::{
+    agent,
+    boundary::{
+        agent::AgentDependencies,
+        config::{AgentOverrides, Paths},
+        model::{ContentBlock, ToolCall},
+        provider::{ModelCall, ModelFrame, ModelProgress, ModelProvider, ModelRequest, Usage},
+        storage::StoredSession,
+    },
+    storage, tools,
+};
+
+use super::*;
+
+#[derive(Default)]
+struct Provider(Mutex<VecDeque<Script>>);
+
+enum Script {
+    Fail,
+    Text(&'static str),
+    Ask,
+    Hold,
+}
+
+struct Progress(Vec<ContentBlock>);
+impl ModelProgress for Progress {
+    fn snapshot(&self) -> StreamSnapshot {
+        StreamSnapshot {
+            blocks: self.0.clone(),
+            ..StreamSnapshot::default()
+        }
+    }
+}
+
+#[async_trait]
+impl ModelProvider for Provider {
+    async fn generate(&self, _: ModelRequest, _: CancellationToken) -> Result<ModelCall> {
+        let script = self
+            .0
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected model call");
+        let (text, blocks, stop, hold) = match script {
+            Script::Fail => {
+                return Err(error(ErrorKind::Unavailable, "controlled Provider failure"));
+            }
+            Script::Text(text) => (text, vec![ContentBlock::Text(text.into())], "stop", false),
+            Script::Hold => (
+                "partial",
+                vec![ContentBlock::Text("partial".into())],
+                "stop",
+                true,
+            ),
+            Script::Ask => (
+                "tool prelude",
+                vec![
+                    ContentBlock::Text("tool prelude".into()),
+                    ContentBlock::ToolUse(ToolCall {
+                        id: "ask-real".into(),
+                        name: "AskUserQuestion".into(),
+                        arguments: object(
+                            json!({"questions":[{"id":"q1","question":"Continue?"}]}),
+                        ),
+                        arguments_error: None,
+                    }),
+                ],
+                "tool_calls",
+                false,
+            ),
+        };
+        let progress = Arc::new(Progress(blocks.clone()));
+        let frames = Box::pin(async_stream::try_stream! {
+            yield ModelFrame::AttemptStarted(1);
+            yield ModelFrame::Text(text.into());
+            if hold { futures_util::future::pending::<()>().await; }
+            yield ModelFrame::Completed { blocks, usage: Usage { prompt_tokens:20, completion_tokens:3, cached_tokens:4, stop_reason:Some(stop.into()), ..Default::default() },
+                tool_attempted:stop == "tool_calls", cache_parts:vec![] };
+        });
+        Ok(ModelCall { frames, progress })
+    }
+}
+
+struct FailCreation {
+    agent: Arc<dyn AgentFactory>,
+    dir: PathBuf,
+    fail: AtomicBool,
+}
+
+#[async_trait]
+impl AgentFactory for FailCreation {
+    async fn open(
+        &self,
+        session: AgentSession,
+        cancel: &CancellationToken,
+    ) -> Result<Box<dyn Agent>> {
+        let inner = self.agent.open(session, cancel).await?;
+        if self.fail.swap(false, Ordering::Relaxed) {
+            tokio::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o500))
+                .await
+                .map_err(io)?;
+        }
+        Ok(inner)
+    }
+    async fn aside(&self, request: AsideRequest, cancel: CancellationToken) -> Result<Document> {
+        self.agent.aside(request, cancel).await
+    }
+}
+
+struct Real {
+    root: tempfile::TempDir,
+    storage: storage::Storage,
+    provider: Arc<Provider>,
+    config: Arc<Config>,
+    tools: Arc<tools::Tools>,
+    agents: Arc<dyn AgentFactory>,
+    cancel: CancellationToken,
+}
+
+impl Real {
+    async fn open() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let storage = storage::open(
+            Paths {
+                core: root.path().join("core"),
+                sessions: root.path().join("sessions"),
+            },
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        let config = Arc::new(Config(Document::new()));
+        let provider = Arc::new(Provider::default());
+        let tools = tools::new(config.clone(), storage.spills.clone()).unwrap();
+        let agents = agent::new(AgentDependencies {
+            config: config.clone(),
+            provider: provider.clone(),
+            tools: tools.clone(),
+            cache: Arc::new(Cache),
+            spills: storage.spills.clone(),
+        })
+        .unwrap();
+        Self {
+            root,
+            storage,
+            provider,
+            config,
+            tools,
+            agents,
+            cancel,
+        }
+    }
+
+    fn owner(&self, agents: Arc<dyn AgentFactory>) -> Arc<Sessions> {
+        self.bridged(agents, crate::session::SessionBridges::default())
+    }
+
+    fn bridged(
+        &self,
+        agents: Arc<dyn AgentFactory>,
+        bridges: crate::session::SessionBridges,
+    ) -> Arc<Sessions> {
+        crate::session::new_with_bridges(
+            SessionDependencies {
+                file_store: self.storage.file.clone(),
+                memory_store: self.storage.memory.clone(),
+                config: self.config.clone(),
+                agents,
+                memory: None,
+                cache: Arc::new(Cache),
+                wake: Arc::new(Wake::default()),
+            },
+            bridges,
+        )
+        .unwrap()
+    }
+
+    async fn close(&self) {
+        self.tools.shutdown().await.unwrap();
+        self.storage.shutdown.shutdown().await.unwrap();
+    }
+
+    async fn sub(&self, sessions: &Sessions, id: &str) -> EventSubscription {
+        sessions
+            .subscribe(
+                SessionSubscription {
+                    session_id: id.into(),
+                    client_id: "real".into(),
+                    replay: true,
+                    kinds: None,
+                },
+                self.cancel.child_token(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn rows(&self, id: &str) -> Vec<Document> {
+        let stored: StoredSession = self
+            .storage
+            .file
+            .resolve(id, &self.cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        let log = self
+            .storage
+            .file
+            .open_log(&stored, &self.cancel)
+            .await
+            .unwrap();
+        let mut records = log.records(self.cancel.child_token()).await.unwrap();
+        let mut rows = Vec::new();
+        while let Some(record) = records.next().await {
+            rows.push(record.unwrap());
+        }
+        rows
+    }
+}
+
+fn create(sid: &str) -> CreateSession {
+    CreateSession {
+        session_id: Some(sid.into()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn native_terminal_chain_error_interrupt_and_cold_retry() {
+    let f = Real::open().await;
+    let owner = f.owner(f.agents.clone());
+    let id = "real-turns";
+    owner.create(create(id), &f.cancel).await.unwrap();
+    let mut watch = f.sub(&owner, id).await;
+    f.provider
+        .0
+        .lock()
+        .unwrap()
+        .extend([Script::Fail, Script::Hold, Script::Text("resumed")]);
+    owner
+        .post(input(id, "failed", "first"), &f.cancel)
+        .await
+        .unwrap();
+    let result = take(&mut watch, "turn_result").await;
+    let report = watch.events.next().await.unwrap().unwrap();
+    let done = watch.events.next().await.unwrap().unwrap();
+    assert_eq!(result.fields["subtype"], "error_during_execution");
+    assert!(!result.fields.contains_key("error_event"));
+    assert!(!result.fields.contains_key("created_at"));
+    assert_eq!(report.kind, "error");
+    assert_eq!(report.fields["status_code"], 500);
+    assert_eq!(done.kind, "done");
+    let rows = f.rows(id).await;
+    let suffix = &rows[rows.len() - 3..];
+    for (row, event) in suffix.iter().zip([result, report, done]) {
+        assert_eq!(row["type"], event.kind);
+        assert_eq!(row["uuid"], json!(event.uuid));
+        assert_eq!(
+            row["created_at"]
+                .as_str()
+                .unwrap()
+                .parse::<chrono::NaiveDateTime>()
+                .unwrap(),
+            event.created_at
+        );
+    }
+    assert_eq!(suffix[1]["parent_uuid"], suffix[0]["uuid"]);
+    assert_eq!(suffix[2]["parent_uuid"], suffix[1]["uuid"]);
+    owner
+        .post(input(id, "interrupted", "second"), &f.cancel)
+        .await
+        .unwrap();
+    assert_eq!(take(&mut watch, "text").await.fields["content"], "partial");
+    owner.interrupt(id, &f.cancel).await.unwrap();
+    assert_eq!(
+        take(&mut watch, "interrupted").await.request_id,
+        "interrupted"
+    );
+    assert_eq!(
+        owner
+            .status(id, &f.cancel)
+            .await
+            .unwrap()
+            .last_turn_subtype
+            .as_deref(),
+        Some("error_during_execution")
+    );
+    owner.shutdown().await.unwrap();
+    let dir = f.root.path().join("sessions").join(id);
+    assert!(!dir.join("owner_inbox.json").exists());
+    assert!(!dir.join("owner_history_uncertain.json").exists());
+    let resumed = f.owner(f.agents.clone());
+    let mut watch = f.sub(&resumed, id).await;
+    let sync = take(&mut watch, "sync_session").await;
+    assert!(
+        sync.fields["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["content"] == "partial")
+    );
+    resumed
+        .post(input(id, "failed", "same ID after cold load"), &f.cancel)
+        .await
+        .unwrap();
+    let result = take(&mut watch, "turn_result").await;
+    assert_eq!(result.fields["result"], "resumed");
+    assert_eq!(take(&mut watch, "done").await.request_id, "failed");
+    resumed.shutdown().await.unwrap();
+    f.close().await;
+}
+
+#[tokio::test]
+async fn native_ask_limit_and_permission_change_clear_committed_draft() {
+    let f = Real::open().await;
+    use crate::boundary::BackgroundService;
+    let reads = storage::database::open(f.root.path().join("core"), f.cancel.child_token())
+        .await
+        .unwrap();
+    let ops =
+        crate::services::ops::Ops::new(f.config.clone(), f.storage.db.clone(), reads.main.clone())
+            .unwrap();
+    let audit_stop = f.cancel.child_token();
+    let worker = tokio::spawn({
+        let audit = ops.audit.clone();
+        let stop = audit_stop.clone();
+        async move { audit.run(stop).await }
+    });
+    ops.audit.wait_ready(&f.cancel).await.unwrap();
+    let owner = f.bridged(
+        f.agents.clone(),
+        crate::session::SessionBridges {
+            ops: Some(ops.clone()),
+            ..Default::default()
+        },
+    );
+    let id = "real-ask";
+    let mut request = create(id);
+    request.agent = Some(AgentOverrides {
+        tools: Some(vec!["AskUserQuestion".into()]),
+        max_turns: Some(1),
+        ..Default::default()
+    });
+    owner.create(request, &f.cancel).await.unwrap();
+    f.provider.0.lock().unwrap().push_back(Script::Ask);
+    let mut watch = f.sub(&owner, id).await;
+    owner
+        .post(input(id, "ask-turn", "ask"), &f.cancel)
+        .await
+        .unwrap();
+    let ask = take(&mut watch, "ask").await;
+    assert_eq!(ask.fields["tool_call_id"], "ask-real");
+    let mut midturn = f.sub(&owner, id).await;
+    let sync = take(&mut midturn, "sync_session").await;
+    assert_eq!(sync.fields["status"], "waiting");
+    assert_eq!(sync.fields["uncommitted"]["content"], "tool prelude");
+    let err =
+        crate::tools::SessionYolo::enable(owner.as_ref(), &context(id, "wrong-turn"), &f.cancel)
+            .await
+            .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Conflict);
+    crate::tools::SessionYolo::enable(owner.as_ref(), &context(id, "ask-turn"), &f.cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        take(&mut watch, "session_state_changed").await.fields["yolo"],
+        true
+    );
+    let mut reply = input(id, "answer", "");
+    reply.tool_call_id = Some("ask-real".into());
+    owner.post(reply, &f.cancel).await.unwrap();
+    assert_eq!(
+        take(&mut watch, "ask_settled").await.fields["state"],
+        "answered"
+    );
+    take(&mut watch, "assistant_turn").await;
+    let result = take(&mut watch, "turn_result").await;
+    assert_eq!(result.fields["subtype"], "error_max_turns");
+    assert_eq!(watch.events.next().await.unwrap().unwrap().kind, "done");
+    let mut after = f.sub(&owner, id).await;
+    let sync = take(&mut after, "sync_session").await;
+    assert!(!sync.fields.contains_key("uncommitted"));
+    assert_eq!(sync.fields["uncommitted_tools"], json!([]));
+    assert_eq!(
+        f.rows(id)
+            .await
+            .iter()
+            .filter(|row| row["role"] == "tool")
+            .count(),
+        1
+    );
+    let mut stale = input(id, "stale", "answer");
+    stale.tool_call_id = Some("ask-real".into());
+    let err = owner.post(stale, &f.cancel).await.unwrap_err();
+    assert!(
+        err.source
+            .as_ref()
+            .unwrap()
+            .downcast_ref::<crate::platform::ws::RequestErrorCode>()
+            .is_some()
+    );
+    ops.audit.flush(&f.cancel).await.unwrap();
+    f.storage.db.execute(Box::new(|db| {
+        let count: i64 = db.query_row("SELECT count(*) FROM session_catalog WHERE session_id='real-ask'", [], |row|row.get(0)).unwrap();
+        assert_eq!(count,1);
+        let count: i64 = db.query_row("SELECT count(*) FROM audit_user_message WHERE session_id='real-ask' AND tool_call_id='ask-real'", [], |row|row.get(0)).unwrap();
+        assert_eq!(count,1);
+        Ok(())
+    }),&f.cancel).await.unwrap();
+    ops.audit.shutdown().await.unwrap();
+    worker.await.unwrap().unwrap();
+    reads.shutdown.shutdown().await.unwrap();
+    owner.shutdown().await.unwrap();
+    f.close().await;
+}
+
+#[tokio::test]
+async fn native_metadata_permission_fault_allows_reclaim() {
+    let f = Real::open().await;
+    let id = "real-create-fault";
+    let dir = f.root.path().join("sessions").join(id);
+    let owner = f.owner(Arc::new(FailCreation {
+        agent: f.agents.clone(),
+        dir: dir.clone(),
+        fail: AtomicBool::new(true),
+    }));
+    let result = owner.create(create(id), &f.cancel).await;
+    tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+        .await
+        .unwrap();
+    assert!(result.is_err());
+    assert!(!dir.join("metadata.json").exists());
+    assert!(
+        f.storage
+            .file
+            .resolve(id, &f.cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(owner.core.live(id).is_none());
+    assert_eq!(
+        owner
+            .create(create(id), &f.cancel)
+            .await
+            .unwrap()
+            .session_id,
+        id
+    );
+    assert!(dir.join("metadata.json").exists());
+    owner.shutdown().await.unwrap();
+    f.close().await;
+}

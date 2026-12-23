@@ -53,6 +53,8 @@ fn io(err: std::io::Error) -> crate::boundary::GatewayError {
 #[derive(Default)]
 struct Faults {
     fail_save: Mutex<Option<String>>,
+    uncertain_save: AtomicBool,
+    fail_aux: AtomicBool,
     fail_append: AtomicBool,
     fail_done: AtomicBool,
     commit_then_uncertain: AtomicBool,
@@ -189,6 +191,9 @@ impl HistoryLog for DiskLog {
         read_json(&self.dir.join(key)).await
     }
     async fn write_aux(&self, key: &str, data: Document, _: &CancellationToken) -> Result<()> {
+        if self.faults.fail_aux.swap(false, Ordering::Relaxed) {
+            return Err(error(ErrorKind::Unavailable, "test aux write failed"));
+        }
         save_json(&self.dir.join(key), data).await
     }
     async fn delete_aux(&self, key: &str, _: &CancellationToken) -> Result<()> {
@@ -305,7 +310,14 @@ impl SessionStore for Store {
             &self.path(&session.id, session.area).join("metadata.json"),
             data,
         )
-        .await
+        .await?;
+        if self.faults.uncertain_save.swap(false, Ordering::Relaxed) {
+            return Err(error(
+                ErrorKind::WriteUncertain,
+                "test metadata acknowledgement lost",
+            ));
+        }
+        Ok(())
     }
     async fn summaries(
         &self,
@@ -1092,10 +1104,15 @@ async fn write_failure_retries_and_unknown_append_is_fenced() {
             .kind,
         ErrorKind::WriteUncertain
     );
-    f.send(&sessions, "rollback", "recovered", "retry")
-        .await
-        .unwrap();
-    assert_eq!(take(&mut watch, "done").await.request_id, "recovered");
+    let sync = take(&mut watch, "sync_session").await;
+    assert_eq!(sync.fields["messages"], json!([]));
+    assert_eq!(
+        f.send(&sessions, "rollback", "different-id", "still fenced")
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
     sessions.shutdown().await.unwrap();
     let restarted = f.sessions();
     let _watch = f.sub(&restarted, "rollback", true).await;
@@ -1621,3 +1638,6 @@ fn metadata_and_history_cover_legacy_projection_and_pending_values() {
 mod composed;
 
 mod repair;
+
+#[cfg(unix)]
+mod real;

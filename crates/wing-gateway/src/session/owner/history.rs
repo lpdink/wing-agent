@@ -5,7 +5,6 @@ use std::{
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::boundary::{
@@ -81,46 +80,80 @@ pub(super) struct ObservedLog {
     pub(super) state: Weak<Mutex<State>>,
     pub(super) writer: tokio::sync::Mutex<()>,
     pub(super) cpu: Arc<tokio::sync::Semaphore>,
+    pub(super) generation: super::StorageGeneration,
+    pub(super) gate: Arc<super::Gate>,
 }
 
-const INBOX_CHECKPOINT: &str = "owner_inbox.json";
-
-#[derive(Deserialize, Serialize)]
-struct InboxCheckpoint {
-    recent: Vec<String>,
-    uncertain: Vec<String>,
-    candidate_ids: Vec<String>,
-    candidate_records: Vec<String>,
-}
+const HISTORY_FENCE: &str = "owner_history_uncertain";
+const METADATA_FENCE: &str = "owner_metadata_uncertain";
 
 impl ObservedLog {
-    pub(super) async fn recover_inbox(
+    pub(super) async fn recover(
         log: &dyn HistoryLog,
         state: &mut State,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let Some(doc) = log.read_aux(INBOX_CHECKPOINT, cancel).await? else {
-            return Ok(());
-        };
-        let checkpoint: InboxCheckpoint =
-            serde_json::from_value(Value::Object(doc)).map_err(|err| {
-                error(
-                    ErrorKind::WriteUncertain,
-                    format!("invalid inbox checkpoint: {err}"),
-                )
-            })?;
-        state.remember(checkpoint.recent);
-        state.uncertain.extend(checkpoint.uncertain);
-        if checkpoint
-            .candidate_records
-            .iter()
-            .all(|uuid| state.history.get(uuid).is_some())
-        {
-            state.remember(checkpoint.candidate_ids);
-        } else {
-            state.uncertain.extend(checkpoint.candidate_ids);
+        if let Some(marker) = log.read_aux(HISTORY_FENCE, cancel).await? {
+            let proven = marker
+                .get("records")
+                .and_then(Value::as_array)
+                .is_some_and(|records| {
+                    !records.is_empty()
+                        && records.iter().all(|id| {
+                            id.as_str()
+                                .is_some_and(|id| state.history.get(id).is_some())
+                        })
+                });
+            if proven {
+                log.delete_aux(HISTORY_FENCE, cancel).await?;
+            } else {
+                state.fenced = true;
+                state.history_marker = true;
+            }
+        }
+        if log.read_aux(METADATA_FENCE, cancel).await?.is_some() {
+            state.metadata_fenced = true;
+            state.fenced = true;
         }
         Ok(())
+    }
+
+    pub(super) async fn fence_metadata(&self) {
+        self.record_fence(METADATA_FENCE, Vec::new()).await;
+    }
+
+    pub(super) async fn fence_unproven(&self) {
+        let _writer = self.writer.lock().await;
+        let Ok(state) = self.state() else {
+            return;
+        };
+        let needed = {
+            let state = state.lock().unwrap();
+            state.fenced && !state.history_marker && !state.metadata_fenced
+        };
+        if needed {
+            self.record_fence(HISTORY_FENCE, Vec::new()).await;
+        }
+    }
+
+    async fn record_fence(&self, key: &str, records: Vec<String>) {
+        if let Ok(state) = self.state()
+            && key == HISTORY_FENCE
+        {
+            state.lock().unwrap().history_marker = true;
+        }
+        if let Err(err) = self
+            .storage
+            .write_aux(
+                key,
+                object(json!({"records":records,"generation":self.generation.number})),
+                &CancellationToken::new(),
+            )
+            .await
+        {
+            *self.gate.volatile_fence.lock().unwrap() = Some(self.generation);
+            tracing::error!(%err, key, "could not persist session recovery marker; owner remains pinned");
+        }
     }
 
     pub(super) async fn append_event(&self, event: &Event) -> Result<()> {
@@ -183,40 +216,15 @@ impl ObservedLog {
                 format!("history batch preparation failed: {err}"),
             )
         })?;
-        let mut checkpoint = {
-            let state = state.lock().unwrap();
-            (!state.preparing.is_empty() && mirror.iter().any(is_input)).then(|| InboxCheckpoint {
-                recent: state.recent.iter().cloned().collect(),
-                uncertain: state.uncertain.iter().cloned().collect(),
-                candidate_ids: state.preparing.clone(),
-                candidate_records: mirror
-                    .iter()
-                    .filter_map(|record| str_field(record, "uuid").map(str::to_owned))
-                    .collect(),
-            })
-        };
-        if let Some(candidate) = &checkpoint {
-            self.write_checkpoint(candidate, cancel).await?;
-        }
         // Storage owns already started writes until the append outcome is known.
         if let Err(err) = self.storage.append(storage, cancel).await {
             if err.kind == ErrorKind::WriteUncertain {
                 state.lock().unwrap().fenced = true;
-            } else if let Some(candidate) = &mut checkpoint {
-                candidate.candidate_ids.clear();
-                candidate.candidate_records.clear();
-                if let Err(cleanup) = self
-                    .write_checkpoint(candidate, &CancellationToken::new())
-                    .await
-                {
-                    state.lock().unwrap().fenced = true;
-                    return Err(error(
-                        ErrorKind::WriteUncertain,
-                        format!(
-                            "failed to settle inbox checkpoint after append rejection: {cleanup}"
-                        ),
-                    ));
-                }
+                let ids = mirror
+                    .iter()
+                    .filter_map(|row| str_field(row, "uuid").map(str::to_owned))
+                    .collect();
+                self.record_fence(HISTORY_FENCE, ids).await;
             }
             return Err(err);
         }
@@ -247,18 +255,6 @@ impl ObservedLog {
             state.commit_preparing();
         }
         Ok(())
-    }
-
-    async fn write_checkpoint(
-        &self,
-        checkpoint: &InboxCheckpoint,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        let data = serde_json::to_value(checkpoint)
-            .map_err(|err| error(ErrorKind::Internal, err.to_string()))?;
-        self.storage
-            .write_aux(INBOX_CHECKPOINT, object(data), cancel)
-            .await
     }
 }
 
@@ -292,8 +288,11 @@ impl HistoryLog for ObservedLog {
                 "session history requires recovery",
             ));
         }
-        if key == INBOX_CHECKPOINT {
-            return Err(error(ErrorKind::InvalidInput, "reserved inbox checkpoint"));
+        if matches!(key, HISTORY_FENCE | METADATA_FENCE) {
+            return Err(error(
+                ErrorKind::InvalidInput,
+                "reserved session recovery key",
+            ));
         }
         self.storage.write_aux(key, data, cancel).await
     }
@@ -308,8 +307,11 @@ impl HistoryLog for ObservedLog {
                 "session history requires recovery",
             ));
         }
-        if key == INBOX_CHECKPOINT {
-            return Err(error(ErrorKind::InvalidInput, "reserved inbox checkpoint"));
+        if matches!(key, HISTORY_FENCE | METADATA_FENCE) {
+            return Err(error(
+                ErrorKind::InvalidInput,
+                "reserved session recovery key",
+            ));
         }
         self.storage.delete_aux(key, cancel).await
     }

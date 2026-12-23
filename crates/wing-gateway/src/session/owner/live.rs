@@ -5,7 +5,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use chrono::Local;
+use chrono::{Local, Timelike};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Value, json};
 use tokio::{
@@ -30,6 +30,7 @@ use super::{
     Gate, Resolved, error,
     history::{History, ObservedLog},
     metadata::{default_usage, now, object, str_field},
+    projection::Snapshot,
     stream::Hub,
 };
 use crate::session::api::SessionListChange;
@@ -56,7 +57,6 @@ pub(super) struct State {
     pub(super) pending: IndexMap<String, (Document, usize)>,
     pending_bytes: usize,
     pub(super) preparing: Vec<String>,
-    pub(super) uncertain: IndexSet<String>,
     pub(super) idle_interrupts: usize,
     pub(super) revision: u64,
     pub(super) recent: IndexSet<String>,
@@ -76,6 +76,9 @@ pub(super) struct State {
     pub(super) compact: Option<CancellationToken>,
     pub(super) aside: Option<CancellationToken>,
     pub(super) fenced: bool,
+    pub(super) metadata_fenced: bool,
+    pub(super) apply_permission: bool,
+    pub(super) history_marker: bool,
     pub(super) closing: bool,
     pub(super) touched: Instant,
 }
@@ -83,6 +86,7 @@ pub(super) struct State {
 pub(super) struct Active {
     pub(super) cancel: CancellationToken,
     pub(super) started: String,
+    pub(super) request: String,
     pub(super) dropped: Vec<String>,
     pub(super) interrupted: bool,
 }
@@ -107,7 +111,6 @@ impl State {
             pending: IndexMap::new(),
             pending_bytes: 0,
             preparing: Vec::new(),
-            uncertain: IndexSet::new(),
             idle_interrupts: 0,
             revision: 0,
             recent: IndexSet::new(),
@@ -127,6 +130,9 @@ impl State {
             compact: None,
             aside: None,
             fenced: false,
+            metadata_fenced: false,
+            apply_permission: false,
+            history_marker: false,
             closing: false,
             touched: Instant::now(),
         }
@@ -156,12 +162,6 @@ impl State {
     }
 
     pub(super) fn check_request_id(&self, request_id: &str) -> Result<()> {
-        if self.uncertain.contains(request_id) {
-            return Err(error(
-                ErrorKind::WriteUncertain,
-                "this request may already have been committed",
-            ));
-        }
         if self.recent.contains(request_id) || self.pending.contains_key(request_id) {
             return Err(error(
                 ErrorKind::InvalidInput,
@@ -174,12 +174,6 @@ impl State {
     pub(super) fn preflight(&self, message: &InboundMessage) -> Result<()> {
         self.require_open()?;
         self.check_request_id(&message.context.request_id)?;
-        if self.uncertain.len() >= RECENT_IDS {
-            return Err(error(
-                ErrorKind::WriteUncertain,
-                "session has too many unresolved input commits",
-            ));
-        }
         if self.pending.len() >= INBOX_ITEMS
             || self.pending_bytes.saturating_add(input_size(message)) > INBOX_BYTES
         {
@@ -346,8 +340,31 @@ impl SteerBatch for Batch {
     }
     async fn settle(mut self: Box<Self>, disposition: SteerDisposition) -> Result<()> {
         let mut state = self.state.lock().unwrap();
+        let committed = self
+            .messages
+            .iter()
+            .all(|message| state.recent.contains(&message.context.request_id));
+        if committed {
+            self.settled = true;
+            return if disposition == SteerDisposition::Committed {
+                Ok(())
+            } else {
+                Err(error(
+                    ErrorKind::Conflict,
+                    "steer input is already committed",
+                ))
+            };
+        }
+        if disposition == SteerDisposition::Committed {
+            state.fenced = true;
+            self.settled = true;
+            return Err(error(
+                ErrorKind::WriteUncertain,
+                "steer input has no observed commit",
+            ));
+        }
         match disposition {
-            SteerDisposition::Committed => state.commit_preparing(),
+            SteerDisposition::Committed => unreachable!("commit must be observed in history"),
             SteerDisposition::Retry
                 if !state
                     .active
@@ -375,13 +392,35 @@ impl SteerBatch for Batch {
 impl Drop for Batch {
     fn drop(&mut self) {
         if !self.settled {
-            self.state.lock().unwrap().fenced = true;
+            let mut state = self.state.lock().unwrap();
+            if self
+                .messages
+                .iter()
+                .any(|message| !state.recent.contains(&message.context.request_id))
+            {
+                state.fenced = true;
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum Delivery {
+    Event(Event),
+    Refresh(Event, Arc<Snapshot>, usize),
+}
+
+impl Delivery {
+    fn size(&self) -> usize {
+        match self {
+            Self::Event(event) => document_size(&event.fields) + 128,
+            Self::Refresh(_, _, bytes) => *bytes,
         }
     }
 }
 
 pub(super) struct Bus {
-    pub(super) subscribers: Hub<Event, Filter>,
+    pub(super) subscribers: Hub<Delivery, Filter>,
     state: Arc<Mutex<State>>,
     list: Arc<ListHub>,
     id: String,
@@ -399,18 +438,19 @@ pub(super) fn changed(hub: &ListHub, id: &str) {
 impl Bus {
     pub(super) fn send(&self, audience: &Audience, event: Event) {
         let kind = event.kind.clone();
-        self.subscribers.publish(
-            event,
-            |event| document_size(&event.fields) + 128,
-            |filter| match audience {
+        self.send_delivery(audience, &kind, Delivery::Event(event));
+    }
+
+    fn send_delivery(&self, audience: &Audience, kind: &str, delivery: Delivery) {
+        self.subscribers
+            .publish(delivery, Delivery::size, |filter| match audience {
                 Audience::Session => filter
                     .kinds
                     .as_ref()
-                    .is_none_or(|kinds| kinds.contains(&kind)),
+                    .is_none_or(|kinds| kinds.contains(kind)),
                 Audience::Client(id) => filter.client_id == *id,
                 Audience::Global => true,
-            },
-        );
+            });
     }
 }
 
@@ -435,6 +475,18 @@ impl EventSink for Bus {
         let mut state = self.state.lock().unwrap();
         state.touched = Instant::now();
         state.revision = state.revision.wrapping_add(1);
+        if event.kind == "session_history_refreshed" && event.fields.is_empty() {
+            state.clear_stream();
+            if self.subscribers.has_subscribers() {
+                let bytes = state.pending_bytes.saturating_mul(6) + 256;
+                self.send_delivery(
+                    &audience,
+                    "session_history_refreshed",
+                    Delivery::Refresh(event, Arc::new(Snapshot::capture(&state)), bytes),
+                );
+            }
+            return Ok(());
+        }
         let status = state.status();
         let ask = if event.kind == "ask" {
             let id = str_field(&event.fields, "tool_call_id")
@@ -474,22 +526,7 @@ impl EventSink for Bus {
                     text.push_str(delta);
                 }
             }
-            "assistant_turn" if state.reserve_snapshot(document_size(&event.fields)) => {
-                let mut message = object(json!({"role":"assistant","uuid":event.uuid}));
-                for key in ["content_blocks", "ts"] {
-                    if let Some(value) = event.fields.get(key) {
-                        message.insert(key.into(), value.clone());
-                    }
-                }
-                if event
-                    .uuid
-                    .as_deref()
-                    .is_none_or(|id| state.history.get(id).is_none())
-                {
-                    state.assistant = Some(Arc::new(message));
-                }
-                state.tools.clear();
-            }
+            "assistant_turn" => state.clear_stream(),
             "tool_call_stream" if state.reserve_snapshot(document_size(&event.fields)) => {
                 if let Some(id) = str_field(&event.fields, "tool_call_id") {
                     let mut fragment = state
@@ -587,6 +624,10 @@ pub(super) fn event(
     fields: Document,
     persisted: bool,
 ) -> Event {
+    let local = Local::now().naive_local();
+    let created_at = local
+        .with_nanosecond(local.nanosecond() / 1000 * 1000)
+        .unwrap_or(local);
     Event {
         kind: kind.into(),
         session_id: Some(id.into()),
@@ -595,7 +636,7 @@ pub(super) fn event(
         } else {
             request.into()
         },
-        created_at: Local::now().naive_local(),
+        created_at,
         uuid: persisted.then(|| uuid::Uuid::new_v4().to_string()),
         fields,
     }
@@ -618,6 +659,7 @@ pub(super) struct Live {
     pub(super) wake_worker: Mutex<Option<JoinHandle<Result<()>>>>,
     pub(super) wake_stop: CancellationToken,
     pub(super) wake_abort: CancellationToken,
+    pub(super) ops: Option<Arc<crate::services::ops::Ops>>,
 }
 
 impl Live {
@@ -645,6 +687,17 @@ impl Live {
     }
 
     pub(super) async fn save(&self, meta: Document) -> Result<()> {
+        {
+            let state = self.state.lock().unwrap();
+            if state.metadata_fenced
+                || *self.gate.volatile_fence.lock().unwrap() == Some(self.stored.generation())
+            {
+                return Err(error(
+                    ErrorKind::WriteUncertain,
+                    "session metadata requires recovery",
+                ));
+            }
+        }
         if let Err(err) = self
             .stored
             .store
@@ -652,7 +705,12 @@ impl Live {
             .await
         {
             if err.kind == ErrorKind::WriteUncertain {
-                self.state.lock().unwrap().fenced = true;
+                {
+                    let mut state = self.state.lock().unwrap();
+                    state.fenced = true;
+                    state.metadata_fenced = true;
+                }
+                self.log.fence_metadata().await;
             }
             return Err(err);
         }
@@ -689,6 +747,7 @@ impl Live {
                     state.active = Some(Active {
                         cancel: cancel.clone(),
                         started: chrono::Utc::now().to_rfc3339(),
+                        request: context.request_id.clone(),
                         dropped: Vec::new(),
                         interrupted: false,
                     });
@@ -716,9 +775,22 @@ impl Live {
                 break;
             };
             use futures_util::FutureExt;
-            let outcome = match std::panic::AssertUnwindSafe(agent.run_turn(input, cancel))
-                .catch_unwind()
-                .await
+            let outcome = match std::panic::AssertUnwindSafe(async {
+                let settings = {
+                    let mut state = self.state.lock().unwrap();
+                    std::mem::take(&mut state.apply_permission).then(|| state.settings.clone())
+                };
+                if let Some(settings) = settings {
+                    if let Err(err) = agent.configure(settings, &cancel).await {
+                        self.state.lock().unwrap().apply_permission = true;
+                        return Err(err);
+                    }
+                    *self.control.lock().unwrap() = agent.control();
+                }
+                agent.run_turn(input, cancel).await
+            })
+            .catch_unwind()
+            .await
             {
                 Ok(outcome) => outcome,
                 Err(_) => {
@@ -836,6 +908,7 @@ impl Live {
             }
             (interrupted, dropped)
         };
+        self.log.fence_unproven().await;
         if interrupted {
             let mut notice = event(
                 self.id(),
@@ -851,6 +924,9 @@ impl Live {
             }
             self.bus.send(&Audience::Session, notice);
             self.report_dropped(request, late);
+            if let Some(ops) = &self.ops {
+                ops.metrics.interrupted();
+            }
             self.signal_settled();
             return None;
         }
@@ -864,16 +940,15 @@ impl Live {
             );
             self.bus.send(&Audience::Session, dropped);
         }
-        let outcome = match outcome {
-            Ok(TurnOutcome::Settled(mut fields)) => {
+        match outcome {
+            Ok(TurnOutcome::Settled(fields)) => {
                 let latest = {
                     let state = self.state.lock().unwrap();
                     state.tip.as_deref().and_then(|id| state.history.get(id))
                 };
-                let Some(record) = latest.filter(|record| {
-                    str_field(record, "type") == Some("turn_result")
-                        && str_field(record, "request_id") == Some(request)
-                }) else {
+                let Some(record) =
+                    latest.filter(|record| terminals::matches_turn(self.id(), request, record))
+                else {
                     return self
                         .failed_turn(
                             request,
@@ -881,23 +956,26 @@ impl Live {
                         )
                         .await;
                 };
-                fields.shift_remove("uuid");
-                let mut result = event(self.id(), request, "turn_result", fields, false);
-                result.uuid = str_field(&record, "uuid").map(str::to_owned);
-                if let Some(timestamp) =
-                    str_field(&record, "created_at").and_then(|stamp| stamp.parse().ok())
-                {
-                    result.created_at = timestamp;
+                match terminals::settled(self.id(), request, &record, fields) {
+                    Ok((result, report)) => self.settle_result(result, report).await,
+                    Err(err) => self.report_failed_turn(request, err.detail, false).await,
                 }
-                result
             }
-            Err(err) => return self.failed_turn(request, err.to_string()).await,
+            Err(err) => self.failed_turn(request, err.to_string()).await,
             Ok(TurnOutcome::Interrupted) => unreachable!(),
-        };
-        self.settle_result(outcome, None).await
+        }
     }
 
     async fn failed_turn(&self, request: &str, detail: String) -> Option<WakeSignal> {
+        self.report_failed_turn(request, detail, true).await
+    }
+
+    async fn report_failed_turn(
+        &self,
+        request: &str,
+        detail: String,
+        persist: bool,
+    ) -> Option<WakeSignal> {
         let mut report = event(
             self.id(),
             request,
@@ -905,17 +983,26 @@ impl Live {
             object(
                 json!({"subtype":"error_during_execution","is_error":true,"num_turns":0,"duration_ms":0,"errors":[detail]}),
             ),
-            true,
+            persist,
         );
-        let _ = self.persist_report(&mut report).await;
-        self.settle_result(report, Some(detail)).await
+        if persist {
+            let _ = self.persist_report(&mut report).await;
+        }
+        self.settle_result(
+            report,
+            Some(terminals::error_event(self.id(), request, detail)),
+        )
+        .await
     }
 
     async fn settle_result(
         &self,
         mut result: Event,
-        mut failure: Option<String>,
+        mut report: Option<Event>,
     ) -> Option<WakeSignal> {
+        if let Some(event) = &mut report {
+            let _ = self.persist_report(event).await;
+        }
         let mut done = event(self.id(), &result.request_id, "done", Document::new(), true);
         if let Err(err) = self.persist_event(&done).await {
             let detail = format!("could not commit session done: {err}");
@@ -933,7 +1020,18 @@ impl Live {
             } else {
                 *errors = json!([detail]);
             }
-            failure = Some(detail);
+            if let Some(event) = &mut report {
+                event.fields.entry("message").and_modify(|message| {
+                    *message = format!("{}. {detail}", message.as_str().unwrap_or_default()).into()
+                });
+                event.uuid = None;
+            } else {
+                report = Some(terminals::error_event(
+                    self.id(),
+                    &result.request_id,
+                    detail,
+                ));
+            }
         }
         let end = now();
         let subtype = str_field(&result.fields, "subtype").unwrap_or("success");
@@ -949,19 +1047,39 @@ impl Live {
         };
         if let Err(err) = self.save(metadata).await {
             tracing::error!(session_id = self.id(), %err, "turn metadata persistence failed");
-            let detail = format!("could not commit turn metadata: {err}");
-            failure =
-                Some(failure.map_or_else(|| detail.clone(), |prior| format!("{prior}. {detail}")));
+            self.bus.send(
+                &Audience::Session,
+                event(
+                    self.id(),
+                    &result.request_id,
+                    "notice",
+                    object(json!({"message":format!("could not commit turn metadata: {err}")})),
+                    false,
+                ),
+            );
         } else {
             self.state.lock().unwrap().dirty = false;
         }
         let late = self.complete_state();
         self.report_dropped(&result.request_id, late);
         self.bus.send(&Audience::Session, result.clone());
-        if let Some(message) = failure {
-            self.publish_error(&result.request_id, message);
+        if let Some(report) = report {
+            self.bus.send(&Audience::Session, report);
         }
         self.bus.send(&Audience::Session, done);
+        if let Some(ops) = &self.ops {
+            let elapsed = result
+                .fields
+                .get("duration_ms")
+                .and_then(Value::as_u64)
+                .map(Duration::from_millis);
+            let rounds = result
+                .fields
+                .get("num_turns")
+                .and_then(Value::as_u64)
+                .unwrap_or_default();
+            ops.metrics.turn_completed(subtype, elapsed, rounds);
+        }
         self.signal_settled();
         Some(WakeSignal::TurnResult(result))
     }
@@ -1087,3 +1205,8 @@ impl Live {
         joined.and(close).and(sealed)
     }
 }
+
+mod terminals;
+
+#[cfg(test)]
+mod tests;
