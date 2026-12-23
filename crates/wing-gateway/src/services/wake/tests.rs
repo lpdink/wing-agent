@@ -1686,13 +1686,18 @@ async fn startup_with_a_directory_for_wing_db_leaves_wake_disarmed() {
     service.attach_sessions(sessions.clone()).unwrap();
     let run = Running::start(service).await;
     assert!(run.service.local().disabled);
-    assert_eq!(
+    let cancel = CancellationToken::new();
+    for event in ["done", "ask"] {
         run.service
-            .accept(signal("done", "source"), &CancellationToken::new())
+            .accept(signal(event, "source"), &cancel)
             .await
-            .unwrap_err()
-            .kind,
-        ErrorKind::Unavailable
+            .unwrap();
+    }
+    run.service.report_rejected_ask("source").unwrap();
+    assert!(sessions.contents().is_empty());
+    assert_eq!(
+        run.service.error_counts(),
+        [("write_lost", 0), ("dispatch_failed", 0)]
     );
     assert_eq!(
         request(

@@ -151,6 +151,7 @@ struct Loss {
 #[derive(Default)]
 struct Local {
     disabled: bool,
+    startup_disabled: bool,
     losses_closed: bool,
     checking: HashMap<Uuid, PendingCreate>,
     archives: HashMap<String, Uuid>,
@@ -411,6 +412,9 @@ impl WakeService {
             return Err(invalid("wake signal requires a valid source session ID"));
         }
         let mut local = self.local();
+        if local.startup_disabled {
+            return Ok(());
+        }
         if !self.running.load(Ordering::Acquire) || local.losses_closed || local.disabled {
             return Err(unavailable("dispatcher cannot settle a rejected Ask"));
         }
@@ -840,6 +844,9 @@ impl WakeService {
         };
         {
             let local = self.local();
+            if local.startup_disabled {
+                return Ok(());
+            }
             if local.disabled
                 || local.losses.contains_key(&scope)
                 || local.archives.contains_key(source)
@@ -1036,6 +1043,7 @@ impl WakeService {
             {
                 let mut local = self.local();
                 local.disable();
+                local.startup_disabled = true;
                 local.losses_closed = true;
             }
             self.running.store(true, Ordering::Release);

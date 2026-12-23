@@ -1,5 +1,6 @@
 //! Operational services owned and supervised by the gateway composition root.
 
+mod agent_events;
 mod audit;
 mod catalog;
 mod logging;

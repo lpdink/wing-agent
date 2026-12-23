@@ -219,7 +219,7 @@ async fn usage(State(state): State<Routes>, RawQuery(raw): RawQuery) -> Response
             Err(err) => return gateway_error(encoding_task_error(err)),
         }
     } else {
-        if let Err(err) = ops.audit.flush(&cancel).await {
+        if let Err(err) = ops.audit.wait_for_usage(&cancel).await {
             return gateway_error(err);
         }
         let deadline = Instant::now() + Duration::from_secs(5);

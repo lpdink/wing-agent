@@ -190,6 +190,15 @@ impl PreparedServices {
         deps: ServiceDependencies,
         wake: Arc<WakeService>,
     ) -> Result<Arc<Services>> {
+        self.attach_for_runtime(deps, wake)
+            .map_err(|(_, error)| error)
+    }
+
+    pub(crate) fn attach_for_runtime(
+        self,
+        deps: ServiceDependencies,
+        wake: Arc<WakeService>,
+    ) -> std::result::Result<Arc<Services>, (&'static str, GatewayError)> {
         let Self {
             assembly,
             provider,
@@ -210,18 +219,28 @@ impl PreparedServices {
                 .memory
                 .matches(&deps.config, &stores.memory_db, &deps.memory)
         {
-            return Err(GatewayError::new(
-                ErrorKind::InvalidInput,
-                "services must share storage, provider and Memory owners",
+            return Err((
+                "services",
+                GatewayError::new(
+                    ErrorKind::InvalidInput,
+                    "services must share storage, provider and Memory owners",
+                ),
             ));
         }
-        let operational =
-            OperationalServices::new(&deps, ops, stores.file.clone(), metrics_source)?;
-        operational.maintenance.bind_storage(stores.clone())?;
+        let operations = |error| ("operations", error);
+        let operational = OperationalServices::new(&deps, ops, stores.file.clone(), metrics_source)
+            .map_err(operations)?;
+        operational
+            .maintenance
+            .bind_storage(stores.clone())
+            .map_err(operations)?;
         if let Some(terminals) = terminals {
-            operational.maintenance.bind_terminals(terminals)?;
+            operational
+                .maintenance
+                .bind_terminals(terminals)
+                .map_err(operations)?;
         }
-        attach(deps, wake, Some(operational), Some(memory))
+        attach(deps, wake, Some(operational), Some(memory)).map_err(|error| ("services", error))
     }
 }
 

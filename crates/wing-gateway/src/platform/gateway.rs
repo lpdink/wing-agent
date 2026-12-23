@@ -189,7 +189,7 @@ impl RuntimeAssembler for Assembler {
             metrics_source: Arc::new(LiveMetrics {
                 websocket: self.registry.clone(),
                 core: self.context.paths.core.clone(),
-                database_readiness,
+                database_readiness: database_readiness.clone(),
                 provider: provider.clone(),
                 tools: tools.clone(),
             }),
@@ -208,6 +208,7 @@ impl RuntimeAssembler for Assembler {
             },
             config.clone(),
         );
+        let agents = ops.observe_agent_events(agents, database_readiness);
         let wake = services::new_wake(config.clone(), storage.db.clone())
             .map_err(|error| assembly_failure("wake", error))?;
         let audit = Worker::gated(
@@ -232,7 +233,7 @@ impl RuntimeAssembler for Assembler {
         .map_err(|error| assembly_failure("sessions", error))?;
         scope.register_drain(Arc::new(SettledShutdown(sessions.clone())))?;
         let services = prepared
-            .attach(
+            .attach_for_runtime(
                 ServiceDependencies {
                     config,
                     database: storage.db.clone(),
@@ -244,7 +245,7 @@ impl RuntimeAssembler for Assembler {
                 },
                 wake,
             )
-            .map_err(|error| assembly_failure("services", error))?;
+            .map_err(|(step, error)| assembly_failure(step, error))?;
         scope.register_drain(Worker::gated(
             "terminal-reap",
             tools.terminals(),

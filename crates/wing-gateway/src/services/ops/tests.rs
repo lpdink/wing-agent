@@ -1610,7 +1610,7 @@ async fn cancelling_periodic_work_waits_for_callback_cleanup() {
 }
 
 #[tokio::test]
-async fn prefix_ignores_later_failures_but_remembers_earlier_ones() {
+async fn usage_reads_confirmed_facts_after_a_definite_rollback() {
     let gate = Arc::new(Gate {
         started: Semaphore::new(0),
         proceed: Semaphore::new(0),
@@ -1642,7 +1642,17 @@ async fn prefix_ignores_later_failures_but_remembers_earlier_ones() {
     healthy.committed().await.unwrap();
     let router = routes(ops.clone(), live());
     let response = get(&router, "/api/usage?since=all").await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.status(), StatusCode::OK);
+    let report: Value = serde_json::from_slice(&body(response).await).unwrap();
+    let committed: u64 = db
+        .open()
+        .query_row(
+            "SELECT COUNT(*) FROM audit_user_message WHERE tool_call_id IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(report["totals"]["user_messages"], committed);
     assert_eq!(db.count("audit_user_message"), 6);
     assert!(ops.audit.shutdown().await.is_err());
     worker.await.unwrap().unwrap();

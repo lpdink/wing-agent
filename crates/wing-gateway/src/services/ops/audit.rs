@@ -349,6 +349,7 @@ struct Progress {
     accepted: u64,
     finished: u64,
     first_failed: Option<u64>,
+    first_uncertain: Option<u64>,
 }
 
 impl Progress {
@@ -472,8 +473,23 @@ impl Audit {
         ))
     }
 
-    /// Waits for the accepted prefix, with later submissions unable to extend the barrier.
+    /// Confirms durable submission through the accepted prefix.
     pub async fn flush(&self, cancel: &CancellationToken) -> Result<()> {
+        self.wait_prefix(cancel, |progress| progress.first_failed)
+            .await
+    }
+
+    /// Usage reads the committed facts after the prefix settles, including confirmed rollbacks.
+    pub(super) async fn wait_for_usage(&self, cancel: &CancellationToken) -> Result<()> {
+        self.wait_prefix(cancel, |progress| progress.first_uncertain)
+            .await
+    }
+
+    async fn wait_prefix(
+        &self,
+        cancel: &CancellationToken,
+        first_unconfirmed: impl FnOnce(Progress) -> Option<u64>,
+    ) -> Result<()> {
         cancelled(cancel)?;
         let mut receiver = self.progress.subscribe();
         let start = {
@@ -493,7 +509,9 @@ impl Audit {
             _ = cancel.cancelled() => return cancelled(cancel),
             result = timeout(FLUSH_TIMEOUT, receiver.wait_for(|p| p.finished >= start.accepted || p.phase == Phase::Closed)) => result,
         };
-        if matches!(result, Ok(Ok(progress)) if progress.confirmed(start.accepted)) {
+        if matches!(result, Ok(Ok(progress)) if progress.finished >= start.accepted
+            && first_unconfirmed(*progress).is_none_or(|first| first > start.accepted))
+        {
             return Ok(());
         }
         self.metrics.error(ErrorSignal::AuditUnavailable);
@@ -652,8 +670,11 @@ impl Audit {
         {
             let mut queue = self.queue.lock().unwrap();
             let first = queue.progress.finished + 1;
-            if error.is_some() {
+            if let Some(error) = &error {
                 queue.progress.first_failed.get_or_insert(first);
+                if error.kind == ErrorKind::WriteUncertain {
+                    queue.progress.first_uncertain.get_or_insert(first);
+                }
             }
             queue.progress.finished += count;
             self.progress.send_replace(queue.progress);
