@@ -4,7 +4,7 @@ use crate::boundary::{CancellationToken, message::RequestContext};
 
 use super::{
     Runtime,
-    history::{compute, event, object},
+    history::{Append, compute_projection, event, object},
 };
 
 const DEFAULT_TRIGGER: usize = 100_000;
@@ -48,7 +48,7 @@ impl Runtime {
             };
         }
         let token = CancellationToken::new();
-        let sized = compute(&self.factory.workers, &token, move || {
+        let sized = compute_projection(&self.factory.workers, Append::Pair, &token, move || {
             let length = content.chars().count();
             let marker_budget = content
                 .lines()

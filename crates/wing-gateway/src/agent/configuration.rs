@@ -164,6 +164,7 @@ impl Runtime {
             } => (Some(*settings), rebind_tools, false),
         };
         let result = async {
+            self.recover_tool_pair(&context, cancel).await?;
             if self.reload || (idle && self.compaction.owner.is_some()) {
                 self.reconcile_history(&context, cancel).await?;
             }

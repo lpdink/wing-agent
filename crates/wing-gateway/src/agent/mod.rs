@@ -110,6 +110,7 @@ pub struct Runtime {
     draft_reset: u64,
     provider_attempt: Option<u32>,
     request_blocked: bool,
+    pending_tool_pair: Option<PendingToolPair>,
     window: compact::Window,
     compaction: compact::Compaction,
 }
@@ -180,6 +181,7 @@ impl Factory {
             draft_reset: 0,
             provider_attempt: None,
             request_blocked: false,
+            pending_tool_pair: None,
             window: compact::Window::default(),
             compaction: compact::Compaction::with_owner(owner),
         };
@@ -243,16 +245,22 @@ impl Agent for Runtime {
                 "turn session does not match agent",
             ));
         }
-        if self.reload || self.compaction.owner.is_some() {
+        if self.pending_tool_pair.is_some() || self.reload || self.compaction.owner.is_some() {
             let reload = async {
                 check_cancel(&cancel)?;
-                self.reconcile_history(&input.context, &cancel).await?;
+                if self.pending_tool_pair.is_some() {
+                    self.recover_tool_pair(&input.context, &cancel).await?;
+                } else {
+                    self.reconcile_history(&input.context, &cancel).await?;
+                }
                 check_cancel(&cancel)
             }
             .await;
             if let Err(error) = reload {
-                if error.kind != ErrorKind::WriteUncertain {
-                    self.publish_dropped(&input.context, &input.messages);
+                if error.kind == ErrorKind::WriteUncertain {
+                    self.fence();
+                } else {
+                    self.report_unwritten_input(&input, &error, &cancel);
                 }
                 if error.kind == ErrorKind::Cancelled && cancel.is_cancelled() {
                     if let Err(error) = self.stop_compaction(&input.context, true).await {
@@ -327,7 +335,11 @@ impl Agent for Runtime {
         instruction: Option<String>,
         cancel: CancellationToken,
     ) -> Result<Document> {
-        let result = self.manual_compact(&context, instruction, &cancel).await;
+        let result = async {
+            self.recover_tool_pair(&context, &cancel).await?;
+            self.manual_compact(&context, instruction, &cancel).await
+        }
+        .await;
         match result {
             Err(error) if error.kind == ErrorKind::Cancelled => Err(GatewayError::new(
                 ErrorKind::Conflict,
@@ -351,7 +363,14 @@ impl Agent for Runtime {
             request_id: String::new(),
             client_id: None,
         };
-        self.stop_compaction(&context, false).await
+        self.stop_compaction(&context, false).await?;
+        if let Some(pair) = &self.pending_tool_pair {
+            let error =
+                pair.pending_error("session closed before the tool result could be confirmed");
+            self.publish_failure(&pair.context, &error);
+            return Err(error);
+        }
+        Ok(())
     }
 }
 
@@ -445,7 +464,7 @@ impl Runtime {
                 resources: self.prompt.resources.clone(),
                 executable_tools: self.tools.clone(),
             },
-            self.request_blocked,
+            self.request_blocked || self.pending_tool_pair.is_some(),
         );
     }
 
@@ -462,7 +481,7 @@ impl Runtime {
         cancel: &CancellationToken,
     ) -> Result<End> {
         if let Err(error) = self.take_configuration(false).await {
-            self.publish_dropped(&input.context, &input.messages);
+            self.report_unwritten_input(input, &error, cancel);
             return Err(error);
         }
         let initial = match self
@@ -471,9 +490,7 @@ impl Runtime {
         {
             Ok(initial) => initial,
             Err(error) => {
-                if error.kind != ErrorKind::WriteUncertain {
-                    self.publish_dropped(&input.context, &input.messages);
-                }
+                self.report_unwritten_input(input, &error, cancel);
                 return Err(error);
             }
         };
@@ -537,12 +554,12 @@ impl Runtime {
                         turn.record_usage(partial.usage.as_ref());
                     }
                     if !partial.blocks.is_empty() {
-                        let calls = partial.calls();
-                        let executions =
-                            calls.iter().map(|_| Execution::interrupted(None)).collect();
-                        let assistant = self
+                        let mut assistant = self
                             .prepare_assistant(&context, partial, &generation_settings)
                             .await?;
+                        let calls = std::mem::take(&mut assistant.calls);
+                        let executions =
+                            calls.iter().map(|_| Execution::interrupted(None)).collect();
                         self.commit_assistant(
                             &context,
                             assistant,
@@ -559,32 +576,40 @@ impl Runtime {
                     unreachable!("validated generation resolved incomplete stream")
                 }
             };
-            let calls = generated.calls();
-            let text = generated.text();
-            if !text.is_empty() {
-                turn.result = text;
-            }
             turn.record_usage(generated.usage.as_ref());
-            if !calls.is_empty() {
-                if !cancel.is_cancelled() {
-                    self.take_configuration(false).await?;
-                }
-                self.journal
-                    .reserve_tools(Space {
-                        bytes: generated
-                            .encoded_bytes
-                            .saturating_add(8192)
-                            .saturating_add(calls.len() * 1024 * 1024),
-                        rows: 1 + calls.len(),
-                    })
-                    .await?;
-            }
             let mut assistant = self
                 .prepare_assistant(&context, generated, &generation_settings)
                 .await?;
+            let calls = std::mem::take(&mut assistant.calls);
+            if !assistant.text.is_empty() {
+                turn.result = std::mem::take(&mut assistant.text);
+            }
             let used_tools = !calls.is_empty();
             if used_tools {
-                self.publish_delta(assistant.event.take().unwrap())?;
+                if !cancel.is_cancelled() {
+                    self.take_configuration(false).await?;
+                }
+                let reservation = self
+                    .journal
+                    .reserve_tools(Space {
+                        bytes: assistant
+                            .record_bytes
+                            .saturating_add(64 * 1024 + 8192)
+                            .saturating_add(calls.len() * 1024 * 1024),
+                        rows: 1 + calls.len() + 3,
+                    })
+                    .await;
+                if let Err(error) = reservation {
+                    self.discard_terminal_draft(&context, self.provider_attempt)
+                        .await;
+                    return Err(error);
+                }
+                if let Err(error) = self.publish_delta(assistant.event.take().unwrap()) {
+                    self.journal.release_tools().await;
+                    self.discard_terminal_draft(&context, self.provider_attempt)
+                        .await;
+                    return Err(error);
+                }
             }
             let executions = self
                 .execute_batch(&context, &calls, &generation_settings, cancel)
@@ -649,17 +674,7 @@ impl Runtime {
             .await;
         let disposition = match &result {
             Ok(_) => SteerDisposition::Committed,
-            Err(error)
-                if matches!(
-                    error.kind,
-                    ErrorKind::WriteUncertain
-                        | ErrorKind::InvalidInput
-                        | ErrorKind::HistoryTooLarge
-                        | ErrorKind::Overloaded
-                ) =>
-            {
-                SteerDisposition::Uncertain
-            }
+            Err(error) if error.kind == ErrorKind::WriteUncertain => SteerDisposition::Uncertain,
             Err(_) => SteerDisposition::Retry,
         };
         if let Err(error) = batch.settle(disposition).await {
@@ -678,22 +693,7 @@ impl Runtime {
                 ),
             ));
         }
-        let result = match result {
-            Ok(events) => self.publish_input(&input.context, events).await,
-            Err(error) => Err(error),
-        };
-        if disposition == SteerDisposition::Uncertain {
-            return result.map_err(|error| {
-                GatewayError::new(
-                    ErrorKind::WriteUncertain,
-                    format!(
-                        "steer request IDs isolated for owner recovery: {}",
-                        error.detail
-                    ),
-                )
-            });
-        }
-        result
+        self.publish_input(&input.context, result?).await
     }
 
     async fn commit_input(
@@ -823,6 +823,24 @@ impl Runtime {
         fault.map_or(Ok(()), Err)
     }
 
+    fn report_unwritten_input(
+        &self,
+        input: &TurnInput,
+        error: &GatewayError,
+        cancel: &CancellationToken,
+    ) {
+        if error.kind != ErrorKind::WriteUncertain
+            && (self.compaction.owner.is_none()
+                || cancel.is_cancelled()
+                || !matches!(
+                    error.kind,
+                    ErrorKind::HistoryTooLarge | ErrorKind::InvalidInput | ErrorKind::Overloaded
+                ))
+        {
+            self.publish_dropped(&input.context, &input.messages);
+        }
+    }
+
     fn publish_dropped(&self, context: &RequestContext, messages: &[InboundMessage]) {
         if messages.is_empty() {
             return;
@@ -913,13 +931,15 @@ impl Runtime {
         let model = generation_settings.model.model_name.clone();
         let workspace = generation_settings.workspace.clone();
         let context = context.clone();
-        compute(&self.factory.workers, &CancellationToken::new(), move || {
+        history::compute_projection(&self.factory.workers, Append::Pair, &CancellationToken::new(), move || {
             let record = assistant_record(&generated, &model, workspace.as_deref());
+            let record_bytes = document_bytes(&record)?;
             let event = identified(event(&context, "assistant_turn", object(json!({
                 "content_blocks": generated.wire_blocks(), "ts": record.get("ts"),
                 "model": model, "stop_reason": generated.wire_stop_reason(), "usage": generated.usage_wire(),
             }))));
-            Ok(AssistantOutput { record, event: Some(event), prompt_tokens: prompt_tokens(&generated) })
+            Ok(AssistantOutput { record, event: Some(event), prompt_tokens: prompt_tokens(&generated),
+                calls: generated.calls(), text: generated.text(), record_bytes })
         }).await
     }
 
@@ -933,18 +953,22 @@ impl Runtime {
     ) -> Result<Vec<Execution>> {
         let calls_count = calls.len();
         let model = model.to_owned();
-        let context = context.clone();
+        let event_context = context.clone();
         let cancel = CancellationToken::new();
-        let (records, events, executions, prompt_tokens) =
-            compute(&self.factory.workers, &cancel, move || {
+        let (records, events, executions, ids) =
+            history::compute_projection(&self.factory.workers, Append::Pair, &cancel, move || {
                 let mut events: Vec<_> = assistant.event.into_iter().collect();
+                let mut ids = Vec::new();
                 for (call, execution) in calls.iter().zip(&executions) {
+                    if execution.executed {
+                        ids.push(call.id.clone());
+                    }
                     if !execution.notified {
-                        events.push(execution.result_event(&context, &model, call));
-                        events.push(execution.turn_event(&context, call));
+                        events.push(execution.result_event(&event_context, &model, call));
+                        events.push(execution.turn_event(&event_context, call));
                     }
                 }
-                let records = std::iter::once(assistant.record)
+                let records: Arc<[Document]> = std::iter::once(assistant.record)
                     .chain(
                         calls
                             .iter()
@@ -952,37 +976,113 @@ impl Runtime {
                             .map(|(call, execution)| execution.record(call)),
                     )
                     .collect();
-                Ok((records, events, executions, assistant.prompt_tokens))
+                Ok((records, events, executions, ids))
             })
             .await?;
-        if let Err(mut error) = self.commit_messages(records, Append::Pair, &cancel).await {
-            if executions.iter().any(|execution| execution.executed) {
-                error.detail = format!(
-                    "{}; tool execution already began and effects may have been applied",
-                    error.detail
-                );
-            }
-            if error.kind == ErrorKind::WriteUncertain
-                && let Some(cause) =
-                    executions
-                        .iter()
-                        .filter(|item| item.executed)
-                        .find_map(|item| {
-                            item.failure
-                                .as_ref()
-                                .filter(|cause| cause.kind == ErrorKind::WriteUncertain)
-                        })
-            {
-                error.detail = cause.detail.clone();
+        let pair = PendingToolPair {
+            context: context.clone(),
+            records,
+            ids,
+            prompt_tokens: assistant.prompt_tokens,
+            calls_count,
+        };
+        if let Err(mut error) = self.append_tool_pair(&pair).await {
+            if error.kind == ErrorKind::WriteUncertain {
+                if let Some(cause) = executions
+                    .iter()
+                    .filter_map(|execution| execution.failure.as_ref())
+                    .find(|cause| cause.kind == ErrorKind::WriteUncertain)
+                {
+                    error.detail = cause.detail.clone();
+                }
+                if !pair.ids.is_empty() {
+                    error.detail = pair.effect_detail(&error.detail);
+                }
+            } else if !pair.ids.is_empty() {
+                error.detail = pair.effect_detail(&error.detail);
+                self.control.block_request();
+                let context = pair.context.clone();
+                self.pending_tool_pair = Some(pair);
+                if let Err(refresh) = self.refresh_tool_pair_history(&context).await {
+                    self.publish_failure(&context, &refresh);
+                }
+                self.publish_failure(&context, &error);
+            } else {
+                self.journal.release_tools().await;
+                self.discard_terminal_draft(&pair.context, self.provider_attempt)
+                    .await;
             }
             return Err(error);
         }
-        self.control.set_progress(None);
-        if let Some(tokens) = prompt_tokens {
-            self.window.anchor = Some((self.window.records.len() - 1 - calls_count, tokens));
-        }
         self.publish_committed(events)?;
         Ok(executions)
+    }
+
+    async fn append_tool_pair(&mut self, pair: &PendingToolPair) -> Result<()> {
+        let cancel = CancellationToken::new();
+        let retained = pair.records.clone();
+        let records =
+            history::compute_projection(&self.factory.workers, Append::Pair, &cancel, move || {
+                Ok(retained.to_vec())
+            })
+            .await?;
+        self.commit_messages(records, Append::Pair, &cancel).await?;
+        self.control.set_progress(None);
+        if let Some(tokens) = pair.prompt_tokens {
+            self.window.anchor = Some((self.window.records.len() - 1 - pair.calls_count, tokens));
+        }
+        Ok(())
+    }
+
+    async fn refresh_tool_pair_history(&self, context: &RequestContext) -> Result<()> {
+        self.control.set_progress(None);
+        self.refresh_history(context, compact::RefreshCause::ToolPair, Vec::new())
+            .await
+    }
+
+    pub(super) async fn recover_tool_pair(
+        &mut self,
+        context: &RequestContext,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let Some(pair) = &self.pending_tool_pair else {
+            return Ok(());
+        };
+        if self.compaction.retired() {
+            return Err(
+                pair.pending_error("history owner changed before the result could be confirmed")
+            );
+        }
+        self.sync_confirmed_tail(cancel).await.map_err(|error| {
+            if error.kind == ErrorKind::HistoryChanged {
+                self.pending_tool_pair
+                    .as_ref()
+                    .unwrap()
+                    .pending_error(&error.detail)
+            } else {
+                error
+            }
+        })?;
+        check_cancel(cancel)?;
+        let pair = self.pending_tool_pair.take().unwrap();
+        match self.append_tool_pair(&pair).await {
+            Ok(()) => {
+                self.refresh_tool_pair_history(context).await?;
+                let _ = self.journal.publish(event(context, "notice", object(json!({
+                    "level": "info", "message": "Previously executed tool results were saved without rerunning the tools."
+                }))));
+                Ok(())
+            }
+            Err(mut error) if error.kind == ErrorKind::WriteUncertain => {
+                error.detail = pair.effect_detail(&error.detail);
+                Err(error)
+            }
+            Err(error) => {
+                let pending = pair.pending_error(&error.detail);
+                self.pending_tool_pair = Some(pair);
+                Err(pending)
+            }
+        }
     }
 
     fn publish_stats(&self, context: &RequestContext) {
@@ -1065,10 +1165,43 @@ impl Runtime {
     }
 }
 
+struct PendingToolPair {
+    context: RequestContext,
+    records: Arc<[Document]>,
+    ids: Vec<String>,
+    prompt_tokens: Option<u64>,
+    calls_count: usize,
+}
+
+impl PendingToolPair {
+    fn effect_detail(&self, detail: &str) -> String {
+        let ids = self
+            .ids
+            .iter()
+            .map(|id| &id[..id.floor_char_boundary(192)])
+            .take(8)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "{detail}; tool results from request {} could not be confirmed ({ids}, {} executed); effects may have been applied",
+            self.context.request_id,
+            self.ids.len()
+        )
+    }
+
+    fn pending_error(&self, detail: &str) -> GatewayError {
+        GatewayError::new(ErrorKind::Conflict, self.effect_detail(detail))
+            .with_code("tool_pair_pending")
+    }
+}
+
 struct AssistantOutput {
     record: Document,
     event: Option<crate::boundary::event::Event>,
     prompt_tokens: Option<u64>,
+    calls: Vec<ToolCall>,
+    text: String,
+    record_bytes: usize,
 }
 
 fn assistant_record(generated: &Generated, model: &str, workspace: Option<&Path>) -> Document {

@@ -1815,6 +1815,66 @@ async fn rejected_tool_result_publication_does_not_repeat_a_committed_write() {
 }
 
 #[tokio::test]
+async fn invalid_steer_releases_to_the_inbox_without_fencing_history() {
+    let fixture = Fixture::new(vec![
+        call_script(vec![tool("executed", "failed")]),
+        text("next"),
+    ]);
+    let mut rejected = message("rejected-steer");
+    rejected.content.clear();
+    fixture.pending.lock().unwrap().messages.push(rejected);
+    let mut agent = fixture.open(settings()).await;
+    let outcome = settled(
+        agent
+            .run_turn(fixture.input("start"), CancellationToken::new())
+            .await,
+    );
+    assert_eq!(outcome["subtype"], "error_during_execution");
+    assert!(
+        outcome["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("message content or media is required")
+    );
+    assert!(agent.control().request_snapshot().is_ok());
+    let dropped = {
+        let mut inbox = fixture.pending.lock().unwrap();
+        assert_eq!(inbox.dispositions, [SteerDisposition::Retry]);
+        std::mem::take(&mut inbox.messages)
+    };
+    assert_eq!(dropped[0].context.request_id, "rejected-steer");
+    fixture.owner_done(&outcome).await;
+    let mut input = fixture.input("rejected-steer");
+    input.messages = dropped;
+    assert_eq!(
+        settled(agent.run_turn(input, CancellationToken::new()).await)["subtype"],
+        "error_during_execution"
+    );
+    assert!(
+        fixture
+            .bus
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "user_messages_dropped"
+                && event.fields["origin_request_ids"] == json!(["rejected-steer"]))
+    );
+    assert_eq!(fixture.provider.requests.lock().unwrap().len(), 1);
+    let result = settled(
+        agent
+            .run_turn(fixture.input("fresh"), CancellationToken::new())
+            .await,
+    );
+    assert_eq!(result["result"], "next");
+    let records = fixture.log.all().await;
+    assert!(records.iter().all(
+        |record| record.get("origin_request_id").and_then(Value::as_str) != Some("rejected-steer")
+    ));
+    assert_chain(&records);
+}
+
+#[tokio::test]
 async fn steer_settles_rollback_and_uncertain_at_commit_boundary() {
     for (fault, expected) in [
         (Fault::Rollback, SteerDisposition::Retry),
@@ -2351,6 +2411,11 @@ async fn ask_settlement_rollback_reports_the_accepted_answer_once() {
             .any(|r| r["role"] == "tool" && r["content"] == "yes")
     );
     let events = fixture.bus.events.lock().unwrap();
+    assert!(
+        events
+            .iter()
+            .all(|event| event.kind != "tool_execution_timing")
+    );
     let reports = events
         .iter()
         .filter(|event| event.kind == "ask_settled")

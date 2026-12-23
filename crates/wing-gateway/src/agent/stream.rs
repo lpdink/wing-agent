@@ -36,7 +36,6 @@ pub(super) struct Generated {
     valid: bool,
     has_text: bool,
     attempt: Option<u32>,
-    pub(super) encoded_bytes: usize,
 }
 
 impl Generated {
@@ -403,11 +402,11 @@ impl Runtime {
                     cache_parts,
                 } => {
                     let progress = call.progress.clone();
-                    let (blocks, encoded_bytes, frozen, valid, has_text) = compute(
+                    let (blocks, frozen, valid, has_text) = compute(
                         &self.factory.workers,
                         &CancellationToken::new(),
                         move || {
-                            let encoded_bytes = measure_blocks(&blocks)?;
+                            measure_blocks(&blocks)?;
                             let progress = progress.snapshot();
                             let frozen = Arc::new(FrozenProgress(StreamSnapshot {
                                 attempt: seen_attempt.or(progress.attempt),
@@ -418,7 +417,7 @@ impl Runtime {
                                 &blocks,
                                 tool_attempted || progress.unfinished_tool_calls > 0,
                             );
-                            Ok((blocks, encoded_bytes, frozen, valid, has_text))
+                            Ok((blocks, frozen, valid, has_text))
                         },
                     )
                     .await?;
@@ -488,7 +487,6 @@ impl Runtime {
                         valid,
                         has_text,
                         attempt: seen_attempt,
-                        encoded_bytes,
                     }));
                 }
             }

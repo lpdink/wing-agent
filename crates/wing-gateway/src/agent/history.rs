@@ -274,6 +274,7 @@ pub(super) struct Journal {
 #[derive(Clone, Copy)]
 pub(super) enum Append {
     Regular,
+    ToolFact,
     Pair,
     Result,
     Compact,
@@ -458,9 +459,31 @@ impl Journal {
         tip.check()?;
         let reserved = tip.used.plus(space).plus(Space::CLOSURE);
         reserved.fits()?;
+        if tip
+            .rows
+            .saturating_add(space.rows)
+            .saturating_add(Space::CLOSURE.rows)
+            > MAX_INDEX_RECORDS
+        {
+            return Err(GatewayError::new(
+                ErrorKind::HistoryTooLarge,
+                "agent history topology exceeds its index limit",
+            ));
+        }
         tip.resident.resize(reserved.charged())?;
         tip.tool_batch = space;
         Ok(())
+    }
+
+    pub(super) async fn release_tools(&self) {
+        let mut tip = self.tip.lock().await;
+        tip.tool_batch = Space::default();
+        let retained = tip
+            .used
+            .plus(Space::CLOSURE)
+            .charged()
+            .min(tip.resident.size());
+        tip.resident.release_to(retained);
     }
 
     pub(super) async fn admit_tool(&self, cancel: &CancellationToken) -> Result<()> {
@@ -501,9 +524,9 @@ impl Journal {
         state.check()?;
         check_cancel(cancel)?;
         let reserved = match kind {
-            Append::Regular => Space::CLOSURE.plus(state.tool_batch),
+            Append::Regular | Append::ToolFact => Space::CLOSURE.plus(state.tool_batch),
             Append::Pair | Append::Compact => Space::CLOSURE,
-            Append::Result => Space::OWNER_CLOSURE,
+            Append::Result => Space::OWNER_CLOSURE.plus(state.tool_batch),
         };
         let detached = matches!(kind, Append::Compact);
         let used = if detached {
@@ -515,7 +538,7 @@ impl Journal {
         let workers = match kind {
             Append::Result => &*CONFIRMATIONS,
             Append::Compact => &*budget::BULK,
-            Append::Pair => &*budget::PAIRS,
+            Append::Pair | Append::ToolFact => &*budget::PAIRS,
             Append::Regular => &self.workers,
         };
         let (records, retry, tip, space) = compute(workers, cancel, move || {
@@ -554,11 +577,12 @@ impl Journal {
                 "agent history topology exceeds its index limit",
             ));
         }
+        check_cancel(cancel)?;
         let previous_charge = state.resident.size();
         state
             .resident
             .resize(previous_charge.max(charge.charged()))?;
-        if let Err(error) = precommit() {
+        if let Err(error) = precommit().and_then(|()| check_cancel(cancel)) {
             state.resident.release_to(previous_charge);
             return Err(error);
         }
@@ -577,7 +601,7 @@ impl Journal {
                 state.used = next;
                 state.rows += space.rows;
                 state.physical_bytes = state.physical_bytes.saturating_add(space.bytes);
-                if !matches!(kind, Append::Regular) {
+                if matches!(kind, Append::Pair | Append::Compact) {
                     state.tool_batch = Space::default();
                 }
                 Ok(())
@@ -623,7 +647,7 @@ impl Journal {
                 "invalid persisted event payload",
             ));
         }
-        self.append_locked(&mut tip, vec![record], Append::Regular, cancel, || Ok(()))
+        self.append_locked(&mut tip, vec![record], Append::ToolFact, cancel, || Ok(()))
             .await?;
         Ok((on_commit(), self.publish(event)))
     }

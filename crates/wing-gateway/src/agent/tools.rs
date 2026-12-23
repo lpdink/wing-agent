@@ -193,10 +193,10 @@ impl Invocation {
             .as_f64()
             .filter(|value| *value > 0.0)
             .ok_or_else(invalid)?;
-        self.publish_timing(running, elapsed, Some(timeout))
+        self.publish_timing(running, elapsed, timeout)
     }
 
-    fn publish_timing(&self, running: bool, elapsed: u64, timeout: Option<f64>) -> Result<()> {
+    fn publish_timing(&self, running: bool, elapsed: u64, timeout: f64) -> Result<()> {
         self.journal.publish(event(
             &self.context,
             "tool_execution_timing",
@@ -654,9 +654,6 @@ impl Runtime {
             bash,
         });
         let started = Instant::now();
-        if !bash {
-            let _ = invocation.publish_timing(true, 0, None);
-        }
         let channel = Arc::new(ToolChannel(invocation.clone()));
         let result = AssertUnwindSafe(self.factory.deps.tools.execute(
             ToolRequest {
@@ -683,9 +680,6 @@ impl Runtime {
         });
         let failure = invocation.close().await;
         let elapsed = elapsed_ms(started);
-        if !bash {
-            let _ = invocation.publish_timing(false, elapsed, None);
-        }
         let elapsed = Some(elapsed);
         let hint = invocation.hint.lock().unwrap().take();
         match result {

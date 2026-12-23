@@ -43,6 +43,7 @@ static BACKGROUND_SLOTS: Semaphore = Semaphore::const_new(8);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefreshCause {
     Compaction,
+    ToolPair,
     ProviderRetry { attempt: Option<u32>, reset: u64 },
 }
 
@@ -262,7 +263,7 @@ impl Compaction {
         }
     }
 
-    fn retired(&self) -> bool {
+    pub(super) fn retired(&self) -> bool {
         self.epoch
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
@@ -674,6 +675,9 @@ impl Runtime {
             RefreshCause::Compaction => {
                 "Context was compacted. Reconnect or resubscribe to refresh session history."
             }
+            RefreshCause::ToolPair => {
+                "Tool history changed. Reconnect or resubscribe to refresh session history."
+            }
             RefreshCause::ProviderRetry { .. } => {
                 "Provider retry requires an ordered session refresh. Reconnect or resubscribe."
             }
@@ -690,7 +694,10 @@ impl Runtime {
                     format!("could not signal the session history refresh: {error}"),
                 )
             })?;
-        if matches!(cause, RefreshCause::ProviderRetry { .. }) {
+        if matches!(
+            cause,
+            RefreshCause::ProviderRetry { .. } | RefreshCause::ToolPair
+        ) {
             return Err(GatewayError::new(ErrorKind::Unavailable, message));
         }
         Ok(())

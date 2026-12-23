@@ -1762,6 +1762,68 @@ async fn failed_auto_generation_is_visible_and_next_attempt_uses_local_measureme
 }
 
 #[tokio::test]
+async fn tool_pair_recovery_waits_for_confirmed_tail_and_reuses_only_results() {
+    let fixture = Fixture::new(vec![
+        call_script(vec![tool("effect", "write")]),
+        text("next"),
+    ]);
+    let owner = Arc::new(RefreshOwner::new(&fixture));
+    let cancel = CancellationToken::new();
+    let mut agent = factory_for(&fixture)
+        .open_runtime(
+            session(&fixture, fixture.log.clone(), settings()),
+            Some(owner.clone()),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    *fixture.log.fault.lock().unwrap() = Some(("assistant", Fault::Rollback));
+    fixture.log.additional_faults.store(1, Ordering::SeqCst);
+    let first = settled(
+        agent
+            .run_turn(fixture.input("failed-pair"), cancel.clone())
+            .await,
+    );
+    assert_eq!(first["subtype"], "error_during_execution");
+    assert!(first["errors"][0].as_str().unwrap().contains("effect"));
+    assert!(agent.control().request_snapshot().is_err());
+    assert_eq!(fixture.tools.invocations.load(Ordering::SeqCst), 1);
+    assert!(
+        fixture
+            .log
+            .all()
+            .await
+            .iter()
+            .all(|record| record["role"] != "tool")
+    );
+    owner.done(&fixture, &first).await;
+    let confirmed = fixture.log.all().await.last().unwrap()["uuid"].clone();
+    let second = settled(agent.run_turn(fixture.input("next-turn"), cancel).await);
+    assert_eq!(second["result"], "next");
+    let records = fixture.log.all().await;
+    let saved = records
+        .iter()
+        .find(|row| row["role"] == "assistant")
+        .unwrap();
+    assert_eq!(saved["parent_uuid"], confirmed);
+    assert_eq!(
+        records.iter().filter(|row| row["role"] == "tool").count(),
+        1
+    );
+    assert_eq!(fixture.tools.invocations.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.provider.requests.lock().unwrap().len(), 2);
+    assert_chain(&records);
+    let cuts = owner.cuts.lock().unwrap();
+    assert_eq!(cuts.len(), 2);
+    assert!(
+        cuts.iter()
+            .all(|(cut, _)| cut.cause == RefreshCause::ToolPair)
+    );
+    assert_eq!(cuts[0].0.context.request_id, "failed-pair");
+    assert_eq!(cuts[1].0.context.request_id, "next-turn");
+}
+
+#[tokio::test]
 async fn capacity_and_worker_failures_share_one_retryable_background_notice() {
     static SLOTS: Semaphore = Semaphore::const_new(1);
     let f = Fixture::new(vec![vec![], text("<summary>ready</summary>"), vec![]]);
