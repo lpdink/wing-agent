@@ -1206,27 +1206,52 @@ async fn bash_real_cancellation_drop_and_shutdown_kill_grandchildren() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn bash_leader_exit_does_not_leave_background_process_holding_pipes() {
-    let rig = Rig::new(json!({}), Ports::default());
-    let command = "sleep 10 & printf '%s' $! > background; printf done";
-    let result = time::timeout(
-        Duration::from_secs(2),
-        rig.call("Bash", json!({"command":command})),
-    )
-    .await
-    .unwrap();
-    assert!(result.success && result.content.ends_with("done"));
-    let pid = std::fs::read_to_string(rig.file("background"))
-        .unwrap()
-        .parse()
-        .unwrap();
-    time::timeout(Duration::from_secs(1), async {
-        while running(pid) {
-            time::sleep(Duration::from_millis(5)).await;
+async fn bash_leader_exit_preserves_background_with_bounded_pipe_drain() {
+    for redirect in ["", "</dev/null >/dev/null 2>&1"] {
+        for exit in [0, 7] {
+            let rig = Rig::new(json!({}), Ports::default());
+            let command = format!(
+                "sleep 10 {redirect} & printf '%s' $! > background; printf done; exit {exit}"
+            );
+            let result = time::timeout(
+                Duration::from_secs(2),
+                rig.call("Bash", json!({"command":command})),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.success, exit == 0);
+            assert!(
+                result.content.contains(&format!("[exit code: {exit} ")),
+                "{}",
+                result.content
+            );
+            if redirect.is_empty() {
+                assert!(
+                    result.content.contains("done\n[stream cut off"),
+                    "{}",
+                    result.content
+                );
+            } else {
+                assert!(result.content.ends_with("done"), "{}", result.content);
+            }
+            let pid = std::fs::read_to_string(rig.file("background"))
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(running(pid));
+            rig.tools.shutdown().await.unwrap();
+            let alive_after_shutdown = running(pid);
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            assert!(alive_after_shutdown);
+            time::timeout(Duration::from_secs(1), async {
+                while running(pid) {
+                    time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
         }
-    })
-    .await
-    .unwrap();
+    }
 }
 
 #[cfg(unix)]
@@ -1700,21 +1725,47 @@ async fn accepts_a_normal_parallel_read_batch_with_bounded_workers() {
 }
 
 #[tokio::test]
-async fn write_over_limit_preserves_existing_text_and_empty_text_remains_a_fact() {
+async fn write_large_old_file_has_bounded_fact_and_rejection_preserves_target() {
     let rig = Rig::new(json!({}), Ports::default());
-    std::fs::write(rig.file("large"), "x".repeat((16 << 20) + 1)).unwrap();
-    let out = rig
+    let old = "x".repeat((16 << 20) + 1);
+    std::fs::write(rig.file("large"), &old).unwrap();
+    let rejected = rig
+        .call("Write", json!({"path":"large", "content":old}))
+        .await;
+    assert!(!rejected.success && rejected.content.contains("content exceeds 16 MiB"));
+    assert_eq!(std::fs::read(rig.file("large")).unwrap(), old.as_bytes());
+    assert!(rig.ports.facts.lock().unwrap().is_empty());
+
+    let written = rig
         .call("Write", json!({"path":"large", "content":"small"}))
         .await;
-    assert!(!out.success && out.content.contains("previous file exceeds 16 MiB"));
-    assert_eq!(rig.file("large").metadata().unwrap().len(), (16 << 20) + 1);
-    assert!(rig.ports.facts.lock().unwrap().is_empty());
-    std::fs::write(rig.file("empty"), "").unwrap();
+    assert!(written.success && written.content.contains("1 → 1 lines, 5 bytes"));
+    assert!(
+        written
+            .content
+            .contains("first 64 KiB of the previous file")
+    );
+    assert_eq!(std::fs::read(rig.file("large")).unwrap(), b"small");
+    {
+        let facts = rig.ports.facts.lock().unwrap();
+        assert_eq!(facts.len(), 1);
+        let (kind, fields) = &facts[0];
+        assert_eq!(kind, "diff_content");
+        assert_eq!(fields["old_text"], &old[..64 << 10]);
+        assert_eq!(fields["new_text"], "small");
+        assert_eq!(fields["old_start_line"], 1);
+        assert_eq!(fields["new_start_line"], 1);
+    }
+    std::fs::write(rig.file("empty"), b"").unwrap();
     let out = rig
         .call("Write", json!({"path":"empty", "content":"small"}))
         .await;
-    assert!(out.success && out.content.contains("0 → 1 lines"));
-    assert_eq!(rig.ports.facts.lock().unwrap()[0].1["old_text"], "");
+    assert!(out.success && out.content.contains("0 → 1 lines, 5 bytes"));
+    assert_eq!(std::fs::read(rig.file("empty")).unwrap(), b"small");
+    let facts = rig.ports.facts.lock().unwrap();
+    assert_eq!(facts.len(), 2);
+    assert_eq!(facts[1].1["old_text"], "");
+    assert_eq!(facts[1].1["new_text"], "small");
 }
 
 #[cfg(unix)]
@@ -2503,10 +2554,14 @@ async fn write_preserves_special_inodes_and_reports_actual_partial_fifo_bytes() 
         assert_eq!(facts[1].1["new_text"], &text[..valid]);
     }
     drop(reader);
+    // A concurrent fork can briefly inherit the first FIFO's reader before exec.
+    let unread = rig.file("no-reader");
+    mkfifo(&unread, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
     let denied = rig
-        .call("Write", json!({"path":fifo,"content":"no reader"}))
+        .call("Write", json!({"path":unread,"content":"no reader"}))
         .await;
     assert!(!denied.success && rig.ports.facts.lock().unwrap().len() == 2);
+    assert!(unread.metadata().unwrap().file_type().is_fifo());
 }
 
 #[cfg(unix)]
@@ -2891,4 +2946,460 @@ async fn memory_warning_wait_has_a_bound_without_losing_model_result() {
     .unwrap()
     .unwrap();
     assert!(!result.success && result.content == "Memory storage is unavailable.");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_drain_retains_the_group_and_permit_across_failed_cleanup() {
+    let rig = Rig::new(json!({}), Ports::default());
+    let resume = CancellationToken::new();
+    let _resume_on_drop = resume.clone().drop_guard();
+    *rig.tools.state.cleanup_gate.lock().unwrap() = Some(resume.clone());
+    let cancel = CancellationToken::new();
+    let call = rig
+        .launch(
+            rig.request("Bash", json!({"command": TREE}), true),
+            cancel.clone(),
+        )
+        .await;
+    let ids = pids(&rig).await;
+    cancel.cancel();
+    let reported = time::timeout(Duration::from_secs(2), rig.tools.wait_for_pending_cleanup())
+        .await
+        .unwrap();
+    assert_eq!(reported.kind, ErrorKind::Unavailable);
+    assert!(
+        !call.is_finished(),
+        "invocation released ownership before its process group settled"
+    );
+    let pending = time::timeout(Duration::from_secs(2), rig.tools.drain())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(pending.kind, ErrorKind::Unavailable);
+    assert!(
+        pending
+            .detail
+            .contains("subprocess cleanup temporarily blocked")
+    );
+    assert_eq!(
+        rig.tools.state.processes.available_permits(),
+        MAX_PROCESSES - 1
+    );
+    assert!(ids.iter().copied().all(running));
+
+    resume.cancel();
+    let warning = time::timeout(Duration::from_secs(3), async {
+        loop {
+            match rig.tools.drain().await {
+                Ok(warning) => break warning.unwrap(),
+                Err(error) => assert_eq!(error.kind, ErrorKind::Unavailable),
+            }
+            time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(warning.kind, ErrorKind::Internal);
+    assert!(
+        warning
+            .detail
+            .contains("subprocess cleanup temporarily blocked")
+    );
+    expect_error(call.await.unwrap(), ErrorKind::Internal);
+    reclaimed(ids, &rig).await;
+    assert_eq!(rig.tools.state.processes.available_permits(), MAX_PROCESSES);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelled_launch_reaps_a_late_child_and_does_not_block_the_worker() {
+    let rig = Rig::new(json!({}), Ports::default());
+    let (started, launching) = oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let (pid, observed) = oneshot::channel();
+    *rig.tools.state.spawn_gate.lock().unwrap() = Some(super::process::SpawnGate {
+        started,
+        release: blocked,
+        pid,
+    });
+    let task = rig
+        .launch(
+            rig.request("Bash", json!({"command": TREE}), true),
+            CancellationToken::new(),
+        )
+        .await;
+    time::timeout(Duration::from_secs(2), launching)
+        .await
+        .unwrap()
+        .unwrap();
+    task.abort();
+    assert!(task.await.err().unwrap().is_cancelled());
+    let error = time::timeout(Duration::from_secs(1), rig.tools.wait_for_pending_cleanup())
+        .await
+        .unwrap();
+    assert!(error.detail.contains("launch still pending"));
+    assert_eq!(
+        rig.tools.state.processes.available_permits(),
+        MAX_PROCESSES - 1
+    );
+    std::fs::write(rig.file("small"), "worker remains responsive").unwrap();
+    let read = time::timeout(
+        Duration::from_millis(300),
+        rig.call("Read", json!({"path":"small"})),
+    )
+    .await
+    .unwrap();
+    assert!(read.success && read.content.contains("worker remains responsive"));
+    assert_eq!(
+        rig.tools.drain().await.unwrap_err().kind,
+        ErrorKind::Unavailable
+    );
+    release.send(()).unwrap();
+    let pid = observed.await.unwrap();
+    let warning = time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rig.tools.drain().await {
+                Ok(warning) => break warning.unwrap(),
+                Err(error) => assert_eq!(error.kind, ErrorKind::Unavailable),
+            }
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(warning.detail.contains("launch still pending"));
+    assert!(!running(pid));
+    assert_eq!(unsafe { libc::getsid(pid) }, -1);
+    assert_eq!(rig.tools.state.processes.available_permits(), MAX_PROCESSES);
+}
+
+#[tokio::test]
+async fn slow_glob_consumers_keep_all_paths_without_starving_small_reads() {
+    let rig = Rig::new(json!({}), Ports::default());
+    let gate = CancellationToken::new();
+    let _release_on_drop = gate.clone().drop_guard();
+    let (ready, mut producers) = tokio::sync::mpsc::channel(4);
+    *rig.tools.state.glob_gate.lock().unwrap() = Some((ready, gate.clone()));
+    for n in 0..160 {
+        std::fs::write(rig.file(&format!("sample-{n:03}.txt")), "data").unwrap();
+    }
+    let mut jobs = Vec::new();
+    for _ in 0..4 {
+        jobs.push(
+            rig.launch(
+                rig.request("Glob", json!({"pattern":"sample-*.txt"}), true),
+                CancellationToken::new(),
+            )
+            .await,
+        );
+    }
+    for _ in 0..4 {
+        time::timeout(Duration::from_secs(2), producers.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let small = time::timeout(
+        Duration::from_millis(300),
+        rig.call("Read", json!({"path":"sample-159.txt"})),
+    )
+    .await
+    .unwrap();
+    assert!(small.success && small.content.contains("data"));
+    time::sleep(Duration::from_millis(600)).await;
+    gate.cancel();
+    for job in jobs {
+        let result = time::timeout(Duration::from_secs(3), job)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            result.success && result.content.ends_with("[... 60 more files]"),
+            "{}",
+            result.content
+        );
+        assert_eq!(result.content.lines().count(), 101);
+    }
+    assert_eq!(rig.tools.state.processes.available_permits(), MAX_PROCESSES);
+}
+
+#[test]
+fn glob_metadata_failure_uses_original_order_and_exact_total() {
+    let (send, receive) = tokio::sync::mpsc::channel(3);
+    for name in ["older", "vanished", "newer"] {
+        send.try_send(name.into()).unwrap();
+    }
+    drop(send);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("older"), b"old").unwrap();
+    let (count, paths) = super::search::glob_results(receive, &CancellationToken::new(), |name| {
+        if name == "vanished" {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        }
+        std::fs::metadata(dir.path().join(name))
+    })
+    .ok()
+    .unwrap();
+    assert_eq!(count, 3);
+    assert_eq!(paths, ["older", "vanished", "newer"]);
+}
+
+#[test]
+fn literal_lookaround_matches_base_without_permitting_uncertain_rules() {
+    use super::bash::allowed;
+    for (rule, yes, no) in [
+        (r"^printf (?=yes$)yes$", "printf yes", "printf yes; :"),
+        (r"^printf (?!no$)", "printf yes", "printf no"),
+        (r"(?<=printf )yes$", "printf yes", "echo yes"),
+        (r"(?<!printf )yes$", "echo yes", "printf yes"),
+        (r"(?<=a)aba", "aaba", "aba"),
+    ] {
+        let rules = json!([rule]);
+        assert!(allowed(yes, Some(&rules)), "{rule} / {yes}");
+        assert!(!allowed(no, Some(&rules)), "{rule} / {no}");
+    }
+    for rule in [
+        "^printf (?=yes.*)",
+        "(?i)^printf (?=yes)",
+        "(?<=yes|no)ok",
+        "(?<=[a-z])ok",
+    ] {
+        assert!(!allowed("printf yesok", Some(&json!([rule]))));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn detached_subprocess_launch_reclaims_the_group_and_permit() {
+    let rig = Rig::new(json!({}), Ports::default());
+    let state = &rig.tools.state;
+    let (entered, entering) = oneshot::channel();
+    let (unblock, blocked) = std::sync::mpsc::channel();
+    let (pid, launched) = oneshot::channel();
+    *state.spawn_gate.lock().unwrap() = Some(super::process::SpawnGate {
+        started: entered,
+        release: blocked,
+        pid,
+    });
+    let cancel = CancellationToken::new();
+    let stop = CancellationToken::new();
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command.args(["-c", "exec sleep 30"]);
+    let mut request = Box::pin(super::process::start(
+        state,
+        state.process_permit(&cancel).await.unwrap(),
+        command,
+        time::Instant::now() + Duration::from_secs(5),
+        &cancel,
+        &stop,
+        false,
+    ));
+    assert!(futures_util::poll!(&mut request).is_pending());
+    time::timeout(Duration::from_secs(2), entering)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(request);
+    stop.cancel();
+    let pending = time::timeout(Duration::from_secs(2), rig.tools.wait_for_pending_cleanup())
+        .await
+        .unwrap();
+    assert!(pending.detail.contains("caller disconnected"));
+    assert_eq!(state.processes.available_permits(), MAX_PROCESSES - 1);
+    unblock.send(()).unwrap();
+    let pid = time::timeout(Duration::from_secs(2), launched)
+        .await
+        .unwrap()
+        .unwrap();
+    let all_permits = time::timeout(
+        Duration::from_secs(2),
+        state.processes.acquire_many(MAX_PROCESSES as u32),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    drop(all_permits);
+    reclaimed([pid; 3], &rig).await;
+    assert_eq!(unsafe { libc::getsid(pid) }, -1);
+    assert_eq!(state.processes.available_permits(), MAX_PROCESSES);
+
+    let stopped = CancellationToken::new();
+    stopped.cancel();
+    let result = super::process::start(
+        state,
+        state.process_permit(&cancel).await.unwrap(),
+        tokio::process::Command::new("/bin/sleep"),
+        time::Instant::now() + Duration::from_secs(2),
+        &stopped,
+        &CancellationToken::new(),
+        false,
+    )
+    .await;
+    assert_eq!(
+        result.err().unwrap().kind(),
+        std::io::ErrorKind::Interrupted
+    );
+    assert_eq!(state.processes.available_permits(), MAX_PROCESSES);
+}
+
+#[tokio::test]
+async fn failed_diff_delivery_keeps_committed_edit_and_reports_later_windows() {
+    let rig = Rig::new(
+        json!({}),
+        Ports {
+            reject_fact: 2,
+            reject_notice: true,
+            ..Ports::default()
+        },
+    );
+    std::fs::write(rig.file("three"), b"old\nold\nold\n").unwrap();
+    let request = rig.request(
+        "Edit",
+        json!({"path":"three","old_string":"old","new_string":"new","replace_all":true}),
+        true,
+    );
+    let result = rig.tools.execute(request, CancellationToken::new()).await;
+    let error = result.err().unwrap();
+    assert_eq!(error.kind, ErrorKind::WriteUncertain);
+    assert!(
+        error
+            .detail
+            .contains("Diff delivery failed for 1 of 3 fact(s)")
+    );
+    assert!(error.detail.contains("Warning delivery also failed"));
+    assert_eq!(
+        std::fs::read(rig.file("three")).unwrap(),
+        b"new\nnew\nnew\n"
+    );
+    assert_eq!(rig.ports.facts.lock().unwrap().len(), 3);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancelled_fifo_write_only_reports_the_bytes_already_accepted() {
+    use nix::{sys::stat::Mode, unistd::mkfifo};
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+
+    let rig = Rig::new(json!({}), Ports::default());
+    let fifo = rig.file("cancelled-fifo");
+    mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+    let mut reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo)
+        .unwrap();
+    let text = "z".repeat(2 << 20);
+    let cancel = CancellationToken::new();
+    let call = rig
+        .launch(
+            rig.request("Write", json!({"path":fifo,"content":text}), true),
+            cancel.clone(),
+        )
+        .await;
+    let mut observed = [0u8];
+    time::timeout(Duration::from_millis(900), async {
+        loop {
+            match reader.read(&mut observed) {
+                Ok(1) => break,
+                Ok(0) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                other => panic!("unexpected FIFO read {other:?}"),
+            }
+            time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    cancel.cancel();
+    let result = call.await.unwrap().unwrap();
+    let mut accepted = observed.to_vec();
+    reader.read_to_end(&mut accepted).unwrap();
+    assert!(!result.success && result.content.contains("cancelled"));
+    assert!(
+        result
+            .content
+            .contains(&format!("{}/{} bytes", accepted.len(), text.len()))
+    );
+    assert_eq!(accepted, text.as_bytes()[..accepted.len()]);
+    let facts = rig.ports.facts.lock().unwrap();
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0].1["new_text"], &text[..accepted.len()]);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn rejected_special_file_writes_emit_no_facts_and_keep_the_device() {
+    use std::os::unix::fs::MetadataExt;
+
+    let rig = Rig::new(json!({}), Ports::default());
+    let full = rig.file("full-device");
+    std::os::unix::fs::symlink("/dev/full", &full).unwrap();
+    let identity = std::fs::metadata(&full).unwrap().rdev();
+    let result = rig
+        .call("Write", json!({"path":full,"content":"nothing accepted"}))
+        .await;
+    assert!(!result.success && rig.ports.facts.lock().unwrap().is_empty());
+    assert!(full.is_symlink());
+    assert_eq!(std::fs::metadata(&full).unwrap().rdev(), identity);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_reports_lossy_output_and_rejects_an_unrepresentable_deadline() {
+    let rig = Rig::new(json!({}), Ports::default());
+    let result = rig
+        .call("Bash", json!({"command":r"printf 'a\377b\342\202'"}))
+        .await;
+    assert!(result.success && result.content.contains("a�b�"));
+    let result = rig
+        .call(
+            "Bash",
+            json!({"command":"printf unexpected > output", "timeout":i64::MAX}),
+        )
+        .await;
+    assert!(
+        !result.success && result.content.contains("timeout is out of range"),
+        "{}",
+        result.content
+    );
+    assert!(!rig.file("output").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn public_write_rechecks_a_symlink_after_awaiting_the_resolved_path_lock() {
+    let rig = Rig::new(json!({}), Ports::default());
+    let first = rig.file("first");
+    let second = rig.file("second");
+    let link = rig.file("link");
+    std::fs::write(&first, b"first revision").unwrap();
+    std::fs::write(&second, b"external retarget").unwrap();
+    std::os::unix::fs::symlink(&first, &link).unwrap();
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    let held = lock.clone().lock_owned().await;
+    rig.tools
+        .state
+        .files
+        .lock()
+        .unwrap()
+        .insert(first.canonicalize().unwrap(), Arc::downgrade(&lock));
+    let request = rig.request("Write", json!({"path":link,"content":"stale write"}), true);
+    let call = rig.launch(request, CancellationToken::new()).await;
+    time::timeout(Duration::from_secs(2), async {
+        while Arc::strong_count(&lock) < 3 {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&second, &link).unwrap();
+    drop(held);
+    let error = call.await.unwrap().err().unwrap();
+    assert_eq!(error.kind, ErrorKind::Conflict);
+    assert_eq!(std::fs::read(first).unwrap(), b"first revision");
+    assert_eq!(std::fs::read(link).unwrap(), b"external retarget");
+    assert!(rig.ports.facts.lock().unwrap().is_empty());
 }

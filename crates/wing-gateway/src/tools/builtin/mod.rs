@@ -38,6 +38,7 @@ const MAX_CALLS: usize = 32;
 const MAX_BLOCKING: usize = 4;
 const MAX_MEDIA_WRITES: usize = 4;
 const MAX_PROCESSES: usize = 8;
+const MAX_GLOB_SCANS: usize = 4;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 enum Tool {
@@ -99,7 +100,15 @@ struct State {
     calls: Arc<Semaphore>,
     blocking: Semaphore,
     media_writes: Semaphore,
-    processes: Semaphore,
+    processes: Arc<Semaphore>,
+    glob_scans: Arc<Semaphore>,
+    #[cfg(test)]
+    spawn_gate: Mutex<Option<process::SpawnGate>>,
+    #[cfg(test)]
+    glob_gate: Mutex<Option<(tokio::sync::mpsc::Sender<()>, CancellationToken)>>,
+    cleanup: super::drain::Cleanup,
+    #[cfg(test)]
+    cleanup_gate: Mutex<Option<CancellationToken>>,
     files: Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>,
     todos: Mutex<todo::Sessions>,
 }
@@ -133,7 +142,15 @@ impl Builtins {
                 calls: Arc::new(Semaphore::new(MAX_CALLS)),
                 blocking: Semaphore::new(MAX_BLOCKING),
                 media_writes: Semaphore::new(MAX_MEDIA_WRITES),
-                processes: Semaphore::new(MAX_PROCESSES),
+                processes: Arc::new(Semaphore::new(MAX_PROCESSES)),
+                glob_scans: Arc::new(Semaphore::new(MAX_GLOB_SCANS)),
+                #[cfg(test)]
+                spawn_gate: Mutex::default(),
+                #[cfg(test)]
+                glob_gate: Mutex::default(),
+                cleanup: super::drain::Cleanup::default(),
+                #[cfg(test)]
+                cleanup_gate: Mutex::default(),
                 files: Mutex::new(HashMap::new()),
                 todos: Mutex::new(todo::Sessions::default()),
             }),
@@ -245,7 +262,8 @@ impl Builtins {
         result
     }
 
-    fn stop(&self) {
+    pub(super) fn stop(&self) {
+        self.begin_shutdown_reporting();
         let mut admission = self.state.admission.lock().unwrap();
         if let Some(calls) = admission.take() {
             for active in calls.into_values() {
@@ -368,13 +386,27 @@ impl ToolExecutor for Builtins {
     }
 }
 
+impl Builtins {
+    pub(super) fn begin_shutdown_reporting(&self) {
+        self.state.cleanup.begin_shutdown();
+    }
+
+    pub(super) async fn wait_for_pending_cleanup(&self) -> GatewayError {
+        self.state.cleanup.wait_for_pending().await
+    }
+
+    pub(super) async fn drain(&self) -> Result<Option<GatewayError>> {
+        self.stop();
+        let result = self.state.cleanup.drain(&self.state.tasks).await?;
+        self.state.todos.lock().unwrap().clear();
+        Ok(result)
+    }
+}
+
 #[async_trait]
 impl Shutdown for Builtins {
     async fn shutdown(&self) -> Result<()> {
-        self.stop();
-        self.state.tasks.wait().await;
-        self.state.todos.lock().unwrap().clear();
-        Ok(())
+        self.drain().await?.map_or(Ok(()), Err)
     }
 }
 
@@ -386,6 +418,14 @@ fn resolve(reference: &str) -> Option<&'static (Tool, ToolDefinition)> {
 }
 
 impl State {
+    async fn process_permit(&self, cancel: &CancellationToken) -> Result<OwnedSemaphorePermit> {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(cancelled()),
+            permit = self.processes.clone().acquire_owned() => permit.map_err(|_| overloaded("builtin subprocesses")),
+        }
+    }
+
     async fn run(
         self: Arc<Self>,
         request: ToolRequest,
@@ -443,7 +483,7 @@ impl State {
     {
         let permit = admitted(&self.blocking, cancel).await?;
         let span = tracing::Span::current();
-        let result = tokio::task::spawn_blocking(move || span.in_scope(work)).await;
+        let result = self.tasks.spawn_blocking(move || span.in_scope(work)).await;
         drop(permit);
         result.map_err(|error| {
             GatewayError::new(

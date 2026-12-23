@@ -216,14 +216,19 @@ impl Rig {
         value
     }
     async fn finish(self) {
+        self.finish_with_result().await.unwrap();
+    }
+
+    async fn finish_with_result(self) -> Result<()> {
         self.stop.cancel();
         timeout(WAIT, self.server).await.unwrap().unwrap().unwrap();
         self.registry.shutdown().await.unwrap();
         self.sessions.shutdown().await.unwrap();
-        self.tools.shutdown().await.unwrap();
+        let result = self.tools.shutdown().await;
         self.provider.shutdown().await.unwrap();
         self.store.shutdown.shutdown().await.unwrap();
         drop(self.directory);
+        result
     }
 }
 
@@ -549,6 +554,8 @@ fn live_pid(pid: i32) -> bool {
 
 #[tokio::test]
 async fn terminal_reap_reclaims_capacity_and_exempts_attached_viewer() {
+    let logs = tracing_subscriber::fmt().with_test_writer().finish();
+    let _logs = tracing::subscriber::set_default(logs);
     let rig = Rig::start(false).await;
     let mut terms = Vec::new();
     for _ in 0..8 {
@@ -589,13 +596,14 @@ async fn terminal_reap_reclaims_capacity_and_exempts_attached_viewer() {
         rig.request("/api/terminal/list", None).await.1["terminals"][0]["id"],
         new["id"]
     );
-    let rejected = timeout(
-        Duration::from_millis(100),
-        terminals.run(CancellationToken::new()),
-    )
-    .await
-    .unwrap();
-    assert_eq!(rejected.unwrap_err().kind, ErrorKind::Conflict);
+    let stop = CancellationToken::new();
+    let mut observed = Box::pin(terminals.run(stop.clone()));
+    assert!(futures_util::poll!(&mut observed).is_pending());
+    stop.cancel();
+    timeout(Duration::from_millis(100), observed)
+        .await
+        .unwrap()
+        .unwrap();
     rig.finish().await;
     assert_eq!(terminals.count(), 0);
 }
@@ -1138,4 +1146,745 @@ async fn directory_probe_admission_is_bounded_and_drains_after_stop() {
         .err()
         .unwrap();
     assert_eq!(stopped.0, 1001);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancelled_close_and_drain_keep_the_pty_and_job_until_recovery() {
+    use crate::config::RuntimeDrain;
+
+    let rig = Rig::start(false).await;
+    let terminals = rig.tools.terminals();
+    let resume = CancellationToken::new();
+    let _resume_on_drop = resume.clone().drop_guard();
+    terminals.block_cleanup(resume.clone());
+    let terminal = rig.create().await;
+    let sid = terminal["pid"].as_i64().unwrap() as i32;
+    let mut viewer = rig
+        .open(id(&terminal), "80", "24", None, None)
+        .await
+        .unwrap();
+    attached(&mut viewer).await;
+    shell(&mut viewer, "trap '' HUP TERM; nohup sh -c 'echo \"$$\" > closing.pid; exec sleep 30' </dev/null >/dev/null 2>&1 &\r").await;
+    let job = find_pid(rig.workspace.join("closing.pid")).await;
+    assert_ne!(unsafe { libc::getpgid(job) }, sid);
+
+    let mut close = Box::pin(terminals.close(id(&terminal)));
+    assert!(futures_util::poll!(&mut close).is_pending());
+    drop(close);
+    closed(&mut viewer, 1000, "terminal closed").await;
+    let mut first = Box::pin(RuntimeDrain::drain(rig.tools.as_ref()));
+    let _ = futures_util::poll!(&mut first);
+    drop(first);
+
+    let (left, right) = timeout(WAIT, async {
+        tokio::join!(rig.tools.drain(), rig.tools.drain())
+    })
+    .await
+    .unwrap();
+    for failure in [left, right] {
+        assert_eq!(failure.unwrap_err().kind, ErrorKind::Unavailable);
+    }
+    assert!(live_pid(sid) && live_pid(job));
+    assert_eq!(terminals.slots_in_use(), 1);
+
+    resume.cancel();
+    let settled = || async {
+        loop {
+            match rig.tools.drain().await {
+                Ok(warning) => return warning.unwrap(),
+                Err(error) => assert_eq!(error.kind, ErrorKind::Unavailable),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let (left, right) = timeout(WAIT, async { tokio::join!(settled(), settled()) })
+        .await
+        .unwrap();
+    assert_eq!(left.kind, ErrorKind::Internal);
+    assert_eq!(left.detail, right.detail);
+    assert!(left.detail.contains("cleanup temporarily blocked"));
+    assert_eq!(unsafe { libc::getsid(sid) }, -1);
+    assert!(!live_pid(job));
+    assert_eq!(terminals.slots_in_use(), 0);
+    assert_eq!(
+        rig.finish_with_result().await.unwrap_err().detail,
+        left.detail
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn runtime_scope_keeps_real_instance_lock_until_tools_settle() {
+    const CHILD: &str = "S6_DRAIN_TEST_ROOT";
+    match std::env::var_os(CHILD) {
+        Some(root) => scope_lock_proof(std::path::Path::new(&root)).await,
+        None => {
+            let root = tempfile::tempdir().unwrap();
+            let outcome = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tools::terminal::tests::runtime_scope_keeps_real_instance_lock_until_tools_settle", "--nocapture"])
+                .env(CHILD, root.path())
+                .env("HOME", root.path())
+                .env("WING_HOME", root.path().join("wing"))
+                .env("WING_SESSIONS_PATH", root.path().join("sessions"))
+                .env_remove("WING_SESSION_ID")
+                .output().unwrap();
+            assert!(
+                outcome.status.success(),
+                "stdout={}\nstderr={}",
+                String::from_utf8_lossy(&outcome.stdout),
+                String::from_utf8_lossy(&outcome.stderr)
+            );
+            assert!(String::from_utf8_lossy(&outcome.stdout).contains("1 passed"));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn scope_lock_proof(root: &std::path::Path) {
+    use crate::config::{
+        ConfigService, PendingRuntime, PreparedRuntime, RuntimeAssembler, RuntimeScope, Snapshot,
+        reload::{OperationalReload, ProviderCommit},
+    };
+    use platform::{
+        BindAddress, DEFAULT_HOST, InstanceLock, LockError, PlatformBoot, PlatformRoutes,
+    };
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicI32, Ordering},
+    };
+    use tokio::sync::{Notify, oneshot};
+
+    struct Ordered {
+        events: Arc<Mutex<Vec<&'static str>>>,
+        label: &'static str,
+        shell: Option<Arc<AtomicI32>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Shutdown for Ordered {
+        async fn shutdown(&self) -> Result<()> {
+            if let Some(shell) = &self.shell {
+                let pid = shell.load(Ordering::Acquire);
+                assert!(pid > 0);
+                assert_eq!(unsafe { libc::getsid(pid) }, -1);
+            }
+            self.events.lock().unwrap().push(self.label);
+            Ok(())
+        }
+    }
+
+    struct Assembly {
+        tools: Arc<tools::Tools>,
+        events: Arc<Mutex<Vec<&'static str>>>,
+        shell: Arc<AtomicI32>,
+    }
+
+    #[async_trait::async_trait]
+    impl OperationalReload for Assembly {
+        async fn configuration_changed(&self, _: &Snapshot, _: &CancellationToken) -> Result<()> {
+            Ok(())
+        }
+        async fn prepare_providers(
+            &self,
+            _: Arc<Snapshot>,
+            _: &CancellationToken,
+        ) -> Result<ProviderCommit> {
+            Ok(Box::new(|| Ok(0)))
+        }
+        async fn refresh_resources(&self, _: &CancellationToken) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RuntimeAssembler for Arc<Assembly> {
+        async fn configure_log(&self, _: &str, _: &CancellationToken) -> Result<()> {
+            Ok(())
+        }
+        async fn assemble(
+            &self,
+            _: &PendingRuntime,
+            scope: &mut RuntimeScope,
+        ) -> Result<PreparedRuntime> {
+            scope.register(Arc::new(Ordered {
+                events: self.events.clone(),
+                label: "dependency",
+                shell: Some(self.shell.clone()),
+            }))?;
+            scope.register_drain(self.tools.clone())?;
+            scope.register(Arc::new(Ordered {
+                events: self.events.clone(),
+                label: "caller",
+                shell: None,
+            }))?;
+            Ok(PreparedRuntime {
+                router: axum::Router::new(),
+                reload: self.clone(),
+            })
+        }
+        async fn prepare_background(
+            &self,
+            _: &PendingRuntime,
+            _: &PreparedRuntime,
+            _: &mut RuntimeScope,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct ConfigShutdown {
+        config: Arc<ConfigService>,
+        pending: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl Shutdown for ConfigShutdown {
+        async fn shutdown(&self) -> Result<()> {
+            let mut first = Box::pin(self.config.drain_runtime());
+            assert!(futures_util::poll!(&mut first).is_pending());
+            drop(first);
+            loop {
+                match self.config.drain_runtime().await {
+                    Ok(warning) => return warning.map_or(Ok(()), Err),
+                    Err(error) => {
+                        assert_eq!(error.kind, ErrorKind::Unavailable);
+                        assert!(error.detail.contains("cleanup temporarily blocked"));
+                        self.pending.notify_one();
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    let core = root.join("wing/core");
+    std::fs::create_dir_all(&core).unwrap();
+    let minimal = include_str!("../../config/fixtures/minimal.yaml");
+    std::fs::write(
+        core.join("config.yaml"),
+        format!("{minimal}\ngateway: {{auth: {{enabled: false}}}}\n"),
+    )
+    .unwrap();
+    let boot = crate::config::boot().await.unwrap();
+    let paths = boot.paths.clone();
+    let platform_boot = PlatformBoot::from_config(
+        &boot,
+        BindAddress {
+            host: Some(DEFAULT_HOST.into()),
+            port: Some(0),
+        },
+    )
+    .unwrap();
+    let backing = storage::open(
+        Paths {
+            core: root.join("storage"),
+            sessions: root.join("storage/sessions"),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let tools = tools::new(boot.source.clone(), backing.spills.clone()).unwrap();
+    let resume = CancellationToken::new();
+    let _resume_on_drop = resume.clone().drop_guard();
+    tools.terminals().block_cleanup(resume.clone());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let shell = Arc::new(AtomicI32::new(0));
+    let assembly = Arc::new(Assembly {
+        tools: tools.clone(),
+        events: events.clone(),
+        shell: shell.clone(),
+    });
+    let config = Arc::new(ConfigShutdown {
+        config: boot.service.clone(),
+        pending: Notify::new(),
+    });
+    let (notify, ready) = oneshot::channel();
+    let gateway = tokio::spawn(platform::run_gateway(
+        BindAddress::default(),
+        platform_boot,
+        {
+            let config = config.clone();
+            move |context| async move {
+                context.register_process_shutdown(config.clone())?;
+                let report = config.config.install_runtime(Arc::new(assembly)).await?;
+                assert!(report.setup_mode_exited);
+                notify.send(context.listen_addr).unwrap();
+                Ok(PlatformRoutes::default())
+            }
+        },
+    ));
+    let address = timeout(WAIT, ready).await.unwrap().unwrap();
+    let info = tools
+        .terminals()
+        .create(super::service::Create {
+            cwd: root.to_owned(),
+            shell: "/bin/bash".into(),
+            session_id: None,
+            size: super::process::Size { cols: 80, rows: 24 },
+        })
+        .await
+        .unwrap();
+    let pid = info.pid as i32;
+    shell.store(pid, Ordering::Release);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let reply = client
+        .post(format!("http://{address}/api/shutdown"))
+        .send()
+        .await
+        .unwrap();
+    assert!(reply.status().is_success(), "{}", reply.status());
+    timeout(WAIT, config.pending.notified()).await.unwrap();
+    assert!(live_pid(pid));
+    assert_eq!(*events.lock().unwrap(), ["caller"]);
+    assert!(matches!(
+        InstanceLock::acquire(&paths, DEFAULT_HOST, 0),
+        Err(LockError::Occupied(_))
+    ));
+
+    resume.cancel();
+    let final_error = timeout(WAIT, gateway).await.unwrap().unwrap().unwrap_err();
+    let platform::StartupError::Services(error) = final_error else {
+        panic!("{final_error:?}")
+    };
+    assert_eq!(error.kind, ErrorKind::Internal);
+    assert!(error.detail.contains("cleanup temporarily blocked"));
+    assert_eq!(*events.lock().unwrap(), ["caller", "dependency"]);
+    assert_eq!(tools.terminals().slots_in_use(), 0);
+    let _reacquired = InstanceLock::acquire(&paths, DEFAULT_HOST, 0).unwrap();
+    backing.shutdown.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn screen_panic_leaves_the_pty_owner_recoverable() {
+    use crate::config::RuntimeDrain;
+
+    let rig = Rig::start(false).await;
+    let terminals = rig.tools.terminals();
+    let resume = CancellationToken::new();
+    let _resume_on_drop = resume.clone().drop_guard();
+    terminals.block_cleanup(resume.clone());
+    let panic_now = CancellationToken::new();
+    terminals.panic_during_io(panic_now.clone());
+    let terminal = rig.create().await;
+    let sid = terminal["pid"].as_i64().unwrap() as i32;
+    let mut viewer = rig
+        .open(id(&terminal), "80", "24", None, None)
+        .await
+        .unwrap();
+    attached(&mut viewer).await;
+    shell(&mut viewer, "trap '' HUP TERM; nohup sh -c 'echo \"$$\" > panic-job.pid; exec sleep 30' </dev/null >/dev/null 2>&1 &\r").await;
+    let job = find_pid(rig.workspace.join("panic-job.pid")).await;
+    assert_ne!(unsafe { libc::getpgid(job) }, sid);
+    panic_now.cancel();
+    closed(&mut viewer, 1011, "terminal I/O failed").await;
+    rig.tools.begin_shutdown_reporting();
+    let pending = timeout(WAIT, rig.tools.wait_for_pending_cleanup())
+        .await
+        .unwrap();
+    assert_eq!(pending.kind, ErrorKind::Unavailable);
+    assert_eq!(
+        rig.tools.drain().await.unwrap_err().kind,
+        ErrorKind::Unavailable
+    );
+    assert!(live_pid(sid) && live_pid(job));
+    assert_eq!(terminals.slots_in_use(), 1);
+
+    resume.cancel();
+    let warning = timeout(WAIT, async {
+        loop {
+            if let Ok(warning) = rig.tools.drain().await {
+                break warning.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(warning.kind, ErrorKind::Internal);
+    assert!(warning.detail.contains("I/O task panicked"));
+    assert_eq!(unsafe { libc::getsid(sid) }, -1);
+    assert!(!live_pid(job));
+    assert_eq!(terminals.slots_in_use(), 0);
+    rig.finish_with_result().await.unwrap_err();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn reap_counts_one_late_cleanup_after_reporting_pending() {
+    let rig = Rig::start(false).await;
+    let terminals = rig.tools.terminals();
+    let resume = CancellationToken::new();
+    let _resume_on_drop = resume.clone().drop_guard();
+    terminals.block_cleanup(resume.clone());
+    let terminal = rig.create().await;
+    let pid = terminal["pid"].as_i64().unwrap() as i32;
+    let future = Instant::now() + Duration::from_secs(31 * 60);
+    assert!(
+        timeout(WAIT, terminals.reap_at(future))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(terminals.reaped().idle, 0);
+    assert!(live_pid(pid));
+    assert_eq!(terminals.slots_in_use(), 1);
+    let (status, body) = rig
+        .request("/api/terminal/close", Some(json!({"id": id(&terminal)})))
+        .await;
+    assert_eq!(status, 503);
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap()
+            .contains("cleanup is pending")
+    );
+
+    resume.cancel();
+    timeout(WAIT, async {
+        while terminals.reaped().idle == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(unsafe { libc::getsid(pid) }, -1);
+    assert_eq!(terminals.slots_in_use(), 0);
+    assert!(terminals.reap_at(future).await.is_empty());
+    assert_eq!(terminals.reaped().idle, 1);
+    assert!(!terminals.close(id(&terminal)).await.unwrap());
+    rig.finish_with_result().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn shutdown_kills_the_shell_group_when_hangup_and_term_are_ignored() {
+    use std::os::unix::fs::PermissionsExt;
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("stubborn-shell");
+    std::fs::write(
+        &path,
+        "#!/bin/sh\ntrap '' HUP TERM\nsleep 30 &\nprintf '%s\\n' \"$!\" > child.pid\nwait\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let terminals = super::Terminals::new();
+    let info = terminals
+        .create(super::service::Create {
+            cwd: work.path().to_owned(),
+            shell: path.to_str().unwrap().to_owned(),
+            session_id: None,
+            size: super::process::Size { cols: 80, rows: 24 },
+        })
+        .await
+        .unwrap();
+    let sid = info.pid as i32;
+    let child = find_pid(work.path().join("child.pid")).await;
+    assert_eq!(unsafe { libc::getpgid(child) }, sid);
+    assert!(live_pid(sid) && live_pid(child));
+    timeout(WAIT, terminals.shutdown()).await.unwrap().unwrap();
+    assert_eq!(unsafe { libc::getsid(sid) }, -1);
+    assert!(!live_pid(child));
+    assert_eq!(terminals.slots_in_use(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn shutdown_checks_the_main_group_even_after_the_shell_has_exited() {
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("leader-exits");
+    std::fs::write(&path, "#!/bin/sh\n( trap '' HUP TERM; echo ready > readiness; exec sleep 30 ) &\nprintf '%s\\n' \"$!\" > group.pid\nwhile [ ! -e readiness ]; do sleep 0.01; done\nexit 0\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let terminals = super::Terminals::new();
+    let info = terminals
+        .create(super::service::Create {
+            cwd: work.path().to_owned(),
+            shell: path.to_str().unwrap().to_owned(),
+            session_id: None,
+            size: super::process::Size { cols: 80, rows: 24 },
+        })
+        .await
+        .unwrap();
+    let sid = info.pid as i32;
+    let member = find_pid(work.path().join("group.pid")).await;
+    timeout(WAIT, async {
+        while live_pid(sid) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(unsafe { libc::getpgid(member) }, sid);
+    assert!(live_pid(member));
+    timeout(WAIT, terminals.shutdown()).await.unwrap().unwrap();
+    assert!(!live_pid(member));
+    assert_eq!(unsafe { libc::getsid(sid) }, -1);
+    assert_eq!(terminals.slots_in_use(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn supervised_reaper_joins_the_cycle_already_started_by_create() {
+    let rig = Rig::start(false).await;
+    let terminal = rig.create().await;
+    let terminals = rig.tools.terminals();
+    let stop = CancellationToken::new();
+    let mut supervisor = Box::pin(terminals.run(stop.clone()));
+    assert!(futures_util::poll!(&mut supervisor).is_pending());
+    let future = Instant::now() + Duration::from_secs(31 * 60);
+    assert_eq!(
+        terminals.reap_at(future).await,
+        vec![id(&terminal).to_owned()]
+    );
+    assert!(terminals.reap_at(future).await.is_empty());
+    assert_eq!(terminals.reaped().idle, 1);
+    stop.cancel();
+    supervisor.await.unwrap();
+    rig.finish().await;
+}
+
+#[test]
+fn pty_input_slices_hold_byte_credit_across_viewer_replacement() {
+    let terminals = super::Terminals::new();
+    let mut held = Vec::new();
+    let max_message = 16 * 1024 * 1024;
+    let reserve = super::service::INTERACTIVE_BYTES;
+    for size in [max_message, max_message, max_message, max_message - reserve] {
+        let mut message = terminals
+            .charge_input(Bytes::from(vec![7; size]))
+            .ok()
+            .unwrap();
+        held.push(message.split_to(64));
+        drop(message);
+    }
+    let paste = Bytes::from(vec![8; super::service::INPUT_CHUNK + 1]);
+    assert!(terminals.charge_input(paste.clone()).is_err());
+    let command = Bytes::from_static(b"next viewer");
+    assert_eq!(
+        terminals.charge_input(command.clone()).ok().unwrap(),
+        command
+    );
+    drop(held.pop().unwrap());
+    assert_eq!(terminals.charge_input(paste.clone()).ok().unwrap(), paste);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn explicit_close_follows_a_late_job_handoff_during_unrelated_forks() {
+    let rig = Rig::start(false).await;
+    std::fs::write(
+        rig.workspace.join("handoff.py"),
+        r#"import os, pathlib, signal, time
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+pathlib.Path('parent.pid').write_text(str(os.getpid()))
+while not pathlib.Path('handoff').exists(): time.sleep(0.005)
+if os.fork(): os._exit(0)
+os.setpgid(0, 0)
+pathlib.Path('late.pid').write_text(str(os.getpid()))
+time.sleep(30)
+"#,
+    )
+    .unwrap();
+    let mut churn = tokio::process::Command::new("/bin/sh")
+        .args(["-c", "while /bin/true; do echo fork; done"])
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut forks = BufReader::new(churn.stdout.take().unwrap()).lines();
+    assert_eq!(forks.next_line().await.unwrap().as_deref(), Some("fork"));
+
+    let terminal = rig.create().await;
+    let sid = terminal["pid"].as_i64().unwrap() as i32;
+    let mut viewer = rig
+        .open(id(&terminal), "80", "24", None, None)
+        .await
+        .unwrap();
+    attached(&mut viewer).await;
+    shell(
+        &mut viewer,
+        format!("{PYTHON} handoff.py </dev/null >/dev/null 2>&1 &\r"),
+    )
+    .await;
+    let parent = find_pid(rig.workspace.join("parent.pid")).await;
+    assert_eq!(unsafe { libc::getsid(parent) }, sid);
+    let close = rig.close(id(&terminal));
+    let handoff = async {
+        closed(&mut viewer, 1000, "terminal closed").await;
+        std::fs::write(rig.workspace.join("handoff"), b"").unwrap();
+        let late = find_pid(rig.workspace.join("late.pid")).await;
+        assert_eq!(unsafe { libc::getsid(late) }, sid);
+        assert_eq!(unsafe { libc::getpgid(late) }, late);
+        late
+    };
+    let keep_forking = async {
+        while let Some(line) = forks.next_line().await.unwrap() {
+            assert_eq!(line, "fork");
+        }
+        std::future::pending::<()>().await;
+    };
+    let (result, late) = tokio::select! {
+        result = async { tokio::join!(close, handoff) } => result,
+        () = keep_forking => unreachable!(),
+    };
+    assert_eq!(result, json!({"ok":true,"closed":true}));
+    assert!(!live_pid(late) && !live_pid(parent) && !live_pid(sid));
+    churn.kill().await.unwrap();
+    rig.finish().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn explicit_close_cleans_job_behind_a_live_parent_that_left_the_session() {
+    let rig = Rig::start(false).await;
+    std::fs::write(
+        rig.workspace.join("escaped.py"),
+        r#"import os, pathlib, signal, time
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if os.fork(): os._exit(0)
+if not os.fork():
+    pathlib.Path('stranded.pid').write_text(str(os.getpid()))
+    time.sleep(30)
+    os._exit(0)
+os.setsid()
+pathlib.Path('escaped.pid').write_text(str(os.getpid()))
+os.wait()
+time.sleep(30)
+"#,
+    )
+    .unwrap();
+    let terminal = rig.create().await;
+    let sid = terminal["pid"].as_i64().unwrap() as i32;
+    let mut viewer = rig
+        .open(id(&terminal), "80", "24", None, None)
+        .await
+        .unwrap();
+    attached(&mut viewer).await;
+    shell(
+        &mut viewer,
+        format!("{PYTHON} escaped.py </dev/null >/dev/null 2>&1 &\r"),
+    )
+    .await;
+    let escaped = find_pid(rig.workspace.join("escaped.pid")).await;
+    let stranded = find_pid(rig.workspace.join("stranded.pid")).await;
+    assert_eq!(unsafe { libc::getsid(escaped) }, escaped);
+    assert_eq!(unsafe { libc::getsid(stranded) }, sid);
+    assert_eq!(
+        rig.close(id(&terminal)).await,
+        json!({"ok":true,"closed":true})
+    );
+    closed(&mut viewer, 1000, "terminal closed").await;
+    assert!(live_pid(escaped));
+    assert!(!live_pid(stranded));
+    assert_eq!(unsafe { libc::kill(escaped, libc::SIGKILL) }, 0);
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn terminal_rejects_an_invalid_utf8_frame_with_a_protocol_reason() {
+    use tokio_tungstenite::tungstenite::protocol::frame::{
+        Frame,
+        coding::{Data, OpCode},
+    };
+
+    let rig = Rig::start(false).await;
+    let terminal = rig.create().await;
+    let mut viewer = rig
+        .open(id(&terminal), "80", "24", None, None)
+        .await
+        .unwrap();
+    attached(&mut viewer).await;
+    viewer
+        .send(Message::Frame(Frame::message(
+            Bytes::from_static(b"\xff"),
+            OpCode::Data(Data::Text),
+            true,
+        )))
+        .await
+        .unwrap();
+    closed(&mut viewer, 1007, "invalid terminal text").await;
+    assert_eq!(
+        rig.close(id(&terminal)).await,
+        json!({"ok":true,"closed":true})
+    );
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn websocket_oversize_and_fragment_errors_keep_the_shell_available() {
+    use tokio_tungstenite::tungstenite::protocol::frame::{
+        Frame,
+        coding::{Data, OpCode},
+    };
+
+    let rig = Rig::start(false).await;
+    let terminal = rig.create().await;
+    let tid = id(&terminal);
+    let mut size = rig.open(tid, "80", "24", None, None).await.unwrap();
+    attached(&mut size).await;
+    size.send(Message::Frame(Frame::message(
+        Bytes::from(vec![0; 16 << 20]),
+        OpCode::Data(Data::Binary),
+        false,
+    )))
+    .await
+    .unwrap();
+    size.send(Message::Frame(Frame::message(
+        Bytes::from_static(b"1"),
+        OpCode::Data(Data::Continue),
+        true,
+    )))
+    .await
+    .unwrap();
+    closed(&mut size, 1009, "terminal frame too large").await;
+
+    let mut malformed = rig.open(tid, "80", "24", None, None).await.unwrap();
+    attached(&mut malformed).await;
+    malformed
+        .send(Message::Frame(Frame::message(
+            Bytes::from_static(b"unstarted"),
+            OpCode::Data(Data::Continue),
+            true,
+        )))
+        .await
+        .unwrap();
+    closed(&mut malformed, 1002, "invalid terminal frame").await;
+    let mut healthy = rig.open(tid, "80", "24", None, None).await.unwrap();
+    attached(&mut healthy).await;
+    shell(&mut healthy, "printf 'healthy-%s\\n' terminal\r").await;
+    read_until(&mut healthy, b"healthy-terminal\r\n").await;
+    healthy.close(None).await.unwrap();
+    assert_eq!(rig.close(tid).await, json!({"ok":true,"closed":true}));
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn failed_shell_exec_leaves_the_terminal_slot_reusable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let rig = Rig::start(false).await;
+    let invalid = rig.workspace.join("broken-shebang");
+    std::fs::write(&invalid, b"#!/nonexistent-wing-shell-interpreter\n").unwrap();
+    std::fs::set_permissions(&invalid, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (code, result) = rig
+        .request(
+            "/api/terminal/create",
+            Some(json!({"cols":80,"rows":24,"shell":invalid})),
+        )
+        .await;
+    assert_eq!(code, 400, "{result}");
+    assert!(result["detail"].as_str().unwrap().contains("No such file"));
+    assert_eq!(rig.tools.terminals().slots_in_use(), 0);
+    let terminal = rig.create().await;
+    assert_eq!(
+        rig.close(id(&terminal)).await,
+        json!({"ok":true,"closed":true})
+    );
+    rig.finish().await;
 }

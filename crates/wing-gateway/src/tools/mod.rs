@@ -24,6 +24,10 @@ use crate::boundary::{
     tools::{RemoteResult, ToolExecutor, ToolHostWriter, ToolHosts, ToolOutput, ToolRequest},
 };
 
+mod drain;
+#[cfg(unix)]
+mod process;
+
 pub mod builtin;
 pub mod host;
 pub mod terminal;
@@ -81,8 +85,8 @@ pub fn routes(tools: Arc<Tools>, sessions: Arc<dyn SessionAccess>) -> Router {
 }
 
 async fn admit_http(State(tools): State<Arc<Tools>>, request: Request, next: Next) -> Response {
-    match tools.check_open() {
-        Ok(()) => next.run(request).await,
+    match tools.check_open().and_then(|()| tools.host.admit()) {
+        Ok(_task) => next.run(request).await,
         Err(error) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error": "service_unavailable", "detail": error.detail})),
@@ -94,6 +98,20 @@ async fn admit_http(State(tools): State<Arc<Tools>>, request: Request, next: Nex
 impl Tools {
     pub fn terminals(&self) -> Arc<terminal::Terminals> {
         self.terminals.clone()
+    }
+
+    /// Marks the start of runtime shutdown before an earlier owner begins to cancel its calls.
+    pub fn begin_shutdown_reporting(&self) {
+        self.builtins.begin_shutdown_reporting();
+        self.terminals.begin_shutdown_reporting();
+    }
+
+    /// Lets an earlier runtime owner report cleanup pending while its calls still own their results.
+    pub async fn wait_for_pending_cleanup(&self) -> GatewayError {
+        tokio::select! {
+            error = self.builtins.wait_for_pending_cleanup() => error,
+            error = self.terminals.wait_for_pending_cleanup() => error,
+        }
     }
 
     pub fn remote_tool_host_count(&self) -> usize {
@@ -229,14 +247,32 @@ impl ToolHosts for Tools {
 }
 
 #[async_trait]
+impl crate::config::RuntimeDrain for Tools {
+    async fn drain(&self) -> Result<Option<GatewayError>> {
+        self.closed.store(true, Ordering::Release);
+        self.builtins.stop();
+        self.host.begin_shutdown();
+        self.terminals.begin_shutdown();
+        let (builtins, (), terminals) = tokio::try_join!(
+            self.builtins.drain(),
+            self.host.shutdown(),
+            self.terminals.drain(),
+        )?;
+        Ok(match (builtins, terminals) {
+            (Some(builtin), Some(terminal)) => Some(GatewayError::new(
+                ErrorKind::Internal,
+                format!("{}\n{}", builtin.detail, terminal.detail),
+            )),
+            (builtin, terminal) => builtin.or(terminal),
+        })
+    }
+}
+
+#[async_trait]
 impl Shutdown for Tools {
     async fn shutdown(&self) -> Result<()> {
-        self.closed.store(true, Ordering::Release);
-        let (builtins, hosts, terminals) = tokio::join!(
-            self.builtins.shutdown(),
-            self.host.shutdown(),
-            self.terminals.shutdown()
-        );
-        builtins.and(hosts).and(terminals)
+        crate::config::RuntimeDrain::drain(self)
+            .await?
+            .map_or(Ok(()), Err)
     }
 }

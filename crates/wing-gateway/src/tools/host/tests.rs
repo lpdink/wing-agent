@@ -46,10 +46,10 @@ const WAIT: Duration = Duration::from_secs(5);
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x02\x00\x00\x00\x03";
 
 #[derive(Default)]
-struct Settings(Mutex<Document>);
+pub(super) struct Settings(Mutex<Document>);
 
 impl Settings {
-    fn set(&self, value: Value) {
+    pub(super) fn set(&self, value: Value) {
         *self.0.lock().unwrap() = value.as_object().unwrap().clone();
     }
 }
@@ -160,15 +160,24 @@ impl MediaReader for Files {
             Err(e) => Err(err(ErrorKind::Internal, e.to_string())),
         }
     }
-    async fn path(&self, _: &str, _: &CancellationToken) -> Result<Option<PathBuf>> {
-        unreachable!()
+    async fn path(&self, id: &str, cancel: &CancellationToken) -> Result<Option<PathBuf>> {
+        self.ensure_live(cancel)?;
+        let path = self.root.join("media").join(id);
+        if !self.memory_path && tokio::fs::try_exists(&path).await.unwrap() {
+            Ok(Some(path))
+        } else {
+            Ok(None)
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl SessionFiles for Files {
-    async fn media_exists(&self, _: &str, _: &CancellationToken) -> Result<bool> {
-        unreachable!()
+    async fn media_exists(&self, id: &str, cancel: &CancellationToken) -> Result<bool> {
+        self.ensure_live(cancel)?;
+        Ok(tokio::fs::try_exists(self.root.join("media").join(id))
+            .await
+            .unwrap())
     }
     async fn write_media(&self, id: &str, bytes: Bytes, cancel: &CancellationToken) -> Result<()> {
         self.ensure_live(cancel)?;
@@ -883,7 +892,7 @@ async fn reconnected_host_isolated_from_stale_execution_cleanup_and_registration
     assert!(finish(rebound).await.unwrap().success);
 }
 
-fn uri(path: &str, fields: &[(&str, &str)]) -> String {
+pub(super) fn uri(path: &str, fields: &[(&str, &str)]) -> String {
     let mut query = url::form_urlencoded::Serializer::new(String::new());
     query.extend_pairs(fields.iter().copied());
     format!("{path}?{}", query.finish())
@@ -1984,7 +1993,7 @@ async fn integrated_workspace_reports_unreadable_paths_and_malformed_ranges() {
 }
 
 #[tokio::test]
-async fn integrated_upload_rejects_gateway_capacity_and_config_changes_before_writing() {
+async fn integrated_upload_rejects_incomplete_body_and_config_changes_before_writing() {
     let (f, tools) = Fixture::integrated();
     let media = "/api/session/media?session_id=sid";
     let files = "/api/session/files?session_id=sid&name=notes.txt";
@@ -1993,8 +2002,11 @@ async fn integrated_upload_rejects_gateway_capacity_and_config_changes_before_wr
     large
         .headers_mut()
         .insert("content-length", "268435457".parse().unwrap());
-    let outcome = json_response(&f.router, large, 503).await;
-    assert_eq!(outcome["detail"], "upload exceeds gateway buffer capacity");
+    let outcome = json_response(&f.router, large, 400).await;
+    assert_eq!(
+        outcome["detail"],
+        "request body length does not match Content-Length"
+    );
 
     let settings = f.settings.clone();
     let body = Body::from_stream(futures_util::stream::once(async move {

@@ -13,7 +13,8 @@ use super::{
     path_for, rejected,
 };
 
-const HARD_BYTE_LIMIT: u64 = 64 << 20;
+#[path = "image/payload.rs"]
+mod payload;
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 pub(super) async fn execute(
@@ -36,8 +37,7 @@ pub(super) async fn execute(
     let max_bytes = images
         .and_then(|images| images.get("max_bytes"))
         .and_then(|value| value.as_u64())
-        .unwrap_or(4_718_592)
-        .min(HARD_BYTE_LIMIT);
+        .unwrap_or(4_718_592);
     let max_edge = images
         .and_then(|images| images.get("max_edge"))
         .and_then(|value| value.as_u64())
@@ -151,20 +151,25 @@ fn read_image(
     if meta.len() > max_bytes {
         return Err(too_large(meta.len()));
     }
-    let mut data = Vec::new();
-    let mut file = file.take(max_bytes + 1);
-    let mut chunk = vec![0; 65_536];
+    let mut staged = payload::Payload::default();
+    let mut file = file.take(max_bytes.saturating_add(1));
+    let mut chunk = [0; 65_536];
+    let mut size = 0;
+    let mut digest = Sha256::new();
     loop {
         check_cancel(cancel)?;
         let read = file.read(&mut chunk).map_err(error)?;
         if read == 0 {
             break;
         }
-        data.extend_from_slice(&chunk[..read]);
+        size += read as u64;
+        if size > max_bytes {
+            return Err(too_large(size));
+        }
+        staged.push(&chunk[..read]).map_err(error)?;
+        digest.update(&chunk[..read]);
     }
-    if data.len() as u64 > max_bytes {
-        return Err(too_large(data.len() as u64));
-    }
+    let data = staged.finish().map_err(error)?;
     if data.is_empty() {
         return Err(rejected(format!(
             "ReadImage: {shown}: empty file (0 bytes)"
@@ -191,7 +196,7 @@ fn read_image(
     check_cancel(cancel)?;
     use std::fmt::Write;
     let mut id = String::with_capacity(64);
-    for byte in Sha256::digest(&data) {
+    for byte in digest.finalize() {
         write!(&mut id, "{byte:02x}").expect("writing to String cannot fail");
     }
     let content = format!(
@@ -210,7 +215,7 @@ fn read_image(
             .file_name()
             .map(|name| name.to_string_lossy().into_owned()),
     };
-    Ok((content, media, Bytes::from(data)))
+    Ok((content, media, data))
 }
 
 pub(super) fn recognized(data: &[u8]) -> bool {
@@ -295,3 +300,7 @@ fn webp_dimensions(data: &[u8]) -> Option<(u32, u32)> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+#[path = "image/repair_tests.rs"]
+mod repair_tests;
