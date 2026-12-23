@@ -393,3 +393,55 @@ async fn http_capacity_cancelling_a_staged_body_releases_admission_without_commi
     );
     storage.shutdown.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn rejected_uploads_and_body_errors_leave_no_persisted_file() {
+    let (dir, storage, state) = setup().await;
+    let router = router(state);
+    let mut declared = request("POST", FILES, Body::empty());
+    declared.headers_mut().insert(
+        header::CONTENT_LENGTH,
+        (MAX_LARGE_BYTES + 1).to_string().parse().unwrap(),
+    );
+    let response = json_response(&router, declared, 400).await;
+    assert!(
+        response["detail"]
+            .as_str()
+            .unwrap()
+            .contains("per-file limit")
+    );
+
+    let interrupted = Body::from_stream(futures_util::stream::iter([
+        Ok(Bytes::from_static(b"partial application body")),
+        Err(io::Error::from(io::ErrorKind::ConnectionReset)),
+    ]));
+    let response = json_response(&router, request("POST", FILES, interrupted), 400).await;
+    assert_eq!(response["detail"], "cannot read request body");
+    let files = dir.path().join("sessions/fixture/files");
+    assert!(!files.join("data.bin").exists());
+    let accepted = json_response(
+        &router,
+        request("POST", FILES, Body::from("complete application body")),
+        200,
+    )
+    .await;
+    let path = PathBuf::from(accepted["file"]["path"].as_str().unwrap());
+    assert_eq!(fs::read(path).unwrap(), b"complete application body");
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn disk_media_probe_rejects_missing_directories_and_replaced_symlinks() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("missing");
+    let absent = open_media(&missing).unwrap_err();
+    assert_eq!(absent.status, StatusCode::NOT_FOUND);
+    let directory = open_media(temp.path()).unwrap_err();
+    assert_eq!(directory.status, StatusCode::CONFLICT);
+    let target = temp.path().join("target");
+    fs::write(&target, GIF).unwrap();
+    std::os::unix::fs::symlink(target, &missing).unwrap();
+    let replaced = open_media(&missing).unwrap_err();
+    assert_eq!(replaced.status, StatusCode::SERVICE_UNAVAILABLE);
+}

@@ -94,9 +94,15 @@ pub(super) fn confirm_empty(
 
 #[cfg(target_os = "linux")]
 pub(super) fn fork_count() -> io::Result<u64> {
-    std::fs::read_to_string("/proc/stat")
-        .map_err(|error| io::Error::new(error.kind(), format!("cannot read /proc/stat: {error}")))?
-        .lines()
+    let stat = std::fs::read_to_string("/proc/stat").map_err(|error| {
+        io::Error::new(error.kind(), format!("cannot read /proc/stat: {error}"))
+    })?;
+    parse_fork_count(&stat)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_fork_count(stat: &str) -> io::Result<u64> {
+    stat.lines()
         .find_map(|line| line.strip_prefix("processes "))
         .and_then(|count| count.parse().ok())
         .ok_or_else(|| {
@@ -110,22 +116,31 @@ pub(super) fn fork_count() -> io::Result<u64> {
 #[cfg(target_os = "linux")]
 fn verify_proc_view() -> io::Result<()> {
     let status = std::fs::read_to_string("/proc/self/status")?;
+    verify_pid_namespace(&status, std::process::id())?;
+    let proc_root = std::fs::File::open("/proc")?;
+    let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", proc_root.as_raw_fd()))?;
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
+    verify_proc_mount(&fdinfo, &mounts)
+}
+
+#[cfg(target_os = "linux")]
+fn verify_pid_namespace(status: &str, pid: u32) -> io::Result<()> {
     let namespace_pid = status.lines().find_map(|line| line.strip_prefix("NSpid:"));
     let mut pids = namespace_pid.unwrap_or_default().split_ascii_whitespace();
-    if pids.next().and_then(|pid| pid.parse().ok()) != Some(std::process::id())
-        || pids.next().is_some()
-    {
+    if pids.next().and_then(|pid| pid.parse().ok()) != Some(pid) || pids.next().is_some() {
         return Err(io::Error::other(
             "/proc does not match the gateway PID namespace",
         ));
     }
-    let proc_root = std::fs::File::open("/proc")?;
-    let mount_id = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", proc_root.as_raw_fd()))?;
-    let mount_id = mount_id
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn verify_proc_mount(fdinfo: &str, mounts: &str) -> io::Result<()> {
+    let mount_id = fdinfo
         .lines()
         .find_map(|line| line.strip_prefix("mnt_id:"))
         .map(str::trim);
-    let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
     let visible = mounts.lines().any(|record| {
         let mut options = record.split_ascii_whitespace();
         let id = options.next();
@@ -379,3 +394,6 @@ fn signal_result(result: i32) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;
