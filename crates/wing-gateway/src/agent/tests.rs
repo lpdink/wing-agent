@@ -1,3 +1,6 @@
+#[path = "aside/tests.rs"]
+mod aside_tests;
+
 use std::{
     collections::{HashSet, VecDeque},
     io::Write,
@@ -420,7 +423,7 @@ impl ToolExecutor for TestTools {
             description: "Test port adapter".into(),
             params: ["mode", "path", "content"]
                 .into_iter()
-                .map(|name| object(json!({"name": name})))
+                .map(|name| object(json!({"name": name,"type":"string"})))
                 .collect(),
             strict_args: true,
         })
@@ -1583,7 +1586,7 @@ async fn tool_infrastructure_failure_is_a_paired_execution_failure() {
 
 #[tokio::test]
 async fn configured_prompt_is_frozen_and_resource_facts_are_projected() {
-    let fixture = Fixture::new(vec![]);
+    let fixture = Fixture::new(vec![vec![]]);
     let root = fixture.temp.path();
     tokio::fs::write(root.join("rules.md"), "A rule\r\n")
         .await

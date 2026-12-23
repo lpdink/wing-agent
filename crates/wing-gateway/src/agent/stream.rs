@@ -7,11 +7,14 @@ use tokio::time::Instant;
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, Result,
     agent::AgentControl,
-    event::Audience,
     message::RequestContext,
     model::{ContentBlock, ToolCall},
-    provider::{CacheObservation, ModelFrame, ModelRequest, StreamSnapshot, Usage},
+    provider::{
+        CacheObservation, ModelCall, ModelFrame, ModelProgress, ModelRequest, StreamSnapshot, Usage,
+    },
 };
+
+use crate::provider::{interrupt_snapshot, is_incomplete_generation};
 
 use super::{
     Runtime, Turn, check_cancel,
@@ -20,6 +23,8 @@ use super::{
     history::{compute, document_bytes, event, object, usage_document},
 };
 
+const MAX_GENERATION_RETRIES: u64 = 32;
+const MAX_GENERATION_DELAY: f64 = 180.0;
 const MAX_TOOL_CALLS: usize = 64;
 const MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STREAM_FRAMES: usize = 262_144;
@@ -30,7 +35,7 @@ pub(super) struct Generated {
     pub(super) usage: Option<Usage>,
     pub(super) stop_reason: Option<String>,
     attempted_tools: bool,
-    visible_draft: bool,
+    attempt: Option<u32>,
     pub(super) encoded_bytes: usize,
 }
 
@@ -128,7 +133,8 @@ impl Generated {
 pub(super) enum Generation {
     Complete(Generated),
     Interrupted(Generated),
-    Incomplete { visible_draft: bool },
+    Incomplete { attempt: Option<u32> },
+    MaxTurns,
 }
 
 impl Runtime {
@@ -136,24 +142,39 @@ impl Runtime {
         &mut self,
         context: &RequestContext,
         turn: &mut Turn,
+        mut just_compacted: bool,
         cancel: &CancellationToken,
     ) -> Result<Generation> {
+        self.refresh_request_configuration(None, cancel).await?;
         let config = self.factory.deps.config.snapshot()?;
         let provider = config.provider(&self.settings.model.provider_name)?;
-        let retries = provider
+        let retries = (provider
             .options
             .get("max_retries")
             .and_then(Value::as_i64)
             .unwrap_or(10)
-            .max(0) as u64;
+            .max(0) as u64)
+            .min(MAX_GENERATION_RETRIES);
         let delay_cap = provider
             .options
             .get("max_retry_delay")
             .and_then(Value::as_f64)
             .filter(|delay| delay.is_finite() && *delay >= 0.0)
-            .unwrap_or(180.0);
+            .unwrap_or(MAX_GENERATION_DELAY)
+            .min(MAX_GENERATION_DELAY);
         for attempt in 0..=retries {
-            let (problem, visible_draft) = match self.generate(context, cancel).await? {
+            if attempt > 0 {
+                check_cancel(cancel)?;
+                self.take_up_configuration().await?;
+                if !self.can_call(turn.rounds) {
+                    return Ok(Generation::MaxTurns);
+                }
+                self.refresh_request_configuration(None, cancel).await?;
+            }
+            self.prepare_window(context, std::mem::take(&mut just_compacted), cancel)
+                .await?;
+            self.journal.reset_draft();
+            let (problem, provider_attempt) = match self.generate(context, cancel).await? {
                 Generation::Complete(mut generated) => {
                     let has_calls = generated
                         .blocks
@@ -166,42 +187,36 @@ impl Runtime {
                         return Ok(Generation::Complete(generated));
                     }
                     turn.record_usage(generated.usage.as_ref());
-                    let visible_draft = generated.visible_draft;
+                    let provider_attempt = generated.attempt;
                     if has_text {
                         generated
                             .blocks
                             .retain(|block| !matches!(block, ContentBlock::ToolUse(_)));
-                        self.commit_assistant(context, generated, Vec::new(), Vec::new(), cancel)
-                            .await?;
+                        self.commit_rejected_text(generated).await?;
                         (
                             "Model generated text with unclosed or invalid tool calls. The text was saved.",
-                            visible_draft,
+                            provider_attempt,
                         )
                     } else {
                         (
                             "Model generated neither text nor complete, uniquely identified tool calls.",
-                            visible_draft,
+                            provider_attempt,
                         )
                     }
                 }
                 Generation::Interrupted(partial) => return Ok(Generation::Interrupted(partial)),
-                Generation::Incomplete { visible_draft } => (
+                Generation::Incomplete { attempt } => (
                     "Provider stream ended without authoritative content blocks.",
-                    visible_draft,
+                    attempt,
                 ),
+                Generation::MaxTurns => unreachable!("only the retry loop checks the turn limit"),
             };
-            self.control.set_progress(None);
-            if visible_draft {
-                return Err(GatewayError::new(
-                    ErrorKind::Unavailable,
-                    format!(
-                        "{problem} Live output was already published; restarting requires a session refresh."
-                    ),
-                ));
-            }
             if attempt == retries {
+                self.control.set_progress(None);
                 return Err(GatewayError::new(ErrorKind::Unavailable, problem));
             }
+            self.reset_provider_draft(context, provider_attempt).await?;
+            check_cancel(cancel)?;
             let retry_in_s = (3.0 * 2.0_f64.powi(attempt.min(30) as i32)).min(delay_cap);
             let _ = self.journal.publish(event(context, "notice", object(json!({
                 "level": "warning", "message": format!("{problem} Retrying in {retry_in_s} seconds."),
@@ -216,17 +231,18 @@ impl Runtime {
     }
 
     async fn generate(
-        &self,
+        &mut self,
         context: &RequestContext,
         cancel: &CancellationToken,
     ) -> Result<Generation> {
-        check_cancel(cancel)?;
+        self.refresh_request_configuration(None, cancel).await?;
         self.control.set_progress(None);
+        self.provider_attempt = None;
         let snapshot = self.control.request_snapshot()?;
         let child = cancel.child_token();
         let _cancel_on_return = child.clone().drop_guard();
         let started = Instant::now();
-        let mut call = self
+        let call = self
             .factory
             .deps
             .provider
@@ -242,30 +258,41 @@ impl Runtime {
                     stream: true,
                     cache_probe: true,
                 },
-                child,
+                child.clone(),
             )
-            .await?;
-        self.control.set_progress(Some(call.progress.clone()));
+            .await;
+        let mut call = match call {
+            Err(error) if is_incomplete_generation(&error) => {
+                return Ok(Generation::Incomplete { attempt: None });
+            }
+            other => other?,
+        };
         let mut seen_attempt = None;
         let mut latest_usage = None;
         let mut stop = None;
         let mut bytes = 0_usize;
         let mut frames = 0_usize;
-        let mut visible_draft = false;
         loop {
             let next = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return self.interrupted_stream(call.progress.clone(), latest_usage).await,
+                _ = cancel.cancelled() => return self.interrupted_stream(context, &mut call, &child, seen_attempt, latest_usage).await,
                 frame = call.frames.next() => frame,
             };
             let Some(next) = next else {
-                return Ok(Generation::Incomplete { visible_draft });
+                return Ok(Generation::Incomplete {
+                    attempt: seen_attempt,
+                });
             };
             let frame = match next {
                 Err(error) if error.kind == ErrorKind::Cancelled && cancel.is_cancelled() => {
                     return self
-                        .interrupted_stream(call.progress.clone(), latest_usage)
+                        .interrupted_stream(context, &mut call, &child, seen_attempt, latest_usage)
                         .await;
+                }
+                Err(error) if is_incomplete_generation(&error) => {
+                    return Ok(Generation::Incomplete {
+                        attempt: seen_attempt,
+                    });
                 }
                 frame => frame?,
             };
@@ -285,51 +312,52 @@ impl Runtime {
             }
             match frame {
                 ModelFrame::AttemptStarted(attempt) => {
-                    if visible_draft {
+                    if seen_attempt.is_some_and(|previous| attempt <= previous) {
                         return Err(GatewayError::new(
-                            ErrorKind::Unavailable,
-                            "Provider restarted after publishing draft output; restarting requires a session refresh.",
+                            ErrorKind::Internal,
+                            "model provider sent a non-increasing attempt number",
                         ));
                     }
-                    if seen_attempt.is_some() {
+                    if seen_attempt.is_some() || self.journal.draft_published() {
+                        self.reset_provider_draft(context, seen_attempt).await?;
                         let _ = self.journal.publish(event(context, "notice", object(json!({
                             "level": "warning", "message": "Provider retried the request. Prior partial output was reset.",
                         }))));
                     }
                     seen_attempt = Some(attempt);
+                    self.provider_attempt = seen_attempt;
+                    self.control.set_progress(Some(Arc::new(AttemptProgress {
+                        attempt,
+                        progress: call.progress.clone(),
+                    })));
                     latest_usage = None;
                     stop = None;
                 }
                 ModelFrame::Text(content) if content.is_empty() => {}
                 ModelFrame::Text(content) => {
-                    visible_draft |= self
-                        .journal
-                        .publish(event(context, "text", object(json!({"content": content}))))
-                        .is_ok();
+                    self.publish_delta(event(
+                        context,
+                        "text",
+                        object(json!({"content": content})),
+                    ))?;
                 }
                 ModelFrame::Reasoning(content) if content.is_empty() => {}
                 ModelFrame::Reasoning(content) => {
-                    visible_draft |= self
-                        .journal
-                        .publish(event(
-                            context,
-                            "reasoning",
-                            object(json!({"content": content})),
-                        ))
-                        .is_ok();
+                    self.publish_delta(event(
+                        context,
+                        "reasoning",
+                        object(json!({"content": content})),
+                    ))?;
                 }
                 ModelFrame::ToolDelta(delta) => {
-                    visible_draft |= self
-                        .journal
-                        .publish(event(
-                            context,
-                            "tool_call_stream",
-                            object(json!({
-                                "tool_call_id": delta.id, "tool_name": delta.name,
-                                "args_fragment": delta.args_fragment, "is_final": delta.is_final,
-                            })),
-                        ))
-                        .is_ok();
+                    self.publish_delta(event(
+                        context,
+                        "tool_call_stream",
+                        object(json!({
+                            "tool_call_id": delta.id, "tool_name": delta.name,
+                            "args_fragment": delta.args_fragment, "is_final": delta.is_final,
+                        })),
+                    ))?;
                 }
                 ModelFrame::Usage(usage) => merge_usage(&mut latest_usage, &mut stop, usage),
                 ModelFrame::Completed {
@@ -360,13 +388,15 @@ impl Runtime {
                     )
                     .await?;
                     let duration = elapsed_ms(started);
-                    let final_stop = usage.stop_reason.clone();
                     merge_usage(&mut latest_usage, &mut stop, usage);
                     if let Some(usage) = &latest_usage {
                         let model = self.settings.model.model_name.clone();
                         let provider = self.settings.model.provider_name.clone();
                         let mut fields = usage_document(usage);
                         fields.shift_remove("request_id");
+                        if let Some(reason) = &stop {
+                            fields.insert("stop_reason".into(), json!(reason));
+                        }
                         fields.extend(object(json!({"provider": provider, "duration_ms": duration, "cache_verdict": "", "cache_diverged": ""})));
                         if !cache_parts.is_empty() {
                             match self
@@ -401,23 +431,19 @@ impl Runtime {
                                 }
                                 Ok(None) => {}
                                 Err(error) => {
-                                    tracing::warn!(kind = ?error.kind, "model cache observation could not be recorded")
+                                    self.publish_failure(
+                                        context,
+                                        &GatewayError::new(
+                                            error.kind,
+                                            "Main model cache observation could not be recorded.",
+                                        ),
+                                    );
                                 }
                             }
                         }
                         let _ = self
                             .journal
                             .publish(event(context, "llm_call_metrics", fields));
-                        if let Some(client) = &context.client_id {
-                            let _ = self.journal.publish_to(
-                                Audience::Client(client.clone()),
-                                event(
-                                    context,
-                                    "llm_call_finished",
-                                    object(json!({"stop_reason": final_stop})),
-                                ),
-                            );
-                        }
                     }
                     self.control.set_progress(Some(frozen));
                     return Ok(Generation::Complete(Generated {
@@ -425,28 +451,65 @@ impl Runtime {
                         usage: latest_usage,
                         stop_reason: stop,
                         attempted_tools: tool_attempted || unfinished_tools > 0,
-                        visible_draft,
+                        attempt: seen_attempt,
                         encoded_bytes,
                     }));
                 }
             }
         }
     }
+    fn publish_delta(&self, event: crate::boundary::event::Event) -> Result<()> {
+        self.journal.publish(event).map_err(|error| {
+            GatewayError::new(
+                ErrorKind::Lagged,
+                format!("live model output could not be published: {}", error.detail),
+            )
+        })
+    }
+
     async fn interrupted_stream(
-        &self,
-        progress: Arc<dyn crate::boundary::provider::ModelProgress>,
+        &mut self,
+        context: &RequestContext,
+        call: &mut ModelCall,
+        cancel: &CancellationToken,
+        seen_attempt: Option<u32>,
         usage: Option<Usage>,
     ) -> Result<Generation> {
+        let snapshot = interrupt_snapshot(call, cancel).await?;
+        let usage = if snapshot.attempt == seen_attempt {
+            usage
+        } else {
+            self.reset_provider_draft(context, seen_attempt).await?;
+            None
+        };
         compute(
             &self.factory.workers,
             &CancellationToken::new(),
             move || {
-                let blocks = progress.snapshot().blocks;
-                measure_blocks(&blocks)?;
-                Ok(Generation::Interrupted(partial(blocks, usage)))
+                measure_blocks(&snapshot.blocks)?;
+                Ok(Generation::Interrupted(partial(snapshot.blocks, usage)))
             },
         )
         .await
+    }
+}
+
+struct AttemptProgress {
+    attempt: u32,
+    progress: Arc<dyn ModelProgress>,
+}
+
+impl ModelProgress for AttemptProgress {
+    fn snapshot(&self) -> StreamSnapshot {
+        let snapshot = self.progress.snapshot();
+        if snapshot.attempt == Some(self.attempt) {
+            snapshot
+        } else {
+            StreamSnapshot {
+                attempt: Some(self.attempt),
+                ..StreamSnapshot::default()
+            }
+        }
     }
 }
 

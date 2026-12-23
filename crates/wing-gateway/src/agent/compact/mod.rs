@@ -20,18 +20,14 @@ use tokio::{sync::Semaphore, task::JoinHandle};
 use uuid::Uuid;
 
 use crate::boundary::{
-    CancellationToken, Document, ErrorKind, GatewayError, Result,
-    agent::{Agent, AgentControl, AgentDependencies, AgentFactory, AgentSession, AsideRequest},
-    message::RequestContext,
-    model::ModelMessage,
-    provider::Usage,
-    storage::HistoryLog,
+    CancellationToken, Document, ErrorKind, GatewayError, Result, agent::AgentControl,
+    message::RequestContext, model::ModelMessage, provider::Usage, storage::HistoryLog,
 };
 
 use generation::{Compactor, Plan};
 
 use super::{
-    Factory, Runtime, cancelled, check_cancel, decode_message,
+    Runtime, cancelled, check_cancel, decode_message,
     history::{self, Append, Hydrated, Journal, compute, message_record, object},
 };
 
@@ -45,7 +41,7 @@ static BACKGROUND_SLOTS: Semaphore = Semaphore::const_new(8);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefreshCause {
     Compaction,
-    ProviderRetry { attempt: Option<u32> },
+    ProviderRetry { attempt: Option<u32>, reset: u64 },
 }
 
 #[derive(Debug)]
@@ -126,43 +122,6 @@ pub trait HistoryOwner: Send + Sync {
     /// Projects confirmed history and still-pending inputs on the owner's event sequence.
     /// Success acknowledges reset enqueue or stream retirement. An error must retire affected streams.
     async fn refresh(&self, cut: RefreshCut) -> Result<()>;
-}
-
-pub fn new_with_history_owner(
-    deps: AgentDependencies,
-    owner: Arc<dyn HistoryOwner>,
-) -> Arc<dyn AgentFactory> {
-    Arc::new(OwnedFactory {
-        base: Factory {
-            deps: Arc::new(deps),
-            workers: Arc::new(Semaphore::new(2)),
-        },
-        owner,
-    })
-}
-
-struct OwnedFactory {
-    base: Factory,
-    owner: Arc<dyn HistoryOwner>,
-}
-
-#[async_trait]
-impl AgentFactory for OwnedFactory {
-    async fn open(
-        &self,
-        session: AgentSession,
-        cancel: &CancellationToken,
-    ) -> Result<Box<dyn Agent>> {
-        Ok(Box::new(
-            self.base
-                .open_runtime(session, Some(self.owner.clone()), cancel)
-                .await?,
-        ))
-    }
-
-    async fn aside(&self, request: AsideRequest, cancel: CancellationToken) -> Result<Document> {
-        self.base.aside(request, cancel).await
-    }
 }
 
 #[derive(Default)]
@@ -515,11 +474,15 @@ impl Runtime {
         }
         self.journal.install_recovered(&history).await;
         self.window = window;
+        self.declared_tools = self.tools.clone();
         self.install_prefix(prefix.into());
+        Ok(())
+    }
+
+    pub(super) fn report_context_opened(&self) {
         if let Some(owner) = &self.compaction.owner {
             owner.context_opened(&self.control.session_id, &self.context_stats());
         }
-        Ok(())
     }
 
     pub(super) async fn sync_confirmed_tail(
@@ -551,6 +514,7 @@ impl Runtime {
                 self.stop_compaction(context, false).await?;
                 let history = self.journal.reload(cancel).await?;
                 self.install_history(history, cancel).await?;
+                self.report_context_opened();
                 self.reload = false;
                 Ok(())
             }
@@ -827,6 +791,7 @@ impl Runtime {
             estimate: rewrite.estimate,
             anchor: None,
         };
+        self.declared_tools = self.tools.clone();
         self.install_prefix(rewrite.prefix);
         if !manual {
             self.compaction.pending = None;
@@ -927,20 +892,36 @@ impl Runtime {
         Ok(())
     }
 
+    pub(super) async fn reset_provider_draft(
+        &mut self,
+        context: &RequestContext,
+        attempt: Option<u32>,
+    ) -> Result<()> {
+        self.control.set_progress(None);
+        if self.journal.draft_published() {
+            self.draft_reset += 1;
+            self.refresh_history(
+                context,
+                RefreshCause::ProviderRetry {
+                    attempt,
+                    reset: self.draft_reset,
+                },
+                Vec::new(),
+            )
+            .await?;
+            self.journal.reset_draft();
+        }
+        Ok(())
+    }
+
     pub(super) async fn recover_overflow(
         &mut self,
         context: &RequestContext,
-        original: &GatewayError,
         cancel: &CancellationToken,
     ) -> Result<bool> {
-        let attempt = self.control.live_snapshot().attempt;
-        self.control.set_progress(None);
-        if self.journal.draft_published()
-            && original.detail.starts_with("upstream model error event:")
-        {
-            self.refresh_history(context, RefreshCause::ProviderRetry { attempt }, Vec::new())
-                .await?;
-        }
+        let attempt = self.provider_attempt;
+        self.reset_provider_draft(context, attempt).await?;
+        check_cancel(cancel)?;
         if let Some(cut) = self.pending_cut(context, 0, true, cancel).await? {
             self.apply_pending(context, cut, Vec::new(), cancel).await?;
         } else {

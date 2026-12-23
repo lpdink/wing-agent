@@ -14,7 +14,6 @@ use uuid::Uuid;
 use super::*;
 use crate::agent::compact::{
     CompactionSignal, ContextStats, HistoryOwner, RefreshCause, RefreshCut, TailUpdate,
-    new_with_history_owner,
 };
 use crate::boundary::storage::{Database, SqliteJob};
 
@@ -389,6 +388,8 @@ enum Reply {
     Complete(&'static str, u64),
     Overflow,
     StreamOverflow { draft: bool },
+    Raw(String),
+    Stalled(Arc<Gate>, &'static str),
     Fail,
     Gate(Arc<Gate>, &'static str),
 }
@@ -451,6 +452,16 @@ async fn upstream(
             let error = json!({"error":{"code":"context_length_exceeded","message":"context length exceeded"}});
             return Response::builder().header("content-type", "text/event-stream")
                 .body(Body::from(format!("{discarded}data: {error}\n\n"))).unwrap();
+        }
+        Some(Reply::Raw(body)) => return Response::builder().header("content-type", "text/event-stream")
+            .body(Body::from(body)).unwrap(),
+        Some(Reply::Stalled(gate, first)) => {
+            let chunks = async_stream::stream! {
+                yield Ok::<_, std::io::Error>(Bytes::from_static(first.as_bytes()));
+                gate.block().await;
+            };
+            return Response::builder().header("content-type", "text/event-stream")
+                .body(Body::from_stream(chunks)).unwrap();
         }
         Some(Reply::Fail) | None => return (StatusCode::INTERNAL_SERVER_ERROR, "synthetic upstream fault").into_response(),
     };
@@ -560,6 +571,19 @@ providers:
   - name: sse-clear
   - name: sse-draft
   - name: sse-draft-no-owner
+- name: retries
+  protocol: openai
+  base_url: http://{addr}/v1
+  api_key: compact-test-key
+  max_retries: 1
+  max_retry_delay: 0
+  timeout_total: 10
+  models:
+  - name: incomplete
+  - name: truncated-tools
+  - name: transport
+  - name: interrupted-retry
+  - name: interrupted-stream
 - name: anthropic
   protocol: anthropic
   base_url: http://{addr}
@@ -590,7 +614,7 @@ agents:
         path: root.join("spill"),
         fail_spill: false,
     });
-    let factory = new_with_history_owner(
+    let factory = new_integrated(
         AgentDependencies {
             config: boot.source.clone(),
             provider: provider.port.clone(),
@@ -598,8 +622,11 @@ agents:
             cache: ledger.clone(),
             spills: ports,
         },
+        boot.service.clone(),
         owner.clone(),
-    );
+        Arc::default(),
+    )
+    .unwrap();
     let mut opts = settings();
     opts.model = config.model("early").unwrap();
     opts.system_prompt = config.template(None).unwrap().system_prompt;
@@ -928,6 +955,22 @@ agents:
     )
     .await
     .unwrap();
+    for scenario in [
+        "incomplete",
+        "truncated-tools",
+        "transport",
+        "interrupted-retry",
+        "interrupted-stream",
+    ] {
+        real_retry_and_cancel(
+            scenario,
+            &root,
+            &boot.service,
+            &provider.port,
+            &upstream_state,
+        )
+        .await;
+    }
     provider.shutdown.shutdown().await.unwrap();
     stop.cancel();
     server.await.unwrap().unwrap();
@@ -1434,16 +1477,17 @@ fn factory_for(f: &Fixture) -> Factory {
         path: f.temp.path().join("spill"),
         fail_spill: false,
     });
-    Factory {
-        deps: Arc::new(AgentDependencies {
+    Factory::new(
+        AgentDependencies {
             config: Arc::new(Config(object(json!({"steer": true, "retries": 1})))),
             provider: f.provider.clone(),
             tools: f.tools.clone(),
             cache: ports.clone(),
             spills: ports,
-        }),
-        workers: Arc::new(Semaphore::new(2)),
-    }
+        },
+        None,
+        Arc::default(),
+    )
 }
 
 #[tokio::test]
@@ -1960,7 +2004,10 @@ async fn sse_overflow(
         let cuts = owner.cuts.lock().unwrap();
         assert!(matches!(
             cuts[0].0.cause,
-            RefreshCause::ProviderRetry { attempt: Some(_) }
+            RefreshCause::ProviderRetry {
+                attempt: Some(_),
+                ..
+            }
         ));
         assert_eq!(cuts[1].0.cause, RefreshCause::Compaction);
     }
@@ -1970,4 +2017,542 @@ async fn sse_overflow(
             .is_some_and(|blocks| blocks.to_string().contains("draft from old attempt"))
     }));
     agent.close().await.unwrap();
+}
+
+fn new_with_history_owner(
+    deps: AgentDependencies,
+    owner: Arc<dyn HistoryOwner>,
+) -> Arc<dyn AgentFactory> {
+    let mut factory = Factory::new(deps, None, Arc::default());
+    factory.owner = Some(owner);
+    Arc::new(factory)
+}
+
+async fn real_retry_and_cancel(
+    scenario: &str,
+    root: &Path,
+    config: &Arc<crate::config::ConfigService>,
+    provider: &Arc<dyn ModelProvider>,
+    upstream: &Upstream,
+) {
+    const PARTIAL: &str = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"discarded draft\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"not-complete\",",
+        "\"function\":{\"name\":\"Write\",\"arguments\":\"{\"}}]}}]}\n\n",
+    );
+    let fixture = Fixture::new(Vec::new());
+    let owner = Arc::new(RefreshOwner::new(&fixture));
+    let ports = Arc::new(OptionalPorts {
+        path: root.join("spill"),
+        fail_spill: false,
+    });
+    let factory = new_integrated(
+        AgentDependencies {
+            config: config.clone(),
+            provider: provider.clone(),
+            tools: fixture.tools.clone(),
+            cache: ports.clone(),
+            spills: ports,
+        },
+        config.clone(),
+        owner.clone(),
+        Arc::default(),
+    )
+    .unwrap();
+    let mut opts = settings();
+    opts.model = config.current().unwrap().model(scenario).unwrap();
+    opts.tool_refs.clear();
+    let rules = fixture.temp.path().join("retry-rules.md");
+    tokio::fs::write(&rules, "rules before retry")
+        .await
+        .unwrap();
+    opts.rule_patterns.push("retry-rules.md".into());
+    opts.workspace = Some(fixture.temp.path().to_owned());
+    let cancel = CancellationToken::new();
+    let mut agent = factory
+        .open_controlled(
+            session(&fixture, fixture.log.clone(), opts.clone()),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let control = agent.session_control();
+    let refresh = Arc::new(Gate::default());
+    let stalled = Arc::new(Gate::default());
+    let mut replies = vec![match scenario {
+        "transport" => Reply::Raw(format!(
+            "{PARTIAL}data: {{\"error\":{{\"message\":\"temporary failure\"}}}}\n\n"
+        )),
+        "truncated-tools" => Reply::Raw(format!("{PARTIAL}data: [DONE]\n\n")),
+        "interrupted-stream" => Reply::Stalled(stalled.clone(), PARTIAL),
+        _ => Reply::Raw(PARTIAL.to_owned()),
+    }];
+    if matches!(scenario, "transport" | "incomplete" | "truncated-tools") {
+        replies.push(Reply::Complete("replacement", 15));
+    }
+    upstream.script(scenario, true, replies);
+    if scenario != "interrupted-stream" {
+        *owner.refresh_gate.lock().unwrap() = Some(refresh.clone());
+        owner.pending.lock().unwrap().push("still-queued".into());
+    }
+    let input = fixture.input(scenario);
+    let token = cancel.clone();
+    let task = tokio::spawn(async move {
+        let outcome = agent.run_turn(input, token).await;
+        (agent, outcome)
+    });
+    if scenario == "interrupted-stream" {
+        stalled.wait().await;
+        fixture.bus.wait_for("tool_call_stream").await;
+        cancel.cancel();
+    } else {
+        refresh.wait().await;
+        assert!(control.live_snapshot().blocks.is_empty());
+        assert_eq!(
+            fixture
+                .bus
+                .kinds()
+                .iter()
+                .filter(|kind| *kind == "text")
+                .count(),
+            1
+        );
+        {
+            let cuts = owner.cuts.lock().unwrap();
+            assert!(matches!(
+                cuts[0].0.cause,
+                RefreshCause::ProviderRetry {
+                    attempt: Some(1),
+                    reset: 1
+                }
+            ));
+            assert_eq!(cuts[0].1, ["still-queued"]);
+        }
+        if scenario == "incomplete" {
+            tokio::fs::write(&rules, "rules loaded during retry")
+                .await
+                .unwrap();
+            assert!(config.reload().await.unwrap().ok);
+        }
+        let receipt = if scenario == "incomplete" || scenario == "transport" {
+            opts.system_prompt = "settings queued at the draft cut".into();
+            Some(
+                control
+                    .queue_configuration(
+                        context("settings"),
+                        ConfigurationUpdate::Settings {
+                            settings: Box::new(opts),
+                            rebind_tools: false,
+                        },
+                        CancellationToken::new(),
+                    )
+                    .unwrap(),
+            )
+        } else {
+            if scenario == "interrupted-retry" {
+                cancel.cancel();
+            }
+            None
+        };
+        refresh.allow();
+        if scenario == "incomplete" {
+            tokio::time::timeout(TIMEOUT, receipt.unwrap().confirmed())
+                .await
+                .unwrap()
+                .unwrap();
+        } else if let Some(receipt) = receipt {
+            drop(receipt);
+        }
+    }
+    let (mut agent, result) = tokio::time::timeout(TIMEOUT, task).await.unwrap().unwrap();
+    let requests = upstream.requests_for(scenario);
+    let rows = fixture.log.all().await;
+    let assistant: Vec<_> = rows
+        .iter()
+        .filter(|row| row["role"] == "assistant")
+        .collect();
+    match scenario {
+        "interrupted-retry" => {
+            assert!(matches!(result.unwrap(), TurnOutcome::Interrupted));
+            assert_eq!(requests.len(), 1);
+            assert!(assistant.is_empty());
+        }
+        "interrupted-stream" => {
+            assert!(matches!(result.unwrap(), TurnOutcome::Interrupted));
+            assert_eq!(requests.len(), 1);
+            assert_eq!(
+                assistant[0]["content_blocks"],
+                json!([{"type":"text","text":"discarded draft"}])
+            );
+            assert_eq!(assistant[0]["stop_reason"], "interrupted");
+            stalled.allow();
+        }
+        scenario => {
+            let outcome = settled(result);
+            assert_eq!(outcome["result"], "replacement");
+            assert_eq!(outcome["num_turns"], 1);
+            assert_eq!(
+                outcome["usage"],
+                json!({"input_tokens":15,"output_tokens":7,"cached_tokens":4})
+            );
+            assert_eq!(requests.len(), 2);
+            assert_eq!(
+                assistant.len(),
+                if scenario == "truncated-tools" { 2 } else { 1 }
+            );
+            assert_eq!(
+                assistant.last().unwrap()["content_blocks"],
+                json!([{"type":"text","text":"replacement"}])
+            );
+            let visible = fixture.bus.kinds();
+            assert!(!visible.contains(&"llm_call_finished".into()));
+            assert!(!visible.contains(&"session_history_refreshed".into()));
+            assert_eq!(fixture.tools.invocations.load(Ordering::SeqCst), 0);
+            if scenario == "transport" {
+                assert_eq!(requests[0], requests[1]);
+                agent.take_up_configuration().await.unwrap();
+            } else if scenario == "incomplete" {
+                let system = requests[1]["messages"][0].to_string();
+                assert!(system.contains("settings queued at the draft cut"));
+                assert!(system.contains("rules loaded during retry"));
+            } else {
+                let saved = json!([{"type":"text","text":"discarded draft"}]);
+                assert_eq!(assistant[0]["content_blocks"], saved);
+                assert_eq!(
+                    requests[1]["messages"].as_array().unwrap().last().unwrap()["content"],
+                    json!([{"type":"text", "text":"discarded draft", "cache_control":{"type":"ephemeral"}}])
+                );
+                assert_eq!(
+                    visible
+                        .iter()
+                        .filter(|kind| *kind == "assistant_turn")
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+    Box::new(agent).close().await.unwrap();
+}
+
+#[tokio::test]
+async fn tool_switch_requires_a_confirmed_reminder_and_uses_the_current_permissions() {
+    let fixture = Fixture::new(vec![
+        text("first"),
+        call_script(vec![tool("remove", "write")]),
+        text("continued"),
+    ]);
+    let factory = factory_for(&fixture);
+    let token = CancellationToken::new();
+    let mut options = settings();
+    let mut agent = factory
+        .open_controlled(
+            session(&fixture, fixture.log.clone(), options.clone()),
+            &token,
+        )
+        .await
+        .unwrap();
+    let result = settled(agent.run_turn(fixture.input("first"), token.clone()).await);
+    fixture.owner_done(&result).await;
+    let control = agent.session_control();
+    let before = control.request_snapshot().unwrap();
+    options.tool_refs.clear();
+    *fixture.log.fault.lock().unwrap() = Some(("user", Fault::Rollback));
+    assert_eq!(
+        agent
+            .configure(options.clone(), &token)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Internal
+    );
+    assert!(Arc::ptr_eq(
+        &before.prefix.messages,
+        &control.request_snapshot().unwrap().prefix.messages
+    ));
+    assert_eq!(agent.tools[0].effective_llm_name(), "Write");
+    let receipt = control
+        .queue_configuration(
+            context("tool-change"),
+            ConfigurationUpdate::Settings {
+                settings: Box::new(options.clone()),
+                rebind_tools: true,
+            },
+            token.clone(),
+        )
+        .unwrap();
+    assert!(
+        matches!(control.queue_configuration(context("overload"), ConfigurationUpdate::Resources, token.clone()), Err(error) if error.kind == ErrorKind::Overloaded)
+    );
+    agent.take_up_configuration().await.unwrap();
+    receipt.confirmed().await.unwrap();
+    assert!(agent.tools.is_empty());
+    let after = control.request_snapshot().unwrap();
+    assert!(Arc::ptr_eq(&before.prefix.tools, &after.prefix.tools));
+    assert_eq!(
+        after.prefix.messages.len(),
+        before.prefix.messages.len() + 1
+    );
+    let result = settled(
+        agent
+            .run_turn(fixture.input("removed"), token.clone())
+            .await,
+    );
+    fixture.owner_done(&result).await;
+    assert_eq!(fixture.tools.invocations.load(Ordering::SeqCst), 0);
+    let rows = fixture.log.all().await;
+    let result = rows.iter().find(|row| row["role"] == "tool").unwrap();
+    assert_eq!(
+        result["content"],
+        "Error: unknown tool: Write, or you don't have permission to use it."
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.get("sender").is_some_and(|sender| sender == "system"))
+            .count(),
+        1
+    );
+    Box::new(agent).close().await.unwrap();
+    let agent = factory
+        .open_controlled(session(&fixture, fixture.log.clone(), options), &token)
+        .await
+        .unwrap();
+    assert!(
+        agent
+            .control()
+            .request_snapshot()
+            .unwrap()
+            .prefix
+            .tools
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn unknown_tool_reminder_write_fences_until_reopen() {
+    let fixture = Fixture::new(vec![text("first")]);
+    let factory = factory_for(&fixture);
+    let token = CancellationToken::new();
+    let mut options = settings();
+    let mut agent = factory
+        .open_controlled(
+            session(&fixture, fixture.log.clone(), options.clone()),
+            &token,
+        )
+        .await
+        .unwrap();
+    let result = settled(agent.run_turn(fixture.input("first"), token.clone()).await);
+    fixture.owner_done(&result).await;
+    let control = agent.session_control();
+    let before = control.request_snapshot().unwrap();
+    options.tool_refs.clear();
+    *fixture.log.fault.lock().unwrap() = Some(("user", Fault::Uncertain));
+    let receipt = control
+        .queue_configuration(
+            context("uncertain"),
+            ConfigurationUpdate::Settings {
+                settings: Box::new(options.clone()),
+                rebind_tools: false,
+            },
+            token.clone(),
+        )
+        .unwrap();
+    assert_eq!(
+        agent.take_up_configuration().await.unwrap_err().kind,
+        ErrorKind::WriteUncertain
+    );
+    let error = receipt.confirmed().await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::WriteUncertain);
+    let recovery = error
+        .source
+        .unwrap()
+        .downcast::<ToolChangeUncertain>()
+        .unwrap();
+    assert_eq!(
+        fixture.log.all().await.last().unwrap()["uuid"],
+        recovery.reminder_uuid
+    );
+    assert!(control.request_snapshot().is_err());
+    assert_eq!(before.prefix.tools.len(), 1);
+    assert_eq!(agent.tools.len(), 1);
+    assert!(
+        matches!(control.queue_configuration(context("fenced"), ConfigurationUpdate::Resources, token.clone()), Err(error) if error.kind == ErrorKind::Unavailable)
+    );
+    assert!(
+        matches!(agent.run_turn(fixture.input("isolated"), token.clone()).await, Err(error) if error.kind == ErrorKind::WriteUncertain)
+    );
+    Box::new(agent).close().await.unwrap();
+    let agent = factory
+        .open_controlled(session(&fixture, fixture.log.clone(), options), &token)
+        .await
+        .unwrap();
+    assert!(agent.tools.is_empty());
+    assert_eq!(
+        fixture
+            .log
+            .all()
+            .await
+            .iter()
+            .filter(|row| row.get("sender").is_some_and(|sender| sender == "system"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn configuration_receipts_distinguish_cancelled_taken_and_closed() {
+    let fixture = Fixture::new(Vec::new());
+    let token = CancellationToken::new();
+    let mut agent = factory_for(&fixture)
+        .open_controlled(session(&fixture, fixture.log.clone(), settings()), &token)
+        .await
+        .unwrap();
+    let control = agent.session_control();
+    let cancelled = control
+        .queue_configuration(
+            context("cancelled"),
+            ConfigurationUpdate::Resources,
+            token.clone(),
+        )
+        .unwrap();
+    token.cancel();
+    agent.take_up_configuration().await.unwrap();
+    assert_eq!(
+        cancelled.confirmed().await.unwrap_err().kind,
+        ErrorKind::Cancelled
+    );
+    let resources = control.installed_configuration().unwrap().resources;
+    assert!(resources.system_prompt.starts_with("system"));
+    let closed = control
+        .queue_configuration(
+            context("closing"),
+            ConfigurationUpdate::Resources,
+            CancellationToken::new(),
+        )
+        .unwrap();
+    drop(agent);
+    assert_eq!(
+        closed.confirmed().await.unwrap_err().kind,
+        ErrorKind::Unavailable
+    );
+    assert!(control.installed_configuration().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ask_claim_cannot_resolve_before_delivered_even_during_interrupt() {
+    let fixture = Fixture::new(vec![call_script(vec![tool("ordered", "ask")])]);
+    let cancel = CancellationToken::new();
+    let mut agent = factory_for(&fixture)
+        .open_controlled(session(&fixture, fixture.log.clone(), settings()), &cancel)
+        .await
+        .unwrap();
+    let control = agent.session_control();
+    let token = cancel.clone();
+    let input = fixture.input("ask-origin");
+    let task = tokio::spawn(async move { agent.run_turn(input, token).await });
+    fixture.bus.wait_for("ask").await;
+    let answer = || FeedbackAnswer {
+        context: context("ask-reply"),
+        tool_call_id: "ordered".into(),
+        content: "approved".into(),
+        origin_session_id: Some("other-session".into()),
+    };
+    let reply = CancellationToken::new();
+    let claim = control.prepare_answer(answer(), &reply).unwrap();
+    assert!(control.prepare_answer(answer(), &reply).is_err());
+    claim.cancel();
+    let error = control
+        .prepare_answer(answer(), &reply)
+        .unwrap()
+        .commit_after(|_| Err(GatewayError::new(ErrorKind::Lagged, "delivery rejected")))
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Lagged);
+    assert!(!fixture.bus.kinds().contains(&"ask_settled".into()));
+    control
+        .prepare_answer(answer(), &reply)
+        .unwrap()
+        .commit_after(|answer| {
+            assert_eq!(answer.context.request_id, "ask-reply");
+            assert_eq!(answer.context.client_id.as_deref(), Some("client"));
+            assert_eq!(answer.origin_session_id.as_deref(), Some("other-session"));
+            cancel.cancel();
+            assert!(
+                control
+                    .prepare_answer(
+                        FeedbackAnswer {
+                            context: context("racing"),
+                            tool_call_id: "ordered".into(),
+                            content: "other".into(),
+                            origin_session_id: None,
+                        },
+                        &reply
+                    )
+                    .is_err()
+            );
+            fixture.bus.publish(
+                Audience::Session,
+                event(&answer.context, "delivered", Document::new()),
+            )
+        })
+        .unwrap();
+    assert!(matches!(
+        task.await.unwrap().unwrap(),
+        TurnOutcome::Interrupted
+    ));
+    let kinds = fixture.bus.kinds();
+    let delivered = kinds.iter().position(|kind| kind == "delivered").unwrap();
+    let settled = kinds.iter().position(|kind| kind == "ask_settled").unwrap();
+    assert!(delivered < settled);
+    assert!(control.prepare_answer(answer(), &reply).is_err());
+    let rows = fixture.log.all().await;
+    let settled: Vec<_> = rows
+        .iter()
+        .filter(|row| row.get("type").is_some_and(|kind| kind == "ask_settled"))
+        .collect();
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0]["state"], "answered");
+    assert_eq!(settled[0]["answer"], "approved");
+}
+
+#[tokio::test]
+async fn tool_declarations_change_only_after_compaction_is_applied() {
+    let fixture = Fixture::new(vec![
+        text("first"),
+        text("<summary>rolled back</summary>"),
+        text("<summary>confirmed</summary>"),
+    ]);
+    let factory = factory_for(&fixture);
+    let token = CancellationToken::new();
+    let mut options = settings();
+    let mut agent = factory
+        .open_controlled(
+            session(&fixture, fixture.log.clone(), options.clone()),
+            &token,
+        )
+        .await
+        .unwrap();
+    let first = settled(agent.run_turn(fixture.input("first"), token.clone()).await);
+    fixture.owner_done(&first).await;
+    options.tool_refs.clear();
+    agent.configure(options, &token).await.unwrap();
+    let frozen = agent.control.request_snapshot().unwrap();
+    *fixture.log.fault.lock().unwrap() = Some(("user", Fault::Rollback));
+    assert!(
+        agent
+            .compact(context("rollback"), None, token.clone())
+            .await
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(
+        &frozen.prefix.tools,
+        &agent.control.request_snapshot().unwrap().prefix.tools
+    ));
+    agent
+        .compact(context("confirmed"), None, token)
+        .await
+        .unwrap();
+    let updated = agent.control.request_snapshot().unwrap();
+    assert_eq!(frozen.prefix.tools[0].effective_llm_name(), "Write");
+    assert!(updated.prefix.tools.is_empty());
+    assert!(updated.prefix.messages.iter().all(|message| !matches!(&message.content, ModelContent::User { text, .. } if text.starts_with("[System Reminder]"))));
 }

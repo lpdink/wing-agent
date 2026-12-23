@@ -22,7 +22,7 @@ use crate::boundary::{
 
 use super::{
     Runtime, cancelled, check_cancel,
-    control::{Control, Waiter},
+    control::{SessionControl, Waiter},
     elapsed_ms,
     history::{Journal, event, identified, media_value, message_record, object, retryable_write},
 };
@@ -33,7 +33,7 @@ const ASK_CANCEL: &str = "__wing_ask_cancelled__";
 
 struct Invocation {
     journal: Arc<Journal>,
-    control: Arc<Control>,
+    control: Arc<SessionControl>,
     context: RequestContext,
     tool_call_id: String,
     jobs: AsyncMutex<Option<JoinSet<()>>>,
@@ -203,6 +203,8 @@ impl Invocation {
                 deadline: None,
                 token: cancel.clone(),
                 lifetime: self.lifetime.clone(),
+                claim: None,
+                publishing: None,
             });
         }
         let ask = identified(event(
@@ -255,7 +257,17 @@ impl Invocation {
                 format!("Ask publication failed: {}", error.detail),
             )),
         };
-        // Close the receiver under the same lock used by answer, then honor any accepted reply.
+        // A synchronous delivered admission that already started owns this settlement.
+        let publishing = {
+            let mut waiters = self.control.waiters.lock().unwrap();
+            waiters.get_mut(&self.tool_call_id).and_then(|waiter| {
+                waiter.deadline = None;
+                waiter.publishing.take()
+            })
+        };
+        if let Some(publishing) = publishing {
+            let _ = publishing.await;
+        }
         let answer = {
             let mut waiters = self.control.waiters.lock().unwrap();
             waiters.remove(&self.tool_call_id);
