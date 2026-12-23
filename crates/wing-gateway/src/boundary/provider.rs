@@ -72,6 +72,11 @@ pub trait ModelProgress: Send + Sync {
     fn discarded_attempt(&self) -> Option<u32> {
         None
     }
+
+    /// The projected cache prefix used for every transport attempt of this call.
+    fn cache_parts(&self) -> Option<Arc<[CachePart]>> {
+        None
+    }
 }
 
 pub struct ModelCall {
@@ -196,7 +201,35 @@ pub struct ProviderCall {
 }
 
 #[async_trait]
-pub trait ModelProvider: Send + Sync {
+pub trait ModelLease: Send + Sync {
+    fn model(&self) -> &ModelBinding;
+
+    fn retry_policy(&self) -> Option<RetryPolicy> {
+        None
+    }
+
+    async fn generate_observed(
+        &self,
+        request: ModelRequest,
+        request_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<ProviderCall>;
+}
+
+#[async_trait]
+pub trait ModelProvider: Send + Sync + 'static {
+    /// Freezes the model metadata and routing before request preparation.
+    async fn prepare_model(
+        self: Arc<Self>,
+        installed: &ModelBinding,
+        _cancel: &CancellationToken,
+    ) -> Result<Arc<dyn ModelLease>> {
+        Ok(Arc::new(DirectModel {
+            owner: self,
+            model: installed.clone(),
+        }))
+    }
+
     async fn generate(&self, request: ModelRequest, cancel: CancellationToken)
     -> Result<ModelCall>;
 
@@ -233,6 +266,29 @@ pub trait ModelProvider: Send + Sync {
         _cancel: &CancellationToken,
     ) -> Result<RetryPolicy> {
         RetryPolicy::from_config(configured)
+    }
+}
+
+struct DirectModel<P: ?Sized> {
+    owner: Arc<P>,
+    model: ModelBinding,
+}
+
+#[async_trait]
+impl<P: ModelProvider + ?Sized> ModelLease for DirectModel<P> {
+    fn model(&self) -> &ModelBinding {
+        &self.model
+    }
+
+    async fn generate_observed(
+        &self,
+        request: ModelRequest,
+        request_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<ProviderCall> {
+        self.owner
+            .generate_observed(request, request_id, cancel)
+            .await
     }
 }
 

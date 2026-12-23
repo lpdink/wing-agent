@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Instant,
 };
 
@@ -12,12 +12,15 @@ use super::budget::{JSON_STRUCTURE_LIMIT, ResponseBudget, json_nodes};
 
 use crate::boundary::{
     Document, Result,
-    model::{ContentBlock, ToolCall},
+    model::{CachePart, ContentBlock, ToolCall},
     provider::{ModelFrame, ModelProgress, StreamSnapshot, ToolDelta, Usage},
 };
 
 #[derive(Default)]
-pub(super) struct Progress(pub(super) Mutex<Attempt>);
+pub(super) struct Progress(
+    pub(super) Mutex<Attempt>,
+    pub(super) OnceLock<Arc<[CachePart]>>,
+);
 
 #[derive(Default)]
 pub(super) struct Attempt {
@@ -31,6 +34,8 @@ pub(super) struct Attempt {
     anthropic_blocks: BTreeMap<u64, ContentBlock>,
     pending: IndexMap<u64, Pending>,
     pub(super) tool_attempted: bool,
+    pub(super) server_tool_attempted: bool,
+    pub(super) prior_server_tool_attempted: bool,
     pub(super) usage: Usage,
     pub(super) first: Option<Instant>,
     pub(super) usage_at: Option<Instant>,
@@ -397,6 +402,10 @@ impl Progress {
 }
 
 impl ModelProgress for Progress {
+    fn cache_parts(&self) -> Option<Arc<[CachePart]>> {
+        self.1.get().cloned()
+    }
+
     fn snapshot(&self) -> StreamSnapshot {
         let state = self.0.lock().expect("model progress lock");
         if let Some(sealed) = state.sealed.clone() {
@@ -808,7 +817,10 @@ impl Attempt {
                 }
                 self.first.get_or_insert_with(Instant::now);
             }
-            "server_tool_use" => self.tool_attempted = true,
+            "server_tool_use" => {
+                self.tool_attempted = true;
+                self.server_tool_attempted = true;
+            }
             _ => {
                 if let Some(block) = anthropic_block(data) {
                     self.pending.swap_remove(&index);

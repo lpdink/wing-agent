@@ -21,8 +21,12 @@ use tokio::{sync::Semaphore, task::JoinHandle};
 use uuid::Uuid;
 
 use crate::boundary::{
-    CancellationToken, Document, ErrorKind, GatewayError, Result, agent::AgentControl,
-    message::RequestContext, model::ModelMessage, provider::Usage, storage::HistoryLog,
+    CancellationToken, Document, ErrorKind, GatewayError, Result,
+    agent::AgentControl,
+    message::RequestContext,
+    model::ModelMessage,
+    provider::{ModelLease, Usage},
+    storage::HistoryLog,
 };
 
 pub(super) use aux_owner::AuxOwner;
@@ -729,6 +733,7 @@ impl Runtime {
         let end = if cut > 0 { uuid(cut) } else { String::new() };
         Ok(Plan {
             snapshot,
+            lease: None,
             records,
             start,
             end,
@@ -917,6 +922,24 @@ impl Runtime {
         forced: bool,
         cancel: &CancellationToken,
     ) -> Result<Option<usize>> {
+        self.pending_cut_at(
+            context,
+            input_tokens,
+            forced,
+            self.settings.model.context_window_tokens,
+            cancel,
+        )
+        .await
+    }
+
+    async fn pending_cut_at(
+        &mut self,
+        context: &RequestContext,
+        input_tokens: u64,
+        forced: bool,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Option<usize>> {
         self.collect_candidate(context, forced, cancel).await?;
         if self.compaction.aux_uncertain || self.compaction.retired() {
             return Ok(None);
@@ -935,7 +958,6 @@ impl Runtime {
             self.window.estimate.saturating_add(input_tokens),
             |(_, tokens)| tokens,
         );
-        let limit = self.settings.model.context_window_tokens;
         Ok((forced || (limit > 0 && tokens >= limit as u64)).then_some(cut))
     }
 
@@ -1038,6 +1060,7 @@ impl Runtime {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) async fn prepare_window(
         &mut self,
         context: &RequestContext,
@@ -1048,6 +1071,7 @@ impl Runtime {
             .await
     }
 
+    #[cfg(test)]
     pub(in crate::agent) async fn prepare_window_with_slots(
         &mut self,
         context: &RequestContext,
@@ -1055,18 +1079,52 @@ impl Runtime {
         cancel: &CancellationToken,
         slots: &'static Semaphore,
     ) -> Result<()> {
+        let lease = self
+            .factory
+            .deps
+            .provider
+            .clone()
+            .prepare_model(&self.settings.model, cancel)
+            .await?;
+        self.prepare_window_using(context, just_compacted, cancel, slots, lease)
+            .await
+    }
+
+    pub(super) async fn prepare_leased_window(
+        &mut self,
+        context: &RequestContext,
+        just_compacted: bool,
+        cancel: &CancellationToken,
+        lease: Arc<dyn ModelLease>,
+    ) -> Result<()> {
+        self.prepare_window_using(context, just_compacted, cancel, &BACKGROUND_SLOTS, lease)
+            .await
+    }
+
+    async fn prepare_window_using(
+        &mut self,
+        context: &RequestContext,
+        just_compacted: bool,
+        cancel: &CancellationToken,
+        slots: &'static Semaphore,
+        lease: Arc<dyn ModelLease>,
+    ) -> Result<()> {
         check_cancel(cancel)?;
         if just_compacted {
             return Ok(());
         }
-        if let Some(cut) = self.pending_cut(context, 0, false, cancel).await? {
+        let model = lease.model();
+        let window = model.context_window_tokens;
+        if let Some(cut) = self
+            .pending_cut_at(context, 0, false, window, cancel)
+            .await?
+        {
             self.apply_pending(context, cut, Vec::new(), cancel).await?;
             self.refresh_history(context, RefreshCause::Compaction, Vec::new())
                 .await?;
             return Ok(());
         }
-        let window = self.settings.model.context_window_tokens;
-        let early = window.saturating_sub(self.settings.model.keep_recent_tokens);
+        let early = window.saturating_sub(model.keep_recent_tokens);
         if early == 0 && window > 0 {
             return Err(GatewayError::new(
                 ErrorKind::InvalidInput,
@@ -1102,7 +1160,8 @@ impl Runtime {
             );
             return Ok(());
         };
-        let plan = self.plan_compaction(cut, None)?;
+        let mut plan = self.plan_compaction(cut, None)?;
+        plan.lease = Some(lease);
         let compactor = self.compactor(context, "auto");
         let stop = self
             .compaction

@@ -16,7 +16,7 @@ use crate::boundary::{
     event::{Audience, EventSink},
     message::RequestContext,
     model::{CachePart, ContentBlock, ModelContent, ModelMessage},
-    provider::{CacheObservation, ModelFrame, ModelRequest, ProviderFrame, Usage},
+    provider::{CacheObservation, ModelFrame, ModelLease, ModelRequest, ProviderFrame, Usage},
 };
 
 use super::{
@@ -243,9 +243,16 @@ pub(super) async fn run(
     let token = cancel.child_token();
     let _stop_on_drop = token.clone().drop_guard();
     events.emit("aside_started", Document::new());
-    let provider = snapshot.model.provider_name.clone();
-    let model = snapshot.model.model_name.clone();
     let started = Instant::now();
+    let lease = factory
+        .deps
+        .provider
+        .clone()
+        .prepare_model(&snapshot.model, &token)
+        .await
+        .map_err(|error| events.failed(error))?;
+    let provider = lease.model().provider_name.clone();
+    let model = lease.model().model_name.clone();
     let request = ModelRequest {
         snapshot: snapshot.prefix,
         tail: Some(ModelMessage {
@@ -256,7 +263,7 @@ pub(super) async fn run(
                 origin_session_id: None,
             },
         }),
-        model: snapshot.model,
+        model: lease.model().clone(),
         session_id: Some(context.session_id.clone()),
         media: Some(files),
         thinking: snapshot.thinking,
@@ -264,7 +271,7 @@ pub(super) async fn run(
         stream: true,
         cache_probe: true,
     };
-    let generation = generate(factory, request, &token, &mut events)
+    let generation = generate(lease.as_ref(), request, &token, &mut events)
         .await
         .map_err(|error| events.failed(error))?;
     let duration = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -362,7 +369,7 @@ struct Generation {
 }
 
 async fn generate(
-    factory: &Factory,
+    lease: &dyn ModelLease,
     request: ModelRequest,
     cancel: &CancellationToken,
     events: &mut Events,
@@ -370,7 +377,7 @@ async fn generate(
     let mut call = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(interrupted()),
-        call = factory.deps.provider.generate_observed(request, Some(events.context.request_id.clone()), cancel.clone()) => call?,
+        call = lease.generate_observed(request, Some(events.context.request_id.clone()), cancel.clone()) => call?,
     };
     let mut latest = Usage::default();
     let mut stop_reason = None;

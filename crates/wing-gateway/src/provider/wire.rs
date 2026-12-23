@@ -1,4 +1,4 @@
-use std::{collections::HashMap, io};
+use std::{collections::HashMap, io, sync::Arc};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -18,7 +18,7 @@ use super::{
 
 pub(super) struct Payload {
     pub(super) body: bytes::Bytes,
-    pub(super) parts: Vec<CachePart>,
+    pub(super) parts: Arc<[CachePart]>,
     pub(super) thinking_beta: bool,
     pub(super) message_count: usize,
 }
@@ -590,7 +590,7 @@ pub(super) fn build(
     let body = encode_body(&body, cap.min(MAX_REQUEST_BYTES))?;
     Ok(Payload {
         body,
-        parts,
+        parts: parts.into(),
         thinking_beta,
         message_count,
     })

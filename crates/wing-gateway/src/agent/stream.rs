@@ -7,11 +7,12 @@ use tokio::time::Instant;
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, Result,
     agent::AgentControl,
+    config::ModelBinding,
     message::RequestContext,
-    model::{ContentBlock, ToolCall},
+    model::{CachePart, ContentBlock, ToolCall},
     provider::{
-        CacheObservation, ModelFrame, ModelProgress, ModelRequest, ProviderCall, ProviderFrame,
-        RetryNotice, StreamSnapshot, Usage,
+        CacheObservation, ModelFrame, ModelLease, ModelProgress, ModelRequest, ProviderCall,
+        ProviderFrame, RetryNotice, StreamSnapshot, Usage,
     },
 };
 
@@ -31,6 +32,7 @@ const MAX_STREAM_FRAMES: usize = 262_144;
 #[derive(Default)]
 pub(super) struct Generated {
     pub(super) blocks: Vec<ContentBlock>,
+    pub(super) model: Option<ModelBinding>,
     pub(super) usage: Option<Usage>,
     pub(super) stop_reason: Option<String>,
     attempted_tools: bool,
@@ -163,32 +165,45 @@ impl Runtime {
         mut just_compacted: bool,
         cancel: &CancellationToken,
     ) -> Result<Generation> {
-        self.refresh_request_configuration(None, cancel).await?;
-        let provider = self
-            .factory
-            .deps
-            .config
-            .runtime_provider(&self.settings.model.provider_name)?;
-        let policy = self
-            .factory
-            .deps
-            .provider
-            .generation_retry_policy(&provider, cancel)
-            .await?;
-        for attempt in 0..=policy.max_retries {
+        for attempt in 0.. {
             if attempt > 0 {
                 check_cancel(cancel)?;
                 self.take_configuration(false).await?;
                 if !self.can_call(turn.rounds) {
                     return Ok(Generation::MaxTurns);
                 }
-                self.refresh_request_configuration(None, cancel).await?;
             }
-            self.prepare_window(context, std::mem::take(&mut just_compacted), cancel)
+            self.refresh_request_configuration(None, cancel).await?;
+            let port = self.factory.deps.provider.clone();
+            let lease = port
+                .clone()
+                .prepare_model(&self.settings.model, cancel)
                 .await?;
+            let policy = match lease.retry_policy() {
+                Some(policy) => policy,
+                None => {
+                    let configured = self
+                        .factory
+                        .deps
+                        .config
+                        .runtime_provider(&lease.model().provider_name)?;
+                    port.generation_retry_policy(&configured, cancel).await?
+                }
+            };
+            self.prepare_leased_window(
+                context,
+                std::mem::take(&mut just_compacted),
+                cancel,
+                lease.clone(),
+            )
+            .await?;
             self.journal.reset_draft();
-            let (problem, provider_attempt) = match self.generate(context, cancel).await? {
+            let (problem, provider_attempt) = match self
+                .generate(context, lease.as_ref(), cancel)
+                .await?
+            {
                 Generation::Complete(mut generated) => {
+                    generated.model = Some(lease.model().clone());
                     if generated.valid {
                         return Ok(Generation::Complete(generated));
                     }
@@ -210,14 +225,23 @@ impl Runtime {
                         )
                     }
                 }
-                interrupted @ Generation::Interrupted { .. } => return Ok(interrupted),
+                Generation::Interrupted {
+                    mut partial,
+                    terminal_error,
+                } => {
+                    partial.model = Some(lease.model().clone());
+                    return Ok(Generation::Interrupted {
+                        partial,
+                        terminal_error,
+                    });
+                }
                 Generation::Incomplete { attempt } => (
                     "Provider stream ended without authoritative content blocks.",
                     attempt,
                 ),
                 Generation::MaxTurns => unreachable!("only the retry loop checks the turn limit"),
             };
-            if attempt == policy.max_retries {
+            if attempt >= policy.max_retries {
                 self.discard_terminal_draft(context, provider_attempt).await;
                 if let Some(owner) = &self.compaction.owner {
                     owner.generation_retry(true);
@@ -260,24 +284,21 @@ impl Runtime {
     async fn generate(
         &mut self,
         context: &RequestContext,
+        lease: &dyn ModelLease,
         cancel: &CancellationToken,
     ) -> Result<Generation> {
-        self.refresh_request_configuration(None, cancel).await?;
         self.control.set_progress(None);
         self.provider_attempt = None;
         let snapshot = self.control.request_snapshot()?;
         let child = cancel.child_token();
         let _cancel_on_return = child.clone().drop_guard();
         let started = Instant::now();
-        let call = self
-            .factory
-            .deps
-            .provider
+        let call = lease
             .generate_observed(
                 ModelRequest {
                     snapshot: snapshot.prefix,
                     tail: None,
-                    model: snapshot.model,
+                    model: lease.model().clone(),
                     session_id: Some(context.session_id.clone()),
                     media: Some(self.files.clone()),
                     thinking: snapshot.thinking,
@@ -299,6 +320,7 @@ impl Runtime {
         let mut seen_attempt = None;
         let mut waiting_for_retry = false;
         let mut latest_usage = None;
+        let mut usage_reported = false;
         let mut stop = None;
         let mut bytes = 0_usize;
         let mut frames = 0_usize;
@@ -427,7 +449,24 @@ impl Runtime {
                         ]),
                     ))?;
                 }
-                ModelFrame::Usage(usage) => merge_usage(&mut latest_usage, &mut stop, usage),
+                ModelFrame::Usage(usage) => {
+                    if !usage_reported
+                        && has_usage(&usage)
+                        && let Some(parts) = call.progress.cache_parts()
+                    {
+                        self.publish_usage(
+                            context,
+                            lease.model(),
+                            &usage,
+                            &parts,
+                            elapsed_ms(started),
+                            cancel,
+                        )
+                        .await;
+                        usage_reported = true;
+                    }
+                    merge_usage(&mut latest_usage, &mut stop, usage);
+                }
                 ModelFrame::Completed {
                     blocks,
                     usage,
@@ -449,7 +488,8 @@ impl Runtime {
                                 }));
                                 let unfinished_tools = progress.unfinished_tool_calls;
                                 let attempted_tools = tool_attempted || unfinished_tools > 0;
-                                let (valid, has_text) = validate_blocks(&blocks, attempted_tools);
+                                let (valid, has_text) =
+                                    validate_blocks(&blocks, unfinished_tools > 0);
                                 Ok((
                                     blocks,
                                     frozen,
@@ -461,67 +501,30 @@ impl Runtime {
                             },
                         )
                         .await?;
-                    let duration = elapsed_ms(started);
                     merge_usage(&mut latest_usage, &mut stop, usage);
-                    if let Some(usage) = &latest_usage {
-                        let model = self.settings.model.model_name.clone();
-                        let provider = self.settings.model.provider_name.clone();
-                        let mut fields = usage_document(usage);
-                        fields.shift_remove("request_id");
-                        if let Some(reason) = &stop {
-                            fields.insert("stop_reason".into(), json!(reason));
+                    if let Some(usage) = &mut latest_usage {
+                        usage.stop_reason.clone_from(&stop);
+                        if !usage_reported {
+                            self.publish_usage(
+                                context,
+                                lease.model(),
+                                usage,
+                                &cache_parts,
+                                elapsed_ms(started),
+                                cancel,
+                            )
+                            .await;
                         }
-                        fields.extend(object(json!({"provider": provider, "duration_ms": duration, "cache_verdict": "", "cache_diverged": ""})));
-                        if !cache_parts.is_empty() {
-                            match self
-                                .factory
-                                .deps
-                                .cache
-                                .record(
-                                    CacheObservation {
-                                        session_id: context.session_id.clone(),
-                                        parts: cache_parts,
-                                        purpose: "main".into(),
-                                        model,
-                                        provider,
-                                        prompt_tokens: usage.prompt_tokens,
-                                        cached_tokens: usage.cached_tokens,
-                                        advance_head: true,
-                                    },
-                                    cancel,
-                                )
-                                .await
-                            {
-                                Ok(Some(observed)) => {
-                                    for (key, wire) in [
-                                        ("expected", "cache_expected_tokens"),
-                                        ("verdict", "cache_verdict"),
-                                        ("diverged", "cache_diverged"),
-                                    ] {
-                                        if let Some(value) = observed.get(key) {
-                                            fields.insert(wire.into(), value.clone());
-                                        }
-                                    }
-                                }
-                                Ok(None) => {}
-                                Err(error) => {
-                                    self.publish_failure(
-                                        context,
-                                        &GatewayError::new(
-                                            error.kind,
-                                            "Main model cache observation could not be recorded.",
-                                        ),
-                                    );
-                                }
-                            }
-                        }
-                        let _ = self
-                            .journal
-                            .publish(event(context, "llm_call_metrics", fields));
+                        let _ = self.journal.publish(event(
+                            context,
+                            "llm_call_finished",
+                            object(json!({"stop_reason": stop})),
+                        ));
                     }
                     self.control.set_progress(Some(frozen));
                     return Ok(Generation::Complete(Generated {
                         blocks,
+                        model: None,
                         usage: latest_usage,
                         stop_reason: stop,
                         attempted_tools,
@@ -534,6 +537,71 @@ impl Runtime {
             }
         }
     }
+    async fn publish_usage(
+        &self,
+        context: &RequestContext,
+        model: &ModelBinding,
+        usage: &Usage,
+        parts: &[CachePart],
+        duration: u64,
+        cancel: &CancellationToken,
+    ) {
+        let mut fields = usage_document(usage);
+        fields.shift_remove("request_id");
+        if usage.model.is_empty() {
+            fields.insert("model".into(), json!(model.model_name));
+        }
+        fields.extend(object(
+            json!({"provider": model.provider_name, "duration_ms": duration,
+            "cache_verdict": "", "cache_diverged": ""}),
+        ));
+        if !parts.is_empty() {
+            match self
+                .factory
+                .deps
+                .cache
+                .record(
+                    CacheObservation {
+                        session_id: context.session_id.clone(),
+                        parts: parts.to_vec(),
+                        purpose: "main".into(),
+                        model: model.model_name.clone(),
+                        provider: model.provider_name.clone(),
+                        prompt_tokens: usage.prompt_tokens,
+                        cached_tokens: usage.cached_tokens,
+                        advance_head: true,
+                    },
+                    cancel,
+                )
+                .await
+            {
+                Ok(Some(observed)) => {
+                    for (key, wire) in [
+                        ("expected", "cache_expected_tokens"),
+                        ("verdict", "cache_verdict"),
+                        ("diverged", "cache_diverged"),
+                    ] {
+                        if let Some(value) = observed.get(key) {
+                            fields.insert(wire.into(), value.clone());
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(error) if error.kind == ErrorKind::Cancelled && cancel.is_cancelled() => return,
+                Err(error) => self.publish_failure(
+                    context,
+                    &GatewayError::new(
+                        error.kind,
+                        "Main model cache observation could not be recorded.",
+                    ),
+                ),
+            }
+        }
+        let _ = self
+            .journal
+            .publish(event(context, "llm_call_metrics", fields));
+    }
+
     pub(super) fn publish_delta(&self, event: crate::boundary::event::Event) -> Result<()> {
         self.journal.publish(event).map_err(|error| {
             GatewayError::new(
@@ -640,7 +708,7 @@ impl ModelProgress for AttemptProgress {
     }
 }
 
-fn validate_blocks(blocks: &[ContentBlock], attempted_tools: bool) -> (bool, bool) {
+fn validate_blocks(blocks: &[ContentBlock], unfinished_tools: bool) -> (bool, bool) {
     let has_text = blocks
         .iter()
         .any(|block| matches!(block, ContentBlock::Text(text) if !text.trim().is_empty()));
@@ -652,7 +720,7 @@ fn validate_blocks(blocks: &[ContentBlock], attempted_tools: bool) -> (bool, boo
             return (false, has_text);
         }
     }
-    (!ids.is_empty() || (has_text && !attempted_tools), has_text)
+    (!ids.is_empty() || (has_text && !unfinished_tools), has_text)
 }
 
 fn measure_blocks(blocks: &[ContentBlock]) -> Result<usize> {
@@ -696,9 +764,13 @@ fn merge_usage(latest: &mut Option<Usage>, stop: &mut Option<String>, usage: Usa
     if usage.stop_reason.is_some() {
         stop.clone_from(&usage.stop_reason);
     }
-    if usage.prompt_tokens > 0 || usage.completion_tokens > 0 || usage.cached_tokens > 0 {
+    if has_usage(&usage) {
         *latest = Some(usage);
     }
+}
+
+fn has_usage(usage: &Usage) -> bool {
+    usage.prompt_tokens > 0 || usage.completion_tokens > 0 || usage.cached_tokens > 0
 }
 
 fn partial(mut blocks: Vec<ContentBlock>, usage: Option<Usage>) -> Generated {

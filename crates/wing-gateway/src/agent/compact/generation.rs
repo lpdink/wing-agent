@@ -8,7 +8,7 @@ use crate::boundary::{
     agent::AgentRequestSnapshot,
     message::RequestContext,
     model::{ContentBlock, ModelContent, ModelMessage},
-    provider::{CacheObservation, ModelFrame, ModelRequest, ProviderFrame, Usage},
+    provider::{CacheObservation, ModelFrame, ModelLease, ModelRequest, ProviderFrame, Usage},
 };
 
 use super::super::{
@@ -25,6 +25,7 @@ const MAX_SUMMARY_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) struct Plan {
     pub(super) snapshot: AgentRequestSnapshot,
+    pub(super) lease: Option<Arc<dyn ModelLease>>,
     pub(super) records: Vec<Arc<Document>>,
     pub(super) start: String,
     pub(super) end: String,
@@ -86,11 +87,23 @@ impl Compactor {
     ) -> Result<Candidate> {
         let Plan {
             mut snapshot,
+            lease,
             records,
             start,
             end,
             instruction,
         } = plan;
+        let lease = match lease {
+            Some(lease) => lease,
+            None => {
+                self.factory
+                    .deps
+                    .provider
+                    .clone()
+                    .prepare_model(&snapshot.model, cancel)
+                    .await?
+            }
+        };
         let count = records.len();
         let original = snapshot.prefix.messages.clone();
         snapshot.prefix.messages = history::compute_bulk(cancel, move || {
@@ -101,14 +114,11 @@ impl Compactor {
                 .collect())
         })
         .await?;
-        let provider_name = snapshot.model.provider_name.clone();
-        let model_name = snapshot.model.model_name.clone();
+        let provider_name = lease.model().provider_name.clone();
+        let model_name = lease.model().model_name.clone();
         let token = cancel.child_token();
         let _stop = token.clone().drop_guard();
-        let mut call = self
-            .factory
-            .deps
-            .provider
+        let mut call = lease
             .generate_observed(
                 ModelRequest {
                     snapshot: snapshot.prefix,
@@ -120,7 +130,7 @@ impl Compactor {
                             origin_session_id: None,
                         },
                     }),
-                    model: snapshot.model,
+                    model: lease.model().clone(),
                     session_id: Some(self.context.session_id.clone()),
                     media: None,
                     thinking: snapshot.thinking,

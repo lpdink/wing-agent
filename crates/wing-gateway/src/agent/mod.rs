@@ -250,7 +250,12 @@ impl Factory {
     ) -> Result<Runtime> {
         check_cancel(cancel)?;
         let (config, generation) = self.configuration()?;
-        self.check_provider(config.as_ref(), &session.settings.model.provider_name)?;
+        self.check_provider(
+            config.as_ref(),
+            &session.settings.model.provider_name,
+            cancel,
+        )
+        .await?;
         let steer = prompt::steer(config.as_ref());
         let tools = self.resolve_tools(&session.settings)?;
         let prompt = self
@@ -659,7 +664,15 @@ impl Runtime {
                 }
                 other => other?,
             };
-            let generation_settings = self.settings.clone();
+            let mut generation_settings = self.settings.clone();
+            let called_model = match &generated {
+                Generation::Complete(generated) => generated.model.as_ref(),
+                Generation::Interrupted { partial, .. } => partial.model.as_ref(),
+                _ => None,
+            };
+            if let Some(model) = called_model {
+                Arc::make_mut(&mut generation_settings).model = model.clone();
+            }
             let generated = match generated {
                 Generation::Complete(generated) => generated,
                 Generation::Interrupted {
@@ -1023,7 +1036,12 @@ impl Runtime {
 
     async fn commit_rejected_text(&mut self, generated: Generated) -> Result<()> {
         let token = CancellationToken::new();
-        let model = self.settings.model.model_name.clone();
+        let model = generated
+            .model
+            .as_ref()
+            .unwrap_or(&self.settings.model)
+            .model_name
+            .clone();
         let workspace = self.settings.workspace.clone();
         let (record, tokens) = compute(&self.factory.workers, &token, move || {
             Ok((

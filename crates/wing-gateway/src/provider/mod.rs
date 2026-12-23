@@ -24,7 +24,7 @@ use tracing::{Instrument, instrument::WithSubscriber};
 use crate::boundary::{
     CancellationToken, ErrorKind, GatewayError, Managed, Result, Shutdown,
     config::{ConfigSnapshot, ConfigSource, ModelBinding, ProviderConfig},
-    provider::{CacheLedger, ModelCall, ModelProvider, ModelRequest, StreamSnapshot},
+    provider::{CacheLedger, ModelCall, ModelLease, ModelProvider, ModelRequest, StreamSnapshot},
     storage::Database,
 };
 
@@ -82,12 +82,13 @@ pub struct ProviderView {
     pub reasoning_effort: Option<String>,
 }
 
-pub struct ProviderLease<'a> {
-    owner: &'a Provider,
+pub struct ProviderLease {
+    owner: Arc<Provider>,
     model: ModelBinding,
     selected: SelectedTransport,
 }
 
+#[derive(Clone)]
 struct SelectedTransport {
     transport: Arc<Transport>,
     images: ImagePolicy,
@@ -101,7 +102,7 @@ pub async fn validate_transport(config: Arc<ProviderConfig>, preset: &str) -> Re
         .map_err(|_| GatewayError::new(ErrorKind::Internal, "provider validation task failed"))?
 }
 
-impl ProviderLease<'_> {
+impl ProviderLease {
     pub fn model(&self) -> &ModelBinding {
         &self.model
     }
@@ -111,7 +112,7 @@ impl ProviderLease<'_> {
     }
 
     pub async fn generate_observed(
-        self,
+        &self,
         mut request: ModelRequest,
         request_id: Option<String>,
         cancel: CancellationToken,
@@ -124,10 +125,36 @@ impl ProviderLease<'_> {
                 "model request does not match its provider lease",
             ));
         }
-        request.model = self.model;
+        request.model = self.model.clone();
         self.owner
-            .generate_call(request, request_id, cancel, true, Some(self.selected))
+            .generate_call(
+                request,
+                request_id,
+                cancel,
+                true,
+                Some(self.selected.clone()),
+            )
             .await
+    }
+}
+
+#[async_trait]
+impl ModelLease for ProviderLease {
+    fn model(&self) -> &ModelBinding {
+        self.model()
+    }
+
+    fn retry_policy(&self) -> Option<RetryPolicy> {
+        Some(self.selected.transport.retry_policy)
+    }
+
+    async fn generate_observed(
+        &self,
+        request: ModelRequest,
+        request_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<ProviderCall> {
+        ProviderLease::generate_observed(self, request, request_id, cancel).await
     }
 }
 
@@ -193,10 +220,10 @@ impl Provider {
 
     /// Resolves an already installed session binding against one accepted pool cut.
     pub async fn lease_model(
-        &self,
+        self: &Arc<Self>,
         installed: &ModelBinding,
         cancel: &CancellationToken,
-    ) -> Result<ProviderLease<'_>> {
+    ) -> Result<ProviderLease> {
         self.follow_source(cancel).await?;
         if cancel.is_cancelled() {
             return Err(cancelled());
@@ -207,18 +234,17 @@ impl Provider {
             .current
             .as_ref()
             .expect("initialized provider configuration");
-        let images = ImagePolicy::from_config(snapshot.effective());
         let model = installed
             .model_id
             .as_deref()
             .and_then(|id| snapshot.model(id).ok())
             .filter(|resolved| resolved.provider_name == installed.provider_name)
             .unwrap_or_else(|| installed.clone());
-        let transport = registry.transport(&model.provider_name)?;
+        let selected = registry.transport(&model.provider_name)?;
         Ok(ProviderLease {
-            owner: self,
+            owner: self.clone(),
             model,
-            selected: SelectedTransport { transport, images },
+            selected,
         })
     }
 
@@ -285,16 +311,7 @@ impl Provider {
                 transport,
             } = match selected {
                 Some(selected) => selected,
-                None => SelectedTransport {
-                    images: ImagePolicy::from_config(
-                        registry
-                            .current
-                            .as_ref()
-                            .expect("initialized provider configuration")
-                            .effective(),
-                    ),
-                    transport: registry.transport(&identity.provider)?,
-                },
+                None => registry.transport(&identity.provider)?,
             };
             let inflight = registry.admit(self.registry.clone(), identity.provider.clone());
             Ok((policy, transport, inflight))
@@ -366,6 +383,7 @@ impl Provider {
                         })?;
                         Ok::<_, GatewayError>((payload, slot))
                     }).await.map_err(|_| GatewayError::new(ErrorKind::Internal, "model request preparation task failed"))??;
+                    worker_progress.1.get_or_init(|| payload.parts.clone());
                     transport.run(Call { progress: &worker_progress, frames: &sender, payload: &payload, streaming, tracker: &tracker, preparation: &preparation, incoming_bytes: &incoming_bytes, observation: &observation, acknowledge_retry }).await
                 } => result,
             };
@@ -422,6 +440,14 @@ impl Provider {
 
 #[async_trait]
 impl ModelProvider for Provider {
+    async fn prepare_model(
+        self: Arc<Self>,
+        installed: &ModelBinding,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<dyn ModelLease>> {
+        Ok(Arc::new(self.lease_model(installed, cancel).await?))
+    }
+
     async fn generate(
         &self,
         request: ModelRequest,

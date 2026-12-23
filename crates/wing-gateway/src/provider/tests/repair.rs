@@ -781,3 +781,78 @@ async fn projection_reserves_encoded_bytes_only_for_retained_images() {
         provider.shutdown.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn read_only_retry_retains_server_tool_attempt_without_a_local_tool() {
+    let mut server = Server::start([
+        Reply::sse([
+            event(json!({"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use"}})),
+            event(json!({"type":"error","error":{"type":"overloaded_error"}})),
+        ]),
+        anthropic_text("retried text"),
+    ]).await;
+    let provider = managed(config(
+        &server.url(""),
+        Protocol::Anthropic,
+        json!({"max_retries":1,"max_retry_delay":0}),
+    ));
+    let mut call = provider
+        .port
+        .generate_for_request(
+            request("dream", vec![]),
+            Some("dream-rid"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let (blocks, _, attempted, _) = completed(&mut call).await;
+    assert!(matches!(blocks.as_slice(), [ContentBlock::Text(text)] if text == "retried text"));
+    assert!(attempted);
+    assert_eq!(call.progress.snapshot().unfinished_tool_calls, 0);
+    assert_eq!(server.seen().await.body, server.seen().await.body);
+}
+
+#[tokio::test]
+async fn terminal_diagnostic_keeps_short_provider_reason_and_hides_transport_secrets() {
+    let mut server = Server::start([
+        Reply {
+            chunks: vec![Bytes::from_static(b"upstream rejected this input")],
+            ..Reply::json(Value::Null, 400)
+        },
+        Reply::json(
+            json!({"error":{"message":"invalid input from querysecret"}}),
+            422,
+        ),
+        Reply::json(
+            json!({"error":{"message":"fragmentsecret shown here"}}),
+            422,
+        ),
+        Reply::json(json!({"error":{"message":SECRET}}), 400),
+    ])
+    .await;
+    let provider = managed(config(
+        &server.url("/v1?route=querysecret#fragmentsecret"),
+        Protocol::OpenAi,
+        json!({"max_retries":2}),
+    ));
+    for reason in [Some("upstream rejected this input"), None, None, None] {
+        let mut call = start(
+            &provider,
+            request("diagnostic", vec![]),
+            CancellationToken::new(),
+        )
+        .await;
+        let detail = failure(&mut call).await.detail;
+        if let Some(reason) = reason {
+            assert!(detail.ends_with(reason), "{detail}");
+        }
+        for secret in [SECRET, "querysecret", "fragmentsecret"] {
+            assert!(!detail.contains(secret), "{detail}");
+        }
+        assert_eq!(
+            server.seen().await.path,
+            "/v1/chat/completions?route=querysecret"
+        );
+    }
+    assert!(server.seen.try_recv().is_err());
+}

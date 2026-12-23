@@ -58,6 +58,13 @@ fn config_error(field: &'static str) -> GatewayError {
     )
 }
 
+fn invalid_url() -> GatewayError {
+    GatewayError::new(
+        ErrorKind::InvalidInput,
+        "InvalidURL: invalid upstream provider configuration (base_url)",
+    )
+}
+
 fn seconds(config: &ProviderConfig, field: &'static str, default: f64) -> Result<Duration> {
     let number = config
         .options
@@ -76,13 +83,13 @@ impl Transport {
         preset: &str,
         generation: Option<u64>,
     ) -> Result<Self> {
-        let mut endpoint = Url::parse(&config.base_url).map_err(|_| config_error("base_url"))?;
+        let mut endpoint = Url::parse(&config.base_url).map_err(|_| invalid_url())?;
         if !matches!(endpoint.scheme(), "http" | "https")
             || endpoint.host().is_none()
             || !endpoint.username().is_empty()
             || endpoint.password().is_some()
         {
-            return Err(config_error("base_url"));
+            return Err(invalid_url());
         }
         let protocol = config.protocol;
         let suffix = if protocol == ProviderProtocol::OpenAi {
@@ -91,9 +98,7 @@ impl Transport {
             "v1/messages"
         };
         {
-            let mut segments = endpoint
-                .path_segments_mut()
-                .map_err(|_| config_error("base_url"))?;
+            let mut segments = endpoint.path_segments_mut().map_err(|_| invalid_url())?;
             segments.pop_if_empty();
             for segment in suffix.split('/') {
                 segments.push(segment);
@@ -185,7 +190,10 @@ impl Transport {
             let slot = call.reserve().await?;
             {
                 let mut state = call.progress.0.lock().expect("model progress lock");
+                let prior_server_tool_attempted =
+                    state.prior_server_tool_attempted || state.server_tool_attempted;
                 *state = Default::default();
+                state.prior_server_tool_attempted = prior_server_tool_attempted;
                 state.number = Some(attempt);
                 state.budget = Some(budget.clone());
                 state.usage.model = call.observation.identity.model.clone();
@@ -293,7 +301,7 @@ impl Transport {
                     .await
                     .map_err(|_| Failure::timeout(stage))??
             };
-            return Err(status_failure(status, &model, &body));
+            return Err(status_failure(status, &model, &body, self));
         }
         let anthropic = self.config.protocol == ProviderProtocol::Anthropic;
         if call.streaming {
@@ -523,8 +531,10 @@ fn completed_call(
     CompletedCall {
         blocks,
         usage,
-        tool_attempted: state.tool_attempted,
-        cache_parts: call.payload.parts.clone(),
+        // Read-only projections already see earlier local tool deltas. Server tools have no delta.
+        tool_attempted: state.tool_attempted
+            || (!call.acknowledge_retry && state.prior_server_tool_attempted),
+        cache_parts: call.payload.parts.to_vec(),
         started,
         usage_elapsed,
         budget: budget.clone(),
@@ -786,14 +796,47 @@ async fn error_body(mut response: Response, drain: bool) -> AttemptResult<BytesM
     Ok(sample)
 }
 
-fn status_failure(status: u16, model: &str, body: &[u8]) -> Failure {
+fn client_error_message(body: &[u8], transport: &Transport) -> Option<String> {
+    let text = std::str::from_utf8(body).ok()?.trim();
+    let json = serde_json::from_str::<Value>(text).ok();
+    let message = match &json {
+        Some(value) => value["error"]["message"].as_str()?.trim(),
+        None => text,
+    };
+    if message.is_empty()
+        || message.len() > 240
+        || !message.chars().all(|ch| {
+            ch.is_alphanumeric() || matches!(ch, ' ' | '.' | ',' | '-' | '_' | '(' | ')' | '!')
+        })
+        || (!transport.config.api_key.is_empty() && message.contains(&transport.config.api_key))
+        || transport
+            .endpoint
+            .query_pairs()
+            .any(|(_, value)| !value.is_empty() && message.contains(value.as_ref()))
+        || Url::parse(&transport.config.base_url)
+            .ok()
+            .and_then(|url| url.fragment().map(str::to_owned))
+            .is_some_and(|fragment| !fragment.is_empty() && message.contains(&fragment))
+    {
+        return None;
+    }
+    Some(message.to_owned())
+}
+
+fn status_failure(status: u16, model: &str, body: &[u8], transport: &Transport) -> Failure {
     if matches!(status, 400 | 413 | 422) && context_overflow_body(body) {
         return Failure::overflow(
             format!("LLM API error {status} for model {model}: context length exceeded"),
             FailureClass::Http4xx,
         );
     }
-    let problem = known_problem(&String::from_utf8_lossy(body));
+    let problem = known_problem(&String::from_utf8_lossy(body))
+        .map(str::to_owned)
+        .or_else(|| {
+            matches!(status, 400 | 404 | 413 | 422)
+                .then(|| client_error_message(body, transport))
+                .flatten()
+        });
     let detail = match problem {
         Some(problem) => format!("LLM API error {status} for model {model}: {problem}"),
         None => format!("LLM API error {status} for model {model}"),

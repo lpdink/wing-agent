@@ -13,11 +13,11 @@ use crate::boundary::{
 };
 
 use super::{
-    FailureClass, Provider, RetryPolicy, cancelled,
+    FailureClass, ImagePolicy, Provider, RetryPolicy, SelectedTransport, cancelled,
     transport::{Transport, classified_error},
 };
 
-type Transports = HashMap<String, Arc<Transport>>;
+type Transports = HashMap<String, SelectedTransport>;
 type Build = Result<(OwnedSemaphorePermit, Transports)>;
 
 #[derive(Default)]
@@ -39,7 +39,7 @@ impl Registry {
         }
     }
 
-    pub(super) fn transport(&mut self, name: &str) -> Result<Arc<Transport>> {
+    pub(super) fn transport(&mut self, name: &str) -> Result<SelectedTransport> {
         if let Some(transport) = self.transports.get(name) {
             return Ok(transport.clone());
         }
@@ -52,13 +52,17 @@ impl Registry {
             preset(snapshot),
             self.generation,
         )?);
-        self.transports.insert(name.into(), transport.clone());
-        Ok(transport)
+        let selected = SelectedTransport {
+            transport,
+            images: ImagePolicy::from_config(snapshot.effective()),
+        };
+        self.transports.insert(name.into(), selected.clone());
+        Ok(selected)
     }
 
     pub(super) fn view(&self, name: &str) -> Result<super::ProviderView> {
         if let Some(transport) = self.transports.get(name) {
-            return Ok(super::provider_view(transport));
+            return Ok(super::provider_view(&transport.transport));
         }
         let snapshot = self
             .current
@@ -73,7 +77,7 @@ impl Registry {
         &mut self,
         snapshot: Arc<dyn ConfigSnapshot>,
         replacements: Transports,
-    ) -> Vec<Arc<Transport>> {
+    ) -> Vec<SelectedTransport> {
         self.current = Some(snapshot);
         self.rejected = None;
         replacements
@@ -266,7 +270,15 @@ impl Provider {
     pub(crate) fn runtime_config(&self, name: &str) -> Result<Arc<ProviderConfig>> {
         let mut registry = self.registry.lock().expect("provider pool lock");
         self.check_open()?;
-        Ok(registry.transport(name)?.config.clone())
+        match registry.transport(name) {
+            Ok(selected) => Ok(selected.transport.config.clone()),
+            Err(error) if error.kind == ErrorKind::InvalidInput => registry
+                .current
+                .as_ref()
+                .expect("provider configuration initialized")
+                .provider(name),
+            Err(error) => Err(error),
+        }
     }
 
     /// Generation validation uses the same policy as a resident transport.
@@ -274,7 +286,7 @@ impl Provider {
         let registry = self.registry.lock().expect("provider pool lock");
         self.check_open()?;
         if let Some(transport) = registry.transports.get(provider) {
-            return Ok(transport.retry_policy);
+            return Ok(transport.transport.retry_policy);
         }
         let snapshot = registry
             .current
@@ -376,6 +388,7 @@ impl Provider {
                         "configuration is missing the provider catalog",
                     )
                 })?;
+            let images = ImagePolicy::from_config(snapshot.effective());
             let mut prepared = HashMap::with_capacity(entries.len());
             for entry in entries {
                 if stopping.is_cancelled() || cancel.is_cancelled() {
@@ -395,7 +408,13 @@ impl Provider {
                     ));
                 }
                 let transport = Transport::prepared(config, preset(snapshot.as_ref()), generation)?;
-                prepared.insert(name.to_owned(), Arc::new(transport));
+                prepared.insert(
+                    name.to_owned(),
+                    SelectedTransport {
+                        transport: Arc::new(transport),
+                        images,
+                    },
+                );
             }
             Ok((permit, prepared))
         })

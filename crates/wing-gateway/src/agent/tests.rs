@@ -1506,6 +1506,17 @@ async fn stream_interrupt_preserves_only_terminal_calls() {
 
 #[tokio::test]
 async fn invalid_generations_retry_without_saving_reasoning_only() {
+    let mut clipped = completed(
+        vec![ContentBlock::Text("saved clipped text".into())],
+        "length",
+        true,
+    );
+    clipped.pending_tools.push(ToolDelta {
+        id: "unfinished".into(),
+        name: "Read".into(),
+        args_fragment: "{".into(),
+        is_final: false,
+    });
     let fixture = Fixture::policy(
         vec![
             vec![completed(
@@ -1517,11 +1528,7 @@ async fn invalid_generations_retry_without_saving_reasoning_only() {
                 "stop",
                 false,
             )],
-            vec![completed(
-                vec![ContentBlock::Text("saved clipped text".into())],
-                "length",
-                true,
-            )],
+            vec![clipped],
             text("valid"),
         ],
         true,

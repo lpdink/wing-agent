@@ -128,7 +128,8 @@ async fn retry_is_offered_before_backoff_and_retired_pool_keeps_the_same_call() 
             .lock()
             .unwrap()
             .transport("test-provider")
-            .unwrap(),
+            .unwrap()
+            .transport,
     );
     let candidate = config(
         &fresh.url("/v1"),

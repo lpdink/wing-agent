@@ -5,19 +5,17 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 
 use chrono::{DateTime, Local};
-use reqwest::{Url, header::HeaderValue};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::boundary::{
     CancellationToken, ErrorKind, GatewayError, Result,
     agent::AgentSettings,
-    config::{ConfigSnapshot, ProviderProtocol},
+    config::ConfigSnapshot,
     model::{CachePart, CacheSource, ModelContent, ModelMessage},
 };
 
@@ -76,7 +74,12 @@ impl Factory {
         Ok(())
     }
 
-    pub(super) fn check_provider(&self, config: &dyn ConfigSnapshot, name: &str) -> Result<()> {
+    pub(super) async fn check_provider(
+        &self,
+        config: &dyn ConfigSnapshot,
+        name: &str,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         if self.reload_resources_explicitly {
             self.deps.config.runtime_provider(name)?;
             return Ok(());
@@ -85,64 +88,16 @@ impl Factory {
         if self.config_service.is_none() {
             return Ok(());
         }
-
-        // Keep data-only rejection aligned with S5 Transport::new until it exposes preflight.
-        let invalid = |field| {
-            GatewayError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid upstream provider configuration ({field})"),
-            )
-        };
-        let url = Url::parse(&provider.base_url).map_err(|_| invalid("base_url"))?;
-        if !matches!(url.scheme(), "http" | "https")
-            || url.host().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.cannot_be_a_base()
-        {
-            return Err(invalid("base_url"));
-        }
-        HeaderValue::from_str(&provider.api_key).map_err(|_| invalid("api_key"))?;
-        let options = &provider.options;
-        if provider.protocol == ProviderProtocol::Anthropic {
-            if let Some(version) = options.get("anthropic_version").and_then(Value::as_str) {
-                HeaderValue::from_str(version).map_err(|_| invalid("anthropic_version"))?;
-            }
-        } else if config
+        let preset = config
             .effective()
             .get("user_agent")
-            .and_then(|value| value["preset"].as_str())
-            .is_some_and(|preset| !matches!(preset, "opencode" | "qwen-code"))
-        {
-            return Err(invalid("user_agent.preset"));
-        }
-        if let Some(connections) = options
-            .get("max_connections")
-            .filter(|value| !value.is_null())
-            && connections
-                .as_u64()
-                .and_then(|value| usize::try_from(value).ok())
-                .is_none_or(|value| !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&value))
-        {
-            return Err(invalid("max_connections"));
-        }
-        if options
-            .get("max_retries")
-            .and_then(Value::as_i64)
-            .is_some_and(|value| value >= i64::from(u32::MAX))
-        {
-            return Err(invalid("max_retries"));
-        }
-        for field in ["timeout_first_chunk", "timeout_total", "max_retry_delay"] {
-            if let Some(seconds) = options.get(field).and_then(Value::as_f64)
-                && Duration::try_from_secs_f64(seconds.max(0.0))
-                    .ok()
-                    .is_none_or(|duration| duration.as_secs() > i32::MAX as u64)
-            {
-                return Err(invalid(field));
-            }
-        }
-        Ok(())
+            .and_then(|options| options["preset"].as_str())
+            .unwrap_or("qwen-code");
+        wait_for_preparation(
+            cancel,
+            crate::provider::validate_transport(provider, preset),
+        )
+        .await
     }
 
     pub(super) async fn load_prompt(
@@ -244,7 +199,8 @@ impl Runtime {
         // The resident pool may still serve an unchanged binding after rejecting a reload.
         if changed_model {
             self.factory
-                .check_provider(config.as_ref(), &settings.model.provider_name)?;
+                .check_provider(config.as_ref(), &settings.model.provider_name, cancel)
+                .await?;
         }
         let tools = if !rebind_tools && settings.tool_refs == self.settings.tool_refs {
             self.tools.clone()
@@ -392,9 +348,10 @@ impl Runtime {
         messages: Arc<[ModelMessage]>,
     ) -> Result<(Prompt, Arc<[ModelMessage]>, bool)> {
         let (config, generation) = self.factory.configuration()?;
-        self.factory
-            .check_provider(config.as_ref(), &settings.model.provider_name)?;
         let token = CancellationToken::new();
+        self.factory
+            .check_provider(config.as_ref(), &settings.model.provider_name, &token)
+            .await?;
         let prompt = self
             .factory
             .load_prompt(settings, generation, &token)
