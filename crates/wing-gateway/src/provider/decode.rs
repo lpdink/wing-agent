@@ -50,6 +50,7 @@ pub(super) struct Pending {
     initial: Option<Arc<Document>>,
     initial_bytes: usize,
     error: Option<&'static str>,
+    initial_error: Option<&'static str>,
 }
 
 impl Pending {
@@ -72,16 +73,12 @@ impl Pending {
 
     fn with_input(data: &Value, raw: Option<&RawValue>) -> Self {
         let value = &data["input"];
-        let error = if value.is_null() {
-            None
-        } else if !value.is_object() {
-            Some("Tool call arguments must be a JSON object")
-        } else if raw.is_none() {
-            Some("Tool call arguments could not be verified from the original input")
-        } else if raw.is_some_and(|raw| raw.get().len() > MAX_TOOL_BYTES) {
-            Some("Tool call arguments exceed the provider byte limit")
-        } else {
-            raw.and_then(|raw| oversized_integer(raw.get()).then_some(TOOL_NUMBER_RANGE))
+        let error = match raw {
+            Some(raw) => input_error(raw),
+            None if !value.is_null() => {
+                Some("Tool call arguments could not be verified from the original input")
+            }
+            None => None,
         };
         Self {
             id: str_field(data, "id").into(),
@@ -91,7 +88,8 @@ impl Pending {
             } else {
                 None
             },
-            error,
+            error: error.filter(|error| *error != TOOL_UTF8),
+            initial_error: error.filter(|error| *error == TOOL_UTF8),
             initial_bytes: raw.map_or(0, |value| value.get().len()),
             ..Self::default()
         }
@@ -111,16 +109,16 @@ impl Pending {
         }))
     }
 
-    fn finish(self) -> ContentBlock {
+    fn finish(self, budget: &ResponseBudget) -> ContentBlock {
         let (arguments, arguments_error) = if let Some(error) = self.error {
             (Document::new(), Some(error.into()))
         } else if self.args.trim().is_empty() {
             (
                 self.initial.map(Arc::unwrap_or_clone).unwrap_or_default(),
-                None,
+                self.initial_error.map(str::to_owned),
             )
         } else {
-            parse_tool_arguments(&self.args)
+            parse_tool_arguments(&self.args, budget)
         };
         ContentBlock::ToolUse(ToolCall {
             id: self.id,
@@ -139,8 +137,17 @@ pub(super) struct FinalTool {
     pub(super) extra_bytes: usize,
 }
 
+impl FinalTool {
+    pub(super) fn rejected_id(&self) -> Option<&str> {
+        match &self.block {
+            Some(ContentBlock::ToolUse(tool)) if tool.arguments_error.is_some() => Some(&tool.id),
+            _ => None,
+        }
+    }
+}
+
 impl ToolFinal {
-    pub(super) fn parse(self) -> FinalTool {
+    pub(super) fn parse(self, budget: &ResponseBudget) -> FinalTool {
         if self.1.id.is_empty() {
             tracing::warn!("upstream returned a tool call without a pairing ID");
             return FinalTool {
@@ -154,7 +161,7 @@ impl ToolFinal {
         } else {
             self.1.args.len()
         };
-        let block = self.1.finish();
+        let block = self.1.finish(budget);
         let bytes = tool_arg_size(&block);
         FinalTool {
             index: self.0,
@@ -193,6 +200,51 @@ fn raw_field<'a>(raw: &'a str, field: &str) -> Option<&'a RawValue> {
         .copied()
 }
 
+const TOOL_UTF8: &str =
+    "Tool call arguments must be valid UTF-8. Replace lone surrogate characters.";
+
+fn input_error(raw: &RawValue) -> Option<&'static str> {
+    let input = raw.get().trim_start();
+    if input == "null" {
+        None
+    } else if !input.starts_with('{') {
+        Some("Tool call arguments must be a JSON object")
+    } else if input.len() > MAX_TOOL_BYTES {
+        Some("Tool call arguments exceed the provider byte limit")
+    } else if oversized_integer(input) {
+        Some(TOOL_NUMBER_RANGE)
+    } else if has_lone_surrogate(input) {
+        Some(TOOL_UTF8)
+    } else {
+        None
+    }
+}
+
+fn has_lone_surrogate(raw: &str) -> bool {
+    fn escaped_unit(bytes: &[u8]) -> Option<u16> {
+        let hex = bytes.strip_prefix(b"\\u")?.get(..4)?;
+        u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+    }
+    let mut rest = raw.as_bytes();
+    while let Some(offset) = memchr::memchr(b'\\', rest) {
+        rest = &rest[offset..];
+        let Some(unit) = escaped_unit(rest) else {
+            rest = &rest[rest.len().min(2)..];
+            continue;
+        };
+        rest = &rest[6..];
+        if (0xD800..=0xDBFF).contains(&unit) {
+            if !escaped_unit(rest).is_some_and(|next| (0xDC00..=0xDFFF).contains(&next)) {
+                return true;
+            }
+            rest = &rest[6..];
+        } else if (0xDC00..=0xDFFF).contains(&unit) {
+            return true;
+        }
+    }
+    false
+}
+
 fn block_input(raw: &RawValue) -> Option<&RawValue> {
     raw_field(raw.get(), "input")
 }
@@ -228,8 +280,13 @@ pub(super) fn parse_response(
     };
     let inputs: Vec<_> = blocks
         .into_iter()
+        .filter(|block| {
+            raw_field(block.get(), "type").is_some_and(|kind| {
+                serde_json::from_str::<String>(kind.get()).is_ok_and(|kind| kind == "tool_use")
+            })
+        })
         .filter_map(block_input)
-        .filter(|input| oversized_integer(input.get()))
+        .filter(|input| input_error(input).is_some())
         .map(|input| {
             let text = input.get();
             let start = text.as_ptr() as usize - raw.as_ptr() as usize;
@@ -287,7 +344,10 @@ fn oversized_integer(raw: &str) -> bool {
     false
 }
 
-fn parse_tool_arguments(raw: &str) -> (Document, Option<String>) {
+fn parse_tool_arguments(raw: &str, budget: &ResponseBudget) -> (Document, Option<String>) {
+    if let Err(error) = budget.charge_json(raw) {
+        return (Document::new(), Some(error.detail));
+    }
     if raw.trim_start().starts_with('{') && oversized_integer(raw) {
         return (Document::new(), Some(TOOL_NUMBER_RANGE.into()));
     }
@@ -303,7 +363,7 @@ fn parse_tool_arguments(raw: &str) -> (Document, Option<String>) {
             let description = if error.to_string().contains("surrogate")
                 || error.to_string().contains("unicode code point")
             {
-                "Tool call arguments must be valid UTF-8. Replace lone surrogate characters.".into()
+                TOOL_UTF8.into()
             } else {
                 format!("Invalid JSON in tool call arguments: {error}. Arguments received:\n{raw}")
             };
@@ -338,7 +398,9 @@ impl ModelProgress for Progress {
     fn discarded_attempt(&self) -> Option<u32> {
         let state = self.0.lock().expect("model progress lock");
         let attempt = state.sealed.as_deref().unwrap_or(&state);
-        attempt.number.filter(|_| attempt.discarded)
+        attempt
+            .number
+            .filter(|_| state.discarded || attempt.discarded)
     }
 }
 
@@ -584,7 +646,13 @@ impl Attempt {
             .saturating_add(self.usage.cached_tokens);
     }
 
-    pub(super) fn sync(&mut self, data: &Value, raw: &str, anthropic: bool) {
+    pub(super) fn sync(
+        &mut self,
+        data: &Value,
+        raw: &str,
+        anthropic: bool,
+        budget: &ResponseBudget,
+    ) {
         if anthropic {
             self.anthropic_usage(&data["usage"]);
             self.usage.stop_reason = data["stop_reason"].as_str().map(str::to_owned);
@@ -595,8 +663,10 @@ impl Attempt {
                 } else if block["type"] == "tool_use" {
                     self.tool_attempted = true;
                     let raw_input = inputs.get(index).and_then(|raw| block_input(raw));
-                    self.anthropic_blocks
-                        .insert(index as u64, Pending::with_input(block, raw_input).finish());
+                    self.anthropic_blocks.insert(
+                        index as u64,
+                        Pending::with_input(block, raw_input).finish(budget),
+                    );
                 } else if block["type"] == "server_tool_use" {
                     self.tool_attempted = true;
                 }
@@ -616,7 +686,7 @@ impl Attempt {
                     ..Pending::default()
                 };
                 pending.append(&function["arguments"]);
-                self.openai_tools.push(pending.finish());
+                self.openai_tools.push(pending.finish(budget));
             }
             self.openai_usage(&data["usage"]);
             self.usage.stop_reason = choice["finish_reason"].as_str().map(str::to_owned);

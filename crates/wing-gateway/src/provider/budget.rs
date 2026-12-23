@@ -30,10 +30,22 @@ impl ResponseBudget {
     }
 
     pub(super) fn charge(&self, bytes: usize) -> Result<()> {
+        self.charge_memory(bytes.saturating_mul(RESPONSE_WEIGHT))
+    }
+
+    pub(super) fn charge_json(&self, raw: &str) -> Result<()> {
+        let nodes = json_nodes(raw).ok_or_else(|| {
+            GatewayError::new(
+                ErrorKind::Overloaded,
+                "upstream JSON exceeds the provider structure limit",
+            )
+        })?;
+        self.charge_memory(nodes * 192)
+    }
+
+    fn charge_memory(&self, bytes: usize) -> Result<()> {
         let mut charge = self.charge.lock().expect("response byte budget lock");
-        let next = charge
-            .bytes
-            .saturating_add(bytes.saturating_mul(RESPONSE_WEIGHT));
+        let next = charge.bytes.saturating_add(bytes);
         let units = next
             .div_ceil(UNIT)
             .saturating_sub(charge.bytes.div_ceil(UNIT));
@@ -57,4 +69,59 @@ impl ResponseBudget {
         charge.bytes = next;
         Ok(())
     }
+}
+
+/// Counts values and keys before serde allocates a tree. Serde validates syntax separately.
+pub(super) fn json_nodes(raw: &str) -> Option<usize> {
+    let mut tail = raw.as_bytes();
+    let mut nodes = 0;
+    let mut depth = 0usize;
+    while let Some((&byte, rest)) = tail.split_first() {
+        tail = rest;
+        match byte {
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > 96 {
+                    return None;
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                continue;
+            }
+            b'"' => {
+                while let Some(offset) = memchr::memchr2(b'"', b'\\', tail) {
+                    let end = tail[offset] == b'"';
+                    tail = &tail[(offset + if end { 1 } else { 2 }).min(tail.len())..];
+                    if end {
+                        break;
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => {
+                let end = tail.iter().position(|ch| {
+                    matches!(
+                        ch,
+                        b',' | b']'
+                            | b'}'
+                            | b':'
+                            | b' '
+                            | b'\t'
+                            | b'\r'
+                            | b'\n'
+                            | b'{'
+                            | b'['
+                            | b'"'
+                    )
+                });
+                tail = &tail[end.unwrap_or(tail.len())..];
+            }
+            _ => continue,
+        }
+        nodes += 1;
+        if nodes > 65_536 {
+            return None;
+        }
+    }
+    Some(nodes)
 }

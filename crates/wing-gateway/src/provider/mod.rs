@@ -23,13 +23,17 @@ use tracing::{Instrument, instrument::WithSubscriber};
 
 use crate::boundary::{
     CancellationToken, ErrorKind, GatewayError, Managed, Result, Shutdown,
-    config::{ConfigSnapshot, ConfigSource},
+    config::{ConfigSnapshot, ConfigSource, ModelBinding, ProviderConfig},
     provider::{CacheLedger, ModelCall, ModelProvider, ModelRequest, StreamSnapshot},
     storage::Database,
 };
 
 use self::{
-    decode::Progress, media::ImagePolicy, observe::Observation, pool::Registry, transport::Call,
+    decode::Progress,
+    media::ImagePolicy,
+    observe::Observation,
+    pool::Registry,
+    transport::{Call, Transport},
 };
 
 const MAX_REQUEST_BYTES: usize = 128 << 20;
@@ -65,7 +69,84 @@ pub fn new_with_admin(
 }
 
 pub fn cache_ledger(db: Arc<dyn Database>) -> Arc<dyn CacheLedger> {
-    Arc::new(ledger::Ledger(db))
+    Arc::new(ledger::Ledger::new(db))
+}
+
+/// Safe metadata for an installed routing choice, suitable for the public session projection.
+#[derive(Clone, Debug)]
+pub struct ProviderView {
+    pub base_url: String,
+    pub generation: Option<u64>,
+    pub retry_policy: RetryPolicy,
+    pub protocol: crate::boundary::config::ProviderProtocol,
+    pub reasoning_effort: Option<String>,
+}
+
+pub struct ProviderLease<'a> {
+    owner: &'a Provider,
+    model: ModelBinding,
+    selected: SelectedTransport,
+}
+
+struct SelectedTransport {
+    transport: Arc<Transport>,
+    images: ImagePolicy,
+}
+
+/// Checks the same HTTP transport construction used by prepared reloads. No network request is sent.
+pub async fn validate_transport(config: Arc<ProviderConfig>, preset: &str) -> Result<()> {
+    let preset = preset.to_owned();
+    tokio::task::spawn_blocking(move || Transport::prepared(config, &preset, None).map(drop))
+        .await
+        .map_err(|_| GatewayError::new(ErrorKind::Internal, "provider validation task failed"))?
+}
+
+impl ProviderLease<'_> {
+    pub fn model(&self) -> &ModelBinding {
+        &self.model
+    }
+
+    pub fn view(&self) -> ProviderView {
+        provider_view(&self.selected.transport)
+    }
+
+    pub async fn generate_observed(
+        self,
+        mut request: ModelRequest,
+        request_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<ProviderCall> {
+        if request.model.provider_name != self.model.provider_name
+            || request.model.model_name != self.model.model_name
+        {
+            return Err(GatewayError::new(
+                ErrorKind::Conflict,
+                "model request does not match its provider lease",
+            ));
+        }
+        request.model = self.model;
+        self.owner
+            .generate_call(request, request_id, cancel, true, Some(self.selected))
+            .await
+    }
+}
+
+fn provider_view(transport: &Transport) -> ProviderView {
+    let mut url = reqwest::Url::parse(&transport.config.base_url).expect("validated provider URL");
+    url.set_query(None);
+    url.set_fragment(None);
+    ProviderView {
+        base_url: url.into(),
+        generation: transport.generation,
+        retry_policy: transport.retry_policy,
+        protocol: transport.config.protocol,
+        reasoning_effort: transport
+            .config
+            .options
+            .get("reasoning_effort")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+    }
 }
 
 pub struct Provider {
@@ -110,6 +191,50 @@ impl Provider {
         }
     }
 
+    /// Resolves an already installed session binding against one accepted pool cut.
+    pub async fn lease_model(
+        &self,
+        installed: &ModelBinding,
+        cancel: &CancellationToken,
+    ) -> Result<ProviderLease<'_>> {
+        self.follow_source(cancel).await?;
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        let mut registry = self.registry.lock().expect("provider pool lock");
+        self.check_open()?;
+        let snapshot = registry
+            .current
+            .as_ref()
+            .expect("initialized provider configuration");
+        let images = ImagePolicy::from_config(snapshot.effective());
+        let model = installed
+            .model_id
+            .as_deref()
+            .and_then(|id| snapshot.model(id).ok())
+            .filter(|resolved| resolved.provider_name == installed.provider_name)
+            .unwrap_or_else(|| installed.clone());
+        let transport = registry.transport(&model.provider_name)?;
+        Ok(ProviderLease {
+            owner: self,
+            model,
+            selected: SelectedTransport { transport, images },
+        })
+    }
+
+    /// Projects a known pool name, including one that was removed from the latest directory.
+    pub fn provider_view(&self, name: &str) -> Result<ProviderView> {
+        let registry = self.registry.lock().expect("provider pool lock");
+        self.check_open()?;
+        if registry.current.is_none() {
+            return Err(GatewayError::new(
+                ErrorKind::Unavailable,
+                "provider configuration is unavailable",
+            ));
+        }
+        registry.view(name)
+    }
+
     /// The stream carries retry notices in order with ordinary frames.
     pub async fn generate_observed(
         &self,
@@ -117,7 +242,8 @@ impl Provider {
         request_id: Option<String>,
         cancel: CancellationToken,
     ) -> Result<ProviderCall> {
-        self.generate_call(request, request_id, cancel, true).await
+        self.generate_call(request, request_id, cancel, true, None)
+            .await
     }
 
     async fn generate_call(
@@ -126,6 +252,7 @@ impl Provider {
         request_id: Option<String>,
         cancel: CancellationToken,
         acknowledge_retry: bool,
+        selected: Option<SelectedTransport>,
     ) -> Result<ProviderCall> {
         let started = Instant::now();
         let identity = CallIdentity {
@@ -140,7 +267,7 @@ impl Provider {
             identity: &identity,
             started,
         };
-        let admission = self.admit(&cancel).await;
+        let admission = self.admit(&cancel, selected.is_none()).await;
         let slot = match admission {
             Ok(slot) => slot,
             Err(error) => {
@@ -153,14 +280,22 @@ impl Provider {
             if cancel.is_cancelled() {
                 return Err(cancelled());
             }
-            let policy = ImagePolicy::from_config(
-                registry
-                    .current
-                    .as_ref()
-                    .expect("initialized provider configuration")
-                    .effective(),
-            );
-            let transport = registry.transport(&identity.provider)?;
+            let SelectedTransport {
+                images: policy,
+                transport,
+            } = match selected {
+                Some(selected) => selected,
+                None => SelectedTransport {
+                    images: ImagePolicy::from_config(
+                        registry
+                            .current
+                            .as_ref()
+                            .expect("initialized provider configuration")
+                            .effective(),
+                    ),
+                    transport: registry.transport(&identity.provider)?,
+                },
+            };
             let inflight = registry.admit(self.registry.clone(), identity.provider.clone());
             Ok((policy, transport, inflight))
         });
@@ -199,6 +334,19 @@ impl Provider {
                 () = sender.closed() => Err(cancelled()),
                 result = async {
                     let streaming = request.stream;
+                    let prep_slot = preparation.clone().acquire_owned().await.expect("preparation remains open");
+                    let build_transport = transport.clone();
+                    let (request, projected) = tracker.spawn_blocking(move || {
+                        let _prep_slot = prep_slot;
+                        if outgoing_bytes.available_permits() == 0 {
+                            return Err(GatewayError::new(ErrorKind::Overloaded, "model provider request byte budget is full"));
+                        }
+                        let bytes = wire::projection_bytes(&request, &build_transport.config, policy)?;
+                        let projected = u32::try_from(bytes.div_ceil(budget::UNIT)).ok()
+                            .and_then(|units| outgoing_bytes.try_acquire_many_owned(units).ok())
+                            .ok_or_else(|| GatewayError::new(ErrorKind::Overloaded, "model provider request byte budget is full"))?;
+                        Ok::<_, GatewayError>((request, projected))
+                    }).await.map_err(|_| GatewayError::new(ErrorKind::Internal, "model request preflight task failed"))??;
                     let media_slot = if media::has_attachments(&request) {
                         Some(media_load.acquire_owned().await.expect("media loading remains open"))
                     } else { None };
@@ -208,11 +356,12 @@ impl Provider {
                     let (payload, _body_slot) = tracker.spawn_blocking(move || {
                         let _prep_slot = prep_slot;
                         let _media_slot = media_slot;
+                        let mut projected = projected;
                         build_transport.prepare()?;
-                        let payload = wire::build(request, &build_transport.config, slots)?;
-                        let units = payload.body.len().div_ceil(budget::UNIT) as u32;
-                        let slot = outgoing_bytes.try_acquire_many_owned(units).map_err(|_| {
-                            GatewayError::new(ErrorKind::Overloaded, "model provider request byte budget is full")
+                        let payload = wire::build(request, &build_transport.config, slots, projected.num_permits() * budget::UNIT)?;
+                        let units = (payload.body.len() + wire::cache_parts_bytes(&payload.parts)).div_ceil(budget::UNIT);
+                        let slot = projected.split(units).ok_or_else(|| {
+                            GatewayError::new(ErrorKind::Internal, "model request exceeded its projection reservation")
                         })?;
                         Ok::<_, GatewayError>((payload, slot))
                     }).await.map_err(|_| GatewayError::new(ErrorKind::Internal, "model request preparation task failed"))??;
@@ -251,7 +400,11 @@ impl Provider {
         })
     }
 
-    async fn admit(&self, cancel: &CancellationToken) -> Result<tokio::sync::OwnedSemaphorePermit> {
+    async fn admit(
+        &self,
+        cancel: &CancellationToken,
+        follow: bool,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit> {
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
@@ -259,7 +412,9 @@ impl Provider {
         let slot = self.admission.clone().try_acquire_owned().map_err(|_| {
             GatewayError::new(ErrorKind::Overloaded, "model provider admission is full")
         })?;
-        self.follow_source(cancel).await?;
+        if follow {
+            self.follow_source(cancel).await?;
+        }
         Ok(slot)
     }
 }
@@ -271,15 +426,13 @@ impl ModelProvider for Provider {
         request: ModelRequest,
         cancel: CancellationToken,
     ) -> Result<ModelCall> {
-        let ProviderCall { frames, progress } =
-            self.generate_call(request, None, cancel, false).await?;
+        let ProviderCall { frames, progress } = self
+            .generate_call(request, None, cancel, false, None)
+            .await?;
         let frames = frames.filter_map(|frame| {
             std::future::ready(match frame {
                 Ok(ProviderFrame::Model(frame)) => Some(Ok(frame)),
-                Ok(ProviderFrame::Retry(retry)) => {
-                    retry.acknowledge();
-                    None
-                }
+                Ok(ProviderFrame::Retry(_)) => None,
                 Err(error) => Some(Err(error)),
             })
         });

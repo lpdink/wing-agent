@@ -32,12 +32,14 @@ use super::{
 const MAX_ERROR_BYTES: usize = 4096;
 const MAX_RESPONSE_BYTES: usize = 64 << 20;
 const MAX_EVENT_BYTES: usize = 4 << 20;
+const FRAME_STALL: Duration = Duration::from_secs(5);
 const STREAM_IDLE: Duration = Duration::from_secs(120);
 const INLINE_EVENT_BYTES: usize = 32 << 10;
 const PROGRESS_BYTES: usize = 16 << 20;
 const PROGRESS_EVENTS: usize = 262_144;
 
 pub(super) struct Transport {
+    pub(super) generation: Option<u64>,
     pub(super) config: Arc<ProviderConfig>,
     endpoint: Url,
     headers: HeaderMap,
@@ -69,7 +71,11 @@ fn seconds(config: &ProviderConfig, field: &'static str, default: f64) -> Result
 }
 
 impl Transport {
-    pub(super) fn new(config: Arc<ProviderConfig>, preset: &str) -> Result<Self> {
+    pub(super) fn new(
+        config: Arc<ProviderConfig>,
+        preset: &str,
+        generation: Option<u64>,
+    ) -> Result<Self> {
         let mut endpoint = Url::parse(&config.base_url).map_err(|_| config_error("base_url"))?;
         if !matches!(endpoint.scheme(), "http" | "https")
             || endpoint.host().is_none()
@@ -126,6 +132,7 @@ impl Transport {
             None => 2000,
         };
         Ok(Self {
+            generation,
             endpoint,
             headers,
             client: OnceLock::new(),
@@ -136,6 +143,16 @@ impl Transport {
             retry_policy: RetryPolicy::from_config(&config)?,
             config,
         })
+    }
+
+    pub(super) fn prepared(
+        config: Arc<ProviderConfig>,
+        preset: &str,
+        generation: Option<u64>,
+    ) -> Result<Self> {
+        let transport = Self::new(config, preset, generation)?;
+        transport.prepare()?;
+        Ok(transport)
     }
 
     pub(super) fn prepare(&self) -> Result<()> {
@@ -261,15 +278,20 @@ impl Transport {
             .map_err(|_| Failure::timeout(stage))?
             .map_err(Failure::transport)?;
         let headers_arrived = Instant::now();
-        if !response.status().is_success() {
-            let error_budget = if call.streaming {
-                Duration::from_secs(1)
+        if response.status().is_client_error() || response.status().is_server_error() {
+            let status = response.status().as_u16();
+            let body = if call.streaming {
+                timeout(Duration::from_secs(1), error_body(response, false))
+                    .await
+                    .ok()
+                    .and_then(std::result::Result::ok)
+                    .unwrap_or_default()
             } else {
-                deadline
-                    .saturating_duration_since(Deadline::now())
-                    .min(Duration::from_secs(1))
+                timeout_at(deadline, error_body(response, true))
+                    .await
+                    .map_err(|_| Failure::timeout(stage))??
             };
-            return Err(status_failure(response, &model, error_budget).await);
+            return Err(status_failure(status, &model, &body));
         }
         let anthropic = self.config.protocol == ProviderProtocol::Anthropic;
         if call.streaming {
@@ -303,25 +325,28 @@ impl Transport {
             if data.len() > PROGRESS_BYTES {
                 return Err(progress_limit());
             }
+            let decode_budget = budget.clone();
             let decode = call.offload(budget, move || {
                 let raw = std::str::from_utf8(&data)
                     .map_err(|_| Failure::protocol("invalid upstream JSON response"))?;
+                decode_budget.charge_json(raw)?;
                 let parsed = parse_response(raw, anthropic, false)
                     .map_err(|_| Failure::protocol("invalid upstream JSON response"))?;
                 if !parsed.is_object() {
                     return Err(Failure::protocol("invalid upstream JSON response"));
                 }
                 let mut state = Attempt::default();
-                state.sync(&parsed, raw, anthropic);
+                state.sync(&parsed, raw, anthropic, &decode_budget);
                 if let Some(error) = event_failure("", &parsed) {
                     tracing::warn!(detail = %error.error.detail, "upstream sent an error in a successful model response");
                 }
                 if !state.checked_sync(PROGRESS_BYTES) {
                     return Err(progress_limit());
                 }
-                Ok(state)
+                let blocks = state.blocks();
+                Ok((state, blocks))
             });
-            let mut parsed = timeout_at(deadline, decode)
+            let (mut parsed, blocks) = timeout_at(deadline, decode)
                 .await
                 .map_err(|_| Failure::timeout(stage))???;
             let finished = Instant::now();
@@ -335,7 +360,16 @@ impl Transport {
                 parsed.usage.request_id = std::mem::take(&mut state.usage.request_id);
                 *state = parsed;
             }
-            return complete(call, budget, sent, finished, finished, true).await;
+            budget.charge(super::wire::cache_parts_bytes(&call.payload.parts))?;
+            return Ok(completed_call(
+                call,
+                budget,
+                &call.progress.seal(),
+                blocks,
+                sent,
+                finished,
+                finished,
+            ));
         };
         drop(permit);
         complete(call, budget, sent, headers_arrived, finished, anthropic).await
@@ -364,14 +398,17 @@ fn disconnected() -> GatewayError {
 }
 
 impl Call<'_> {
-    async fn send(&self, frame: ModelFrame, budget: &Arc<ResponseBudget>) -> Result<()> {
-        self.frames
-            .send(QueuedFrame {
+    async fn send(&self, frame: ModelFrame, budget: &Arc<ResponseBudget>) -> AttemptResult<()> {
+        timeout(
+            FRAME_STALL,
+            self.frames.send(QueuedFrame {
                 frame: ProviderFrame::Model(frame),
                 _budget: budget.clone(),
-            })
-            .await
-            .map_err(|_| disconnected())
+            }),
+        )
+        .await
+        .map_err(|_| Failure::new(ErrorKind::TimedOut, "model frame delivery stalled", false))?
+        .map_err(|_| disconnected().into())
     }
 
     async fn offload<T: Send + 'static>(
@@ -442,13 +479,35 @@ async fn complete(
     final_usage_at_terminal: bool,
 ) -> AttemptResult<CompletedCall> {
     let state = call.progress.seal();
+    let sample = if final_usage_at_terminal {
+        finished
+    } else {
+        state.usage_at.unwrap_or(finished)
+    };
+    budget.charge(super::wire::cache_parts_bytes(&call.payload.parts))?;
+    let copy = state.clone();
+    let blocks = call.offload(budget, move || copy.blocks()).await?;
+    Ok(completed_call(
+        call, budget, &state, blocks, sent, fallback, sample,
+    ))
+}
+
+fn completed_call(
+    call: &Call<'_>,
+    budget: &Arc<ResponseBudget>,
+    state: &Attempt,
+    blocks: Vec<crate::boundary::model::ContentBlock>,
+    sent: Instant,
+    fallback: Instant,
+    sample: Instant,
+) -> CompletedCall {
     let mut usage = state.usage.clone();
     let first = state.first;
     usage.first_chunk_rt_ms = first.unwrap_or(fallback).duration_since(sent).as_secs_f64() * 1000.0;
     let decode = if call.streaming {
-        first.map_or(0.0, |first| finished.duration_since(first).as_secs_f64())
+        first.map_or(0.0, |first| sample.duration_since(first).as_secs_f64())
     } else {
-        finished.duration_since(sent).as_secs_f64()
+        sample.duration_since(sent).as_secs_f64()
     };
     usage.tokens_per_sec = if decode > 0.0 {
         usage.completion_tokens as f64 / decode
@@ -456,25 +515,16 @@ async fn complete(
         0.0
     };
     let started = call.observation.started;
-    let usage_elapsed = has_usage(&usage).then(|| {
-        let sample = if final_usage_at_terminal {
-            finished
-        } else {
-            state.usage_at.unwrap_or(finished)
-        };
-        sample.duration_since(started)
-    });
-    let tool_attempted = state.tool_attempted;
-    let blocks = call.offload(budget, move || state.blocks()).await?;
-    Ok(CompletedCall {
+    let usage_elapsed = has_usage(&usage).then(|| sample.duration_since(started));
+    CompletedCall {
         blocks,
         usage,
-        tool_attempted,
+        tool_attempted: state.tool_attempted,
         cache_parts: call.payload.parts.clone(),
         started,
         usage_elapsed,
         budget: budget.clone(),
-    })
+    }
 }
 
 fn has_usage(usage: &crate::boundary::provider::Usage) -> bool {
@@ -714,26 +764,32 @@ fn context_overflow_body(body: &[u8]) -> bool {
     }
 }
 
-async fn status_failure(mut response: Response, model: &str, budget: Duration) -> Failure {
-    let status = response.status().as_u16();
-    let body = timeout(budget, async {
-        let mut text = BytesMut::new();
-        while text.len() < MAX_ERROR_BYTES
-            && let Some(chunk) = response.chunk().await.ok().flatten()
-        {
-            text.extend_from_slice(&chunk[..chunk.len().min(MAX_ERROR_BYTES - text.len())]);
+async fn error_body(mut response: Response, drain: bool) -> AttemptResult<BytesMut> {
+    let mut sample = BytesMut::new();
+    let mut received = 0usize;
+    while (drain || sample.len() < MAX_ERROR_BYTES)
+        && let Some(chunk) = response.chunk().await.map_err(Failure::transport)?
+    {
+        received = received.saturating_add(chunk.len());
+        if received > MAX_RESPONSE_BYTES {
+            return Err(Failure::limit(
+                "upstream error body exceeds the provider byte limit",
+            ));
         }
-        text
-    })
-    .await
-    .unwrap_or_default();
-    if matches!(status, 400 | 413 | 422) && context_overflow_body(&body) {
+        let keep = chunk.len().min(MAX_ERROR_BYTES - sample.len());
+        sample.extend_from_slice(&chunk[..keep]);
+    }
+    Ok(sample)
+}
+
+fn status_failure(status: u16, model: &str, body: &[u8]) -> Failure {
+    if matches!(status, 400 | 413 | 422) && context_overflow_body(body) {
         return Failure::overflow(
             format!("LLM API error {status} for model {model}: context length exceeded"),
             FailureClass::Http4xx,
         );
     }
-    let problem = known_problem(&String::from_utf8_lossy(&body));
+    let problem = known_problem(&String::from_utf8_lossy(body));
     let detail = match problem {
         Some(problem) => format!("LLM API error {status} for model {model}: {problem}"),
         None => format!("LLM API error {status} for model {model}"),
@@ -942,7 +998,11 @@ async fn stream_response(
             return Err(progress_limit());
         }
         let large = event.data.len() > INLINE_EVENT_BYTES;
-        let parse = move || parse_event(event, anthropic);
+        let event_budget = budget.clone();
+        let parse = move || {
+            event_budget.charge_json(&event.data)?;
+            parse_event(event, anthropic)
+        };
         let parsed = if large {
             call.offload(budget, parse).await?
         } else {
@@ -979,14 +1039,15 @@ async fn stream_response(
                 state.openai(&data, &mut frames)
             };
             if report_usage {
-                if !anthropic {
-                    state.usage_at = Some(Instant::now());
+                let sampled = Instant::now();
+                if !anthropic && has_usage(&state.usage) {
+                    state.usage_at = Some(sampled);
                 }
                 let first = state.first;
                 state.usage.first_chunk_rt_ms =
                     first.unwrap_or(headers).duration_since(sent).as_secs_f64() * 1000.0;
                 if let Some(first) = first {
-                    let elapsed = first.elapsed().as_secs_f64();
+                    let elapsed = sampled.duration_since(first).as_secs_f64();
                     if elapsed > 0.0 {
                         state.usage.tokens_per_sec = state.usage.completion_tokens as f64 / elapsed;
                     }
@@ -996,14 +1057,29 @@ async fn stream_response(
             finals
         };
         if !finals.is_empty() {
+            let tool_budget = budget.clone();
             let finals: Vec<_> = call
                 .offload(budget, move || {
-                    finals.into_iter().map(|tool| tool.parse()).collect()
+                    finals
+                        .into_iter()
+                        .map(|tool| tool.parse(&tool_budget))
+                        .collect()
                 })
                 .await?;
             finalized_extra += finals.iter().map(|tool| tool.extra_bytes).sum::<usize>();
             if progress_bytes + finalized_extra > PROGRESS_BYTES {
                 return Err(progress_limit());
+            }
+            let rejected: std::collections::HashSet<_> = finals
+                .iter()
+                .filter_map(|tool| tool.rejected_id())
+                .collect();
+            for frame in &mut frames {
+                if let ModelFrame::ToolDelta(delta) = frame
+                    && rejected.contains(delta.id.as_str())
+                {
+                    delta.is_final = false;
+                }
             }
             call.progress
                 .0
@@ -1053,6 +1129,9 @@ fn parse_event(
         }
         return Ok(None);
     };
+    if !data.is_object() {
+        return Err(Failure::protocol("upstream SSE data must be a JSON object"));
+    }
     if let Some(error) = event_failure(&event.kind, &data) {
         return Err(error);
     }

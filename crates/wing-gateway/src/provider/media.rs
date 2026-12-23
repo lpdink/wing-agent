@@ -18,7 +18,7 @@ const UNAVAILABLE: &str = "(image unavailable: stored image bytes could not be r
 pub(super) struct ImagePolicy {
     count: u64,
     count_quantum: u64,
-    bytes: u64,
+    pub(super) bytes: u64,
     byte_quantum: u64,
 }
 
@@ -100,7 +100,7 @@ fn round_up(value: u64, quantum: u64) -> u64 {
     value.div_ceil(quantum).saturating_mul(quantum)
 }
 
-fn attachments(content: &ModelContent) -> (&[MediaRef], bool) {
+pub(super) fn attachments(content: &ModelContent) -> (&[MediaRef], bool) {
     match content {
         ModelContent::User { media, .. } => (media, true),
         ModelContent::Tool { media, .. } => (media, false),
@@ -142,7 +142,7 @@ pub(super) async fn load(
                 .find(|model| model["name"].as_str() == Some(&request.model.model_name))
                 .is_some_and(|model| model["capabilities"]["vision"].as_bool() == Some(true))
         });
-    let mut plans = plan(
+    let plans = plan(
         &sizes,
         policy,
         vision,
@@ -150,8 +150,18 @@ pub(super) async fn load(
             .options
             .get("image_max_bytes")
             .and_then(Value::as_i64),
-    )
-    .into_iter();
+    );
+    let mut accepted_lengths = HashMap::<&str, i64>::new();
+    for (reference, plan) in messages()
+        .flat_map(|message| attachments(&message.content).0)
+        .zip(&plans)
+    {
+        if plan.is_none() && reference.bytes > 0 {
+            let length = accepted_lengths.entry(&reference.id).or_default();
+            *length = (*length).max(reference.bytes);
+        }
+    }
+    let mut plans = plans.into_iter();
     let mut result =
         Vec::with_capacity(request.snapshot.messages.len() + usize::from(request.tail.is_some()));
     let mut cache = HashMap::<&str, Option<Bytes>>::new();
@@ -186,30 +196,37 @@ pub(super) async fn load(
                     MediaSlot::Placeholder(text)
                 }
                 None => {
-                    if !cache.contains_key(reference.id.as_str()) {
-                        let bytes = match &request.media {
-                            Some(reader) => match reader.read(&reference.id, stop).await {
-                                Ok(bytes) => bytes.filter(|bytes| {
-                                    !bytes.is_empty() && bytes.len() as i64 == reference.bytes
-                                }),
-                                Err(error) => {
-                                    tracing::warn!(kind = ?error.kind, "could not read session image");
-                                    None
-                                }
-                            },
-                            None => None,
-                        };
-                        if bytes.is_none() {
-                            tracing::warn!("session image degraded to a placeholder");
+                    let bytes = if let Some(&max) = accepted_lengths.get(reference.id.as_str()) {
+                        if !cache.contains_key(reference.id.as_str()) {
+                            let bytes = match &request.media {
+                                Some(reader) => match reader.read(&reference.id, stop).await {
+                                    Ok(bytes) => bytes.filter(|bytes| {
+                                        !bytes.is_empty() && bytes.len() <= max as usize
+                                    }),
+                                    Err(error) => {
+                                        tracing::warn!(kind = ?error.kind, "could not read session image");
+                                        None
+                                    }
+                                },
+                                None => None,
+                            };
+                            cache.insert(&reference.id, bytes);
                         }
-                        cache.insert(&reference.id, bytes);
-                    }
-                    match &cache[reference.id.as_str()] {
+                        cache[reference.id.as_str()]
+                            .as_ref()
+                            .filter(|bytes| bytes.len() as i64 == reference.bytes)
+                    } else {
+                        None
+                    };
+                    match bytes {
                         Some(bytes) => MediaSlot::Image {
                             mime: reference.mime.clone(),
                             bytes: bytes.clone(),
                         },
-                        None => MediaSlot::Placeholder(UNAVAILABLE.into()),
+                        None => {
+                            tracing::warn!("session image degraded to a placeholder");
+                            MediaSlot::Placeholder(UNAVAILABLE.into())
+                        }
                     }
                 }
             };

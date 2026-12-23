@@ -1,17 +1,17 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io::{Read, Write},
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
 use async_trait::async_trait;
 use chrono::Local;
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, oneshot};
 
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, Result,
@@ -20,15 +20,42 @@ use crate::boundary::{
     storage::Database,
 };
 
-use super::fingerprint::{keys, python_json};
+use crate::storage::database::{Transaction, transaction as sqlite_transaction};
+
+use super::fingerprint::{keys, prefixes};
 
 const WINDOW: i64 = 200;
 const MAX_HEAD_BYTES: usize = 32 << 20;
+const MAX_HEAD_BLOB: usize = MAX_HEAD_BYTES + (64 << 10);
+const MAX_HEAD_PARTS: usize = 16_384;
 const COLUMNS: &str = "ts,ts_ms,fp,purpose,model,prompt,cached,expected,ref_fp,verdict,segment_count,\
     fork_kind,fork_index,fork_label,fork_segments_affected,fork_tokens_lost,\
     fork_sha_before,fork_sha_after,fork_ref_ts,fork_src_path,fork_src_mtime,fork_src_size";
 
-pub(super) struct Ledger(pub(super) Arc<dyn Database>);
+pub(super) struct Ledger {
+    db: Arc<dyn Database>,
+    writers: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    work: Arc<Semaphore>,
+}
+
+struct Writer<'a> {
+    ledger: &'a Ledger,
+    sid: String,
+    mutex: Arc<AsyncMutex<()>>,
+}
+
+impl Drop for Writer<'_> {
+    fn drop(&mut self) {
+        let mut writers = self
+            .ledger
+            .writers
+            .lock()
+            .expect("cache ledger writers lock");
+        if Arc::strong_count(&self.mutex) == 1 {
+            writers.remove(&self.sid);
+        }
+    }
+}
 
 #[async_trait]
 impl CacheLedger for Ledger {
@@ -40,8 +67,38 @@ impl CacheLedger for Ledger {
         if observation.parts.is_empty() {
             return Ok(None);
         }
+        let writer = self.writer(&observation.session_id);
+        let _gate = writer.lock(cancel).await?;
+        let permit = self.work_slot()?;
+        let (prepared, permit) = blocking(move || Ok((prepare(observation)?, permit))).await?;
+        let sid = prepared.data.session_id.clone();
+        let hashes = prepared.prefixes.clone();
+        let advance = prepared.data.advance_head;
+        let snapshot = self
+            .job(cancel, move |conn| {
+                let tx = conn.transaction().map_err(sql_error)?;
+                let head = head_fp(&tx, &sid)?;
+                let calls = recent(&tx, &sid, head.as_deref())?;
+                let blob = selections(&calls, head.as_deref(), &hashes, advance)
+                    .2
+                    .map(|fp| load_head(&tx, &sid, fp))
+                    .transpose()?
+                    .flatten();
+                let revision = tx
+                    .query_row(REVISION, [&sid], revision)
+                    .map_err(sql_error)?;
+                tx.commit().map_err(sql_error)?;
+                Ok((head, calls, blob, revision))
+            })
+            .await?;
+        let (update, permit) =
+            blocking(move || Ok((plan_record(prepared, snapshot), permit))).await?;
+        let Some(update) = update else {
+            return Ok(None);
+        };
         self.job(cancel, move |conn| {
-            transaction(conn, |conn| record(conn, observation))
+            let _permit = permit;
+            transaction(conn, |tx| commit_record(tx, update))
         })
         .await
     }
@@ -59,26 +116,34 @@ impl CacheLedger for Ledger {
                 let head = head_fp(&tx, &sid)?;
                 let calls = recent(&tx, &sid, head.as_deref())?;
                 tx.commit().map_err(sql_error)?;
-                Ok(report(&sid, limit, &calls))
+                Ok((sid, calls))
             })
             .await;
         match outcome {
             // The main SQLite owner wraps its latched failure. Closure and live query errors lack that cause.
-            Err(error) if self.0.readiness() == Some(false) && disabled_read(&error) => {
+            Err(error) if self.db.readiness() == Some(false) && disabled_read(&error) => {
                 Ok(report(session_id, limit, &[]))
             }
-            outcome => outcome,
+            Ok((sid, calls)) => {
+                let permit = self.work_slot()?;
+                blocking(move || {
+                    let _permit = permit;
+                    Ok(report(&sid, limit, &calls))
+                })
+                .await
+            }
+            Err(error) => Err(error),
         }
     }
 
     async fn clear(&self, session_id: &str, cancel: &CancellationToken) -> Result<()> {
+        let writer = self.writer(session_id);
+        let _gate = writer.lock(cancel).await?;
         let sid = session_id.to_owned();
         self.job(cancel, move |conn| {
-            transaction(conn, |conn| {
-                conn.execute("DELETE FROM cache_call WHERE session_id=?", [&sid])
-                    .map_err(sql_error)?;
-                conn.execute("DELETE FROM cache_head WHERE session_id=?", [&sid])
-                    .map_err(sql_error)?;
+            transaction(conn, |tx| {
+                tx.execute("DELETE FROM cache_call WHERE session_id=?", [&sid])?;
+                tx.execute("DELETE FROM cache_head WHERE session_id=?", [&sid])?;
                 Ok(())
             })
         })
@@ -86,14 +151,61 @@ impl CacheLedger for Ledger {
     }
 }
 
+impl Writer<'_> {
+    async fn lock(&self, cancel: &CancellationToken) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(super::cancelled()),
+            guard = self.mutex.lock() => Ok(guard),
+        }
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    task: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(task).await.map_err(|_| {
+        GatewayError::new(ErrorKind::Internal, "cache ledger preparation task failed")
+    })?
+}
+
 impl Ledger {
+    pub(super) fn new(db: Arc<dyn Database>) -> Self {
+        Self {
+            db,
+            writers: Mutex::new(HashMap::new()),
+            work: Arc::new(Semaphore::new(4)),
+        }
+    }
+
+    fn writer(&self, sid: &str) -> Writer<'_> {
+        let mut writers = self.writers.lock().expect("cache ledger writers lock");
+        let entry = writers.entry(sid.into()).or_default();
+        let mutex = entry.upgrade().unwrap_or_else(|| {
+            let mutex = Arc::new(AsyncMutex::new(()));
+            *entry = Arc::downgrade(&mutex);
+            mutex
+        });
+        Writer {
+            ledger: self,
+            sid: sid.into(),
+            mutex,
+        }
+    }
+
+    fn work_slot(&self) -> Result<OwnedSemaphorePermit> {
+        self.work.clone().try_acquire_owned().map_err(|_| {
+            GatewayError::new(ErrorKind::Overloaded, "cache ledger preparation is busy")
+        })
+    }
+
     async fn job<T: Send + 'static>(
         &self,
         cancel: &CancellationToken,
         operation: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let (send, receive) = oneshot::channel();
-        self.0
+        self.db
             .execute(
                 Box::new(move |conn| {
                     let value = operation(conn)?;
@@ -135,7 +247,7 @@ fn sql_error(error: rusqlite::Error) -> GatewayError {
 
 fn transaction<T>(
     conn: &mut Connection,
-    operation: impl FnOnce(&Connection) -> Result<T>,
+    operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
 ) -> Result<T> {
     // S2 owns the connection's normal busy policy. Diagnostics borrow a shorter budget.
     let saved: i64 = conn
@@ -143,14 +255,7 @@ fn transaction<T>(
         .map_err(sql_error)?;
     conn.busy_timeout(Duration::from_millis(saved.clamp(0, 250) as u64))
         .map_err(sql_error)?;
-    let result = (|| {
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
-        let value = operation(&tx)?;
-        tx.commit().map_err(sql_error)?;
-        Ok(value)
-    })();
+    let result = sqlite_transaction(conn, operation);
     if let Err(error) = conn.busy_timeout(Duration::from_millis(saved.max(0) as u64)) {
         tracing::error!(kind = ?error.sqlite_error_code(), "could not restore cache database busy timeout");
     }
@@ -306,6 +411,7 @@ fn decode_head(blob: &[u8], fingerprint: &str) -> Option<Head> {
     if bytes.len() > MAX_HEAD_BYTES {
         return None;
     }
+    super::budget::json_nodes(std::str::from_utf8(&bytes).ok()?)?;
     let head: Head = serde_json::from_slice(&bytes).ok()?;
     if head.0.is_empty()
         || head.1.keys().any(|&index| index >= head.0.len())
@@ -320,31 +426,34 @@ fn decode_head(blob: &[u8], fingerprint: &str) -> Option<Head> {
     Some(head)
 }
 
-fn load_head(conn: &Connection, sid: &str, fp: &str) -> Result<Option<Head>> {
-    let blob = conn
-        .query_row(
-            "SELECT segments FROM cache_head WHERE session_id=? AND fp=?",
-            params![sid, fp],
-            |row| Ok(row.get::<_, Vec<u8>>(0).ok()),
-        )
-        .optional()
-        .map_err(sql_error)?;
-    let Some(blob) = blob else { return Ok(None) };
-    let head = blob.and_then(|blob| decode_head(&blob, fp));
-    if head.is_none() {
-        tracing::warn!("discarding invalid cache head snapshot");
-        conn.execute(
-            "DELETE FROM cache_head WHERE session_id=? AND fp=?",
-            params![sid, fp],
-        )
-        .map_err(sql_error)?;
-    }
-    Ok(head)
+fn load_head(conn: &Connection, sid: &str, fp: &str) -> Result<Option<Vec<u8>>> {
+    conn.query_row(
+        "SELECT CASE WHEN length(segments)<=?3 THEN segments END FROM cache_head WHERE session_id=?1 AND fp=?2",
+        params![sid, fp, MAX_HEAD_BLOB as i64],
+        |row| Ok(row.get::<_, Vec<u8>>(0).ok()),
+    ).optional().map(Option::flatten).map_err(sql_error)
 }
 
-fn save_head(conn: &Connection, sid: &str, fp: &str, parts: &[CachePart]) -> Result<()> {
+fn encode_head(parts: &[CachePart]) -> Result<Vec<u8>> {
+    struct Limited {
+        encoder: ZlibEncoder<Vec<u8>>,
+        remaining: usize,
+    }
+    impl Write for Limited {
+        fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
+            if chunk.len() > self.remaining {
+                return Err(std::io::ErrorKind::FileTooLarge.into());
+            }
+            let written = self.encoder.write(chunk)?;
+            self.remaining -= written;
+            Ok(written)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.encoder.flush()
+        }
+    }
     let pairs: Vec<_> = parts.iter().map(|part| (&part.label, &part.sha)).collect();
-    let sources: HashMap<_, _> = parts
+    let sources: BTreeMap<_, _> = parts
         .iter()
         .enumerate()
         .filter_map(|(index, part)| {
@@ -353,32 +462,32 @@ fn save_head(conn: &Connection, sid: &str, fp: &str, parts: &[CachePart]) -> Res
                 .map(|source| (index, Source::from(source)))
         })
         .collect();
-    let canonical = python_json(&json!([pairs, sources]), true);
-    if canonical.len() > MAX_HEAD_BYTES {
-        return Err(GatewayError::new(
-            ErrorKind::InvalidInput,
-            "cache ledger snapshot exceeds its byte limit",
-        ));
-    }
-    let mut encoder = ZlibEncoder::new(vec![1], Compression::fast());
-    let compression_failed = |_| {
-        GatewayError::new(
-            ErrorKind::Internal,
-            "could not compress cache ledger snapshot",
-        )
+    let mut output = Limited {
+        encoder: ZlibEncoder::new(vec![1], Compression::fast()),
+        remaining: MAX_HEAD_BYTES,
     };
-    encoder
-        .write_all(canonical.as_bytes())
-        .map_err(compression_failed)?;
-    let data = encoder.finish().map_err(compression_failed)?;
-    conn.execute(
-        "INSERT INTO cache_head (session_id,fp,segments) VALUES (?,?,?) \
-        ON CONFLICT(session_id) DO UPDATE SET fp=excluded.fp,segments=excluded.segments \
-        WHERE fp<>excluded.fp OR segments<>excluded.segments",
-        params![sid, fp, data],
+    serde_json::to_writer(&mut output, &(pairs, sources)).map_err(|error| {
+        if error.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) {
+            head_limit()
+        } else {
+            compression_failed()
+        }
+    })?;
+    output.encoder.finish().map_err(|_| compression_failed())
+}
+
+fn compression_failed() -> GatewayError {
+    GatewayError::new(
+        ErrorKind::Internal,
+        "could not compress cache ledger snapshot",
     )
-    .map_err(sql_error)?;
-    Ok(())
+}
+
+fn head_limit() -> GatewayError {
+    GatewayError::new(
+        ErrorKind::InvalidInput,
+        "cache ledger snapshot exceeds its size limit",
+    )
 }
 
 fn make_fork(
@@ -481,86 +590,208 @@ fn decide(
     }
 }
 
-fn record(conn: &Connection, data: CacheObservation) -> Result<Option<Document>> {
-    let sid = &data.session_id;
-    let head = head_fp(conn, sid)?;
-    if !data.advance_head && head.is_none() {
-        return Ok(None);
-    }
-    let calls = recent(conn, sid, head.as_deref())?;
-    let latest = match &head {
-        Some(fp) => calls.iter().find(|row| row.fp == *fp),
+type Revision = (i64, String, String, String);
+const REVISION: &str = "SELECT COALESCE(c.id,0), COALESCE(c.ts,''), COALESCE(c.fp,''), COALESCE(h.fp,'') \
+    FROM (SELECT ?1 AS sid) AS session \
+    LEFT JOIN cache_call AS c ON c.id=(SELECT id FROM cache_call WHERE session_id=session.sid ORDER BY id DESC LIMIT 1) \
+    LEFT JOIN cache_head AS h ON h.session_id=session.sid";
+
+fn revision(row: &Row<'_>) -> rusqlite::Result<Revision> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+}
+
+fn selections<'a>(
+    calls: &'a [CallRow],
+    head: Option<&str>,
+    hashes: &[String],
+    advance: bool,
+) -> (Option<&'a CallRow>, Option<&'a CallRow>, Option<&'a str>) {
+    let latest = match head {
+        Some(fp) => calls.iter().find(|row| row.fp == fp),
         None => calls.first(),
     };
-    let mut hashes = HashMap::new();
-    let mut hash_prefix = |count: usize| {
-        hashes
-            .entry(count)
-            .or_insert_with(|| {
-                keys(
-                    data.parts[..count]
-                        .iter()
-                        .map(|part| (part.label.as_str(), part.sha.as_str())),
-                )
-            })
-            .clone()
-    };
-    let fp = hash_prefix(data.parts.len());
-    let mut continues =
-        |row: &CallRow| row.count <= data.parts.len() && row.fp == hash_prefix(row.count);
+    let continues = |row: &CallRow| hashes.get(row.count).is_some_and(|fp| row.fp == *fp);
     let mut reference = calls.iter().find(|row| row.prompt > 0 && continues(row));
-    let mut fork = None;
+    let mut needed = None;
     if let Some(latest) = latest {
-        let extends_latest = continues(latest);
-        if !data.advance_head && extends_latest && latest.prompt > 0 {
+        let extends = continues(latest);
+        if !advance && extends && latest.prompt > 0 {
             reference = Some(latest);
         }
-        if !(extends_latest
-            && (!data.advance_head
-                || reference.is_none_or(|reference| latest.count >= reference.count)))
+        if !extends
+            || (advance && reference.is_some_and(|reference| latest.count < reference.count))
         {
-            if let Some(snapshot) = load_head(conn, sid, &latest.fp)? {
-                fork = make_fork(&snapshot, &data.parts, reference, latest);
-            } else {
-                tracing::warn!("cache ledger prefix snapshot is unavailable");
-                reference = None;
-            }
+            needed = Some(latest.fp.as_str());
         }
     }
-    let now = Local::now();
-    let (prompt, cached) = (
+    (latest, reference, needed)
+}
+
+struct PreparedRecord {
+    data: CacheObservation,
+    prefixes: Arc<[String]>,
+    blob: Option<Vec<u8>>,
+    prompt: i64,
+    cached: i64,
+}
+
+fn prepare(data: CacheObservation) -> Result<PreparedRecord> {
+    // Include source-map keys and fields in the node ceiling used when the snapshot is read back.
+    let sources = data
+        .parts
+        .iter()
+        .filter(|part| part.source.is_some())
+        .count();
+    if data.parts.len() > MAX_HEAD_PARTS || data.parts.len() * 3 + sources * 8 + 3 > 65_536 {
+        return Err(head_limit());
+    }
+    let bytes = data.parts.iter().fold(0usize, |total, part| {
+        let source = part.source.as_ref().map_or(0, |src| {
+            src.path.len() + src.mtime.as_ref().map_or(0, String::len)
+        });
+        total
+            .saturating_add(part.label.len())
+            .saturating_add(part.sha.len())
+            .saturating_add(source)
+    });
+    if bytes > MAX_HEAD_BYTES {
+        return Err(head_limit());
+    }
+    let blob = data
+        .advance_head
+        .then(|| encode_head(&data.parts))
+        .transpose()?;
+    let prefixes = prefixes(&data.parts).into();
+    let (Ok(prompt), Ok(cached)) = (
         i64::try_from(data.prompt_tokens),
         i64::try_from(data.cached_tokens),
-    );
-    let (Ok(prompt), Ok(cached)) = (prompt, cached) else {
+    ) else {
         return Err(GatewayError::new(
             ErrorKind::InvalidInput,
             "cache ledger token count exceeds SQLite integer range",
         ));
     };
+    Ok(PreparedRecord {
+        data,
+        prefixes,
+        blob,
+        prompt,
+        cached,
+    })
+}
+
+type Snapshot = (Option<String>, Vec<CallRow>, Option<Vec<u8>>, Revision);
+
+struct RecordUpdate {
+    prepared: PreparedRecord,
+    revision: Revision,
+    reference: Option<String>,
+    bad_head: Option<String>,
+    fork: Option<Fork>,
+    verdict: &'static str,
+    expected: Option<i64>,
+    now: chrono::DateTime<Local>,
+}
+
+fn plan_record(
+    prepared: PreparedRecord,
+    (head, calls, blob, revision): Snapshot,
+) -> Option<RecordUpdate> {
+    if !prepared.data.advance_head && head.is_none() {
+        return None;
+    }
+    let (latest, mut reference, needed) = selections(
+        &calls,
+        head.as_deref(),
+        &prepared.prefixes,
+        prepared.data.advance_head,
+    );
+    let mut bad_head = None;
+    let fork = if let Some((latest, needed)) = latest.zip(needed) {
+        if let Some(head) = blob.and_then(|bytes| decode_head(&bytes, needed)) {
+            make_fork(&head, &prepared.data.parts, reference, latest)
+        } else {
+            tracing::warn!("cache ledger prefix snapshot is unavailable");
+            bad_head = Some(needed.to_owned());
+            reference = None;
+            None
+        }
+    } else {
+        None
+    };
+    let now = Local::now();
     let (verdict, expected) = decide(
         reference,
         fork.as_ref(),
         latest.is_some(),
-        cached,
+        prepared.cached,
         now.timestamp_millis(),
     );
+    Some(RecordUpdate {
+        prepared,
+        revision,
+        reference: reference.map(|row| row.fp.clone()),
+        bad_head,
+        fork,
+        verdict,
+        expected,
+        now,
+    })
+}
+
+fn commit_record(tx: &mut Transaction<'_>, update: RecordUpdate) -> Result<Option<Document>> {
+    let RecordUpdate {
+        prepared,
+        revision: expected_revision,
+        reference,
+        bad_head,
+        fork,
+        verdict,
+        expected,
+        now,
+    } = update;
+    let PreparedRecord {
+        data,
+        prefixes,
+        blob,
+        prompt,
+        cached,
+    } = prepared;
+    let sid = &data.session_id;
+    if tx.query_row(REVISION, [sid], revision)? != expected_revision {
+        return Err(GatewayError::new(
+            ErrorKind::Conflict,
+            "cache ledger changed while preparing the observation",
+        ));
+    }
+    if let Some(old) = bad_head {
+        tx.execute(
+            "DELETE FROM cache_head WHERE session_id=? AND fp=?",
+            params![sid, old],
+        )?;
+    }
+    let fp = prefixes.last().expect("full request fingerprint");
     let fork = fork.as_ref();
     let src = fork.and_then(|fork| fork.source.as_ref());
-    conn.execute("INSERT INTO cache_call(session_id,ts,ts_ms,fp,purpose,model,provider,prompt,cached,expected,ref_fp,verdict,segment_count,\
+    tx.execute("INSERT INTO cache_call(session_id,ts,ts_ms,fp,purpose,model,provider,prompt,cached,expected,ref_fp,verdict,segment_count,\
         fork_kind,fork_index,fork_label,fork_segments_affected,fork_tokens_lost,fork_sha_before,fork_sha_after,\
         fork_ref_ts,fork_src_path,fork_src_mtime,fork_src_size) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", params![
         sid, now.format("%Y-%m-%dT%H:%M:%S%.3f").to_string(), now.timestamp_millis(), fp, data.purpose, data.model, data.provider, prompt, cached, expected,
-        reference.map(|reference| &reference.fp), verdict, data.parts.len() as i64, fork.map(|fork| &fork.kind), fork.map(|fork| fork.index as i64), fork.map(|fork| &fork.label),
+        reference, verdict, data.parts.len() as i64, fork.map(|fork| &fork.kind), fork.map(|fork| fork.index as i64), fork.map(|fork| &fork.label),
         fork.map(|fork| fork.affected as i64), fork.and_then(|fork| fork.lost), fork.and_then(|fork| fork.before.as_ref()), fork.and_then(|fork| fork.after.as_ref()),
         fork.and_then(|fork| fork.ref_ts.as_ref()), src.map(|src| &src.path), src.and_then(|src| src.mtime.as_ref()), src.and_then(|src| src.size).and_then(|size| i64::try_from(size).ok()),
-    ]).map_err(sql_error)?;
-    if data.advance_head {
-        save_head(conn, sid, &fp, &data.parts)?;
+    ])?;
+    if let Some(blob) = blob {
+        tx.execute(
+            "INSERT INTO cache_head (session_id,fp,segments) VALUES (?,?,?) \
+            ON CONFLICT(session_id) DO UPDATE SET fp=excluded.fp,segments=excluded.segments \
+            WHERE fp<>excluded.fp OR segments<>excluded.segments",
+            params![sid, fp, blob],
+        )?;
     }
-    conn.execute("DELETE FROM cache_call WHERE session_id=?1 AND id<=(\
+    tx.execute("DELETE FROM cache_call WHERE session_id=?1 AND id<=(\
         SELECT id FROM cache_call WHERE session_id=?1 ORDER BY id DESC LIMIT 1 OFFSET ?2) AND id NOT IN (\
-        SELECT id FROM cache_call WHERE session_id=?1 AND fp=(SELECT fp FROM cache_head WHERE session_id=?1) ORDER BY id DESC LIMIT 1)", params![sid, WINDOW]).map_err(sql_error)?;
+        SELECT id FROM cache_call WHERE session_id=?1 AND fp=(SELECT fp FROM cache_head WHERE session_id=?1) ORDER BY id DESC LIMIT 1)", params![sid, WINDOW])?;
     Ok(Some(Document::from_iter([
         ("expected".into(), json!(expected)),
         ("verdict".into(), json!(verdict)),

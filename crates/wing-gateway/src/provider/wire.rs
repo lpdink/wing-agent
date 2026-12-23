@@ -289,10 +289,146 @@ fn apply_options(
     beta
 }
 
+pub(super) fn cache_parts_bytes(parts: &[CachePart]) -> usize {
+    parts.iter().fold(0usize, |size, part| {
+        let source = part.source.as_ref().map_or(0, |source| {
+            source.path.len() + source.mtime.as_ref().map_or(0, String::len)
+        });
+        size.saturating_add(
+            std::mem::size_of::<CachePart>() + part.label.len() + part.sha.len() + source,
+        )
+    })
+}
+
+/// Conservatively reserves owned copies, JSON slots, escaping, and media expansion before allocation.
+pub(super) fn projection_bytes(
+    request: &ModelRequest,
+    config: &ProviderConfig,
+    policy: super::media::ImagePolicy,
+) -> Result<usize> {
+    fn text(value: &str) -> usize {
+        let escapes = value
+            .bytes()
+            .filter(|byte| matches!(byte, 0..=31 | b'"' | b'\\'))
+            .count();
+        value.len().saturating_mul(4).saturating_add(escapes * 8)
+    }
+
+    fn value(data: &Value, depth: usize) -> Option<usize> {
+        if depth > 96 {
+            return None;
+        }
+        let bytes = match data {
+            Value::Object(map) => fields(map, depth)?,
+            Value::Array(items) => items.iter().try_fold(0usize, |total, item| {
+                Some(total.saturating_add(value(item, depth + 1)?))
+            })?,
+            Value::String(string) => text(string),
+            _ => 0,
+        };
+        Some(192usize.saturating_add(bytes))
+    }
+
+    fn fields(data: &Document, depth: usize) -> Option<usize> {
+        data.iter().try_fold(0usize, |total, (key, item)| {
+            Some(
+                total
+                    .saturating_add(text(key))
+                    .saturating_add(value(item, depth + 1)?),
+            )
+        })
+    }
+
+    fn footprint(
+        request: &ModelRequest,
+        config: &ProviderConfig,
+        image_bytes: u64,
+    ) -> Option<usize> {
+        let mut work = 8192 + text(&request.model.model_name);
+        for label in [
+            request.session_id.as_deref(),
+            request.reasoning_effort.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            work = work.saturating_add(text(label));
+        }
+        let mut encoded = 0u64;
+        for message in request.snapshot.messages.iter().chain(request.tail.iter()) {
+            work = work.saturating_add(1024 + text(message.uuid.as_deref().unwrap_or_default()));
+            work = work.saturating_add(match &message.content {
+                ModelContent::System(string) => text(string).saturating_mul(2),
+                ModelContent::User {
+                    text: string,
+                    origin_session_id,
+                    ..
+                } => text(string) + text(origin_session_id.as_deref().unwrap_or_default()),
+                ModelContent::Tool {
+                    text: string,
+                    tool_call_id,
+                    ..
+                } => text(string) + text(tool_call_id),
+                ModelContent::Assistant(blocks) => {
+                    blocks.iter().try_fold(0usize, |used, block| {
+                        let block = match block {
+                            ContentBlock::Text(string) => text(string),
+                            ContentBlock::Thinking {
+                                text: string,
+                                signature,
+                                ..
+                            } => text(string) + text(signature.as_deref().unwrap_or_default()),
+                            ContentBlock::ToolUse(call) => {
+                                text(&call.id) + text(&call.name) + 2 * fields(&call.arguments, 0)?
+                            }
+                        };
+                        Some(used.saturating_add(block).saturating_add(768))
+                    })?
+                }
+            });
+            for media in super::media::attachments(&message.content).0 {
+                encoded = encoded.saturating_add((media.bytes.max(0) as u64).div_ceil(3) * 4);
+                work = work.saturating_add(1024 + text(&media.mime) + text(&media.id));
+            }
+        }
+        for tool in request.snapshot.tools.iter() {
+            work = work
+                .saturating_add(2048 + text(tool.effective_llm_name()) + text(&tool.description));
+            for param in &tool.params {
+                work = work.saturating_add(512 + fields(param, 0)?);
+            }
+        }
+        for part in request.snapshot.cache_parts.iter() {
+            work = work.saturating_add(256 + text(&part.label) + text(&part.sha));
+            if let Some(source) = &part.source {
+                work = work.saturating_add(
+                    text(&source.path) + text(source.mtime.as_deref().unwrap_or_default()),
+                );
+            }
+        }
+        let extras = config
+            .options
+            .get("extra_body")
+            .map_or(Some(0), |extra| value(extra, 0))?;
+        Some(
+            work.saturating_add(extras)
+                .saturating_add(encoded.min(image_bytes) as usize * 5),
+        )
+    }
+
+    footprint(request, config, policy.bytes).ok_or_else(|| {
+        GatewayError::new(
+            ErrorKind::InvalidInput,
+            "model request exceeds the provider structure limit",
+        )
+    })
+}
+
 pub(super) fn build(
     request: ModelRequest,
     config: &ProviderConfig,
     slots: Vec<Vec<MediaSlot>>,
+    cap: usize,
 ) -> Result<Payload> {
     let anthropic = config.protocol == ProviderProtocol::Anthropic;
     let explicit = config
@@ -453,7 +589,7 @@ pub(super) fn build(
         parts.extend(history);
     }
     let message_count = request.snapshot.messages.len() + usize::from(request.tail.is_some());
-    let body = encode_body(&body, MAX_REQUEST_BYTES)?;
+    let body = encode_body(&body, cap.min(MAX_REQUEST_BYTES))?;
     Ok(Payload {
         body,
         parts,
@@ -476,6 +612,13 @@ fn encode_body(body: &Document, cap: usize) -> Result<bytes::Bytes> {
                     "provider request body limit",
                 ));
             }
+            let needed = self.bytes.len() + bytes.len();
+            if needed > self.bytes.capacity() {
+                let target = needed
+                    .max(self.bytes.capacity().saturating_mul(2))
+                    .min(self.cap);
+                self.bytes.reserve_exact(target - self.bytes.len());
+            }
             self.bytes.extend_from_slice(bytes);
             Ok(bytes.len())
         }
@@ -497,7 +640,7 @@ fn encode_body(body: &Document, cap: usize) -> Result<bytes::Bytes> {
         };
         GatewayError::new(ErrorKind::InvalidInput, detail)
     })?;
-    Ok(writer.bytes.into())
+    Ok(writer.bytes.into_boxed_slice().into())
 }
 
 #[cfg(test)]
