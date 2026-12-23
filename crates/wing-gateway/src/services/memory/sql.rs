@@ -20,7 +20,6 @@ const VISIBLE_TRACE: &str = "(d.source <> 'trace' OR NOT EXISTS (SELECT 1 FROM t
 const TRACE_DISABLED: &str = "轨迹采集已关闭，查询使用上次索引快照。";
 const TRACE_PAUSED: &str =
     "记忆库中部分轨迹来源已失效并暂停，恢复历史来源或重建轨迹索引后可重新查询。";
-const TRACE_LAGGING: &str = "轨迹索引尚未追平";
 const TRACE_STATUS_UNAVAILABLE: &str = "轨迹索引状态暂不可用。";
 const PAUSED_ID_LIMIT: i64 = 64;
 
@@ -457,31 +456,27 @@ fn trace_state(db: &Connection) -> Result<(bool, bool)> {
     .map_err(sqlite)
 }
 
-fn warnings(db: &Connection, index_history: bool, has_trace: bool, fields: &mut Document) -> bool {
-    let mut messages = Vec::new();
-    if index_history {
-        messages.push(TRACE_LAGGING);
-    }
+fn warnings(
+    db: &Connection,
+    index_history: bool,
+    status: &[String],
+    has_trace: bool,
+    fields: &mut Document,
+) {
+    let mut messages: Vec<&str> = status.iter().map(String::as_str).collect();
     let state = trace_state(db);
     if !index_history && (has_trace || state.as_ref().is_ok_and(|&(trace, paused)| trace || paused))
     {
         messages.push(TRACE_DISABLED);
     }
-    let paused = match state {
-        Ok((_, true)) => {
-            messages.push(TRACE_PAUSED);
-            true
-        }
-        Ok((_, false)) => false,
-        Err(_) => {
-            messages.push(TRACE_STATUS_UNAVAILABLE);
-            false
-        }
-    };
+    match state {
+        Ok((_, true)) => messages.push(TRACE_PAUSED),
+        Ok((_, false)) => {}
+        Err(_) => messages.push(TRACE_STATUS_UNAVAILABLE),
+    }
     if !messages.is_empty() {
         fields.insert("warnings".into(), json!(messages));
     }
-    paused
 }
 
 pub(super) fn missing_with_pause() -> GatewayError {
@@ -491,7 +486,7 @@ pub(super) fn missing_with_pause() -> GatewayError {
     )
 }
 
-fn get(db: &Connection, id: i64, index_history: bool) -> Result<Document> {
+fn get(db: &Connection, id: i64, index_history: bool, status: &[String]) -> Result<Document> {
     let row = db
         .query_row(
             &format!("SELECT {FIELDS} FROM memory_documents AS d WHERE id = ? AND {VISIBLE_TRACE}"),
@@ -507,12 +502,17 @@ fn get(db: &Connection, id: i64, index_history: bool) -> Result<Document> {
     let trace = entry.source == "trace";
     let mut fields = entry.detail();
     if trace {
-        warnings(db, index_history, true, &mut fields);
+        warnings(db, index_history, status, true, &mut fields);
     }
     Ok(fields)
 }
 
-fn browse(db: &Connection, request: Browse, index_history: bool) -> Result<Document> {
+fn browse(
+    db: &Connection,
+    request: Browse,
+    index_history: bool,
+    status: &[String],
+) -> Result<Document> {
     let (filters, values, covering) = browse_filters(db, &request)?;
     let stages;
     let matches = if let Some(text) = &request.text {
@@ -585,7 +585,7 @@ fn browse(db: &Connection, request: Browse, index_history: bool) -> Result<Docum
         page.insert("next_offset".into(), next.into());
     }
     if request.sources.contains("trace") {
-        warnings(db, index_history, has_trace, &mut page);
+        warnings(db, index_history, status, has_trace, &mut page);
     }
     Ok(page)
 }
@@ -594,6 +594,7 @@ pub(super) fn query(
     db: &mut Connection,
     request: Query,
     index_history: bool,
+    status: &[String],
     cancel: CancellationToken,
 ) -> Result<Document> {
     db.progress_handler(1024, Some(move || cancel.is_cancelled()))
@@ -601,8 +602,8 @@ pub(super) fn query(
     let result = transaction(db, false, |tx| {
         schema::check_current(tx)?;
         match request {
-            Query::Get(id) => get(tx, id, index_history),
-            Query::Browse(request) => browse(tx, request, index_history),
+            Query::Get(id) => get(tx, id, index_history, status),
+            Query::Browse(request) => browse(tx, request, index_history, status),
         }
     });
     db.progress_handler(0, None::<fn() -> bool>)

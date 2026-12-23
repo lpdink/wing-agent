@@ -1,0 +1,418 @@
+{
+  "rows": [
+    {
+      "live": {
+        "id": 1,
+        "source": "trace",
+        "ts": "2026-01-02T03:04:05.650000+02:00",
+        "session_id": "oracle",
+        "workspace": "/project/雪",
+        "message_uuid": "user-original",
+        "content": "User\nEvidence beryllium",
+        "segment": 1
+      },
+      "disabled": {
+        "id": 1,
+        "source": "trace",
+        "ts": "2026-01-02T03:04:05.650000+02:00",
+        "session_id": "oracle",
+        "workspace": "/project/雪",
+        "message_uuid": "user-original",
+        "content": "User\nEvidence beryllium",
+        "segment": 1,
+        "warnings": [
+          "轨迹采集已关闭，查询使用上次索引快照。"
+        ]
+      },
+      "ts_us": 1767315845650000
+    },
+    {
+      "live": {
+        "id": 2,
+        "source": "trace",
+        "ts": "2026-01-02T03:04:06+02:00",
+        "session_id": "oracle",
+        "workspace": "/project/雪",
+        "model_name": "actual-model",
+        "message_uuid": "assistant-original",
+        "content": "Assistant\nAnswer iolite and emerald",
+        "segment": 1
+      },
+      "disabled": {
+        "id": 2,
+        "source": "trace",
+        "ts": "2026-01-02T03:04:06+02:00",
+        "session_id": "oracle",
+        "workspace": "/project/雪",
+        "model_name": "actual-model",
+        "message_uuid": "assistant-original",
+        "content": "Assistant\nAnswer iolite and emerald",
+        "segment": 1,
+        "warnings": [
+          "轨迹采集已关闭，查询使用上次索引快照。"
+        ]
+      },
+      "ts_us": 1767315846000000
+    },
+    {
+      "live": {
+        "id": 3,
+        "source": "trace",
+        "session_id": "oracle",
+        "workspace": "/project/雪",
+        "model_name": "actual-model",
+        "message_uuid": "result-shell",
+        "content": "Bash · 失败\n$ printf '%s' amethyst\nOutput shell moonstone",
+        "segment": 1
+      },
+      "disabled": {
+        "id": 3,
+        "source": "trace",
+        "session_id": "oracle",
+        "workspace": "/project/雪",
+        "model_name": "actual-model",
+        "message_uuid": "result-shell",
+        "content": "Bash · 失败\n$ printf '%s' amethyst\nOutput shell moonstone",
+        "segment": 1,
+        "warnings": [
+          "轨迹采集已关闭，查询使用上次索引快照。"
+        ]
+      },
+      "ts_us": null
+    },
+    {
+      "live": {
+        "id": 4,
+        "source": "trace",
+        "session_id": "oracle",
+        "workspace": "/project/雪",
+        "model_name": "actual-model",
+        "message_uuid": "result-read",
+        "content": "Read · 成功\npath: quartz.txt\nOutput read moonstone",
+        "segment": 1
+      },
+      "disabled": {
+        "id": 4,
+        "source": "trace",
+        "session_id": "oracle",
+        "workspace": "/project/雪",
+        "model_name": "actual-model",
+        "message_uuid": "result-read",
+        "content": "Read · 成功\npath: quartz.txt\nOutput read moonstone",
+        "segment": 1,
+        "warnings": [
+          "轨迹采集已关闭，查询使用上次索引快照。"
+        ]
+      },
+      "ts_us": null
+    },
+    {
+      "live": {
+        "id": 5,
+        "source": "trace",
+        "session_id": "oracle",
+        "workspace": "/project/雪",
+        "model_name": "actual-model",
+        "message_uuid": "result-image",
+        "content": "ReadImage · 成功\npath: quartz.png\nOutput image moonstone",
+        "segment": 1
+      },
+      "disabled": {
+        "id": 5,
+        "source": "trace",
+        "session_id": "oracle",
+        "workspace": "/project/雪",
+        "model_name": "actual-model",
+        "message_uuid": "result-image",
+        "content": "ReadImage · 成功\npath: quartz.png\nOutput image moonstone",
+        "segment": 1,
+        "warnings": [
+          "轨迹采集已关闭，查询使用上次索引快照。"
+        ]
+      },
+      "ts_us": null
+    },
+    {
+      "live": {
+        "id": 6,
+        "source": "trace",
+        "session_id": "oracle",
+        "workspace": "/project/雪",
+        "model_name": "actual-model",
+        "message_uuid": "result-write",
+        "content": "Write · 成功\npath: new.txt\nOutput write moonstone",
+        "segment": 1
+      },
+      "disabled": {
+        "id": 6,
+        "source": "trace",
+        "session_id": "oracle",
+        "workspace": "/project/雪",
+        "model_name": "actual-model",
+        "message_uuid": "result-write",
+        "content": "Write · 成功\npath: new.txt\nOutput write moonstone",
+        "segment": 1,
+        "warnings": [
+          "轨迹采集已关闭，查询使用上次索引快照。"
+        ]
+      },
+      "ts_us": null
+    },
+    {
+      "live": {
+        "id": 7,
+        "source": "trace",
+        "session_id": "oracle",
+        "workspace": "/project/雪",
+        "model_name": "actual-model",
+        "message_uuid": "result-edit",
+        "content": "Edit · 成功\npath: edit.txt\nOutput edit moonstone",
+        "segment": 1
+      },
+      "disabled": {
+        "id": 7,
+        "source": "trace",
+        "session_id": "oracle",
+        "workspace": "/project/雪",
+        "model_name": "actual-model",
+        "message_uuid": "result-edit",
+        "content": "Edit · 成功\npath: edit.txt\nOutput edit moonstone",
+        "segment": 1,
+        "warnings": [
+          "轨迹采集已关闭，查询使用上次索引快照。"
+        ]
+      },
+      "ts_us": null
+    },
+    {
+      "live": {
+        "id": 8,
+        "source": "trace",
+        "session_id": "oracle",
+        "workspace": "/project/雪",
+        "model_name": "actual-model",
+        "message_uuid": "result-grep",
+        "content": "Grep · 成功\npattern: sphene\npath: src\nOutput grep moonstone",
+        "segment": 1
+      },
+      "disabled": {
+        "id": 8,
+        "source": "trace",
+        "session_id": "oracle",
+        "workspace": "/project/雪",
+        "model_name": "actual-model",
+        "message_uuid": "result-grep",
+        "content": "Grep · 成功\npattern: sphene\npath: src\nOutput grep moonstone",
+        "segment": 1,
+        "warnings": [
+          "轨迹采集已关闭，查询使用上次索引快照。"
+        ]
+      },
+      "ts_us": null
+    },
+    {
+      "live": {
+        "id": 9,
+        "source": "trace",
+        "session_id": "oracle",
+        "workspace": "/project/雪",
+        "model_name": "actual-model",
+        "message_uuid": "result-glob",
+        "content": "Glob · 成功\npattern: *.rs\nOutput glob moonstone",
+        "segment": 1
+      },
+      "disabled": {
+        "id": 9,
+        "source": "trace",
+        "session_id": "oracle",
+        "workspace": "/project/雪",
+        "model_name": "actual-model",
+        "message_uuid": "result-glob",
+        "content": "Glob · 成功\npattern: *.rs\nOutput glob moonstone",
+        "segment": 1,
+        "warnings": [
+          "轨迹采集已关闭，查询使用上次索引快照。"
+        ]
+      },
+      "ts_us": null
+    },
+    {
+      "live": {
+        "id": 10,
+        "source": "trace",
+        "session_id": "oracle",
+        "workspace": "/project/雪",
+        "model_name": "actual-model",
+        "message_uuid": "result-other",
+        "content": "Remote Tool · 未知\nOutput other moonstone",
+        "segment": 1
+      },
+      "disabled": {
+        "id": 10,
+        "source": "trace",
+        "session_id": "oracle",
+        "workspace": "/project/雪",
+        "model_name": "actual-model",
+        "message_uuid": "result-other",
+        "content": "Remote Tool · 未知\nOutput other moonstone",
+        "segment": 1,
+        "warnings": [
+          "轨迹采集已关闭，查询使用上次索引快照。"
+        ]
+      },
+      "ts_us": null
+    },
+    {
+      "live": {
+        "id": 11,
+        "source": "trace",
+        "session_id": "oracle",
+        "message_uuid": "user-repeat",
+        "content": "User\nEvidence beryllium",
+        "segment": 1
+      },
+      "disabled": {
+        "id": 11,
+        "source": "trace",
+        "session_id": "oracle",
+        "message_uuid": "user-repeat",
+        "content": "User\nEvidence beryllium",
+        "segment": 1,
+        "warnings": [
+          "轨迹采集已关闭，查询使用上次索引快照。"
+        ]
+      },
+      "ts_us": null
+    },
+    {
+      "live": {
+        "id": 12,
+        "source": "trace",
+        "ts": "2026-01-02T03:04:07.123456",
+        "session_id": "oracle",
+        "model_name": "fallback",
+        "message_uuid": "assistant-last",
+        "content": "Assistant\nLater hematite",
+        "segment": 1
+      },
+      "disabled": {
+        "id": 12,
+        "source": "trace",
+        "ts": "2026-01-02T03:04:07.123456",
+        "session_id": "oracle",
+        "model_name": "fallback",
+        "message_uuid": "assistant-last",
+        "content": "Assistant\nLater hematite",
+        "segment": 1,
+        "warnings": [
+          "轨迹采集已关闭，查询使用上次索引快照。"
+        ]
+      },
+      "ts_us": 1767323047123456
+    },
+    {
+      "live": {
+        "id": 13,
+        "source": "trace",
+        "ts": "2026-01-02T03:04:05+05:30:15.5",
+        "session_id": "oracle",
+        "message_uuid": "offset-time",
+        "content": "User\nOffset magnetite",
+        "segment": 1
+      },
+      "disabled": {
+        "id": 13,
+        "source": "trace",
+        "ts": "2026-01-02T03:04:05+05:30:15.5",
+        "session_id": "oracle",
+        "message_uuid": "offset-time",
+        "content": "User\nOffset magnetite",
+        "segment": 1,
+        "warnings": [
+          "轨迹采集已关闭，查询使用上次索引快照。"
+        ]
+      },
+      "ts_us": 1767303229500000
+    },
+    {
+      "live": {
+        "id": 14,
+        "source": "trace",
+        "ts": "2026-01-02T030405+0000",
+        "session_id": "oracle",
+        "message_uuid": "basic-time",
+        "content": "User\nLegacy basic galena",
+        "segment": 1
+      },
+      "disabled": {
+        "id": 14,
+        "source": "trace",
+        "ts": "2026-01-02T030405+0000",
+        "session_id": "oracle",
+        "message_uuid": "basic-time",
+        "content": "User\nLegacy basic galena",
+        "segment": 1,
+        "warnings": [
+          "轨迹采集已关闭，查询使用上次索引快照。"
+        ]
+      },
+      "ts_us": 1767323045000000
+    },
+    {
+      "live": {
+        "id": 15,
+        "source": "trace",
+        "ts": "2026-01-02T03.5Z",
+        "session_id": "oracle",
+        "message_uuid": "short-time",
+        "content": "User\nLegacy abbreviated alabaster",
+        "segment": 1
+      },
+      "disabled": {
+        "id": 15,
+        "source": "trace",
+        "ts": "2026-01-02T03.5Z",
+        "session_id": "oracle",
+        "message_uuid": "short-time",
+        "content": "User\nLegacy abbreviated alabaster",
+        "segment": 1,
+        "warnings": [
+          "轨迹采集已关闭，查询使用上次索引快照。"
+        ]
+      },
+      "ts_us": 1767322800500000
+    },
+    {
+      "live": {
+        "id": 16,
+        "source": "trace",
+        "ts": "2026-W01-5T03:04:05Z",
+        "session_id": "oracle",
+        "message_uuid": "week-time",
+        "content": "User\nLegacy ISO week brucite",
+        "segment": 1
+      },
+      "disabled": {
+        "id": 16,
+        "source": "trace",
+        "ts": "2026-W01-5T03:04:05Z",
+        "session_id": "oracle",
+        "message_uuid": "week-time",
+        "content": "User\nLegacy ISO week brucite",
+        "segment": 1,
+        "warnings": [
+          "轨迹采集已关闭，查询使用上次索引快照。"
+        ]
+      },
+      "ts_us": 1767323045000000
+    }
+  ],
+  "counts": {
+    "bad": 0,
+    "unmatched": 0,
+    "model_known": 10,
+    "model_total": 10,
+    "workspace_known": 10,
+    "workspace_total": 16
+  }
+}

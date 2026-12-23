@@ -160,13 +160,12 @@ pub(in crate::services) fn fixture(path: &Path) {
     fs::write(path, include_bytes!("fixtures/base.db")).unwrap();
 }
 
+pub(super) fn trace_config(enabled: bool) -> Arc<dyn ConfigSource> {
+    Arc::new(TestConfig(doc(json!({"memory":{"index_history":enabled}}))))
+}
+
 async fn open(db: Arc<FileDb>, history: bool) -> Managed<dyn MemoryAccess> {
-    open_memory(
-        Arc::new(TestConfig(doc(json!({"memory":{"index_history":history}})))),
-        db,
-    )
-    .await
-    .unwrap()
+    open_memory(trace_config(history), db).await.unwrap()
 }
 
 async fn send(router: &Router, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {

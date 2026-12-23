@@ -4,7 +4,7 @@ use crate::boundary::Result;
 
 use super::{
     analyzer::index_text,
-    schema_sql::{INDEX_VERSION, SCHEMA, TRACE_PROJECTION},
+    schema_sql::{FTS_SHADOWS, INDEX_VERSION, SCHEMA, TRACE_PROJECTION},
     sql::{insert_terms, sqlite, transaction},
     {Memory, schema_error, unavailable},
 };
@@ -28,7 +28,7 @@ fn versions(db: &Connection) -> Result<Versions> {
         .map_err(sqlite)?;
     let trace = db
         .query_row(
-            "SELECT trace_projection FROM memory_metadata WHERE id = 1",
+            "SELECT trace_projection FROM memory_metadata WHERE id = 1 AND typeof(trace_projection) = 'integer'",
             [],
             |row| row.get(0),
         )
@@ -74,7 +74,7 @@ fn inspect(db: &Connection) -> Result<Option<Versions>> {
     let mut statement = db
         .prepare("SELECT type, sql FROM sqlite_schema WHERE name = ?")
         .map_err(sqlite)?;
-    for &(name, kind, expected) in SCHEMA {
+    for &(name, kind, expected) in SCHEMA.iter().chain(FTS_SHADOWS) {
         let definition = statement
             .query_row([name], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))

@@ -100,3 +100,27 @@ ON memory_documents (source, ts_us)"#,
 ON memory_documents (id, source, ts_us, session_id, workspace)"#,
     ),
 ];
+
+// FTS5 shadow definitions emitted by BASE SQLite for the contentless index.
+pub(super) const FTS_SHADOWS: &[(&str, &str, &str)] = &[
+    (
+        "memory_fts_data",
+        "table",
+        "CREATE TABLE 'memory_fts_data'(id INTEGER PRIMARY KEY, block BLOB)",
+    ),
+    (
+        "memory_fts_idx",
+        "table",
+        "CREATE TABLE 'memory_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
+    ),
+    (
+        "memory_fts_docsize",
+        "table",
+        "CREATE TABLE 'memory_fts_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
+    ),
+    (
+        "memory_fts_config",
+        "table",
+        "CREATE TABLE 'memory_fts_config'(k PRIMARY KEY, v) WITHOUT ROWID",
+    ),
+];
