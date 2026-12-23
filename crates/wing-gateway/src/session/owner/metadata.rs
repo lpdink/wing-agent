@@ -154,14 +154,16 @@ pub(super) fn tag_meta(meta: &Document, tags: &[String]) -> Document {
         .into_iter()
         .flatten()
         .filter_map(|(key, value)| {
-            tags.contains(key)
-                .then(|| {
-                    value
-                        .get("added_at")?
-                        .as_str()
-                        .map(|stamp| (key.clone(), json!({"added_at": stamp})))
-                })
-                .flatten()
+            if !tags.contains(key) {
+                return None;
+            }
+            let added_at = value.as_object()?.get("added_at");
+            let time = match added_at {
+                None | Some(Value::Null) => Value::Null,
+                Some(Value::String(time)) => json!(time),
+                _ => return None,
+            };
+            Some((key.clone(), json!({"added_at":time})))
         })
         .collect()
 }
@@ -210,7 +212,19 @@ pub(super) fn apply_tags(
             if times.is_empty() {
                 Value::Null
             } else {
-                json!(times)
+                Value::Object(
+                    times
+                        .iter()
+                        .map(|(tag, stamp)| {
+                            let disk_value = if stamp["added_at"].is_null() {
+                                json!({})
+                            } else {
+                                stamp.clone()
+                            };
+                            (tag.clone(), disk_value)
+                        })
+                        .collect(),
+                )
             },
         );
     }

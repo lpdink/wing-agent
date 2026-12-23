@@ -170,6 +170,7 @@ struct Fixture {
     agents: Arc<dyn AgentFactory>,
     provider: Arc<Capture>,
     wake: Arc<Wake>,
+    archive_fault: Arc<std::sync::atomic::AtomicU8>,
     stop: CancellationToken,
 }
 
@@ -203,14 +204,21 @@ impl Fixture {
             agents,
             provider,
             wake: Arc::default(),
+            archive_fault: Arc::default(),
             stop,
         }
     }
 
     fn sessions_with_agents(&self, agents: Arc<dyn AgentFactory>) -> Arc<Sessions> {
         super::super::new(SessionDependencies {
-            file_store: Arc::new(storage_adapter::TestStore(self.storage.file.clone())),
-            memory_store: Arc::new(storage_adapter::TestStore(self.storage.memory.clone())),
+            file_store: Arc::new(storage_adapter::TestStore(
+                self.storage.file.clone(),
+                self.archive_fault.clone(),
+            )),
+            memory_store: Arc::new(storage_adapter::TestStore(
+                self.storage.memory.clone(),
+                self.archive_fault.clone(),
+            )),
             config: self.config.clone(),
             agents,
             memory: None,
@@ -533,7 +541,7 @@ async fn fork_keeps_physical_prefix_and_media_without_mutating_source() {
     f.storage.file.open_log(&entry, &f.stop).await.unwrap().append(vec![
         object(json!({"uuid":"one","role":"user","content":"first","media":[{"id":media,"mime":"image/png","bytes":blob.len(),"width":1,"height":1}]})),
         object(json!({"uuid":"compact","role":"user","sender":"compaction","content":"summary","unzip_last_uuid":"one","usage_boundary_uuid":"two"})),
-        object(json!({"uuid":"two","role":"assistant","parent_uuid":"compact","content":"derived","content_blocks":[{"type":"text","text":"answer draft"}],"reasoning_content":null})),
+        object(json!({"uuid":"two","role":"assistant","parent_uuid":"compact","content_blocks":[{"type":"text","text":"answer draft"}]})),
         object(json!({"uuid":"terminal","role":"event","type":"done","parent_uuid":"two"})),
     ], &f.stop).await.unwrap();
     let original = std::fs::read(f.dir("fork-parent").join("history.jsonl")).unwrap();
@@ -987,14 +995,28 @@ fn corrupt_fork_rows_skip_unknown_events_and_failed_tool_pairs() {
         object(json!({"uuid":"b","role":"tool","tool_call_id":"bad"})),
         object(json!({"uuid":"c","role":"event","type":"future-event"})),
         object(json!({"uuid":"d","role":"unsupported"})),
-        object(json!({"uuid":"e","role":"user","parent_uuid":"d","media":[{"id":"first"},null]})),
+        object(
+            json!({"uuid":"e","role":"user","parent_uuid":"d","media":[{"id":"first","mime":"image/png","bytes":1,"width":1,"height":1}]}),
+        ),
         object(
             json!({"uuid":"f","role":"assistant","parent_uuid":"e","content_blocks":[{"type":"tool_use", "id":"valid", "name":"name", "input":{"null":null}}]}),
         ),
         object(
-            json!({"uuid":"g","role":"tool","parent_uuid":"f","tool_call_id":"valid", "media":[{"id":"first"}]}),
+            json!({"uuid":"g","role":"tool","parent_uuid":"f","tool_call_id":"valid", "media":[{"id":"first","mime":"image/png","bytes":1,"width":1,"height":1}]}),
         ),
     ]);
+    assert!(fork_readable(&object(
+        json!({"uuid":"empty","role":"assistant"})
+    )));
+    assert!(!fork_readable(&object(
+        json!({"role":"assistant","content":null,"content_blocks":[]})
+    )));
+    assert!(!fork_readable(&object(
+        json!({"role":"assistant","content_blocks":[{"type":"text","text":true}]})
+    )));
+    assert!(!fork_readable(&object(
+        json!({"role":"event","type":"compact_done","original_tokens":1})
+    )));
     assert_eq!(kept.len(), 3);
     assert!(!kept[0].contains_key("parent_uuid"));
     assert_eq!(kept[2]["parent_uuid"], kept[1]["uuid"]);
@@ -1126,7 +1148,8 @@ struct ControlledAgent {
 
 #[async_trait]
 impl AgentFactory for ControlledFactory {
-    async fn aside(&self, _: AsideRequest, cancel: CancellationToken) -> Result<Document> {
+    async fn aside(&self, request: AsideRequest, cancel: CancellationToken) -> Result<Document> {
+        assert_eq!(request.purpose.as_deref(), Some("btw"));
         self.faults.aside_started.notify_one();
         cancel.cancelled().await;
         Err(error(
@@ -1334,7 +1357,7 @@ async fn compact_and_aside_hold_their_slots_until_actual_cancellation_settles() 
 }
 
 #[tokio::test]
-async fn failed_reopen_reports_committed_rewind_and_fences_until_cold_resume() {
+async fn failed_reopen_preserves_the_durable_tip_and_allows_a_later_rewind() {
     let f = Fixture::open(json!({})).await;
     let (sessions, faults) = controlled(&f);
     f.create(&sessions, "rewind", None, None).await;
@@ -1342,31 +1365,15 @@ async fn failed_reopen_reports_committed_rewind_and_fences_until_cold_resume() {
     turn(&f, &sessions, &mut sub, "rewind", "first question").await;
     let branches = sessions.branches("rewind", &f.stop).await.unwrap();
     let first = branches["targets"][0]["uuid"].as_str().unwrap();
+    let path = f.dir("rewind").join("history.jsonl");
+    let before = std::fs::read(&path).unwrap();
     faults.fail_open.store(true, Ordering::Release);
     let failure = sessions
-        .rewind(context("rewind", "rewind"), first, &f.stop)
+        .rewind(context("rewind", "failed"), first, &f.stop)
         .await
         .unwrap_err();
     assert_eq!(failure.kind, ErrorKind::Unavailable);
-    assert_eq!(
-        event_of(&mut sub, "sync_session").await.fields["draft"],
-        "first question"
-    );
-    assert!(
-        sessions
-            .core
-            .live("rewind")
-            .unwrap()
-            .state
-            .lock()
-            .unwrap()
-            .fenced
-    );
-    drop(sub);
-    assert!(sessions.release("rewind", &f.stop).await.unwrap().0);
-    sessions.resume("rewind", None, &f.stop).await.unwrap();
-    let view = sessions.get("rewind", &f.stop).await.unwrap();
-    assert_eq!(view["messages"][0]["content"], "[rewind_to_root]");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
     assert!(
         !sessions
             .core
@@ -1377,6 +1384,23 @@ async fn failed_reopen_reports_committed_rewind_and_fences_until_cold_resume() {
             .unwrap()
             .fenced
     );
+    assert_eq!(
+        sessions
+            .rewind(context("rewind", "retry"), first, &f.stop)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("first question")
+    );
+    assert_eq!(
+        event_of(&mut sub, "sync_session").await.fields["draft"],
+        "first question"
+    );
+    drop(sub);
+    assert!(sessions.release("rewind", &f.stop).await.unwrap().0);
+    sessions.resume("rewind", None, &f.stop).await.unwrap();
+    let view = sessions.get("rewind", &f.stop).await.unwrap();
+    assert_eq!(view["messages"][0]["content"], "[rewind_to_root]");
     f.finish(sessions).await;
 }
 
@@ -1454,6 +1478,376 @@ async fn running_turn_blocks_history_change_and_release_while_read_refresh_stays
     event_of(&mut sub, "interrupted").await;
     f.provider.1.store(false, Ordering::Release);
     turn(&f, &sessions, &mut sub, "running", "replacement prompt").await;
+    drop(sub);
+    f.finish(sessions).await;
+}
+
+#[tokio::test]
+async fn rewind_at_real_agent_history_limit_does_not_write_or_break_cold_resume() {
+    let f = Fixture::open(json!({})).await;
+    let sessions = f.sessions();
+    let id = "exact-history-limit";
+    let entry = f
+        .claim(id, json!({"session_name":"at history limit"}))
+        .await;
+    let log = f.storage.file.open_log(&entry, &f.stop).await.unwrap();
+    let mut records =
+        vec![object(json!({"role":"system","content":"old detached record"})); 131_071];
+    records.push(object(
+        json!({"role":"user","uuid":"target","content":"retained"}),
+    ));
+    log.append(records, &f.stop).await.unwrap();
+    sessions.resume(id, None, &f.stop).await.unwrap();
+    let history = f.dir(id).join("history.jsonl");
+    let before = std::fs::read(&history).unwrap();
+    let refused = sessions
+        .rewind(context(id, "full"), "target", &f.stop)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::HistoryTooLarge);
+    assert_eq!(std::fs::read(&history).unwrap(), before);
+    assert_eq!(
+        sessions.get(id, &f.stop).await.unwrap()["messages"][0]["uuid"],
+        "target"
+    );
+    assert!(sessions.release(id, &f.stop).await.unwrap().0);
+    sessions.resume(id, None, &f.stop).await.unwrap();
+    assert_eq!(
+        sessions.get(id, &f.stop).await.unwrap()["messages"][0]["content"],
+        "retained"
+    );
+    f.finish(sessions).await;
+}
+
+#[tokio::test]
+async fn committed_archive_notifies_and_revokes_wake_despite_later_read_overload() {
+    let f = Fixture::open(json!({})).await;
+    let sessions = f.sessions();
+    let id = "archived-after-rename";
+    f.claim(id, json!({"session_name":"archive this"})).await;
+    let mut watch = sessions.watch_list(f.stop.child_token()).await.unwrap();
+    assert_eq!(watch.rows[0].id, id);
+    f.archive_fault.store(1, Ordering::Release);
+    let report = sessions.set_archived(id, true, &f.stop).await.unwrap();
+    assert_eq!(report["changed"], true);
+    assert_eq!(
+        f.storage
+            .file
+            .resolve(id, &f.stop)
+            .await
+            .unwrap()
+            .unwrap()
+            .area,
+        StorageArea::Archived
+    );
+    assert!(
+        matches!(watch.changes.next().await.unwrap().unwrap(), SessionListChange::Changed(changed) if changed == id)
+    );
+    assert!(matches!(
+        watch.changes.next().await.unwrap().unwrap(),
+        SessionListChange::ArchiveChanged
+    ));
+    assert_eq!(f.wake.0.lock().unwrap().as_slice(), [id]);
+    let read = sessions.list_row(id, &f.stop).await;
+    assert!(matches!(read, Err(err) if err.kind == ErrorKind::Overloaded));
+    assert!(sessions.list_row(id, &f.stop).await.unwrap().is_none());
+    assert_eq!(
+        sessions.set_archived(id, true, &f.stop).await.unwrap()["changed"],
+        false
+    );
+    assert_eq!(f.wake.0.lock().unwrap().as_slice(), [id]);
+    f.finish(sessions).await;
+}
+
+#[tokio::test]
+async fn template_close_failure_signals_a_fence_and_title_updates_accept_base_values() {
+    let f = Fixture::open(json!({})).await;
+    let (sessions, faults) = controlled(&f);
+    f.create(&sessions, "control", Some("before"), None).await;
+    let mut sub = f.sub(&sessions, "control").await;
+    for title in [String::new(), "x".repeat(101)] {
+        sessions
+            .update(
+                context("control", "title"),
+                SessionUpdate {
+                    title: Some(title.clone()),
+                    ..Default::default()
+                },
+                &f.stop,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            sessions.info("control", &f.stop).await.unwrap()["session_name"],
+            title
+        );
+        assert_eq!(
+            event_of(&mut sub, "session_state_changed").await.fields["title"],
+            title
+        );
+    }
+    faults.fail_close.store(true, Ordering::Release);
+    sessions
+        .update(
+            context("control", "change"),
+            SessionUpdate {
+                agent: Some("alternate".into()),
+                ..Default::default()
+            },
+            &f.stop,
+        )
+        .await
+        .unwrap();
+    assert!(
+        event_of(&mut sub, "notice").await.fields["message"]
+            .as_str()
+            .unwrap()
+            .contains("suspended")
+    );
+    assert!(
+        sessions
+            .core
+            .live("control")
+            .unwrap()
+            .state
+            .lock()
+            .unwrap()
+            .fenced
+    );
+    drop(sub);
+    assert!(sessions.release("control", &f.stop).await.unwrap().0);
+    assert_eq!(
+        sessions
+            .resume("control", None, &f.stop)
+            .await
+            .unwrap()
+            .template_name
+            .as_deref(),
+        Some("alternate")
+    );
+    f.finish(sessions).await;
+}
+
+#[tokio::test]
+async fn prepared_rewind_history_is_read_only_until_activation_and_tracks_following_writes() {
+    let f = Fixture::open(json!({})).await;
+    let entry = f
+        .claim("prepared", json!({"session_name":"Prepared"}))
+        .await;
+    let base = f.storage.file.open_log(&entry, &f.stop).await.unwrap();
+    let pending =
+        rewind::PreparedRewind::new(base.clone(), object(json!({"uuid":"new","role":"system"})));
+    assert_eq!(
+        pending
+            .records(f.stop.child_token())
+            .await
+            .unwrap()
+            .count()
+            .await,
+        1
+    );
+    assert_eq!(
+        base.records(f.stop.child_token())
+            .await
+            .unwrap()
+            .count()
+            .await,
+        0
+    );
+    assert!(
+        pending
+            .read_aux("scratch", &f.stop)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        pending
+            .write_aux("scratch", Document::new(), &f.stop)
+            .await
+            .is_err()
+    );
+    assert!(pending.delete_aux("scratch", &f.stop).await.is_err());
+    assert!(pending.seal().await.is_err());
+    assert!(pending.append(vec![], &f.stop).await.is_err());
+    pending.commit().await.unwrap();
+    pending
+        .append(vec![object(json!({"uuid":"next","role":"user"}))], &f.stop)
+        .await
+        .unwrap();
+    pending
+        .write_aux("scratch", object(json!({"ok":true})), &f.stop)
+        .await
+        .unwrap();
+    assert!(base.read_aux("scratch", &f.stop).await.unwrap().is_some());
+    pending.delete_aux("scratch", &f.stop).await.unwrap();
+    assert_eq!(
+        pending
+            .records(f.stop.child_token())
+            .await
+            .unwrap()
+            .count()
+            .await,
+        2
+    );
+    pending.seal().await.unwrap();
+    assert!(base.append(vec![Document::new()], &f.stop).await.is_err());
+    f.storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cold_resume_overrides_and_preview_titles_follow_durable_session_fields() {
+    let f = Fixture::open(json!({})).await;
+    let sessions = f.sessions();
+    let entry = f
+        .claim("image-only", json!({"tag_meta":{"x":{}},"tags":["x"]}))
+        .await;
+    let media = json!([{"id":"32", "mime":"image/png", "bytes":1,"width":1,"height":1}]);
+    f.storage
+        .file
+        .open_log(&entry, &f.stop)
+        .await
+        .unwrap()
+        .append(
+            vec![object(
+                json!({"uuid":"only-image","role":"user","content":"","media":media}),
+            )],
+            &f.stop,
+        )
+        .await
+        .unwrap();
+    let row = sessions
+        .list_row("image-only", &f.stop)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.fields["name"], "[image message]");
+    assert_eq!(row.fields["tag_meta"]["x"], json!({"added_at":null}));
+    sessions
+        .resume(
+            "image-only",
+            Some(crate::boundary::config::AgentOverrides {
+                model_id: Some("two".into()),
+                effort: Some("high".into()),
+                tools: Some(vec!["Read".into()]),
+                ..Default::default()
+            }),
+            &f.stop,
+        )
+        .await
+        .unwrap();
+    let info = sessions.info("image-only", &f.stop).await.unwrap();
+    assert_eq!(info["model_id"], "two");
+    assert_eq!(info["reasoning_effort"], "high");
+    assert_eq!(info["tools"], json!(["Read"]));
+    sessions
+        .tag("image-only", vec!["new".into()], vec![], &f.stop)
+        .await
+        .unwrap();
+    let meta = f
+        .storage
+        .file
+        .metadata(&entry, &f.stop)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta["tag_meta"]["x"], json!({}));
+    assert!(meta["tag_meta"]["new"]["added_at"].is_string());
+    assert_eq!(
+        sessions.cache("image-only", 2, &f.stop).await.unwrap()["summary"]["calls"],
+        0
+    );
+    f.finish(sessions).await;
+}
+
+#[tokio::test]
+async fn known_metadata_failure_and_failed_restore_fence_changes_until_resume() {
+    let f = Fixture::open(json!({})).await;
+    let (sessions, faults) = controlled(&f);
+    f.create(&sessions, "restore-settings", Some("Before"), None)
+        .await;
+    let directory = f.dir("restore-settings");
+    let metadata = directory.join("metadata.json");
+    let backup = directory.join("metadata.before");
+    std::fs::rename(&metadata, &backup).unwrap();
+    std::fs::create_dir(&metadata).unwrap();
+    faults.fail_restore_settings.store(true, Ordering::Release);
+    let updated = sessions
+        .update(
+            context("restore-settings", "new-model"),
+            SessionUpdate {
+                model_id: Some("two".into()),
+                reasoning_effort: Some("low".into()),
+                ..Default::default()
+            },
+            &f.stop,
+        )
+        .await;
+    assert!(updated.is_err());
+    assert!(
+        sessions
+            .core
+            .live("restore-settings")
+            .unwrap()
+            .state
+            .lock()
+            .unwrap()
+            .fenced
+    );
+    std::fs::remove_dir(&metadata).unwrap();
+    std::fs::rename(&backup, &metadata).unwrap();
+    assert!(
+        sessions
+            .release("restore-settings", &f.stop)
+            .await
+            .unwrap()
+            .0
+    );
+    sessions
+        .resume("restore-settings", None, &f.stop)
+        .await
+        .unwrap();
+    assert_eq!(
+        sessions.info("restore-settings", &f.stop).await.unwrap()["model_id"],
+        "one"
+    );
+    f.finish(sessions).await;
+}
+
+#[tokio::test]
+async fn compact_report_failure_is_visible_without_claiming_a_durable_event() {
+    let f = Fixture::open(json!({})).await;
+    let (sessions, faults) = controlled(&f);
+    f.create(&sessions, "report", Some("Report"), None).await;
+    let mut sub = f.sub(&sessions, "report").await;
+    std::fs::create_dir(f.dir("report").join("history.jsonl")).unwrap();
+    faults.compact_mode.store(2, Ordering::Release);
+    assert_eq!(
+        sessions
+            .compact(context("report", "report"), None, &f.stop)
+            .await
+            .unwrap(),
+        (31, 12)
+    );
+    assert!(
+        event_of(&mut sub, "notice").await.fields["message"]
+            .as_str()
+            .unwrap()
+            .contains("could not be saved")
+    );
+    assert!(event_of(&mut sub, "compact_done").await.uuid.is_none());
+    std::fs::remove_dir(f.dir("report").join("history.jsonl")).unwrap();
+    assert!(
+        sessions
+            .core
+            .live("report")
+            .unwrap()
+            .state
+            .lock()
+            .unwrap()
+            .compact
+            .is_none()
+    );
     drop(sub);
     f.finish(sessions).await;
 }

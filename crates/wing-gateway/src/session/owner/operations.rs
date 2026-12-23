@@ -1,3 +1,5 @@
+mod rewind;
+
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -6,6 +8,7 @@ use std::{
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::boundary::{
@@ -16,7 +19,7 @@ use crate::boundary::{
     message::RequestContext,
     services::SessionMaintenance,
     session::SessionStatus,
-    storage::{ArchiveBudget, HistoryLog, StorageArea},
+    storage::{ArchiveBudget, HistoryLog, MediaRef, StorageArea},
 };
 use crate::session::api::{
     CreateSession, SessionHttp, SessionIdentity, SessionListChange, SessionListFilter,
@@ -565,7 +568,7 @@ impl Core {
             }
             let retired = if update.agent.is_some() {
                 let replacement = self
-                    .open_replacement(live, settings.clone(), cancel)
+                    .open_replacement(live, settings.clone(), live.log.clone(), cancel)
                     .await?;
                 if let Err(err) = commit_settings(live, &meta, cancel).await {
                     close_replaced(live, replacement).await;
@@ -616,6 +619,7 @@ impl Core {
         &self,
         live: &Live,
         settings: AgentSettings,
+        history: Arc<dyn HistoryLog>,
         cancel: &CancellationToken,
     ) -> Result<Box<dyn Agent>> {
         self.deps
@@ -624,7 +628,7 @@ impl Core {
                 AgentSession {
                     session_id: live.id().into(),
                     settings,
-                    history: live.log.clone(),
+                    history,
                     files: live.files.clone(),
                     events: live.bus.clone(),
                     memory: self.deps.memory.clone(),
@@ -765,13 +769,7 @@ impl Core {
                 .archive(id, &commit)
                 .await
                 .map_err(archive_move_error)?;
-            let moved = found.store.resolve(id, &commit).await?;
-            if !moved.is_some_and(|entry| entry.area == StorageArea::Archived) {
-                return Err(error(
-                    ErrorKind::Conflict,
-                    "storage did not confirm the archive move",
-                ));
-            }
+            self.notify_archive(id);
             if let Err(err) = self.deps.wake.cancel_for_session(id, &commit).await {
                 tracing::error!(session_id=id,%err,"archive committed but wake cleanup failed");
             }
@@ -799,10 +797,16 @@ impl Core {
                 tracing::warn!(session_id=id,%err,"restored session activity save failed");
             }
         }
+        if !desired {
+            self.notify_archive(id);
+        }
+        outcome(desired, true, if desired { "archived" } else { "restored" })
+    }
+
+    fn notify_archive(&self, id: &str) {
         changed(&self.list, id);
         self.list
             .publish(SessionListChange::ArchiveChanged, |_| 16, |_| true);
-        outcome(desired, true, if desired { "archived" } else { "restored" })
     }
 
     async fn fork(
@@ -823,8 +827,13 @@ impl Core {
                 if str_field(&record, "role") == Some("event") {
                     return Err(missing());
                 }
-                let message = history::message(&record);
-                draft = Some(str_field(&message, "content").unwrap_or_default().into());
+                draft = Some(if fork_readable(&record) {
+                    str_field(&history::message(&record), "content")
+                        .unwrap_or_default()
+                        .into()
+                } else {
+                    String::new()
+                });
                 break;
             }
             records.push(record);
@@ -837,6 +846,17 @@ impl Core {
             (state.meta.clone(), state.settings.clone())
         };
         let (records, media) = self.project(cancel, move || remap(records)).await?;
+        let mut meta = object(
+            json!({"forked_from":live.id(),"last_interaction":now(),"workspace":settings.workspace,"template_name":parent.get("template_name"),
+            "system_prompt":settings.system_prompt,"append_system_prompt":settings.append_system_prompt,"tools":settings.tool_refs,"max_turns":settings.max_turns,
+            "yolo":settings.yolo,"thinking":settings.thinking,"reasoning_effort":settings.reasoning_effort}),
+        );
+        meta.retain(|_, value| !value.is_null());
+        metadata::record_model(&mut meta, &settings.model);
+        let config = self.deps.config.snapshot()?;
+        let (_, current) =
+            metadata::template_settings(&*config, str_field(&meta, "template_name"), &meta, false)?;
+        metadata::record_model(&mut meta, &current.model);
         let child = new_id();
         let gate = self.gate(&child);
         let _child = gate.lock(cancel).await?;
@@ -869,13 +889,6 @@ impl Core {
         }
         let child_log = live.stored.store.open_log(&entry, &commit).await?;
         child_log.append(records, &commit).await?;
-        let mut meta = object(
-            json!({"forked_from":live.id(),"last_interaction":now(),"workspace":settings.workspace,"template_name":parent.get("template_name"),
-            "system_prompt":settings.system_prompt,"append_system_prompt":settings.append_system_prompt,"tools":settings.tool_refs,"max_turns":settings.max_turns,
-            "yolo":settings.yolo,"thinking":settings.thinking,"reasoning_effort":settings.reasoning_effort}),
-        );
-        meta.retain(|_, value| !value.is_null());
-        metadata::record_model(&mut meta, &settings.model);
         let live = self
             .open(
                 Resolved {
@@ -913,7 +926,6 @@ impl Core {
             }
             Snapshot::capture(&state)
         };
-        let mut reopen_error = None;
         let draft = if target == "current" {
             None
         } else {
@@ -932,20 +944,24 @@ impl Core {
                 return Err(missing());
             }
             check_cancel(cancel)?;
-            let commit = CancellationToken::new();
-            live.log.append(vec![node], &commit).await?;
+            let prepared = Arc::new(rewind::PreparedRewind::new(live.log.clone(), node));
             let settings = live.state.lock().unwrap().settings.clone();
-            match self.open_replacement(live, settings, &commit).await {
-                Ok(replacement) => {
-                    if let Some(previous) = install_agent(live, &mut agent, replacement) {
-                        close_replaced(live, previous).await;
-                    }
+            // Validate the prospective chain with the actual agent before writing its new tip.
+            let replacement = self
+                .open_replacement(live, settings, prepared.clone(), cancel)
+                .await?;
+            let committed = match check_cancel(cancel) {
+                Ok(()) => prepared.commit().await,
+                Err(err) => Err(err),
+            };
+            if let Err(err) = committed {
+                if let Err(close) = replacement.close().await {
+                    tracing::error!(session_id=live.id(), %close, "uncommitted rewind agent did not close cleanly");
                 }
-                Err(err) => {
-                    live.state.lock().unwrap().fenced = true;
-                    tracing::error!(session_id=live.id(), %err, "rewind committed but agent reopen failed");
-                    reopen_error = Some(err);
-                }
+                return Err(err);
+            }
+            if let Some(previous) = install_agent(live, &mut agent, replacement) {
+                close_replaced(live, previous).await;
             }
             Some(draft)
         };
@@ -982,7 +998,7 @@ impl Core {
             for event in events {
                 live.bus.send(&Audience::Session, event);
             }
-            return reopen_error.map_or(Ok(draft), Err);
+            return Ok(draft);
         }
         Err(error(
             ErrorKind::Conflict,
@@ -1126,7 +1142,7 @@ impl Core {
         let request = AsideRequest {
             context,
             question: content,
-            purpose: Some("aside".into()),
+            purpose: Some("btw".into()),
             snapshot,
             files: live.files.clone(),
             events: live.bus.clone(),
@@ -1193,7 +1209,6 @@ async fn prepare_update(
     let switching = update.agent.is_some();
     let mut fields = Document::new();
     if let Some(title) = &update.title {
-        metadata::validate_title(title)?;
         meta.insert("session_name".into(), title.as_str().into());
         fields.insert("title".into(), title.as_str().into());
     }
@@ -1308,6 +1323,17 @@ async fn close_replaced(live: &Live, agent: Box<dyn Agent>) {
     if let Err(err) = agent.close().await {
         live.state.lock().unwrap().fenced = true;
         tracing::error!(session_id=live.id(), %err, "replaced agent did not close cleanly");
+        let message = "Session writes are suspended because the former agent could not close cleanly. Release and resume the session to recover.";
+        live.bus.send(
+            &Audience::Session,
+            event(
+                live.id(),
+                "",
+                "notice",
+                object(json!({"message":message})),
+                false,
+            ),
+        );
     }
 }
 
@@ -1364,25 +1390,94 @@ fn canonical_record(record: &mut Document) {
     }
 }
 
+fn fork_readable(record: &Document) -> bool {
+    let optional = |key, predicate: fn(&Value) -> bool| {
+        record
+            .get(key)
+            .is_none_or(|value| value.is_null() || predicate(value))
+    };
+    if ![
+        "uuid",
+        "parent_uuid",
+        "unzip_last_uuid",
+        "usage_boundary_uuid",
+    ]
+    .iter()
+    .all(|key| optional(*key, Value::is_string))
+    {
+        return false;
+    }
+    match str_field(record, "role") {
+        Some("assistant") => {
+            !["content", "reasoning_content", "tool_calls"]
+                .iter()
+                .any(|key| record.contains_key(*key))
+                && optional("content_blocks", |blocks| {
+                    blocks.as_array().is_some_and(|blocks| {
+                        blocks
+                            .iter()
+                            .all(|block| match block.get("type").and_then(Value::as_str) {
+                                Some("text") => block.get("text").is_some_and(Value::is_string),
+                                Some("thinking") => {
+                                    block.get("thinking").is_none_or(Value::is_string)
+                                        && block.get("signature").is_none_or(|value| {
+                                            value.is_null() || value.is_string()
+                                        })
+                                        && block.get("redacted").is_none_or(Value::is_boolean)
+                                }
+                                Some("tool_use") => {
+                                    block.get("id").is_some_and(Value::is_string)
+                                        && block.get("name").is_some_and(Value::is_string)
+                                        && block.get("input").is_none_or(Value::is_object)
+                                }
+                                _ => false,
+                            })
+                    })
+                })
+        }
+        Some("user" | "tool" | "system") => {
+            record.get("content_blocks").is_none_or(Value::is_null)
+                && optional("media", |value| Vec::<MediaRef>::deserialize(value).is_ok())
+        }
+        Some("event") => {
+            let kind = match str_field(record, "type") {
+                Some(kind) => kind,
+                None => return false,
+            };
+            if !optional("session_id", Value::is_string)
+                || !optional("request_id", Value::is_string)
+            {
+                return false;
+            }
+            match kind {
+                "compact_done" => ["original_tokens", "compressed_tokens"]
+                    .iter()
+                    .all(|key| record.get(*key).and_then(Value::as_i64).is_some()),
+                "interrupted" => record
+                    .get("dropped_request_ids")
+                    .and_then(Value::as_array)
+                    .is_some_and(|ids| ids.iter().all(Value::is_string)),
+                "ask" | "ask_settled" => record
+                    .get("questions")
+                    .and_then(Value::as_array)
+                    .is_some_and(|questions| questions.iter().all(Value::is_object)),
+                _ => projection::validate_kinds(Some(&[kind.to_owned()].into())).is_ok(),
+            }
+        }
+        _ => false,
+    }
+}
+
 fn remap(mut records: Vec<Document>) -> (Vec<Document>, HashSet<String>) {
     let mut bad_calls = HashSet::new();
     records.retain_mut(|record| {
-        let readable = match str_field(record, "role") {
-            Some("event") => str_field(record, "type").is_some_and(|kind| {
-                projection::validate_kinds(Some(&[kind.to_owned()].into())).is_ok()
-            }),
-            Some("assistant") => {
-                let valid = record.get("content_blocks").is_some_and(Value::is_array);
-                if !valid {
-                    bad_calls.extend(record.get("tool_calls").and_then(Value::as_array)
-                        .into_iter().flatten().filter_map(|call| call.get("id")?.as_str().map(str::to_owned)));
-                }
-                valid
-            }
-            Some("tool") => str_field(record, "tool_call_id").is_none_or(|id| !bad_calls.contains(id)),
-            Some("user" | "system") => true,
-            _ => false,
-        };
+        let role = str_field(record, "role");
+        let readable = fork_readable(record) && (role != Some("tool")
+            || str_field(record, "tool_call_id").is_none_or(|id| !bad_calls.contains(id)));
+        if !readable && role == Some("assistant") {
+            bad_calls.extend(record.get("tool_calls").and_then(Value::as_array)
+                .into_iter().flatten().filter_map(|call| call.get("id")?.as_str().map(str::to_owned)));
+        }
         if readable {
             canonical_record(record);
         } else {

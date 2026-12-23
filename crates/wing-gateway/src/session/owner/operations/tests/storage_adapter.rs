@@ -4,7 +4,10 @@ use crate::boundary::{
     storage::{SessionFiles, StoredSummary},
 };
 
-pub(super) struct TestStore(pub(super) Arc<dyn SessionStore>);
+pub(super) struct TestStore(
+    pub(super) Arc<dyn SessionStore>,
+    pub(super) Arc<std::sync::atomic::AtomicU8>,
+);
 
 struct TestLog(Arc<dyn HistoryLog>);
 
@@ -38,6 +41,16 @@ impl HistoryLog for TestLog {
 #[async_trait]
 impl SessionStore for TestStore {
     async fn resolve(&self, id: &str, cancel: &CancellationToken) -> Result<Option<StoredSession>> {
+        if self
+            .1
+            .compare_exchange(2, 3, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return Err(error(
+                ErrorKind::Overloaded,
+                "post-archive read temporarily unavailable",
+            ));
+        }
         self.0.resolve(id, cancel).await
     }
     async fn claim(&self, id: &str, cancel: &CancellationToken) -> Result<StoredSession> {
@@ -80,7 +93,11 @@ impl SessionStore for TestStore {
         self.0.files(entry, cancel).await
     }
     async fn archive(&self, id: &str, cancel: &CancellationToken) -> Result<()> {
-        self.0.archive(id, cancel).await
+        self.0.archive(id, cancel).await?;
+        let _ = self
+            .1
+            .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire);
+        Ok(())
     }
     async fn restore(&self, id: &str, cancel: &CancellationToken) -> Result<()> {
         self.0.restore(id, cancel).await
