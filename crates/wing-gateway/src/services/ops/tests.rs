@@ -1830,7 +1830,7 @@ async fn real_wal_write_lock_times_out_without_commit_or_deadlock() {
     let (cancel, worker) = start(&ops.audit).await;
     let began = std::time::Instant::now();
     let receipt = ops.audit.submit(message("root", None), &cancel).unwrap();
-    let error = tokio::time::timeout(Duration::from_secs(2), receipt.committed())
+    let error = tokio::time::timeout(Duration::from_secs(7), receipt.committed())
         .await
         .unwrap()
         .unwrap_err();
@@ -1840,11 +1840,36 @@ async fn real_wal_write_lock_times_out_without_commit_or_deadlock() {
             .render(live().as_ref(), None)
             .contains("wing_errors_total{component=\"db\",kind=\"busy\"} 1")
     );
-    assert!(began.elapsed() >= Duration::from_millis(200));
+    assert!(began.elapsed() >= Duration::from_secs(4));
     assert!(!writer.is_autocommit());
     assert_eq!(db.count("audit_user_message"), 4);
     writer.execute_batch("ROLLBACK").unwrap();
     assert!(ops.audit.shutdown().await.is_err());
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn audit_retries_known_busy_without_replaying_an_unconfirmed_commit() {
+    let db = FileDb::fixture();
+    let writer = db.open();
+    writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let ops = new_ops(db.clone());
+    let (cancel, worker) = start(&ops.audit).await;
+    let receipt = ops.audit.submit(message("root", None), &cancel).unwrap();
+    let mut commit = std::pin::pin!(receipt.committed());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(400), &mut commit)
+            .await
+            .is_err()
+    );
+    writer.execute_batch("ROLLBACK").unwrap();
+    tokio::time::timeout(Duration::from_secs(2), commit)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(db.count("audit_user_message"), 5);
+    ops.audit.shutdown().await.unwrap();
     worker.await.unwrap().unwrap();
 }
 

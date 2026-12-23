@@ -28,6 +28,9 @@ const BATCH: usize = 128;
 const MAX_FACT_BYTES: usize = 16 * 1024;
 const BATCH_DELAY: Duration = Duration::from_millis(50);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_RETRY_LIMIT: Duration = Duration::from_secs(5);
+const WRITE_SLICE: Duration = Duration::from_millis(250);
+const WRITE_RETRY_DELAY: Duration = Duration::from_millis(25);
 
 /// Producers supply facts at their source boundary. Content and tool arguments stay out of audit.
 #[derive(Debug)]
@@ -588,16 +591,41 @@ impl Audit {
         facts: Arc<[AuditFact]>,
         range: std::ops::Range<usize>,
     ) -> Result<Outcome> {
-        let mut outcome = self.attempt(facts.clone(), range.clone(), false).await?;
+        let deadline = Instant::now() + WRITE_RETRY_LIMIT;
+        let mut outcome = self
+            .attempt_with_retry(facts.clone(), range.clone(), false, deadline)
+            .await?;
         if let Outcome::ProjectionFailed(error) = outcome {
             self.metrics.error(ErrorSignal::UsageRollupFailed);
             tracing::warn!(
                 ?error,
                 "usage projection failed, retrying audit after confirmed rollback"
             );
-            outcome = self.attempt(facts, range, true).await?;
+            outcome = self
+                .attempt_with_retry(facts, range, true, deadline)
+                .await?;
         }
         Ok(outcome)
+    }
+
+    async fn attempt_with_retry(
+        &self,
+        facts: Arc<[AuditFact]>,
+        range: std::ops::Range<usize>,
+        invalidate: bool,
+        deadline: Instant,
+    ) -> Result<Outcome> {
+        loop {
+            let outcome = self.attempt(facts.clone(), range.clone(), invalidate).await;
+            let retry_at = Instant::now() + WRITE_RETRY_DELAY;
+            if !matches!(&outcome, Err(error) if error.kind != ErrorKind::WriteUncertain && super::sqlite_busy(error))
+                || retry_at + WRITE_SLICE > deadline
+            {
+                return outcome;
+            }
+            // Return the shared SQLite owner to Wake and cache work between busy attempts.
+            sleep_until(retry_at).await;
+        }
     }
 
     async fn attempt(
@@ -615,7 +643,7 @@ impl Audit {
                     .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, u32>(0))
                     .map_err(sql)?
                     .into();
-                conn.busy_timeout(Duration::from_millis(250)).map_err(sql)?;
+                conn.busy_timeout(WRITE_SLICE).map_err(sql)?;
                 let outcome = write_transaction(conn, &facts[range], invalidate, witness);
                 if let Err(error) = conn.busy_timeout(Duration::from_millis(previous)) {
                     tracing::error!(%error, "audit could not restore SQLite busy timeout");
