@@ -93,6 +93,7 @@ pub(super) struct ListState {
 pub(super) struct ListScan {
     pub(super) generation: u64,
     pub(super) cancel: CancellationToken,
+    pub(super) reset: CancellationToken,
 }
 
 #[derive(Default)]

@@ -41,11 +41,8 @@ impl Gateway {
             tool_hosts: None,
         });
         let stop = CancellationToken::new();
-        let app = platform::app_router(
-            policy,
-            stop.clone(),
-            vec![routes(owner.clone(), registry.clone()), socket],
-        );
+        let http = crate::session::http::owner_routes(owner.clone(), registry.clone());
+        let app = platform::app_router(policy, stop.clone(), vec![http, socket]);
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let serving = tokio::spawn(platform::serve(listener, app, stop.clone()));
@@ -327,10 +324,27 @@ async fn composed_real_registry_list_auth_generation_and_reconnect() {
         .await;
     assert_eq!(view.0, StatusCode::OK);
     assert_eq!(view.1["sessions"][0]["name"], "Second");
-    owner.reset_list_watchers();
+    let failure = owner.publish_list_reload(|| Err::<(), _>("configuration publish failed"));
+    assert_eq!(failure, Err("configuration publish failed"));
+    let changed = gateway
+        .post(
+            "update",
+            json!({"session_id":"wire-list","title":"After failed reload"}),
+            "observer",
+        )
+        .await;
+    assert_eq!(changed.0, StatusCode::OK);
+    let delta = frame(&mut replacement, "session_list_changed").await;
+    assert_eq!(delta["generation"], 1);
+    assert_eq!(delta["seq"], 1);
+    assert_eq!(delta["upsert"][0]["name"], "After failed reload");
+    assert_eq!(
+        owner.publish_list_reload(|| Ok::<_, ()>("committed")),
+        Ok("committed")
+    );
     let reset = frame(&mut replacement, "session_list_reset").await;
     assert_eq!(reset["generation"], 1);
-    assert_eq!(reset["seq"], 1);
+    assert_eq!(reset["seq"], 2);
     assert_eq!(
         gateway
             .post(
@@ -350,7 +364,7 @@ async fn composed_real_registry_list_auth_generation_and_reconnect() {
         )
         .await;
     assert_eq!(resumed.0, StatusCode::OK);
-    assert_eq!(resumed.1["sessions"][0]["name"], "Second");
+    assert_eq!(resumed.1["sessions"][0]["name"], "After failed reload");
     gateway.end().await;
     owner.shutdown().await.unwrap();
 }
@@ -837,12 +851,27 @@ async fn native_resources_and_list_io_recovery(root: PathBuf) {
         );
     }
     assert!(link.is_symlink());
+    let (status, empty) = gateway
+        .post(
+            "create",
+            json!({
+                "session_id":"blank-append", "agent":{"append_system_prompt":" \n\u{1e}"}
+            }),
+            client,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    let absent: Value = serde_json::from_slice(
+        &std::fs::read(root.join("sessions/blank-append/metadata.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(absent.get("append_system_prompt").is_none(), "{absent}");
     let (status, create) = gateway
         .post(
             "create",
             json!({
                 "session_id":"resources", "title":"Resources", "workspace":root,
-                "agent":{"append_system_prompt":"  Extra direction  \n"}
+                "agent":{"append_system_prompt":"\u{1c}  Extra direction  \n\u{1f}"}
             }),
             client,
         )

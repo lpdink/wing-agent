@@ -42,15 +42,16 @@ struct Reservation {
 }
 
 impl Reservation {
-    fn reserve(
-        bindings: Arc<Bindings>,
-        connection: &Connection,
-        generation: u64,
-    ) -> HttpResult<Self> {
+    fn reserve(state: &HttpState, connection: &Connection, generation: u64) -> HttpResult<Self> {
+        let reset = state.list_reset.lock().unwrap();
+        let bindings = state.bindings.get(connection);
         let mut list = bindings
             .list
             .lock()
             .expect("session list bindings lock poisoned");
+        if let Some(prior) = list.pending.take_if(|scan| scan.reset.is_cancelled()) {
+            prior.cancel.cancel();
+        }
         let threshold = list
             .pending
             .as_ref()
@@ -64,6 +65,7 @@ impl Reservation {
         let scan = Arc::new(ListScan {
             generation,
             cancel: connection.closed.child_token(),
+            reset: reset.clone(),
         });
         if let Some(prior) = list.pending.replace(scan.clone()) {
             prior.cancel.cancel();
@@ -82,13 +84,15 @@ impl Reservation {
         frames: ResultStream<Document>,
         request: &CancellationToken,
     ) -> HttpResult<()> {
-        // Binding and invalidation share a per-connection critical section without I/O.
+        // Use the same lock order as reserve and serialize binding against reload.
+        let _reset = state.list_reset.lock().unwrap();
         let mut list = self
             .bindings
             .list
             .lock()
             .expect("session list bindings lock poisoned");
-        if self.scan.cancel.is_cancelled()
+        if self.scan.reset.is_cancelled()
+            || self.scan.cancel.is_cancelled()
             || request.is_cancelled()
             || !list
                 .pending
@@ -182,11 +186,7 @@ pub(super) async fn subscribe(
     Body(body): Body<dto::ListWatch>,
 ) -> HttpResult {
     let connection = authorize(&state, &client_id, &body)?;
-    let reservation = Reservation::reserve(
-        state.bindings.get(&connection),
-        &connection,
-        body.generation,
-    )?;
+    let reservation = Reservation::reserve(&state, &connection, body.generation)?;
     let cancel = reservation.scan.cancel.clone();
     let guard = cancel.clone().drop_guard();
     let generation = body.generation;
@@ -194,6 +194,7 @@ pub(super) async fn subscribe(
         biased;
         () = request.token.cancelled() => return Err(HttpError::invalidated()),
         () = cancel.cancelled() => return Err(HttpError::invalidated()),
+        () = reservation.scan.reset.cancelled() => return Err(HttpError::invalidated()),
         result = state.sessions.watch_list(cancel.clone()) => result.map_err(HttpError::list_read)?,
     };
     let prepare = state.encoder.work(move || {
@@ -218,6 +219,7 @@ pub(super) async fn subscribe(
         biased;
         () = request.token.cancelled() => return Err(HttpError::invalidated()),
         () = cancel.cancelled() => return Err(HttpError::invalidated()),
+        () = reservation.scan.reset.cancelled() => return Err(HttpError::invalidated()),
         result = prepare => result?,
     };
     let snapshot = snapshot.map_err(|_| {
@@ -229,10 +231,9 @@ pub(super) async fn subscribe(
     let frames = frames(
         state.sessions.clone(),
         state.encoder.clone(),
-        generation,
+        reservation.scan.clone(),
         changes,
         visible,
-        cancel,
         guard,
     );
     reservation.bind(&state, frames, &request.token)?;
@@ -354,26 +355,29 @@ async fn resolve(
 fn frames(
     sessions: Arc<dyn SessionHttp>,
     encoder: Encoder,
-    generation: u64,
+    scan: Arc<ListScan>,
     mut changes: ResultStream<SessionListChange>,
     mut visible: HashSet<String>,
-    cancel: CancellationToken,
     guard: DropGuard,
 ) -> ResultStream<Document> {
     Box::pin(async_stream::stream! {
         let _guard = guard;
+        let generation = scan.generation;
+        let cancel = &scan.cancel;
         let mut seq = 0;
-        loop {
+        'delivery: loop {
             let dirty = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
+                () = scan.reset.cancelled() => break,
                 batch = next_batch(&mut changes) => batch,
             };
             let Some(dirty) = dirty else { break; };
             let delta = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
-                result = resolve(sessions.as_ref(), &mut visible, dirty, &cancel) => result,
+                () = scan.reset.cancelled() => break,
+                result = resolve(sessions.as_ref(), &mut visible, dirty, cancel) => result,
             };
             let delta = match delta {
                 Ok(delta) => delta,
@@ -387,6 +391,7 @@ fn frames(
             let result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
+                () = scan.reset.cancelled() => break,
                 result = encoded => result,
             };
             let Ok(Some(batch)) = result else {
@@ -395,6 +400,7 @@ fn frames(
             };
             for frame in batch {
                 if cancel.is_cancelled() { return; }
+                if scan.reset.is_cancelled() { break 'delivery; }
                 seq += 1;
                 yield Ok(frame);
             }

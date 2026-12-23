@@ -73,8 +73,8 @@ pub(super) fn validate_kinds(kinds: Option<&BTreeSet<String>>) -> Result<()> {
 
 #[derive(Clone, Default)]
 pub(super) struct AgentView {
-    tools: Vec<String>,
-    resources: Option<InstalledResources>,
+    pub(super) tools: Vec<String>,
+    pub(super) resources: Option<InstalledResources>,
 }
 
 impl From<Vec<String>> for AgentView {

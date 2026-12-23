@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -44,12 +44,14 @@ type Subscribers<T, F> = Mutex<HashMap<uuid::Uuid, Subscriber<T, F>>>;
 
 pub(super) struct Hub<T, F> {
     members: Arc<Subscribers<T, F>>,
+    list_reset: OnceLock<Arc<Mutex<CancellationToken>>>,
 }
 
 impl<T, F> Default for Hub<T, F> {
     fn default() -> Self {
         Self {
             members: Arc::default(),
+            list_reset: OnceLock::new(),
         }
     }
 }
@@ -176,12 +178,30 @@ impl<T: Clone + Send + Sync + 'static, F: Send + 'static> Hub<T, F> {
 }
 
 impl super::Sessions {
-    /// Called after reload publishes its configuration so established views can rescan.
+    pub(crate) fn list_reset_epoch(&self) -> Arc<Mutex<CancellationToken>> {
+        self.core.list.list_reset.get_or_init(Arc::default).clone()
+    }
+
+    /// Invalidate pending list snapshots and retire established watches after a committed reload.
     pub fn reset_list_watchers(&self) {
+        self.publish_list_reload(|| Ok::<_, std::convert::Infallible>(()))
+            .unwrap();
+    }
+
+    /// Commit a prepared configuration and invalidate list snapshots at the same boundary.
+    pub fn publish_list_reload<T, E>(
+        &self,
+        publish: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let epoch = self.list_reset_epoch();
+        let mut previous = epoch.lock().unwrap();
+        let result = publish()?;
+        std::mem::take(&mut *previous).cancel();
         self.core.list.publish(
             crate::session::api::SessionListChange::Reset,
             |_| 0,
             |_| true,
         );
+        Ok(result)
     }
 }
