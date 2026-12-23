@@ -333,6 +333,78 @@
         ]
       },
       "ts_us": 1767303229500000
+    },
+    {
+      "live": {
+        "id": 14,
+        "source": "trace",
+        "ts": "2026-01-02T030405+0000",
+        "session_id": "oracle",
+        "message_uuid": "basic-time",
+        "content": "User\nLegacy basic galena",
+        "segment": 1
+      },
+      "disabled": {
+        "id": 14,
+        "source": "trace",
+        "ts": "2026-01-02T030405+0000",
+        "session_id": "oracle",
+        "message_uuid": "basic-time",
+        "content": "User\nLegacy basic galena",
+        "segment": 1,
+        "warnings": [
+          "轨迹采集已关闭，查询使用上次索引快照。"
+        ]
+      },
+      "ts_us": 1767323045000000
+    },
+    {
+      "live": {
+        "id": 15,
+        "source": "trace",
+        "ts": "2026-01-02T03.5Z",
+        "session_id": "oracle",
+        "message_uuid": "short-time",
+        "content": "User\nLegacy abbreviated alabaster",
+        "segment": 1
+      },
+      "disabled": {
+        "id": 15,
+        "source": "trace",
+        "ts": "2026-01-02T03.5Z",
+        "session_id": "oracle",
+        "message_uuid": "short-time",
+        "content": "User\nLegacy abbreviated alabaster",
+        "segment": 1,
+        "warnings": [
+          "轨迹采集已关闭，查询使用上次索引快照。"
+        ]
+      },
+      "ts_us": 1767322800500000
+    },
+    {
+      "live": {
+        "id": 16,
+        "source": "trace",
+        "ts": "2026-W01-5T03:04:05Z",
+        "session_id": "oracle",
+        "message_uuid": "week-time",
+        "content": "User\nLegacy ISO week brucite",
+        "segment": 1
+      },
+      "disabled": {
+        "id": 16,
+        "source": "trace",
+        "ts": "2026-W01-5T03:04:05Z",
+        "session_id": "oracle",
+        "message_uuid": "week-time",
+        "content": "User\nLegacy ISO week brucite",
+        "segment": 1,
+        "warnings": [
+          "轨迹采集已关闭，查询使用上次索引快照。"
+        ]
+      },
+      "ts_us": 1767323045000000
     }
   ],
   "counts": {
@@ -341,6 +413,6 @@
     "model_known": 10,
     "model_total": 10,
     "workspace_known": 10,
-    "workspace_total": 13
+    "workspace_total": 16
   }
 }

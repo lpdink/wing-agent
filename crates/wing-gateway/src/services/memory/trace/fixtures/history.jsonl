@@ -17,3 +17,6 @@
 {"uuid": "user-repeat", "role": "user", "content": "Evidence beryllium"}
 {"uuid": "assistant-last", "role": "assistant", "ts": "2026-01-02T03:04:07.123456", "content_blocks": [{"type": "text", "text": "Later hematite"}], "model_name": "fallback"}
 {"uuid": "offset-time", "role": "user", "ts": "2026-01-02T03:04:05+05:30:15.5", "content": "Offset magnetite"}
+{"uuid": "basic-time", "role": "user", "ts": "2026-01-02T030405+0000", "content": "Legacy basic galena"}
+{"uuid": "short-time", "role": "user", "ts": "2026-01-02T03.5Z", "content": "Legacy abbreviated alabaster"}
+{"uuid": "week-time", "role": "user", "ts": "2026-W01-5T03:04:05Z", "content": "Legacy ISO week brucite"}

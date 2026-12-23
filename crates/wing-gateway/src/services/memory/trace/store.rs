@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use chrono::{Local, NaiveDateTime, TimeDelta, TimeZone};
+use chrono::{Local, NaiveDate, TimeDelta, TimeZone};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::boundary::{CancellationToken, ErrorKind, GatewayError, Result};
@@ -351,23 +351,19 @@ fn historical_time(value: &str) -> Option<i64> {
     if value.as_bytes().get(10) != Some(&b'T') || value.starts_with("0000") || value.len() < 16 {
         return None;
     }
-    let normalized = value.replace(',', ".");
-    let parse = |time: &str| {
-        [
-            "%Y-%m-%dT%H:%M:%S%.f",
-            "%Y-%m-%dT%H:%M",
-            "%G-W%V-%uT%H:%M:%S%.f",
-            "%G-W%V-%uT%H:%M",
-        ]
-        .into_iter()
-        .find_map(|fmt| NaiveDateTime::parse_from_str(time, fmt).ok())
-        .filter(|time| chrono::Timelike::nanosecond(time) < 1_000_000_000)
-    };
-    if let Some(tz) = normalized[11..].find(['+', '-', 'Z']).map(|i| i + 11) {
-        let time = parse(&normalized[..tz])?;
-        return Some(time.and_utc().timestamp_micros() - historical_offset(&normalized[tz..])?);
+    let date = &value[..10];
+    let date = NaiveDate::parse_from_str(date, "%Y-%m-%d")
+        .or_else(|_| NaiveDate::parse_from_str(date, "%G-W%V-%u"))
+        .ok()?;
+    let rest = &value[11..];
+    let (clock, zone) = rest
+        .find(['+', '-', 'Z'])
+        .map_or((rest, ""), |at| rest.split_at(at));
+    let ([hour, minute, second], micros) = historical_clock(clock)?;
+    let time = date.and_hms_micro_opt(hour, minute, second, micros)?;
+    if !zone.is_empty() {
+        return Some(time.and_utc().timestamp_micros() - historical_offset(zone)?);
     }
-    let time = parse(&normalized)?;
     // Python treats naive history as local time with fold=0.
     Local
         .from_local_datetime(&time)
@@ -384,36 +380,51 @@ fn historical_time(value: &str) -> Option<i64> {
         })
 }
 
-fn historical_offset(text: &str) -> Option<i64> {
-    if text == "Z" {
-        return Some(0);
+fn historical_clock(clock: &str) -> Option<([u32; 3], u32)> {
+    let (whole, fraction) = clock.split_once(['.', ',']).unwrap_or((clock, ""));
+    let (mut fields, mut count) = ([0; 3], 0);
+    let read = |bytes: &[u8]| match bytes {
+        [first @ b'0'..=b'9', last @ b'0'..=b'9'] => {
+            Some(u32::from((first - b'0') * 10 + last - b'0'))
+        }
+        _ => None,
+    };
+    if whole.contains(':') {
+        for part in whole.split(':') {
+            *fields.get_mut(count)? = read(part.as_bytes())?;
+            count += 1;
+        }
+    } else {
+        for part in whole.as_bytes().chunks(2) {
+            *fields.get_mut(count)? = read(part)?;
+            count += 1;
+        }
     }
-    let sign = if text.starts_with('-') { -1 } else { 1 };
-    let (whole, fraction) = text[1..].split_once('.').unwrap_or((&text[1..], ""));
-    let digits = whole.replace(':', "");
-    if !matches!(digits.len(), 2 | 4 | 6)
-        || !digits.bytes().all(|byte| byte.is_ascii_digit())
-        || whole.contains(':') && !whole.split(':').all(|part| part.len() == 2)
+    if count == 0
         || !fraction.bytes().all(|byte| byte.is_ascii_digit())
-        || text.ends_with('.')
+        || clock.ends_with(['.', ','])
     {
         return None;
-    }
-    let part = |pos| {
-        digits
-            .get(pos..pos + 2)
-            .map_or(Some(0), |part| part.parse::<i64>().ok())
-    };
-    let seconds = part(0)? * 3600 + part(2)? * 60 + part(4)?;
-    if seconds == 0 {
-        return Some(0);
     }
     let micros = fraction
         .bytes()
         .chain(std::iter::repeat(b'0'))
         .take(6)
-        .fold(0i64, |total, byte| 10 * total + i64::from(byte - b'0'));
-    (seconds < 86_400).then_some(sign * (seconds * 1_000_000 + micros))
+        .fold(0, |total, byte| 10 * total + u32::from(byte - b'0'));
+    Some((fields, micros))
+}
+
+fn historical_offset(text: &str) -> Option<i64> {
+    if text == "Z" {
+        return Some(0);
+    }
+    let sign = if text.starts_with('-') { -1 } else { 1 };
+    let ([hour, minute, second], micros) = historical_clock(&text[1..])?;
+    let seconds = hour * 3600 + minute * 60 + second;
+    if seconds == 0 {
+        return Some(0);
+    }
+    (seconds < 86_400).then_some(sign * (i64::from(seconds) * 1_000_000 + i64::from(micros)))
 }
 
 fn offset_limit() -> GatewayError {
