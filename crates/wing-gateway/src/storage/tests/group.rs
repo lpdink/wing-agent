@@ -151,6 +151,9 @@ async fn archive_catalog_fallback_survives_unrelated_move_and_rejects_new_direct
         fs::create_dir_all(archive.join(id)).unwrap();
     }
     fs::write(archive.join("index.json"), br#"{"sessions":[{"id":"old","workspace":"original"},{"id":"late","workspace":"late"},{"id":"replace","model_id":"stale"}]}"#).unwrap();
+    let removed_metadata = archive.join("old/metadata.json");
+    fs::write(&removed_metadata, b"{}").unwrap();
+    fs::remove_file(removed_metadata).unwrap();
     let mut stream = storage
         .creations(SessionBackend::File, StorageArea::Archived, cancel.clone())
         .await

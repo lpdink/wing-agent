@@ -139,10 +139,18 @@ pub(super) fn creation_hints(root: &Path) -> Result<CreationHints> {
 }
 
 impl CreationHints {
-    pub(super) fn get(&self, id: &str, directory: &fs::Metadata) -> Option<ArchiveEntry> {
+    pub(super) fn get(
+        &self,
+        id: &str,
+        directory: &fs::Metadata,
+        scan_started: std::time::SystemTime,
+    ) -> Option<ArchiveEntry> {
         let indexed = self.modified?;
         let birth = directory.created().or_else(|_| directory.modified()).ok()?;
-        if birth > indexed || disk::changed_at(directory).is_some_and(|changed| changed > indexed) {
+        if birth > indexed
+            || disk::changed_at(directory)
+                .is_some_and(|changed| changed > scan_started.max(indexed))
+        {
             return None;
         }
         self.entries.get(id).cloned()

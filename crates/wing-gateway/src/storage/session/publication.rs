@@ -345,6 +345,7 @@ impl Store {
         area: StorageArea,
         cancel: CancellationToken,
     ) -> Result<ResultStream<StoredSummary>> {
+        let scan_started = std::time::SystemTime::now();
         let mut ids = if let Some(path) = self.area(area) {
             scan::directories(self.jobs.clone(), path, cancel.clone()).await?
         } else {
@@ -389,7 +390,7 @@ impl Store {
                                 if cache.is_none() {
                                     *cache = Some(super::archive_index::creation_hints(path.parent().expect("archive parent"))?);
                                 }
-                                hint = cache.as_ref().and_then(|index| index.get(&name, &info));
+                                hint = cache.as_ref().and_then(|index| index.get(&name, &info, scan_started));
                             }
                             if hint.is_none() && (append::confirmed_limit(state, &path)?.or(state.confirmed) == Some(0)
                                 || (disk::regular(&path.join(disk::HISTORY), false)?.is_none()
