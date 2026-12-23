@@ -1863,3 +1863,28 @@ async fn websocket_oversize_and_fragment_errors_keep_the_shell_available() {
     assert_eq!(rig.close(tid).await, json!({"ok":true,"closed":true}));
     rig.finish().await;
 }
+
+#[tokio::test]
+async fn failed_shell_exec_leaves_the_terminal_slot_reusable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let rig = Rig::start(false).await;
+    let invalid = rig.workspace.join("broken-shebang");
+    std::fs::write(&invalid, b"#!/nonexistent-wing-shell-interpreter\n").unwrap();
+    std::fs::set_permissions(&invalid, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (code, result) = rig
+        .request(
+            "/api/terminal/create",
+            Some(json!({"cols":80,"rows":24,"shell":invalid})),
+        )
+        .await;
+    assert_eq!(code, 400, "{result}");
+    assert!(result["detail"].as_str().unwrap().contains("No such file"));
+    assert_eq!(rig.tools.terminals().slots_in_use(), 0);
+    let terminal = rig.create().await;
+    assert_eq!(
+        rig.close(id(&terminal)).await,
+        json!({"ok":true,"closed":true})
+    );
+    rig.finish().await;
+}

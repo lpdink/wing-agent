@@ -3169,3 +3169,153 @@ fn literal_lookaround_matches_base_without_permitting_uncertain_rules() {
         assert!(!allowed("printf yesok", Some(&json!([rule]))));
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn detached_subprocess_launch_reclaims_the_group_and_permit() {
+    let rig = Rig::new(json!({}), Ports::default());
+    let state = &rig.tools.state;
+    let (entered, entering) = oneshot::channel();
+    let (unblock, blocked) = std::sync::mpsc::channel();
+    let (pid, launched) = oneshot::channel();
+    *state.spawn_gate.lock().unwrap() = Some(super::process::SpawnGate {
+        started: entered,
+        release: blocked,
+        pid,
+    });
+    let cancel = CancellationToken::new();
+    let stop = CancellationToken::new();
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command.args(["-c", "exec sleep 30"]);
+    let mut request = Box::pin(super::process::start(
+        state,
+        state.process_permit(&cancel).await.unwrap(),
+        command,
+        time::Instant::now() + Duration::from_secs(5),
+        &cancel,
+        &stop,
+        false,
+    ));
+    assert!(futures_util::poll!(&mut request).is_pending());
+    time::timeout(Duration::from_secs(2), entering)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(request);
+    stop.cancel();
+    let pending = time::timeout(Duration::from_secs(2), rig.tools.wait_for_pending_cleanup())
+        .await
+        .unwrap();
+    assert!(pending.detail.contains("caller disconnected"));
+    assert_eq!(state.processes.available_permits(), MAX_PROCESSES - 1);
+    unblock.send(()).unwrap();
+    let pid = time::timeout(Duration::from_secs(2), launched)
+        .await
+        .unwrap()
+        .unwrap();
+    reclaimed([pid; 3], &rig).await;
+    assert_eq!(unsafe { libc::getsid(pid) }, -1);
+    assert_eq!(state.processes.available_permits(), MAX_PROCESSES);
+
+    let stopped = CancellationToken::new();
+    stopped.cancel();
+    let result = super::process::start(
+        state,
+        state.process_permit(&cancel).await.unwrap(),
+        tokio::process::Command::new("/bin/sleep"),
+        time::Instant::now() + Duration::from_secs(2),
+        &stopped,
+        &CancellationToken::new(),
+        false,
+    )
+    .await;
+    assert_eq!(
+        result.err().unwrap().kind(),
+        std::io::ErrorKind::Interrupted
+    );
+    assert_eq!(state.processes.available_permits(), MAX_PROCESSES);
+}
+
+#[tokio::test]
+async fn failed_diff_delivery_keeps_committed_edit_and_reports_later_windows() {
+    let rig = Rig::new(
+        json!({}),
+        Ports {
+            reject_fact: 2,
+            reject_notice: true,
+            ..Ports::default()
+        },
+    );
+    std::fs::write(rig.file("three"), b"old\nold\nold\n").unwrap();
+    let request = rig.request(
+        "Edit",
+        json!({"path":"three","old_string":"old","new_string":"new","replace_all":true}),
+        true,
+    );
+    let result = rig.tools.execute(request, CancellationToken::new()).await;
+    let error = result.err().unwrap();
+    assert_eq!(error.kind, ErrorKind::WriteUncertain);
+    assert!(
+        error
+            .detail
+            .contains("Diff delivery failed for 1 of 3 fact(s)")
+    );
+    assert!(error.detail.contains("Warning delivery also failed"));
+    assert_eq!(
+        std::fs::read(rig.file("three")).unwrap(),
+        b"new\nnew\nnew\n"
+    );
+    assert_eq!(rig.ports.facts.lock().unwrap().len(), 3);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancelled_fifo_write_only_reports_the_bytes_already_accepted() {
+    use nix::{sys::stat::Mode, unistd::mkfifo};
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+
+    let rig = Rig::new(json!({}), Ports::default());
+    let fifo = rig.file("cancelled-fifo");
+    mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+    let mut reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo)
+        .unwrap();
+    let text = "z".repeat(2 << 20);
+    let cancel = CancellationToken::new();
+    let call = rig
+        .launch(
+            rig.request("Write", json!({"path":fifo,"content":text}), true),
+            cancel.clone(),
+        )
+        .await;
+    let mut observed = [0u8];
+    time::timeout(Duration::from_millis(900), async {
+        loop {
+            match reader.read(&mut observed) {
+                Ok(1) => break,
+                Ok(0) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                other => panic!("unexpected FIFO read {other:?}"),
+            }
+            time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    cancel.cancel();
+    let result = call.await.unwrap().unwrap();
+    let mut accepted = observed.to_vec();
+    reader.read_to_end(&mut accepted).unwrap();
+    assert!(!result.success && result.content.contains("cancelled"));
+    assert!(
+        result
+            .content
+            .contains(&format!("{}/{} bytes", accepted.len(), text.len()))
+    );
+    assert_eq!(accepted, text.as_bytes()[..accepted.len()]);
+    let facts = rig.ports.facts.lock().unwrap();
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0].1["new_text"], &text[..accepted.len()]);
+}

@@ -109,3 +109,59 @@ fn split_proc_children_and_invalid_pids_never_fake_a_complete_snapshot() {
     let unopened = read_children(-1, &mut |_| unreachable!()).unwrap_err();
     assert_eq!(unopened.raw_os_error(), Some(libc::EBADF));
 }
+
+#[test]
+fn closed_control_socket_also_settles_an_unstarted_shell() {
+    let launch = Launch::new().unwrap();
+    let peer = launch.peer.try_clone().unwrap();
+    let owner = std::thread::spawn(move || {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = child.id() as i32;
+        supervise(peer.as_raw_fd(), pid).unwrap();
+        assert_eq!(child.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
+    });
+    let [PID, pid, 0] = receive(launch.control.as_raw_fd(), 0).unwrap() else {
+        panic!("supervisor handshake missing");
+    };
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+    drop(launch);
+    owner.join().unwrap();
+}
+
+#[test]
+fn malformed_owner_messages_and_a_lost_owner_are_visible_errors() {
+    let invalid = Launch::new().unwrap();
+    send(invalid.peer(), [DONE, 0, 0]).unwrap();
+    assert!(
+        invalid
+            .started()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("handshake")
+    );
+
+    let launch = Launch::new().unwrap();
+    let peer = launch.peer.try_clone().unwrap();
+    send(peer.as_raw_fd(), [PID, 1, 0]).unwrap();
+    let (_, supervisor) = launch.started().unwrap();
+    assert_eq!(receive(peer.as_raw_fd(), 0).unwrap(), [START, 0, 0]);
+    send(peer.as_raw_fd(), [99, 0, 0]).unwrap();
+    assert!(
+        supervisor
+            .progress()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("invalid")
+    );
+    drop(peer);
+    assert_eq!(
+        supervisor.progress().err().unwrap().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    assert_eq!(
+        supervisor.close().unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+}

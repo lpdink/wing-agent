@@ -42,3 +42,26 @@ fn rejected_proc_views_cannot_supply_an_absence_witness() {
         );
     }
 }
+
+#[tokio::test]
+async fn fallback_group_census_and_signals_stay_with_the_original_group() {
+    use std::time::Duration;
+
+    let mut command = tokio::process::Command::new("/bin/sleep");
+    command.arg("10").process_group(0).kill_on_drop(true);
+    let mut child = command.spawn().unwrap();
+    let id = child.id().unwrap() as i32;
+    let group = Group { id, handle: None };
+    assert!(!group.is_empty().await.unwrap());
+    group.signal(libc::SIGTERM).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while exited(id).unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(group.is_empty().await.unwrap());
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(child.wait().await.unwrap().signal(), Some(libc::SIGTERM));
+}
