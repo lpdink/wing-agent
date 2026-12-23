@@ -293,11 +293,12 @@ pub(super) fn records(
 pub(super) fn snapshot_title(
     snapshot: Snapshot,
     cancel: &CancellationToken,
+    stop: &CancellationToken,
 ) -> Result<Option<String>> {
     let mut cursor = RecordCursor::new(snapshot);
     let mut image_title = None;
     while !cursor.eof {
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || stop.is_cancelled() {
             return Err(cancelled());
         }
         let rows = cursor.step(STEP)?;
