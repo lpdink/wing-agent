@@ -47,10 +47,7 @@ mod unix {
         pub master: Option<AsyncFd<OwnedFd>>,
         child: Child,
         pid: i32,
-        reaped: bool,
         group: Group,
-        #[cfg(target_os = "macos")]
-        cached_exit: Option<Exit>,
         #[cfg(target_os = "linux")]
         supervisor: supervisor::Supervisor,
         #[cfg(target_os = "linux")]
@@ -121,10 +118,7 @@ mod unix {
                 master: Some(master),
                 child,
                 pid,
-                reaped: false,
                 group: Group::new(pid),
-                #[cfg(target_os = "macos")]
-                cached_exit: None,
                 #[cfg(target_os = "linux")]
                 supervisor,
                 #[cfg(target_os = "linux")]
@@ -144,9 +138,6 @@ mod unix {
 
         #[cfg(target_os = "macos")]
         pub fn status(&self) -> io::Result<Option<Exit>> {
-            if self.cached_exit.is_some() {
-                return Ok(self.cached_exit);
-            }
             let Some(info) = exited(self.pid)? else {
                 return Ok(None);
             };
@@ -244,7 +235,6 @@ mod unix {
                 .exit
                 .ok_or_else(|| io::Error::other("terminal shell exit status unavailable"))?;
             self.ready_to_reap = Some(exit);
-            self.reaped = true;
             Ok((exit, None))
         }
 
@@ -264,14 +254,8 @@ mod unix {
                 io::Error::new(io::ErrorKind::TimedOut, "terminal shell is still running")
             })?;
             match self.child.try_wait() {
-                Ok(Some(status)) => {
-                    self.reaped = true;
-                    Ok((exit_status(status), None))
-                }
-                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
-                    self.reaped = true;
-                    Ok((exit, Some(error)))
-                }
+                Ok(Some(status)) => Ok((exit_status(status), None)),
+                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => Ok((exit, Some(error))),
                 Ok(None) => Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "terminal shell is not yet reaped",
@@ -313,26 +297,12 @@ mod unix {
         }
 
         #[cfg(target_os = "macos")]
-        async fn stop_shell(&mut self) -> io::Result<()> {
+        async fn stop_shell(&self) -> io::Result<()> {
             self.wait_for_shell().await?;
             for signal in [libc::SIGTERM, libc::SIGKILL] {
                 self.group.signal(signal)?;
                 let deadline = Instant::now() + GRACE;
                 loop {
-                    if !self.reaped
-                        && self.group.survives_leader_reap()
-                        && let Some(exit) = self.status()?
-                    {
-                        match self.child.try_wait() {
-                            Ok(Some(status)) => self.cached_exit = Some(exit_status(status)),
-                            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
-                                self.cached_exit = Some(exit)
-                            }
-                            Ok(None) => {}
-                            Err(error) => return Err(error),
-                        }
-                        self.reaped = self.cached_exit.is_some();
-                    }
                     if self.group.is_empty().await? {
                         return Ok(());
                     }
@@ -394,7 +364,7 @@ mod unix {
     impl Drop for Pty {
         fn drop(&mut self) {
             if self.ready_to_reap.is_none()
-                && (self.reaped || self.status().is_ok())
+                && self.status().is_ok()
                 && let Err(error) = self.group.signal(libc::SIGKILL)
             {
                 tracing::error!(%error, pid = self.pid, "failed to kill dropped terminal shell group");

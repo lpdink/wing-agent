@@ -3213,6 +3213,14 @@ async fn detached_subprocess_launch_reclaims_the_group_and_permit() {
         .await
         .unwrap()
         .unwrap();
+    let all_permits = time::timeout(
+        Duration::from_secs(2),
+        state.processes.acquire_many(MAX_PROCESSES as u32),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    drop(all_permits);
     reclaimed([pid; 3], &rig).await;
     assert_eq!(unsafe { libc::getsid(pid) }, -1);
     assert_eq!(state.processes.available_permits(), MAX_PROCESSES);
@@ -3318,4 +3326,39 @@ async fn cancelled_fifo_write_only_reports_the_bytes_already_accepted() {
     let facts = rig.ports.facts.lock().unwrap();
     assert_eq!(facts.len(), 1);
     assert_eq!(facts[0].1["new_text"], &text[..accepted.len()]);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn rejected_special_file_writes_emit_no_facts_and_keep_the_device() {
+    use std::os::unix::fs::MetadataExt;
+
+    let rig = Rig::new(json!({}), Ports::default());
+    let full = rig.file("full-device");
+    std::os::unix::fs::symlink("/dev/full", &full).unwrap();
+    let identity = std::fs::metadata(&full).unwrap().rdev();
+    let result = rig
+        .call("Write", json!({"path":full,"content":"nothing accepted"}))
+        .await;
+    assert!(!result.success && rig.ports.facts.lock().unwrap().is_empty());
+    assert!(full.is_symlink());
+    assert_eq!(std::fs::metadata(&full).unwrap().rdev(), identity);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_reports_lossy_output_and_rejects_an_unrepresentable_deadline() {
+    let rig = Rig::new(json!({}), Ports::default());
+    let result = rig
+        .call("Bash", json!({"command":r"printf 'a\377b\342\202'"}))
+        .await;
+    assert!(result.success && result.content.contains("a�b�"));
+    let result = rig
+        .call(
+            "Bash",
+            json!({"command":"printf unexpected > output", "timeout":1e19}),
+        )
+        .await;
+    assert!(!result.success && result.content.contains("timeout is out of range"));
+    assert!(!rig.file("output").exists());
 }

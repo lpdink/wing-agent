@@ -241,3 +241,30 @@ const DEFAULT_MIME_TYPES: &[(&str, &str)] = &[
     ("xwd", "image/x-xwindowdump"),
     ("zip", "application/zip"),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compressed_files_keep_the_embedded_type_and_bad_site_tables_do_not_override_it() {
+        assert_eq!(guess("diagram.svgz"), guess("diagram.svg"));
+        assert_eq!(guess("archive.TGZ"), guess("archive.tar"));
+        assert!(guess("Makefile").is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let table = dir.path().join("mime.types");
+        let mut types = HashMap::new();
+        load_site(dir.path().to_str().unwrap(), &mut types);
+        std::fs::write(&table, b"text/plain txt\n\xFF").unwrap();
+        load_site(table.to_str().unwrap(), &mut types);
+        assert!(types.is_empty());
+        std::fs::write(
+            &table,
+            b"Image/SVG+XML SVG # leave comments out\ninvalid txt",
+        )
+        .unwrap();
+        load_site(table.to_str().unwrap(), &mut types);
+        assert_eq!(types.get("svg").unwrap(), "image/svg+xml");
+        assert_eq!(types.len(), 1);
+    }
+}

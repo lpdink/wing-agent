@@ -224,3 +224,31 @@ fn invalid_utf8_and_large_old_edit_leave_the_original_bytes_untouched() {
     assert_eq!(written.facts[0]["new_text"], "valid");
     assert_eq!(fs::read(&target).unwrap(), b"valid");
 }
+
+#[cfg(unix)]
+#[test]
+fn staged_symlink_write_cannot_follow_a_new_link_target_on_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("first");
+    let other = dir.path().join("second");
+    let link = dir.path().join("link");
+    fs::write(&old, b"first revision").unwrap();
+    fs::write(&other, b"new target").unwrap();
+    std::os::unix::fs::symlink(&old, &link).unwrap();
+    let target = target_path(&link).unwrap();
+    let snapshot = Snapshot::open(&link, &target, &fs::metadata(&old).unwrap(), Tool::Write)
+        .ok()
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let staged = StagedWrite::prepare(&link, &target, Some(&snapshot), "pending", &cancel)
+        .ok()
+        .unwrap();
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    assert!(
+        matches!(staged.commit(&link, &target, Some(&snapshot), &cancel),
+        Err(super::super::Failure::Infrastructure(error)) if error.kind == ErrorKind::Conflict)
+    );
+    assert_eq!(fs::read(&old).unwrap(), b"first revision");
+    assert_eq!(fs::read(&link).unwrap(), b"new target");
+}
