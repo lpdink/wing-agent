@@ -1,12 +1,12 @@
 """wing/audit/recorder.py — 将事件与定向 Ask 答复追加到 ``audit_*`` 表。
 
-每条审计事实同步追加一行，使用事实发生时的时间戳。数据库降级与迁移由 ``wing.db`` 处理。
+网关在专用线程批量追加审计事实，使用事实发生时的时间戳。数据库降级与迁移由 ``wing.db`` 处理。
 
 用量口径的三条（LLM 调用 / 真实执行的工具调用 / accepted 用户消息）在**同一个事务**里
 跟着一行 ``usage_rollup`` 的 upsert（``wing/metrics/usage_rollup.py``）——卷是审计流水的
 派生投影，正常情况下两者同生共死（不变量：卷的度量和 == 审计行数，见
 ``tests/test_usage_rollup.py``）。异常时**事实源优先**：卷写不进去就把审计行补写上去
-（见 :meth:`AuditRecorder._append`），卷少算由下一次重建补回。
+（见 :func:`wing.audit.writer.write_batch`），卷少算由下一次重建补回。
 **加新的审计写入方必须同事务维护卷**。
 
 不变量：
@@ -26,6 +26,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+from wing.audit.writer import AuditRow, AuditWriter, write_batch
 from wing.common.logger import log
 from wing.db import Database, get_database
 from wing.event import (
@@ -83,6 +84,22 @@ class AuditRecorder:
 
     def __init__(self, database: Database | None = None) -> None:
         self._database = database
+        self._writer: AuditWriter | None = None
+
+    def start(self) -> None:
+        """网关 lifespan 启动批写，独立使用时仍同步写入。"""
+        if self._writer is None:
+            self._writer = AuditWriter(self._db)
+
+    def flush(self) -> None:
+        writer = self._writer
+        if writer is not None:
+            writer.flush()
+
+    def stop(self) -> None:
+        if self._writer is not None:
+            self._writer.close()
+            self._writer = None
 
     def on_event(self, event: WingEvent) -> None:
         try:
@@ -108,23 +125,12 @@ class AuditRecorder:
         params: tuple[Any, ...],
         rollup: tuple[str, tuple[Any, ...]] | None = None,
     ) -> None:
-        """写一条审计行，并在同一个事务里维护它的用量卷格。
-
-        库降级 / ``BEGIN IMMEDIATE`` 没开起来（``txn.live=False``）→ 这一笔**整条**丢掉
-        （审计行也不写）：与今天 ``execute()`` 返回 ``False`` 的 best-effort 语义一致，
-        不是本变更新丢的行。事务真的开着却没提交（块内某条语句失败，比如卷表缺失）→
-        审计行跟着回滚了，这时**补写审计行**：事实源的持久性不该依赖一张可随时重建的
-        派生投影（卷少算由 ``ensure_usage_rollup(force=True)`` 重建补回）。
-        """
-        db = self._db()
-        with db.transaction() as txn:
-            if not txn.live:
-                return
-            db.execute(sql, params)
-            if rollup is not None:
-                db.execute(rollup[0], rollup[1])
-        if not txn.committed:
-            db.execute(sql, params)
+        row = AuditRow(sql, params, rollup)
+        writer = self._writer
+        if writer is None:
+            write_batch(self._db(), [row])
+        else:
+            writer.submit(row)
 
     def _record_llm_call(self, event: LLMCallMetricsEvent) -> None:
         ts_ms, ts = _stamp(event.created_at)
@@ -192,7 +198,7 @@ class AuditRecorder:
         if not event.session_id:
             return
         ts_ms, ts = _stamp(event.created_at)
-        self._db().execute(
+        self._append(
             _INSERT_COMPACTION,
             (
                 ts_ms,

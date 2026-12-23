@@ -17,6 +17,9 @@ ATOMICITY_MODEL = "probe/db-atomicity"
 async def _assert_audit_matches_usage(
     probe: Probe, db_path: Path, *, prompts: list[int], messages: int
 ) -> None:
+    body = await probe.driver_required.http.request(
+        "GET", "/api/usage", params={"since": "all"}
+    )
     with closing(read_only_connect(db_path)) as conn:
         tokens = [
             row["prompt_tokens"]
@@ -30,9 +33,6 @@ async def _assert_audit_matches_usage(
     assert tokens == prompts
     assert user_messages == messages
 
-    body = await probe.driver_required.http.request(
-        "GET", "/api/usage", params={"since": "all"}
-    )
     totals = body["totals"]
     assert (totals["llm_calls"], totals["prompt_tokens"], totals["user_messages"]) == (
         len(tokens),
@@ -77,8 +77,8 @@ async def test_audit_rollback_does_not_leave_phantom_usage(probe: Probe) -> None
             assert failed_audit.data["usage"]["input_tokens"] == 101
             await _assert_audit_matches_usage(probe, db_path, prompts=[], messages=1)
             after = (await scrape_metrics(http)).samples[write_failed].value
-            # 首次写入与块外补写各失败一次，被拦下的汇总语句不增加错误计数。
-            assert after - (before.value if before is not None else 0) == 2
+            # 单行写与块外补写各失败一次。若同批还有用户消息，整批会先回滚一次。
+            assert after - (before.value if before is not None else 0) in (2, 3)
         finally:
             conn.execute("DROP TRIGGER probe_fail_llm")
 

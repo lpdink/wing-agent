@@ -11,8 +11,9 @@ from __future__ import annotations
 
 from wing.audit.recorder import AuditRecorder
 
-__all__ = ["AuditRecorder", "install"]
+__all__ = ["AuditRecorder", "audit_recorder", "install"]
 
+audit_recorder = AuditRecorder()
 _installed = False
 
 
@@ -28,5 +29,5 @@ def install() -> None:
 
     from wing.event_bus import event_bus
 
-    event_bus.subscribe(AuditRecorder().on_event)
+    event_bus.subscribe(audit_recorder.on_event)
     _installed = True

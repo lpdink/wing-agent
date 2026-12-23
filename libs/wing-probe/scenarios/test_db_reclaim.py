@@ -134,6 +134,7 @@ async def test_restart_reclaims_the_free_pages(probe: Probe) -> None:
     result = await session.chat("hi")
 
     assert result.data["subtype"] == "success", result.data
+    await probe.driver_required.http.request("GET", "/api/usage")
     db_path = probe.env.wing_home / "core" / "wing.db"
     assert db_path.is_file(), f"wing.db 未创建：{db_path}"
     with closing(read_only_connect(db_path)) as conn:

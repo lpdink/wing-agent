@@ -11,11 +11,14 @@
   （sqlite3 打不开）——审计降级、一轮工具对话照样成功收口，且后端日志留一行
   ``wing.db disabled``（降级只在打开时留痕）。
 
-为什么不经 HTTP 读：本期审计**只写不读**（没有观测端点），表结构就是这个特性的
-唯一对外形状——直接读库才是在断言真实落盘结果。
+用量查询等待此前入队的审计，逐行字段再用只读连接核对。
 """
 
 from __future__ import annotations
+
+import asyncio
+import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -54,6 +57,8 @@ async def test_audit_rows_land_in_wing_db(probe: Probe) -> None:
     assert result.data["subtype"] == "success", result.data
     session.watch.assert_never("error")
 
+    usage = await probe.driver_required.http.request("GET", "/api/usage")
+    assert usage["totals"]["llm_calls"] == 2
     db_path = probe.env.wing_home / "core" / "wing.db"
     assert db_path.is_file(), f"wing.db 未创建：{db_path}"
     conn = read_only_connect(db_path)
@@ -123,3 +128,30 @@ async def test_unopenable_database_does_not_break_the_gateway(probe: Probe) -> N
         path.read_text(encoding="utf-8", errors="replace") for path in logs
     )
     assert "wing.db disabled" in text
+
+
+@pytest.mark.probe_env(models=[AUDIT_MODEL])
+@pytest.mark.asyncio
+async def test_audit_lock_does_not_block_delivery_and_shutdown_drains(
+    probe: Probe,
+) -> None:
+    probe.register(AUDIT_MODEL, Turn.of(text="ok", usage=Usage(prompt_tokens=43)))
+    session = await probe.session(model=AUDIT_MODEL)
+    db = probe.env.wing_home / "core" / "wing.db"
+    with closing(sqlite3.connect(db, isolation_level=None)) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+        async with asyncio.timeout(2):
+            await session.send("under lock")
+            await session.watch.expect("user_message_accepted")
+            await probe.driver_required.http.request("GET", "/api/session/list")
+        blocker.execute("ROLLBACK")
+    result = await session.watch.expect("turn_result")
+    assert result.data["subtype"] == "success"
+    await probe.shutdown()
+    with closing(read_only_connect(db)) as conn:
+        assert (
+            conn.execute("SELECT COUNT(*) FROM audit_user_message").fetchone()[0] == 1
+        )
+        assert (
+            conn.execute("SELECT prompt_tokens FROM audit_llm_call").fetchone()[0] == 43
+        )
