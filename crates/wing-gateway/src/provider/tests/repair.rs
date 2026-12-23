@@ -21,7 +21,7 @@ fn anthropic_text(text: &str) -> Reply {
 
 #[tokio::test]
 async fn anthropic_invalid_utf8_preserves_other_blocks_and_paired_tools() {
-    let raw = r#"{"content":[{"type":"text","text":"summary"},{"type":"tool_use","id":"bad","name":"ReadFile","input":{"value":"\ud800"}},{"type":"tool_use","id":"good","name":"ReadFile","input":{"value":"\ud83d\ude00"}}],"usage":{"input_tokens":30,"output_tokens":7}}"#;
+    let raw = r#"{"content":[{"type":"text","text":"summary"},{"type":"tool_use","id":"bad","name":"ReadFile","input":{"value":"\ud800"}},{"type":"tool_use","id":"good","name":"ReadFile","input":{"ignored":"\ud800"},"input":{"value":"\ud83d\ude00"}}],"usage":{"input_tokens":30,"output_tokens":7}}"#;
     let mut server = Server::start([
         Reply { chunks: vec![Bytes::from_static(raw.as_bytes())], ..Reply::json(Value::Null, 200) },
         Reply::sse([

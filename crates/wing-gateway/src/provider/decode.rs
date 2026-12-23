@@ -273,39 +273,50 @@ pub(super) fn parse_response(
     if result.is_ok() || !anthropic {
         return result;
     }
-    let blocks = if streaming {
-        raw_field(raw, "content_block").into_iter().collect()
-    } else {
-        anthropic_inputs(raw)
-    };
-    let inputs: Vec<_> = blocks
+    // Raw maps preserve serde's last-key selection without decoding inactive duplicate fields.
+    let fields: RawObject<'_> = serde_json::from_str(raw)?;
+    fields
         .into_iter()
-        .filter(|block| {
-            raw_field(block.get(), "type").is_some_and(|kind| {
-                serde_json::from_str::<String>(kind.get()).is_ok_and(|kind| kind == "tool_use")
-            })
+        .map(|(key, value)| {
+            let parsed = match key.as_str() {
+                "content_block" if streaming => parse_anthropic_block(value),
+                "content" if !streaming && value.get().starts_with('[') => {
+                    let blocks: Vec<&RawValue> = serde_json::from_str(value.get())?;
+                    blocks
+                        .into_iter()
+                        .map(parse_anthropic_block)
+                        .collect::<serde_json::Result<Vec<_>>>()
+                        .map(Value::Array)
+                }
+                _ => serde_json::from_str(value.get()),
+            }?;
+            Ok((key, parsed))
         })
-        .filter_map(block_input)
-        .filter(|input| input_error(input).is_some())
-        .map(|input| {
-            let text = input.get();
-            let start = text.as_ptr() as usize - raw.as_ptr() as usize;
-            start..start + text.len()
-        })
-        .collect();
-    if inputs.is_empty() {
+        .collect::<serde_json::Result<Document>>()
+        .map(Value::Object)
+}
+
+fn parse_anthropic_block(block: &RawValue) -> serde_json::Result<Value> {
+    let result = serde_json::from_str(block.get());
+    if result.is_ok() {
         return result;
     }
-    // Borrowed map entries retain the same last-key selection as the Value projection.
-    let mut safe = String::with_capacity(raw.len());
-    let mut previous = 0;
-    for range in inputs {
-        safe.push_str(&raw[previous..range.start]);
-        safe.push_str("{}");
-        previous = range.end;
+    let fields: RawObject<'_> = serde_json::from_str(block.get())?;
+    if !fields.get("type").is_some_and(|kind| {
+        serde_json::from_str::<String>(kind.get()).is_ok_and(|kind| kind == "tool_use")
+    }) {
+        return result;
     }
-    safe.push_str(&raw[previous..]);
-    serde_json::from_str(&safe)
+    fields
+        .into_iter()
+        .map(|(key, value)| {
+            if key == "input" && input_error(value).is_some() {
+                return Ok((key, Value::Object(Document::new())));
+            }
+            Ok((key, serde_json::from_str(value.get())?))
+        })
+        .collect::<serde_json::Result<Document>>()
+        .map(Value::Object)
 }
 
 fn oversized_integer(raw: &str) -> bool {
