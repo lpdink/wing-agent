@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from functools import partial
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from starlette.websockets import WebSocket
@@ -617,8 +618,14 @@ async def subscribe_session_list(
     server = get_server(request)
     ws = _session_list_connection(server, x_client_id, body.token)
     try:
-        return server.session_list.subscribe(
-            ws, body.generation, server.runtime.list_sessions
+        return await server.session_list.subscribe(
+            ws,
+            body.generation,
+            partial(
+                server.runtime.list_sessions,
+                config=get_config(),
+                live=server.runtime.snapshot_live_sessions(),
+            ),
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

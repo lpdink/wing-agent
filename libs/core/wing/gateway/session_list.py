@@ -37,6 +37,13 @@ class _Subscription:
     visible: set[str] = field(default_factory=set)
 
 
+@dataclass
+class _Scan:
+    generation: int
+    changed: dict[str, None] = field(default_factory=dict)
+    archive_dirty: bool = False
+
+
 class SessionListWatch:
     def __init__(
         self,
@@ -46,6 +53,7 @@ class SessionListWatch:
         self._read_row = read_row
         self._send = send
         self._connections: dict[WebSocket, _Subscription] = {}
+        self._scans: dict[WebSocket, _Scan] = {}
         self._active: set[WebSocket] = set()
         self._pending: dict[str, None] = {}
         self._archive_dirty = False
@@ -64,12 +72,13 @@ class SessionListWatch:
             raise PermissionError("invalid session list subscription token")
 
     def detach(self, ws: WebSocket) -> None:
+        self._scans.pop(ws, None)
         self._connections.pop(ws, None)
         self._active.discard(ws)
         if not self._active:
             self._clear_pending()
 
-    def subscribe(
+    async def subscribe(
         self,
         ws: WebSocket | None,
         generation: int,
@@ -78,18 +87,37 @@ class SessionListWatch:
         sub = self._connections.get(ws) if ws is not None else None
         if ws is None or sub is None:
             raise LookupError("client is not connected for session list events")
-        if generation <= sub.generation:
+        current = self._scans.get(ws)
+        if generation <= (current.generation if current else sub.generation):
             raise ValueError("session list generation is obsolete")
-        # 读取与登记之间不让出，待发 ID 在发送前才投影。
-        rows = [_list_row(row) for row in read_all()]
+
+        def snapshot() -> list[SessionListRow]:
+            return [_list_row(row) for row in read_all()]
+
+        # 扫描期间旧订阅照常消费增量。为新快照单独记脏，避免漏掉已 flush 的变更。
+        scan = self._scans[ws] = _Scan(generation)
+        try:
+            rows = await asyncio.to_thread(snapshot)
+            if self._scans.get(ws) is not scan:
+                raise ValueError("session list snapshot invalidated")
+        finally:
+            if self._scans.get(ws) is scan:
+                del self._scans[ws]
         sub.generation = generation
         sub.seq = 0
         sub.visible = {row.id for row in rows}
         self._active.add(ws)
+        if scan.changed or scan.archive_dirty:
+            self._pending.update(scan.changed)
+            self._archive_dirty |= scan.archive_dirty
+            self._schedule_flush()
         return SessionListSnapshot(generation=generation, sessions=rows)
 
     def unsubscribe(self, ws: WebSocket, generation: int) -> None:
         sub = self._connections.get(ws)
+        scan = self._scans.get(ws)
+        if scan is not None and scan.generation <= generation:
+            del self._scans[ws]
         if sub is not None and sub.generation <= generation:
             sub.generation = generation
             sub.seq = None
@@ -99,16 +127,21 @@ class SessionListWatch:
                 self._clear_pending()
 
     def changed(self, session_id: str) -> None:
+        for scan in self._scans.values():
+            scan.changed[session_id] = None
         if self._active:
             self._pending[session_id] = None
             self._schedule_flush()
 
     def archive_changed(self) -> None:
+        for scan in self._scans.values():
+            scan.archive_dirty = True
         if self._active:
             self._archive_dirty = True
             self._schedule_flush()
 
     def reset(self) -> None:
+        self._scans.clear()
         for ws in tuple(self._active):
             self._reset_subscription(ws)
         self._clear_pending()

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -127,8 +128,8 @@ async def test_session_list_projects_dirty_ids_once_per_batch(
     watch.attach(b)
     watch.changed("unknown")
     read.assert_not_called()
-    watch.subscribe(a, 1, lambda: [row])
-    watch.subscribe(b, 4, list)
+    await watch.subscribe(a, 1, lambda: [row])
+    await watch.subscribe(b, 4, list)
     watch.changed("one")
     watch.changed("one")
     watch.changed("two")
@@ -171,7 +172,7 @@ async def test_session_list_splits_large_batches_and_resets_for_an_oversized_row
     )
     ws = Mock(spec=WebSocket)
     watch.attach(ws)
-    watch.subscribe(ws, 1, list)
+    await watch.subscribe(ws, 1, list)
     watch.changed("one")
     watch.changed("two")
     for seq, sid in [(1, "one"), (2, "two")]:
@@ -273,7 +274,7 @@ async def test_list_watch_continues_in_order_after_a_projection_batch(
     )
     ws = Mock(spec=WebSocket)
     watch.attach(ws)
-    watch.subscribe(ws, 1, list)
+    await watch.subscribe(ws, 1, list)
     ids = [f"session-{i}" for i in range(session_list._ROWS_PER_BATCH + 1)]
     for sid in ids:
         watch.changed(sid)
@@ -300,11 +301,11 @@ async def test_list_watch_cancels_queued_changes_and_resets_after_rejected_send(
     watch = session_list.SessionListWatch(read, send)
     ws = Mock(spec=WebSocket)
     watch.attach(ws)
-    watch.subscribe(ws, 1, list)
+    await watch.subscribe(ws, 1, list)
     watch.changed("old")
     watch.archive_changed()
     watch.unsubscribe(ws, 1)
-    watch.subscribe(ws, 2, list)
+    await watch.subscribe(ws, 2, list)
     watch.changed("new")
     failed = await asyncio.wait_for(sent.get(), 1)
     reset = await asyncio.wait_for(sent.get(), 1)
@@ -312,3 +313,55 @@ async def test_list_watch_cancels_queued_changes_and_resets_after_rejected_send(
     assert "archive_changed" not in failed
     assert (failed["generation"], failed["seq"]) == (2, 1)
     assert reset == {"type": "session_list_reset", "generation": 2, "seq": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "action", ["change", "unsubscribe", "detach", "reset", "replace"]
+)
+async def test_list_scan_keeps_loop_responsive_and_rechecks_subscription(
+    action: str,
+) -> None:
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    sent: asyncio.Queue = asyncio.Queue()
+    watch = session_list.SessionListWatch(
+        lambda sid: None if sid == "old" else SessionInfo(id=sid),
+        lambda _ws, _kind, payload: sent.put_nowait(json.loads(payload)) or True,
+    )
+    ws = Mock(spec=WebSocket)
+    watch.attach(ws)
+
+    def scan() -> list[SessionInfo]:
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        return [SessionInfo(id="old")]
+
+    task = asyncio.create_task(watch.subscribe(ws, 1, scan))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        watch.changed("old")
+        watch.changed("new")
+        watch.archive_changed()
+        if action == "unsubscribe":
+            watch.unsubscribe(ws, 1)
+        elif action == "detach":
+            watch.detach(ws)
+        elif action == "reset":
+            watch.reset()
+        elif action == "replace":
+            await watch.subscribe(ws, 2, list)
+    finally:
+        release.set()
+    if action == "change":
+        assert (await task).seq == 0
+        frame = await asyncio.wait_for(sent.get(), 1)
+        assert frame["seq"] == 1 and frame["archive_changed"]
+        assert frame["remove"] == ["old"]
+        assert [row["id"] for row in frame["upsert"]] == ["new"]
+    else:
+        with pytest.raises(ValueError, match="invalidated"):
+            await task
+        assert (ws in watch._active) == (action == "replace")
+    assert not watch._scans

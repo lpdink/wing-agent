@@ -241,3 +241,18 @@ async def test_list_subscription_token_belongs_to_one_connection(probe: Probe) -
             assert (await watch.expect_status(session.session_id, "idle"))["name"] == (
                 "listed for both subscribers"
             )
+
+
+async def test_subscribe_while_turn_is_running(probe: Probe) -> None:
+    probe.register(MODEL, Turn.of(text="done"))
+    session = await probe.session(model=MODEL)
+    async with connect(ws_url(probe.env.gateway_url), proxy=None) as ws:
+        watch = ListWatch(ws, session.driver.http, json.loads(await ws.recv()))
+        with probe.provider.hold_first_content(MODEL) as reached:
+            await session.send("live snapshot")
+            await asyncio.wait_for(reached.wait(), 5)
+            await watch.subscribe(1)
+            assert watch.rows[session.session_id]["status"] == "working"
+            await watch.assert_snapshot_parity()
+        await watch.expect_status(session.session_id, "idle")
+        await watch.assert_snapshot_parity()

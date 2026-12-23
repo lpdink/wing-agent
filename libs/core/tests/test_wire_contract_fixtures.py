@@ -58,6 +58,7 @@ Rust 镜像声明 ``DateTime<Utc>``（要求时区偏移）→ 整个列表响�
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import time
@@ -515,7 +516,7 @@ def event_frames() -> list[str]:
     ]
     frames = [json.dumps(wire_dump(event)) for event in events]
     watch, ws, _, sent = _make_watch()
-    watch.subscribe(ws, 1, lambda: [_active_info(), _legacy_info()])
+    asyncio.run(watch.subscribe(ws, 1, lambda: [_active_info(), _legacy_info()]))
     upsert = [_list_row(_active_info())]
     assert watch._send_changes(ws, upsert, [_LEGACY_SESSION], True)
     assert watch._send_changes(ws, upsert, [_LEGACY_SESSION], False)
