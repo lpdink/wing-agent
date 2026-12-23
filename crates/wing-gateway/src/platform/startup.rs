@@ -3,13 +3,13 @@ use std::{
     io,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use axum::{Json, Router, extract::State, middleware, routing::post};
 use serde::Serialize;
 use thiserror::Error;
-use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::boundary::{self, Shutdown, config::Paths};
@@ -46,11 +46,13 @@ pub struct PlatformBoot {
 impl PlatformBoot {
     /// Standalone platform boot before the S7 service is installed.
     pub async fn unconfigured() -> Result<Self, StartupError> {
-        let paths = resolve_paths()?;
-        let config = paths.core.join("config.yaml");
-        let endpoint = tokio::task::spawn_blocking(move || read_endpoint(&config))
-            .await
-            .map_err(io::Error::other)?;
+        let (paths, endpoint) = tokio::task::spawn_blocking(|| {
+            let paths = resolve_paths()?;
+            let endpoint = read_endpoint(&paths.core.join("config.yaml"));
+            Ok::<_, io::Error>((paths, endpoint))
+        })
+        .await
+        .map_err(io::Error::other)??;
         let problems: Arc<[SetupProblem]> = vec![SetupProblem {
             path: String::new(),
             message: "配置服务尚未装配".into(),
@@ -70,11 +72,53 @@ pub struct PlatformContext {
     pub listen_addr: SocketAddr,
     pub policy: RequestPolicy,
     pub stop: CancellationToken,
+    startup_cleanup: Arc<StartupCleanup>,
+}
+
+impl PlatformContext {
+    /// Registers a driver before it can start work. Successful routes can also own later handles.
+    pub fn register_shutdown(&self, handle: Arc<dyn Shutdown>) -> boundary::Result<()> {
+        let mut handles = self
+            .startup_cleanup
+            .handles
+            .lock()
+            .expect("startup cleanup poisoned");
+        let handles = handles.as_mut().ok_or_else(|| {
+            boundary::GatewayError::new(
+                boundary::ErrorKind::Cancelled,
+                "gateway startup cleanup already began",
+            )
+        })?;
+        handles.push(handle);
+        Ok(())
+    }
+}
+
+struct StartupCleanup {
+    handles: Mutex<Option<Vec<Arc<dyn Shutdown>>>>,
+}
+
+impl StartupCleanup {
+    fn new() -> Self {
+        Self {
+            handles: Mutex::new(Some(Vec::new())),
+        }
+    }
+
+    fn take(&self) -> Vec<Arc<dyn Shutdown>> {
+        self.handles
+            .lock()
+            .expect("startup cleanup poisoned")
+            .take()
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Default)]
 pub struct PlatformRoutes {
     pub routers: Vec<Router>,
+    /// Replacement access source if service assembly selects repair mode.
+    pub access: Option<PolicySource>,
     /// Handles in dependency order. Shutdown joins them in reverse order.
     pub shutdown: Vec<Arc<dyn Shutdown>>,
 }
@@ -113,7 +157,7 @@ fn resolve_paths_from(
     home: Option<PathBuf>,
 ) -> io::Result<Paths> {
     let base = match wing.filter(|value| !value.is_empty()) {
-        Some(base) => expand_home(base, home.as_deref()),
+        Some(base) => expand_home(base, home.as_deref())?,
         None => home
             .as_ref()
             .ok_or_else(|| {
@@ -128,16 +172,93 @@ fn resolve_paths_from(
     let sessions = sessions
         .filter(|value| !value.is_empty())
         .map(|path| expand_home(path, home.as_deref()))
+        .transpose()?
         .unwrap_or_else(|| core.join("sessions"));
     Ok(Paths { core, sessions })
 }
 
-fn expand_home(value: OsString, home: Option<&Path>) -> PathBuf {
+fn expand_home(value: OsString, home: Option<&Path>) -> io::Result<PathBuf> {
     let path = PathBuf::from(value);
-    if let (Some(home), Ok(suffix)) = (home, path.strip_prefix("~")) {
-        return home.join(suffix);
+    let Some(std::path::Component::Normal(first)) = path.components().next() else {
+        return Ok(path);
+    };
+    let Some(user) = first.as_encoded_bytes().strip_prefix(b"~") else {
+        return Ok(path);
+    };
+    let base = if user.is_empty() {
+        home.map(Path::to_owned).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "could not locate the home directory",
+            )
+        })?
+    } else {
+        user_home(user)?
+    };
+    let suffix = path.strip_prefix(first).expect("first path component");
+    Ok(if suffix.as_os_str().is_empty() {
+        base
+    } else {
+        base.join(suffix)
+    })
+}
+
+#[cfg(unix)]
+fn user_home(user: &[u8]) -> io::Result<PathBuf> {
+    use std::{
+        ffi::{CStr, CString},
+        mem::MaybeUninit,
+        os::unix::ffi::OsStrExt,
+        ptr,
+    };
+
+    let username = CString::new(user)?;
+    let mut scratch = vec![0u8; 4096];
+    loop {
+        let mut pwd = MaybeUninit::<libc::passwd>::uninit();
+        let mut entry = ptr::null_mut();
+        // libc writes to these owned buffers and returns a pointer valid until scratch changes.
+        let result = unsafe {
+            libc::getpwnam_r(
+                username.as_ptr(),
+                pwd.as_mut_ptr(),
+                scratch.as_mut_ptr().cast(),
+                scratch.len(),
+                &mut entry,
+            )
+        };
+        if result == libc::ERANGE && scratch.len() < 1024 * 1024 {
+            scratch.resize(scratch.len() * 2, 0);
+            continue;
+        }
+        if result != 0 {
+            return Err(io::Error::from_raw_os_error(result));
+        }
+        if entry.is_null() {
+            break;
+        }
+        // A populated passwd result may contain an empty home; treat that as unavailable.
+        let directory = unsafe { (*entry).pw_dir };
+        if !directory.is_null() {
+            let path = unsafe { CStr::from_ptr(directory) }.to_bytes();
+            if !path.is_empty() {
+                return Ok(PathBuf::from(std::ffi::OsStr::from_bytes(path)));
+            }
+        }
+        break;
     }
-    path
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "could not expand the specified user's home directory",
+    ))
+}
+
+#[cfg(not(unix))]
+fn user_home(_: &[u8]) -> io::Result<PathBuf> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "named home directory lookup requires POSIX accounts",
+    ))
 }
 
 fn read_endpoint(path: &Path) -> Option<Endpoint> {
@@ -168,7 +289,7 @@ pub fn app_router(policy: RequestPolicy, stop: CancellationToken, routers: Vec<R
         .route("/api/shutdown", post(shutdown).with_state(stop))
         .method_not_allowed_fallback(error::method_not_allowed)
         .layer(middleware::from_fn_with_state(
-            Arc::new(Semaphore::new(8)),
+            gzip::Workers::default(),
             gzip::apply,
         ))
         .layer(middleware::from_fn_with_state(
@@ -201,6 +322,52 @@ where
 {
     let signals = ShutdownSignal::install()?;
     raise_nofile();
+    run_with_signal(
+        address,
+        boot,
+        assemble,
+        signals.wait(),
+        Duration::from_secs(5),
+    )
+    .await
+}
+
+async fn run_with_signal<F, Fut, S>(
+    address: BindAddress,
+    boot: PlatformBoot,
+    assemble: F,
+    signal: S,
+    startup_grace: Duration,
+) -> Result<(), StartupError>
+where
+    F: FnOnce(PlatformContext) -> Fut,
+    Fut: Future<Output = boundary::Result<PlatformRoutes>>,
+    S: Future<Output = io::Result<()>>,
+{
+    let stop = CancellationToken::new();
+    let running = run_until_stopped(address, boot, assemble, stop.clone(), startup_grace);
+    tokio::pin!(running);
+    tokio::select! {
+        result = &mut running => result,
+        signal = signal => {
+            stop.cancel();
+            let settled = running.await;
+            signal.map_err(StartupError::from).and(settled)
+        }
+    }
+}
+
+async fn run_until_stopped<F, Fut>(
+    address: BindAddress,
+    boot: PlatformBoot,
+    assemble: F,
+    stop: CancellationToken,
+    startup_grace: Duration,
+) -> Result<(), StartupError>
+where
+    F: FnOnce(PlatformContext) -> Fut,
+    Fut: Future<Output = boundary::Result<PlatformRoutes>>,
+{
     let endpoint = boot.endpoint.unwrap_or_default();
     let host = address.host.unwrap_or(endpoint.host);
     let port = address.port.unwrap_or(endpoint.port);
@@ -210,12 +377,16 @@ where
         tokio::task::spawn_blocking(move || InstanceLock::acquire(&lock_paths, &lock_host, port))
             .await
             .map_err(io::Error::other)??;
-    let listener = BindAddress {
+    let bind = BindAddress {
         host: Some(host.clone()),
         port: Some(port),
     }
-    .bind()
-    .await?;
+    .bind();
+    let listener = tokio::select! {
+        biased;
+        () = stop.cancelled() => return Ok(()),
+        bound = bind => bound?,
+    };
     let listen_addr = listener.local_addr()?;
     let _lock = if port == 0 {
         let host = host.clone();
@@ -229,31 +400,67 @@ where
     } else {
         lock
     };
-    let stop = CancellationToken::new();
-    let policy = RequestPolicy::new(host, boot.origins, boot.access);
-    policy.warn_lockout();
+    if stop.is_cancelled() {
+        return Ok(());
+    }
+
+    let policy = RequestPolicy::pending(host);
+    let startup_cleanup = Arc::new(StartupCleanup::new());
     let context = PlatformContext {
         paths: boot.paths,
         listen_addr,
         policy: policy.clone(),
         stop: stop.clone(),
+        startup_cleanup: startup_cleanup.clone(),
     };
-    let routes = assemble(context).await?;
-    let router = app_router(policy, stop.clone(), routes.routers);
-    eprintln!("wing-gateway: listening on {listen_addr}");
-    let server = serve(listener, router, stop.clone());
-    tokio::pin!(server);
-    let serve_result = tokio::select! {
-        result = &mut server => result,
-        signal = signals.wait() => {
-            stop.cancel();
-            let drained = server.await;
-            signal.and(drained)
+    let assembled = {
+        let future = assemble(context);
+        tokio::pin!(future);
+        tokio::select! {
+            outcome = &mut future => outcome.map_err(StartupError::from),
+            () = stop.cancelled() => match tokio::time::timeout(startup_grace, future).await {
+                Ok(outcome) => outcome.map_err(StartupError::from),
+                Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "gateway service assembly timed out after shutdown").into()),
+            }
+        }
+    };
+    let mut shutdown = startup_cleanup.take();
+    let result = match assembled {
+        Ok(routes) => {
+            shutdown.extend(routes.shutdown);
+            if stop.is_cancelled() {
+                drop(listener);
+                Ok(())
+            } else {
+                policy.activate(boot.origins, routes.access.unwrap_or(boot.access));
+                policy.warn_lockout();
+                let router = app_router(policy, stop.clone(), routes.routers);
+                eprintln!("wing-gateway: listening on {listen_addr}");
+                serve(listener, router, stop.clone())
+                    .await
+                    .map_err(StartupError::from)
+            }
+        }
+        Err(error) => {
+            drop(listener);
+            if stop.is_cancelled()
+                && matches!(&error, StartupError::Services(error) if error.kind == boundary::ErrorKind::Cancelled)
+            {
+                Ok(())
+            } else {
+                Err(error)
+            }
         }
     };
     stop.cancel();
-    let mut result = serve_result.map_err(StartupError::from);
-    for service in routes.shutdown.into_iter().rev() {
+    close_services(shutdown, result).await
+}
+
+async fn close_services(
+    handles: Vec<Arc<dyn Shutdown>>,
+    mut result: Result<(), StartupError>,
+) -> Result<(), StartupError> {
+    for service in handles.into_iter().rev() {
         if let Err(error) = service.shutdown().await {
             tracing::error!("gateway service shutdown failed");
             if result.is_ok() {
@@ -325,6 +532,122 @@ mod tests {
         assert_eq!(override_.core, Path::new("/fixture/home/wing/core"));
         assert_eq!(override_.sessions, Path::new("/fixture/home/external"));
         assert!(resolve_paths_from(Some("".into()), Some("".into()), None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_home_is_resolved_or_rejected() {
+        let root_home = user_home(b"root").unwrap();
+        let paths = resolve_paths_from(
+            Some("~root/wing".into()),
+            Some("~root/sessions".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(paths.core, root_home.join("wing/core"));
+        assert_eq!(paths.sessions, root_home.join("sessions"));
+        let invalid = resolve_paths_from(
+            Some("~wing-fixture-no-such-account/sandbox".into()),
+            None,
+            None,
+        );
+        assert_eq!(invalid.unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_assembly_and_assembly_failure_join_registered_services() {
+        for (cancel_by_signal, stalled) in [(true, false), (false, false), (true, true)] {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use tokio::sync::oneshot;
+
+            struct Handle {
+                stop: CancellationToken,
+                paths: Paths,
+                called: Arc<AtomicBool>,
+            }
+            #[async_trait::async_trait]
+            impl Shutdown for Handle {
+                async fn shutdown(&self) -> boundary::Result<()> {
+                    assert!(self.stop.is_cancelled());
+                    assert!(matches!(
+                        InstanceLock::acquire(&self.paths, DEFAULT_HOST, 0),
+                        Err(LockError::Occupied(_))
+                    ));
+                    self.called.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            }
+
+            let tmp = tempfile::tempdir().unwrap();
+            let paths = Paths {
+                core: tmp.path().join("core"),
+                sessions: tmp.path().join("sessions"),
+            };
+            let (signal, received) = oneshot::channel();
+            let (bound, port) = oneshot::channel();
+            let called = Arc::new(AtomicBool::new(false));
+            let cleanup = called.clone();
+            let env = PlatformBoot {
+                paths: paths.clone(),
+                endpoint: None,
+                origins: Vec::new(),
+                access: Arc::new(|| Ok(AccessMode::Setup(Vec::new().into()))),
+            };
+            let server = tokio::spawn(run_with_signal(
+                BindAddress {
+                    host: None,
+                    port: Some(0),
+                },
+                env,
+                move |context| async move {
+                    context.register_shutdown(Arc::new(Handle {
+                        stop: context.stop.clone(),
+                        paths: context.paths.clone(),
+                        called: cleanup,
+                    }))?;
+                    bound.send(context.listen_addr).unwrap();
+                    if cancel_by_signal {
+                        context.stop.cancelled().await;
+                        if stalled {
+                            std::future::pending::<()>().await;
+                        }
+                        return Err(boundary::GatewayError::new(
+                            boundary::ErrorKind::Cancelled,
+                            "cancelled",
+                        ));
+                    }
+                    Err(boundary::GatewayError::new(
+                        boundary::ErrorKind::Internal,
+                        "assembly failed",
+                    ))
+                },
+                async {
+                    let _ = received.await;
+                    Ok(())
+                },
+                if stalled {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(1)
+                },
+            ));
+            let address = port.await.unwrap();
+            if cancel_by_signal {
+                signal.send(()).unwrap();
+            }
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(4), server)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_ok(),
+                cancel_by_signal && !stalled
+            );
+            assert!(called.load(Ordering::SeqCst));
+            assert!(tokio::net::TcpListener::bind(address).await.is_ok());
+            assert!(InstanceLock::acquire(&paths, DEFAULT_HOST, 0).is_ok());
+        }
     }
 
     #[test]

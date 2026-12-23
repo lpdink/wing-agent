@@ -20,8 +20,48 @@ const MINIMUM: usize = 1024;
 const INLINE_MAX: usize = 128 * 1024;
 const STREAM_CHUNK: usize = 32 * 1024;
 
+#[derive(Clone)]
+pub(super) struct Workers {
+    admitting: Arc<Semaphore>,
+    running: Arc<Semaphore>,
+}
+
+impl Workers {
+    pub(super) fn new(admitted: usize, workers: usize) -> Self {
+        Self {
+            admitting: Arc::new(Semaphore::new(admitted)),
+            running: Arc::new(Semaphore::new(workers)),
+        }
+    }
+
+    async fn compress(self, bytes: Bytes) -> Result<Vec<u8>, StatusCode> {
+        let admitted = self
+            .admitting
+            .try_acquire_owned()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let running = self
+            .running
+            .acquire_owned()
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        tokio::task::spawn_blocking(move || {
+            let (_admitted, _running) = (admitted, running);
+            compress(&bytes)
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    }
+}
+
+impl Default for Workers {
+    fn default() -> Self {
+        Self::new(16, 8)
+    }
+}
+
 pub(super) async fn apply(
-    State(workers): State<Arc<Semaphore>>,
+    State(workers): State<Workers>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -61,22 +101,9 @@ pub(super) async fn apply(
         }
         prepare_gzip(&mut parts.headers);
         let packed = if bytes.len() < INLINE_MAX {
-            compress(&bytes)
-        } else if let Ok(permit) = workers.try_acquire_owned() {
-            match tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                compress(&bytes)
-            })
-            .await
-            {
-                Ok(result) => result,
-                Err(error) => Err(std::io::Error::other(error)),
-            }
+            compress(&bytes).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
         } else {
-            return Response::from_parts(
-                parts,
-                Body::new(StreamBody::new(gzip_stream(Ok(Frame::data(bytes)), body))),
-            );
+            workers.compress(bytes).await
         };
         return match packed {
             Ok(bytes) => {
@@ -85,13 +112,14 @@ pub(super) async fn apply(
                     .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
                 Response::from_parts(parts, Body::from(bytes))
             }
-            Err(error) => {
-                tracing::error!(%error, "failed to compress HTTP response");
-                super::error::error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    None,
-                    Some("Internal Server Error"),
-                )
+            Err(status) => {
+                let detail = if status == StatusCode::SERVICE_UNAVAILABLE {
+                    "HTTP compression capacity exceeded"
+                } else {
+                    tracing::error!("failed to compress HTTP response");
+                    "Internal Server Error"
+                };
+                super::error::error_response(status, None, Some(detail))
             }
         };
     }
@@ -186,5 +214,61 @@ fn gzip_stream(
         }
         yield Frame::data(Bytes::from(encoder.finish()?));
         if let Some(trailers) = trailers { yield Frame::trailers(trailers); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::Poll;
+
+    use axum::{Router, middleware, routing::get};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn large_buffer_waits_in_bounded_queue_and_cancellation_frees_slot() {
+        let workers = Workers::new(1, 1);
+        let held = workers.running.clone().acquire_owned().await.unwrap();
+        let router = Router::new()
+            .route("/large", get(|| async { "a".repeat(INLINE_MAX) }))
+            .layer(middleware::from_fn_with_state(workers.clone(), apply));
+        let request = || {
+            Request::builder()
+                .uri("/large")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let mut waiting = Box::pin(router.clone().oneshot(request()));
+        assert!(matches!(futures_util::poll!(&mut waiting), Poll::Pending));
+        assert_eq!(workers.admitting.available_permits(), 0);
+        assert_eq!(
+            router.clone().oneshot(request()).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(waiting);
+        assert_eq!(workers.admitting.available_permits(), 1);
+        let mut waiting = Box::pin(router.oneshot(request()));
+        assert!(matches!(futures_util::poll!(&mut waiting), Poll::Pending));
+        drop(held);
+        let compressed = waiting.await.unwrap();
+        assert_eq!(compressed.status(), 200);
+        assert_eq!(compressed.headers()[header::CONTENT_ENCODING], "gzip");
+        let size = compressed.headers()[header::CONTENT_LENGTH]
+            .to_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        assert_eq!(
+            compressed
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .len(),
+            size
+        );
     }
 }

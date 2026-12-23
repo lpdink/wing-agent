@@ -21,10 +21,10 @@ pub(super) async fn apply(
         return next.run(request).await;
     }
     let origin = request.headers().get(header::ORIGIN).cloned();
-    let wildcard = policy.origins.iter().any(|origin| origin == "*");
+    let wildcard = policy.origins().iter().any(|origin| origin == "*");
     let reflected = origin.as_ref().filter(|value| {
         value.to_str().is_ok_and(|origin| {
-            policy.origins.iter().any(|allowed| allowed == origin)
+            policy.origins().iter().any(|allowed| allowed == origin)
                 || (is_loopback(&policy.host) && http_loopback_origin(origin))
         })
     });
@@ -46,9 +46,7 @@ pub(super) async fn apply(
                 header::ACCESS_CONTROL_ALLOW_ORIGIN,
                 HeaderValue::from_static("*"),
             );
-            return response;
-        }
-        if let Some(origin) = reflected {
+        } else if let Some(origin) = reflected {
             headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
         }
     }

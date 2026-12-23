@@ -1,4 +1,7 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, OnceLock},
+};
 
 use axum::{
     extract::{ConnectInfo, Request, State},
@@ -94,22 +97,87 @@ impl AuthPolicy {
 
 #[derive(Clone)]
 pub struct RequestPolicy {
-    source: PolicySource,
-    pub(super) origins: Arc<[String]>,
+    installed: Arc<OnceLock<InstalledPolicy>>,
     pub(super) host: Arc<str>,
+}
+
+struct InstalledPolicy {
+    source: PolicySource,
+    origins: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+enum WsDenied {
+    Setup,
+    Unavailable,
+    Unauthorized,
+    Role,
+    Origin,
+}
+
+impl WsDenied {
+    fn detail(self) -> &'static str {
+        match self {
+            Self::Setup => "setup_mode",
+            Self::Unavailable => "Gateway policy unavailable",
+            Self::Unauthorized => "Unauthorized",
+            Self::Role => "Role not permitted to access this endpoint",
+            Self::Origin => "Origin forbidden",
+        }
+    }
+
+    fn response(self, fleet: bool) -> Response {
+        if !fleet {
+            return error_response(StatusCode::FORBIDDEN, None, Some(self.detail()));
+        }
+        match self {
+            Self::Setup => {
+                error_response(StatusCode::SERVICE_UNAVAILABLE, Some("setup_mode"), None)
+            }
+            Self::Unavailable => error_response(StatusCode::SERVICE_UNAVAILABLE, None, None),
+            Self::Unauthorized => error_response(StatusCode::UNAUTHORIZED, None, None),
+            Self::Role => error_response(StatusCode::FORBIDDEN, None, None),
+            Self::Origin => error_response(StatusCode::FORBIDDEN, None, Some(self.detail())),
+        }
+    }
 }
 
 impl RequestPolicy {
     pub fn new(host: String, origins: Vec<String>, source: PolicySource) -> Self {
+        let policy = Self::pending(host);
+        policy.activate(origins, source);
+        policy
+    }
+
+    pub(super) fn pending(host: String) -> Self {
         Self {
-            source,
-            origins: origins.into(),
+            installed: Arc::new(OnceLock::new()),
             host: host.into(),
         }
     }
 
+    pub(super) fn activate(&self, mut origins: Vec<String>, source: PolicySource) {
+        if !matches!(source(), Ok(AccessMode::Operational(_))) {
+            origins.clear();
+        }
+        assert!(
+            self.installed
+                .set(InstalledPolicy { source, origins })
+                .is_ok(),
+            "policy already active"
+        );
+    }
+
+    fn access(&self) -> boundary::Result<AccessMode> {
+        (self.installed.get().ok_or_else(config_unavailable)?.source)()
+    }
+
+    pub(super) fn origins(&self) -> &[String] {
+        self.installed.get().map_or(&[], |policy| &policy.origins)
+    }
+
     pub(super) fn warn_lockout(&self) {
-        if let Ok(AccessMode::Operational(auth)) = (self.source)()
+        if let Ok(AccessMode::Operational(auth)) = self.access()
             && auth.enabled
             && auth.keys.is_empty()
         {
@@ -125,21 +193,25 @@ impl RequestPolicy {
     }
 
     pub fn authorize_ws(&self, headers: &HeaderMap, uri: &Uri) -> boundary::Result<bool> {
-        let AccessMode::Operational(auth) =
-            (self.source)().map_err(|_| forbidden("Gateway policy unavailable"))?
+        self.check_ws(headers, uri)
+            .map_err(|denial| GatewayError::new(ErrorKind::Forbidden, denial.detail()))
+    }
+
+    fn check_ws(&self, headers: &HeaderMap, uri: &Uri) -> Result<bool, WsDenied> {
+        let AccessMode::Operational(auth) = self.access().map_err(|_| WsDenied::Unavailable)?
         else {
-            return Err(forbidden("setup_mode"));
+            return Err(WsDenied::Setup);
         };
         let key = header_key(headers).or_else(|| query_key(uri));
         let tool_runtime = auth
             .tool_runtime(key.as_deref())
-            .ok_or_else(|| forbidden("Unauthorized"))?;
+            .ok_or(WsDenied::Unauthorized)?;
         if tool_runtime && uri.path() != "/ws" {
-            return Err(forbidden("Role not permitted to access this endpoint"));
+            return Err(WsDenied::Role);
         }
-        if !cors::ws_origin_allowed(headers, &self.origins) {
+        if !cors::ws_origin_allowed(headers, self.origins()) {
             tracing::warn!("rejected WebSocket handshake: origin forbidden");
-            return Err(forbidden("Origin forbidden"));
+            return Err(WsDenied::Origin);
         }
         Ok(tool_runtime)
     }
@@ -150,10 +222,6 @@ fn config_unavailable() -> GatewayError {
         ErrorKind::Unavailable,
         "Gateway authentication configuration is unavailable",
     )
-}
-
-fn forbidden(detail: &str) -> GatewayError {
-    GatewayError::new(ErrorKind::Forbidden, detail)
 }
 
 pub(super) fn is_loopback(host: &str) -> bool {
@@ -225,12 +293,12 @@ pub(super) async fn guard(
     next: Next,
 ) -> Response {
     if is_ws_upgrade(&request) {
-        if let Err(error) = policy.authorize_ws(request.headers(), request.uri()) {
-            return error_response(StatusCode::FORBIDDEN, None, Some(&error.detail));
+        if let Err(denial) = policy.check_ws(request.headers(), request.uri()) {
+            return denial.response(fleet_suffix(request.uri().path()).is_some());
         }
         return next.run(request).await;
     }
-    let mode = match (policy.source)() {
+    let mode = match policy.access() {
         Ok(mode) => mode,
         Err(_) => {
             return error_response(

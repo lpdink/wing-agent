@@ -56,31 +56,15 @@ pub struct InstanceLock {
 impl InstanceLock {
     #[cfg(unix)]
     pub fn acquire(paths: &Paths, host: &str, port: u16) -> Result<Self, LockError> {
-        use std::fs;
         let mut lock = Self {
-            files: Vec::with_capacity(2),
+            files: Vec::new(),
             started_at: Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false),
         };
-        let core_path = paths.core.join(CORE_LOCK);
-        lock.files
-            .push((core_path.clone(), acquire_file(&core_path)?));
-        lock.publish(host, port)?;
-        let default_sessions = paths.core.join("sessions");
-        fs::create_dir_all(&paths.sessions).map_err(|err| LockError::at(&paths.sessions, err))?;
-        let sessions =
-            fs::canonicalize(&paths.sessions).map_err(|err| LockError::at(&paths.sessions, err))?;
-        let external = match fs::canonicalize(&default_sessions) {
-            Ok(default) => default != sessions,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => true,
-            Err(err) => return Err(LockError::at(&default_sessions, err)),
-        };
-        if external {
-            let path = paths.sessions.join(SESSIONS_LOCK);
-            let mut file = acquire_file(&path)?;
-            write_holder(&mut file, &lock.holder(host, port))
-                .map_err(|err| LockError::at(&path, err))?;
+        for path in lock_plan(paths)? {
+            let file = acquire_file(&path)?;
             lock.files.push((path, file));
         }
+        lock.publish(host, port)?;
         Ok(lock)
     }
 
@@ -93,18 +77,6 @@ impl InstanceLock {
                 "gateway instance lock requires POSIX flock",
             ),
         ))
-    }
-
-    #[cfg(unix)]
-    fn holder<'a>(&'a self, host: &'a str, port: u16) -> Holder<'a> {
-        Holder {
-            pid: std::process::id(),
-            host,
-            port,
-            version: build_version(),
-            commit: build_commit(),
-            started_at: &self.started_at,
-        }
     }
 
     #[cfg(unix)]
@@ -128,6 +100,35 @@ impl InstanceLock {
     pub fn publish(&mut self, _: &str, _: u16) -> Result<(), LockError> {
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn lock_plan(paths: &Paths) -> Result<Vec<PathBuf>, LockError> {
+    fn canonical_dir(path: &Path) -> Result<PathBuf, LockError> {
+        std::fs::create_dir_all(path).map_err(|error| LockError::at(path, error))?;
+        std::fs::canonicalize(path).map_err(|error| LockError::at(path, error))
+    }
+
+    let core = canonical_dir(&paths.core)?;
+    let sessions = canonical_dir(&paths.sessions)?;
+    let mut locks = vec![core.join(CORE_LOCK)];
+    // BASE owns a default core/sessions root through its parent gateway.lock alone.
+    for candidate in [&paths.sessions, &sessions] {
+        if candidate.file_name().is_some_and(|name| name == "sessions")
+            && let Some(parent) = candidate.parent()
+            && (parent.file_name().is_some_and(|name| name == "core")
+                || parent.join(CORE_LOCK).exists())
+        {
+            let owner =
+                std::fs::canonicalize(parent).map_err(|error| LockError::at(parent, error))?;
+            locks.push(owner.join(CORE_LOCK));
+        }
+    }
+    locks.sort_unstable();
+    locks.dedup();
+    // A BASE process using this directory as an external root takes this lock even for our default.
+    locks.push(sessions.join(SESSIONS_LOCK));
+    Ok(locks)
 }
 
 #[cfg(unix)]

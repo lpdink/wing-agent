@@ -58,6 +58,7 @@ fn test_routes() -> Router {
         .route("/api/tools/register", post(|| async { "registered" }))
         .route("/ws", get(|| async { "upgrade route" }))
         .route("/ws/term", get(|| async { "terminal route" }))
+        .route("/m/remote/ws", get(|| async { "fleet route" }))
 }
 
 async fn call(
@@ -637,7 +638,7 @@ fn instance_lock_second_failure_releases_first_and_symlink_never_truncates() {
         sessions: b.join("sessions"),
     };
     let other = InstanceLock::acquire(&own, DEFAULT_HOST, 1236).unwrap();
-    assert!(!own.sessions.join(".gateway.lock").exists());
+    assert!(own.sessions.join(".gateway.lock").is_file());
     assert_eq!(
         fs::metadata(b.join("gateway.lock"))
             .unwrap()
@@ -729,6 +730,7 @@ async fn bound_http_shutdown_keeps_lock_until_service_cleanup() {
             bound.send(context.listen_addr).unwrap();
             Ok(PlatformRoutes {
                 routers: Vec::new(),
+                access: None,
                 shutdown: vec![cleanup],
             })
         },
@@ -769,4 +771,154 @@ async fn bound_http_shutdown_keeps_lock_until_service_cleanup() {
     cleanup_finish.send(()).unwrap();
     process.await.unwrap().unwrap();
     assert!(InstanceLock::acquire(&paths, DEFAULT_HOST, 0).is_ok());
+}
+
+#[tokio::test]
+async fn fleet_upgrade_keeps_base_status_and_error_shape() {
+    let basic_headers = [("Upgrade", "websocket"), ("Connection", "Upgrade")];
+    let router = app_router(
+        policy(setup(), DEFAULT_HOST, &[]),
+        CancellationToken::new(),
+        vec![test_routes()],
+    );
+    for path in ["/m/remote/ws", "/m/remote/ws/term"] {
+        let response = call(&router, Method::GET, path, &basic_headers, None).await;
+        assert_eq!(response.status(), 503);
+        assert_eq!(as_json(response).await, json!({"error":"setup_mode"}));
+    }
+    let router = app_router(
+        policy(auth(true, "admin-key"), DEFAULT_HOST, &[]),
+        CancellationToken::new(),
+        vec![test_routes()],
+    );
+    for (query, status, code) in [
+        ("?api_key=wrong", 401, "unauthorized"),
+        ("?api_key=tools-only", 403, "forbidden"),
+    ] {
+        let response = call(
+            &router,
+            Method::GET,
+            &format!("/m/remote/ws{query}"),
+            &basic_headers,
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), status);
+        assert_eq!(as_json(response).await, json!({"error":code}));
+    }
+}
+
+#[tokio::test]
+async fn final_setup_mode_discards_configured_origins_and_wildcard_keeps_vary() {
+    let setup_policy = RequestPolicy::pending(DEFAULT_HOST.into());
+    let state = Arc::new(RwLock::new(setup()));
+    let source = state.clone();
+    let callback = setup_policy.ws_authorizer();
+    let formerly_configured = [
+        ("Origin", "https://startup.example"),
+        ("Host", "unrelated.example"),
+    ];
+    setup_policy.activate(
+        vec!["https://startup.example".into()],
+        Arc::new(move || Ok(source.read().unwrap().clone())),
+    );
+    let router = app_router(setup_policy, CancellationToken::new(), vec![]);
+    let rejected = call(
+        &router,
+        Method::OPTIONS,
+        "/api/health",
+        &[
+            ("Origin", "https://startup.example"),
+            ("Access-Control-Request-Method", "GET"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(rejected.status(), 400);
+    *state.write().unwrap() = auth(false, "irrelevant");
+    let headers = formerly_configured
+        .into_iter()
+        .map(|(name, value)| {
+            (
+                axum::http::HeaderName::try_from(name).unwrap(),
+                value.parse().unwrap(),
+            )
+        })
+        .collect();
+    assert!(callback(&headers, &"/ws".parse().unwrap()).is_err());
+
+    let router = app_router(
+        policy(auth(false, "unused"), DEFAULT_HOST, &["*"]),
+        CancellationToken::new(),
+        vec![test_routes()],
+    );
+    for origin in [None, Some("https://any.example")] {
+        let mut headers = vec![("Accept-Encoding", "gzip")];
+        if let Some(origin) = origin {
+            headers.push(("Origin", origin));
+        }
+        let response = call(&router, Method::GET, "/api/settings/schema", &headers, None).await;
+        assert!(vary(&response, "Origin"));
+        assert!(vary(&response, "Accept-Encoding"));
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_some(),
+            origin.is_some()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn assembly_can_select_a_repair_source_before_cors_is_frozen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = crate::boundary::config::Paths {
+        core: tmp.path().join("core"),
+        sessions: tmp.path().join("sessions"),
+    };
+    let operational = auth(false, "unused");
+    let boot = PlatformBoot {
+        paths,
+        endpoint: None,
+        origins: vec!["https://startup.example".into()],
+        access: Arc::new(move || Ok(operational.clone())),
+    };
+    let (bound, server) = tokio::sync::oneshot::channel();
+    let running = tokio::spawn(run_gateway(
+        BindAddress {
+            host: None,
+            port: Some(0),
+        },
+        boot,
+        |context| async move {
+            bound.send((context.listen_addr, context.stop)).unwrap();
+            Ok(PlatformRoutes {
+                access: Some(Arc::new(|| Ok(setup()))),
+                ..Default::default()
+            })
+        },
+    ));
+    let (address, stop) = server.await.unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let response = client
+        .request(Method::OPTIONS, format!("http://{address}/api/health"))
+        .header(header::ORIGIN, "https://startup.example")
+        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    assert!(
+        !response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+    stop.cancel();
+    running.await.unwrap().unwrap();
 }
