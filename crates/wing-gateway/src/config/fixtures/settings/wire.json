@@ -1,0 +1,173 @@
+{
+  "get": {
+    "status": 200,
+    "response": {
+      "values": {
+        "providers": [
+          {
+            "name": "probe",
+            "base_url": "http://127.0.0.1:38441/v1",
+            "api_key": null,
+            "models": [
+              {
+                "name": "probe/default"
+              }
+            ]
+          }
+        ],
+        "agents": [
+          {
+            "name": "one",
+            "model": "probe/default"
+          },
+          {
+            "name": "two",
+            "model": "probe/default"
+          }
+        ]
+      },
+      "secrets": {
+        "providers[0].api_key": {
+          "state": "set",
+          "hint": "-key"
+        }
+      },
+      "fingerprint": "917a8365d60eafffd51c742d5bcf4817093e1abc48687f6a4475d1e7fa45cde5",
+      "problems": [],
+      "setup_mode": false,
+      "config_path": "$CONFIG_PATH"
+    }
+  },
+  "status": {
+    "status": 200,
+    "response": {
+      "valid": true,
+      "setup_mode": false,
+      "problems": [],
+      "fingerprint": "917a8365d60eafffd51c742d5bcf4817093e1abc48687f6a4475d1e7fa45cde5"
+    }
+  },
+  "conflict": {
+    "status": 409,
+    "response": {
+      "error": "conflict",
+      "detail": "config.yaml changed on disk (current fingerprint: 917a8365d60eafffd51c742d5bcf4817093e1abc48687f6a4475d1e7fa45cde5)"
+    }
+  },
+  "saved": {
+    "status": 200,
+    "response": {
+      "ok": true,
+      "fingerprint": "1da66ab5b7bf9283eee897e3bb1cba458ad49e7fc2b0b49da02edc787241a4e1",
+      "problems": [],
+      "changed": [
+        "gateway.port",
+        "gateway.cors.origins[0]"
+      ],
+      "restart_required": [
+        "gateway.port",
+        "gateway.cors.origins[0]"
+      ],
+      "reload": {
+        "ok": true,
+        "results": [
+          {
+            "name": "config.yaml",
+            "ok": true,
+            "detail": null
+          },
+          {
+            "name": "hooks",
+            "ok": true,
+            "detail": null
+          },
+          {
+            "name": "prompt commands",
+            "ok": true,
+            "detail": null
+          },
+          {
+            "name": "provider",
+            "ok": true,
+            "detail": "rebuilt 1 provider(s)"
+          },
+          {
+            "name": "skills & rules",
+            "ok": true,
+            "detail": null
+          },
+          {
+            "name": "log level",
+            "ok": true,
+            "detail": null
+          }
+        ]
+      },
+      "setup_mode_exited": false,
+      "backup_path": "$CONFIG_PATH.bak",
+      "warnings": []
+    }
+  },
+  "invalid": {
+    "status": 200,
+    "response": {
+      "ok": false,
+      "fingerprint": "1da66ab5b7bf9283eee897e3bb1cba458ad49e7fc2b0b49da02edc787241a4e1",
+      "problems": [
+        {
+          "path": "providers[0].protocol",
+          "kind": "invalid_value",
+          "message": "Input should be 'openai' or 'anthropic'",
+          "hint": null
+        },
+        {
+          "path": "agents[0].model",
+          "kind": "unknown_reference",
+          "message": "unknown model id 'unknown-model'; available ids: probe/default",
+          "hint": "把 agents[].model 改成上面列出的某个 id"
+        }
+      ],
+      "changed": [],
+      "restart_required": [],
+      "reload": null,
+      "setup_mode_exited": false,
+      "backup_path": null,
+      "warnings": []
+    }
+  },
+  "invalid_text": {
+    "status": 200,
+    "response": {
+      "ok": false,
+      "fingerprint": "1da66ab5b7bf9283eee897e3bb1cba458ad49e7fc2b0b49da02edc787241a4e1",
+      "problems": [
+        {
+          "path": null,
+          "kind": "invalid_value",
+          "message": "设置无法无损写入 YAML，配置文件未修改",
+          "hint": "请检查本次编辑的值和 config.yaml 的自定义键，再重试"
+        }
+      ],
+      "changed": [],
+      "restart_required": [],
+      "reload": null,
+      "setup_mode_exited": false,
+      "backup_path": null,
+      "warnings": []
+    }
+  },
+  "preview_missing": {
+    "status": 400,
+    "response": {
+      "error": "bad_request",
+      "detail": "Agent 模板 'missing' 不存在。可用模板: ['one', 'two']"
+    }
+  },
+  "preview_surrogate": {
+    "status": 400,
+    "response": {
+      "error": "bad_request",
+      "detail": "agent override must be UTF-8 encodable: append_system_prompt (lone surrogates are not valid UTF-8)"
+    }
+  }
+}
