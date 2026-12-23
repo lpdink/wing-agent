@@ -126,6 +126,13 @@ async fn interrupt_during_done_write_reports_late_dropped_request() {
     let dropped = take(&mut watch, "user_messages_dropped").await;
     assert_eq!(dropped.fields["origin_request_ids"], json!(["queued"]));
     assert_eq!(take(&mut watch, "done").await.request_id, "running");
+    let acknowledgement = take(&mut watch, "interrupted").await;
+    assert_eq!(acknowledgement.request_id, "running");
+    assert_eq!(
+        acknowledgement.fields["dropped_request_ids"],
+        json!(["queued"])
+    );
+    assert!(acknowledgement.uuid.is_some());
     bounded(interrupting).await.unwrap().unwrap();
     assert_eq!(
         sessions.get("late", &f.cancel).await.unwrap()["messages"]
@@ -188,42 +195,88 @@ async fn unconfirmed_physical_tail_is_excluded_after_reopen() {
 }
 
 #[tokio::test]
-async fn terminal_append_failure_reports_error_and_never_wakes_success() {
-    let f = Fixture::new();
-    let sessions = f.sessions();
-    f.create(&sessions, "terminal-failure").await;
-    let mut watch = f.sub(&sessions, "terminal-failure", false).await;
-    f.store.faults.fail_done.store(true, Ordering::Relaxed);
-    f.send(&sessions, "terminal-failure", "terminal", "body")
-        .await
-        .unwrap();
-    let result = take(&mut watch, "turn_result").await;
-    assert_eq!(result.fields["subtype"], "error_during_execution");
-    assert_eq!(result.fields["is_error"], true);
-    assert!(!result.fields.contains_key("result"));
-    let error = take(&mut watch, "error").await;
-    assert!(error.fields["message"].as_str().unwrap().contains("done"));
-    assert_eq!(error.uuid, None);
-    assert_eq!(take(&mut watch, "done").await.uuid, None);
-    sessions.shutdown().await.unwrap();
-    let original =
-        std::fs::read_to_string(f.root.path().join("terminal-failure/history.jsonl")).unwrap();
-    let records: Vec<Value> = original
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(
-        records
-            .iter()
-            .filter(|r| r["type"] == "turn_result")
-            .count(),
-        1
-    );
-    assert_eq!(records.last().unwrap()["subtype"], "success");
-    assert!(!records.iter().any(|r| r["type"] == "done"));
-    let wake = f.wake.0.lock().unwrap();
-    assert_eq!(wake.len(), 1);
-    assert_eq!(wake[0].1["subtype"], "error_during_execution");
+async fn terminal_append_failure_preserves_confirmed_turn_on_both_subscribers_wake_and_cold_replay()
+{
+    for uncertain in [false, true] {
+        let f = Fixture::new();
+        let sessions = f.sessions();
+        let sid = "terminal-failure";
+        f.create(&sessions, sid).await;
+        let mut watch = f.sub(&sessions, sid, false).await;
+        let mut second = f.sub(&sessions, sid, false).await;
+        if uncertain {
+            f.store.faults.unknown_done.store(true, Ordering::Relaxed);
+        } else {
+            f.store.faults.fail_done.store(true, Ordering::Relaxed);
+        }
+        f.send(&sessions, sid, "terminal", "body").await.unwrap();
+        let mut confirmed = None;
+        for subscriber in [&mut watch, &mut second] {
+            let result = take(subscriber, "turn_result").await;
+            assert_eq!(result.fields["subtype"], "success");
+            assert_eq!(result.fields["is_error"], false);
+            assert!(result.fields.contains_key("result"));
+            assert!(result.uuid.is_some());
+            if let Some(previous) = &confirmed {
+                assert_eq!(&result.uuid, previous);
+            }
+            confirmed = Some(result.uuid);
+            let diagnostic = take(subscriber, "error").await;
+            assert!(
+                diagnostic.fields["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("done")
+            );
+            assert_eq!(diagnostic.uuid, None);
+            assert_eq!(take(subscriber, "done").await.uuid, None);
+        }
+        let hot = sessions.status(sid, &f.cancel).await.unwrap();
+        assert_eq!(hot.last_turn_subtype.as_deref(), Some("success"));
+        let get = sessions.get(sid, &f.cancel).await.unwrap();
+        assert_eq!(get["messages"][1]["turn_result"]["is_error"], false);
+        sessions.shutdown().await.unwrap();
+        let disk = f.root.path().join(sid);
+        let original = std::fs::read_to_string(disk.join("history.jsonl")).unwrap();
+        let records: Vec<Value> = original
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| r["type"] == "turn_result")
+                .count(),
+            1
+        );
+        assert_eq!(records.last().unwrap()["uuid"], json!(confirmed.unwrap()));
+        assert!(!records.iter().any(|r| r["type"] == "done"));
+        assert_eq!(disk.join("owner_history_uncertain").exists(), uncertain);
+        {
+            let wake = f.wake.0.lock().unwrap();
+            assert_eq!(wake.len(), 1);
+            assert_eq!(wake[0].1["subtype"], "success");
+        }
+        let metadata = disk.join("metadata.json");
+        let mut record: Document =
+            serde_json::from_slice(&std::fs::read(&metadata).unwrap()).unwrap();
+        record.shift_remove("last_turn_end");
+        record.shift_remove("last_turn_subtype");
+        std::fs::write(&metadata, serde_json::to_vec(&record).unwrap()).unwrap();
+        let cold = f.sessions();
+        let mut replay = f.sub(&cold, sid, true).await;
+        let sync = take(&mut replay, "sync_session").await;
+        assert_eq!(sync.fields["messages"], get["messages"]);
+        assert_eq!(
+            cold.status(sid, &f.cancel).await.unwrap().last_turn_end,
+            hot.last_turn_end
+        );
+        assert_eq!(
+            cold.status(sid, &f.cancel).await.unwrap().last_turn_subtype,
+            hot.last_turn_subtype
+        );
+        cold.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1159,5 +1212,139 @@ async fn wake_intent_survives_local_capacity_and_ask_rejection_settles_once() {
         wake.order.lock().unwrap().last(),
         Some(&("closed".into(), Some(ErrorKind::Unavailable)))
     );
+    owner.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stalled_terminal_interrupt_acknowledges_dropped_input_and_keeps_later_turn() {
+    let f = Fixture::new();
+    let sessions = f.sessions();
+    let id = "stalled-interrupt";
+    f.create(&sessions, id).await;
+    let mut watch = f.sub(&sessions, id, false).await;
+    *f.store.faults.slow_append.lock().unwrap() = Some("turn_result".into());
+    f.send(&sessions, id, "running", "first").await.unwrap();
+    bounded(f.store.faults.entered.notified()).await;
+    f.send(&sessions, id, "drop", "queued").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(22), sessions.interrupt(id, &f.cancel))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(take(&mut watch, "notice").await.fields["level"], "error");
+    let ack = take(&mut watch, "interrupted").await;
+    assert_eq!(ack.fields["dropped_request_ids"], json!(["drop"]));
+    assert_eq!(ack.uuid, None);
+    f.send(&sessions, id, "survives", "after timeout")
+        .await
+        .unwrap();
+    let live = sessions.core.live(id).unwrap();
+    {
+        let state = live.state.lock().unwrap();
+        assert_eq!(state.active.as_ref().unwrap().request, "running");
+        assert_eq!(state.queue[0].context.request_id, "survives");
+    }
+    f.store.faults.release.notify_one();
+    bounded(async {
+        loop {
+            let event = watch.events.next().await.unwrap().unwrap();
+            assert_ne!(event.kind, "interrupted");
+            if event.kind == "done" && event.request_id == "survives" {
+                break;
+            }
+        }
+    })
+    .await;
+    let entry = f.store.resolve(id, &f.cancel).await.unwrap().unwrap();
+    let log = f.store.open_log(&entry, &f.cancel).await.unwrap();
+    let mut records = log.records(f.cancel.child_token()).await.unwrap();
+    let mut persisted = Vec::new();
+    while let Some(row) = records.next().await {
+        let row = row.unwrap();
+        if str_field(&row, "type") == Some("interrupted") {
+            persisted.push(row);
+        }
+    }
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0]["dropped_request_ids"], json!(["drop"]));
+    sessions.shutdown().await.unwrap();
+    assert!(
+        f.send(&sessions, id, "after-close", "closed")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn real_ws_long_plain_and_escaped_messages_keep_two_timely_subscriptions() {
+    use super::composed::wire::{ADMIN, Gateway, frame};
+    let f = Fixture::new();
+    let owner = f.sessions();
+    f.create(&owner, "long-text").await;
+    f.create(&owner, "other-text").await;
+    let gateway = Gateway::start(&owner).await;
+    let mut main = gateway.connect("main", ADMIN).await.unwrap();
+    let mut other = gateway.connect("other", ADMIN).await.unwrap();
+    let kinds = json!([
+        "delivered",
+        "user_message_queued",
+        "user_message_committed",
+        "done"
+    ]);
+    for (peer, client, sid) in [
+        (&mut main, "main", "long-text"),
+        (&mut other, "other", "other-text"),
+    ] {
+        frame(peer, "connected").await;
+        gateway.bind(client, sid, false, kinds.clone()).await;
+        frame(peer, "session_init").await;
+        frame(peer, "context_stats").await;
+    }
+    let plain = "中".repeat(1024 * 1024);
+    let escaped = "\"\\\n\u{1}".repeat(512 * 1024);
+    for (rid, body) in [("plain", plain), ("escaped", escaped)] {
+        let status = gateway
+            .post(
+                "send",
+                json!({"session_id":"long-text","request_id":rid,"content":body}),
+                "main",
+            )
+            .await
+            .0;
+        assert!(status.is_success());
+        assert_eq!(frame(&mut main, "delivered").await["request_id"], rid);
+        let queued = frame(&mut main, "user_message_queued").await;
+        assert!(
+            queued["content"]
+                .as_str()
+                .is_some_and(|content| content == body)
+        );
+        assert_eq!(
+            frame(&mut main, "user_message_committed").await["request_id"],
+            rid
+        );
+        assert_eq!(frame(&mut main, "done").await["request_id"], rid);
+    }
+    let status = gateway
+        .post(
+            "send",
+            json!({"session_id":"other-text","request_id":"ordinary","content":"independent"}),
+            "other",
+        )
+        .await
+        .0;
+    assert!(status.is_success());
+    assert_eq!(
+        frame(&mut other, "delivered").await["session_id"],
+        "other-text"
+    );
+    assert_eq!(
+        frame(&mut other, "user_message_queued").await["content"],
+        "independent"
+    );
+    frame(&mut other, "user_message_committed").await;
+    frame(&mut other, "done").await;
+    drop(main);
+    drop(other);
+    gateway.end().await;
     owner.shutdown().await.unwrap();
 }

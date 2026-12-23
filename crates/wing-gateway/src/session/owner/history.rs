@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::HashSet,
     sync::{Arc, Mutex, Weak},
 };
 
@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 
+#[cfg(test)]
 use crate::agent::compact::TailUpdate;
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, Result, ResultStream,
@@ -20,124 +21,9 @@ use super::{
     metadata::{now, object, str_field},
 };
 
-#[derive(Default)]
-pub(super) struct History(Mutex<HistoryIndex>);
-
-#[derive(Default)]
-struct HistoryIndex {
-    by_id: HashMap<String, Arc<Document>>,
-    rows: usize,
-    tail: VecDeque<Arc<Document>>,
-}
-
-const TAIL_ROWS: usize = 17;
-
-impl History {
-    pub(super) async fn load(
-        mut records: ResultStream<Document>,
-    ) -> Result<(Arc<Self>, Option<String>)> {
-        let history = Arc::new(Self::default());
-        let mut tip = None;
-        while let Some(record) = records.next().await {
-            let record = record?;
-            if let (Some(id), Some(_)) = (str_field(&record, "uuid"), str_field(&record, "role")) {
-                tip = Some(id.to_owned());
-            }
-            history.insert(record);
-        }
-        Ok((history, tip))
-    }
-
-    fn insert(&self, record: Document) {
-        let record = Arc::new(record);
-        let mut index = self.0.lock().unwrap();
-        index.rows += 1;
-        if let (Some(id), Some(_)) = (str_field(&record, "uuid"), str_field(&record, "role")) {
-            index.by_id.insert(id.to_owned(), record.clone());
-        }
-        if index.tail.len() == TAIL_ROWS {
-            index.tail.pop_front();
-        }
-        index.tail.push_back(record);
-    }
-
-    pub(super) fn get(&self, id: &str) -> Option<Arc<Document>> {
-        self.0.lock().unwrap().by_id.get(id).cloned()
-    }
-
-    pub(super) fn confirmed_tail(
-        &self,
-        rows: usize,
-        tip: Option<&str>,
-        current: Option<&str>,
-    ) -> TailUpdate {
-        let tail = {
-            let index = self.0.lock().unwrap();
-            if rows == index.rows {
-                return if tip == current {
-                    TailUpdate::Events(Vec::new())
-                } else {
-                    TailUpdate::Reopen
-                };
-            }
-            let start = index.rows - index.tail.len();
-            if rows > index.rows || (rows == 0 && start != 0) || (rows != 0 && rows <= start) {
-                return TailUpdate::Reopen;
-            }
-            let offset = rows - start;
-            if offset
-                .checked_sub(1)
-                .and_then(|i| index.tail.get(i))
-                .and_then(|row| str_field(row, "uuid"))
-                != tip
-            {
-                return TailUpdate::Reopen;
-            }
-            index.tail.iter().skip(offset).cloned().collect::<Vec<_>>()
-        };
-        let mut previous = tip;
-        for row in &tail {
-            if str_field(row, "parent_uuid") != previous
-                || str_field(row, "role") != Some("event")
-                || !matches!(
-                    str_field(row, "type"),
-                    Some("done" | "error" | "interrupted" | "compact_done" | "turn_result")
-                )
-            {
-                return TailUpdate::Reopen;
-            }
-            previous = str_field(row, "uuid");
-        }
-        if previous != current {
-            return TailUpdate::Reopen;
-        }
-        TailUpdate::Events(tail.iter().map(|row| (**row).clone()).collect())
-    }
-
-    pub(super) fn chain(&self, tip: Option<String>, across_compaction: bool) -> Vec<Arc<Document>> {
-        let mut records = Vec::new();
-        let mut seen = HashSet::new();
-        let mut cursor = tip;
-        while let Some(id) = cursor.take() {
-            if !seen.insert(id.clone()) {
-                break;
-            }
-            let Some(record) = self.get(&id) else {
-                break;
-            };
-            cursor = if across_compaction {
-                str_field(&record, "unzip_last_uuid")
-            } else {
-                None
-            }
-            .or_else(|| str_field(&record, "parent_uuid"))
-            .map(str::to_owned);
-            records.push(record);
-        }
-        records.reverse();
-        records
-    }
-}
+mod fork;
+mod topology;
+pub(super) use topology::{HISTORY_WORKING_SET, History, HistoryPin};
 
 pub(super) struct ObservedLog {
     pub(super) storage: Arc<dyn HistoryLog>,
@@ -572,16 +458,36 @@ impl ObservedLog {
         if records.is_empty() {
             return Ok(());
         }
+        let (history, request_tip, steer) = {
+            let state = state.lock().unwrap();
+            let accepted = records
+                .iter()
+                .filter(|row| str_field(row, "type") == Some("user_message_accepted"))
+                .filter_map(|row| str_field(row, "origin_request_id"));
+            let steer = state.steering
+                && !state.preparing.is_empty()
+                && accepted.eq(state.preparing.iter().map(String::as_str));
+            (state.history.clone(), state.tip.clone(), steer)
+        };
+        let note_rejection = |err: &crate::boundary::GatewayError| {
+            if steer && err.kind != ErrorKind::WriteUncertain {
+                let mut state = state.lock().unwrap();
+                if state.steering && !state.fenced {
+                    state.steer_rejection = Some((err.kind, err.detail.clone()));
+                }
+            }
+        };
         let cpu = self
             .cpu
             .clone()
             .acquire_owned()
             .await
             .map_err(|_| error(ErrorKind::Unavailable, "history processing closed"))?;
-        let (storage, mirror) = tokio::task::spawn_blocking(move || {
+        let (storage, mirror, reservation) = tokio::task::spawn_blocking(move || {
             let _cpu = cpu;
+            let reservation = history.reserve_append(&records, request_tip.as_deref())?;
             let mirror = records.clone();
-            (records, mirror)
+            Ok::<_, crate::boundary::GatewayError>((records, mirror, reservation))
         })
         .await
         .map_err(|err| {
@@ -589,7 +495,8 @@ impl ObservedLog {
                 ErrorKind::Internal,
                 format!("history batch preparation failed: {err}"),
             )
-        })?;
+        })?
+        .inspect_err(note_rejection)?;
         if mirror
             .iter()
             .any(|row| str_field(row, "sender") == Some("compaction"))
@@ -629,6 +536,7 @@ impl ObservedLog {
             (self.storage.append(storage, cancel).await, false)
         };
         if let Err(err) = outcome {
+            note_rejection(&err);
             if err.kind == ErrorKind::WriteUncertain {
                 {
                     let mut state = state.lock().unwrap();
@@ -647,31 +555,30 @@ impl ObservedLog {
             return Err(err);
         }
         let mut state = state.lock().unwrap();
-        let mut tip = None;
         let mut stream_committed = false;
         let mut input_committed = false;
         let mut input_ids = Vec::new();
-        for record in mirror {
+        for record in &mirror {
             if self.tracked.is_some()
-                && str_field(&record, "type") == Some("user_message_accepted")
-                && let Some(id) = str_field(&record, "origin_request_id")
+                && str_field(record, "type") == Some("user_message_accepted")
+                && let Some(id) = str_field(record, "origin_request_id")
             {
                 input_ids.push(id.to_owned());
             }
-            tip = str_field(&record, "uuid").map(str::to_owned);
-            match str_field(&record, "role") {
+            match str_field(record, "role") {
                 Some("assistant" | "tool") => stream_committed = true,
-                _ if is_input(&record) => input_committed = true,
+                _ if is_input(record) => input_committed = true,
                 _ => {}
             }
-            if str_field(&record, "type") == Some("ask_settled")
-                && let Some(id) = str_field(&record, "tool_call_id")
+            if str_field(record, "type") == Some("ask_settled")
+                && let Some(id) = str_field(record, "tool_call_id")
             {
                 state.asks.shift_remove(id);
             }
-            state.history.insert(record);
         }
-        state.tip = tip;
+        if let Some(tip) = state.history.commit_append(mirror, reservation) {
+            state.tip = Some(tip);
+        }
         state.revision = state.revision.wrapping_add(1);
         if stream_committed {
             state.clear_stream();
@@ -707,9 +614,37 @@ fn is_input(record: &Document) -> bool {
 }
 
 impl ObservedLog {
-    async fn confirmed_records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+    pub(super) async fn physical_records(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<ResultStream<Document>> {
         let cutoff = self.state()?.lock().unwrap().history_cut.clone();
         records_through(&*self.storage, cutoff, cancel).await
+    }
+
+    async fn confirmed_records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+        let (history, sanitize) = {
+            let state = self.state()?;
+            let state = state.lock().unwrap();
+            (state.history.clone(), state.sanitize_history)
+        };
+        let records = self.physical_records(cancel).await?;
+        if !sanitize {
+            return Ok(records);
+        }
+        Ok(Box::pin(
+            records
+                .enumerate()
+                .filter(move |(row, record)| {
+                    let hidden = record
+                        .as_ref()
+                        .ok()
+                        .and_then(|record| str_field(record, "uuid"))
+                        .is_some_and(|id| history.visibility_at(row + 1, id) == Some(false));
+                    std::future::ready(!hidden)
+                })
+                .map(|(_, record)| record),
+        ))
     }
 
     fn validate_aux_write(&self, key: &str) -> Result<()> {

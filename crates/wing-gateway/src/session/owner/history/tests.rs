@@ -100,10 +100,18 @@ fn tracked_agent_tail_only_reuses_consecutive_terminal_events_on_same_branch() {
     let row = |role, kind, id, parent| {
         object(json!({"role":role,"type":kind,"uuid":id,"parent_uuid":parent}))
     };
-    history.insert(row("user", "", "user", None::<&str>));
-    history.insert(row("event", "turn_result", "result", Some("user")));
-    history.insert(row("event", "error", "error", Some("result")));
-    history.insert(row("event", "done", "done", Some("error")));
+    history
+        .scan_record(row("user", "", "user", None::<&str>))
+        .unwrap();
+    history
+        .scan_record(row("event", "turn_result", "result", Some("user")))
+        .unwrap();
+    history
+        .scan_record(row("event", "error", "error", Some("result")))
+        .unwrap();
+    history
+        .scan_record(row("event", "done", "done", Some("error")))
+        .unwrap();
     let TailUpdate::Events(events) = history.confirmed_tail(1, Some("user"), Some("done")) else {
         panic!("terminal tail should advance");
     };
@@ -129,7 +137,9 @@ fn tracked_agent_tail_only_reuses_consecutive_terminal_events_on_same_branch() {
         history.confirmed_tail(1, Some("user"), Some("error")),
         TailUpdate::Reopen
     ));
-    history.insert(row("user", "", "next", Some("done")));
+    history
+        .scan_record(row("user", "", "next", Some("done")))
+        .unwrap();
     assert!(matches!(
         history.confirmed_tail(1, Some("user"), Some("next")),
         TailUpdate::Reopen

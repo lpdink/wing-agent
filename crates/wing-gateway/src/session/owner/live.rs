@@ -9,7 +9,7 @@ use chrono::{Local, Timelike};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Value, json};
 use tokio::{
-    sync::{Notify, OnceCell, mpsc, watch},
+    sync::{Notify, OnceCell, OwnedSemaphorePermit, Semaphore, mpsc, watch},
     task::JoinHandle,
 };
 
@@ -27,8 +27,8 @@ use crate::boundary::{
 
 use super::{
     Gate, Resolved, error,
-    history::{History, ObservedLog},
-    metadata::{default_usage, now, object, str_field},
+    history::{History, HistoryPin, ObservedLog},
+    metadata::{default_usage, object, str_field},
     projection::{AgentView, Snapshot},
     stream::Hub,
 };
@@ -55,9 +55,13 @@ pub(super) struct State {
     pub(super) queue: VecDeque<InboundMessage>,
     pub(super) pending: IndexMap<String, (Document, usize)>,
     pending_bytes: usize,
+    pending_wire_bytes: usize,
     pub(super) preparing: Vec<String>,
+    pub(super) steering: bool,
+    pub(super) steer_rejection: Option<(ErrorKind, String)>,
     admitting: IndexSet<String>,
     pub(super) history_cut: Option<Option<String>>,
+    pub(super) sanitize_history: bool,
     pub(super) idle_interrupts: usize,
     pub(super) revision: u64,
     pub(super) recent: IndexSet<String>,
@@ -115,6 +119,8 @@ pub(super) struct Active {
     pub(super) request: String,
     pub(super) dropped: Vec<String>,
     pub(super) interrupted: bool,
+    pub(super) interrupt_reported: bool,
+    steer_terminal_error: Option<(ErrorKind, String)>,
     pub(super) finishing: bool,
 }
 
@@ -137,9 +143,13 @@ impl State {
             queue: VecDeque::new(),
             pending: IndexMap::new(),
             pending_bytes: 0,
+            pending_wire_bytes: 0,
             preparing: Vec::new(),
+            steering: false,
+            steer_rejection: None,
             admitting: IndexSet::new(),
             history_cut: None,
+            sanitize_history: false,
             idle_interrupts: 0,
             revision: 0,
             recent: IndexSet::new(),
@@ -205,6 +215,18 @@ impl State {
             tool.insert("tool_args".into(), args.clone());
             tool.insert("is_final".into(), true.into());
         }
+    }
+
+    pub(super) fn snapshot_bytes(&self, replay: bool) -> usize {
+        let replay_bytes = if replay {
+            self.history.replay_bytes(self.tip.as_deref())
+        } else {
+            0
+        };
+        self.pending_wire_bytes
+            .saturating_add(self.live_bytes)
+            .saturating_add(replay_bytes)
+            .saturating_add(1024)
     }
 
     pub(super) fn status(&self) -> SessionStatus {
@@ -278,6 +300,7 @@ impl State {
         );
         let bytes = input_size(&message);
         self.pending_bytes += bytes;
+        self.pending_wire_bytes += document_size(&view);
         self.pending
             .insert(message.context.request_id.clone(), (view.clone(), bytes));
         self.queue.push_back(message);
@@ -285,13 +308,16 @@ impl State {
     }
 
     fn remove_pending(&mut self, id: &str) {
-        if let Some((_, bytes)) = self.pending.shift_remove(id) {
+        if let Some((view, bytes)) = self.pending.shift_remove(id) {
             self.pending_bytes -= bytes;
+            self.pending_wire_bytes -= document_size(&view);
         }
     }
 
     fn take_batch(&mut self) -> Vec<InboundMessage> {
         self.draft_reset = 0;
+        self.steering = false;
+        self.steer_rejection = None;
         let messages: Vec<_> = self.queue.drain(..).collect();
         self.preparing = messages
             .iter()
@@ -430,6 +456,7 @@ impl Inbox {
             ));
         }
         let messages = state.take_batch();
+        state.steering = !messages.is_empty();
         Ok((!messages.is_empty()).then(|| {
             Box::new(Batch {
                 state: self.0.clone(),
@@ -446,8 +473,11 @@ impl Batch {
         let committed = self
             .messages
             .iter()
-            .all(|message| state.recent.contains(&message.context.request_id));
-        if committed {
+            .filter(|message| state.recent.contains(&message.context.request_id))
+            .count();
+        state.steering = false;
+        let rejection = state.steer_rejection.take();
+        if committed == self.messages.len() {
             self.settled = true;
             return if disposition == SteerDisposition::Committed {
                 Ok(())
@@ -458,7 +488,7 @@ impl Batch {
                 ))
             };
         }
-        if disposition == SteerDisposition::Committed {
+        if disposition == SteerDisposition::Committed || committed != 0 {
             state.fenced = true;
             self.settled = true;
             return Err(error(
@@ -485,7 +515,17 @@ impl Batch {
                     active.dropped.extend(dropped);
                 }
             }
-            SteerDisposition::Uncertain => state.fenced = true,
+            SteerDisposition::Uncertain => {
+                if let Some(rejection) = rejection.filter(|_| !state.fenced) {
+                    let dropped = state.drop_preparing();
+                    if let Some(active) = &mut state.active {
+                        active.dropped.extend(dropped);
+                        active.steer_terminal_error = Some(rejection);
+                    }
+                } else {
+                    state.fenced = true;
+                }
+            }
         }
         self.settled = true;
         Ok(())
@@ -536,7 +576,7 @@ pub(super) enum Delivery {
 impl Delivery {
     fn size(&self) -> usize {
         match self {
-            Self::Event(event) => document_size(&event.fields) + 128,
+            Self::Event(event) => event_wire_bytes(event),
             Self::Refresh(refresh) => refresh.bytes,
         }
     }
@@ -548,6 +588,8 @@ pub(super) struct Refresh {
     pub(super) agent: AgentView,
     pub(super) frame: OnceCell<Event>,
     bytes: usize,
+    _buffer: OwnedSemaphorePermit,
+    _history: Option<HistoryPin>,
 }
 
 type Control = Arc<Mutex<super::native::InstalledControl>>;
@@ -566,6 +608,7 @@ pub(super) struct Bus {
     ops: Option<Arc<crate::services::ops::Ops>>,
     control: OnceLock<Control>,
     wake_rejection: Arc<OnceLock<Arc<dyn super::WakeRejection>>>,
+    projection_buffers: Arc<Semaphore>,
     ask_epoch: Mutex<CancellationToken>,
 }
 
@@ -597,16 +640,20 @@ impl Bus {
             |control| AgentView::capture(&control.lock().unwrap(), &state.settings),
         );
         let bytes = state
-            .pending_bytes
-            .saturating_add(state.live_bytes)
-            .saturating_add(agent.wire_bytes())
-            .saturating_add(1024);
+            .snapshot_bytes(true)
+            .saturating_add(agent.wire_bytes());
+        let Ok(buffer) = reserve_snapshot(&self.projection_buffers, bytes) else {
+            self.subscribers.retire_lagged();
+            return;
+        };
         let refresh = Arc::new(Refresh {
             event,
             snapshot: Arc::new(Snapshot::capture(state)),
             agent,
             frame: OnceCell::new(),
             bytes,
+            _buffer: buffer,
+            _history: state.history.pin(state.tip.as_deref()),
         });
         self.send_delivery(
             audience,
@@ -631,19 +678,63 @@ impl Bus {
     }
 }
 
-fn document_size(doc: &Document) -> usize {
+pub(super) fn reserve_snapshot(
+    budget: &Arc<Semaphore>,
+    bytes: usize,
+) -> Result<OwnedSemaphorePermit> {
+    let unavailable = || {
+        error(
+            ErrorKind::Overloaded,
+            "session projection capacity is exhausted",
+        )
+    };
+    let bytes = u32::try_from(bytes).map_err(|_| unavailable())?;
+    budget
+        .clone()
+        .try_acquire_many_owned(bytes)
+        .map_err(|_| unavailable())
+}
+
+pub(super) fn json_string_bytes(text: &str) -> usize {
+    text.bytes().fold(2, |size, byte| {
+        size + match byte {
+            b'"' | b'\\' | 8 | 9 | 10 | 12 | 13 => 2,
+            0..=31 => 6,
+            _ => 1,
+        }
+    })
+}
+
+pub(super) fn document_size(doc: &Document) -> usize {
     fn estimate(value: &Value) -> usize {
         match value {
-            Value::String(text) => text.len().saturating_mul(6) + 2,
+            Value::String(text) => json_string_bytes(text),
             Value::Object(doc) => document_size(doc),
-            Value::Array(values) => values.iter().map(|v| estimate(v) + 1).sum::<usize>() + 2,
-            _ => 32,
+            Value::Array(values) => {
+                values
+                    .iter()
+                    .map(|value| estimate(value) + 1)
+                    .sum::<usize>()
+                    + 2
+            }
+            Value::Number(_) => 32,
+            Value::Bool(_) => 5,
+            Value::Null => 4,
         }
     }
     doc.iter()
-        .map(|(key, value)| key.len() * 6 + 4 + estimate(value))
+        .map(|(key, value)| json_string_bytes(key) + 2 + estimate(value))
         .sum::<usize>()
         + 2
+}
+
+fn event_wire_bytes(event: &Event) -> usize {
+    document_size(&event.fields)
+        + 128
+        + json_string_bytes(&event.kind)
+        + json_string_bytes(&event.request_id)
+        + event.session_id.as_deref().map_or(0, json_string_bytes)
+        + event.uuid.as_deref().map_or(0, json_string_bytes)
 }
 
 impl EventSink for Bus {
@@ -876,6 +967,7 @@ impl Live {
         wake: mpsc::Sender<WakeHandoff>,
         ops: Option<Arc<crate::services::ops::Ops>>,
         wake_rejection: Arc<OnceLock<Arc<dyn super::WakeRejection>>>,
+        projection_buffers: Arc<Semaphore>,
     ) -> Arc<Bus> {
         Arc::new(Bus {
             subscribers: Hub::default(),
@@ -886,6 +978,7 @@ impl Live {
             ops,
             control: OnceLock::new(),
             wake_rejection,
+            projection_buffers,
             ask_epoch: Mutex::default(),
         })
     }
@@ -997,6 +1090,8 @@ impl Live {
                         request: context.request_id.clone(),
                         dropped: Vec::new(),
                         interrupted: false,
+                        interrupt_reported: false,
+                        steer_terminal_error: None,
                         finishing: false,
                     });
                     Some((
@@ -1201,7 +1296,11 @@ impl Live {
         result
     }
 
-    async fn finish_turn(&self, request: &str, outcome: Result<TurnOutcome>) -> Option<WakeSignal> {
+    async fn finish_turn(
+        &self,
+        request: &str,
+        mut outcome: Result<TurnOutcome>,
+    ) -> Option<WakeSignal> {
         let mut gate = self.gate.serial.lock().await;
         let asides = {
             let state = self.state.lock().unwrap();
@@ -1239,6 +1338,17 @@ impl Live {
         let _gate = gate;
         let (interrupted, mut dropped) = {
             let mut state = self.state.lock().unwrap();
+            if !state.fenced
+                && outcome
+                    .as_ref()
+                    .is_err_and(|err| err.kind == ErrorKind::WriteUncertain)
+                && let Some((kind, detail)) = state
+                    .active
+                    .as_mut()
+                    .and_then(|active| active.steer_terminal_error.take())
+            {
+                outcome = Err(error(kind, detail));
+            }
             if outcome
                 .as_ref()
                 .is_err_and(|e| e.kind == ErrorKind::WriteUncertain)
@@ -1249,40 +1359,26 @@ impl Live {
                 || outcome
                     .as_ref()
                     .is_err_and(|e| e.kind == ErrorKind::Cancelled);
-            // An uncertain append leaves the preparing IDs fenced until authoritative recovery.
+            // A truly uncertain append keeps the preparing IDs fenced until authoritative recovery.
             let mut dropped = if state.fenced {
-                Vec::new()
+                state.drop_queue()
             } else {
                 state.drop_preparing()
             };
-            if let Some(active) = &mut state.active {
-                dropped.append(&mut active.dropped);
-            }
-            if state.fenced {
-                dropped.extend(state.drop_queue());
+            if let Some(active) = &mut state.active
+                && (active.interrupted || interrupted)
+            {
+                active.dropped.append(&mut dropped);
             }
             (interrupted, dropped)
         };
         self.log.fence_unproven().await;
         if interrupted {
-            let mut notice = event(
-                self.id(),
-                request,
-                "interrupted",
-                object(json!({"dropped_request_ids":dropped})),
-                true,
-            );
-            let persistence = self.persist_report(&mut notice).await;
-            let late = self.complete_state(false);
-            if let Err(err) = persistence {
-                self.publish_error(request, format!("could not commit interruption: {err}"));
-            }
-            self.bus.send(&Audience::Session, notice);
-            self.report_dropped(request, late);
+            let (late, interrupt) = self.complete_state(false);
+            dropped.extend(late);
+            self.confirm_interruption(request, dropped, interrupt.unwrap_or(false))
+                .await;
             self.refresh_fenced(request);
-            if let Some(ops) = &self.ops {
-                ops.metrics.interrupted();
-            }
             return None;
         }
         if !dropped.is_empty() {
@@ -1350,11 +1446,7 @@ impl Live {
         .await
     }
 
-    async fn settle_result(
-        &self,
-        mut result: Event,
-        mut report: Option<Event>,
-    ) -> Option<WakeSignal> {
+    async fn settle_result(&self, result: Event, mut report: Option<Event>) -> Option<WakeSignal> {
         if let Some(event) = &mut report {
             let _ = self.persist_report(event).await;
         }
@@ -1364,54 +1456,51 @@ impl Live {
             let detail = format!("could not commit session done: {err}");
             tracing::error!(session_id=self.id(), %err, "session terminal persistence failed");
             done.uuid = None;
-            result.uuid = None;
-            result.fields.shift_remove("result");
-            result
-                .fields
-                .insert("subtype".into(), "error_during_execution".into());
-            result.fields.insert("is_error".into(), true.into());
-            let errors = result.fields.entry("errors").or_insert_with(|| json!([]));
-            if let Some(errors) = errors.as_array_mut() {
-                errors.push(detail.clone().into());
-            } else {
-                *errors = json!([detail]);
-            }
             let mut diagnostic = terminals::error_event(self.id(), &result.request_id, detail);
             diagnostic.uuid = None;
             settlement_error = Some(diagnostic);
         }
-        let end = now();
         let subtype = str_field(&result.fields, "subtype").unwrap_or("success");
-        let (metadata, usage_revision) = {
-            let mut state = self.state.lock().unwrap();
-            state.count("turns", 1);
-            let mut metadata = (*state.meta).clone();
-            metadata.insert("last_turn_end".into(), end.into());
-            metadata.insert("last_turn_subtype".into(), subtype.into());
-            metadata.insert("usage".into(), Value::Object(state.usage.clone()));
-            state.meta = Arc::new(metadata.clone());
-            (metadata, state.usage_revision)
-        };
-        if let Err(err) = self.save(metadata).await {
-            tracing::error!(session_id = self.id(), %err, "turn metadata persistence failed");
-            self.bus.send(
-                &Audience::Session,
-                event(
-                    self.id(),
-                    &result.request_id,
-                    "notice",
-                    object(json!({"message":format!("could not commit turn metadata: {err}")})),
-                    false,
-                ),
-            );
-        } else {
-            let mut state = self.state.lock().unwrap();
-            if state.usage_revision == usage_revision {
-                state.dirty = false;
+        let confirmed = result.uuid.is_some();
+        if confirmed {
+            let (metadata, usage_revision) = {
+                let mut state = self.state.lock().unwrap();
+                state.count("turns", 1);
+                let mut metadata = (*state.meta).clone();
+                metadata.insert(
+                    "last_turn_end".into(),
+                    result
+                        .created_at
+                        .format("%Y-%m-%dT%H:%M:%S%.6f")
+                        .to_string()
+                        .into(),
+                );
+                metadata.insert("last_turn_subtype".into(), subtype.into());
+                metadata.insert("usage".into(), Value::Object(state.usage.clone()));
+                state.meta = Arc::new(metadata.clone());
+                (metadata, state.usage_revision)
+            };
+            if let Err(err) = self.save(metadata).await {
+                tracing::error!(session_id = self.id(), %err, "turn metadata persistence failed");
+                self.bus.send(
+                    &Audience::Session,
+                    event(
+                        self.id(),
+                        &result.request_id,
+                        "notice",
+                        object(json!({"message":format!("could not commit turn metadata: {err}")})),
+                        false,
+                    ),
+                );
+            } else {
+                let mut state = self.state.lock().unwrap();
+                if state.usage_revision == usage_revision {
+                    state.dirty = false;
+                }
             }
         }
-        let late = self.complete_state(true);
-        self.report_dropped(&result.request_id, late);
+        let (late, interrupted) = self.complete_state(confirmed);
+        self.report_dropped(&result.request_id, late.clone());
         self.bus.send(&Audience::Session, result.clone());
         if let Some(report) = report {
             self.bus.send(&Audience::Session, report);
@@ -1420,8 +1509,12 @@ impl Live {
             self.bus.send(&Audience::Session, error);
         }
         self.bus.send(&Audience::Session, done);
+        if let Some(reported) = interrupted {
+            self.confirm_interruption(&result.request_id, late, reported)
+                .await;
+        }
         self.refresh_fenced(&result.request_id);
-        if let Some(ops) = &self.ops {
+        if confirmed && let Some(ops) = &self.ops {
             let elapsed = result
                 .fields
                 .get("duration_ms")
@@ -1434,7 +1527,9 @@ impl Live {
                 .unwrap_or_default();
             ops.metrics.turn_completed(subtype, elapsed, rounds);
         }
-        if subtype == "success"
+        if confirmed
+            && subtype == "success"
+            && interrupted.is_none()
             && let Some(dream) = self.dream_session()
         {
             let idle = {
@@ -1450,7 +1545,40 @@ impl Live {
                 dream.enter_idle();
             }
         }
-        Some(WakeSignal::TurnResult(result))
+        confirmed.then_some(WakeSignal::TurnResult(result))
+    }
+
+    pub(super) async fn confirm_interruption(
+        &self,
+        request: &str,
+        ids: Vec<String>,
+        already_reported: bool,
+    ) {
+        let mut notice = self.interruption_event(request, ids, true);
+        if let Err(err) = self.persist_report(&mut notice).await {
+            self.publish_error(request, format!("could not commit interruption: {err}"));
+        }
+        if !already_reported {
+            self.bus.send(&Audience::Session, notice);
+            if let Some(ops) = &self.ops {
+                ops.metrics.interrupted();
+            }
+        }
+    }
+
+    pub(super) fn interruption_event(
+        &self,
+        request: &str,
+        ids: Vec<String>,
+        persisted: bool,
+    ) -> Event {
+        event(
+            self.id(),
+            request,
+            "interrupted",
+            object(json!({"dropped_request_ids":ids})),
+            persisted,
+        )
     }
 
     pub(super) async fn persist_report(&self, event: &mut Event) -> Result<()> {
@@ -1489,13 +1617,18 @@ impl Live {
         }
     }
 
-    fn complete_state(&self, will_handoff: bool) -> Vec<String> {
+    fn complete_state(&self, will_handoff: bool) -> (Vec<String>, Option<bool>) {
         let mut state = self.state.lock().unwrap();
         state.wake_pending += usize::from(will_handoff);
-        let mut dropped = state
-            .active
-            .take()
-            .map_or_else(Vec::new, |active| active.dropped);
+        let (mut dropped, interrupted) = state.active.take().map_or_else(
+            || (Vec::new(), None),
+            |active| {
+                (
+                    active.dropped,
+                    active.interrupted.then_some(active.interrupt_reported),
+                )
+            },
+        );
         if state.fenced {
             dropped.extend(state.drop_queue());
             for id in state.preparing.clone() {
@@ -1507,7 +1640,7 @@ impl Live {
         state.touched = Instant::now();
         state.revision = state.revision.wrapping_add(1);
         self.notify_list();
-        dropped
+        (dropped, interrupted)
     }
 
     fn report_dropped(&self, request: &str, ids: Vec<String>) {
@@ -1593,7 +1726,11 @@ impl Live {
             Ok(())
         };
         let sealed = self.log.seal().await;
-        joined.and(close).and(flush).and(sealed)
+        joined
+            .and(close)
+            .and(flush)
+            .and(sealed)
+            .and(self.gate.check_generation(self.stored.generation()))
     }
 }
 

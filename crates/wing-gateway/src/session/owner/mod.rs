@@ -37,7 +37,7 @@ use crate::boundary::{
 use crate::session::api::CreateSession;
 
 use self::{
-    history::{History, ObservedLog, StorageHistory},
+    history::{HISTORY_WORKING_SET, History, ObservedLog, StorageHistory},
     live::{CONTROL_TIMEOUT, Delivery, Filter, InputClaim, ListHub, Live, State, event},
     metadata::{
         new_id, now, object, put, str_field, template_settings, title_line, valid_id,
@@ -70,6 +70,9 @@ struct Core {
     requests: Arc<Semaphore>,
     controls: Arc<Semaphore>,
     projection: Arc<Semaphore>,
+    projection_buffers: Arc<Semaphore>,
+    history_budget: Arc<Semaphore>,
+    history_open_slots: Semaphore,
     fork_slots: Arc<Semaphore>,
 }
 
@@ -152,6 +155,12 @@ struct Resolved {
     entry: StoredSession,
 }
 
+struct Adoption {
+    meta: Document,
+    settings: Option<AgentSettings>,
+    changed: bool,
+}
+
 struct ForkOpening {
     template: String,
     settings: AgentSettings,
@@ -198,6 +207,9 @@ fn build(
             requests: Arc::new(Semaphore::new(256)),
             controls: Arc::new(Semaphore::new(64)),
             projection: Arc::new(Semaphore::new(2)),
+            projection_buffers: Arc::new(Semaphore::new(128 * 1024 * 1024)),
+            history_budget: Arc::new(Semaphore::new(HISTORY_WORKING_SET)),
+            history_open_slots: Semaphore::new(4),
             fork_slots: Arc::new(Semaphore::new(16)),
         }),
     })
@@ -482,6 +494,14 @@ impl Core {
             }) => (Some((template, settings)), stage),
             None => (None, None),
         };
+        let _history_open =
+            if !creating || stage.is_some() {
+                Some(self.history_open_slots.try_acquire().map_err(|_| {
+                    error(ErrorKind::Overloaded, "too many histories are being opened")
+                })?)
+            } else {
+                None
+            };
         let (template, settings, aligned) = if let Some((template, settings)) = inherited {
             (template, settings, None)
         } else {
@@ -521,8 +541,10 @@ impl Core {
             };
             (template, settings, aligned)
         };
-        if creating && !meta.contains_key("creation") {
+        if creating {
             put(&mut meta, "template_name", template.clone().into());
+        }
+        if creating && !meta.contains_key("creation") {
             let created_at = str_field(&meta, "last_interaction").map_or_else(now, str::to_owned);
             let mut creation = object(json!({"created_at": created_at,"template_name":template,
                 "workspace":meta.get("workspace"),"model_id":settings.model.model_id}));
@@ -563,24 +585,20 @@ impl Core {
         };
         let records =
             history::records_through(&*raw_log, cut.clone(), cancel.child_token()).await?;
-        let (history, tip) = History::load(records).await?;
+        let (history, tip) = History::load_bounded(records, self.history_budget.clone()).await?;
         if let Some(tracked) = &tracked
             && stage.is_none()
         {
             tracked.verify_physical(cancel).await?;
         }
-        let mut state = State::new(meta.clone(), settings.clone(), history, tip);
+        let mut effective_meta = aligned.clone().unwrap_or_else(|| meta.clone());
+        put(&mut effective_meta, "template_name", template.into());
+        let mut state = State::new(effective_meta, settings.clone(), history, tip);
         state.history_marker = cut.is_some() || storage_fenced;
         state.history_cut = cut;
         state.metadata_fenced = metadata_fenced;
         state.fenced = state.history_marker || metadata_fenced;
         state.dirty = metadata_fenced;
-        if state.tip.is_some() {
-            let (history, tip) = (state.history.clone(), state.tip.clone());
-            state.stats = self
-                .project(cancel, move || projection::cold_stats(&history, tip))
-                .await?;
-        }
         if creating {
             state.require_open()?;
         }
@@ -602,21 +620,82 @@ impl Core {
             wake_tx,
             self.bridges.ops.clone(),
             self.wake_rejection.clone(),
+            self.projection_buffers.clone(),
         );
-        let opened = self
-            .open_agent(
-                AgentSession {
-                    session_id: id.clone(),
-                    settings,
-                    history: log.clone(),
-                    files: files.clone(),
-                    events: bus.clone(),
-                    memory: self.deps.memory.clone(),
-                },
-                cancel,
+        let session = || AgentSession {
+            session_id: id.clone(),
+            settings: settings.clone(),
+            history: log.clone(),
+            files: files.clone(),
+            events: bus.clone(),
+            memory: self.deps.memory.clone(),
+        };
+        let mut opened = self.open_agent(session(), cancel).await?;
+        let retry = {
+            let mut state = state.lock().unwrap();
+            opened.install_projection(&mut state);
+            if state
+                .tip
+                .as_deref()
+                .is_some_and(|tip| state.history.is_rejected(tip))
+            {
+                state.sanitize_history = true;
+                state.tip = state.history.latest_visible_tip();
+                true
+            } else {
+                false
+            }
+        };
+        if retry {
+            opened.agent.close().await?;
+            opened = self.open_agent(session(), cancel).await?;
+            opened.install_projection(&mut state.lock().unwrap());
+        }
+        let (history, tip, needs_stats) = {
+            let state = state.lock().unwrap();
+            (
+                state.history.clone(),
+                state.tip.clone(),
+                state.stats.is_empty(),
             )
-            .await?;
-        opened.install_projection(&mut state.lock().unwrap());
+        };
+        if history.needs_payloads(tip.as_deref()) {
+            let records = log.physical_records(cancel.child_token()).await?;
+            history.restore_payloads(tip.as_deref(), records).await?;
+            if let Some(tracked) = &log.tracked
+                && stage.is_none()
+            {
+                tracked.verify_physical(cancel).await?;
+            }
+        }
+        let cold_stats = needs_stats && tip.is_some();
+        if !creating || cold_stats {
+            let sid = id.clone();
+            let (result, stats) = self
+                .project(cancel, move || {
+                    let result = (!creating).then(|| history.last_result(&sid)).flatten();
+                    let stats = cold_stats.then(|| projection::cold_stats(&history, tip));
+                    (result, stats)
+                })
+                .await?;
+            if let Some((subtype, at)) = result {
+                let mut state = state.lock().unwrap();
+                let previous = str_field(&state.meta, "last_turn_end")
+                    .and_then(|at| at.parse::<chrono::NaiveDateTime>().ok());
+                if previous.is_none_or(|previous| previous <= at) {
+                    let meta = Arc::make_mut(&mut state.meta);
+                    put(
+                        meta,
+                        "last_turn_end",
+                        at.format("%Y-%m-%dT%H:%M:%S%.6f").to_string().into(),
+                    );
+                    put(meta, "last_turn_subtype", subtype.into());
+                }
+            }
+            if let Some(stats) = stats {
+                state.lock().unwrap().stats = stats;
+            }
+        }
         let live = Arc::new(Live {
             stored: resolved,
             state,
@@ -655,7 +734,7 @@ impl Core {
         } else {
             if let Some(aligned) = aligned
                 && live.state.lock().unwrap().require_open().is_ok()
-                && let Err(err) = live.save(aligned).await
+                && let Err(err) = live.write_metadata(&aligned).await
             {
                 tracing::warn!(session_id=id, %err, "could not align recorded model on recovery");
             }
@@ -822,30 +901,52 @@ impl Core {
                 "create_or_adopt ignores parent session id for existing session"
             );
         }
-        let mut meta = (*live.state.lock().unwrap().meta).clone();
-        let (_, changed) = metadata::apply_tags(live.id(), &mut meta, request.tags, Vec::new())?;
-        if let Some(agent) = request.agent.filter(|overrides| {
-            overrides.model_id.is_some() || overrides.effort.is_some() || overrides.tools.is_some()
-        }) {
-            let mut settings = live.state.lock().unwrap().settings.clone();
-            let config = self.deps.config.snapshot()?;
-            if let Some(id) = agent.model_id {
-                settings.model = config.model(&id)?;
-                metadata::record_model(&mut meta, &settings.model);
-            }
-            if let Some(effort) = agent.effort {
-                put(&mut meta, "reasoning_effort", json!(effort));
-                settings.reasoning_effort = Some(effort);
-            }
-            if let Some(tools) = agent.tools {
-                put(&mut meta, "tools", json!(tools));
-                settings.tool_refs = tools;
-            }
+        let Adoption {
+            meta,
+            settings,
+            changed,
+        } = self.prepare_adoption(live, request)?;
+        if let Some(settings) = settings {
             self.configure(live, meta, settings, cancel).await?;
         } else if changed {
             live.save(meta).await?;
         }
         Ok(())
+    }
+
+    fn prepare_adoption(&self, live: &Live, request: CreateSession) -> Result<Adoption> {
+        let (mut meta, mut settings) = {
+            let state = live.state.lock().unwrap();
+            state.require_open()?;
+            ((*state.meta).clone(), state.settings.clone())
+        };
+        let (_, changed) = metadata::apply_tags(live.id(), &mut meta, request.tags, Vec::new())?;
+        let Some(agent) = request.agent.filter(|overrides| {
+            overrides.model_id.is_some() || overrides.effort.is_some() || overrides.tools.is_some()
+        }) else {
+            return Ok(Adoption {
+                meta,
+                settings: None,
+                changed,
+            });
+        };
+        if let Some(id) = agent.model_id {
+            settings.model = self.deps.config.snapshot()?.model(&id)?;
+            metadata::record_model(&mut meta, &settings.model);
+        }
+        if let Some(effort) = agent.effort {
+            put(&mut meta, "reasoning_effort", json!(effort));
+            settings.reasoning_effort = Some(effort);
+        }
+        if let Some(tools) = agent.tools {
+            put(&mut meta, "tools", json!(tools));
+            settings.tool_refs = tools;
+        }
+        Ok(Adoption {
+            meta,
+            settings: Some(settings),
+            changed,
+        })
     }
 
     async fn configure(
@@ -1076,7 +1177,7 @@ impl Sessions {
                     active.interrupted = true;
                     let finished = active.finished.clone();
                     active.cancel.cancel();
-                    (None, controls, Some(finished))
+                    (None, controls, Some((active.request.clone(), finished)))
                 } else {
                     (Some(dropped), controls, None)
                 }
@@ -1084,7 +1185,7 @@ impl Sessions {
             let settled = async {
                 futures_util::future::join_all(controls.iter().map(CancellationToken::cancelled))
                     .await;
-                if let Some(turn) = turn {
+                if let Some((_, turn)) = &turn {
                     turn.cancelled().await;
                 }
             };
@@ -1098,11 +1199,33 @@ impl Sessions {
                             live.id(),
                             "",
                             "notice",
-                            object(json!({"message":detail})),
+                            object(json!({"message":detail,"level":"error"})),
                             false,
                         ),
                     );
-                    Err(error(ErrorKind::TimedOut, detail))
+                    tracing::error!(session_id = live.id(), "{detail}");
+                    let report = if let Some((request, _)) = &turn {
+                        let mut state = live.state.lock().unwrap();
+                        state
+                            .active
+                            .as_mut()
+                            .filter(|active| {
+                                active.request == *request && !active.interrupt_reported
+                            })
+                            .map(|active| {
+                                active.interrupt_reported = true;
+                                live.interruption_event(request, active.dropped.clone(), false)
+                            })
+                    } else {
+                        idle.map(|ids| live.interruption_event("", ids, false))
+                    };
+                    if let Some(report) = report {
+                        live.bus.send(&Audience::Session, report);
+                        if let Some(ops) = &live.ops {
+                            ops.metrics.interrupted();
+                        }
+                    }
+                    Ok(())
                 }
                 Ok(()) => {
                     if let Some(dropped) = idle {
@@ -1138,7 +1261,7 @@ impl Sessions {
         projection::validate_kinds(request.kinds.as_ref())?;
         self.job(&cancel, move |core, cancel| async move {
             let (live, _gate) = core.load_locked(&request.session_id, &cancel).await?;
-            let (cut, agent, stream) = {
+            let (cut, agent, stream, buffer, history) = {
                 let state = live.state.lock().unwrap();
                 if state.closing {
                     return Err(error(ErrorKind::Conflict, "session is closing"));
@@ -1149,6 +1272,11 @@ impl Sessions {
                         "live session snapshot is too large",
                     ));
                 }
+                let agent = projection::tools(&live, &state.settings);
+                let bytes = state
+                    .snapshot_bytes(request.replay)
+                    .saturating_add(agent.wire_bytes());
+                let buffer = live::reserve_snapshot(&core.projection_buffers, bytes)?;
                 let stream = live.bus.subscribers.subscribe(
                     Filter {
                         client_id: request.client_id,
@@ -1156,10 +1284,17 @@ impl Sessions {
                     },
                     cancel.clone(),
                 )?;
+                let history = if request.replay {
+                    state.history.pin(state.tip.as_deref())
+                } else {
+                    None
+                };
                 (
                     projection::Snapshot::capture(&state),
-                    projection::tools(&live, &state.settings),
+                    agent,
                     stream,
+                    buffer,
+                    history,
                 )
             };
             drop(_gate);
@@ -1167,7 +1302,11 @@ impl Sessions {
             let id = session_id.clone();
             let replay = request.replay;
             let events = core
-                .project(&cancel, move || cut.initial(&id, agent, replay))
+                .project(&cancel, move || {
+                    let _buffer = buffer;
+                    let _history = history;
+                    cut.initial(&id, agent, replay)
+                })
                 .await?;
             if cancel.is_cancelled() {
                 return Err(error(ErrorKind::Cancelled, "subscription cancelled"));

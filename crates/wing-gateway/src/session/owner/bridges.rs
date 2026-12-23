@@ -114,6 +114,100 @@ impl Core {
     }
 }
 
+struct TurnPermission {
+    live: std::sync::Weak<Live>,
+    generation: u64,
+    context: RequestContext,
+}
+
+impl Sessions {
+    /// Issues a permission capability from the active Agent owner scope.
+    pub fn turn_permission(
+        &self,
+        context: &RequestContext,
+    ) -> Result<Arc<dyn crate::tools::SessionYolo>> {
+        let live = self.core.live(&context.session_id).ok_or_else(missing)?;
+        native::check_current_owner(&live)?;
+        let state = live.state.lock().unwrap();
+        check_active_permission(&state, context, state.dream_generation)?;
+        Ok(Arc::new(TurnPermission {
+            live: Arc::downgrade(&live),
+            generation: state.dream_generation,
+            context: context.clone(),
+        }))
+    }
+
+    /// Reads the effective permission at the tool-dispatch boundary of this turn.
+    pub fn turn_yolo(&self, context: &RequestContext) -> Result<bool> {
+        let live = self.core.live(&context.session_id).ok_or_else(missing)?;
+        native::check_current_owner(&live)?;
+        let state = live.state.lock().unwrap();
+        check_active_permission(&state, context, state.dream_generation)?;
+        Ok(state.settings.yolo)
+    }
+}
+
+impl TurnPermission {
+    async fn grant(&self, context: &RequestContext, cancel: &CancellationToken) -> Result<()> {
+        if context.session_id != self.context.session_id
+            || context.request_id != self.context.request_id
+        {
+            return Err(error(
+                ErrorKind::Conflict,
+                "permission capability does not match the request",
+            ));
+        }
+        let live = self.live.upgrade().ok_or_else(missing)?;
+        let _gate = live.gate.lock(cancel).await?;
+        apply_yolo(&live, context, self.generation)
+    }
+}
+
+#[async_trait]
+impl crate::tools::SessionYolo for TurnPermission {
+    async fn enable(&self, context: &RequestContext, cancel: &CancellationToken) -> Result<()> {
+        self.grant(context, cancel).await
+    }
+}
+
+fn check_active_permission(state: &State, context: &RequestContext, generation: u64) -> Result<()> {
+    state.require_open()?;
+    if generation != state.dream_generation
+        || !state.active.as_ref().is_some_and(|active| {
+            active.request == context.request_id && !active.cancel.is_cancelled()
+        })
+    {
+        return Err(error(
+            ErrorKind::Conflict,
+            "permission request does not match the active turn",
+        ));
+    }
+    Ok(())
+}
+
+fn apply_yolo(live: &Live, context: &RequestContext, generation: u64) -> Result<()> {
+    {
+        let mut state = live.state.lock().unwrap();
+        check_active_permission(&state, context, generation)?;
+        if state.settings.yolo {
+            return Ok(());
+        }
+        state.settings.yolo = true;
+        state.apply_permission = true;
+    }
+    live.bus.send(
+        &Audience::Session,
+        event(
+            live.id(),
+            &context.request_id,
+            "session_state_changed",
+            object(json!({"yolo":true})),
+            false,
+        ),
+    );
+    Ok(())
+}
+
 impl Sessions {
     async fn grant_session_yolo(
         &self,
@@ -124,34 +218,8 @@ impl Sessions {
         self.admit(cancel, true, move |core, cancel| async move {
             let live = core.require_live(&context.session_id, &cancel).await?;
             let _gate = live.gate.lock(&cancel).await?;
-            {
-                let mut state = live.state.lock().unwrap();
-                state.require_open()?;
-                if !state.active.as_ref().is_some_and(|active| {
-                    active.request == context.request_id && !active.cancel.is_cancelled()
-                }) {
-                    return Err(error(
-                        ErrorKind::Conflict,
-                        "permission request does not match the active turn",
-                    ));
-                }
-                if state.settings.yolo {
-                    return Ok(());
-                }
-                state.settings.yolo = true;
-                state.apply_permission = true;
-            }
-            live.bus.send(
-                &Audience::Session,
-                event(
-                    live.id(),
-                    &context.request_id,
-                    "session_state_changed",
-                    object(json!({"yolo":true})),
-                    false,
-                ),
-            );
-            Ok(())
+            let generation = live.state.lock().unwrap().dream_generation;
+            apply_yolo(&live, &context, generation)
         })
         .await
     }

@@ -155,6 +155,7 @@ pub(super) fn answer(
 #[derive(Default)]
 struct Hydration {
     tip: Option<Option<String>>,
+    rejected_roots: Vec<String>,
     stats: Option<Document>,
 }
 
@@ -163,11 +164,24 @@ impl OpenedAgent {
         state.dream_generation = state.dream_generation.wrapping_add(1);
         state.dream_source = None;
         self.hydration.apply(state);
+        if self.control.native.is_some()
+            && self.hydration.tip.is_none()
+            && let Ok(snapshot) = self.control.port.request_snapshot()
+        {
+            let model_tip = snapshot
+                .prefix
+                .messages
+                .iter()
+                .rev()
+                .find_map(|message| message.uuid.as_deref());
+            state.tip = state.history.resolve_tip(state.tip.as_deref(), model_tip);
+        }
     }
 }
 
 impl Hydration {
     fn apply(&self, state: &mut State) {
+        state.history.reject_roots(&self.rejected_roots);
         if let Some(tip) = &self.tip {
             state.tip.clone_from(tip);
         }
@@ -179,12 +193,13 @@ impl Hydration {
 
 tokio::task_local! {
     static OPENING: (String, Mutex<Hydration>);
-    static ACTIVE_OWNER: Arc<Bus>;
+    static ACTIVE_OWNER: (Arc<Bus>, u64);
 }
 
 pub(super) fn check_current_owner(live: &super::Live) -> Result<()> {
+    let generation = live.state.lock().unwrap().dream_generation;
     if ACTIVE_OWNER
-        .try_with(|owner| Arc::ptr_eq(owner, &live.bus))
+        .try_with(|(owner, expected)| Arc::ptr_eq(owner, &live.bus) && generation == *expected)
         .unwrap_or(false)
     {
         Ok(())
@@ -197,7 +212,10 @@ pub(super) fn check_current_owner(live: &super::Live) -> Result<()> {
 }
 
 pub(super) async fn with_owner<T>(live: &super::Live, future: impl Future<Output = T>) -> T {
-    ACTIVE_OWNER.scope(live.bus.clone(), future).await
+    let generation = live.state.lock().unwrap().dream_generation;
+    ACTIVE_OWNER
+        .scope((live.bus.clone(), generation), future)
+        .await
 }
 
 impl Core {
@@ -250,11 +268,7 @@ impl Owner {
             .get()
             .and_then(Weak::upgrade)
             .and_then(|core| core.live(id))
-            .filter(|live| {
-                ACTIVE_OWNER
-                    .try_with(|owner| Arc::ptr_eq(owner, &live.bus))
-                    .unwrap_or(false)
-            })
+            .filter(|live| check_current_owner(live).is_ok())
             .ok_or_else(|| {
                 error(
                     ErrorKind::HistoryChanged,
@@ -297,17 +311,43 @@ impl Owner {
                 "session history requires recovery",
             ));
         }
+        if state.sanitize_history {
+            return Ok(TailUpdate::Reopen);
+        }
         Ok(state
             .history
             .confirmed_tail(rows, tip, state.tip.as_deref()))
     }
 
-    fn record_compaction_recovery(&self, id: &str, tip: Option<&str>) -> Result<()> {
-        if Self::during_open(id, |opening| opening.tip = Some(tip.map(str::to_owned))) {
+    async fn record_compaction_recovery(
+        &self,
+        id: &str,
+        tip: Option<&str>,
+        rejected_roots: &[String],
+    ) -> Result<()> {
+        if Self::during_open(id, |opening| {
+            opening.tip = Some(tip.map(str::to_owned));
+            opening.rejected_roots.extend_from_slice(rejected_roots);
+        }) {
             return Ok(());
         }
         let live = self.live(id)?;
-        live.state.lock().unwrap().tip = tip.map(str::to_owned);
+        let history = live.state.lock().unwrap().history.clone();
+        if history.needs_payloads(tip) {
+            let records = live.log.physical_records(live.stop.child_token()).await?;
+            history.restore_payloads(tip, records).await?;
+        }
+        let mut state = live.state.lock().unwrap();
+        history.reject_roots(rejected_roots);
+        if tip.is_some_and(|tip| history.is_rejected(tip)) {
+            state.sanitize_history = true;
+            state.tip = history.latest_visible_tip();
+            return Err(error(
+                ErrorKind::HistoryChanged,
+                "agent history tip belongs to a rejected branch",
+            ));
+        }
+        state.tip = tip.map(str::to_owned);
         Ok(())
     }
 
@@ -385,9 +425,10 @@ impl HistoryOwner for Owner {
         &self,
         id: &str,
         tip: Option<&str>,
-        _rejected_roots: &[String],
+        rejected_roots: &[String],
     ) -> Result<()> {
-        self.record_compaction_recovery(id, tip)
+        self.record_compaction_recovery(id, tip, rejected_roots)
+            .await
     }
 
     fn context_opened(&self, id: &str, value: &ContextStats) {
