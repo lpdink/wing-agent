@@ -30,11 +30,11 @@ use crate::tools::drain::{RETRY_INTERVAL, io_attempt};
 
 use super::{
     history::{History, Replay},
+    output::{Output, ViewerOutput},
     process::{self, Exit, Size},
 };
 
 const MAX_TERMINALS: usize = 8;
-const VIEWER_QUEUE: usize = 64;
 const INPUT_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const INPUT_CHUNK: usize = 64 * 1024;
 const IDLE: Duration = Duration::from_secs(30 * 60);
@@ -109,7 +109,7 @@ struct Screen {
 
 struct Attached {
     lease: ViewerLease,
-    output: mpsc::Sender<Output>,
+    output: Arc<ViewerOutput>,
 }
 
 #[derive(Clone)]
@@ -128,18 +128,12 @@ impl ViewerLease {
         self.reason.lock().unwrap().unwrap_or(Close(1000, ""))
     }
 
-    pub fn close(&self, reason: Close) {
+    pub fn close(&self, reason: Close) -> Close {
         let mut current = self.reason.lock().unwrap();
-        if current.is_none() {
-            *current = Some(reason);
-        }
+        let reason = *current.get_or_insert(reason);
         self.stop.cancel();
+        reason
     }
-}
-
-pub(super) enum Output {
-    Data(Bytes),
-    Exit(Exit),
 }
 
 pub(super) struct Attachment {
@@ -147,7 +141,7 @@ pub(super) struct Attachment {
     pub info: Info,
     pub replay: tokio::task::JoinHandle<Bytes>,
     pub truncated: bool,
-    pub output: mpsc::Receiver<Output>,
+    pub output: Arc<ViewerOutput>,
 }
 
 pub(super) struct Viewer {
@@ -760,10 +754,7 @@ impl Terminal {
         )
     }
 
-    fn attach(
-        self: &Arc<Self>,
-        size: Size,
-    ) -> Option<(Viewer, Info, Replay, mpsc::Receiver<Output>)> {
+    fn attach(self: &Arc<Self>, size: Size) -> Option<(Viewer, Info, Replay, Arc<ViewerOutput>)> {
         let mut screen = self.screen();
         if screen.closed {
             return None;
@@ -773,10 +764,10 @@ impl Terminal {
             stop: CancellationToken::new(),
             reason: Arc::default(),
         };
-        let (sender, output) = mpsc::channel(VIEWER_QUEUE);
+        let output = Arc::new(ViewerOutput::default());
         if let Some(previous) = screen.viewer.replace(Attached {
             lease: lease.clone(),
-            output: sender,
+            output: output.clone(),
         }) {
             previous.lease.close(Close(4009, "superseded"));
         }
@@ -936,7 +927,7 @@ impl Screen {
 
     fn emit(&mut self, output: Output) {
         if let Some(viewer) = &self.viewer
-            && viewer.output.try_send(output).is_err()
+            && !viewer.output.send(output)
         {
             viewer.lease.close(Close(1013, "slow consumer"));
             self.viewer = None;

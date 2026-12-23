@@ -8,10 +8,7 @@ use futures_util::{
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use tokio::{
-    sync::mpsc,
-    time::{Instant, timeout, timeout_at},
-};
+use tokio::time::{Instant, timeout, timeout_at};
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
@@ -23,8 +20,9 @@ use tokio_tungstenite::{
 use crate::boundary::CancellationToken;
 
 use super::{
+    output::{Output, ViewerOutput},
     process::Size,
-    service::{Attachment, Close, Output, Terminals, Viewer},
+    service::{Attachment, Close, Terminals, Viewer},
 };
 
 type Socket = WebSocketStream<TokioIo<Upgraded>>;
@@ -52,7 +50,7 @@ pub(super) async fn serve(
         info,
         replay,
         truncated,
-        mut output,
+        output,
     } = match attachment {
         Ok(attachment) => attachment,
         Err(reason) => {
@@ -80,7 +78,7 @@ pub(super) async fn serve(
         }) => result.unwrap_or(Err(Close(1013, "slow consumer"))),
     };
     if let Err(reason) = prepared {
-        viewer.lease.close(reason);
+        let reason = viewer.lease.close(reason);
         drop(viewer);
         close(&mut send, reason).await;
         return;
@@ -97,28 +95,25 @@ pub(super) async fn serve(
         reason = async {
             let mut next = info.exit.map(Output::Exit);
             loop {
-                let item = match next.take() { Some(item) => Some(item), None => output.recv().await };
+                let item = match next.take() { Some(item) => item, None => output.recv().await };
                 let sent = match item {
-                    Some(Output::Data(data)) => {
-                        let (data, following) = coalesce(data, &mut output).await;
+                    Output::Data(data) => {
+                        let (data, following) = coalesce(data, &output).await;
                         next = following;
                         frame(&mut send, Message::Binary(data)).await
                     },
-                    Some(Output::Exit(exit)) => {
+                    Output::Exit(exit) => {
                         let sent = frame(&mut send, Message::Text(json!({"type":"exit", "code":exit.code, "signal":exit.signal}).to_string().into())).await;
                         tracing::debug!(terminal_id = %id, ?exit, sent, "terminal viewer exit frame");
                         return if sent { Close(1000, "") } else { Close(1013, "slow consumer") };
-                    }
-                    None => {
-                        tracing::error!(terminal_id = %id, "terminal viewer lost its output owner");
-                        return Close(1011, "terminal output unavailable");
                     }
                 };
                 if !sent { return Close(1013, "slow consumer"); }
             }
         } => reason,
     };
-    viewer.lease.close(reason);
+    let reason = viewer.lease.close(reason);
+    tracing::debug!(terminal_id = %id, code = reason.0, reason = reason.1, "terminal viewer closed");
     drop(viewer);
     if peer_closed {
         let _ = timeout(CLOSE_TIMEOUT, send.flush()).await;
@@ -127,7 +122,7 @@ pub(super) async fn serve(
     }
 }
 
-async fn coalesce(first: Bytes, output: &mut mpsc::Receiver<Output>) -> (Bytes, Option<Output>) {
+async fn coalesce(first: Bytes, output: &ViewerOutput) -> (Bytes, Option<Output>) {
     if first.len() >= OUTPUT_CHUNK {
         return (first, None);
     }
@@ -135,8 +130,8 @@ async fn coalesce(first: Bytes, output: &mut mpsc::Receiver<Output>) -> (Bytes, 
     let mut combined = BytesMut::from(first.as_ref());
     while combined.len() < OUTPUT_CHUNK {
         match timeout_at(deadline, output.recv()).await {
-            Ok(Some(Output::Data(more))) => combined.extend_from_slice(&more),
-            Ok(Some(exit @ Output::Exit(_))) => return (combined.freeze(), Some(exit)),
+            Ok(Output::Data(more)) => combined.extend_from_slice(&more),
+            Ok(exit @ Output::Exit(_)) => return (combined.freeze(), Some(exit)),
             _ => break,
         }
     }
