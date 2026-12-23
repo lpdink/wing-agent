@@ -24,11 +24,20 @@ fn remove(path: &Path) -> Result<()> {
     disk::optional(fs::remove_file(path)).map(|_| ())
 }
 
-fn sync_dir(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    File::open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(disk::io)?;
+const UNPACK_SYNC: &str = ".wing-unpack-sync";
+const COMPRESS_SYNC: &str = ".wing-compress-sync";
+
+fn start_replacement(path: &Path, marker: &str) -> Result<()> {
+    disk::atomic(&path.join(marker), b"1")?;
+    disk::sync_directory(path)
+}
+
+fn finish_replacement(path: &Path, marker: &str) -> Result<()> {
+    let marker = path.join(marker);
+    if disk::regular(&marker, false)?.is_some() {
+        disk::sync_directory(path)?;
+        remove(&marker)?;
+    }
     Ok(())
 }
 
@@ -49,8 +58,13 @@ pub(super) fn unpack(
             remove(&entry.path())?;
         }
     }
-    if disk::regular(&plain, false)?.is_some() {
-        return remove(&zipped);
+    if let Some(file) = disk::regular(&plain, false)? {
+        if disk::regular(&zipped, false)?.is_some() {
+            file.sync_all().map_err(disk::io)?;
+            start_replacement(directory, UNPACK_SYNC)?;
+            remove(&zipped)?;
+        }
+        return finish_replacement(directory, UNPACK_SYNC);
     }
     let Some(file) = disk::regular(&zipped, false)? else {
         return Ok(());
@@ -82,9 +96,9 @@ pub(super) fn unpack(
     temp.as_file().sync_all().map_err(disk::io)?;
     temp.persist(&plain)
         .map_err(|error| disk::io(error.error))?;
-    sync_dir(directory)?;
+    start_replacement(directory, UNPACK_SYNC)?;
     remove(&zipped)?;
-    sync_dir(directory)
+    finish_replacement(directory, UNPACK_SYNC)
 }
 
 fn unreadable_gzip(path: &Path, error: io::Error) -> crate::boundary::GatewayError {
@@ -111,6 +125,7 @@ impl Candidate {
             return Ok(None);
         }
         let Some(file) = disk::regular(&path.join(HISTORY), false)? else {
+            finish_replacement(&path, COMPRESS_SYNC)?;
             return Ok(None);
         };
         let metadata = file.metadata().map_err(disk::io)?;
@@ -141,7 +156,7 @@ struct Prepared {
 }
 
 enum Representation {
-    New(tempfile::NamedTempFile),
+    New(PathBuf),
     Identical(String),
 }
 
@@ -238,7 +253,8 @@ fn prepare(
                 "gzip validation changed archive history bytes",
             )));
         }
-        Representation::New(tmp)
+        let (_, temporary) = tmp.keep().map_err(|error| disk::io(error.error))?;
+        Representation::New(temporary)
     };
     Ok(Some(Prepared {
         path,
@@ -249,6 +265,25 @@ fn prepare(
 }
 
 fn install(prepared: Prepared) -> Result<(usize, u64)> {
+    let temporary = prepared.temporary();
+    let result = install_archive(prepared);
+    if let Some(path) = temporary {
+        remove(&path)
+            .inspect_err(|error| tracing::warn!(%error, "could not clean compression output"))?;
+    }
+    result
+}
+
+impl Prepared {
+    fn temporary(&self) -> Option<PathBuf> {
+        match &self.representation {
+            Representation::New(path) => Some(path.clone()),
+            Representation::Identical(_) => None,
+        }
+    }
+}
+
+fn install_archive(prepared: Prepared) -> Result<(usize, u64)> {
     let Prepared {
         path,
         plain_key,
@@ -272,31 +307,46 @@ fn install(prepared: Prepared) -> Result<(usize, u64)> {
             if disk::regular(&zipped, false)?.is_some() {
                 return Ok((0, 0));
             }
-            tmp.persist_noclobber(&zipped)
-                .map_err(|error| disk::io(error.error))?;
-            sync_dir(&path)?;
+            disk::rename_new(&tmp, &zipped)?;
+            start_replacement(&path, COMPRESS_SYNC)?;
             1
         }
         Representation::Identical(key) => {
-            let current = disk::regular(&zipped, false)?
-                .map(|file| {
-                    file.metadata()
-                        .map(|m| disk::file_key(&m))
-                        .map_err(disk::io)
-                })
-                .transpose()?;
-            if current.as_ref() != Some(&key) {
+            let Some(file) = disk::regular(&zipped, false)? else {
+                return Ok((0, 0));
+            };
+            if disk::file_key(&file.metadata().map_err(disk::io)?) != key {
                 return Ok((0, 0));
             }
+            file.sync_all().map_err(disk::io)?;
+            start_replacement(&path, COMPRESS_SYNC)?;
             0
         }
     };
     remove(&plain)?;
-    sync_dir(&path)?;
+    finish_replacement(&path, COMPRESS_SYNC)?;
     Ok((committed, source_bytes))
 }
 
 pub(super) async fn compress(
+    store: &Store,
+    budget: ArchiveBudget,
+    cancel: &CancellationToken,
+) -> Result<usize> {
+    let owner = store.clone();
+    let command = cancel.clone();
+    let worker = store.jobs.register(cancel, |actors| {
+        actors.spawn(async move { compress_owned(&owner, budget, &command).await })
+    })?;
+    worker.await.map_err(|error| {
+        crate::boundary::GatewayError::new(
+            crate::boundary::ErrorKind::Internal,
+            format!("archive compression worker failed: {error}"),
+        )
+    })?
+}
+
+async fn compress_owned(
     store: &Store,
     budget: ArchiveBudget,
     cancel: &CancellationToken,
@@ -329,7 +379,22 @@ pub(super) async fn compress(
             let Some(prepared) = prepared else {
                 return Ok((0, 0));
             };
-            store.at(&name, cancel, move |_| install(prepared)).await
+            let owner = store.clone();
+            let id = name.clone();
+            let temporary = prepared.temporary();
+            let result = store
+                .at(&name, cancel, move |state| {
+                    owner.check_move_write(state, &id)?;
+                    install(prepared)
+                })
+                .await;
+            if let Some(path) = temporary {
+                match tokio::task::spawn_blocking(move || remove(&path)).await {
+                    Ok(Ok(())) => {}
+                    error => tracing::warn!(?error, "could not clean archive compression staging"),
+                }
+            }
+            result
         }
         .await;
         match round {

@@ -7,6 +7,7 @@ use std::{
 
 use async_trait::async_trait;
 use flate2::read::MultiGzDecoder;
+use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
@@ -38,6 +39,8 @@ pub(super) fn version_key(compressed: bool, frozen: bool, info: &Metadata) -> St
 pub(super) struct Snapshot {
     input: Input,
     pub version: HistoryVersion,
+    _descriptor: Option<tokio::sync::OwnedSemaphorePermit>,
+    line_budget: super::executor::ByteLease,
     frozen: bool,
     plain_snapshot: Option<(u64, Option<std::time::SystemTime>)>,
 }
@@ -83,6 +86,8 @@ impl Snapshot {
             }
             return Ok(Some(Self {
                 input: Input::Plain(BufReader::new(file)),
+                _descriptor: None,
+                line_budget: super::executor::ByteLease::new(None),
                 frozen,
                 plain_snapshot: Some((info.len(), info.modified().ok())),
                 version: HistoryVersion {
@@ -107,6 +112,8 @@ impl Snapshot {
         }
         Ok(Some(Self {
             input: Input::Gzip(BufReader::new(MultiGzDecoder::new(file))),
+            _descriptor: None,
+            line_budget: super::executor::ByteLease::new(None),
             frozen: true,
             plain_snapshot: None,
             version: HistoryVersion {
@@ -116,6 +123,17 @@ impl Snapshot {
                 compressed: true,
             },
         }))
+    }
+
+    pub fn admit(mut self, jobs: &Jobs) -> Result<Self> {
+        self._descriptor = Some(
+            jobs.readers
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| super::executor::overloaded())?,
+        );
+        self.line_budget = super::executor::ByteLease::new(Some(jobs.read_bytes.clone()));
+        Ok(self)
     }
 
     fn check_plain(&self) -> Result<()> {
@@ -189,6 +207,7 @@ fn take_piece(
     remaining: usize,
     line: &mut Vec<u8>,
     prefix: Option<&mut Prefix>,
+    budget: &mut super::executor::ByteLease,
 ) -> Result<(usize, bool)> {
     let chunk = reader.fill_buf().map_err(disk::io)?;
     let end = chunk.len().min(remaining);
@@ -199,6 +218,12 @@ fn take_piece(
             ErrorKind::HistoryTooLarge,
             "JSONL record exceeds history reader limit",
         ));
+    }
+    budget.reserve(line.len().saturating_add(count))?;
+    let size = line.len() + count;
+    if size > line.capacity() {
+        line.try_reserve_exact(size.div_ceil(STEP) * STEP - line.len())
+            .map_err(|_| super::executor::overloaded())?;
     }
     line.extend_from_slice(&chunk[..count]);
     if let Some(prefix) = prefix {
@@ -241,6 +266,7 @@ impl RecordCursor {
                     available,
                     &mut self.line,
                     None,
+                    &mut self.snapshot.line_budget,
                 )?
             };
             if count == 0
@@ -317,28 +343,60 @@ pub(super) async fn directories(
     path: PathBuf,
     cancel: CancellationToken,
 ) -> Result<ResultStream<String>> {
+    entry_names(jobs, path, cancel, true).await
+}
+
+pub(super) async fn valid_names(
+    jobs: Arc<Jobs>,
+    path: PathBuf,
+    cancel: CancellationToken,
+) -> Result<ResultStream<String>> {
+    entry_names(jobs, path, cancel, false).await
+}
+
+async fn entry_names(
+    jobs: Arc<Jobs>,
+    path: PathBuf,
+    cancel: CancellationToken,
+    only_dirs: bool,
+) -> Result<ResultStream<String>> {
     let entries = jobs
         .background(&cancel, move || disk::directory_entries(&path))
         .await?;
     let entries = Arc::new(Mutex::new(entries));
-    Ok(Box::pin(async_stream::try_stream! {
+    Ok(Box::pin(async_stream::stream! {
         loop {
             let mut entries = entries.clone().lock_owned().await;
-            let (names, eof) = jobs.background(&cancel, move || {
+            let batch = jobs.background(&cancel, move || {
                 let mut names = Vec::new();
                 if let Some(iter) = entries.as_mut() {
                     for _ in 0..128 {
-                        let Some(entry) = iter.next().transpose().map_err(disk::io)? else { return Ok((names, true)) };
-                        if let Ok(id) = entry.file_name().into_string()
-                            && disk::valid_id(&id) && entry.file_type().map_err(disk::io)?.is_dir()
-                        { names.push(id); }
+                        let Some(entry) = iter.next() else { return Ok((names, true)) };
+                        let entry = match entry {
+                            Ok(entry) => entry,
+                            Err(error) => { names.push(Err(disk::io(error))); continue; }
+                        };
+                        if let Ok(id) = entry.file_name().into_string() && disk::valid_id(&id) {
+                            if only_dirs {
+                                match entry.file_type() {
+                                    Ok(kind) if kind.is_dir() => names.push(Ok(id)),
+                                    Ok(_) => {},
+                                    Err(error) => names.push(Err(disk::io(error))),
+                                }
+                            } else { names.push(Ok(id)); }
+                        }
                     }
                     return Ok((names, false));
                 }
                 Ok((names, true))
-            }).await?;
-            for name in names { yield name; }
-            if eof { break; }
+            }).await;
+            match batch {
+                Ok((names, eof)) => {
+                    for name in names { yield name; }
+                    if eof { break; }
+                }
+                Err(error) => { yield Err(error); break; }
+            }
         }
     }))
 }
@@ -382,7 +440,8 @@ impl Cursor {
     }
 
     fn begin(&mut self, checkpoint: HistoryCheckpoint) -> Result<()> {
-        self.line.clear();
+        self.line = Vec::new();
+        self.snapshot.line_budget.release();
         self.prefix = Prefix::default();
         self.position = 0;
         self.verified = false;
@@ -496,6 +555,7 @@ impl Cursor {
                 remaining,
                 &mut self.line,
                 Some(&mut self.prefix),
+                &mut self.snapshot.line_budget,
             )?;
             if size == 0 {
                 return Err(shrank());
@@ -657,9 +717,12 @@ impl HistorySource for Store {
         let Some(path) = self.area(area) else {
             return Ok(None);
         };
+        let owner = self.clone();
         self.jobs
             .run(cancel, move || {
-                Ok(disk::directory(&path)?.as_ref().map(disk::file_key))
+                Ok(disk::directory(&path)?
+                    .as_ref()
+                    .map(|metadata| owner.visibility_key(metadata)))
             })
             .await
     }
@@ -672,7 +735,22 @@ impl HistorySource for Store {
         let Some(path) = self.area(area) else {
             return Ok(Box::pin(futures_util::stream::empty()));
         };
-        directories(self.jobs.clone(), path, cancel).await
+        let store = self.clone();
+        let mut names = directories(self.jobs.clone(), path.clone(), cancel.clone()).await?;
+        Ok(Box::pin(async_stream::stream! {
+            while let Some(next) = names.next().await {
+                let id = match next { Ok(id) => id, Err(error) => { yield Err(error); continue; } };
+                let name = id.clone();
+                let directory = path.join(&id);
+                let owner = store.clone();
+                match store.at(&id, &cancel, move |state| owner.history_visible(state, &name, &directory)).await {
+                    Ok(true) => yield Ok(id),
+                    Ok(false) => {},
+                    Err(error) => yield Err(error),
+                }
+                if cancel.is_cancelled() || store.jobs.stop.is_cancelled() { break; }
+            }
+        }))
     }
 
     async fn open_reader(

@@ -16,10 +16,11 @@ use std::{fs, sync::Arc};
 use async_trait::async_trait;
 
 use crate::boundary::storage::{Database, HistorySource, SessionStore, SpillStore, StoredSession};
-use crate::boundary::{CancellationToken, Result, Shutdown, config::Paths};
+use crate::boundary::{CancellationToken, Document, Result, Shutdown, config::Paths};
 pub use session::{
     AppendAttempt, AppendOutcome, AppendRecovery, AppendTicket, ArchiveEntry, ForkPublishTicket,
-    ForkStage, PendingAppend, SessionPresence, SessionSummary, TrackedHistory,
+    ForkStage, HistoryBoundary, MoveDirection, MoveReceipt, MoveSettlement, PendingAppend,
+    PublicationKind, PublicationReceipt, SessionPresence, SessionSummary, TrackedHistory,
 };
 pub use spill::SpillSweep;
 
@@ -68,6 +69,30 @@ impl Storage {
         cancel: &CancellationToken,
     ) -> Result<TrackedHistory> {
         self.backend(backend).tracked_history(session, cancel).await
+    }
+
+    pub async fn history_boundary(
+        &self,
+        backend: SessionBackend,
+        session: &StoredSession,
+        cancel: &CancellationToken,
+    ) -> Result<HistoryBoundary> {
+        self.backend(backend)
+            .history_boundary(session, cancel)
+            .await
+    }
+
+    pub async fn compare_and_append(
+        &self,
+        backend: SessionBackend,
+        session: &StoredSession,
+        expected: &HistoryBoundary,
+        records: Vec<Document>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.backend(backend)
+            .compare_and_append(session, expected, records, cancel)
+            .await
     }
 
     pub async fn verify_append(
@@ -120,6 +145,90 @@ impl Storage {
         cancel: &CancellationToken,
     ) -> Result<SessionPresence> {
         self.backend(backend).presence(id, cancel).await
+    }
+
+    pub async fn creations(
+        &self,
+        backend: SessionBackend,
+        area: crate::boundary::storage::StorageArea,
+        cancel: CancellationToken,
+    ) -> Result<crate::boundary::ResultStream<crate::boundary::storage::StoredSummary>> {
+        self.backend(backend).creations(area, cancel).await
+    }
+
+    pub async fn pending_publication(
+        &self,
+        id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<PublicationReceipt>> {
+        self.file_backend.pending_publication(id, cancel).await
+    }
+
+    /// Discovers unconfirmed creations and forks, independently of session resolution.
+    pub async fn pending_publications(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<crate::boundary::ResultStream<PublicationReceipt>> {
+        self.file_backend.pending_publications(cancel).await
+    }
+
+    pub async fn settle_publication(
+        &self,
+        receipt: &PublicationReceipt,
+        cancel: &CancellationToken,
+    ) -> Result<Option<StoredSession>> {
+        self.file_backend.settle_publication(receipt, cancel).await
+    }
+
+    pub async fn begin_move(
+        &self,
+        session: &StoredSession,
+        direction: MoveDirection,
+        cancel: &CancellationToken,
+    ) -> Result<Option<MoveReceipt>> {
+        self.file_backend
+            .begin_move(session, direction, cancel)
+            .await
+    }
+
+    pub async fn pending_move(
+        &self,
+        id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<MoveReceipt>> {
+        self.file_backend.pending_move(id, cancel).await
+    }
+
+    pub async fn pending_moves(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<crate::boundary::ResultStream<MoveReceipt>> {
+        self.file_backend.pending_moves(cancel).await
+    }
+
+    /// Revokes a prepared move while its original entity is still in the source area.
+    pub async fn cancel_move(
+        &self,
+        receipt: &MoveReceipt,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.file_backend.cancel_move(receipt, cancel).await
+    }
+
+    pub async fn settle_move(
+        &self,
+        receipt: &MoveReceipt,
+        cancel: &CancellationToken,
+    ) -> Result<MoveSettlement> {
+        self.file_backend.settle_move(receipt, cancel).await
+    }
+
+    pub async fn acknowledge_move(
+        &self,
+        receipt: &MoveReceipt,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
+        self.file_backend.acknowledge_move(receipt, cancel).await
     }
 
     pub async fn archive_entries(&self, cancel: &CancellationToken) -> Result<Vec<ArchiveEntry>> {
@@ -254,19 +363,26 @@ async fn open_owned(paths: Paths, lifetime: CancellationToken) -> Result<Storage
 
 async fn open_files(paths: Paths, stop: CancellationToken) -> Result<FileStorage> {
     let jobs = Arc::new(executor::Jobs::new(stop.child_token()));
-    let (sessions, spills) = jobs
+    let (sessions, spills, orphaned_spills) = jobs
         .run(&stop, move || {
             fs::create_dir_all(&paths.sessions).map_err(disk::io)?;
             let sessions = paths.sessions.canonicalize().map_err(disk::io)?;
             session::clean_startup(&sessions);
             fs::create_dir_all(&paths.core).map_err(disk::io)?;
             let spills = paths.core.canonicalize().map_err(disk::io)?.join("tmp");
-            Ok((sessions, spills))
+            let orphaned_spills = match spill::clean_startup(&spills) {
+                Ok(orphaned) => orphaned,
+                Err(error) => {
+                    tracing::warn!(%error, "could not inspect private spill staging at startup");
+                    Default::default()
+                }
+            };
+            Ok((sessions, spills, orphaned_spills))
         })
         .await?;
     let file = Arc::new(session::Store::new(Some(sessions), jobs.clone()));
     let memory = Arc::new(file.memory_peer());
-    let spills = Arc::new(spill::Spills::new(spills, jobs.clone()));
+    let spills = Arc::new(spill::Spills::new(spills, jobs.clone(), orphaned_spills));
     Ok(FileStorage {
         history: file.clone(),
         file,

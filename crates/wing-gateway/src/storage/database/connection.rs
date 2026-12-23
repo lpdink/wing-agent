@@ -27,7 +27,8 @@ const MIGRATIONS: [&str; 8] = [
 const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 const MAIN_OPEN_BUDGET: Duration = Duration::from_secs(2);
 const OPEN_BUSY: Duration = Duration::from_millis(200);
-const MAIN_BUSY: Duration = Duration::from_millis(250);
+const MAIN_BUSY: Duration = Duration::from_secs(5);
+const USAGE_READ_BUSY: Duration = Duration::from_millis(250);
 const MEMORY_BUSY: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,7 +41,8 @@ pub(super) enum Kind {
 impl Kind {
     pub(super) fn busy_timeout(self) -> Duration {
         match self {
-            Self::Main | Self::UsageReads => MAIN_BUSY,
+            Self::Main => MAIN_BUSY,
+            Self::UsageReads => USAGE_READ_BUSY,
             Self::Memory => MEMORY_BUSY,
         }
     }

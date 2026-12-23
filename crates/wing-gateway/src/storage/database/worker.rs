@@ -176,11 +176,11 @@ impl State {
         };
         let conn = match slot {
             Some(conn) => conn,
-            None => slot.insert(connection::connect(
-                &owner.path,
-                Kind::Memory,
-                &CancellationToken::new(),
-            )?),
+            None => {
+                let conn = connection::connect(&owner.path, Kind::Memory, &owner.stop)?;
+                check_cancelled(&owner.stop)?;
+                slot.insert(conn)
+            }
         };
         let mut result = match read_cancel {
             Some(cancel) => owner.read(conn, job, cancel),

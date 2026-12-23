@@ -44,3 +44,49 @@ fn cap_keeps_utf8_boundary_and_retention_ignores_active_spill() {
     assert!(report.capped);
     assert_eq!(fs::read_to_string(report.path).unwrap(), "aλ");
 }
+
+#[test]
+fn blocked_expired_spill_stays_in_budget_while_fresh_files_are_evicted() {
+    let root = tempfile::tempdir().unwrap();
+    let old = root.path().join("wing_truncated_expired.txt");
+    let fresh = root.path().join("wing_truncated_fresh.txt");
+    let now = SystemTime::now();
+    for (path, size, modified) in [
+        (&old, 200 << 20, now - RETENTION - Duration::from_secs(1)),
+        (&fresh, 100 << 20, now),
+    ] {
+        let file = fs::File::create(path).unwrap();
+        file.set_len(size).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+    }
+    let token = CancellationToken::new();
+    let failure = sweep_with(root.path(), now, MAX_RETAINED, &token, &token, |path| {
+        if path == old {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        } else {
+            fs::remove_file(path)
+        }
+    })
+    .unwrap_err();
+    assert_eq!(failure.kind, ErrorKind::Unavailable);
+    assert_eq!(fs::metadata(&old).unwrap().len(), 200 << 20);
+    assert!(!fresh.exists());
+    fs::File::create(&fresh).unwrap().set_len(56 << 20).unwrap();
+    let failure = sweep_with(root.path(), now, MAX_RETAINED, &token, &token, |path| {
+        if path == old {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        } else {
+            fs::remove_file(path)
+        }
+    })
+    .unwrap_err();
+    assert_eq!(failure.kind, ErrorKind::Unavailable);
+    assert!(fresh.is_file());
+    token.cancel();
+    assert_eq!(
+        sweep(root.path(), now, 0, &token, &token).unwrap_err().kind,
+        ErrorKind::Cancelled
+    );
+    assert!(fresh.is_file());
+}

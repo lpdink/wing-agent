@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -33,14 +34,16 @@ pub(super) struct Spills {
     pub directory: PathBuf,
     jobs: Arc<Jobs>,
     writers: Arc<Semaphore>,
+    orphans: Arc<HashMap<PathBuf, String>>,
 }
 
 impl Spills {
-    pub fn new(directory: PathBuf, jobs: Arc<Jobs>) -> Self {
+    pub fn new(directory: PathBuf, jobs: Arc<Jobs>, orphans: HashMap<PathBuf, String>) -> Self {
         Self {
             directory,
             jobs,
             writers: Arc::new(Semaphore::new(WRITERS)),
+            orphans: Arc::new(orphans),
         }
     }
 
@@ -48,14 +51,24 @@ impl Spills {
         let directory = self.directory.clone();
         let stop = self.jobs.stop.clone();
         let request = cancel.clone();
+        let orphans = self.orphans.clone();
         self.jobs
             .background(cancel, move || {
-                sweep(&directory, SystemTime::now(), MAX_RETAINED, &stop, &request)
+                sweep_policy(
+                    &directory,
+                    SystemTime::now(),
+                    MAX_RETAINED,
+                    &stop,
+                    &request,
+                    &orphans,
+                    |path| fs::remove_file(path),
+                )
             })
             .await
     }
 }
 
+#[cfg(test)]
 fn sweep(
     directory: &Path,
     now: SystemTime,
@@ -63,7 +76,74 @@ fn sweep(
     stop: &CancellationToken,
     cancel: &CancellationToken,
 ) -> Result<SpillSweep> {
-    let Some(entries) = disk::directory_entries(directory)? else {
+    sweep_with(directory, now, limit, stop, cancel, |path| {
+        fs::remove_file(path)
+    })
+}
+
+#[cfg(test)]
+fn sweep_with(
+    directory: &Path,
+    now: SystemTime,
+    limit: u64,
+    stop: &CancellationToken,
+    cancel: &CancellationToken,
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<SpillSweep> {
+    sweep_policy(directory, now, limit, stop, cancel, &HashMap::new(), remove)
+}
+
+fn spill_entries(directory: &Path) -> Result<Option<fs::ReadDir>> {
+    if disk::optional(fs::metadata(directory))?.is_some_and(|info| info.is_dir()) {
+        return disk::optional(fs::read_dir(directory));
+    }
+    Ok(None)
+}
+
+pub(super) fn clean_startup(directory: &Path) -> Result<HashMap<PathBuf, String>> {
+    let mut remaining = HashMap::new();
+    let Some(entries) = spill_entries(directory)? else {
+        return Ok(remaining);
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!(%error, "could not read orphaned spill entry");
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("wing_truncated_") || !name.ends_with(".pending") {
+            continue;
+        }
+        let info = match disk::optional(fs::symlink_metadata(entry.path())) {
+            Ok(Some(info)) if info.is_file() => info,
+            Ok(_) => continue,
+            Err(error) => {
+                tracing::warn!(path = ?entry.path(), %error, "could not inspect orphaned spill");
+                continue;
+            }
+        };
+        if let Err(error) = disk::optional(fs::remove_file(entry.path())) {
+            tracing::warn!(path = ?entry.path(), %error, "could not remove orphaned spill");
+            remaining.insert(entry.path(), disk::entry_id(&info));
+        }
+    }
+    Ok(remaining)
+}
+
+fn sweep_policy(
+    directory: &Path,
+    now: SystemTime,
+    limit: u64,
+    stop: &CancellationToken,
+    cancel: &CancellationToken,
+    orphans: &HashMap<PathBuf, String>,
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<SpillSweep> {
+    let Some(entries) = spill_entries(directory)? else {
         return Ok(SpillSweep::default());
     };
     let mut sweep = SpillSweep::default();
@@ -74,7 +154,13 @@ fn sweep(
         if stop.is_cancelled() || cancel.is_cancelled() {
             return Err(cancelled());
         }
-        let entry = entry.map_err(disk::io)?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                failure.get_or_insert(disk::io(error));
+                continue;
+            }
+        };
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
@@ -83,23 +169,44 @@ fn sweep(
         {
             continue;
         }
-        let Some(info) = disk::optional(fs::symlink_metadata(&path))? else {
-            continue;
+        let info = match disk::optional(fs::symlink_metadata(&path)) {
+            Ok(Some(info)) => info,
+            Ok(None) => continue,
+            Err(error) => {
+                failure.get_or_insert(error);
+                continue;
+            }
         };
         if !info.is_file() {
             continue;
         }
-        let modified = info.modified().map_err(disk::io)?;
-        if modified < cutoff {
-            match disk::optional(fs::remove_file(&path)) {
+        let pending = name.ends_with(".pending");
+        if pending
+            && !orphans
+                .get(&path)
+                .is_some_and(|id| id == &disk::entry_id(&info))
+        {
+            continue;
+        }
+        let modified = match info.modified() {
+            Ok(modified) => modified,
+            Err(error) => {
+                failure.get_or_insert(disk::io(error));
+                sweep.kept_bytes = sweep.kept_bytes.saturating_add(info.len());
+                continue;
+            }
+        };
+        if pending || modified < cutoff {
+            match disk::optional(remove(&path)) {
                 Ok(Some(())) => sweep.expired += 1,
                 Ok(None) => {}
                 Err(error) => {
                     failure.get_or_insert(error);
+                    sweep.kept_bytes = sweep.kept_bytes.saturating_add(info.len());
                 }
             }
         } else if name.ends_with(".txt") {
-            sweep.kept_bytes += info.len();
+            sweep.kept_bytes = sweep.kept_bytes.saturating_add(info.len());
             retained.push((modified, path, info.len()));
         }
     }
@@ -112,7 +219,7 @@ fn sweep(
             if sweep.kept_bytes <= limit {
                 break;
             }
-            match disk::optional(fs::remove_file(path)) {
+            match disk::optional(remove(&path)) {
                 Ok(removed) => {
                     sweep.evicted += usize::from(removed.is_some());
                     sweep.kept_bytes -= size;
@@ -122,6 +229,9 @@ fn sweep(
                 }
             }
         }
+    }
+    if stop.is_cancelled() || cancel.is_cancelled() {
+        return Err(cancelled());
     }
     if let Some(error) = failure {
         return Err(error);
@@ -211,7 +321,7 @@ impl SpillStore for Spills {
                 let _permit = permit;
                 let file = jobs
                     .accepted(&open_cancel, admission, false, move || {
-                        disk::mkdir(&directory)?;
+                        fs::create_dir_all(&directory).map_err(disk::io)?;
                         tempfile::Builder::new()
                             .prefix("wing_truncated_")
                             .suffix(".pending")

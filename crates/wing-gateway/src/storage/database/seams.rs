@@ -695,3 +695,6 @@ async fn memory_cold_open_keeps_sqlite_busy_source_and_can_retry() {
     );
     db.shutdown.shutdown().await.unwrap();
 }
+
+#[path = "contention.rs"]
+mod contention;

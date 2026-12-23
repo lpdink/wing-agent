@@ -16,9 +16,22 @@ use uuid::Uuid;
 use crate::boundary::storage::{HistoryLog, StorageArea, StoredSession};
 use crate::boundary::{CancellationToken, Document, ErrorKind, GatewayError, Result};
 
-use super::{Capability, Log, State, Store, check_sealed, disk, lock, scan};
+use super::{
+    Capability, HistoryBoundary, Log, State, Store, check_sealed, disk, lock, scan, version,
+};
 
-const INTENT: &str = ".append-pending.json";
+pub(super) const INTENT: &str = ".append-pending.json";
+const FIRST: &str = ".wing-first-append";
+const FIRST_MARK: &[u8] = b"wing-first-append-v1\n";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedProof {
+    version: u8,
+    digest: [u8; 32],
+    proof: Box<serde_json::value::RawValue>,
+}
+
 const MAX_PROOF: u64 = 1024 * 1024;
 const MAX_RECORDS: usize = 4096;
 
@@ -78,8 +91,9 @@ pub(super) struct Proof {
     offset: u64,
     length: u64,
     digest: [u8; 32],
+    first: bool,
     #[serde(skip)]
-    prefix: Option<(Arc<[u8]>, bool)>,
+    prefix: Option<(Arc<disk::EncodedHistory>, bool)>,
     #[serde(skip)]
     ticket: Option<Arc<AtomicU8>>,
 }
@@ -167,11 +181,31 @@ impl AppendAttempt {
     }
 
     pub async fn commit(self, cancel: &CancellationToken) -> Result<()> {
-        self.commit_with(cancel, write_marked).await
+        self.commit_checked(None, cancel, write_marked).await
     }
 
+    pub async fn commit_if(
+        self,
+        expected: &HistoryBoundary,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        expected.check_scope(&self.log.cap)?;
+        self.commit_checked(Some(expected.clone()), cancel, write_marked)
+            .await
+    }
+
+    #[cfg(test)]
     async fn commit_with(
         self,
+        cancel: &CancellationToken,
+        write: impl FnOnce(&mut State, &Path, &mut File, Proof, &[u8]) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        self.commit_checked(None, cancel, write).await
+    }
+
+    async fn commit_checked(
+        self,
+        expected: Option<HistoryBoundary>,
         cancel: &CancellationToken,
         write: impl FnOnce(&mut State, &Path, &mut File, Proof, &[u8]) -> Result<()> + Send + 'static,
     ) -> Result<()> {
@@ -181,19 +215,29 @@ impl AppendAttempt {
             log,
             mut guard,
         } = self;
+        let jobs = log.cap.store.jobs.clone();
+        let admission = jobs.charge_history(&records, cancel).await?;
         log.write(cancel, move |state, path| {
-            check_writable(state, path)?;
-            if state.confirmed.is_some() {
-                return Err(fenced("earlier history write requires recovery"));
-            }
+            let _bytes = admission;
+            version::check_available(state, path)?;
             for record in &records {
                 crate::storage::json::check_depth(record)?;
             }
             if let Some(path) = path {
-                let payload = disk::history_payload(&records)?;
-                let mut file =
-                    disk::regular(&path.join(disk::HISTORY), true)?.expect("history file created");
-                let mut proof = Proof::new(ticket.candidate, &mut file, &payload)?;
+                let payload = Arc::new(disk::encode_history(
+                    &records,
+                    Some(jobs.append_bytes.clone()),
+                )?);
+                let mut file = match &expected {
+                    Some(boundary) => boundary.open_checked(path)?,
+                    None => open_history(path)?,
+                };
+                let mut proof = Proof::with_payload(
+                    ticket.candidate,
+                    &mut file,
+                    payload.clone(),
+                    first_marker(path)?,
+                )?;
                 proof.ticket = Some(ticket.outcome);
                 guard.io_started = true;
                 let attempted = write(state, path, &mut file, proof, &payload);
@@ -208,7 +252,10 @@ impl AppendAttempt {
                 guard.outcome.store(outcome as u8, Ordering::Release);
                 attempted
             } else {
-                state.memory.log.extend(records.into_iter().map(Arc::new));
+                if let Some(boundary) = expected {
+                    boundary.check_memory(state)?;
+                }
+                state.memory.append(records, &jobs)?;
                 guard.io_started = true;
                 guard
                     .outcome
@@ -246,7 +293,12 @@ fn write_marked(
             source: Some(error.into()),
         });
     }
-    clear_proof(path)?;
+    let proof = state.intent.as_ref().expect("append intent attached");
+    if attempted.is_err() {
+        remove_first(path, proof)?;
+    }
+    clear_proof(path, proof.first)?;
+    state.history_became_visible |= proof.first && attempted.is_ok();
     state.intent = None;
     attempted
 }
@@ -255,17 +307,36 @@ pub(super) fn write_live(
     state: &mut State,
     path: &Path,
     records: &[Document],
-    bytes: &[u8],
+    bytes: disk::EncodedHistory,
     file: &mut File,
 ) -> Result<()> {
-    write_live_with(state, path, records, bytes, file, write_marked)
+    write_live_inner(state, path, records, Arc::new(bytes), file, write_marked)
 }
 
+#[cfg(test)]
 fn write_live_with(
     state: &mut State,
     path: &Path,
     records: &[Document],
     bytes: &[u8],
+    file: &mut File,
+    write: impl FnOnce(&mut State, &Path, &mut File, Proof, &[u8]) -> Result<()>,
+) -> Result<()> {
+    write_live_inner(
+        state,
+        path,
+        records,
+        Arc::new(disk::EncodedHistory::for_test(bytes.to_vec())),
+        file,
+        write,
+    )
+}
+
+fn write_live_inner(
+    state: &mut State,
+    path: &Path,
+    records: &[Document],
+    bytes: Arc<disk::EncodedHistory>,
     file: &mut File,
     write: impl FnOnce(&mut State, &Path, &mut File, Proof, &[u8]) -> Result<()>,
 ) -> Result<()> {
@@ -278,8 +349,13 @@ fn write_live_with(
     } else {
         Vec::new()
     };
-    let proof = Proof::new(PendingAppend::new(uuids), file, bytes)?;
-    write(state, path, file, proof, bytes)
+    let proof = Proof::with_payload(
+        PendingAppend::new(uuids),
+        file,
+        bytes.clone(),
+        first_marker(path)?,
+    )?;
+    write(state, path, file, proof, &bytes)
 }
 
 pub(super) fn advance_lineage(
@@ -423,30 +499,37 @@ fn recover(
         return Ok(AppendOutcome::Uncertain);
     };
     let history = path.join(disk::HISTORY);
-    if disk::regular(&history, false)?.is_none() {
-        return Ok(AppendOutcome::Uncertain);
-    }
-    let mut file = disk::regular(&history, true)?.expect("history inode exists");
-    let meta = file.metadata().map_err(disk::io)?;
-    if disk::entry_id(&meta) != proof.inode || meta.len() < proof.offset {
-        return Ok(AppendOutcome::Uncertain);
-    }
-    let length = meta.len() - proof.offset;
-    let outcome = if length == 0 {
+    let outcome = if let Some(mut file) = disk::append_at(&history, false)? {
+        let meta = file.metadata().map_err(disk::io)?;
+        if disk::entry_id(&meta) != proof.inode || meta.len() < proof.offset {
+            return Ok(AppendOutcome::Uncertain);
+        }
+        let length = meta.len() - proof.offset;
+        let outcome = if length == 0 {
+            AppendOutcome::RolledBack
+        } else {
+            let exact = length == proof.length && proof.matches(&mut file)?;
+            match action {
+                AppendRecovery::Confirm if exact => AppendOutcome::Committed,
+                AppendRecovery::RollBack if exact || proof.matches_prefix(&mut file, length)? => {
+                    file.set_len(proof.offset).map_err(disk::uncertain)?;
+                    AppendOutcome::RolledBack
+                }
+                _ => return Ok(AppendOutcome::Uncertain),
+            }
+        };
+        file.sync_all().map_err(disk::uncertain)?;
+        if outcome == AppendOutcome::RolledBack {
+            remove_first(path, &proof)?;
+        }
+        outcome
+    } else if proof.first && proof.offset == 0 {
         AppendOutcome::RolledBack
     } else {
-        let exact = length == proof.length && proof.matches(&mut file)?;
-        match action {
-            AppendRecovery::Confirm if exact => AppendOutcome::Committed,
-            AppendRecovery::RollBack if exact || proof.matches_prefix(&mut file, length)? => {
-                file.set_len(proof.offset).map_err(disk::uncertain)?;
-                AppendOutcome::RolledBack
-            }
-            _ => return Ok(AppendOutcome::Uncertain),
-        }
+        return Ok(AppendOutcome::Uncertain);
     };
-    file.sync_all().map_err(disk::uncertain)?;
-    clear_proof(path)?;
+    clear_proof(path, proof.first)?;
+    state.history_became_visible |= proof.first && outcome == AppendOutcome::Committed;
     state.intent = None;
     state.confirmed = None;
     state.lineage = None;
@@ -459,7 +542,22 @@ fn recover(
 }
 
 impl Proof {
+    #[cfg(test)]
     fn new(candidate: PendingAppend, file: &mut File, bytes: &[u8]) -> Result<Self> {
+        Self::with_payload(
+            candidate,
+            file,
+            Arc::new(disk::EncodedHistory::for_test(bytes.to_vec())),
+            false,
+        )
+    }
+
+    fn with_payload(
+        candidate: PendingAppend,
+        file: &mut File,
+        bytes: Arc<disk::EncodedHistory>,
+        first: bool,
+    ) -> Result<Self> {
         let meta = file.metadata().map_err(disk::io)?;
         let offset = meta.len();
         let separator = disk::needs_separator(file, offset)?;
@@ -467,14 +565,15 @@ impl Proof {
         if separator {
             hash.update(b"\n");
         }
-        hash.update(bytes);
+        hash.update(&**bytes);
         Ok(Self {
             candidate,
             inode: disk::entry_id(&meta),
             offset,
             length: bytes.len() as u64 + u64::from(separator),
             digest: hash.finalize().into(),
-            prefix: Some((Arc::from(bytes), separator)),
+            first: first && offset == 0,
+            prefix: Some((bytes, separator)),
             ticket: None,
         })
     }
@@ -529,12 +628,20 @@ fn read_proof(path: &Path) -> Result<Option<Proof>> {
     if raw.len() as u64 > MAX_PROOF {
         return Err(fenced("history append intent is oversized"));
     }
-    let proof: Proof = serde_json::from_slice(&raw).map_err(|error| GatewayError {
+    let envelope: PersistedProof = serde_json::from_slice(&raw).map_err(|error| GatewayError {
         kind: ErrorKind::WriteUncertain,
-        detail: "history append intent is unreadable".into(),
+        detail: "history append intent has no verifiable versioned evidence".into(),
         source: Some(error.into()),
     })?;
+    if envelope.version != 1
+        || <[u8; 32]>::from(Sha256::digest(envelope.proof.get())) != envelope.digest
+    {
+        return Err(fenced("history append intent integrity check failed"));
+    }
+    let proof: Proof = serde_json::from_str(envelope.proof.get())
+        .map_err(|_| fenced("invalid history append evidence"))?;
     if (!proof.candidate.uuids.is_empty() && !valid_uuids(&proof.candidate.uuids))
+        || (proof.first && proof.offset != 0)
         || proof.length == 0
         || proof.offset.checked_add(proof.length).is_none()
     {
@@ -546,15 +653,87 @@ fn read_proof(path: &Path) -> Result<Option<Proof>> {
 }
 
 fn install_proof(path: &Path, proof: &Proof) -> Result<()> {
-    let raw =
-        serde_json::to_vec(proof).map_err(|_| fenced("could not encode history append intent"))?;
-    disk::atomic(&path.join(INTENT), &raw).map_err(as_uncertain)?;
+    let raw = serde_json::value::to_raw_value(proof)
+        .map_err(|_| fenced("could not encode history append intent"))?;
+    let envelope = PersistedProof {
+        version: 1,
+        digest: Sha256::digest(raw.get()).into(),
+        proof: raw,
+    };
+    let bytes = serde_json::to_vec(&envelope)
+        .map_err(|_| fenced("could not encode history append evidence"))?;
+    disk::atomic(&path.join(INTENT), &bytes).map_err(as_uncertain)?;
     disk::sync_directory(path).map_err(as_uncertain)
 }
 
-fn clear_proof(path: &Path) -> Result<()> {
+fn first_marker(path: &Path) -> Result<bool> {
+    let Some(file) = disk::regular(&path.join(FIRST), false).map_err(as_uncertain)? else {
+        return Ok(false);
+    };
+    let mut bytes = Vec::new();
+    file.take((FIRST_MARK.len() + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(disk::uncertain)?;
+    if bytes != FIRST_MARK {
+        return Err(fenced("invalid initial history marker"));
+    }
+    Ok(true)
+}
+
+pub(super) fn initial_hidden(path: &Path) -> Result<bool> {
+    if !first_marker(path)? {
+        return Ok(false);
+    }
+    if read_proof(path)?.is_some_and(|proof| proof.first) {
+        return Ok(true);
+    }
+    Ok(disk::regular(&path.join(disk::HISTORY), false)?
+        .map(|file| file.metadata().map(|info| info.len()).map_err(disk::io))
+        .transpose()?
+        .unwrap_or(0)
+        == 0)
+}
+
+pub(super) fn open_history(path: &Path) -> Result<File> {
+    let history = path.join(disk::HISTORY);
+    if let Some(file) = disk::append_at(&history, false)? {
+        return Ok(file);
+    }
+    create_initial(path)
+}
+
+pub(super) fn create_initial(path: &Path) -> Result<File> {
+    let history = path.join(disk::HISTORY);
+    if !first_marker(path)? {
+        disk::atomic(&path.join(FIRST), FIRST_MARK).map_err(as_uncertain)?;
+    }
+    disk::sync_directory(path).map_err(as_uncertain)?;
+    disk::append_at(&history, true)?.ok_or_else(|| fenced("new history file was not created"))
+}
+
+fn remove_first(path: &Path, proof: &Proof) -> Result<()> {
+    if proof.first {
+        let history = path.join(disk::HISTORY);
+        if let Some(info) = disk::optional(fs::symlink_metadata(&history)).map_err(as_uncertain)? {
+            if !info.is_file() || disk::entry_id(&info) != proof.inode || info.len() != 0 {
+                return Err(fenced("initial history changed before rollback cleanup"));
+            }
+            fs::remove_file(history)
+                .map_err(disk::io)
+                .map_err(as_uncertain)?;
+        }
+    }
+    Ok(())
+}
+
+fn clear_proof(path: &Path, first: bool) -> Result<()> {
     disk::optional(fs::remove_file(path.join(INTENT))).map_err(as_uncertain)?;
-    disk::sync_directory(path).map_err(as_uncertain)
+    disk::sync_directory(path).map_err(as_uncertain)?;
+    if first {
+        disk::optional(fs::remove_file(path.join(FIRST))).map_err(as_uncertain)?;
+        disk::sync_directory(path).map_err(as_uncertain)?;
+    }
+    Ok(())
 }
 
 fn as_uncertain(error: GatewayError) -> GatewayError {
@@ -596,6 +775,9 @@ pub(super) fn confirmed_limit(state: &State, path: &Path) -> Result<Option<u64>>
     };
     let Some(history) = disk::regular(&path.join(disk::HISTORY), false).map_err(as_uncertain)?
     else {
+        if proof.first {
+            return Ok(None);
+        }
         return Err(fenced("history inode is missing during append recovery"));
     };
     let metadata = history.metadata().map_err(disk::uncertain)?;

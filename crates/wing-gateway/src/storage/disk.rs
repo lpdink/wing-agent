@@ -118,6 +118,32 @@ pub fn entry_id(metadata: &Metadata) -> String {
     format!("{:?}", metadata.created())
 }
 
+pub(super) fn physical_id(metadata: &Metadata) -> String {
+    let birth = metadata.created().ok();
+    format!("{}:{birth:?}", entry_id(metadata))
+}
+
+#[cfg(unix)]
+pub(super) fn changed_at(metadata: &Metadata) -> Option<std::time::SystemTime> {
+    use std::{
+        os::unix::fs::MetadataExt,
+        time::{Duration, SystemTime},
+    };
+    let seconds = metadata.ctime();
+    let delta = Duration::from_secs(seconds.unsigned_abs());
+    let integral = if seconds < 0 {
+        SystemTime::UNIX_EPOCH.checked_sub(delta)?
+    } else {
+        SystemTime::UNIX_EPOCH.checked_add(delta)?
+    };
+    integral.checked_add(Duration::from_nanos(metadata.ctime_nsec().try_into().ok()?))
+}
+
+#[cfg(not(unix))]
+pub(super) fn changed_at(metadata: &Metadata) -> Option<std::time::SystemTime> {
+    metadata.modified().ok()
+}
+
 pub fn file_key(metadata: &Metadata) -> String {
     #[cfg(unix)]
     {
@@ -174,8 +200,20 @@ pub fn actual_name(path: &Path, identity: &Metadata) -> Result<String> {
 }
 
 pub fn regular(path: &Path, append: bool) -> Result<Option<File>> {
+    open_regular(path, append, append, false)
+}
+
+pub(super) fn append_at(path: &Path, new: bool) -> Result<Option<File>> {
+    open_regular(path, true, false, new)
+}
+
+fn open_regular(path: &Path, append: bool, create: bool, exclusive: bool) -> Result<Option<File>> {
     let mut options = OpenOptions::new();
-    options.read(true).append(append).create(append);
+    options
+        .read(true)
+        .append(append)
+        .create(create)
+        .create_new(exclusive);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -219,7 +257,7 @@ pub fn read_aux(path: &Path, heal: bool, strict: bool) -> Result<Option<Document
     let decoded = super::json::decode(&bytes);
     if strict && !matches!(&decoded, Ok(Some(_))) {
         return Err(uncertain(io::Error::other(
-            "invalid durable inbox checkpoint",
+            "invalid durable history recovery marker",
         )));
     }
     match decoded? {
@@ -235,8 +273,24 @@ pub fn read_aux(path: &Path, heal: bool, strict: bool) -> Result<Option<Document
 }
 
 pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".wing-write-")
+    atomic_write(path, bytes, false)
+}
+
+pub(super) fn atomic_visible(path: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_write(path, bytes, true)
+}
+
+fn atomic_write(path: &Path, bytes: &[u8], visible: bool) -> Result<()> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".wing-write-");
+    #[cfg(unix)]
+    if visible {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+    #[cfg(not(unix))]
+    let _ = visible;
+    let mut tmp = builder
         .tempfile_in(path.parent().expect("storage file has a parent"))
         .map_err(io)?;
     tmp.write_all(bytes).map_err(io)?;
@@ -253,19 +307,46 @@ pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn clean_atomic_temps(path: &Path) -> Result<()> {
+    let Some(entries) = directory_entries(path)? else {
+        return Ok(());
+    };
+    for entry in entries {
+        let entry = entry.map_err(io)?;
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix(".wing-write-"))
+            .is_some_and(|suffix| {
+                suffix.len() == 6 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            })
+            && entry.file_type().map_err(io)?.is_file()
+        {
+            optional(fs::remove_file(entry.path()))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn write_object(path: &Path, data: &Document) -> Result<()> {
     super::json::check_depth(data)?;
     let bytes =
         serde_json::to_vec(data).map_err(|_| invalid("cannot encode storage JSON object"))?;
-    atomic(path, &bytes)
+    atomic_visible(path, &bytes)
 }
 
 /// Persists directory entries after an atomic write or a move.
 pub fn sync_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
-    File::open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(io)?;
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)
+            .and_then(|file| file.sync_all())
+            .map_err(io)?;
+    }
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
@@ -280,23 +361,34 @@ pub fn first_title(row: &Document) -> Option<&str> {
     {
         return None;
     }
-    row.get("content")
-        .and_then(Value::as_str)
-        .and_then(|text| text.lines().find(|line| !line.trim().is_empty()))
+    row.get("content").and_then(Value::as_str).and_then(|text| {
+        text.split([
+            '\n', '\r', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}',
+            '\u{2029}',
+        ])
+        .find(|line| !line.trim_matches(python_space).is_empty())
+    })
+}
+
+fn python_space(value: char) -> bool {
+    value.is_whitespace() || matches!(value, '\u{1c}'..='\u{1f}')
+}
+
+pub(super) fn display_title(line: &str) -> String {
+    line.split(python_space)
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(100)
+        .collect()
 }
 
 pub fn title(rows: impl Iterator<Item = Document>) -> Option<String> {
     let mut image = false;
     for row in rows {
         if let Some(line) = first_title(&row) {
-            return Some(
-                line.split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(100)
-                    .collect(),
-            );
+            return Some(display_title(line));
         }
         image |= row.get("role").and_then(Value::as_str) == Some("user")
             && !matches!(
@@ -311,14 +403,74 @@ pub fn title(rows: impl Iterator<Item = Document>) -> Option<String> {
     image.then(|| "[image message]".into())
 }
 
+#[cfg(test)]
 pub fn history_payload(records: &[Document]) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    for record in records {
-        serde_json::to_writer(&mut bytes, record)
-            .map_err(|_| invalid("cannot encode history batch"))?;
-        bytes.push(b'\n');
+    Ok(encode_history(records, None)?.bytes)
+}
+
+pub(super) struct EncodedHistory {
+    bytes: Vec<u8>,
+    pub(super) budget: super::executor::ByteLease,
+}
+
+impl std::ops::Deref for EncodedHistory {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
     }
-    Ok(bytes)
+}
+
+impl EncodedHistory {
+    #[cfg(test)]
+    pub fn for_test(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            budget: super::executor::ByteLease::new(None),
+        }
+    }
+}
+
+pub(super) fn encode_history(
+    records: &[Document],
+    pool: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+) -> Result<EncodedHistory> {
+    struct Encoder(EncodedHistory);
+    impl Write for Encoder {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let size = self.0.bytes.len().saturating_add(bytes.len());
+            self.0.budget.reserve(size).map_err(io::Error::other)?;
+            if size > self.0.bytes.capacity() {
+                let capacity = size.div_ceil(64 * 1024) * (64 * 1024);
+                self.0
+                    .bytes
+                    .try_reserve_exact(capacity - self.0.bytes.len())
+                    .map_err(io::Error::other)?;
+            }
+            self.0.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut encoder = Encoder(EncodedHistory {
+        bytes: Vec::new(),
+        budget: super::executor::ByteLease::new(pool),
+    });
+    for record in records {
+        serde_json::to_writer(&mut encoder, record).map_err(|error| {
+            if error.is_io() {
+                super::executor::overloaded()
+            } else {
+                invalid("cannot encode history batch")
+            }
+        })?;
+        encoder
+            .write_all(b"\n")
+            .map_err(|_| super::executor::overloaded())?;
+    }
+    Ok(encoder.0)
 }
 
 pub trait HistoryFile: Read + Write + Seek {
@@ -359,10 +511,7 @@ pub fn append(
     let separator = needs_separator(file, start)?;
     *confirmed = Some(start);
     let write = if separator {
-        let mut batch = Vec::with_capacity(payload.len() + 1);
-        batch.push(b'\n');
-        batch.extend_from_slice(payload);
-        file.write_all(&batch)
+        file.write_all(b"\n").and_then(|()| file.write_all(payload))
     } else {
         file.write_all(payload)
     };
