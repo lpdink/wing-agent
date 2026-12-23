@@ -175,11 +175,12 @@ async fn shared_registry_routes_and_real_workspace_tools() {
         "LLM name collision: 'Write' is claimed by both Write and a.sdk.Write"
     );
 
-    let remote_write = bound_request(
+    let mut remote_write = bound_request(
         &tools,
         "a.sdk.Write",
         json!({"path":"bad-local.txt","content":"must stay remote"}),
     );
+    remote_write.workspace = Some(f.workspace().into());
     let result = launch(&tools, remote_write, CancellationToken::new());
     let (write, receipt) = queued(&mut queue).await;
     assert_eq!(write.call.name, "Write");
