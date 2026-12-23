@@ -2299,3 +2299,130 @@ async fn database_queue_timeout_does_not_increment_sqlite_busy() {
     assert!(ops.audit.shutdown().await.is_err());
     audit.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn scrape_workers_are_bounded_and_panic_is_visible() {
+    struct ScrapeGate {
+        started: Semaphore,
+        release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl MetricsSource for ScrapeGate {
+        fn snapshot(&self) -> RuntimeMetrics {
+            self.started.add_permits(1);
+            let (done, signal) = &*self.release;
+            let guard = done.lock().unwrap();
+            drop(signal.wait_while(guard, |done| !*done).unwrap());
+            panic!("injected collector failure");
+        }
+        fn in_setup_mode(&self) -> bool {
+            false
+        }
+        fn database_ready(&self) -> Option<bool> {
+            Some(true)
+        }
+    }
+
+    let source = Arc::new(ScrapeGate {
+        started: Semaphore::new(0),
+        release: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+    });
+    let router = routes(new_ops(FileDb::empty()), source.clone());
+    let a = tokio::spawn({
+        let router = router.clone();
+        async move { get(&router, "/metrics").await }
+    });
+    let b = tokio::spawn({
+        let router = router.clone();
+        async move { get(&router, "/metrics").await }
+    });
+    source.started.acquire_many(2).await.unwrap().forget();
+    let over = get(&router, "/metrics").await;
+    let (done, signal) = &*source.release;
+    *done.lock().unwrap() = true;
+    signal.notify_all();
+    assert_eq!(over.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(a.await.unwrap().status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(b.await.unwrap().status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let head = router
+        .oneshot(
+            Request::builder()
+                .method("HEAD")
+                .uri("/api/usage")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(head.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(head.headers()[axum::http::header::ALLOW], "GET");
+}
+
+#[tokio::test]
+async fn maintenance_rejects_wrong_storage_and_duplicate_terminal_binding() {
+    struct Terminals;
+    #[async_trait]
+    impl TerminalReaper for Terminals {
+        async fn reap(&self, _: Duration, _: &CancellationToken) -> Result<()> {
+            panic!("a stopped owner must not reap terminals")
+        }
+    }
+    let db = FileDb::fixture();
+    let open = || {
+        crate::storage::open(
+            crate::boundary::config::Paths {
+                core: db.directory.path().to_path_buf(),
+                sessions: db.directory.path().join("sessions"),
+            },
+            CancellationToken::new(),
+        )
+    };
+    let storage = Arc::new(open().await.unwrap());
+    let another = FileDb::empty();
+    let wrong = Arc::new(
+        crate::storage::open(
+            crate::boundary::config::Paths {
+                core: another.directory.path().to_path_buf(),
+                sessions: another.directory.path().join("sessions"),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap(),
+    );
+    let invalid_config = config_from(
+        json!({"sessions":{"eviction":{"sweep_interval_seconds":0}}})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    let invalid = real_dependencies(&storage, invalid_config);
+    let deps = real_dependencies(&storage, config(true));
+    let ops = Ops::new(
+        deps.config.clone(),
+        deps.database.clone(),
+        db.read_lane(None),
+    )
+    .unwrap();
+    assert!(
+        matches!(Maintenance::new(ops.clone(), &invalid, vec![]), Err(e) if e.kind == ErrorKind::InvalidInput)
+    );
+    let maintenance = Maintenance::new(ops, &deps, vec![]).unwrap();
+    assert_eq!(
+        maintenance.bind_storage(wrong.clone()).unwrap_err().kind,
+        ErrorKind::InvalidInput
+    );
+    maintenance.bind_terminals(Arc::new(Terminals)).unwrap();
+    assert_eq!(
+        maintenance
+            .bind_terminals(Arc::new(Terminals))
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    let stop = CancellationToken::new();
+    stop.cancel();
+    maintenance.run(stop).await.unwrap();
+    wrong.shutdown.shutdown().await.unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+}
