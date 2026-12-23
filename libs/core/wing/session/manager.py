@@ -27,7 +27,7 @@ from typing import Literal, Protocol, TYPE_CHECKING
 
 from wing.agent.dream import DreamSettings
 from wing.attribution import validate_origin_session_id
-from wing.audit import AuditRecorder
+from wing.audit import audit_recorder
 from wing.chain import TrackedList
 from wing.context.cache_store import CacheStore
 from wing.common.logger import log, log_excerpt
@@ -236,7 +236,6 @@ class SessionManager:
         self._stores = stores
         self._default_backend = default_backend
         self._list_observer = list_observer
-        self._audit = AuditRecorder()
         self._archive_notification_batches = 0
         self._archive_notification_pending = False
 
@@ -1793,7 +1792,7 @@ class SessionManager:
             sender=sender,
         )
         if tool_call_id is not None:
-            self._audit.record_user_message(
+            audit_recorder.record_user_message(
                 session.session_id,
                 created_at=datetime.now(),
                 origin_session_id=origin_session_id,

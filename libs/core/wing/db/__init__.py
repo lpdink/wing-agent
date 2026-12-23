@@ -4,7 +4,7 @@
 进程级旁路数据（审计行、唤醒触发器、缓存账本）。**打开失败即降级**（``ready=False``），
 读写作 no-op——DB 坏了不能把网关带崩。
 
-生命周期：进程单例、懒打开；组合根收尾时 ``close_database()``（幂等）。
+默认连接为懒打开的进程单例。网关审计线程的独立连接先于 ``close_database()`` 关闭。
 """
 
 from __future__ import annotations

@@ -241,3 +241,43 @@ async def test_list_subscription_token_belongs_to_one_connection(probe: Probe) -
             assert (await watch.expect_status(session.session_id, "idle"))["name"] == (
                 "listed for both subscribers"
             )
+
+
+async def test_subscribe_while_turn_is_running(probe: Probe) -> None:
+    probe.register(MODEL, Turn.of(text="done"))
+    session = await probe.session(model=MODEL)
+    async with connect(ws_url(probe.env.gateway_url), proxy=None) as ws:
+        watch = ListWatch(ws, session.driver.http, json.loads(await ws.recv()))
+        with probe.provider.hold_first_content(MODEL) as reached:
+            await session.send("live snapshot")
+            await asyncio.wait_for(reached.wait(), 5)
+            await watch.subscribe(1)
+            assert watch.rows[session.session_id]["status"] == "working"
+            await watch.assert_snapshot_parity()
+        await watch.expect_status(session.session_id, "idle")
+        await watch.assert_snapshot_parity()
+
+
+async def test_unreadable_metadata_rejects_snapshot_then_recovers(probe: Probe) -> None:
+    probe.register(MODEL, Turn.of(text="ok"))
+    session = await probe.session(model=MODEL)
+    await session.chat("visible")
+    metadata = session.session_dir / "metadata.json"
+    async with connect(ws_url(probe.env.gateway_url), proxy=None) as ws:
+        watch = ListWatch(ws, session.driver.http, json.loads(await ws.recv()))
+        await watch.subscribe(1)
+        assert session.session_id in watch.rows
+        saved = metadata.rename(metadata.with_suffix(".saved"))
+        metadata.mkdir()
+        try:
+            with pytest.raises(DriverHttpError) as listing:
+                await watch.http.request("GET", BASE)
+            assert listing.value.status == 503
+            with pytest.raises(DriverHttpError) as failure:
+                await watch.subscribe(2)
+            assert failure.value.status == 503
+        finally:
+            metadata.rmdir()
+            saved.rename(metadata)
+        await watch.subscribe(3)
+        assert session.session_id in watch.rows

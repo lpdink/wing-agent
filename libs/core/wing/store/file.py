@@ -102,18 +102,24 @@ class ArchiveCorrupt(OSError):
     """
 
 
-def _history_file(session_dir: Path) -> Path | None:
+def _history_file(session_dir: Path, *, strict_io: bool = False) -> Path | None:
     """会话目录里的 history（**只认两个精确名字**）：plain 优先，其次 ``.gz``。
 
     ``history.jsonl.tmp``（压缩 / 解压的中间态）不算——它随时可能被半途删掉，
     认它等于把一个内部临时文件当成会话内容。plain 优先是崩溃安全的那条规则：
     plain 还在 = 压缩尚未收尾，plain 是唯一事实源。
     """
-    plain = session_dir / FileMessageLog._HISTORY
-    if plain.exists():
-        return plain
-    gz = session_dir / FileMessageLog._HISTORY_GZ
-    return gz if gz.exists() else None
+    for name in (FileMessageLog._HISTORY, FileMessageLog._HISTORY_GZ):
+        path = session_dir / name
+        if strict_io:
+            try:
+                path.stat()
+            except FileNotFoundError:
+                continue
+            return path
+        if path.exists():
+            return path
+    return None
 
 
 def _iter_records(lines: Iterable[bytes]) -> Iterator[dict[str, Any]]:
@@ -575,7 +581,7 @@ class FileSessionStore(SessionStore):
         return self._load_metadata_at(self._session_dir(session_id), session_id)
 
     def _load_metadata_at(
-        self, session_dir: Path, session_id: str
+        self, session_dir: Path, session_id: str, *, strict_io: bool = False
     ) -> SessionMetadata | None:
         """按**目录**读取 metadata（live / 归档区共用；session_id 只用于日志）。
 
@@ -597,10 +603,10 @@ class FileSessionStore(SessionStore):
         path = session_dir / self._METADATA
         try:
             st = path.stat()
-        except OSError:
-            # 文件不存在 / 不可 stat：与旧的 ``path.exists()`` 同一条出口
-            # （None，不打 warning）。目录被删 / 归档 rename 走了 → 顺手把
-            # 旧条目丢掉（否则那个目录的条目要等下一次 list_summaries 裁剪）。
+        except OSError as exc:
+            # 列表投影不能把临时读失败当成会话已删除。
+            if strict_io and not isinstance(exc, FileNotFoundError):
+                raise
             self._forget_metadata(session_dir)
             return None
         key = (st.st_mtime_ns, st.st_size, st.st_ino)
@@ -609,7 +615,12 @@ class FileSessionStore(SessionStore):
         if hit is None or hit[:3] != key:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                self._forget_metadata(session_dir)
+                return None
             except Exception as e:
+                if strict_io and isinstance(e, OSError):
+                    raise
                 # 损坏 → **不入缓存**：每次请求重新解析并重新告警（与缓存之前
                 # 逐字相同），不会变成「每进程只警告一次」。
                 self._corrupt_metadata(session_dir, session_id, path, e)
@@ -1030,8 +1041,11 @@ class FileSessionStore(SessionStore):
 
     def read_summary(self, session_id: str) -> SessionSummary | None:
         session_dir = self._session_dir(session_id)
-        metadata = self.load_metadata(session_id) or SessionMetadata()
-        if not self._has_session_content(session_dir, metadata):
+        metadata = (
+            self._load_metadata_at(session_dir, session_id, strict_io=True)
+            or SessionMetadata()
+        )
+        if not self._has_session_content(session_dir, metadata, strict_io=True):
             return None
         return SessionSummary(
             id=session_id,
@@ -1044,19 +1058,10 @@ class FileSessionStore(SessionStore):
         )
 
     def _first_user_message(self, session_id: str) -> str | None:
-        """会话标题回退素材（截断 100 字符）；规则见 ``first_user_title``。
-
-        流式：命中即停——标题只用这一条文本，不把整份历史读进内存；解析与
-        "跳过损坏行"复用 ``MessageLog.iter_all``，不另写一份。日志不可读
-        返回 None（上层按"无标题"处理）。
-
-        异常集用 ``UNREADABLE_HISTORY_ERRORS``：live 区的 history 永远是 plain，
-        压缩形态的专属异常（``EOFError`` / ``zlib.error``）正常不会出现，这里
-        只是与归档读口同一组兜底；记账只在**归档**读口做（见下一个方法）。
-        """
+        """列表标题按首条用户消息回退。暂时的 I/O 失败必须传给订阅层触发重试。"""
         try:
             return first_user_title(self.open_log(session_id).iter_all())
-        except UNREADABLE_HISTORY_ERRORS:
+        except _CORRUPT_HISTORY_ERRORS:
             return None
 
     def _first_user_message_at(self, session_dir: Path) -> str | None:
@@ -1449,7 +1454,11 @@ class FileSessionStore(SessionStore):
         return self._scan_archive_entries(skip=known, adopt=True)
 
     def _has_session_content(
-        self, session_dir: Path, metadata: SessionMetadata | None
+        self,
+        session_dir: Path,
+        metadata: SessionMetadata | None,
+        *,
+        strict_io: bool = False,
     ) -> bool:
         """归档准入、归档索引重建和列表候选共用此判据。
 
@@ -1458,7 +1467,7 @@ class FileSessionStore(SessionStore):
         """
         if metadata is not None and (metadata.session_name or metadata.tags):
             return True
-        return _history_file(session_dir) is not None
+        return _history_file(session_dir, strict_io=strict_io) is not None
 
     # ── 归档索引（内部）───────────────────────
 

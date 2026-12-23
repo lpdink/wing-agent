@@ -22,6 +22,7 @@ import asyncio
 from wing.agent import SessionBusyError
 from wing.agent.event_sink import emit_best_effort
 from wing.aside import AsideResult, btw_spec
+from wing.audit import audit_recorder
 from wing.event import (
     BUSY_STATES,
     BranchTargetInfo,
@@ -538,6 +539,8 @@ class WingRuntime:
         （`ensure_usage_rollup`），卷建不起来就回退现算。异常按 service 层惯例：
         ``ValueError`` = 输入语义非法，``LookupError`` = 会话在库里没有任何痕迹。
         """
+        # HTTP 查询已在工作线程。只等待本次读取之前的审计，不让持续写入拖住查询。
+        audit_recorder.flush()
         return build_usage_report(
             since=since,
             until=until,
@@ -568,8 +571,8 @@ class WingRuntime:
 
         回填要扫三张 ``audit_*``（温 ~90 ms / 冷 ~0.55 s，700 MB 库）——放进
         ``to_thread``，**调用线程**（事件循环）不等它跑完（与目录回填同一条纪律）。
-        注意：回填事务期间 ``Database`` 的门面锁整段被持有，其它线程的 DB 访问（含
-        事件循环线程上的审计写入）仍会等它——这是它只在 ``built=0`` 的那一次发生的
+        注意：回填事务期间 ``Database`` 的门面锁整段被持有，其它共享连接的操作和独立连接的写入
+        仍会等它——这是它只在 ``built=0`` 的那一次发生的
         原因（``built=1`` 时只是一条 meta 读，幂等短路）。
 
         Returns:

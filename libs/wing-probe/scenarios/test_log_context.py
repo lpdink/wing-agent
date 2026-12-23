@@ -17,10 +17,9 @@ from __future__ import annotations
 
 import asyncio
 import re
-import time
-from pathlib import Path
 
 import pytest
+from _log_helpers import wait_for_log
 
 from wing_probe import Probe, Turn
 
@@ -35,23 +34,6 @@ SUMMARY_TEXT = "Task: answer the user. State: one turn done. Next: continue."
 _STAMP = r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}"
 
 
-def _daily_log(probe: Probe) -> Path:
-    """当日日志（``new.log`` 始终指向活跃文件，逐条 flush）。"""
-    return probe.env.wing_home / "core" / "logs" / "new.log"
-
-
-async def _wait_for_lines(probe: Probe, pattern: re.Pattern[str]) -> str:
-    """轮询日志直到 ``pattern`` 命中（拆解跑在独立任务里，落日志略滞后）。"""
-    deadline = time.monotonic() + 10.0
-    content = ""
-    while time.monotonic() < deadline:
-        content = _daily_log(probe).read_text(encoding="utf-8")
-        if pattern.search(content):
-            return content
-        await asyncio.sleep(0.05)
-    raise AssertionError(f"log line never appeared; tail:\n{content[-2000:]}")
-
-
 @pytest.mark.probe_env(models=[LOG_MODEL])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
@@ -64,11 +46,15 @@ async def test_turn_logs_carry_correlation_and_relative_path(probe: Probe) -> No
     result = await session.watch.expect("turn_result", within=15)
     assert result.data["subtype"] == "success", result.data
 
-    content = _daily_log(probe).read_text(encoding="utf-8")
-
     # 完整行形态：`时间 - INFO - [<sid> <rid>] - wing/provider/... - 消息`。
     # request_id 是本轮 ClientRequest 的 id——与日志逐字一致才算"从上下文读到"。
     correlation = rf"\[{re.escape(session.session_id)} {re.escape(request_id)}\]"
+    content = await wait_for_log(
+        probe,
+        re.compile(
+            rf"{correlation} - wing/provider/openai/provider\.py:\d+ - \[DONE\]"
+        ),
+    )
     assert re.search(
         rf"^{_STAMP} - INFO - {correlation} - "
         rf"wing/provider/openai/provider\.py:\d+ - "
@@ -78,6 +64,10 @@ async def test_turn_logs_carry_correlation_and_relative_path(probe: Probe) -> No
     ), content
 
     # turn 级绑定同样生效（不止 provider 层）：react_loop 的行也带同一条关联段。
+    content = await wait_for_log(
+        probe,
+        re.compile(rf"{correlation} - wing/agent/react_loop\.py:\d+ - "),
+    )
     assert re.search(
         rf"^{_STAMP} - INFO - {correlation} - wing/agent/react_loop\.py:\d+ - ",
         content,
@@ -129,6 +119,20 @@ async def test_compact_and_release_logs_carry_session(probe: Probe) -> None:
         rf"Session evicted: {sid} \(released\)$",
         re.MULTILINE,
     )
-    content = await _wait_for_lines(probe, evict_line)
+    content = await wait_for_log(probe, evict_line)
     assert compact_line.search(content), content
     assert evict_line.search(content), content
+
+
+@pytest.mark.probe_env(models=[LOG_MODEL])
+@pytest.mark.asyncio
+async def test_parallel_turns_keep_their_own_log_context(probe: Probe) -> None:
+    probe.register(LOG_MODEL, Turn.of(text="one"), Turn.of(text="two"))
+    sessions = [await probe.session(model=LOG_MODEL) for _ in range(2)]
+    requests = await asyncio.gather(*(session.send("parallel") for session in sessions))
+    for session, request in zip(sessions, requests, strict=True):
+        line = re.compile(
+            rf"\[{re.escape(session.session_id)} {re.escape(request)}\] - "
+            rf"wing/provider/openai/provider\.py:\d+ - \[DONE\]"
+        )
+        await wait_for_log(probe, line)

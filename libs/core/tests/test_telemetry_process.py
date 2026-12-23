@@ -211,6 +211,8 @@ def test_error_vocabulary_filters_unknown_pairs(monkeypatch, caplog):
         "worker": ("undead", "died", "turn_crash"),
         "store": ("write_uncertain", "sealed_drop", "aux_corrupt", "archive_corrupt"),
         "db": (
+            "audit_dropped",
+            "audit_unavailable",
             "degraded",
             "busy",
             "write_failed",

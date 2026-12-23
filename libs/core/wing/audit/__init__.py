@@ -10,9 +10,11 @@ DB 打不开时整个审计静默降级（``wing.db`` 的 ``ready=False``），�
 from __future__ import annotations
 
 from wing.audit.recorder import AuditRecorder
+from wing.audit.writer import AuditUnavailable
 
-__all__ = ["AuditRecorder", "install"]
+__all__ = ["AuditRecorder", "AuditUnavailable", "audit_recorder", "install"]
 
+audit_recorder = AuditRecorder()
 _installed = False
 
 
@@ -28,5 +30,5 @@ def install() -> None:
 
     from wing.event_bus import event_bus
 
-    event_bus.subscribe(AuditRecorder().on_event)
+    event_bus.subscribe(audit_recorder.on_event)
     _installed = True

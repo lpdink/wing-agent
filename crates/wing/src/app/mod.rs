@@ -1111,7 +1111,16 @@ impl App {
 
             // Toast overlay (rendered last, on top of everything).
             let mut toast_area: Option<Rect> = None;
-            if let Some(ref toast) = self.toast {
+            let watch_warning = self
+                .session_sidebar
+                .watch_failing()
+                .then(|| Toast::persistent("会话列表更新失败，重试中…", ToastKind::Warning));
+            if let Some(toast) = self
+                .toast
+                .as_ref()
+                .filter(|t| !t.is_expired())
+                .or(watch_warning.as_ref())
+            {
                 toast_area = render_toast(toast, main, frame.buffer_mut(), &palette);
                 // The toast paints over the chat band (top-right, below the
                 // status bar): its cells are gone, so the link hit boxes under

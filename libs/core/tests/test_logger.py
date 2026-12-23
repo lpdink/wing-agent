@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 from collections.abc import Iterator
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -23,6 +24,7 @@ import pytest
 
 from wing.common.logger import (
     RETENTION_DAYS,
+    _LogQueue,
     LogContextProvider,
     install_loop_exception_logger,
     setup_logger,
@@ -51,8 +53,15 @@ def _restore_logger():
     logger.propagate = propagate
 
 
+def _queue() -> _LogQueue:
+    handler = logging.getLogger("wing").handlers[0]
+    assert isinstance(handler, _LogQueue)
+    return handler
+
+
 def _log(message: str) -> None:
     logging.getLogger("wing").info(message)
+    _queue().flush()
 
 
 def test_import_has_no_side_effects(tmp_path: Path) -> None:
@@ -118,7 +127,8 @@ def test_rotation_at_local_midnight(tmp_path: Path, _restore_logger) -> None:
 def test_restart_appends_to_same_day_file(tmp_path: Path, _restore_logger) -> None:
     now = datetime(2026, 9, 8, 10, 0, 0)
     setup_logger(log_dir=tmp_path, now=lambda: now)
-    _log("before restart")
+    logging.getLogger("wing").info("before restart")
+    _queue().close()
 
     # Simulate a gateway restart on the same day.
     setup_logger(log_dir=tmp_path, now=lambda: now)
@@ -224,13 +234,15 @@ def test_relpath_is_cached_per_source_file(tmp_path: Path, _restore_logger) -> N
     assert f" - {outside_path}:7 - " in outside
 
 
-def _production_formatter(logger: logging.Logger):
+def _production_formatter():
     """取 setup_logger 挂上的 formatter（= 生产 root 计算逻辑本体）。"""
     from wing.common.logger import _PathFormatter
 
+    listener = _queue().listener
+    assert listener is not None
     return next(
         handler.formatter
-        for handler in logger.handlers
+        for handler in listener.handlers
         if isinstance(handler.formatter, _PathFormatter)
     )
 
@@ -257,7 +269,7 @@ def test_package_files_render_relative_to_wing_package(
     ——root 的正确性必须由生产表达式负责，而不是测试里复刻的近似式。
     """
     setup_logger(log_dir=tmp_path)
-    formatter = _production_formatter(_restore_logger)
+    formatter = _production_formatter()
 
     provider_file = (
         Path(__file__).resolve().parents[1]
@@ -401,6 +413,7 @@ def test_loop_exception_logs_never_correlate(
             reset_request_context(token)
     finally:
         loop.close()
+        _queue().flush()
 
     content = (tmp_path / "new.log").read_text(encoding="utf-8")
     assert "asyncio unhandled" in content
@@ -423,7 +436,9 @@ def test_setup_logger_survives_missing_stdout(
 
     setup_logger(log_dir=tmp_path)  # 不抛即通过
 
-    console = logging.getLogger("wing").handlers[0]
+    listener = _queue().listener
+    assert listener is not None
+    console = listener.handlers[0]
     assert isinstance(console, logging.StreamHandler)
 
 
@@ -479,3 +494,81 @@ class TestLoopExceptionLogger:
     def test_no_running_loop_is_a_noop(self) -> None:
         """无运行中的事件循环时静默跳过（库导入零副作用）。"""
         install_loop_exception_logger()  # 不抛即通过
+
+
+def test_slow_output_does_not_block_producers(
+    tmp_path: Path, _restore_logger, monkeypatch
+):
+    from wing.common.logger import _DailyFileHandler
+
+    entered = threading.Event()
+    release = threading.Event()
+    original = _DailyFileHandler.emit
+    threads = []
+
+    def slow_emit(self, record):
+        threads.append(threading.get_ident())
+        entered.set()
+        release.wait(5)
+        original(self, record)
+
+    monkeypatch.setattr(_DailyFileHandler, "emit", slow_emit)
+    clock = [datetime(2026, 9, 8, 23, 59)]
+    logger = setup_logger(
+        log_dir=tmp_path, context=get_request_context, now=lambda: clock[0]
+    )
+    try:
+        logger.info("first")
+        assert entered.wait(2)
+        assert threads[0] != threading.get_ident()
+        active = _queue()
+        setup_logger(
+            level="ERROR",
+            log_dir=tmp_path,
+            context=get_request_context,
+            now=active._now,
+        )
+        assert _queue() is active and active.console.level == logging.ERROR
+        token = set_request_context(session_id="caller")
+        try:
+            logger.info("queued")
+        finally:
+            reset_request_context(token)
+        clock[0] += timedelta(minutes=1)
+        logger.info("tomorrow")
+    finally:
+        release.set()
+    setup_logger(log_dir=tmp_path, now=lambda: clock[0])
+    yesterday = (tmp_path / "wing_2026-09-08.log").read_text()
+    assert "[caller]" in yesterday and yesterday.endswith("queued\n")
+    assert (tmp_path / "new.log").read_text().endswith("tomorrow\n")
+
+
+def test_full_log_queue_reserves_warnings_and_reports_drops(
+    tmp_path, _restore_logger, monkeypatch
+):
+    from wing.common import logger as module
+
+    monkeypatch.setattr(module, "_LOG_CAPACITY", 3)
+    monkeypatch.setattr(module, "_WARNING_RESERVE", 1)
+    logger = setup_logger(log_dir=tmp_path)
+    handler = _queue()
+    handler.daily.acquire()
+    try:
+        for i in range(20):
+            logger.debug("debug %d", i)
+        logger.warning("reserved")
+        for i in range(20):
+            logger.error("overload %d", i)
+        assert handler._records.qsize() <= 3
+    finally:
+        handler.daily.release()
+    handler.close()
+    # 热重载前已取得旧 handler 的线程不能把迟到记录放到停止标记之后。
+    handler.enqueue(
+        logging.LogRecord("wing", logging.ERROR, __file__, 1, "late", (), None)
+    )
+    assert handler._records.empty()
+    text = (tmp_path / "new.log").read_text()
+    assert "reserved" in text
+    assert text.count("log queue overloaded, dropped") == 1

@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
+from wing.audit import AuditUnavailable
 from wing.gateway.protocol import UsageResponse
 from wing.metrics import GROUP_BY_VALUES, MAX_LIMIT
 
@@ -98,6 +99,8 @@ def _usage_response(
             tree=tree,
             limit=limit,
         )
+    except AuditUnavailable as e:
+        raise HTTPException(status_code=503, detail=str(e)) from None
     except LookupError as e:
         raise HTTPException(status_code=404, detail=str(e)) from None
     except ValueError as e:
