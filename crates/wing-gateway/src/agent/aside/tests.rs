@@ -635,12 +635,22 @@ async fn real_loopback() {
     .await
     .unwrap();
     let reload = service.reload().await.unwrap();
-    assert!(reload.ok);
+    assert!(!reload.ok);
     assert!(
         reload
             .results
             .iter()
             .any(|step| step.name == "config.yaml" && step.ok)
+    );
+    assert_eq!(
+        reload
+            .results
+            .iter()
+            .filter(|step| !step.ok)
+            .map(|step| (step.name, step.detail.as_deref()))
+            .collect::<Vec<_>>(),
+        ["provider", "skills & rules", "log level"]
+            .map(|name| (name, Some("configuration step has no runtime owner")))
     );
     paused_log.release.add_permits(1);
     let open_result = open_task.await.unwrap();
