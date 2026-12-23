@@ -21,7 +21,12 @@ async fn explicit_ticket_outcomes_cover_success_cancel_stale_and_memory() {
         (SessionBackend::File, &storage.file),
         (SessionBackend::Memory, &storage.memory),
     ] {
-        let child = store.claim("sessions", &token).await.unwrap();
+        let sid = if backend == SessionBackend::File {
+            "file-session"
+        } else {
+            "memory-session"
+        };
+        let child = store.claim(sid, &token).await.unwrap();
         store
             .save_metadata(&child, record("metadata"), &token)
             .await
@@ -42,7 +47,7 @@ async fn explicit_ticket_outcomes_cover_success_cancel_stale_and_memory() {
                 .verify_append(backend, &child, &ticket, &token)
                 .await
                 .unwrap(),
-            AppendOutcome::RolledBack
+            AppendOutcome::Uncertain
         );
         assert_eq!(
             attempt.commit(&cancelled).await.unwrap_err().kind,
@@ -123,7 +128,7 @@ async fn explicit_ticket_outcomes_cover_success_cancel_stale_and_memory() {
             AppendOutcome::RolledBack
         );
         if backend == SessionBackend::File {
-            storage.file.archive("sessions", &token).await.unwrap();
+            storage.file.archive(sid, &token).await.unwrap();
             assert_eq!(
                 storage
                     .verify_append(backend, &child, &ticket, &token)
@@ -131,7 +136,7 @@ async fn explicit_ticket_outcomes_cover_success_cancel_stale_and_memory() {
                     .unwrap(),
                 AppendOutcome::Uncertain
             );
-            storage.file.restore("sessions", &token).await.unwrap();
+            storage.file.restore(sid, &token).await.unwrap();
         }
     }
     assert!(!paths.sessions.join("sessions/owner_inbox.json").exists());
@@ -334,26 +339,21 @@ async fn persisted_intent_fences_cold_reopen_and_malformed_evidence_stays_fenced
             .unwrap()
             .is_none()
     );
-    assert_eq!(
-        reopened
-            .pending_append(backend, &new, &token)
-            .await
-            .unwrap(),
-        Some(proof.candidate.clone())
-    );
-    assert_eq!(
-        reopened
-            .recover_append(
-                backend,
-                &new,
-                &proof.candidate,
-                AppendRecovery::Confirm,
-                &token
-            )
-            .await
-            .unwrap(),
-        AppendOutcome::Committed
-    );
+    let pending = reopened
+        .pending_append(backend, &new, &token)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending, proof.candidate);
+    for action in [AppendRecovery::Confirm, AppendRecovery::RollBack] {
+        assert_eq!(
+            reopened
+                .recover_append(backend, &new, &pending, action, &token)
+                .await
+                .unwrap(),
+            AppendOutcome::Committed
+        );
+    }
     assert_eq!(
         log.records(token.clone())
             .await
@@ -463,4 +463,230 @@ async fn dropping_receivers_preserves_started_commit_and_cancels_unstarted_attem
         .unwrap();
     assert_eq!(rows, [record("initial"), record("started")]);
     storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_ack_survives_waiter_drop_and_a_second_recovery() {
+    use std::{sync::mpsc, time::Duration};
+    let (_root, paths, storage, token) = fixture().await;
+    let backend = SessionBackend::File;
+    let session = storage.file.claim("ack", &token).await.unwrap();
+    let log = storage
+        .tracked_history(backend, &session, &token)
+        .await
+        .unwrap();
+    log.history
+        .append(vec![record("base")], &token)
+        .await
+        .unwrap();
+    let dir = paths.sessions.join("ack");
+    let first = log.prepare(vec![record("first")]).unwrap();
+    let first_ticket = first.ticket();
+    let first_dir = dir.clone();
+    first
+        .commit_with(&token, move |state, _, _, proof, bytes| {
+            let mut file = SyncFile::open(first_dir.join(disk::HISTORY), vec![SyncAction::Failure]);
+            file.fail_truncate = true;
+            write_marked(state, &first_dir, &mut file, proof, bytes)
+        })
+        .await
+        .unwrap_err();
+    let pending = storage
+        .pending_append(backend, &session, &token)
+        .await
+        .unwrap()
+        .unwrap();
+    let (settled, reached) = tokio::sync::oneshot::channel();
+    let (release, paused) = mpsc::channel();
+    let pending_in_job = pending.clone();
+    let scope = log.log.cap.clone();
+    let request = token.clone();
+    let generation = session.generation;
+    let caller = tokio::spawn(async move {
+        scope
+            .run(&request, true, move |state, path| {
+                let outcome = recover(
+                    state,
+                    path.unwrap(),
+                    pending_in_job,
+                    generation,
+                    AppendRecovery::RollBack,
+                )?;
+                settled.send(()).unwrap();
+                paused.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(outcome)
+            })
+            .await
+    });
+    reached.await.unwrap();
+    caller.abort();
+    let _ = caller.await;
+    release.send(()).unwrap();
+    assert_eq!(
+        storage
+            .recover_append(backend, &session, &pending, AppendRecovery::Confirm, &token)
+            .await
+            .unwrap(),
+        AppendOutcome::RolledBack
+    );
+
+    let second = log.prepare(vec![record("second")]).unwrap();
+    let second_ticket = second.ticket();
+    second
+        .commit_with(&token, move |state, _, _, proof, bytes| {
+            let mut file = SyncFile::open(dir.join(disk::HISTORY), vec![SyncAction::Failure]);
+            file.fail_truncate = true;
+            write_marked(state, &dir, &mut file, proof, bytes)
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        storage
+            .recover_append(
+                backend,
+                &session,
+                second_ticket.candidate(),
+                AppendRecovery::Confirm,
+                &token
+            )
+            .await
+            .unwrap(),
+        AppendOutcome::Committed
+    );
+    assert_eq!(
+        storage
+            .verify_append(backend, &session, &first_ticket, &token)
+            .await
+            .unwrap(),
+        AppendOutcome::RolledBack
+    );
+    assert_eq!(
+        storage
+            .recover_append(
+                backend,
+                &session,
+                &pending,
+                AppendRecovery::RollBack,
+                &token
+            )
+            .await
+            .unwrap(),
+        AppendOutcome::RolledBack
+    );
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cold_short_foreign_tail_and_legacy_writer_remain_fenced() {
+    use std::io::Write;
+    let (_root, paths, storage, token) = fixture().await;
+    let backend = SessionBackend::File;
+    let session = storage.file.claim("foreign", &token).await.unwrap();
+    let log = storage
+        .tracked_history(backend, &session, &token)
+        .await
+        .unwrap();
+    log.history
+        .append(vec![record("base")], &token)
+        .await
+        .unwrap();
+    let candidate = vec![record(&"x".repeat(120))];
+    let dir = paths.sessions.join("foreign");
+    let history = dir.join(disk::HISTORY);
+    let base = fs::read(&history).unwrap().len() as u64;
+    let scope = dir.clone();
+    log.log
+        .cap
+        .run(&token, true, move |state, _| {
+            let bytes = disk::history_payload(&candidate)?;
+            let path = scope.join(disk::HISTORY);
+            let mut file = disk::regular(&path, true)?.unwrap();
+            write_live_with(
+                state,
+                &scope,
+                &candidate,
+                &bytes,
+                &mut file,
+                |state, path, _, proof, bytes| {
+                    let mut file =
+                        SyncFile::open(path.join(disk::HISTORY), vec![SyncAction::Failure]);
+                    file.fail_truncate = true;
+                    write_marked(state, path, &mut file, proof, bytes)
+                },
+            )
+        })
+        .await
+        .unwrap_err();
+    let pending = storage
+        .pending_append(backend, &session, &token)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.uuids(), ["x".repeat(120)]);
+    let mut file = disk::regular(&history, true).unwrap().unwrap();
+    file.set_len(base + 8).unwrap();
+    file.write_all(&disk::history_payload(&[record("foreign")]).unwrap())
+        .unwrap();
+    file.sync_all().unwrap();
+    assert_eq!(
+        storage
+            .recover_append(
+                backend,
+                &session,
+                &pending,
+                AppendRecovery::RollBack,
+                &token
+            )
+            .await
+            .unwrap(),
+        AppendOutcome::Uncertain
+    );
+    let bytes = fs::read(&history).unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+    let cold = open(paths, CancellationToken::new()).await.unwrap();
+    let session = cold.file.resolve("foreign", &token).await.unwrap().unwrap();
+    let pending = cold
+        .pending_append(backend, &session, &token)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cold.recover_append(
+            backend,
+            &session,
+            &pending,
+            AppendRecovery::RollBack,
+            &token
+        )
+        .await
+        .unwrap(),
+        AppendOutcome::Uncertain
+    );
+    assert_eq!(fs::read(&history).unwrap(), bytes);
+    let writer = cold
+        .tracked_history(backend, &session, &token)
+        .await
+        .unwrap();
+    assert_eq!(
+        writer
+            .prepare(vec![record("new")])
+            .unwrap()
+            .commit(&token)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(
+        writer
+            .history
+            .records(token.clone())
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap(),
+        [record("base")]
+    );
+    cold.shutdown.shutdown().await.unwrap();
 }

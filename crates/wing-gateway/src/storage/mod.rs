@@ -18,8 +18,8 @@ use async_trait::async_trait;
 use crate::boundary::storage::{Database, HistorySource, SessionStore, SpillStore, StoredSession};
 use crate::boundary::{CancellationToken, Result, Shutdown, config::Paths};
 pub use session::{
-    AppendAttempt, AppendOutcome, AppendRecovery, AppendTicket, ArchiveEntry, ForkStage,
-    PendingAppend, SessionPresence, SessionSummary, TrackedHistory,
+    AppendAttempt, AppendOutcome, AppendRecovery, AppendTicket, ArchiveEntry, ForkPublishTicket,
+    ForkStage, PendingAppend, SessionPresence, SessionSummary, TrackedHistory,
 };
 pub use spill::SpillSweep;
 
@@ -258,18 +258,19 @@ async fn open_files(paths: Paths, stop: CancellationToken) -> Result<FileStorage
         .run(&stop, move || {
             fs::create_dir_all(&paths.sessions).map_err(disk::io)?;
             let sessions = paths.sessions.canonicalize().map_err(disk::io)?;
-            session::clean_startup(&sessions)?;
+            session::clean_startup(&sessions);
             fs::create_dir_all(&paths.core).map_err(disk::io)?;
             let spills = paths.core.canonicalize().map_err(disk::io)?.join("tmp");
             Ok((sessions, spills))
         })
         .await?;
     let file = Arc::new(session::Store::new(Some(sessions), jobs.clone()));
+    let memory = Arc::new(file.memory_peer());
     let spills = Arc::new(spill::Spills::new(spills, jobs.clone()));
     Ok(FileStorage {
         history: file.clone(),
         file,
-        memory: Arc::new(session::Store::new(None, jobs.clone())),
+        memory,
         spills,
         shutdown: jobs,
     })

@@ -6,11 +6,11 @@ pub use append::{
     AppendAttempt, AppendOutcome, AppendRecovery, AppendTicket, PendingAppend, TrackedHistory,
 };
 pub use archive_index::{ArchiveEntry, SessionPresence, SessionSummary};
-pub use fork::ForkStage;
 pub(super) use fork::clean_startup;
+pub use fork::{ForkPublishTicket, ForkStage};
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, Metadata},
     io,
     path::{Path, PathBuf},
@@ -50,22 +50,18 @@ pub(super) struct Store {
     sequence: Arc<AtomicU64>,
     moves: Arc<NamespaceMoves>,
     forks: Arc<Semaphore>,
-    archive_index: Arc<Mutex<()>>,
+    archive_index: Arc<AsyncMutex<()>>,
+    index_slots: Arc<Semaphore>,
+    namespace: Arc<Namespace>,
 }
 
 #[derive(Default)]
 struct NamespaceMoves {
-    gate: Mutex<()>,
     active: AtomicUsize,
     revision: AtomicU64,
 }
 
 impl NamespaceMoves {
-    fn rename(&self, source: &Path, target: &Path) -> Result<()> {
-        let _gate = lock(&self.gate)?;
-        self.rename_locked(source, target)
-    }
-
     fn rename_locked(&self, source: &Path, target: &Path) -> Result<()> {
         self.active.fetch_add(1, Ordering::SeqCst);
         let result = disk::rename_new(source, target);
@@ -76,6 +72,50 @@ impl NamespaceMoves {
 
     fn unchanged(&self, revision: u64) -> bool {
         self.active.load(Ordering::SeqCst) == 0 && self.revision.load(Ordering::SeqCst) == revision
+    }
+}
+
+struct Namespace {
+    file_root: Option<PathBuf>,
+    gate: Mutex<HashSet<String>>,
+}
+
+impl Namespace {
+    fn archive_exists(&self, id: &str) -> Result<bool> {
+        let Some(root) = &self.file_root else {
+            return Ok(false);
+        };
+        let archive = disk::archive_root(root);
+        if !disk::optional(fs::symlink_metadata(&archive))?
+            .is_some_and(|metadata| metadata.is_dir())
+        {
+            return Ok(false);
+        }
+        Ok(disk::directory(&archive.join(id))?.is_some())
+    }
+
+    fn reservation(&self, id: &str) -> Option<PathBuf> {
+        self.file_root
+            .as_ref()
+            .map(|root| root.join(".fork-staging/names").join(id))
+    }
+
+    fn reserved(&self, id: &str) -> Result<bool> {
+        let Some(path) = self.reservation(id) else {
+            return Ok(false);
+        };
+        match fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(disk::io(error)),
+        }
     }
 }
 
@@ -117,7 +157,8 @@ pub(super) struct State {
     pub lineage: Option<(String, String)>,
     memory: Memory,
     stage: Option<fork::Stage>,
-    recovered: Option<(PendingAppend, AppendOutcome)>,
+    fork_sync: Option<u64>,
+    move_sync: bool,
     intent: Option<append::Proof>,
 }
 
@@ -168,6 +209,14 @@ fn missing() -> GatewayError {
     GatewayError::new(ErrorKind::NotFound, "session not found")
 }
 
+fn write_uncertain(error: GatewayError) -> GatewayError {
+    GatewayError {
+        kind: ErrorKind::WriteUncertain,
+        detail: "session directory installed but its durability is unconfirmed".into(),
+        source: Some(error.into()),
+    }
+}
+
 fn archived() -> GatewayError {
     GatewayError::new(ErrorKind::SessionArchived, "session is archived")
 }
@@ -181,6 +230,10 @@ fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {
 impl Store {
     pub fn new(root: Option<PathBuf>, jobs: Arc<Jobs>) -> Self {
         Self {
+            namespace: Arc::new(Namespace {
+                file_root: root.clone(),
+                gate: Mutex::default(),
+            }),
             root,
             jobs,
             lanes: Arc::default(),
@@ -188,7 +241,15 @@ impl Store {
             moves: Arc::default(),
             forks: Arc::new(Semaphore::new(16)),
             archive_index: Arc::default(),
+            index_slots: Arc::new(Semaphore::new(8)),
         }
+    }
+
+    pub(super) fn memory_peer(&self) -> Self {
+        let mut memory = Self::new(None, self.jobs.clone());
+        memory.namespace = self.namespace.clone();
+        memory.forks = self.forks.clone();
+        memory
     }
 
     pub fn area(&self, area: StorageArea) -> Option<PathBuf> {
@@ -297,8 +358,8 @@ impl Store {
             if area == StorageArea::Live {
                 state.confirmed = None;
                 state.lineage = None;
-                state.recovered = None;
                 state.intent = None;
+                state.fork_sync = None;
             }
             *slot = Some(Generation {
                 identity,
@@ -364,7 +425,7 @@ impl Store {
         id: &str,
         from: StorageArea,
         cancel: &CancellationToken,
-    ) -> Result<()> {
+    ) -> Result<Option<Option<ArchiveEntry>>> {
         let to = if from == StorageArea::Live {
             StorageArea::Archived
         } else {
@@ -381,20 +442,31 @@ impl Store {
                     "session exists in both live and archive dirs",
                 ));
             }
-            (None, Some(_)) => return Ok(()),
+            (None, Some(_)) => {
+                if state.move_sync {
+                    self.sync_move(root)?;
+                    state.move_sync = false;
+                }
+                return Ok(None);
+            }
             (None, None) => return Err(missing()),
             _ => {}
+        }
+        if state.move_sync {
+            return Err(append::fenced(
+                "previous archive move requires directory sync",
+            ));
         }
         let (path, _) = existing.expect("matched an existing session");
         let archive = disk::archive_root(root);
         let info = if from == StorageArea::Live {
             append::check_writable(state, Some(&path))?;
-            if state.confirmed.is_some() {
+            if state.confirmed.is_some() || state.fork_sync.is_some() {
                 return Err(append::fenced("pending tail repair before archive"));
             }
             let metadata = disk::json_object(&path.join(METADATA))?.unwrap_or_default();
             if !content_on_disk(&path, Some(&metadata))? {
-                return Ok(());
+                return Ok(None);
             }
             disk::mkdir(&archive)?;
             let title = if metadata
@@ -425,23 +497,35 @@ impl Store {
         };
         self.jobs.check(cancel)?;
         let target = self.area(to).expect("file store").join(id);
-        self.moves.rename(&path, &target)?;
+        let entry = if let Some((metadata, title)) = info {
+            let timestamp = chrono::Local::now()
+                .format("%Y-%m-%dT%H:%M:%S%.6f")
+                .to_string();
+            archive_index::put_stamp(&path, &timestamp)?;
+            Some(archive_index::entry(&metadata, id, title, Some(timestamp)))
+        } else {
+            None
+        };
+        {
+            let memory = lock(&self.namespace.gate)?;
+            if to == StorageArea::Live && (memory.contains(id) || self.namespace.reserved(id)?) {
+                return Err(disk::changed("live destination has a different owner"));
+            }
+            self.jobs.check(cancel)?;
+            self.moves.rename_locked(&path, &target)?;
+        }
         state.entries = [None, None];
         state.lineage = None;
-        state.recovered = None;
-        let entry = info.map(|(metadata, title)| {
-            archive_index::entry(
-                &metadata,
-                id,
-                title,
-                Some(
-                    chrono::Local::now()
-                        .format("%Y-%m-%dT%H:%M:%S%.6f")
-                        .to_string(),
-                ),
-            )
-        });
-        self.update_archive_index(&archive, id, entry);
+        state.move_sync = true;
+        self.sync_move(root)?;
+        state.move_sync = false;
+        Ok(Some(entry))
+    }
+
+    fn sync_move(&self, root: &Path) -> Result<()> {
+        for directory in [root.to_owned(), disk::archive_root(root)] {
+            disk::sync_directory(&directory).map_err(write_uncertain)?;
+        }
         Ok(())
     }
 
@@ -494,6 +578,12 @@ impl Capability {
                 {
                     let path = stage.directory.as_ref().map(|dir| dir.path().to_owned());
                     return operation(state, path.as_deref());
+                }
+                if write && state.move_sync {
+                    return Err(append::fenced("archive move requires directory sync"));
+                }
+                if write && state.fork_sync == Some(cap.generation) {
+                    return Err(append::fenced("fork publication requires directory sync"));
                 }
                 if cap.area == StorageArea::Archived && write {
                     return Err(archived());
@@ -550,7 +640,7 @@ async fn save_metadata(
 
 fn canonical_on_disk(root: &Path, id: &str) -> Result<Option<String>> {
     for parent in [root.to_owned(), disk::archive_root(root)] {
-        if disk::directory(&parent)?.is_none() {
+        if !disk::optional(fs::symlink_metadata(&parent))?.is_some_and(|info| info.is_dir()) {
             continue;
         }
         let path = parent.join(id);
@@ -627,7 +717,23 @@ impl SessionStore for Store {
                     if state.stage.is_some() {
                         return Err(disk::changed("session is reserved by a fork"));
                     }
+                    if state.fork_sync.is_some() || state.move_sync {
+                        return Err(append::fenced("session directory requires sync"));
+                    }
+                    let mut memory = lock(&store.namespace.gate)?;
+                    if store.namespace.reserved(&name)? {
+                        return Err(disk::changed("session is reserved by a fork"));
+                    }
+                    if store.namespace.archive_exists(&name)? {
+                        return Err(archived());
+                    }
                     let Some(root) = &store.root else {
+                        if let Some(file) = &store.namespace.file_root
+                            && disk::directory(&file.join(&name))?.is_some()
+                        {
+                            return Err(disk::changed("session is owned by file storage"));
+                        }
+                        memory.insert(name.clone());
                         return Ok(Claimed::Session(store.stamp(
                             state,
                             &name,
@@ -635,13 +741,18 @@ impl SessionStore for Store {
                             String::new(),
                         )));
                     };
+                    if memory.contains(&name) {
+                        return Err(disk::changed("session is owned by memory storage"));
+                    }
                     let path = root.join(&name);
-                    {
-                        let _namespace = lock(&store.moves.gate)?;
-                        if store.owned_dir(&name, StorageArea::Archived)?.is_some() {
-                            return Err(archived());
-                        }
+                    let mut created = false;
+                    if disk::directory(&path)?.is_none() {
                         disk::mkdir(&path)?;
+                        created = true;
+                    }
+                    drop(memory);
+                    if created || state.entries[0].is_none() {
+                        disk::sync_directory(root).map_err(write_uncertain)?;
                     }
                     let metadata = fs::symlink_metadata(&path).map_err(disk::io)?;
                     let actual = disk::actual_name(&path, &metadata)?;
@@ -762,10 +873,15 @@ impl Store {
         let store = self.clone();
         let name = id.clone();
         let request = cancel.clone();
-        self.at(&id, cancel, move |state| {
-            store.move_session(state, &name, area, &request)
-        })
-        .await
+        let moved = self
+            .at(&id, cancel, move |state| {
+                store.move_session(state, &name, area, &request)
+            })
+            .await?;
+        if let Some(entry) = moved {
+            self.update_archive_index(&id, entry, cancel).await;
+        }
+        Ok(())
     }
 }
 
@@ -826,6 +942,7 @@ impl HistoryLog for Log {
     }
 
     async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
+        let staging = self.cap.staging;
         self.write(cancel, move |state, path| {
             if records.is_empty() {
                 return Ok(());
@@ -836,30 +953,19 @@ impl HistoryLog for Log {
             if let Some(path) = path {
                 append::check_writable(state, Some(path))?;
                 let bytes = disk::history_payload(&records)?;
+                let session_path = path;
                 let path = path.join(HISTORY);
-                let before = disk::regular(&path, false)?
-                    .map(|file| file.metadata().map_err(disk::io))
-                    .transpose()?;
-                if state.confirmed.is_some() && before.is_none() {
-                    return Err(disk::uncertain(io::Error::other(
-                        "history disappeared before tail recovery",
-                    )));
-                }
-                let mut file = disk::regular(&path, true)?.expect("create option returns a file");
-                let result = disk::append(&mut file, &bytes, &mut state.confirmed);
-                if result.is_err() {
-                    state.lineage = None;
-                }
-                result?;
-                if let Some((key, _)) = state.lineage.as_mut() {
-                    if before
-                        .is_some_and(|metadata| *key == scan::version_key(false, false, &metadata))
-                        && let Ok(info) = file.metadata()
-                    {
-                        *key = scan::version_key(false, false, &info);
-                    } else {
-                        state.lineage = None;
+                if !staging || state.stage.is_none() {
+                    if state.confirmed.is_some() {
+                        return Err(append::fenced("earlier history write requires recovery"));
                     }
+                    let mut file =
+                        disk::regular(&path, true)?.expect("create option returns a file");
+                    append::write_live(state, session_path, &records, &bytes, &mut file)?;
+                } else {
+                    let mut file =
+                        disk::regular(&path, true)?.expect("create option returns a file");
+                    disk::append(&mut file, &bytes, &mut state.confirmed)?;
                 }
             } else {
                 state.memory.log.extend(records.into_iter().map(Arc::new));

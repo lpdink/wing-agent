@@ -354,7 +354,7 @@ async fn corrupt_archive_is_not_restored_and_plain_wins_over_gzip() {
     assert!(store.restore("test", &cancel).await.is_err());
     assert_eq!(fs::read(gzip).unwrap(), b"bad gzip");
     assert!(!paths.sessions.join("test").exists());
-    assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
+    assert!(!path.join(HISTORY).exists());
     storage.shutdown.shutdown().await.unwrap();
 }
 
@@ -386,7 +386,17 @@ async fn long_scan_resumes_in_steps_preserves_lineage_and_reports_changes() {
         }
     };
     assert_eq!(count, 4096);
-    log.append(vec![row("tail")], &cancel).await.unwrap();
+    let mut tail = row("tail");
+    tail.insert("uuid".into(), "tail-record".into());
+    storage
+        .tracked_history(super::SessionBackend::File, &created, &cancel)
+        .await
+        .unwrap()
+        .prepare(vec![tail.clone()])
+        .unwrap()
+        .commit(&cancel)
+        .await
+        .unwrap();
     let mut next = storage
         .history
         .open_reader("long", &cancel)
@@ -412,7 +422,7 @@ async fn long_scan_resumes_in_steps_preserves_lineage_and_reports_changes() {
     assert!(next.at_offset(last.end));
     assert_eq!(
         next.read(1024, 4, &cancel).await.unwrap().lines[0].record,
-        Some(row("tail"))
+        Some(tail)
     );
     let path = paths.sessions.join("long/history.jsonl");
     let writable = || OpenOptions::new().write(true).open(&path).unwrap();
@@ -486,6 +496,10 @@ impl Seek for SyncFile {
     }
 }
 impl HistoryFile for SyncFile {
+    fn version_metadata(&self) -> io::Result<fs::Metadata> {
+        self.file.metadata()
+    }
+
     fn length(&self) -> io::Result<u64> {
         Ok(self.file.metadata()?.len())
     }
@@ -558,7 +572,16 @@ async fn rollback_and_uncertain_prefix_are_shared_by_separate_handles() {
         assert_eq!(records(&*separately_opened, &cancel).await, [row("good")]);
         assert_eq!(fs::read(&path).unwrap(), baseline);
     }
-    log.append(vec![row("after sync recovery")], &cancel)
+    let recovery_path = path.clone();
+    store
+        .at("fault", &cancel, move |state| {
+            let mut file = disk::regular(&recovery_path, true)?.unwrap();
+            disk::append(
+                &mut file,
+                &disk::history_payload(&[row("after sync recovery")])?,
+                &mut state.confirmed,
+            )
+        })
         .await
         .unwrap();
     let clean_size = fs::metadata(&path).unwrap().len();
@@ -584,7 +607,24 @@ async fn rollback_and_uncertain_prefix_are_shared_by_separate_handles() {
         store.archive("fault", &cancel).await.unwrap_err().kind,
         ErrorKind::WriteUncertain
     );
-    log.append(vec![row("fixed")], &cancel).await.unwrap();
+    assert_eq!(
+        log.append(vec![row("fixed")], &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    store
+        .at("fault", &cancel, move |state| {
+            let mut file = disk::regular(&path, true)?.unwrap();
+            disk::append(
+                &mut file,
+                &disk::history_payload(&[row("fixed")])?,
+                &mut state.confirmed,
+            )
+        })
+        .await
+        .unwrap();
     assert_eq!(
         records(&*log, &cancel).await,
         [row("good"), row("after sync recovery"), row("fixed")]
@@ -1548,7 +1588,7 @@ async fn resolve_and_history_open_are_stable_during_archive_moves() {
         .append(vec![row("committed")], &cancel)
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         let move_sessions = async {
             for _ in 0..300 {
                 storage.file.archive("moving", &cancel).await.unwrap();

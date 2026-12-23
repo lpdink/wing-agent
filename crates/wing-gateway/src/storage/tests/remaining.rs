@@ -15,6 +15,11 @@ async fn fork_stage_stays_hidden_through_publish_and_handles_keep_their_generati
     for backend in [SessionBackend::File, SessionBackend::Memory] {
         let store = store(&storage, backend);
         let id = "child";
+        let id = if backend == SessionBackend::File {
+            id
+        } else {
+            "memory-child"
+        };
         let stage = storage.begin_fork(backend, id, &token).await.unwrap();
         assert_eq!(stage.id(), id);
         let generation = stage.generation();
@@ -133,7 +138,7 @@ async fn fork_cancellation_discard_restart_and_install_collision_leave_no_adopta
     );
     assert!(stale.records(token.clone()).await.is_err());
     assert_eq!(
-        fs::read_dir(paths.sessions.join(".fork-staging"))
+        fs::read_dir(paths.sessions.join(".fork-staging/names"))
             .unwrap()
             .count(),
         0
@@ -195,10 +200,15 @@ async fn fork_cancellation_discard_restart_and_install_collision_leave_no_adopta
         .unwrap();
     storage.shutdown.shutdown().await.unwrap();
     assert_eq!(
-        fs::read_dir(paths.sessions.join(".fork-staging"))
+        fs::read_dir(paths.sessions.join(".fork-staging/names"))
             .unwrap()
             .count(),
         0
+    );
+    assert!(
+        fs::read_dir(paths.sessions.join(".fork-staging"))
+            .unwrap()
+            .all(|entry| entry.unwrap().file_name() == "names")
     );
     assert!(stage.publish(&token).await.is_err());
     let residual = paths.sessions.join(".fork-staging/crash-copy");
@@ -235,6 +245,7 @@ async fn archive_index_keeps_known_time_heals_stale_rows_without_fabrication_and
         storage.file.archive(id, &token).await.unwrap();
     }
     let archive = paths.sessions.join(".archive");
+    fs::remove_file(archive.join("untracked/.archive-index-time")).unwrap();
     let index = archive.join("index.json");
     let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
     let rows = saved["sessions"].as_array_mut().unwrap();
@@ -298,7 +309,7 @@ async fn archive_index_keeps_known_time_heals_stale_rows_without_fabrication_and
             .await
             .unwrap()
             .iter()
-            .all(|entry| entry.archived_at.is_none())
+            .all(|entry| entry.archived_at.is_some() == (entry.id == "native"))
     );
     storage.file.restore("native", &token).await.unwrap();
     assert_eq!(
@@ -342,7 +353,7 @@ async fn archive_index_io_error_preserves_move_and_can_be_rebuilt() {
     fs::remove_dir(&index).unwrap();
     let rows = storage.archive_entries(&token).await.unwrap();
     assert_eq!(rows[0].name.as_deref(), Some("recover"));
-    assert!(rows[0].archived_at.is_none());
+    assert!(rows[0].archived_at.is_some());
     storage.shutdown.shutdown().await.unwrap();
 }
 
@@ -499,4 +510,108 @@ async fn archived_point_fallback_and_size_limit_leave_other_state_untouched() {
         ErrorKind::Cancelled
     );
     storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shared_reservation_rejects_other_backend_and_native_folded_alias() {
+    let (_root, paths, storage, token) = fixture().await;
+    let file = SessionBackend::File;
+    let memory = SessionBackend::Memory;
+    let stage = storage.begin_fork(file, "Team", &token).await.unwrap();
+    assert!(storage.memory.claim("Team", &token).await.is_err());
+    assert!(storage.begin_fork(memory, "Team", &token).await.is_err());
+    if paths.sessions.join(".fork-staging/names/team").exists() {
+        assert!(storage.file.claim("team", &token).await.is_err());
+        assert!(storage.begin_fork(file, "team", &token).await.is_err());
+    }
+    stage.discard().await.unwrap();
+    let child = storage.memory.claim("Team", &token).await.unwrap();
+    assert!(storage.begin_fork(file, "Team", &token).await.is_err());
+    assert!(
+        storage
+            .memory
+            .metadata(&child, &token)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let stage = storage
+        .begin_fork(memory, "memory-first", &token)
+        .await
+        .unwrap();
+    assert!(storage.file.claim("memory-first", &token).await.is_err());
+    stage.discard().await.unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cold_archive_blocker_preserves_live_reads_new_claims_and_database() {
+    let (_root, paths, storage, token) = fixture().await;
+    let existing = storage.file.claim("live", &token).await.unwrap();
+    storage
+        .file
+        .save_metadata(&existing, metadata("live"), &token)
+        .await
+        .unwrap();
+    fs::write(paths.sessions.join(".archive"), b"archive path blocked").unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+    let cold = open(paths, CancellationToken::new()).await.unwrap();
+    assert!(cold.database_ready());
+    assert!(cold.file.resolve("live", &token).await.unwrap().is_some());
+    assert!(cold.file.claim("other", &token).await.is_ok());
+    assert!(cold.memory.claim("ephemeral", &token).await.is_ok());
+    assert!(cold.archive_entries(&token).await.is_err());
+    assert_eq!(
+        cold.file.archive("live", &token).await.unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+    assert!(cold.file.resolve("live", &token).await.unwrap().is_some());
+    cold.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn index_move_failure_and_cold_reopen_cannot_reuse_a_stale_archive_snapshot() {
+    let (_root, paths, storage, token) = fixture().await;
+    let archive = paths.sessions.join(".archive");
+    let index = archive.join("index.json");
+    let sid = "archive-again";
+    let child = storage.file.claim(sid, &token).await.unwrap();
+    storage
+        .file
+        .save_metadata(&child, metadata("old snapshot"), &token)
+        .await
+        .unwrap();
+    storage.file.archive(sid, &token).await.unwrap();
+    let stale = fs::read(&index).unwrap();
+    let stale_time = storage
+        .archive_entries(&token)
+        .await
+        .unwrap()
+        .remove(0)
+        .archived_at;
+    fs::remove_file(&index).unwrap();
+    fs::create_dir(&index).unwrap();
+    storage.file.restore(sid, &token).await.unwrap();
+    let child = storage.file.resolve(sid, &token).await.unwrap().unwrap();
+    storage
+        .file
+        .save_metadata(&child, metadata("new snapshot"), &token)
+        .await
+        .unwrap();
+    storage.file.archive(sid, &token).await.unwrap();
+    fs::remove_dir(&index).unwrap();
+    fs::write(&index, stale).unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+    let cold = open(paths, CancellationToken::new()).await.unwrap();
+    let archived = cold.file.resolve(sid, &token).await.unwrap().unwrap();
+    let point = cold
+        .summary(SessionBackend::File, &archived, &token)
+        .await
+        .unwrap()
+        .unwrap();
+    let row = cold.archive_entries(&token).await.unwrap().remove(0);
+    assert_eq!(point.archived_at, row.archived_at);
+    assert_ne!(row.archived_at, stale_time);
+    assert_eq!(row.name.as_deref(), Some("new snapshot"));
+    cold.shutdown.shutdown().await.unwrap();
 }

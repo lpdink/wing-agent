@@ -19,22 +19,33 @@ pub(super) struct Stage {
     pub directory: Option<tempfile::TempDir>,
 }
 
+#[derive(Clone)]
+pub struct ForkPublishTicket {
+    cap: Capability,
+}
+
 pub struct ForkStage {
     cap: Capability,
+    lifetime: CancellationToken,
     pub history: Arc<dyn HistoryLog>,
     pub files: Arc<dyn SessionFiles>,
     discard: oneshot::Sender<oneshot::Sender<Result<()>>>,
 }
 
-pub(in crate::storage) fn clean_startup(root: &Path) -> Result<()> {
+pub(in crate::storage) fn clean_startup(root: &Path) {
     let archive = disk::archive_root(root);
     for path in [root.join(STAGING), archive.join(".compress")] {
-        if disk::directory(&path)?.is_some() {
-            fs::remove_dir_all(&path).map_err(disk::io)?;
-            disk::sync_directory(path.parent().expect("staging directory parent"))?;
+        let clean = (|| -> Result<()> {
+            if disk::directory(&path)?.is_some() {
+                fs::remove_dir_all(&path).map_err(disk::io)?;
+                disk::sync_directory(path.parent().expect("staging directory parent"))?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = clean {
+            tracing::warn!(?path, %error, "could not clean private storage staging at startup");
         }
     }
-    Ok(())
 }
 
 impl Store {
@@ -88,6 +99,7 @@ impl Store {
             }),
             files: Arc::new(cap.clone()),
             cap,
+            lifetime: cancel.clone(),
             discard,
         })
     }
@@ -97,7 +109,8 @@ impl Store {
         let name = id.to_owned();
         let generation = self
             .at(id, cancel, move |state| {
-                check_free(&store, state, &name)?;
+                let memory = lock(&store.namespace.gate)?;
+                check_free(&store, state, &name, &memory)?;
                 let directory = match &store.root {
                     Some(root) => {
                         let staging = root.join(STAGING);
@@ -111,6 +124,18 @@ impl Store {
                     }
                     None => None,
                 };
+                if let Some(path) = store.namespace.reservation(&name) {
+                    let parent = path.parent().expect("reservation parent");
+                    disk::mkdir(parent.parent().expect("fork staging parent"))?;
+                    disk::mkdir(parent)?;
+                    fs::create_dir(path).map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::AlreadyExists {
+                            disk::changed("session is reserved by a fork")
+                        } else {
+                            disk::io(error)
+                        }
+                    })?;
+                }
                 let generation = store.sequence.fetch_add(1, Ordering::Relaxed);
                 state.stage = Some(Stage {
                     generation,
@@ -130,7 +155,9 @@ impl Store {
 
     async fn discard_stage(&self, cap: Capability) -> Result<()> {
         let lease = self.lane(&cap.id)?;
+        let order = lease.lane.order.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
+            let _order = order;
             let mut state = lock(&lease.lane.data)?;
             if state
                 .stage
@@ -140,6 +167,10 @@ impl Store {
                 return Ok(());
             }
             let stage = state.stage.take().expect("same staged generation");
+            let release = {
+                let _namespace = lock(&cap.store.namespace.gate)?;
+                release_reservation(&cap.store, &cap.id)
+            };
             state.memory = Memory::default();
             state.confirmed = None;
             lease
@@ -149,7 +180,7 @@ impl Store {
             if let Some(directory) = stage.directory {
                 directory.close().map_err(disk::io)?;
             }
-            Ok(())
+            release
         })
         .await
         .map_err(|cause| GatewayError {
@@ -160,13 +191,28 @@ impl Store {
     }
 }
 
-fn check_free(store: &Store, state: &State, id: &str) -> Result<()> {
-    if store.owned_dir(id, StorageArea::Archived)?.is_some() {
+fn check_free(
+    store: &Store,
+    state: &State,
+    id: &str,
+    memory: &std::collections::HashSet<String>,
+) -> Result<()> {
+    if store.namespace.archive_exists(id)? {
         return Err(archived());
     }
+    let on_disk = store
+        .namespace
+        .file_root
+        .as_ref()
+        .map(|root| disk::directory(&root.join(id)))
+        .transpose()?
+        .flatten()
+        .is_some();
     if state.stage.is_some()
         || state.entries.iter().any(Option::is_some)
-        || store.owned_dir(id, StorageArea::Live)?.is_some()
+        || on_disk
+        || memory.contains(id)
+        || store.namespace.reserved(id)?
     {
         return Err(disk::changed(
             "fork destination is already reserved or exists",
@@ -175,9 +221,74 @@ fn check_free(store: &Store, state: &State, id: &str) -> Result<()> {
     Ok(())
 }
 
+fn release_reservation(store: &Store, id: &str) -> Result<()> {
+    if let Some(path) = store.namespace.reservation(id) {
+        disk::optional(fs::remove_dir(path))?;
+    }
+    Ok(())
+}
+
+fn sync_publication(store: &Store, state: &mut State) -> Result<()> {
+    if let Some(root) = &store.root {
+        for directory in [root.to_owned(), root.join(STAGING)] {
+            disk::sync_directory(&directory).map_err(super::write_uncertain)?;
+        }
+    }
+    state.fork_sync = None;
+    Ok(())
+}
+
+impl ForkPublishTicket {
+    pub async fn settle(&self, cancel: &CancellationToken) -> Result<Option<StoredSession>> {
+        let cap = self.cap.clone();
+        self.cap
+            .store
+            .at(&self.cap.id, cancel, move |state| {
+                if state
+                    .stage
+                    .as_ref()
+                    .is_some_and(|stage| stage.generation == cap.generation)
+                {
+                    return Err(super::append::fenced("fork has not published or discarded"));
+                }
+                if state.entries[0]
+                    .as_ref()
+                    .is_none_or(|entry| entry.number != cap.generation)
+                {
+                    return Ok(None);
+                }
+                if let Some((_, info)) = cap.store.owned_dir(&cap.id, StorageArea::Live)? {
+                    if state.entries[0]
+                        .as_ref()
+                        .is_none_or(|entry| entry.identity != disk::entry_id(&info))
+                    {
+                        return Ok(None);
+                    }
+                } else if cap.store.root.is_some() {
+                    return Ok(None);
+                }
+                if state.fork_sync == Some(cap.generation) {
+                    sync_publication(&cap.store, state)?;
+                }
+                Ok(Some(StoredSession {
+                    id: cap.id,
+                    area: StorageArea::Live,
+                    generation: cap.generation,
+                }))
+            })
+            .await
+    }
+}
+
 impl ForkStage {
     pub fn id(&self) -> &str {
         &self.cap.id
+    }
+
+    pub fn publish_ticket(&self) -> ForkPublishTicket {
+        ForkPublishTicket {
+            cap: self.cap.clone(),
+        }
     }
 
     pub fn generation(&self) -> u64 {
@@ -195,11 +306,22 @@ impl ForkStage {
     }
 
     pub async fn publish(self, cancel: &CancellationToken) -> Result<StoredSession> {
+        self.publish_with(cancel, || Ok(()), sync_publication).await
+    }
+
+    async fn publish_with(
+        self,
+        cancel: &CancellationToken,
+        before_install: impl FnOnce() -> Result<()> + Send + 'static,
+        finish: impl FnOnce(&Store, &mut State) -> Result<()> + Send + 'static,
+    ) -> Result<StoredSession> {
         let store = self.cap.store.clone();
         let id = self.cap.id.clone();
         let generation = self.cap.generation;
-        let request = cancel.clone();
+        let request = cancel.child_token();
+        let _abandoned = request.clone().drop_guard();
         let owner = store.clone();
+        let lifetime = self.lifetime.clone();
         let published = store
             .at(&self.cap.id, cancel, move |state| {
                 let stage = state
@@ -210,10 +332,11 @@ impl ForkStage {
                 if state.confirmed.is_some() {
                     return Err(super::append::fenced("fork history requires settlement"));
                 }
-                if owner.owned_dir(&id, StorageArea::Archived)?.is_some() {
+                if owner.namespace.archive_exists(&id)? {
                     return Err(archived());
                 }
-                let (identity, directories) = if let Some(staged) = &stage.directory {
+                before_install()?;
+                let identity = if let Some(staged) = &stage.directory {
                     let path = staged.path();
                     if disk::regular(&path.join(disk::METADATA), false)?.is_none() {
                         return Err(disk::invalid("fork metadata is required before publish"));
@@ -228,20 +351,30 @@ impl ForkStage {
                     }
                     disk::sync_directory(path)?;
                     {
-                        let _namespace = lock(&owner.moves.gate)?;
-                        if owner.owned_dir(&id, StorageArea::Archived)?.is_some() {
+                        let _namespace = lock(&owner.namespace.gate)?;
+                        if owner.namespace.archive_exists(&id)? {
                             return Err(archived());
                         }
+                        owner.jobs.check(&lifetime)?;
                         owner.jobs.check(&request)?;
                         owner.moves.rename_locked(path, &root.join(&id))?;
+                        if let Err(error) = release_reservation(&owner, &id) {
+                            tracing::warn!(%error, session_id = %id, "could not release published fork reservation");
+                        }
                     }
-                    (identity, Some((root.clone(), root.join(STAGING))))
+                    identity
                 } else {
                     if state.memory.metadata.is_none() {
                         return Err(disk::invalid("fork metadata is required before publish"));
                     }
+                    let mut memory = lock(&owner.namespace.gate)?;
+                    owner.jobs.check(&lifetime)?;
                     owner.jobs.check(&request)?;
-                    (String::new(), None)
+                    if let Err(error) = release_reservation(&owner, &id) {
+                        tracing::warn!(%error, session_id = %id, "could not release published fork reservation");
+                    }
+                    memory.insert(id.clone());
+                    String::new()
                 };
                 if let Some(directory) = state.stage.take().and_then(|stage| stage.directory) {
                     let _ = directory.keep();
@@ -251,14 +384,9 @@ impl ForkStage {
                     number: generation,
                 });
                 state.lineage = None;
-                if let Some((root, staging)) = directories {
-                    for directory in [root, staging] {
-                        disk::sync_directory(&directory).map_err(|error| GatewayError {
-                            kind: ErrorKind::WriteUncertain,
-                            detail: "fork installed but directory sync failed".into(),
-                            source: Some(error.into()),
-                        })?;
-                    }
+                if owner.root.is_some() {
+                    state.fork_sync = Some(generation);
+                    finish(&owner, state)?;
                 }
                 Ok(StoredSession {
                     id,
@@ -280,3 +408,6 @@ impl ForkStage {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

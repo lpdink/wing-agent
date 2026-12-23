@@ -4,7 +4,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU8, Ordering},
     },
 };
@@ -16,16 +16,17 @@ use uuid::Uuid;
 use crate::boundary::storage::{HistoryLog, StorageArea, StoredSession};
 use crate::boundary::{CancellationToken, Document, ErrorKind, GatewayError, Result};
 
-use super::{Capability, Log, State, Store, check_sealed, disk};
+use super::{Capability, Log, State, Store, check_sealed, disk, lock, scan};
 
 const INTENT: &str = ".append-pending.json";
 const MAX_PROOF: u64 = 1024 * 1024;
 const MAX_RECORDS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
 pub enum AppendOutcome {
-    Committed,
     RolledBack,
+    Committed,
     Uncertain,
 }
 
@@ -33,15 +34,42 @@ pub enum AppendOutcome {
 pub enum AppendRecovery {
     /// Sync the exact candidate, or prove that the file is already at the recorded boundary.
     Confirm,
-    /// Explicitly discard any partial candidate after validating the original inode and offset.
+    /// Discard an exact candidate or a proven prefix on the original inode.
     RollBack,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PendingAppend {
-    pub transaction: Uuid,
-    pub uuids: Vec<String>,
+    transaction: Uuid,
+    uuids: Vec<String>,
+    #[serde(skip)]
+    receipt: Arc<Mutex<Option<(u64, AppendOutcome)>>>,
 }
+
+impl PendingAppend {
+    fn new(uuids: Vec<String>) -> Self {
+        Self {
+            transaction: Uuid::new_v4(),
+            uuids,
+            receipt: Arc::default(),
+        }
+    }
+
+    pub fn transaction(&self) -> Uuid {
+        self.transaction
+    }
+    pub fn uuids(&self) -> &[String] {
+        &self.uuids
+    }
+}
+
+impl PartialEq for PendingAppend {
+    fn eq(&self, other: &Self) -> bool {
+        self.transaction == other.transaction && self.uuids == other.uuids
+    }
+}
+
+impl Eq for PendingAppend {}
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Proof {
@@ -50,6 +78,10 @@ pub(super) struct Proof {
     offset: u64,
     length: u64,
     digest: [u8; 32],
+    #[serde(skip)]
+    prefix: Option<(Arc<[u8]>, bool)>,
+    #[serde(skip)]
+    ticket: Option<Arc<AtomicU8>>,
 }
 
 #[derive(Clone)]
@@ -66,8 +98,8 @@ impl AppendTicket {
 
     fn outcome(&self) -> AppendOutcome {
         match self.outcome.load(Ordering::Acquire) {
-            0 => AppendOutcome::RolledBack,
-            1 => AppendOutcome::Committed,
+            value if value == AppendOutcome::RolledBack as u8 => AppendOutcome::RolledBack,
+            value if value == AppendOutcome::Committed as u8 => AppendOutcome::Committed,
             _ => AppendOutcome::Uncertain,
         }
     }
@@ -82,6 +114,7 @@ pub struct AppendAttempt {
     ticket: AppendTicket,
     records: Vec<Document>,
     log: Arc<Log>,
+    guard: AttemptGuard,
 }
 
 struct AttemptGuard {
@@ -92,7 +125,8 @@ struct AttemptGuard {
 impl Drop for AttemptGuard {
     fn drop(&mut self) {
         if !self.io_started {
-            self.outcome.store(0, Ordering::Release);
+            self.outcome
+                .store(AppendOutcome::RolledBack as u8, Ordering::Release);
         }
     }
 }
@@ -109,19 +143,20 @@ impl TrackedHistory {
                 "tracked history needs a bounded batch of unique record UUIDs",
             ));
         }
-        let candidate = PendingAppend {
-            transaction: Uuid::new_v4(),
-            uuids: uuids.into_iter().map(str::to_owned).collect(),
-        };
+        let outcome = Arc::new(AtomicU8::new(AppendOutcome::Uncertain as u8));
         let ticket = AppendTicket {
-            candidate,
+            candidate: PendingAppend::new(uuids.into_iter().map(str::to_owned).collect()),
             capability: self.log.cap.clone(),
-            outcome: Arc::new(AtomicU8::new(0)),
+            outcome: outcome.clone(),
         };
         Ok(AppendAttempt {
             ticket,
             records,
             log: self.log.clone(),
+            guard: AttemptGuard {
+                outcome,
+                io_started: false,
+            },
         })
     }
 }
@@ -144,12 +179,8 @@ impl AppendAttempt {
             ticket,
             records,
             log,
+            mut guard,
         } = self;
-        ticket.outcome.store(2, Ordering::Release);
-        let mut guard = AttemptGuard {
-            outcome: ticket.outcome.clone(),
-            io_started: false,
-        };
         log.write(cancel, move |state, path| {
             check_writable(state, path)?;
             if state.confirmed.is_some() {
@@ -162,19 +193,26 @@ impl AppendAttempt {
                 let payload = disk::history_payload(&records)?;
                 let mut file =
                     disk::regular(&path.join(disk::HISTORY), true)?.expect("history file created");
-                let proof = Proof::new(ticket.candidate, &mut file, &payload)?;
+                let mut proof = Proof::new(ticket.candidate, &mut file, &payload)?;
+                proof.ticket = Some(ticket.outcome);
                 guard.io_started = true;
                 let attempted = write(state, path, &mut file, proof, &payload);
                 if state.intent.is_some() {
                     return attempted;
                 }
-                let committed = u8::from(attempted.is_ok());
-                guard.outcome.store(committed, Ordering::Release);
+                let outcome = if attempted.is_ok() {
+                    AppendOutcome::Committed
+                } else {
+                    AppendOutcome::RolledBack
+                };
+                guard.outcome.store(outcome as u8, Ordering::Release);
                 attempted
             } else {
                 state.memory.log.extend(records.into_iter().map(Arc::new));
                 guard.io_started = true;
-                guard.outcome.store(1, Ordering::Release);
+                guard
+                    .outcome
+                    .store(AppendOutcome::Committed as u8, Ordering::Release);
                 Ok(())
             }
         })
@@ -194,8 +232,13 @@ fn write_marked(
         path,
         state.intent.as_ref().expect("in-memory intent attached"),
     )?;
+    let before = file.version_metadata().ok();
     let attempted = disk::append(file, payload, &mut state.confirmed);
-    state.lineage = None;
+    if attempted.is_ok() {
+        advance_lineage(state, before, file);
+    } else {
+        state.lineage = None;
+    }
     if state.confirmed.is_some() {
         return attempted.map_err(|error| GatewayError {
             kind: ErrorKind::WriteUncertain,
@@ -206,6 +249,53 @@ fn write_marked(
     clear_proof(path)?;
     state.intent = None;
     attempted
+}
+
+pub(super) fn write_live(
+    state: &mut State,
+    path: &Path,
+    records: &[Document],
+    bytes: &[u8],
+    file: &mut File,
+) -> Result<()> {
+    write_live_with(state, path, records, bytes, file, write_marked)
+}
+
+fn write_live_with(
+    state: &mut State,
+    path: &Path,
+    records: &[Document],
+    bytes: &[u8],
+    file: &mut File,
+    write: impl FnOnce(&mut State, &Path, &mut File, Proof, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let ids: Vec<_> = records
+        .iter()
+        .filter_map(|row| row.get("uuid")?.as_str())
+        .collect();
+    let uuids = if ids.len() == records.len() && valid_uuids(&ids) {
+        ids.into_iter().map(str::to_owned).collect()
+    } else {
+        Vec::new()
+    };
+    let proof = Proof::new(PendingAppend::new(uuids), file, bytes)?;
+    write(state, path, file, proof, bytes)
+}
+
+pub(super) fn advance_lineage(
+    state: &mut State,
+    before: Option<std::fs::Metadata>,
+    file: &impl disk::HistoryFile,
+) {
+    if let Some((key, _)) = state.lineage.as_mut() {
+        if before.is_some_and(|meta| *key == scan::version_key(false, false, &meta))
+            && let Ok(meta) = file.version_metadata()
+        {
+            *key = scan::version_key(false, false, &meta);
+        } else {
+            state.lineage = None;
+        }
+    }
 }
 
 fn valid_uuids<T: AsRef<str>>(uuids: &[T]) -> bool {
@@ -258,14 +348,7 @@ impl Store {
         let ticket = ticket.clone();
         let result = self
             .cap(session)?
-            .run(cancel, false, move |state, _| {
-                if let Some((candidate, outcome)) = state.recovered.as_ref()
-                    && candidate == &ticket.candidate
-                {
-                    return Ok(*outcome);
-                }
-                Ok(ticket.outcome())
-            })
+            .run(cancel, false, move |_, _| Ok(ticket.outcome()))
             .await;
         match result {
             Err(error)
@@ -287,11 +370,12 @@ impl Store {
     ) -> Result<Option<PendingAppend>> {
         self.cap(session)?
             .run(cancel, false, |state, path| {
-                Ok(path
-                    .map(|path| load_proof(state, path))
-                    .transpose()?
-                    .flatten()
-                    .map(|proof| proof.candidate))
+                if let Some(path) = path
+                    && state.intent.is_none()
+                {
+                    state.intent = read_proof(path)?;
+                }
+                Ok(state.intent.as_ref().map(|proof| proof.candidate.clone()))
             })
             .await
     }
@@ -304,12 +388,13 @@ impl Store {
         cancel: &CancellationToken,
     ) -> Result<AppendOutcome> {
         let candidate = candidate.clone();
+        let generation = session.generation;
         self.cap(session)?
             .run(cancel, true, move |state, path| {
                 let Some(path) = path else {
                     return Ok(AppendOutcome::Uncertain);
                 };
-                recover(state, path, candidate, action)
+                recover(state, path, candidate, generation, action)
             })
             .await
     }
@@ -319,9 +404,22 @@ fn recover(
     state: &mut State,
     path: &Path,
     candidate: PendingAppend,
+    generation: u64,
     action: AppendRecovery,
 ) -> Result<AppendOutcome> {
-    let Some(proof) = load_proof(state, path)?.filter(|proof| proof.candidate == candidate) else {
+    if let Some((saved_generation, outcome)) = *lock(&candidate.receipt)?
+        && generation == saved_generation
+    {
+        return Ok(outcome);
+    }
+    if state.intent.is_none() {
+        state.intent = read_proof(path)?;
+    }
+    let Some(proof) = state
+        .intent
+        .clone()
+        .filter(|proof| proof.candidate == candidate)
+    else {
         return Ok(AppendOutcome::Uncertain);
     };
     let history = path.join(disk::HISTORY);
@@ -340,7 +438,7 @@ fn recover(
         let exact = length == proof.length && proof.matches(&mut file)?;
         match action {
             AppendRecovery::Confirm if exact => AppendOutcome::Committed,
-            AppendRecovery::RollBack if exact || length < proof.length => {
+            AppendRecovery::RollBack if exact || proof.matches_prefix(&mut file, length)? => {
                 file.set_len(proof.offset).map_err(disk::uncertain)?;
                 AppendOutcome::RolledBack
             }
@@ -352,7 +450,11 @@ fn recover(
     state.intent = None;
     state.confirmed = None;
     state.lineage = None;
-    state.recovered = Some((candidate, outcome));
+    *lock(&proof.candidate.receipt)? = Some((generation, outcome));
+    *lock(&candidate.receipt)? = Some((generation, outcome));
+    if let Some(ticket) = proof.ticket {
+        ticket.store(outcome as u8, Ordering::Release);
+    }
     Ok(outcome)
 }
 
@@ -372,7 +474,32 @@ impl Proof {
             offset,
             length: bytes.len() as u64 + u64::from(separator),
             digest: hash.finalize().into(),
+            prefix: Some((Arc::from(bytes), separator)),
+            ticket: None,
         })
+    }
+
+    fn matches_prefix(&self, file: &mut File, length: u64) -> Result<bool> {
+        let Some((bytes, separator)) = &self.prefix else {
+            return Ok(false);
+        };
+        if length >= self.length {
+            return Ok(false);
+        }
+        file.seek(SeekFrom::Start(self.offset)).map_err(disk::io)?;
+        let mut source = separator
+            .then_some(b'\n')
+            .into_iter()
+            .chain(bytes.iter().copied());
+        let mut remaining = file.take(length);
+        let mut buffer = [0; 16 * 1024];
+        while remaining.limit() != 0 {
+            let n = remaining.read(&mut buffer).map_err(disk::io)?;
+            if n == 0 || !buffer[..n].iter().copied().eq(source.by_ref().take(n)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn matches(&self, file: &mut File) -> Result<bool> {
@@ -407,7 +534,7 @@ fn read_proof(path: &Path) -> Result<Option<Proof>> {
         detail: "history append intent is unreadable".into(),
         source: Some(error.into()),
     })?;
-    if !valid_uuids(&proof.candidate.uuids)
+    if (!proof.candidate.uuids.is_empty() && !valid_uuids(&proof.candidate.uuids))
         || proof.length == 0
         || proof.offset.checked_add(proof.length).is_none()
     {
@@ -471,8 +598,14 @@ pub(super) fn confirmed_limit(state: &State, path: &Path) -> Result<Option<u64>>
     else {
         return Err(fenced("history inode is missing during append recovery"));
     };
-    if disk::entry_id(&history.metadata().map_err(disk::uncertain)?) != proof.inode {
+    let metadata = history.metadata().map_err(disk::uncertain)?;
+    if disk::entry_id(&metadata) != proof.inode {
         return Err(fenced("history inode changed during append recovery"));
+    }
+    if metadata.len() < proof.offset {
+        return Err(fenced(
+            "history is shorter than its confirmed append boundary",
+        ));
     }
     Ok(Some(proof.offset))
 }

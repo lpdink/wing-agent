@@ -306,11 +306,16 @@ pub fn history_payload(records: &[Document]) -> Result<Vec<u8>> {
 
 pub trait HistoryFile: Read + Write + Seek {
     fn length(&self) -> io::Result<u64>;
+    fn version_metadata(&self) -> io::Result<Metadata>;
     fn truncate(&self, at: u64) -> io::Result<()>;
     fn sync(&mut self) -> io::Result<()>;
 }
 
 impl HistoryFile for File {
+    fn version_metadata(&self) -> io::Result<Metadata> {
+        self.metadata()
+    }
+
     fn length(&self) -> io::Result<u64> {
         Ok(self.metadata()?.len())
     }
