@@ -57,7 +57,7 @@ fn fixture_request(model: &str, media: MediaRef) -> ModelRequest {
                         id: "tool-id".into(),
                         name: "ReadFile".into(),
                         arguments: document(json!({
-                            "path":"file.txt", "options":{"latin":1e-5, "中文":[null, true, 1e16]},
+                            "path":"file.txt", "options":{"latin":1e-5, "中文":[null, true, 1e16], "integers":[u64::MAX - 1, u64::MAX, i64::MIN]},
                         })),
                         arguments_error: None,
                     }),
@@ -235,12 +235,13 @@ async fn provider_base_loopback_and_sqlite_interop() {
                         .any(|block| matches!(block, ContentBlock::ToolUse(_)))
             );
             assert_eq!(call.progress.snapshot().unfinished_tool_calls, 1);
-            call = start(&provider, read_request(&model), stop.clone()).await;
+        } else {
+            let error = failure(&mut call).await;
+            assert!(is_incomplete_generation(&error));
+            assert_eq!(call.progress.snapshot().attempt, Some(1));
         }
+        let mut call = start(&provider, read_request(&model), stop.clone()).await;
         assert_text(&mut call, "完成 final \n").await;
-        if protocol == Protocol::Anthropic {
-            assert_eq!(call.progress.snapshot().attempt, Some(2));
-        }
 
         let mut request = request(&model, vec![user("u", "summarize", vec![])]);
         request.stream = false;

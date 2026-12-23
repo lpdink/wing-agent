@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, io};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -451,18 +451,69 @@ pub(super) fn build(
         parts.extend(tool_parts);
         parts.extend(history);
     }
-    let body = serde_json::to_vec(&body).map_err(|_| {
-        GatewayError::new(ErrorKind::InvalidInput, "could not encode model request")
-    })?;
-    if body.len() > MAX_REQUEST_BYTES {
-        return Err(GatewayError::new(
-            ErrorKind::InvalidInput,
-            "model request exceeds the provider body limit",
-        ));
-    }
+    let body = encode_body(&body, MAX_REQUEST_BYTES)?;
     Ok(Payload {
-        body: body.into(),
+        body,
         parts,
         thinking_beta,
     })
+}
+
+fn encode_body(body: &Document, cap: usize) -> Result<bytes::Bytes> {
+    struct Writer {
+        bytes: Vec<u8>,
+        cap: usize,
+    }
+
+    impl io::Write for Writer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > self.cap - self.bytes.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    "provider request body limit",
+                ));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut writer = Writer {
+        bytes: Vec::new(),
+        cap,
+    };
+    serde_json::to_writer(&mut writer, body).map_err(|error| {
+        let detail = if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+            "model request exceeds the provider body limit"
+        } else {
+            "could not encode model request"
+        };
+        GatewayError::new(ErrorKind::InvalidInput, detail)
+    })?;
+    Ok(writer.bytes.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_request_encoder_enforces_wire_cap() {
+        let body = Document::from_iter([(
+            "text".into(),
+            json!(
+                "α
+"
+            ),
+        )]);
+        let size = serde_json::to_vec(&body).unwrap().len();
+        assert_eq!(encode_body(&body, size).unwrap().len(), size);
+        let error = encode_body(&body, size - 1).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+        assert!(error.detail.contains("body limit"));
+    }
 }

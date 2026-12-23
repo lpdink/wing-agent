@@ -1,5 +1,6 @@
 //! Upstream model transport and session cache accounting.
 
+mod budget;
 mod decode;
 mod fingerprint;
 mod ledger;
@@ -13,13 +14,14 @@ use std::{
 };
 
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_util::task::TaskTracker;
 
 use crate::boundary::{
     CancellationToken, ErrorKind, GatewayError, Managed, Result, Shutdown,
     config::{ConfigSnapshot, ConfigSource},
-    provider::{CacheLedger, ModelCall, ModelProvider, ModelRequest},
+    provider::{CacheLedger, ModelCall, ModelProvider, ModelRequest, StreamSnapshot},
     storage::Database,
 };
 
@@ -33,8 +35,7 @@ const MAX_REQUEST_BYTES: usize = 128 << 20;
 const MAX_ACTIVE_CALLS: usize = 4096;
 const MAX_PREPARATIONS: usize = 4;
 const MAX_MEDIA_LOADS: usize = 4;
-const REQUEST_BUDGET_UNIT: usize = 64 << 10;
-const REQUEST_BUDGET: usize = (512 << 20) / REQUEST_BUDGET_UNIT;
+const REQUEST_BUDGET: usize = (512 << 20) / budget::UNIT;
 const FRAME_CAPACITY: usize = 8;
 
 pub fn new(config: Arc<dyn ConfigSource>) -> Result<Managed<dyn ModelProvider>> {
@@ -47,6 +48,7 @@ pub fn new(config: Arc<dyn ConfigSource>) -> Result<Managed<dyn ModelProvider>> 
         preparation: Arc::new(Semaphore::new(MAX_PREPARATIONS)),
         media_load: Arc::new(Semaphore::new(MAX_MEDIA_LOADS)),
         outgoing_bytes: Arc::new(Semaphore::new(REQUEST_BUDGET)),
+        incoming_bytes: Arc::new(Semaphore::new(budget::RESPONSE_UNITS)),
     });
     Ok(Managed {
         port: provider.clone(),
@@ -72,6 +74,7 @@ struct Provider {
     preparation: Arc<Semaphore>,
     media_load: Arc<Semaphore>,
     outgoing_bytes: Arc<Semaphore>,
+    incoming_bytes: Arc<Semaphore>,
 }
 
 #[async_trait]
@@ -132,9 +135,9 @@ impl ModelProvider for Provider {
         let preparation = self.preparation.clone();
         let media_load = self.media_load.clone();
         let outgoing_bytes = self.outgoing_bytes.clone();
+        let incoming_bytes = self.incoming_bytes.clone();
         let tracker = self.workers.clone();
         self.workers.spawn(async move {
-            let _slot = slot;
             let result = tokio::select! {
                 biased;
                 () = service_stop.cancelled() => Err(cancelled()),
@@ -154,22 +157,26 @@ impl ModelProvider for Provider {
                         let _media_slot = media_slot;
                         build_transport.prepare()?;
                         let payload = wire::build(request, &build_transport.config, slots)?;
-                        let units = payload.body.len().div_ceil(REQUEST_BUDGET_UNIT) as u32;
+                        let units = payload.body.len().div_ceil(budget::UNIT) as u32;
                         let slot = outgoing_bytes.try_acquire_many_owned(units).map_err(|_| {
                             GatewayError::new(ErrorKind::Overloaded, "model provider request byte budget is full")
                         })?;
                         Ok::<_, GatewayError>((payload, slot))
                     }).await.map_err(|_| GatewayError::new(ErrorKind::Internal, "model request preparation task failed"))??;
-                    transport.run(Call { progress: &worker_progress, frames: &sender, payload: &payload, model: &model, streaming, tracker: &tracker, preparation: &preparation }).await
+                    transport.run(Call { progress: &worker_progress, frames: &sender, payload: &payload, model: &model, streaming, tracker: &tracker, preparation: &preparation, incoming_bytes: &incoming_bytes }).await
                 } => result,
             };
             call_stop.cancel();
+            worker_progress.seal();
+            drop(slot);
             drop(sender);
             let _ = settle.send(result);
         });
         let frames = async_stream::stream! {
             let _stream_stop = stream_stop;
-            while let Some(frame) = receiver.recv().await { yield frame; }
+            while let Some(frame) = receiver.recv().await {
+                yield Ok(frame.frame);
+            }
             match settled.await {
                 Ok(Ok(())) => (),
                 Ok(Err(error)) => yield Err(error),
@@ -181,6 +188,31 @@ impl ModelProvider for Provider {
             progress,
         })
     }
+}
+
+/// Cancels a call and returns the sealed snapshot after its producer has settled.
+/// Pass the call's own token and consume this from the same owner as its frames.
+pub async fn interrupt_snapshot(
+    call: &mut ModelCall,
+    token: &CancellationToken,
+) -> Result<StreamSnapshot> {
+    token.cancel();
+    while let Some(frame) = call.frames.next().await {
+        if let Err(error) = frame
+            && error.kind != ErrorKind::Cancelled
+        {
+            return Err(error);
+        }
+    }
+    Ok(call.progress.snapshot())
+}
+
+/// Identifies an orderly upstream EOF without an authoritative generation result.
+pub fn is_incomplete_generation(error: &GatewayError) -> bool {
+    error
+        .source
+        .as_ref()
+        .is_some_and(|source| source.is::<transport::IncompleteGeneration>())
 }
 
 fn cancelled() -> GatewayError {

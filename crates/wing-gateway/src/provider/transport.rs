@@ -21,11 +21,16 @@ use crate::boundary::{
     provider::ModelFrame,
 };
 
-use super::{decode::Progress, wire::Payload};
+use super::{
+    budget::ResponseBudget,
+    decode::{Attempt, Pending, Progress, anthropic_input},
+    wire::Payload,
+};
 
 const MAX_RESPONSE_BYTES: usize = 64 << 20;
 const MAX_EVENT_BYTES: usize = 4 << 20;
 const STREAM_IDLE: Duration = Duration::from_secs(120);
+const INLINE_EVENT_BYTES: usize = 32 << 10;
 
 pub(super) struct Transport {
     pub(super) config: Arc<ProviderConfig>,
@@ -162,14 +167,20 @@ impl Transport {
     pub(super) async fn run(&self, call: Call<'_>) -> Result<()> {
         let mut attempt = 1;
         loop {
+            let budget = Arc::new(ResponseBudget::new(call.incoming_bytes.clone()));
+            let slot = call.frames.reserve().await.map_err(|_| disconnected())?;
             {
                 let mut state = call.progress.0.lock().expect("model progress lock");
                 *state = Default::default();
                 state.number = Some(attempt);
+                state.budget = Some(budget.clone());
                 state.usage.model = call.model.into();
+                slot.send(QueuedFrame {
+                    frame: ModelFrame::AttemptStarted(attempt),
+                    _budget: budget.clone(),
+                });
             }
-            call.send(ModelFrame::AttemptStarted(attempt)).await?;
-            match self.attempt(&call).await {
+            match self.attempt(&call, &budget).await {
                 Ok(()) => return Ok(()),
                 Err(failure) if failure.retry && attempt <= self.retries => {
                     let delay =
@@ -183,7 +194,7 @@ impl Transport {
         }
     }
 
-    async fn attempt(&self, call: &Call<'_>) -> AttemptResult<()> {
+    async fn attempt(&self, call: &Call<'_>, budget: &Arc<ResponseBudget>) -> AttemptResult<()> {
         // Pool wait contributes to upstream timing and the header or sync deadline.
         let sent = Instant::now();
         let deadline = Deadline::now()
@@ -247,103 +258,146 @@ impl Transport {
                 .into();
         }
         let finished = if call.streaming {
-            stream_response(response, call, anthropic, sent, headers_arrived).await?
+            stream_response(response, call, budget, anthropic, sent, headers_arrived).await?
         } else {
-            let data = timeout_at(deadline, collect(response))
+            let data = timeout_at(deadline, collect(response, budget))
                 .await
                 .map_err(|_| Failure::timeout(stage))??;
             drop(permit);
-            let slot = timeout_at(deadline, call.preparation.clone().acquire_owned())
-                .await
-                .map_err(|_| Failure::timeout(stage))?
-                .expect("preparation remains open");
-            let decode = call.tracker.spawn_blocking(move || {
-                let _slot = slot;
-                serde_json::from_slice::<Value>(&data)
+            let decode = call.offload(budget, move || {
+                let raw = std::str::from_utf8(&data)
+                    .map_err(|_| Failure::protocol("invalid upstream JSON response"))?;
+                let parsed = serde_json::from_str::<Value>(raw)
+                    .map_err(|_| Failure::protocol("invalid upstream JSON response"))?;
+                if !parsed.is_object() {
+                    return Err(Failure::protocol("invalid upstream JSON response"));
+                }
+                if let Some(mut error) = event_failure("", &parsed) {
+                    error.retry = false;
+                    return Err(error);
+                }
+                let mut state = Attempt::default();
+                state.sync(&parsed, raw, anthropic);
+                Ok(state)
             });
-            let parsed = timeout_at(deadline, decode)
+            let mut parsed = timeout_at(deadline, decode)
                 .await
-                .map_err(|_| Failure::timeout(stage))?
-                .map_err(|_| {
-                    Failure::new(
-                        ErrorKind::Internal,
-                        "upstream response decoding task failed",
-                        false,
-                    )
-                })?
-                .map_err(|_| Failure::protocol("invalid upstream JSON response"))?;
-            if !parsed.is_object() {
-                return Err(Failure::protocol("invalid upstream JSON response"));
-            }
-            if let Some(error) = event_failure("", &parsed) {
-                return Err(error);
-            }
+                .map_err(|_| Failure::timeout(stage))???;
             let finished = Instant::now();
-            call.progress
-                .0
-                .lock()
-                .expect("model progress lock")
-                .sync(&parsed, anthropic);
-            return complete(call, sent, finished, finished)
-                .await
-                .map_err(Failure::from);
+            {
+                let mut state = call.progress.0.lock().expect("model progress lock");
+                parsed.number = state.number;
+                parsed.budget = state.budget.take();
+                parsed.usage.model = std::mem::take(&mut state.usage.model);
+                parsed.usage.request_id = std::mem::take(&mut state.usage.request_id);
+                *state = parsed;
+            }
+            return complete(call, budget, sent, finished, finished).await;
         };
         drop(permit);
-        complete(call, sent, headers_arrived, finished)
-            .await
-            .map_err(Failure::from)
+        complete(call, budget, sent, headers_arrived, finished).await
     }
+}
+
+pub(super) struct QueuedFrame {
+    pub(super) frame: ModelFrame,
+    _budget: Arc<ResponseBudget>,
 }
 
 pub(super) struct Call<'a> {
     pub(super) progress: &'a Progress,
-    pub(super) frames: &'a mpsc::Sender<Result<ModelFrame>>,
+    pub(super) frames: &'a mpsc::Sender<QueuedFrame>,
     pub(super) payload: &'a Payload,
     pub(super) model: &'a str,
     pub(super) streaming: bool,
     pub(super) tracker: &'a TaskTracker,
     pub(super) preparation: &'a Arc<Semaphore>,
+    pub(super) incoming_bytes: &'a Arc<Semaphore>,
+}
+
+fn disconnected() -> GatewayError {
+    GatewayError::new(ErrorKind::Cancelled, "model frame consumer disconnected")
 }
 
 impl Call<'_> {
-    async fn send(&self, frame: ModelFrame) -> Result<()> {
-        self.frames.send(Ok(frame)).await.map_err(|_| {
-            GatewayError::new(ErrorKind::Cancelled, "model frame consumer disconnected")
-        })
+    async fn send(&self, frame: ModelFrame, budget: &Arc<ResponseBudget>) -> Result<()> {
+        self.frames
+            .send(QueuedFrame {
+                frame,
+                _budget: budget.clone(),
+            })
+            .await
+            .map_err(|_| disconnected())
+    }
+
+    async fn offload<T: Send + 'static>(
+        &self,
+        budget: &Arc<ResponseBudget>,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> AttemptResult<T> {
+        let slot = self
+            .preparation
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("preparation remains open");
+        let budget = budget.clone();
+        self.tracker
+            .spawn_blocking(move || {
+                let _slot = slot;
+                let _budget = budget;
+                work()
+            })
+            .await
+            .map_err(|_| {
+                Failure::new(
+                    ErrorKind::Internal,
+                    "upstream response decoding task failed",
+                    false,
+                )
+            })
     }
 }
 
 async fn complete(
     call: &Call<'_>,
+    budget: &Arc<ResponseBudget>,
     sent: Instant,
     fallback: Instant,
     finished: Instant,
-) -> Result<()> {
-    let (blocks, usage, tool_attempted) = {
-        let mut state = call.progress.0.lock().expect("model progress lock");
-        let first = state.first;
-        state.usage.first_chunk_rt_ms =
-            first.unwrap_or(fallback).duration_since(sent).as_secs_f64() * 1000.0;
-        let decode = if call.streaming {
-            first.map_or(0.0, |first| finished.duration_since(first).as_secs_f64())
-        } else {
-            finished.duration_since(sent).as_secs_f64()
-        };
-        state.usage.tokens_per_sec = if decode > 0.0 {
-            state.usage.completion_tokens as f64 / decode
-        } else {
-            0.0
-        };
-        (state.blocks(), state.usage.clone(), state.tool_attempted)
+) -> AttemptResult<()> {
+    let state = call.progress.seal();
+    let mut usage = state.usage.clone();
+    let first = state.first;
+    usage.first_chunk_rt_ms = first.unwrap_or(fallback).duration_since(sent).as_secs_f64() * 1000.0;
+    let decode = if call.streaming {
+        first.map_or(0.0, |first| finished.duration_since(first).as_secs_f64())
+    } else {
+        finished.duration_since(sent).as_secs_f64()
     };
-    call.send(ModelFrame::Completed {
-        blocks,
-        usage,
-        tool_attempted,
-        cache_parts: call.payload.parts.clone(),
-    })
+    usage.tokens_per_sec = if decode > 0.0 {
+        usage.completion_tokens as f64 / decode
+    } else {
+        0.0
+    };
+    let tool_attempted = state.tool_attempted;
+    let blocks = call.offload(budget, move || state.blocks()).await?;
+    call.send(
+        ModelFrame::Completed {
+            blocks,
+            usage,
+            tool_attempted,
+            cache_parts: call.payload.parts.clone(),
+        },
+        budget,
+    )
     .await
+    .map_err(Failure::from)
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("upstream closed without an authoritative generation result")]
+pub(super) struct IncompleteGeneration;
 
 struct Failure {
     error: GatewayError,
@@ -387,6 +441,15 @@ impl Failure {
 
     fn protocol(detail: &'static str) -> Self {
         Self::new(ErrorKind::Unavailable, detail, true)
+    }
+
+    fn incomplete() -> Self {
+        let mut error = GatewayError::new(
+            ErrorKind::Unavailable,
+            "upstream SSE stream ended before its terminal event",
+        );
+        error.source = Some(IncompleteGeneration.into());
+        error.into()
     }
 
     fn limit(detail: &'static str) -> Self {
@@ -464,7 +527,7 @@ fn event_failure(kind: &str, data: &Value) -> Option<Failure> {
     ))
 }
 
-async fn collect(mut response: Response) -> AttemptResult<Bytes> {
+async fn collect(mut response: Response, budget: &ResponseBudget) -> AttemptResult<Bytes> {
     if response
         .content_length()
         .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
@@ -480,6 +543,7 @@ async fn collect(mut response: Response) -> AttemptResult<Bytes> {
                 "upstream JSON response exceeds the body limit",
             ));
         }
+        budget.charge(chunk.len())?;
         data.extend_from_slice(&chunk);
     }
     Ok(data.freeze())
@@ -513,7 +577,7 @@ impl Lines {
         }
     }
 
-    async fn line(&mut self) -> AttemptResult<Option<Bytes>> {
+    async fn line(&mut self, budget: &ResponseBudget) -> AttemptResult<Option<Bytes>> {
         loop {
             if self.chunk.is_empty() {
                 let Some(chunk) = self.response.chunk().await.map_err(Failure::transport)? else {
@@ -525,6 +589,7 @@ impl Lines {
                         "upstream SSE response exceeds the body limit",
                     ));
                 }
+                budget.charge(chunk.len())?;
                 self.chunk = chunk;
                 if self.chunk.is_empty() {
                     continue;
@@ -588,13 +653,14 @@ impl Event {
 async fn stream_response(
     response: Response,
     call: &Call<'_>,
+    budget: &Arc<ResponseBudget>,
     anthropic: bool,
     sent: Instant,
     headers: Instant,
 ) -> AttemptResult<Instant> {
     let mut lines = Lines::new(response);
     let mut event = Event::default();
-    while let Some(line) = timeout(STREAM_IDLE, lines.line())
+    while let Some(line) = timeout(STREAM_IDLE, lines.line(budget))
         .await
         .map_err(|_| Failure::timeout("stream idle"))??
     {
@@ -607,31 +673,39 @@ async fn stream_response(
             }
             return Ok(Instant::now());
         }
-        let Ok(data) = serde_json::from_str::<Value>(&event.data) else {
-            if event.kind == "error" {
-                return Err(Failure::protocol("upstream model error event"));
-            }
+        let large = event.data.len() > INLINE_EVENT_BYTES;
+        let parse = move || parse_event(event, anthropic);
+        let parsed = if large {
+            call.offload(budget, parse).await?
+        } else {
+            parse()
+        }?;
+        let Some((data, kind, initial)) = parsed else {
             continue;
         };
-        if let Some(error) = event_failure(&event.kind, &data) {
-            return Err(error);
-        }
-        let kind = data["type"].as_str().unwrap_or(&event.kind);
         if anthropic && kind == "message_stop" {
             return Ok(Instant::now());
         }
         let mut frames = Vec::new();
-        {
+        let finals = {
             let mut state = call.progress.0.lock().expect("model progress lock");
-            if anthropic {
-                state.anthropic(kind, &data, &mut frames);
+            let finals = if anthropic {
+                state.anthropic(&kind, &data, initial, &mut frames)
             } else {
-                state.openai(&data, &mut frames);
+                state.openai(&data, &mut frames)
+            };
+            if !state.bounded_blocks() {
+                return Err(Failure::limit(
+                    "upstream model response exceeds the block count limit",
+                ));
             }
+            let usage = &data["usage"];
             let has_usage = if anthropic {
-                kind == "message_delta" && data["usage"].is_object()
+                kind == "message_delta" && usage.is_object()
             } else {
-                data["usage"].is_object()
+                usage["prompt_tokens"].is_u64()
+                    || usage["completion_tokens"].is_u64()
+                    || usage["prompt_tokens_details"]["cached_tokens"].is_u64()
             };
             if has_usage {
                 let first = state.first;
@@ -645,9 +719,22 @@ async fn stream_response(
                 }
                 frames.push(ModelFrame::Usage(state.usage.clone()));
             }
+            finals
+        };
+        if !finals.is_empty() {
+            let finals = call
+                .offload(budget, move || {
+                    finals.into_iter().map(|tool| tool.parse()).collect()
+                })
+                .await?;
+            call.progress
+                .0
+                .lock()
+                .expect("model progress lock")
+                .install_finals(finals, anthropic);
         }
         for frame in frames {
-            call.send(frame).await?;
+            call.send(frame, budget).await?;
         }
     }
     if !anthropic
@@ -662,9 +749,37 @@ async fn stream_response(
     {
         return Ok(Instant::now());
     }
-    Err(Failure::protocol(
-        "upstream SSE stream ended before its terminal event",
-    ))
+    Err(Failure::incomplete())
+}
+
+fn parse_event(
+    event: Event,
+    anthropic: bool,
+) -> AttemptResult<Option<(Value, String, Option<Pending>)>> {
+    let Ok(data) = serde_json::from_str::<Value>(&event.data) else {
+        if event.kind == "error" {
+            return Err(Failure::protocol("upstream model error event"));
+        }
+        return Ok(None);
+    };
+    if let Some(error) = event_failure(&event.kind, &data) {
+        return Err(error);
+    }
+    if data["choices"][0]["delta"]["tool_calls"]
+        .as_array()
+        .is_some_and(|calls| calls.len() > 4096)
+    {
+        return Err(Failure::limit(
+            "upstream model event exceeds the tool call count limit",
+        ));
+    }
+    let kind = data["type"].as_str().unwrap_or(&event.kind).to_owned();
+    let initial = if anthropic && kind == "content_block_start" {
+        anthropic_input(&event.data, &data)
+    } else {
+        None
+    };
+    Ok(Some((data, kind, initial)))
 }
 
 fn add_user_agent(headers: &mut HeaderMap, preset: &str) -> Result<()> {
