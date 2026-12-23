@@ -5,13 +5,10 @@ use std::{
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::boundary::{
-    CancellationToken, Document, ErrorKind, Result, ResultStream,
-    event::Event,
-    storage::{HistoryLog, INBOX_CHECKPOINT},
+    CancellationToken, Document, ErrorKind, Result, ResultStream, event::Event, storage::HistoryLog,
 };
 
 use super::{
@@ -24,11 +21,9 @@ pub(super) struct History(Mutex<HashMap<String, Arc<Document>>>);
 
 impl History {
     pub(super) async fn load(
-        log: &dyn HistoryLog,
-        cancel: CancellationToken,
+        mut records: ResultStream<Document>,
     ) -> Result<(Arc<Self>, Option<String>)> {
         let history = Arc::new(Self::default());
-        let mut records = log.records(cancel.clone()).await?;
         let mut tip = None;
         while let Some(record) = records.next().await {
             let record = record?;
@@ -83,63 +78,118 @@ pub(super) struct ObservedLog {
     pub(super) state: Weak<Mutex<State>>,
     pub(super) writer: tokio::sync::Mutex<()>,
     pub(super) cpu: Arc<tokio::sync::Semaphore>,
+    pub(super) generation: super::StorageGeneration,
+    pub(super) gate: Arc<super::Gate>,
 }
 
-#[derive(Deserialize, Serialize)]
-struct InboxCheckpoint {
-    uncertain: Vec<String>,
-    candidate_ids: Vec<String>,
-    candidate_records: Vec<String>,
-    preceding_uuid: Option<String>,
-}
+pub(super) const HISTORY_FENCE: &str = "owner_history_uncertain";
+pub(super) const METADATA_FENCE: &str = "owner_metadata_uncertain";
 
 impl ObservedLog {
-    pub(super) async fn recover_inbox(
+    pub(super) async fn recovery_cut(
         log: &dyn HistoryLog,
-        state: &mut State,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Option<String>>> {
+        let Some(marker) = log.read_aux(HISTORY_FENCE, cancel).await? else {
+            return Ok(None);
+        };
+        match marker.get("confirmed_tip") {
+            Some(Value::Null) => Ok(Some(None)),
+            Some(Value::String(id)) if !id.is_empty() => Ok(Some(Some(id.clone()))),
+            _ => Err(error(
+                ErrorKind::WriteUncertain,
+                "invalid session history recovery marker",
+            )),
+        }
+    }
+
+    pub(super) async fn check_metadata_write(
+        log: &dyn HistoryLog,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let Some(doc) = log.read_aux(INBOX_CHECKPOINT, cancel).await? else {
-            return Ok(());
-        };
-        let checkpoint: InboxCheckpoint =
-            serde_json::from_value(Value::Object(doc)).map_err(|err| {
-                error(
-                    ErrorKind::WriteUncertain,
-                    format!("invalid inbox checkpoint: {err}"),
-                )
-            })?;
-        state.uncertain.extend(checkpoint.uncertain);
-        if checkpoint.candidate_records.is_empty() {
-            if !checkpoint.candidate_ids.is_empty() {
-                state.fenced = true;
-            }
-            return Ok(());
-        }
-        let mut previous = checkpoint.preceding_uuid.as_deref();
-        let matches_chain = checkpoint.candidate_records.iter().all(|uuid| {
-            let belongs = state
-                .history
-                .get(uuid)
-                .is_some_and(|record| str_field(&record, "parent_uuid") == previous);
-            previous = Some(uuid);
-            belongs
-        });
-        if matches_chain {
-            state.remember(checkpoint.candidate_ids);
-        } else {
-            state.fenced = checkpoint.candidate_ids.is_empty()
-                || checkpoint
-                    .candidate_records
-                    .iter()
-                    .any(|uuid| state.history.get(uuid).is_some())
-                || state.tip != checkpoint.preceding_uuid;
-            if state.fenced {
-                tracing::error!("session history contains an incomplete input checkpoint batch");
-            }
-            state.uncertain.extend(checkpoint.candidate_ids);
+        if log.read_aux(METADATA_FENCE, cancel).await?.is_some() {
+            return Err(error(
+                ErrorKind::WriteUncertain,
+                "session metadata requires recovery",
+            ));
         }
         Ok(())
+    }
+
+    pub(super) async fn fence_metadata(&self) {
+        self.record_fence(METADATA_FENCE, Vec::new()).await;
+    }
+
+    pub(super) async fn fence_unproven(&self) {
+        let _writer = self.writer.lock().await;
+        let Ok(state) = self.state() else {
+            return;
+        };
+        let needed = {
+            let state = state.lock().unwrap();
+            state.fenced && !state.history_marker && !state.metadata_fenced
+        };
+        if needed {
+            self.record_fence(HISTORY_FENCE, Vec::new()).await;
+        }
+    }
+
+    async fn record_fence(&self, key: &str, records: Vec<String>) {
+        let confirmed = if let Ok(state) = self.state()
+            && key == HISTORY_FENCE
+        {
+            let mut state = state.lock().unwrap();
+            state.history_marker = true;
+            let confirmed = state.tip.clone();
+            state.history_cut = Some(confirmed.clone());
+            confirmed
+        } else {
+            None
+        };
+        Self::write_fence(
+            &*self.storage,
+            &self.gate,
+            self.generation,
+            key,
+            records,
+            confirmed,
+        )
+        .await;
+    }
+
+    pub(super) async fn check_write(
+        log: &dyn HistoryLog,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        Self::check_metadata_write(log, cancel).await?;
+        if log.read_aux(HISTORY_FENCE, cancel).await?.is_some() {
+            return Err(error(
+                ErrorKind::WriteUncertain,
+                "session history requires recovery",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn write_fence(
+        log: &dyn HistoryLog,
+        gate: &super::Gate,
+        generation: super::StorageGeneration,
+        key: &str,
+        records: Vec<String>,
+        confirmed: Option<String>,
+    ) {
+        if let Err(err) = log
+            .write_aux(
+                key,
+                object(json!({"records":records,"generation":generation.number,"confirmed_tip":confirmed})),
+                &CancellationToken::new(),
+            )
+            .await
+        {
+            *gate.volatile_fence.lock().unwrap() = Some(generation);
+            tracing::error!(%err, key, "could not persist session recovery marker; owner remains pinned");
+        }
     }
 
     pub(super) async fn append_event(&self, event: &Event) -> Result<()> {
@@ -202,53 +252,18 @@ impl ObservedLog {
                 format!("history batch preparation failed: {err}"),
             )
         })?;
-        let mut checkpoint = {
-            let state = state.lock().unwrap();
-            InboxCheckpoint {
-                uncertain: state.uncertain.iter().cloned().collect(),
-                preceding_uuid: mirror
-                    .first()
-                    .and_then(|row| str_field(row, "parent_uuid"))
-                    .map(str::to_owned),
-                candidate_ids: if mirror.iter().any(is_input) && !state.preparing.is_empty() {
-                    state.preparing.clone()
-                } else {
-                    mirror
-                        .iter()
-                        .filter_map(|row| str_field(row, "request_id").map(str::to_owned))
-                        .collect::<HashSet<_>>()
-                        .into_iter()
-                        .collect()
-                },
-                candidate_records: mirror
+        // Storage owns already started writes until the append outcome is known.
+        if let Err(err) = self.storage.append(storage, cancel).await {
+            if err.kind == ErrorKind::WriteUncertain {
+                state.lock().unwrap().fenced = true;
+                let ids = mirror
                     .iter()
                     .filter_map(|row| str_field(row, "uuid").map(str::to_owned))
-                    .collect(),
+                    .collect();
+                self.record_fence(HISTORY_FENCE, ids).await;
             }
-        };
-        self.write_checkpoint(&checkpoint, cancel).await?;
-        // Keep the write-ahead checkpoint until storage confirms the append or rollback.
-        let outcome = self.storage.append(storage, cancel).await;
-        if outcome
-            .as_ref()
-            .is_err_and(|err| err.kind == ErrorKind::WriteUncertain)
-        {
-            state.lock().unwrap().fenced = true;
-            return outcome;
+            return Err(err);
         }
-        let finish = CancellationToken::new();
-        let settled = if checkpoint.uncertain.is_empty() {
-            self.storage.delete_aux(INBOX_CHECKPOINT, &finish).await
-        } else {
-            checkpoint.candidate_ids.clear();
-            checkpoint.candidate_records.clear();
-            checkpoint.preceding_uuid = None;
-            self.write_checkpoint(&checkpoint, &finish).await
-        };
-        if let Err(err) = settled {
-            tracing::error!(kind = ?err.kind, "could not clear settled inbox checkpoint");
-        }
-        outcome?;
         let mut state = state.lock().unwrap();
         let mut tip = None;
         let mut stream_committed = false;
@@ -277,18 +292,6 @@ impl ObservedLog {
         }
         Ok(())
     }
-
-    async fn write_checkpoint(
-        &self,
-        checkpoint: &InboxCheckpoint,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        let data = serde_json::to_value(checkpoint)
-            .map_err(|err| error(ErrorKind::Internal, err.to_string()))?;
-        self.storage
-            .write_aux(INBOX_CHECKPOINT, object(data), cancel)
-            .await
-    }
 }
 
 fn is_input(record: &Document) -> bool {
@@ -296,50 +299,72 @@ fn is_input(record: &Document) -> bool {
         && !matches!(str_field(record, "sender"), Some("compaction" | "system"))
 }
 
+impl ObservedLog {
+    async fn confirmed_records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+        let cutoff = self.state()?.lock().unwrap().history_cut.clone();
+        records_through(&*self.storage, cutoff, cancel).await
+    }
+
+    fn validate_aux_write(&self, key: &str) -> Result<()> {
+        if self.state()?.lock().unwrap().fenced {
+            return Err(error(
+                ErrorKind::WriteUncertain,
+                "session history requires recovery",
+            ));
+        }
+        if matches!(key, HISTORY_FENCE | METADATA_FENCE) {
+            return Err(error(
+                ErrorKind::InvalidInput,
+                "reserved session recovery key",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn records_through(
+    storage: &dyn HistoryLog,
+    cutoff: Option<Option<String>>,
+    cancel: CancellationToken,
+) -> Result<ResultStream<Document>> {
+    let Some(cutoff) = cutoff else {
+        return storage.records(cancel).await;
+    };
+    let Some(tip) = cutoff else {
+        return Ok(Box::pin(futures_util::stream::empty()));
+    };
+    let mut source = storage.records(cancel).await?;
+    Ok(Box::pin(async_stream::try_stream! {
+        while let Some(record) = source.next().await {
+            let record = record?;
+            let last = str_field(&record,"uuid") == Some(&tip);
+            yield record;
+            if last { return; }
+        }
+        Err(error(ErrorKind::WriteUncertain,"confirmed history prefix is no longer readable"))?;
+    }))
+}
+
 #[async_trait]
 impl HistoryLog for ObservedLog {
     async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
-        self.storage.records(cancel).await
+        self.confirmed_records(cancel).await
     }
-
     async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
         let _writer = self.writer.lock().await;
         self.append_locked(&*self.state()?, records, cancel).await
     }
-
     async fn read_aux(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Document>> {
         self.storage.read_aux(key, cancel).await
     }
     async fn write_aux(&self, key: &str, data: Document, cancel: &CancellationToken) -> Result<()> {
-        if self
-            .state
-            .upgrade()
-            .is_none_or(|state| state.lock().unwrap().fenced)
-        {
-            return Err(error(
-                ErrorKind::WriteUncertain,
-                "session history requires recovery",
-            ));
-        }
-        if key == INBOX_CHECKPOINT {
-            return Err(error(ErrorKind::InvalidInput, "reserved inbox checkpoint"));
-        }
+        let _writer = self.writer.lock().await;
+        self.validate_aux_write(key)?;
         self.storage.write_aux(key, data, cancel).await
     }
     async fn delete_aux(&self, key: &str, cancel: &CancellationToken) -> Result<()> {
-        if self
-            .state
-            .upgrade()
-            .is_none_or(|state| state.lock().unwrap().fenced)
-        {
-            return Err(error(
-                ErrorKind::WriteUncertain,
-                "session history requires recovery",
-            ));
-        }
-        if key == INBOX_CHECKPOINT {
-            return Err(error(ErrorKind::InvalidInput, "reserved inbox checkpoint"));
-        }
+        let _writer = self.writer.lock().await;
+        self.validate_aux_write(key)?;
         self.storage.delete_aux(key, cancel).await
     }
     async fn seal(&self) -> Result<()> {

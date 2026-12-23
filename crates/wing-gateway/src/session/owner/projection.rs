@@ -53,12 +53,18 @@ pub(super) fn validate_kinds(kinds: Option<&BTreeSet<String>>) -> Result<()> {
         "user_message_queued",
         "user_messages_dropped",
     ];
-    if let Some(kind) = kinds
+    let unknown: Vec<_> = kinds
         .into_iter()
         .flatten()
-        .find(|kind| !KINDS.contains(&kind.as_str()))
-    {
-        return Err(invalid(format!("unknown event kind: {kind:?}")));
+        .filter(|kind| KINDS.binary_search(&kind.as_str()).is_err())
+        .map(String::as_str)
+        .collect();
+    if !unknown.is_empty() {
+        return Err(invalid(format!(
+            "unknown event kind(s): {} (known: {})",
+            unknown.join(", "),
+            KINDS.join(", ")
+        )));
     }
     Ok(())
 }
@@ -163,11 +169,25 @@ impl Snapshot {
         )
     }
 
+    fn system_prompt(&self) -> String {
+        [
+            self.settings.system_prompt.as_str(),
+            self.settings
+                .append_system_prompt
+                .as_deref()
+                .unwrap_or_default(),
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+    }
+
     fn agent(&self, tools: &[String]) -> Document {
         let model = &self.settings.model;
         object(
             json!({"model_name":model.model_name,"model_id":model.model_id,"provider_name":model.provider_name,
-            "model_display_name":model.display_name,"system_prompt":self.settings.system_prompt,"tools":tools,
+            "model_display_name":model.display_name,"system_prompt":self.system_prompt(),"tools":tools,
             "skills":[],"rules":[],"workspace":self.settings.workspace}),
         )
     }
@@ -194,8 +214,8 @@ impl Snapshot {
         object(
             json!({"model":model.model_name,"model_id":model.model_id,"provider_name":model.provider_name,"model_display_name":model.display_name,
             "thinking":thinking,"reasoning_effort":effort,"api_url":url,"yolo":self.settings.yolo,"tools":tools,
-            "context_window_tokens":model.context_window_tokens,"keep_recent_tokens":model.keep_recent_tokens,"system_prompt":self.settings.system_prompt,
-            "skills_info":"","skills":[],"rules":[],"context_stats":{"message_count":stats.get("message_count"),"total_tokens":stats.get("total_tokens")},"total_tokens":stats.get("total_tokens"),
+            "context_window_tokens":model.context_window_tokens,"keep_recent_tokens":model.keep_recent_tokens,"system_prompt":self.system_prompt(),
+            "skills_info":if self.settings.skill_patterns.is_empty() && self.settings.rule_patterns.is_empty() { "暂无已加载的 Skills" } else { "" },"skills":[],"rules":[],"context_stats":{"message_count":stats.get("message_count"),"total_tokens":stats.get("total_tokens")},"total_tokens":stats.get("total_tokens"),
             "template_name":self.meta.get("template_name"),"session_name":self.meta.get("session_name"),"workdir":self.settings.workspace,
             "parent_session_id":self.meta.get("parent_session_id"),"status":status_name(self.status),"last_turn_end":self.meta.get("last_turn_end"),
             "last_turn_subtype":self.meta.get("last_turn_subtype"),"tags":tags,"tag_meta":tag_meta(&self.meta,&tags),"usage":self.usage}),
@@ -228,18 +248,10 @@ impl Snapshot {
         agent: bool,
         draft: Option<String>,
     ) -> Event {
-        let uncommitted = if let Some(record) = &self.assistant {
-            Some(history::message(record))
-        } else if self.text.is_empty() && self.reasoning.is_empty() {
-            None
-        } else {
-            Some(history::message(&object(
-                json!({"role":"assistant","content":self.text,"reasoning_content":self.reasoning}),
-            )))
-        };
+        let (uncommitted, tools_in_progress) = self.draft(chain);
         let mut fields = object(
             json!({"messages":history::messages(chain),"events":history::facts(chain,&self.asks),"uncommitted":uncommitted,
-            "uncommitted_tools":self.uncommitted_tools,"tool_execution_timings":self.timings,"pending_user_messages":self.pending,
+            "uncommitted_tools":tools_in_progress,"tool_execution_timings":self.timings,"pending_user_messages":self.pending,
             "status":status_name(self.status),"turn_started_at":self.started,"usage":self.usage,"draft":draft}),
         );
         if agent {
@@ -250,6 +262,65 @@ impl Snapshot {
         }
         fields.retain(|_, value| !value.is_null());
         event(id, request, "sync_session", fields, false)
+    }
+
+    fn draft(&self, chain: &[Arc<Document>]) -> (Option<Document>, Vec<Document>) {
+        let assistant = self
+            .assistant
+            .as_deref()
+            .filter(|draft| !represented_in_history(draft, chain));
+        let mut message = assistant.map(history::message).or_else(|| {
+            (!self.text.is_empty() || !self.reasoning.is_empty()).then(|| {
+                history::message(&object(json!({
+                    "role":"assistant", "content":self.text, "reasoning_content":self.reasoning,
+                })))
+            })
+        });
+        let mut pending = Vec::new();
+        for tool in &self.uncommitted_tools {
+            let Some(call) = str_field(tool, "tool_call_id") else {
+                continue;
+            };
+            if message
+                .as_ref()
+                .and_then(|draft| draft.get("tool_calls"))
+                .and_then(Value::as_array)
+                .is_some_and(|calls| {
+                    calls
+                        .iter()
+                        .any(|entry| entry.get("id").and_then(Value::as_str) == Some(call))
+                })
+            {
+                continue;
+            }
+            let arguments = tool
+                .get("tool_args")
+                .and_then(Value::as_object)
+                .cloned()
+                .or_else(|| {
+                    if tool.get("is_final").and_then(Value::as_bool) != Some(true)
+                        && !self.timings.contains_key(call)
+                    {
+                        return None;
+                    }
+                    str_field(tool, "args_fragment")
+                        .and_then(|raw| serde_json::from_str::<Document>(raw).ok())
+                });
+            let Some(arguments) = arguments else {
+                pending.push(object(json!({"tool_call_id":call,"tool_name":tool.get("tool_name"),"args_fragment":tool.get("args_fragment")})));
+                continue;
+            };
+            let draft = message.get_or_insert_with(|| {
+                object(json!({"role":"assistant","content":"","uuid":null}))
+            });
+            let calls = draft
+                .entry("tool_calls")
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(calls) = calls.as_array_mut() {
+                calls.push(json!({"id":call,"name":tool.get("tool_name"),"arguments":arguments}));
+            }
+        }
+        (message, pending)
     }
 
     pub(super) fn initial(&self, id: &str, tools: Vec<String>, replay: bool) -> Vec<Event> {
@@ -297,6 +368,32 @@ impl Snapshot {
             event(id, request, "branch_targets", self.branches(), false),
         ]
     }
+}
+
+fn represented_in_history(draft: &Document, chain: &[Arc<Document>]) -> bool {
+    // S4's post-commit assistant event has its own UUID and carries the message timestamp.
+    let Some(record) = chain
+        .iter()
+        .rev()
+        .find(|record| str_field(record, "role") == Some("assistant"))
+    else {
+        return false;
+    };
+    if draft
+        .get("uuid")
+        .and_then(Value::as_str)
+        .is_some_and(|id| str_field(record, "uuid") == Some(id))
+    {
+        return true;
+    }
+    if draft.get("ts").is_none_or(Value::is_null) || draft.get("ts") != record.get("ts") {
+        return false;
+    }
+    let draft = history::message(draft);
+    let record = history::message(record);
+    ["content", "reasoning_content", "tool_calls"]
+        .into_iter()
+        .all(|key| draft.get(key) == record.get(key))
 }
 
 pub(super) fn row(
@@ -398,3 +495,6 @@ fn estimate(record: &Document) -> u64 {
         .sum();
     weighted / 10 + images
 }
+
+#[cfg(test)]
+mod tests;

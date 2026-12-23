@@ -100,9 +100,14 @@ impl Reservation {
         state
             .connections
             .bind_list(&self.key, self.scan.generation, frames)
-            .map_err(|error| match error.kind {
-                ErrorKind::NotFound | ErrorKind::Cancelled => HttpError::invalidated(),
-                _ => error.into(),
+            .map_err(|error| {
+                if self.scan.cancel.is_cancelled()
+                    || matches!(error.kind, ErrorKind::NotFound | ErrorKind::Cancelled)
+                {
+                    HttpError::invalidated()
+                } else {
+                    error.into()
+                }
             })?;
         list.pending = None;
         list.generation = self.scan.generation;
@@ -161,10 +166,9 @@ pub(super) async fn list(
 }
 
 fn authorize(state: &HttpState, client_id: &str, body: &dto::ListWatch) -> HttpResult<Connection> {
-    body.validate()?;
     state
         .connections
-        .authorize_list(client_id, &body.token)
+        .authorize_list(client_id, &body.token.0)
         .map_err(|error| match error.kind {
             ErrorKind::NotFound => HttpError::bad(error.detail),
             _ => HttpError::connection(error),

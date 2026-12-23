@@ -5,7 +5,7 @@ pub mod http;
 
 mod owner;
 
-pub use owner::{Sessions, new};
+pub use owner::{FeedbackDelivery, SessionBridges, Sessions, new, new_with_bridges};
 
 use std::sync::Arc;
 

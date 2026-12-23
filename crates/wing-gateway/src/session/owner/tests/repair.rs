@@ -138,7 +138,7 @@ async fn interrupt_during_done_write_reports_late_dropped_request() {
 }
 
 #[tokio::test]
-async fn committed_but_unacknowledged_input_cannot_run_twice_after_restart() {
+async fn unconfirmed_physical_tail_is_excluded_after_reopen() {
     let f = Fixture::new();
     let sessions = f.sessions();
     f.create(&sessions, "uncertain").await;
@@ -159,18 +159,31 @@ async fn committed_but_unacknowledged_input_cannot_run_twice_after_restart() {
     let resumed = f.sessions();
     let mut watch = f.sub(&resumed, "uncertain", true).await;
     let sync = take(&mut watch, "sync_session").await;
-    assert_eq!(sync.fields["messages"][0]["content"], "kept on disk");
+    assert_eq!(sync.fields["messages"], json!([]));
+    assert!(
+        f.root
+            .path()
+            .join("uncertain/owner_history_uncertain")
+            .exists()
+    );
+    let active = resumed.core.live("uncertain").unwrap();
+    assert!(
+        active
+            .log
+            .records(f.cancel.child_token())
+            .await
+            .unwrap()
+            .next()
+            .await
+            .is_none()
+    );
     assert_eq!(
-        f.send(&resumed, "uncertain", "same-id", "duplicate")
+        f.send(&resumed, "uncertain", "same-id", "unproven")
             .await
             .unwrap_err()
             .kind,
-        ErrorKind::InvalidInput
+        ErrorKind::WriteUncertain
     );
-    f.send(&resumed, "uncertain", "new-id", "new turn")
-        .await
-        .unwrap();
-    assert_eq!(take(&mut watch, "done").await.request_id, "new-id");
     resumed.shutdown().await.unwrap();
 }
 
@@ -188,12 +201,9 @@ async fn terminal_append_failure_reports_error_and_never_wakes_success() {
     assert_eq!(result.fields["subtype"], "error_during_execution");
     assert_eq!(result.fields["is_error"], true);
     assert!(!result.fields.contains_key("result"));
-    assert!(
-        take(&mut watch, "error").await.fields["message"]
-            .as_str()
-            .unwrap()
-            .contains("done")
-    );
+    let error = take(&mut watch, "error").await;
+    assert!(error.fields["message"].as_str().unwrap().contains("done"));
+    assert_eq!(error.uuid, None);
     assert_eq!(take(&mut watch, "done").await.uuid, None);
     sessions.shutdown().await.unwrap();
     let original =
@@ -427,4 +437,588 @@ async fn removed_model_id_keeps_recorded_provider_and_model() {
     assert_eq!(runtime.model_name, "recorded-call-name");
     assert_eq!(runtime.model_id, None);
     restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reset_replays_pending_and_orders_the_next_attempt() {
+    let f = Fixture::new();
+    let sessions = f.sessions();
+    f.create(&sessions, "reset").await;
+    let mut watch = f.sub(&sessions, "reset", false).await;
+    f.send(&sessions, "reset", "asking", "ask").await.unwrap();
+    take(&mut watch, "ask").await;
+    f.send(&sessions, "reset", "queued", "pending")
+        .await
+        .unwrap();
+    let live = sessions.core.live("reset").unwrap();
+    for (kind, fields) in [
+        ("text", object(json!({"content":"obsolete"}))),
+        (
+            "tool_call_stream",
+            object(json!({"tool_call_id":"draft","tool_name":"Write","args_fragment":"obsolete"})),
+        ),
+        ("session_history_refreshed", Document::new()),
+        ("text", object(json!({"content":"new attempt"}))),
+    ] {
+        live.bus
+            .publish(
+                Audience::Session,
+                event("reset", "asking", kind, fields, false),
+            )
+            .unwrap();
+    }
+    let refresh = take(&mut watch, "session_history_refreshed").await;
+    assert_eq!(refresh.request_id, "asking");
+    assert_eq!(
+        refresh.fields["pending_user_messages"][0]["origin_request_id"],
+        "queued"
+    );
+    assert!(!refresh.fields.contains_key("uncommitted"));
+    assert_eq!(refresh.fields["uncommitted_tools"], json!([]));
+    assert_eq!(
+        take(&mut watch, "text").await.fields["content"],
+        "new attempt"
+    );
+    sessions.interrupt("reset", &f.cancel).await.unwrap();
+    sessions.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn owner_admission_checks_precede_side_effects_and_idle_interrupt_is_ordered() {
+    let f = Fixture::new();
+    let sessions = f.sessions();
+    let id = "admission";
+    for request in [
+        CreateSession {
+            session_id: Some("/invalid".into()),
+            ..Default::default()
+        },
+        CreateSession {
+            session_id: Some(id.into()),
+            parent_session_id: Some(id.into()),
+            ..Default::default()
+        },
+        CreateSession {
+            session_id: Some(id.into()),
+            backend: Some("unknown".into()),
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(
+            sessions
+                .create(request, &f.cancel)
+                .await
+                .err()
+                .unwrap()
+                .kind,
+            ErrorKind::InvalidInput
+        );
+    }
+    f.create(&sessions, id).await;
+    let adopted = sessions
+        .create(
+            CreateSession {
+                session_id: Some(id.into()),
+                agent: Some(crate::boundary::config::AgentOverrides {
+                    model_id: Some("probe/alternative".into()),
+                    ..Default::default()
+                }),
+                tags: vec!["adopted".into()],
+                ..Default::default()
+            },
+            &f.cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(adopted.session_id, id);
+    assert_eq!(f.factory.opens.load(Ordering::Relaxed), 1);
+    let mut watch = f.sub(&sessions, id, false).await;
+    let stop = f.cancel.child_token();
+    stop.cancel();
+    assert_eq!(
+        sessions
+            .post(input(id, "cancel", "input"), &stop)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Cancelled
+    );
+    assert_eq!(
+        f.send(&sessions, id, "empty", "  ").await.unwrap_err().kind,
+        ErrorKind::InvalidInput
+    );
+    let mut bad = input(id, "invalid-media", "test");
+    bad.media.push(MediaRef {
+        id: "invalid".into(),
+        mime: "image/png".into(),
+        bytes: 0,
+        width: 0,
+        height: 0,
+        name: None,
+    });
+    assert_eq!(
+        sessions.post(bad, &f.cancel).await.unwrap_err().kind,
+        ErrorKind::InvalidInput
+    );
+    let mut absent = input(id, "missing-media", "test");
+    absent.media.push(MediaRef {
+        id: "1".repeat(64),
+        mime: "image/png".into(),
+        bytes: 0,
+        width: 0,
+        height: 0,
+        name: None,
+    });
+    assert_eq!(
+        sessions.post(absent, &f.cancel).await.unwrap_err().kind,
+        ErrorKind::InvalidInput
+    );
+    sessions.interrupt(id, &f.cancel).await.unwrap();
+    assert_eq!(
+        take(&mut watch, "interrupted").await.fields["dropped_request_ids"],
+        json!([])
+    );
+    let live = sessions.core.live(id).unwrap();
+    let result = live.bus.publish(
+        Audience::Session,
+        event(id, "invalid", "done", Document::new(), false),
+    );
+    assert_eq!(result.unwrap_err().kind, ErrorKind::Internal);
+    drop(watch);
+    assert!(sessions.release(id, &f.cancel).await.unwrap().0);
+    use crate::boundary::session::SessionAccess;
+    let cold = sessions.resources(id, &f.cancel).await.unwrap();
+    assert_eq!(cold.session_id, id);
+    assert!(sessions.core.live(id).is_none());
+    assert_eq!(
+        WakeSessions::state(sessions.as_ref(), id, &f.cancel)
+            .await
+            .unwrap(),
+        WakeSessionState::Live {
+            will_run_again: false
+        }
+    );
+    assert_eq!(
+        WakeSessions::state(sessions.as_ref(), "nonexistent", &f.cancel)
+            .await
+            .unwrap(),
+        WakeSessionState::Missing
+    );
+    let mut bad_origin = input(id, "bad-origin", "text");
+    bad_origin.origin_session_id = Some("/invalid".into());
+    assert_eq!(
+        sessions.post(bad_origin, &f.cancel).await.unwrap_err().kind,
+        ErrorKind::InvalidInput
+    );
+    let mut reply = input(id, "cold-ask", "");
+    reply.tool_call_id = Some("stale".into());
+    assert_eq!(
+        sessions.post(reply, &f.cancel).await.unwrap_err().kind,
+        ErrorKind::InvalidInput
+    );
+    assert!(
+        sessions.set_archived(id, true, &f.cancel).await.unwrap()["changed"]
+            .as_bool()
+            .unwrap()
+    );
+    assert_eq!(
+        f.send(&sessions, id, "archived", "blocked")
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::SessionArchived
+    );
+    assert_eq!(
+        sessions
+            .create(
+                CreateSession {
+                    session_id: Some(id.into()),
+                    ..Default::default()
+                },
+                &f.cancel
+            )
+            .await
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::SessionArchived
+    );
+    assert_eq!(
+        WakeSessions::state(sessions.as_ref(), id, &f.cancel)
+            .await
+            .unwrap(),
+        WakeSessionState::Archived
+    );
+    let gate = sessions.core.gate(id);
+    let held = gate.requests.acquire_many(16).await.unwrap();
+    assert_eq!(
+        gate.lock(&f.cancel).await.unwrap_err().kind,
+        ErrorKind::Overloaded
+    );
+    drop(held);
+    let agent_owned = input("agent", "source", "from peer");
+    f.create(&sessions, "agent").await;
+    let mut watch = f.sub(&sessions, "agent", false).await;
+    sessions
+        .post(
+            InboundMessage {
+                origin_session_id: Some("peer".into()),
+                ..agent_owned
+            },
+            &f.cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        take(&mut watch, "user_message_queued").await.fields["sender"],
+        "agent"
+    );
+    take(&mut watch, "done").await;
+    let permits = sessions
+        .core
+        .requests
+        .clone()
+        .acquire_many_owned(256)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.send(&sessions, "another", "blocked", "saturation")
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Overloaded
+    );
+    drop(permits);
+    sessions.shutdown().await.unwrap();
+    assert_eq!(
+        f.send(&sessions, "another", "blocked", "shutdown")
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unavailable
+    );
+}
+
+#[tokio::test]
+async fn metadata_unknown_admission_never_replaces_existing_metadata() {
+    let f = Fixture::new();
+    let sessions = f.sessions();
+    let id = "metadata-fence";
+    f.create(&sessions, id).await;
+    let live = sessions.core.live(id).unwrap();
+    let token = &f.cancel;
+    let aux = object(json!({"value":1}));
+    live.log
+        .write_aux("other", aux.clone(), token)
+        .await
+        .unwrap();
+    assert_eq!(live.log.read_aux("other", token).await.unwrap(), Some(aux));
+    live.log.delete_aux("other", token).await.unwrap();
+    assert!(live.log.read_aux("other", token).await.unwrap().is_none());
+    assert_eq!(
+        live.log
+            .delete_aux("owner_history_uncertain", token)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidInput
+    );
+    live.log.append(vec![], token).await.unwrap();
+    assert_eq!(
+        live.log
+            .append(vec![object(json!({"role":"user"}))], token)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Internal
+    );
+    f.store.faults.uncertain_save.store(true, Ordering::Relaxed);
+    assert_eq!(
+        f.send(&sessions, id, "ambiguous", "committed name")
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(
+        live.save(Document::new()).await.unwrap_err().kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(
+        live.log
+            .write_aux("other", Document::new(), token)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(
+        live.log.delete_aux("other", token).await.unwrap_err().kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(
+        sessions.release(id, token).await.unwrap_err().kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(
+        sessions.shutdown().await.unwrap_err().kind,
+        ErrorKind::WriteUncertain
+    );
+    let resumed = f.sessions();
+    let _watch = f.sub(&resumed, id, true).await;
+    assert_eq!(
+        f.send(&resumed, id, "new-id", "new name")
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    let meta = read_json(&f.root.path().join(id).join("metadata.json"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta["session_name"], "committed name");
+    assert_eq!(
+        resumed.shutdown().await.unwrap_err().kind,
+        ErrorKind::WriteUncertain
+    );
+}
+
+#[tokio::test]
+async fn failed_recovery_marker_blocks_reopening_same_owner_process() {
+    let f = Fixture::new();
+    let sessions = f.sessions();
+    f.create(&sessions, "volatile").await;
+    let mut watch = f.sub(&sessions, "volatile", false).await;
+    f.store.faults.fail_append.store(true, Ordering::Relaxed);
+    f.store.faults.fail_aux.store(true, Ordering::Relaxed);
+    f.send(&sessions, "volatile", "unknown", "body")
+        .await
+        .unwrap();
+    assert_eq!(
+        take(&mut watch, "turn_result").await.fields["is_error"],
+        true
+    );
+    take(&mut watch, "done").await;
+    drop(watch);
+    assert_eq!(
+        sessions
+            .release("volatile", &f.cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(
+        f.send(&sessions, "volatile", "retry", "still fenced")
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(
+        sessions.shutdown().await.unwrap_err().kind,
+        ErrorKind::WriteUncertain
+    );
+}
+
+#[tokio::test]
+async fn late_uncertain_terminal_or_metadata_resolves_queued_input_and_refreshes() {
+    for metadata in [false, true] {
+        let f = Fixture::new();
+        let sessions = f.sessions();
+        let sid = "late-fence";
+        f.create(&sessions, sid).await;
+        let mut first = f.sub(&sessions, sid, false).await;
+        let mut second = f.sub(&sessions, sid, false).await;
+        *f.store.faults.slow_append.lock().unwrap() = Some("turn_result".into());
+        f.send(&sessions, sid, "first", "body").await.unwrap();
+        bounded(f.store.faults.entered.notified()).await;
+        f.send(&sessions, sid, "queued", "must be dropped")
+            .await
+            .unwrap();
+        if metadata {
+            f.store.faults.uncertain_save.store(true, Ordering::Relaxed);
+        } else {
+            f.store.faults.unknown_done.store(true, Ordering::Relaxed);
+        }
+        f.store.faults.release.notify_one();
+        for watch in [&mut first, &mut second] {
+            assert_eq!(
+                take(watch, "user_messages_dropped").await.fields["origin_request_ids"],
+                json!(["queued"])
+            );
+            let done = take(watch, "done").await;
+            assert_eq!(done.uuid.is_some(), metadata);
+            let sync = take(watch, "session_history_refreshed").await;
+            assert_eq!(sync.fields["pending_user_messages"], json!([]));
+            assert_eq!(sync.fields["status"], "idle");
+        }
+        drop(first);
+        drop(second);
+        let released = sessions.release(sid, &f.cancel).await;
+        if metadata {
+            assert_eq!(released.unwrap_err().kind, ErrorKind::WriteUncertain);
+            assert_eq!(
+                sessions.shutdown().await.unwrap_err().kind,
+                ErrorKind::WriteUncertain
+            );
+        } else {
+            assert!(released.unwrap().0);
+            sessions.shutdown().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn refresh_shares_a_complete_cut_with_large_pending_across_old_subscribers() {
+    let f = Fixture::new();
+    let sessions = f.sessions();
+    let sid = "large-refresh";
+    f.create(&sessions, sid).await;
+    let mut all = f.sub(&sessions, sid, false).await;
+    let mut watches = Vec::new();
+    for client in ["one", "two"] {
+        watches.push(
+            sessions
+                .subscribe(
+                    SessionSubscription {
+                        session_id: sid.into(),
+                        client_id: client.into(),
+                        replay: false,
+                        kinds: Some(
+                            ["session_history_refreshed".to_owned()]
+                                .into_iter()
+                                .collect(),
+                        ),
+                    },
+                    f.cancel.child_token(),
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    f.send(&sessions, sid, "asking", "ask").await.unwrap();
+    take(&mut all, "ask").await;
+    let large = "x".repeat(3 * 1024 * 1024);
+    f.send(&sessions, sid, "large", &large).await.unwrap();
+    let live = sessions.core.live(sid).unwrap();
+    live.bus
+        .publish(
+            Audience::Session,
+            event(
+                sid,
+                "asking",
+                "session_history_refreshed",
+                Document::new(),
+                false,
+            ),
+        )
+        .unwrap();
+    for watch in &mut watches {
+        let refresh = take(watch, "session_history_refreshed").await;
+        assert!(refresh.fields["agent"].is_object());
+        assert_eq!(refresh.fields["name"], "ask");
+        assert_eq!(
+            refresh.fields["pending_user_messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .len(),
+            large.len()
+        );
+    }
+    sessions.interrupt(sid, &f.cancel).await.unwrap();
+    sessions.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn interrupt_settles_the_claimed_turn_before_releasing_later_input() {
+    let f = Fixture::new();
+    let sessions = f.sessions();
+    let id = "turn-identity";
+    f.create(&sessions, id).await;
+    let mut watch = f.sub(&sessions, id, false).await;
+    *f.store.faults.slow_append.lock().unwrap() = Some("turn_result".into());
+    f.send(&sessions, id, "first", "before ask").await.unwrap();
+    bounded(f.store.faults.entered.notified()).await;
+    let live = sessions.core.live(id).unwrap();
+    let previous = live
+        .state
+        .lock()
+        .unwrap()
+        .active
+        .as_ref()
+        .unwrap()
+        .finished
+        .clone();
+    f.send(&sessions, id, "second", "ask").await.unwrap();
+    f.store.faults.release.notify_one();
+    assert_eq!(take(&mut watch, "done").await.request_id, "first");
+    assert_eq!(take(&mut watch, "ask").await.request_id, "second");
+    bounded(previous.cancelled()).await;
+    let running = live
+        .state
+        .lock()
+        .unwrap()
+        .active
+        .as_ref()
+        .unwrap()
+        .finished
+        .clone();
+    *f.store.faults.slow_append.lock().unwrap() = Some("ask_settled".into());
+    let interrupt = tokio::spawn({
+        let sessions = sessions.clone();
+        let cancel = f.cancel.child_token();
+        async move { sessions.interrupt(id, &cancel).await }
+    });
+    bounded(f.store.faults.entered.notified()).await;
+    assert!(!running.is_cancelled());
+    assert!(!interrupt.is_finished());
+    f.send(&sessions, id, "after", "new input after interrupt")
+        .await
+        .unwrap();
+    f.store.faults.release.notify_one();
+    assert_eq!(take(&mut watch, "ask_settled").await.request_id, "second");
+    let interrupted = take(&mut watch, "interrupted").await;
+    assert_eq!(interrupted.request_id, "second");
+    assert_eq!(interrupted.fields["dropped_request_ids"], json!([]));
+    bounded(interrupt).await.unwrap().unwrap();
+    assert!(running.is_cancelled());
+    assert_eq!(take(&mut watch, "done").await.request_id, "after");
+    sessions.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn definite_interruption_report_failure_is_visible_and_leaves_writes_available() {
+    let f = Fixture::new();
+    let sessions = f.sessions();
+    let id = "interrupt-report";
+    f.create(&sessions, id).await;
+    let mut watch = f.sub(&sessions, id, false).await;
+    f.send(&sessions, id, "first", "successful").await.unwrap();
+    take(&mut watch, "done").await;
+    let old = sessions.status(id, &f.cancel).await.unwrap().last_turn_end;
+    f.send(&sessions, id, "interrupted", "ask").await.unwrap();
+    take(&mut watch, "ask").await;
+    f.store
+        .faults
+        .fail_interrupted
+        .store(true, Ordering::Relaxed);
+    sessions.interrupt(id, &f.cancel).await.unwrap();
+    let diagnostic = take(&mut watch, "error").await;
+    assert!(
+        diagnostic.fields["message"]
+            .as_str()
+            .unwrap()
+            .contains("could not commit interruption")
+    );
+    let interrupted = take(&mut watch, "interrupted").await;
+    assert!(interrupted.uuid.is_none());
+    assert_eq!(
+        sessions.status(id, &f.cancel).await.unwrap().last_turn_end,
+        old
+    );
+    f.send(&sessions, id, "next", "continues").await.unwrap();
+    assert_eq!(take(&mut watch, "done").await.request_id, "next");
+    sessions.shutdown().await.unwrap();
 }

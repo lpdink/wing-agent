@@ -709,3 +709,5 @@ async fn composed_rewind_refreshes_after_cancelled_http_and_recomputes_cold_stat
     );
     restarted.shutdown().await.unwrap();
 }
+
+pub(super) mod wire;
