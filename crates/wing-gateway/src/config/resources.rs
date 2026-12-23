@@ -10,10 +10,7 @@ use indexmap::IndexMap;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{
-    input::{expand_home, read_file, yaml},
-    snapshot::texts,
-};
+use super::input::{expand_home, read_file, yaml};
 use crate::boundary::{ErrorKind, GatewayError, Result, model::CacheSource};
 
 const FILE_BYTES: usize = 256 * 1024;
@@ -47,33 +44,41 @@ impl Commands {
         let mut budget = Budget::default();
         let mut entries = IndexMap::new();
         for pattern in paths {
-            for path in budget.paths(pattern, cwd, home, true)? {
+            for path in budget.paths(pattern, cwd, home, ResourceKind::Command)? {
                 let Some((input, _)) = budget.read(cwd, &path)? else {
                     continue;
                 };
-                let Some((header, body)) = frontmatter(&input) else {
-                    resource_warning(&path, "missing or invalid command front matter");
+                let Ok((header, body)) = frontmatter(&input) else {
+                    budget.warning(&path, "missing or invalid command front matter");
                     continue;
                 };
-                let Some(name) = header["name"].as_str().filter(|s| !s.is_empty()) else {
-                    resource_warning(&path, "missing command name");
+                let Some(name) = header
+                    .get("name")
+                    .filter(|value| nonempty(value))
+                    .map(scalar_text)
+                else {
+                    budget.warning(&path, "missing command name");
                     continue;
                 };
                 let name = name.replace(' ', "");
                 if name.is_empty() {
-                    resource_warning(&path, "empty command name");
+                    budget.warning(&path, "empty command name");
                     continue;
                 }
                 if !header["aliases"].is_null() && !header["aliases"].is_array() {
-                    resource_warning(&path, "command aliases must be a list");
+                    budget.warning(&path, "command aliases must be a list");
                 }
                 let command = Command {
                     name: name.clone(),
-                    aliases: texts(header.get("aliases")),
-                    description: header["description"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned(),
+                    aliases: header
+                        .get("aliases")
+                        .and_then(Value::as_array)
+                        .map(|list| list.iter().map(scalar_text).collect())
+                        .unwrap_or_default(),
+                    description: header
+                        .get("description")
+                        .map(scalar_text)
+                        .unwrap_or_default(),
                     params: "[args]",
                     body: body.to_owned(),
                     path,
@@ -132,21 +137,13 @@ impl Commands {
         let Some(command) = self.command(name) else {
             return Ok(None);
         };
-        let Some((input, _)) = Budget::default().read(cwd, &command.path)? else {
+        let mut budget = Budget::default();
+        let Some((input, _)) = budget.read(cwd, &command.path)? else {
             return Ok(None);
         };
-        let body = if input
-            .trim_start_matches('\u{feff}')
-            .trim_start()
-            .starts_with("---\n")
-        {
-            let Some((_, body)) = frontmatter(&input) else {
-                resource_warning(&command.path, "invalid command front matter");
-                return Ok(None);
-            };
-            body
-        } else {
-            input.trim()
+        let Ok((_, body)) = frontmatter(&input) else {
+            budget.warning(&command.path, "invalid command front matter");
+            return Ok(None);
         };
         Ok(Some(expand_body(body, arguments)?))
     }
@@ -245,26 +242,56 @@ pub(super) fn load(
     cwd: &Path,
     home: &Path,
 ) -> Result<Resources> {
+    load_with_budget(
+        skills_patterns,
+        rules_patterns,
+        workspace,
+        cwd,
+        home,
+        Budget::default(),
+    )
+}
+
+pub(super) fn preview(
+    skills_patterns: &[String],
+    rules_patterns: &[String],
+    workspace: Option<&Path>,
+    cwd: &Path,
+    home: &Path,
+) -> Result<Resources> {
+    let budget = Budget {
+        warns: false,
+        ..Budget::default()
+    };
+    load_with_budget(
+        skills_patterns,
+        rules_patterns,
+        workspace,
+        cwd,
+        home,
+        budget,
+    )
+}
+
+fn load_with_budget(
+    skills_patterns: &[String],
+    rules_patterns: &[String],
+    workspace: Option<&Path>,
+    cwd: &Path,
+    home: &Path,
+    mut budget: Budget,
+) -> Result<Resources> {
     let workspace = workspace
         .filter(|p| !p.as_os_str().is_empty())
-        .map(|path| {
-            cwd.join(path).canonicalize().or_else(|e| {
-                if e.kind() == io::ErrorKind::NotFound {
-                    Ok(cwd.join(path))
-                } else {
-                    Err(e)
-                }
-            })
-        })
+        .map(|path| resolve_workspace(&cwd.join(path)))
         .transpose()
         .map_err(|_| {
             GatewayError::new(ErrorKind::InvalidInput, "workspace could not be resolved")
         })?;
     let base = workspace.as_deref().unwrap_or(cwd);
-    let mut budget = Budget::default();
     let mut rules = Vec::new();
     for pattern in rules_patterns {
-        for path in budget.paths(pattern, base, home, false)? {
+        for path in budget.paths(pattern, base, home, ResourceKind::Rule)? {
             let path = workspace
                 .as_ref()
                 .map_or(path.clone(), |workspace| workspace.join(path));
@@ -279,25 +306,32 @@ pub(super) fn load(
     let mut skills = Vec::new();
     let mut seen = HashSet::new();
     for pattern in skills_patterns {
-        for path in budget.paths(pattern, base, home, true)? {
+        for path in budget.paths(pattern, base, home, ResourceKind::Skill)? {
             let path = workspace
                 .as_ref()
                 .map_or(path.clone(), |workspace| workspace.join(path));
             let Some((input, metadata)) = budget.read(cwd, &path)? else {
                 continue;
             };
-            let Some((header, _)) = frontmatter(&input) else {
-                resource_warning(&path, "missing or invalid skill front matter");
+            let Ok((header, _)) = frontmatter(&input) else {
+                budget.warning(&path, "missing or invalid skill front matter");
                 continue;
             };
-            let (Some(name), Some(description)) =
-                (header["name"].as_str(), header["description"].as_str())
-            else {
-                resource_warning(&path, "skill requires name and description");
+            let (Some(name), Some(description)) = (
+                header
+                    .get("name")
+                    .filter(|value| nonempty(value))
+                    .map(scalar_text),
+                header
+                    .get("description")
+                    .filter(|value| nonempty(value))
+                    .map(scalar_text),
+            ) else {
+                budget.warning(&path, "skill requires name and description");
                 continue;
             };
-            if name.is_empty() || description.is_empty() || !seen.insert(name.to_owned()) {
-                resource_warning(&path, "empty or duplicate skill declaration");
+            if !seen.insert(name.clone()) {
+                budget.warning(&path, "duplicate skill declaration");
                 continue;
             }
             let directory = path
@@ -322,8 +356,8 @@ pub(super) fn load(
                 |facts| source(directory, facts),
             );
             skills.push(Skill {
-                name: name.to_owned(),
-                description: description.to_owned(),
+                name,
+                description,
                 source,
             });
         }
@@ -408,32 +442,170 @@ fn source(path: &Path, metadata: &fs::Metadata) -> CacheSource {
     }
 }
 
-fn frontmatter(input: &str) -> Option<(Value, &str)> {
-    let rest = input
-        .trim_start_matches('\u{feff}')
-        .trim_start()
-        .strip_prefix("---\n")?;
+fn resolve_workspace(path: &Path) -> io::Result<PathBuf> {
+    let mut resolved = PathBuf::new();
+    let mut remaining_links = MAX_DEPTH;
+    let mut remaining_parts = 1024_usize;
+    follow_workspace(
+        path,
+        &mut resolved,
+        &mut remaining_links,
+        &mut remaining_parts,
+    )?;
+    Ok(resolved)
+}
+
+fn follow_workspace(
+    path: &Path,
+    resolved: &mut PathBuf,
+    links: &mut usize,
+    parts: &mut usize,
+) -> io::Result<()> {
+    for component in path.components() {
+        *parts = parts
+            .checked_sub(1)
+            .ok_or_else(|| io::Error::other("workspace component limit exceeded"))?;
+        match component {
+            std::path::Component::ParentDir => {
+                resolved.pop();
+            }
+            std::path::Component::Normal(_) => {
+                resolved.push(component);
+                match fs::symlink_metadata(&resolved) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        *links = links.checked_sub(1).ok_or_else(|| {
+                            io::Error::other("workspace symbolic link limit exceeded")
+                        })?;
+                        let target = fs::read_link(&resolved)?;
+                        resolved.pop();
+                        follow_workspace(&target, resolved, links, parts)?;
+                    }
+                    Ok(_) => {}
+                    Err(error) if absent(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            _ => resolved.push(component),
+        }
+    }
+    Ok(())
+}
+
+fn frontmatter(input: &str) -> std::result::Result<(Value, &str), ()> {
+    let input = input.trim_start_matches('\u{feff}').trim();
+    let empty = || (Value::Object(serde_json::Map::new()), input);
+    let Some((start, rest)) = input.split_once('\n') else {
+        return Ok(empty());
+    };
+    let yaml_header = delimiter(start);
+    if !yaml_header && start != "{" {
+        return Ok(empty());
+    }
     let mut offset = 0;
     for line in rest.split_inclusive('\n') {
-        if line.trim_end() == "---" {
-            let (header, _) = yaml(&rest.as_bytes()[..offset]).ok()?;
-            let header = header.json();
-            return header
-                .is_object()
-                .then_some((header, rest[offset + line.len()..].trim()));
+        if (yaml_header && delimiter(line.trim_end_matches('\n')))
+            || (!yaml_header && line.trim_end_matches('\n') == "}")
+        {
+            let header = if yaml_header {
+                yaml(&rest.as_bytes()[..offset]).map_err(|_| ())?.0.json()
+            } else {
+                serde_json::from_str(&input[..start.len() + 1 + offset + 1]).map_err(|_| ())?
+            };
+            return Ok((header, rest[offset + line.len()..].trim()));
         }
         offset += line.len();
     }
-    None
+    Ok(empty())
 }
 
-fn resource_warning(path: &Path, message: &str) {
-    tracing::warn!(path = %path.display(), "{message}");
+fn delimiter(line: &str) -> bool {
+    let chars = line.trim_end().as_bytes();
+    chars.len() >= 3 && chars.iter().all(|&b| b == b'-')
+}
+
+fn nonempty(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_f64() != Some(0.0),
+        Value::String(value) => !value.is_empty(),
+        Value::Array(value) => !value.is_empty(),
+        Value::Object(value) => !value.is_empty(),
+    }
+}
+
+fn scalar_text(value: &Value) -> String {
+    match value {
+        Value::String(value) => value.to_owned(),
+        Value::Null => "None".into(),
+        Value::Bool(true) => "True".into(),
+        Value::Bool(false) => "False".into(),
+        Value::Number(number) => number.to_string(),
+        Value::Array(values) => format!(
+            "[{}]",
+            values
+                .iter()
+                .map(metadata_repr)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Value::Object(map) => format!(
+            "{{{}}}",
+            map.iter()
+                .map(|(key, value)| {
+                    format!("{}: {}", quote_metadata(key), metadata_repr(value))
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+fn metadata_repr(value: &Value) -> String {
+    match value {
+        Value::String(value) => quote_metadata(value),
+        _ => scalar_text(value),
+    }
+}
+
+fn quote_metadata(text: &str) -> String {
+    use std::fmt::Write;
+    let quote = if text.contains('\'') && !text.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut result = String::new();
+    result.push(quote);
+    for ch in text.chars() {
+        match ch {
+            '\n' => result.push_str("\\n"),
+            '\r' => result.push_str("\\r"),
+            '\t' => result.push_str("\\t"),
+            '\\' => result.push_str("\\\\"),
+            c if c == quote => {
+                result.push('\\');
+                result.push(c);
+            }
+            c if c.is_control() => write!(result, "\\x{:02x}", c as u32).expect("writing a string"),
+            c => result.push(c),
+        }
+    }
+    result.push(quote);
+    result
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResourceKind {
+    Rule,
+    Skill,
+    Command,
 }
 
 struct Budget {
     bytes: usize,
     steps: usize,
+    warns: bool,
 }
 
 impl Default for Budget {
@@ -441,11 +613,18 @@ impl Default for Budget {
         Self {
             bytes: TOTAL_BYTES,
             steps: SCAN_STEPS,
+            warns: true,
         }
     }
 }
 
 impl Budget {
+    fn warning(&self, path: &Path, message: &str) {
+        if self.warns {
+            tracing::warn!(path = %path.display(), "{message}");
+        }
+    }
+
     fn step(&mut self) -> Result<()> {
         self.steps = self.steps.checked_sub(1).ok_or_else(|| {
             GatewayError::new(
@@ -467,7 +646,7 @@ impl Budget {
                         "resource file exceeded the byte limit",
                     ));
                 }
-                resource_warning(path, &format!("resource read failed ({:?})", error.kind()));
+                self.warning(path, &format!("resource read failed ({:?})", error.kind()));
                 return Ok(None);
             }
         };
@@ -483,7 +662,7 @@ impl Budget {
                 metadata,
             ))),
             Err(_) => {
-                resource_warning(path, "resource must be UTF-8");
+                self.warning(path, "resource must be UTF-8");
                 Ok(None)
             }
         }
@@ -494,17 +673,22 @@ impl Budget {
         pattern: &str,
         cwd: &Path,
         home: &Path,
-        recursive: bool,
+        kind: ResourceKind,
     ) -> Result<Vec<PathBuf>> {
-        let pattern = expand_home(Path::new(pattern), home).map_err(|error| {
-            GatewayError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "could not expand resource pattern home ({:?})",
-                    error.kind()
-                ),
-            )
-        })?;
+        let raw = Path::new(pattern);
+        let pattern = match expand_home(raw, home) {
+            Ok(path) => path,
+            Err(error) if kind == ResourceKind::Command => {
+                return Err(GatewayError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "could not expand resource pattern home ({:?})",
+                        error.kind()
+                    ),
+                ));
+            }
+            Err(_) => raw.to_owned(),
+        };
         let start = if pattern.is_absolute() {
             Path::new("/")
         } else {
@@ -518,13 +702,23 @@ impl Budget {
             let part = part.as_os_str().to_str().ok_or_else(|| {
                 GatewayError::new(ErrorKind::InvalidInput, "resource pattern must be UTF-8")
             })?;
-            let segment = if part == "**" && recursive {
+            let segment = if part == "**" && kind != ResourceKind::Rule {
                 Segment::Recursive
             } else if part.contains(['*', '?', '[']) {
-                let part = if part == "**" { "*" } else { part };
-                let matcher = Pattern::new(part).map_err(|_| {
-                    GatewayError::new(ErrorKind::InvalidInput, "invalid resource glob pattern")
-                })?;
+                let compact: String = part
+                    .chars()
+                    .scan(false, |previous_star, ch| {
+                        let repeat = *previous_star && ch == '*';
+                        *previous_star = ch == '*';
+                        Some((!repeat).then_some(ch))
+                    })
+                    .flatten()
+                    .collect();
+                let matcher = Pattern::new(&compact)
+                    .or_else(|_| Pattern::new(&compact.replace('[', "[[]")))
+                    .map_err(|_| {
+                        GatewayError::new(ErrorKind::InvalidInput, "invalid resource glob pattern")
+                    })?;
                 Segment::Glob(matcher)
             } else {
                 Segment::Literal(part)
@@ -561,7 +755,7 @@ impl Budget {
             match fs::symlink_metadata(scan.cwd.join(prefix)) {
                 Ok(_) => scan.found.push(prefix.to_owned()),
                 Err(error) if absent(&error) => {}
-                Err(error) => resource_warning(
+                Err(error) => self.warning(
                     prefix,
                     &format!("resource search failed ({:?})", error.kind()),
                 ),
@@ -576,7 +770,7 @@ impl Budget {
                     Ok(path) => path,
                     Err(error) if absent(&error) => return Ok(()),
                     Err(error) => {
-                        resource_warning(
+                        self.warning(
                             prefix,
                             &format!(
                                 "recursive resource path could not be resolved ({:?})",
@@ -587,7 +781,7 @@ impl Budget {
                     }
                 };
                 if scan.ancestors.contains(&real_path) {
-                    resource_warning(
+                    self.warning(
                         prefix,
                         "recursive resource discovery skipped a directory link cycle",
                     );
@@ -614,7 +808,7 @@ impl Budget {
             Ok(entries) => entries,
             Err(error) if absent(&error) => return Ok(()),
             Err(error) => {
-                resource_warning(
+                self.warning(
                     prefix,
                     &format!("resource directory search failed ({:?})", error.kind()),
                 );
@@ -655,7 +849,7 @@ impl Budget {
                     }
                     Ok(_) if tail.is_empty() => scan.found.push(path),
                     Ok(_) => {}
-                    Err(error) => resource_warning(
+                    Err(error) => self.warning(
                         &path,
                         &format!("resource entry could not be read ({:?})", error.kind()),
                     ),

@@ -7,7 +7,10 @@ mod spill;
 mod stream;
 mod tools;
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -19,6 +22,7 @@ use crate::boundary::{
         Agent, AgentControl, AgentDependencies, AgentFactory, AgentRequestSnapshot, AgentSession,
         AgentSettings, AsideRequest, SteerDisposition, TurnInput, TurnOutcome,
     },
+    config::ResourceSource,
     message::{InboundMessage, MessageSender, RequestContext},
     model::{ModelMessage, RequestSnapshot, ToolCall, ToolDefinition},
     provider::Usage,
@@ -41,17 +45,86 @@ const MAX_TOOL_DEFINITIONS: usize = 512;
 const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INPUTS: usize = 1024;
 
+type PromptResources = Arc<dyn ResourceSource<Resources = crate::config::Resources>>;
+
 pub fn new(deps: AgentDependencies) -> Result<Arc<dyn AgentFactory>> {
-    Ok(Arc::new(Factory {
+    Ok(factory(deps, None))
+}
+
+pub(crate) fn with_resources(
+    deps: AgentDependencies,
+    resources: PromptResources,
+) -> Arc<dyn AgentFactory> {
+    factory(deps, Some(resources))
+}
+
+fn factory(deps: AgentDependencies, resources: Option<PromptResources>) -> Arc<dyn AgentFactory> {
+    Arc::new(Factory {
         deps: Arc::new(deps),
         workers: Arc::new(Semaphore::new(2)),
-    }))
+        resources,
+    })
 }
 
 #[derive(Clone)]
 struct Factory {
     deps: Arc<AgentDependencies>,
     workers: Arc<Semaphore>,
+    resources: Option<PromptResources>,
+}
+
+struct ResourceRefresh {
+    factory: Factory,
+    state: Mutex<ResourceState>,
+}
+
+struct ResourceState {
+    settings: AgentSettings,
+    revision: u64,
+    prepared: Option<prompt::Prompt>,
+}
+
+impl ResourceRefresh {
+    fn new(factory: Factory, settings: AgentSettings) -> Self {
+        Self {
+            factory,
+            state: Mutex::new(ResourceState {
+                settings,
+                revision: 0,
+                prepared: None,
+            }),
+        }
+    }
+
+    fn reset(&self, settings: AgentSettings) {
+        let mut state = self.state.lock().unwrap();
+        state.settings = settings;
+        state.revision = state.revision.wrapping_add(1);
+        state.prepared = None;
+    }
+
+    async fn prepare(&self, cancel: &CancellationToken) -> Result<()> {
+        check_cancel(cancel)?;
+        let (settings, revision) = {
+            let state = self.state.lock().unwrap();
+            (state.settings.clone(), state.revision)
+        };
+        let prompt = self.factory.load_prompt(&settings, cancel).await?;
+        check_cancel(cancel)?;
+        let mut state = self.state.lock().unwrap();
+        if state.revision != revision {
+            return Err(GatewayError::new(
+                ErrorKind::Conflict,
+                "session settings changed during resource refresh",
+            ));
+        }
+        state.prepared = Some(prompt);
+        Ok(())
+    }
+
+    fn take(&self) -> Option<prompt::Prompt> {
+        self.state.lock().unwrap().prepared.take()
+    }
 }
 
 struct Runtime {
@@ -85,13 +158,13 @@ impl AgentFactory for Factory {
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let tools = self.resolve_tools(&session.settings)?;
-        let settings = session.settings.clone();
-        let prompt = compute(&self.workers, cancel, move || prompt::load(&settings)).await?;
+        let prompt = self.load_prompt(&session.settings, cancel).await?;
         let history = hydrate(session.history.as_ref(), &self.workers, cancel).await?;
         let mut runtime = Runtime {
             factory: self.clone(),
             control: Arc::new(Control {
                 session_id: session.session_id,
+                resources: Some(ResourceRefresh::new(self.clone(), session.settings.clone())),
                 ..Control::default()
             }),
             journal: Arc::new(Journal::new(
@@ -125,6 +198,32 @@ impl AgentFactory for Factory {
 }
 
 impl Factory {
+    async fn load_prompt(
+        &self,
+        settings: &AgentSettings,
+        cancel: &CancellationToken,
+    ) -> Result<prompt::Prompt> {
+        let settings = settings.clone();
+        let resources = match &self.resources {
+            Some(source) => Some(
+                source
+                    .clone()
+                    .load_resources(
+                        settings.workspace.clone(),
+                        settings.skill_patterns.clone(),
+                        settings.rule_patterns.clone(),
+                    )
+                    .await?,
+            ),
+            None => None,
+        };
+        compute(&self.workers, cancel, move || match resources {
+            Some(resources) => prompt::from_resources(&settings, resources),
+            None => prompt::load(&settings),
+        })
+        .await
+    }
+
     fn resolve_tools(&self, settings: &AgentSettings) -> Result<Arc<[ToolDefinition]>> {
         if settings.tool_refs.len() > MAX_TOOL_DEFINITIONS {
             return Err(GatewayError::new(
@@ -170,9 +269,8 @@ impl Agent for Runtime {
         let tools = self.factory.resolve_tools(&settings)?;
         let request = self.control.request_snapshot()?;
         let messages = request.prefix.messages;
-        let incoming = settings.clone();
+        let prompt = self.factory.load_prompt(&settings, cancel).await?;
         let (prompt, messages) = compute(&self.factory.workers, cancel, move || {
-            let prompt = prompt::load(&incoming)?;
             let messages = std::iter::once(prompt.message())
                 .chain(messages.iter().skip(1).cloned())
                 .collect();
@@ -180,6 +278,9 @@ impl Agent for Runtime {
         })
         .await?;
         check_cancel(cancel)?;
+        if let Some(owner) = &self.control.resources {
+            owner.reset(settings.clone());
+        }
         self.settings = settings;
         self.tools = tools;
         self.prompt = prompt;
@@ -198,6 +299,22 @@ impl Agent for Runtime {
                 ErrorKind::InvalidInput,
                 "turn session does not match agent",
             ));
+        }
+        if let Some(prompt) = self
+            .control
+            .resources
+            .as_ref()
+            .and_then(ResourceRefresh::take)
+        {
+            let prefix = self.control.request_snapshot()?.prefix.messages;
+            self.prompt = prompt;
+            if !self.reload {
+                self.install_prefix(
+                    std::iter::once(self.prompt.message())
+                        .chain(prefix.iter().skip(1).cloned())
+                        .collect(),
+                );
+            }
         }
         if self.reload {
             let reload = async {

@@ -40,6 +40,7 @@ pub(super) struct Control {
     pub(super) waiters: Mutex<HashMap<String, Waiter>>,
     pub(super) progress: RwLock<Option<Arc<dyn ModelProgress>>>,
     pub(super) request: RwLock<Option<AgentRequestSnapshot>>,
+    pub(super) resources: Option<super::ResourceRefresh>,
 }
 
 impl Control {
@@ -74,6 +75,13 @@ impl AgentControl for Control {
             .ok_or_else(inactive)?
             .send(answer)
             .map_err(|_| inactive())
+    }
+
+    async fn refresh_resources(&self, cancel: &CancellationToken) -> Result<()> {
+        let owner = self.resources.as_ref().ok_or_else(|| {
+            GatewayError::new(ErrorKind::Unavailable, "resource refresh is unavailable")
+        })?;
+        owner.prepare(cancel).await
     }
 
     fn live_snapshot(&self) -> StreamSnapshot {

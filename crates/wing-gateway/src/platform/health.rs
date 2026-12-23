@@ -19,6 +19,10 @@ struct Health {
 }
 
 pub fn health_router() -> Router {
+    health_router_since(Instant::now())
+}
+
+pub(super) fn health_router_since(started: Instant) -> Router {
     Router::new()
         .route(
             "/api/health",
@@ -28,7 +32,7 @@ pub fn health_router() -> Router {
         )
         .route("/api/health/", axum::routing::any(canonical_health))
         .fallback(super::error::not_found)
-        .with_state(Instant::now())
+        .with_state(started)
 }
 
 pub(super) fn build_version() -> &'static str {

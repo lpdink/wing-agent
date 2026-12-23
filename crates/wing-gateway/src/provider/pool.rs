@@ -145,7 +145,7 @@ impl PreparedReload {
             registry.generation = Some(ticket.generation);
             (rebuilt, retired)
         };
-        tracing::info!(rebuilt, retired = retired.len(), "provider pool reset");
+        drop(retired);
         Ok(rebuilt)
     }
 }

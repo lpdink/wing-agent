@@ -26,6 +26,19 @@ pub struct Snapshot {
     default: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ModelOrigin {
+    Id,
+    Recorded,
+    Template,
+}
+
+pub struct RestoredModel {
+    pub binding: ModelBinding,
+    pub origin: ModelOrigin,
+    pub warning: Option<String>,
+}
+
 struct StoredTemplate {
     model_id: String,
     system_prompt: String,
@@ -122,6 +135,81 @@ impl Snapshot {
         Some(model_id(spec))
     }
 
+    /// Resolve stored identity using the same precedence for cold lists and resume.
+    pub fn restore_model(
+        &self,
+        id: Option<&str>,
+        provider: Option<&str>,
+        name: Option<&str>,
+        fallback: &ModelBinding,
+    ) -> RestoredModel {
+        if let Some(binding) = id.and_then(|id| self.models.get(id.trim())) {
+            return RestoredModel {
+                binding: binding.clone(),
+                origin: ModelOrigin::Id,
+                warning: None,
+            };
+        }
+        let Some((provider, name)) = provider.zip(name) else {
+            return RestoredModel {
+                binding: fallback.clone(),
+                origin: ModelOrigin::Template,
+                warning: None,
+            };
+        };
+        if let Err(error) = self.provider(provider) {
+            return RestoredModel {
+                binding: fallback.clone(),
+                origin: ModelOrigin::Template,
+                warning: Some(error.detail),
+            };
+        }
+        if let Some(binding) = self
+            .identify_model(provider, name)
+            .and_then(|id| self.models.get(id))
+        {
+            let warning = id.map(|id| {
+                format!(
+                    "recorded model id '{}' is not in config; restoring recorded model",
+                    clamp(id, 128)
+                )
+            });
+            return RestoredModel {
+                binding: binding.clone(),
+                origin: ModelOrigin::Recorded,
+                warning,
+            };
+        }
+        RestoredModel {
+            binding: ModelBinding {
+                model_id: None,
+                model_name: name.to_owned(),
+                provider_name: provider.to_owned(),
+                display_name: None,
+                vision: false,
+                context_window_tokens: fallback.context_window_tokens,
+                keep_recent_tokens: fallback.keep_recent_tokens,
+            },
+            origin: ModelOrigin::Recorded,
+            warning: Some(
+                "recorded model is not declared by provider; restoring without an id".into(),
+            ),
+        }
+    }
+
+    /// Resolve the template binding first, with an optional explicit request model override.
+    pub fn select_template(
+        &self,
+        name: Option<&str>,
+        model_id: Option<&str>,
+    ) -> Result<AgentTemplate> {
+        let mut template = self.template(name)?;
+        if let Some(id) = model_id {
+            template.model = self.model(id)?;
+        }
+        Ok(template)
+    }
+
     pub(super) fn models_document(&self) -> Value {
         let providers = self
             .providers
@@ -152,6 +240,20 @@ impl Snapshot {
 }
 
 impl ConfigSnapshot for Snapshot {
+    fn restore_recorded_model(
+        &self,
+        id: Option<&str>,
+        provider: Option<&str>,
+        name: Option<&str>,
+        fallback: &ModelBinding,
+    ) -> Option<ModelBinding> {
+        let restored = self.restore_model(id, provider, name, fallback);
+        if let Some(warning) = restored.warning {
+            tracing::warn!(%warning, "restoring recorded session model");
+        }
+        Some(restored.binding)
+    }
+
     fn model(&self, id: &str) -> Result<ModelBinding> {
         self.models
             .get(id.trim())
@@ -370,7 +472,28 @@ fn validate_provider<'a>(
                     "duplicate model id '{shown_id}': declared by provider '{shown_owner}' and provider '{shown_name}'."
                 )
             };
-            problems.push(Problem::field(&id_path, "duplicate", message));
+            let shown_call = clamp(call_name, 128);
+            let mut problem = Problem::field(
+                &id_path,
+                "duplicate",
+                format!(
+                    "{message}\nGive one an explicit id, e.g.:\n  - id: {shown_name}-{shown_call}\n    name: {shown_call}"
+                ),
+            );
+            problem.public_message = Some(
+                message
+                    .chars()
+                    .map(|character| {
+                        if character.is_control() {
+                            '�'
+                        } else {
+                            character
+                        }
+                    })
+                    .collect(),
+            );
+            problem.hint = Some("给其中一个声明显式 id（id 是全局唯一引用词）");
+            problems.push(problem);
         } else {
             models.insert(id, (call_name, name));
         }

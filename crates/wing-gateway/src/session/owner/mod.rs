@@ -130,6 +130,25 @@ impl Sessions {
         self.core.archives.wait().await;
     }
 
+    pub(crate) async fn refresh_resources(&self, cancel: &CancellationToken) -> Result<()> {
+        let sessions: Vec<_> = self.core.live.lock().unwrap().values().cloned().collect();
+        let mut result = Ok(());
+        for live in sessions {
+            if cancel.is_cancelled() {
+                return Err(error(ErrorKind::Cancelled, "resource refresh cancelled"));
+            }
+            let control = live.control.lock().unwrap().clone();
+            let refreshed = control.refresh_resources(cancel).await;
+            result = result.and(refreshed);
+        }
+        result.map_err(|error| {
+            GatewayError::new(
+                error.kind,
+                "could not refresh live session prompt resources",
+            )
+        })
+    }
+
     async fn job<T: Send + 'static, F: Future<Output = Result<T>> + Send + 'static>(
         &self,
         cancel: &CancellationToken,
@@ -164,10 +183,10 @@ impl Sessions {
                 .try_acquire_owned()
                 .map_err(|_| error(ErrorKind::Overloaded, "session requests are saturated"))?;
             let worker = core.clone();
-            core.jobs.spawn(async move {
+            core.jobs.spawn(crate::config::inherit_request(async move {
                 let _permit = permit;
                 operation(worker, cancel).await
-            })
+            }))
         };
         task.await.map_err(|e| {
             error(
@@ -520,19 +539,19 @@ impl Core {
         Ok(())
     }
 
-    fn normalize_message(&self, message: &mut InboundMessage) -> Result<()> {
+    async fn normalize_message(&self, message: &mut InboundMessage) -> Result<()> {
         if let Some(command) = message.content.strip_prefix('/') {
             let command = command.trim_start_matches('/').trim();
             if !command.is_empty() {
                 let (name, arguments) = command
                     .split_once(char::is_whitespace)
                     .unwrap_or((command, ""));
-                if let Some(text) = self
-                    .deps
-                    .config
-                    .snapshot()?
-                    .expand_prompt(name, arguments.trim_start())
-                {
+                let arguments = arguments.trim_start();
+                let text = match self.deps.config.prompt_source() {
+                    Some(source) => source.expand_prompt(name.into(), arguments.into()).await?,
+                    None => self.deps.config.snapshot()?.expand_prompt(name, arguments),
+                };
+                if let Some(text) = text {
                     message.content = text;
                 }
             }
@@ -580,7 +599,7 @@ impl SessionPort for Sessions {
             cancel,
             message.tool_call_id.is_some(),
             move |core, cancel| async move {
-                core.normalize_message(&mut message)?;
+                core.normalize_message(&mut message).await?;
                 if message.tool_call_id.is_some() {
                     return core.answer(message, &cancel).await;
                 }

@@ -22,14 +22,34 @@ pub async fn serve(
     router: Router,
     stop: CancellationToken,
 ) -> io::Result<()> {
-    serve_with_timeout(listener, router, stop, SHUTDOWN_TIMEOUT).await
+    serve_owned(listener, router, stop, SHUTDOWN_TIMEOUT, || {}).await
 }
 
+pub(super) async fn serve_with_shutdown(
+    listener: TcpListener,
+    router: Router,
+    stop: CancellationToken,
+    begin_shutdown: impl FnOnce(),
+) -> io::Result<()> {
+    serve_owned(listener, router, stop, SHUTDOWN_TIMEOUT, begin_shutdown).await
+}
+
+#[cfg(test)]
 async fn serve_with_timeout(
     listener: TcpListener,
     router: Router,
     stop: CancellationToken,
     grace: Duration,
+) -> io::Result<()> {
+    serve_owned(listener, router, stop, grace, || {}).await
+}
+
+async fn serve_owned(
+    listener: TcpListener,
+    router: Router,
+    stop: CancellationToken,
+    grace: Duration,
+    begin_shutdown: impl FnOnce(),
 ) -> io::Result<()> {
     let router = router.layer(Extension(ListenerAddress(listener.local_addr()?)));
     let mut connections = JoinSet::new();
@@ -50,6 +70,7 @@ async fn serve_with_timeout(
             }
         }
     };
+    begin_shutdown();
     drop(listener);
     stop.cancel();
 

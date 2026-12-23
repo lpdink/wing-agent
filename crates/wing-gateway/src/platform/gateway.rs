@@ -1,8 +1,25 @@
-use std::{panic::AssertUnwindSafe, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    panic::AssertUnwindSafe,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex as SyncMutex, OnceLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
+use axum::{
+    Router,
+    extract::{Request, State},
+    middleware::{self, Next},
+    response::Response,
+    routing::any,
+};
 use futures_util::FutureExt;
 use tokio::{sync::Mutex, task::JoinHandle};
+use tower::ServiceExt;
 
 use crate::{
     agent,
@@ -10,11 +27,15 @@ use crate::{
         BackgroundService, CancellationToken, ErrorKind, GatewayError, Result, Shutdown,
         agent::AgentDependencies, services::ServiceDependencies, session::SessionDependencies,
     },
-    config::{self, Boot, BootMode, Problem},
-    provider,
+    config::{
+        self, ActiveRuntime, Boot, OperationalReload, PendingRuntime, PreparedRuntime,
+        RuntimeAssembler, RuntimeDrain, RuntimeGate, RuntimeScope, RuntimeServices, Snapshot,
+        fleet::FleetHealth, reload::ProviderCommit,
+    },
+    provider::{self, CallIdentity, CallObservation, Provider, ProviderObserver},
     services::{
         self, Services,
-        ops::{self, MetricsSource, Ops, RuntimeMetrics},
+        ops::{self, Metrics, MetricsSource, Ops, RuntimeMetrics},
     },
     session,
     storage::{self, database::DatabaseReadiness},
@@ -22,8 +43,11 @@ use crate::{
 };
 
 use super::{
-    BindAddress, PlatformBoot, PlatformContext, PlatformRoutes, StartupError, WebSocketServices,
-    logging, run_gateway, ws,
+    BindAddress, PlatformBoot, PlatformContext, PlatformRoutes, StartupError, gateway_error,
+    health::{build_commit, build_version},
+    logging,
+    startup::{dispatch_runtime, observe_http, run_gateway_with_config},
+    ws,
 };
 
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -31,189 +55,373 @@ const READY_TIMEOUT: Duration = Duration::from_secs(5);
 pub async fn run(address: BindAddress) -> std::result::Result<(), StartupError> {
     let boot = config::boot().await.map_err(StartupError::Configuration)?;
     let platform = PlatformBoot::from_config(&boot, address)?;
-    run_gateway(BindAddress::default(), platform, |context| {
-        assemble(boot, context)
-    })
+    run_gateway_with_config(
+        BindAddress::default(),
+        platform,
+        Some(boot.service.clone()),
+        |context| assemble(boot, context),
+    )
     .await
 }
 
 async fn assemble(boot: Boot, context: PlatformContext) -> Result<PlatformRoutes> {
-    logging::install(boot.source.as_ref(), &context)?;
-    let config = boot.service.clone();
-    let source = boot.source.clone();
-    if matches!(boot.mode, BootMode::Setup { .. }) {
-        return Ok(PlatformRoutes {
-            routers: vec![
-                config::settings_routes(config, None),
-                ops::setup_routes(source, context.paths.core.clone()),
-            ],
-            ..PlatformRoutes::default()
-        });
-    }
-    match operational(boot, &context).await {
-        Ok(routes) => Ok(routes),
-        Err((_, failure)) if context.stop.is_cancelled() => Err(failure),
-        Err((step, failure)) => {
-            let runtime = format!("runtime: {step}: {:?}", failure.kind);
-            let mut routes = PlatformRoutes::repair(step, &failure);
-            routes.routers.push(config::settings_routes(
-                config,
-                Some(Problem {
-                    path: None,
-                    kind: "invalid_value",
-                    message: runtime,
-                    hint: None,
+    let log = logging::install(&context)?;
+    let registry = ws::process_registry();
+    context.register_process_shutdown(registry.clone())?;
+    let started = context.started;
+    let setup = ops::setup_routes(boot.source, context.paths.core.clone());
+    let assembler = Arc::new(Assembler {
+        context,
+        log,
+        registry: registry.clone(),
+        staged: SyncMutex::default(),
+    });
+    let config = boot.service;
+    config
+        .install_runtime_with(
+            assembler,
+            RuntimeServices {
+                events: registry,
+                ssh_config: None,
+                local_health: Arc::new(move || FleetHealth {
+                    version: build_version().into(),
+                    commit: build_commit().map(str::to_owned),
+                    uptime: started.elapsed().as_secs() as f64,
                 }),
+            },
+        )
+        .await?;
+    if let super::AccessMode::Setup(problems) = config.access_mode()? {
+        eprintln!("wing-gateway: {}", super::policy::setup_detail(&problems));
+    }
+    let metrics = Router::new().route(
+        "/metrics",
+        any(move |request: Request| async move {
+            if request.extensions().get::<ActiveRuntime>().is_some() {
+                return dispatch_runtime(request).await;
+            }
+            setup
+                .oneshot(request)
+                .await
+                .unwrap_or_else(|never| match never {})
+        }),
+    );
+    Ok(PlatformRoutes {
+        routers: vec![config::settings_routes(config), metrics],
+        ..PlatformRoutes::default()
+    })
+}
+
+struct Assembler {
+    context: PlatformContext,
+    log: logging::ConsoleLevel,
+    registry: Arc<ws::Registry>,
+    staged: SyncMutex<Weak<Runtime>>,
+}
+
+#[async_trait]
+impl RuntimeAssembler for Assembler {
+    async fn configure_log(&self, level: &str, stop: &CancellationToken) -> Result<()> {
+        if stop.is_cancelled() {
+            return Err(cancelled());
+        }
+        self.log.set(level);
+        Ok(())
+    }
+
+    async fn assemble(
+        &self,
+        candidate: &PendingRuntime,
+        scope: &mut RuntimeScope,
+    ) -> Result<PreparedRuntime> {
+        let storage_stop = CancellationToken::new();
+        let opening = storage::open(self.context.paths.clone(), storage_stop.clone());
+        tokio::pin!(opening);
+        let storage = tokio::select! {
+            result = &mut opening => result,
+            () = scope.stop().cancelled() => {
+                storage_stop.cancel();
+                opening.await
+            }
+        }
+        .map_err(|error| assembly_failure("storage", error))?;
+        scope.register_drain(Arc::new(SettledShutdown(storage.shutdown.clone())))?;
+
+        let config = candidate.source.clone();
+        let memory = services::open_memory(config.clone(), storage.memory_db.clone())
+            .await
+            .map_err(|error| assembly_failure("memory", error))?;
+        scope.register(memory.shutdown)?;
+        let ops = Ops::new(
+            config.clone(),
+            storage.db.clone(),
+            storage.usage_reads.clone(),
+        )
+        .map_err(|error| assembly_failure("operations", error))?;
+        let generation = candidate.snapshot.generation();
+        let provider = provider::new_with_admin(
+            candidate.snapshot.clone(),
+            generation,
+            Some(Arc::new(ProviderMetrics(ops.metrics.clone()))),
+        );
+        let managed = provider.managed();
+        scope.register(managed.shutdown)?;
+        let database_readiness = storage.database_readiness();
+        let cache = provider::cache_ledger(storage.db.clone());
+        let tools = tools::new(config.clone(), storage.spills.clone())
+            .map_err(|error| assembly_failure("tools", error))?;
+        scope.register(tools.clone())?;
+        let agents = agent::with_resources(
+            AgentDependencies {
+                config: config.clone(),
+                provider: managed.port.clone(),
+                tools: tools.clone(),
+                cache: cache.clone(),
+                spills: storage.spills,
+            },
+            config.clone(),
+        );
+        let wake = services::new_wake(config.clone(), storage.db.clone())
+            .map_err(|error| assembly_failure("wake", error))?;
+        let audit = Worker::gated(
+            "audit",
+            ops.audit.clone(),
+            scope.gate(),
+            self.context.background_failed.clone(),
+        );
+        scope.register_drain(Arc::new(AuditWorker {
+            worker: audit,
+            audit: ops.audit.clone(),
+        }))?;
+        let sessions = session::new(SessionDependencies {
+            file_store: storage.file.clone(),
+            memory_store: storage.memory,
+            config: config.clone(),
+            agents,
+            memory: Some(memory.port.clone()),
+            cache,
+            wake: wake.clone(),
+        })
+        .map_err(|error| assembly_failure("sessions", error))?;
+        scope.register_drain(Arc::new(SettledShutdown(sessions.clone())))?;
+        let services = services::new(
+            ServiceDependencies {
+                config,
+                database: storage.db,
+                history: storage.history,
+                provider: managed.port,
+                wake_sessions: sessions.clone(),
+                maintenance: sessions.clone(),
+                memory: memory.port,
+            },
+            wake,
+        )
+        .map_err(|error| assembly_failure("services", error))?;
+        services
+            .bind_ops(
+                ops.clone(),
+                storage.file,
+                Arc::new(LiveMetrics {
+                    websocket: self.registry.clone(),
+                    core: self.context.paths.core.clone(),
+                    database_readiness,
+                    provider: provider.clone(),
+                }),
+            )
+            .map_err(|error| assembly_failure("operations", error))?;
+
+        let ready = Readiness {
+            ready: CancellationToken::new(),
+            stop: scope.stop().clone(),
+        };
+        let router = candidate
+            .config_routes(tools.clone())
+            .merge(session::routes(sessions.clone(), self.registry.clone()))
+            .merge(tools::routes(tools.clone(), sessions.clone()))
+            .merge(services::routes(services.clone()))
+            .merge(ws::runtime_route(
+                ws::Dependencies {
+                    authenticate: self.context.policy.ws_authorizer(),
+                    sessions: Some(sessions.clone()),
+                    tool_hosts: Some(tools),
+                },
+                self.registry.clone(),
+            ))
+            .fallback(super::error::not_found)
+            .method_not_allowed_fallback(super::error::method_not_allowed)
+            .layer(middleware::from_fn_with_state(
+                ops.metrics.clone(),
+                observe_http,
+            ))
+            .layer(middleware::from_fn_with_state(
+                ready.clone(),
+                wait_for_workers,
             ));
-            routes
-                .routers
-                .push(ops::setup_routes(source, context.paths.core.clone()));
-            Ok(routes)
+        let runtime = Arc::new(Runtime {
+            provider,
+            generation: Arc::new(AtomicU64::new(generation)),
+            sessions,
+            services,
+            ready,
+            metrics: ops.metrics.clone(),
+            http_metrics: self.context.http_metrics.clone(),
+        });
+        *self.staged.lock().unwrap() = Arc::downgrade(&runtime);
+        Ok(PreparedRuntime {
+            router,
+            reload: runtime,
+        })
+    }
+
+    async fn prepare_background(
+        &self,
+        _: &PendingRuntime,
+        _: &PreparedRuntime,
+        scope: &mut RuntimeScope,
+    ) -> Result<()> {
+        let runtime = std::mem::take(&mut *self.staged.lock().unwrap())
+            .upgrade()
+            .ok_or_else(|| {
+                GatewayError::new(ErrorKind::Unavailable, "staged runtime is unavailable")
+            })?;
+        let services = runtime.services.clone();
+        let operational = services.operational()?;
+        operational.ops.audit.verify_start()?;
+        let maintenance = operational.maintenance.clone();
+        let wake = services.wake().clone();
+        let preflight_stop = scope.stop().child_token();
+        let startup = await_preflight(wake.prepare_start(&preflight_stop), &preflight_stop).await?;
+        let failed = self.context.background_failed.clone();
+        let wake_stop = CancellationToken::new();
+        let work_stop = wake_stop.clone();
+        scope.register_drain(Worker::spawn(
+            "wake",
+            wake_stop,
+            failed.clone(),
+            Some(scope.gate()),
+            async move { wake.run_prepared(work_stop, startup).await },
+        ))?;
+        scope.register(Arc::new(ArchiveDrain(runtime.sessions.clone())))?;
+        let ready = runtime.ready.ready.clone();
+        let gate = scope.gate();
+        let stop = scope.stop().child_token();
+        let work_stop = stop.clone();
+        scope.register_drain(Worker::spawn(
+            "maintenance",
+            stop,
+            failed,
+            Some(gate),
+            async move {
+                services.wait_ready(&work_stop).await?;
+                ready.cancel();
+                maintenance.run(work_stop).await
+            },
+        ))
+    }
+}
+
+async fn await_preflight<T>(
+    work: impl Future<Output = Result<T>>,
+    stop: &CancellationToken,
+) -> Result<T> {
+    tokio::pin!(work);
+    match tokio::time::timeout(READY_TIMEOUT, &mut work).await {
+        Ok(result) => result,
+        Err(_) => {
+            stop.cancel();
+            let _ = work.await;
+            Err(GatewayError::new(
+                ErrorKind::TimedOut,
+                "wake readiness timed out",
+            ))
         }
     }
 }
 
-async fn operational(
-    boot: Boot,
-    context: &PlatformContext,
-) -> std::result::Result<PlatformRoutes, (&'static str, GatewayError)> {
-    let startup_stop = context.assembly_stop();
-    let storage_stop = CancellationToken::new();
-    let opening = storage::open(context.paths.clone(), storage_stop.clone());
-    tokio::pin!(opening);
-    let storage = tokio::select! {
-        result = &mut opening => result,
-        () = startup_stop.cancelled() => {
-            storage_stop.cancel();
-            opening.await
+struct Runtime {
+    provider: Arc<Provider>,
+    generation: Arc<AtomicU64>,
+    sessions: Arc<session::Sessions>,
+    services: Arc<Services>,
+    ready: Readiness,
+    metrics: Arc<Metrics>,
+    http_metrics: Arc<OnceLock<Arc<Metrics>>>,
+}
+
+#[async_trait]
+impl OperationalReload for Runtime {
+    async fn configuration_changed(&self, _: &Snapshot, _: &CancellationToken) -> Result<()> {
+        let _ = self.http_metrics.set(self.metrics.clone());
+        Ok(())
+    }
+
+    async fn prepare_providers(
+        &self,
+        snapshot: Arc<Snapshot>,
+        stop: &CancellationToken,
+    ) -> Result<ProviderCommit> {
+        let generation = snapshot.generation();
+        let expected = self.generation.load(Ordering::Relaxed);
+        let ticket = self
+            .provider
+            .prepare_reload(expected, generation, snapshot, stop)
+            .await?;
+        let current = self.generation.clone();
+        Ok(Box::new(move || {
+            let count = ticket.commit()?;
+            current.store(generation, Ordering::Relaxed);
+            Ok(count)
+        }))
+    }
+
+    async fn refresh_resources(&self, stop: &CancellationToken) -> Result<()> {
+        self.sessions.refresh_resources(stop).await
+    }
+}
+
+#[derive(Clone)]
+struct Readiness {
+    ready: CancellationToken,
+    stop: CancellationToken,
+}
+
+async fn wait_for_workers(
+    State(state): State<Readiness>,
+    request: Request,
+    next: Next,
+) -> Response {
+    tokio::select! {
+        biased;
+        () = state.stop.cancelled() => gateway_error(GatewayError::new(ErrorKind::Unavailable, "gateway is shutting down")),
+        () = state.ready.cancelled() => next.run(request).await,
+    }
+}
+
+struct ProviderMetrics(Arc<Metrics>);
+
+impl ProviderObserver for ProviderMetrics {
+    fn observe(&self, call: &CallIdentity, observation: CallObservation<'_>) {
+        match observation {
+            CallObservation::Retry(_) => self.0.llm_retry("transport"),
+            CallObservation::Failed { class, .. } => self.0.llm_failed(class.as_str()),
+            CallObservation::Completed {
+                usage,
+                usage_elapsed: Some(elapsed),
+                ..
+            } => {
+                self.0
+                    .llm_usage(&call.provider, &call.model, usage, elapsed);
+            }
+            _ => {}
         }
     }
-    .map_err(|error| ("storage", error))?;
-    let register = |handle| {
-        context
-            .register_shutdown(handle)
-            .map_err(|error| ("lifecycle", error))
-    };
-    register(storage.shutdown.clone())?;
-
-    let config = boot.source;
-    let memory = services::open_memory(config.clone(), storage.memory_db.clone())
-        .await
-        .map_err(|error| ("memory", error))?;
-    register(memory.shutdown)?;
-    let ops = Ops::new(
-        config.clone(),
-        storage.db.clone(),
-        storage.usage_reads.clone(),
-    )
-    .map_err(|error| ("operations", error))?;
-    let database_readiness = storage.database_readiness();
-    let provider = provider::new(config.clone()).map_err(|error| ("provider", error))?;
-    register(provider.shutdown)?;
-    let cache = provider::cache_ledger(storage.db.clone());
-    let tools =
-        tools::new(config.clone(), storage.spills.clone()).map_err(|error| ("tools", error))?;
-    register(tools.clone())?;
-    let agents = agent::new(AgentDependencies {
-        config: config.clone(),
-        provider: provider.port.clone(),
-        tools: tools.clone(),
-        cache: cache.clone(),
-        spills: storage.spills,
-    })
-    .map_err(|error| ("agent", error))?;
-    let wake =
-        services::new_wake(config.clone(), storage.db.clone()).map_err(|error| ("wake", error))?;
-
-    let sessions = session::new(SessionDependencies {
-        file_store: storage.file.clone(),
-        memory_store: storage.memory,
-        config: config.clone(),
-        agents,
-        memory: Some(memory.port.clone()),
-        cache,
-        wake: wake.clone(),
-    })
-    .map_err(|error| ("sessions", error))?;
-    let services = services::new(
-        ServiceDependencies {
-            config,
-            database: storage.db.clone(),
-            history: storage.history,
-            provider: provider.port,
-            wake_sessions: sessions.clone(),
-            maintenance: sessions.clone(),
-            memory: memory.port,
-        },
-        wake.clone(),
-    )
-    .map_err(|error| ("services", error))?;
-    let mut routes = PlatformRoutes::default();
-    let registry = routes.mount_websocket(
-        context,
-        WebSocketServices {
-            sessions: Some(sessions.clone()),
-            tool_hosts: Some(tools.clone()),
-        },
-    );
-    services
-        .bind_ops(
-            ops.clone(),
-            storage.file,
-            Arc::new(LiveMetrics {
-                websocket: registry.clone(),
-                core: context.paths.core.clone(),
-                database_readiness,
-            }),
-        )
-        .map_err(|error| ("operations", error))?;
-    let operational = services
-        .operational()
-        .map_err(|error| ("operations", error))?;
-
-    // Reverse order keeps the database open while admitted producers and audit finish.
-    let audit = Worker::start(
-        "audit",
-        ops.audit.clone(),
-        CancellationToken::new(),
-        context.background_failed.clone(),
-    );
-    register(Arc::new(AuditWorker {
-        worker: audit,
-        audit: ops.audit.clone(),
-    }))?;
-    register(sessions.clone())?;
-    register(Worker::start(
-        "wake",
-        wake,
-        CancellationToken::new(),
-        context.background_failed.clone(),
-    ))?;
-    register(Arc::new(ArchiveDrain(sessions.clone())))?;
-    wait_ready(&services, context)
-        .await
-        .map_err(|error| ("worker readiness", error))?;
-    register(Worker::start(
-        "maintenance",
-        operational.maintenance.clone(),
-        context.stop.child_token(),
-        context.background_failed.clone(),
-    ))?;
-
-    let _ = context.http_metrics.set(ops.metrics.clone());
-    routes.routers.extend([
-        config::routes(boot.service, tools.clone()),
-        session::routes(sessions.clone(), registry),
-        tools::routes(tools, sessions),
-        services::routes(services),
-    ]);
-    Ok(routes)
 }
 
 struct LiveMetrics {
     websocket: Arc<ws::Registry>,
     core: PathBuf,
     database_readiness: DatabaseReadiness,
+    provider: Arc<Provider>,
 }
 
 impl MetricsSource for LiveMetrics {
@@ -223,12 +431,13 @@ impl MetricsSource for LiveMetrics {
             ws_clients: Some(ws.visible_clients),
             ws_backlog: Some((ws.pending_bytes as u64, ws.largest_pending_bytes as u64)),
             core_path: Some(self.core.clone()),
+            provider_inflight: self.provider.inflight().into_iter().collect(),
             ..RuntimeMetrics::default()
         }
     }
 
     fn in_setup_mode(&self) -> bool {
-        false // The operational router is only admitted in operational mode.
+        false
     }
 
     fn database_ready(&self) -> Option<bool> {
@@ -236,14 +445,9 @@ impl MetricsSource for LiveMetrics {
     }
 }
 
-async fn wait_ready(services: &Services, context: &PlatformContext) -> Result<()> {
-    let stop = context.assembly_stop();
-    tokio::select! {
-        biased;
-        () = stop.cancelled() => Err(cancelled()),
-        () = context.background_failed.cancelled() => Err(GatewayError::new(ErrorKind::Unavailable, "background worker exited during startup")),
-        result = tokio::time::timeout(READY_TIMEOUT, services.wait_ready(&stop)) => result.map_err(|_| GatewayError::new(ErrorKind::TimedOut, "background readiness timed out"))?,
-    }
+fn assembly_failure(step: &'static str, error: GatewayError) -> GatewayError {
+    tracing::error!(step, kind = ?error.kind, "runtime assembly failed");
+    GatewayError::new(error.kind, format!("{step}: {:?}", error.kind))
 }
 
 struct Worker {
@@ -253,22 +457,56 @@ struct Worker {
 }
 
 impl Worker {
+    #[cfg(test)]
     fn start(
         name: &'static str,
         worker: Arc<dyn BackgroundService>,
         stop: CancellationToken,
         failed: CancellationToken,
     ) -> Arc<Self> {
+        Self::spawn(name, stop.clone(), failed, None, async move {
+            worker.run(stop).await
+        })
+    }
+
+    fn gated(
+        name: &'static str,
+        worker: Arc<dyn BackgroundService>,
+        gate: RuntimeGate,
+        failed: CancellationToken,
+    ) -> Arc<Self> {
+        let stop = CancellationToken::new();
+        let worker_stop = stop.clone();
+        Self::spawn(name, stop, failed, Some(gate), async move {
+            worker.run(worker_stop).await
+        })
+    }
+
+    fn spawn(
+        name: &'static str,
+        stop: CancellationToken,
+        failed: CancellationToken,
+        gate: Option<RuntimeGate>,
+        work: impl Future<Output = Result<()>> + Send + 'static,
+    ) -> Arc<Self> {
         let token = stop.clone();
         let task = tokio::spawn(async move {
-            let outcome = AssertUnwindSafe(worker.run(token.clone()))
-                .catch_unwind()
-                .await;
+            if let Some(gate) = gate {
+                tokio::select! {
+                    biased;
+                    () = token.cancelled() => return Ok(()),
+                    result = gate.wait() => if result.is_err() { return Ok(()); },
+                }
+            }
+            let outcome = AssertUnwindSafe(work).catch_unwind().await;
             let result = match outcome {
                 Ok(Ok(())) if !token.is_cancelled() => Err(GatewayError::new(
                     ErrorKind::Unavailable,
                     "background worker exited before shutdown",
                 )),
+                Ok(Err(error)) if token.is_cancelled() && error.kind == ErrorKind::Cancelled => {
+                    Ok(())
+                }
                 Ok(result) => result,
                 Err(_) => Err(GatewayError::new(
                     ErrorKind::Internal,
@@ -301,12 +539,32 @@ impl Shutdown for Worker {
 
     async fn shutdown(&self) -> Result<()> {
         self.stop.cancel();
-        if let Some(task) = self.task.lock().await.take() {
-            task.await.map_err(|_| {
+        let mut task = self.task.lock().await;
+        if let Some(running) = task.as_mut() {
+            let result = running.await;
+            task.take();
+            result.map_err(|_| {
                 GatewayError::new(ErrorKind::Internal, "background worker join failed")
             })??;
         }
         Ok(())
+    }
+}
+
+#[async_trait]
+impl RuntimeDrain for Worker {
+    async fn drain(&self) -> Result<Option<GatewayError>> {
+        Ok(self.shutdown().await.err())
+    }
+}
+
+// Storage and Sessions join all owners before returning their final error.
+struct SettledShutdown(Arc<dyn Shutdown>);
+
+#[async_trait]
+impl RuntimeDrain for SettledShutdown {
+    async fn drain(&self) -> Result<Option<GatewayError>> {
+        Ok(self.0.shutdown().await.err())
     }
 }
 
@@ -326,14 +584,10 @@ struct AuditWorker {
 }
 
 #[async_trait]
-impl Shutdown for AuditWorker {
-    fn shutdown_name(&self) -> &'static str {
-        self.worker.name
-    }
-
-    async fn shutdown(&self) -> Result<()> {
+impl RuntimeDrain for AuditWorker {
+    async fn drain(&self) -> Result<Option<GatewayError>> {
         let result = self.worker.shutdown().await;
-        result.and(self.audit.shutdown().await)
+        Ok(result.and(self.audit.shutdown().await).err())
     }
 }
 
@@ -398,5 +652,22 @@ mod tests {
         );
         assert!(!failed.is_cancelled());
         worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn timed_out_preflight_cancels_and_joins_without_opening_a_consumer() {
+        let stop = CancellationToken::new();
+        let finished = CancellationToken::new();
+        let result = await_preflight(
+            async {
+                stop.cancelled().await;
+                finished.cancel();
+                Ok(())
+            },
+            &stop,
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind, ErrorKind::TimedOut);
+        assert!(finished.is_cancelled());
     }
 }

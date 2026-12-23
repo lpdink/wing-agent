@@ -135,7 +135,11 @@ async fn provider_real_config_storage_seam() {
         vec![provider_entry("main", fresh.url("/v1"), SECRET), rejected],
     )
     .await;
-    assert!(boot.service.reload().await.unwrap().ok);
+    let reload = boot.service.reload().await.unwrap();
+    assert!(reload.results[0].ok);
+    assert!(reload.results[1].ok);
+    assert_eq!(reload.results[2].name, "provider");
+    assert!(!reload.results[2].ok);
     let invalid = boot.service.current().unwrap();
     assert!(invalid.generation() > first.generation());
     let failure = provider
@@ -166,7 +170,11 @@ async fn provider_real_config_storage_seam() {
         ],
     )
     .await;
-    assert!(boot.service.reload().await.unwrap().ok);
+    let reload = boot.service.reload().await.unwrap();
+    assert!(reload.results[0].ok);
+    assert!(reload.results[1].ok);
+    assert_eq!(reload.results[2].name, "provider");
+    assert!(!reload.results[2].ok);
     let candidate = boot.service.current().unwrap();
     let ticket = provider
         .prepare_reload(

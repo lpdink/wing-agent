@@ -880,10 +880,33 @@ impl WakeEvents for WakeService {
     }
 }
 
-#[async_trait]
-impl BackgroundService for WakeService {
-    async fn run(&self, stop: CancellationToken) -> Result<()> {
+pub(crate) struct WakeStartup {
+    disabled: bool,
+}
+
+impl WakeService {
+    pub(crate) async fn prepare_start(&self, stop: &CancellationToken) -> Result<WakeStartup> {
         self.sessions()?;
+        let readiness = self.store.ready(stop).await;
+        if stop.is_cancelled() {
+            return Err(GatewayError::new(
+                ErrorKind::Cancelled,
+                "wake startup cancelled",
+            ));
+        }
+        if let Err(error) = &readiness {
+            tracing::error!(error = ?error, "wake disabled: wing.db unavailable at startup");
+        }
+        Ok(WakeStartup {
+            disabled: readiness.is_err(),
+        })
+    }
+
+    pub(crate) async fn run_prepared(
+        &self,
+        stop: CancellationToken,
+        startup: WakeStartup,
+    ) -> Result<()> {
         let Receivers {
             signals,
             controls,
@@ -891,10 +914,7 @@ impl BackgroundService for WakeService {
         } = self.receivers.lock().unwrap().take().ok_or_else(|| {
             GatewayError::new(ErrorKind::Conflict, "wake dispatcher can only run once")
         })?;
-        if let Err(error) = self.store.ready(&stop).await {
-            if !stop.is_cancelled() {
-                tracing::error!(error = ?error, "wake disabled: wing.db unavailable at startup");
-            }
+        if startup.disabled {
             self.local().disable();
             self.running.store(true, Ordering::Release);
             drop(signals);
@@ -924,6 +944,17 @@ impl BackgroundService for WakeService {
         self.running.store(false, Ordering::Release);
         self.started.notify_waiters();
         timers
+    }
+}
+
+#[async_trait]
+impl BackgroundService for WakeService {
+    async fn run(&self, stop: CancellationToken) -> Result<()> {
+        let startup = self.prepare_start(&stop).await;
+        if stop.is_cancelled() {
+            return Ok(());
+        }
+        self.run_prepared(stop, startup?).await
     }
 }
 
