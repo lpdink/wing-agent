@@ -1985,6 +1985,15 @@ async fn pending_source_retries_without_publishing_or_pausing_confirmed_evidence
             .unwrap(),
         Cursor::default()
     );
+    assert_eq!(
+        index
+            .worker
+            .store
+            .ids(String::new(), &fixture.token)
+            .await
+            .unwrap(),
+        ["known"]
+    );
     assert_eq!(index.metrics().paused_sources, 0);
     assert_eq!(index.metrics().retrying_sources, 2);
     source.pending.store(false, Ordering::Release);
