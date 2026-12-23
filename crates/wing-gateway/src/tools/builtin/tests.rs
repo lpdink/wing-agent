@@ -1206,27 +1206,52 @@ async fn bash_real_cancellation_drop_and_shutdown_kill_grandchildren() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn bash_leader_exit_does_not_leave_background_process_holding_pipes() {
-    let rig = Rig::new(json!({}), Ports::default());
-    let command = "sleep 10 & printf '%s' $! > background; printf done";
-    let result = time::timeout(
-        Duration::from_secs(2),
-        rig.call("Bash", json!({"command":command})),
-    )
-    .await
-    .unwrap();
-    assert!(result.success && result.content.ends_with("done"));
-    let pid = std::fs::read_to_string(rig.file("background"))
-        .unwrap()
-        .parse()
-        .unwrap();
-    time::timeout(Duration::from_secs(1), async {
-        while running(pid) {
-            time::sleep(Duration::from_millis(5)).await;
+async fn bash_leader_exit_preserves_background_with_bounded_pipe_drain() {
+    for redirect in ["", "</dev/null >/dev/null 2>&1"] {
+        for exit in [0, 7] {
+            let rig = Rig::new(json!({}), Ports::default());
+            let command = format!(
+                "sleep 10 {redirect} & printf '%s' $! > background; printf done; exit {exit}"
+            );
+            let result = time::timeout(
+                Duration::from_secs(2),
+                rig.call("Bash", json!({"command":command})),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.success, exit == 0);
+            assert!(
+                result.content.contains(&format!("[exit code: {exit} ")),
+                "{}",
+                result.content
+            );
+            if redirect.is_empty() {
+                assert!(
+                    result.content.contains("done\n[stream cut off"),
+                    "{}",
+                    result.content
+                );
+            } else {
+                assert!(result.content.ends_with("done"), "{}", result.content);
+            }
+            let pid = std::fs::read_to_string(rig.file("background"))
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(running(pid));
+            rig.tools.shutdown().await.unwrap();
+            let alive_after_shutdown = running(pid);
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            assert!(alive_after_shutdown);
+            time::timeout(Duration::from_secs(1), async {
+                while running(pid) {
+                    time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
         }
-    })
-    .await
-    .unwrap();
+    }
 }
 
 #[cfg(unix)]
@@ -2954,4 +2979,163 @@ async fn bash_drain_retains_the_group_and_permit_across_failed_cleanup() {
     expect_error(call.await.unwrap(), ErrorKind::Internal);
     reclaimed(ids, &rig).await;
     assert_eq!(rig.tools.state.processes.available_permits(), MAX_PROCESSES);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelled_launch_reaps_a_late_child_and_does_not_block_the_worker() {
+    let rig = Rig::new(json!({}), Ports::default());
+    let (started, launching) = oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let (pid, observed) = oneshot::channel();
+    *rig.tools.state.spawn_gate.lock().unwrap() = Some(super::process::SpawnGate {
+        started,
+        release: blocked,
+        pid,
+    });
+    let task = rig
+        .launch(
+            rig.request("Bash", json!({"command": TREE}), true),
+            CancellationToken::new(),
+        )
+        .await;
+    time::timeout(Duration::from_secs(2), launching)
+        .await
+        .unwrap()
+        .unwrap();
+    task.abort();
+    assert!(task.await.err().unwrap().is_cancelled());
+    let error = time::timeout(Duration::from_secs(1), rig.tools.wait_for_pending_cleanup())
+        .await
+        .unwrap();
+    assert!(error.detail.contains("launch still pending"));
+    assert_eq!(
+        rig.tools.state.processes.available_permits(),
+        MAX_PROCESSES - 1
+    );
+    std::fs::write(rig.file("small"), "worker remains responsive").unwrap();
+    let read = time::timeout(
+        Duration::from_millis(300),
+        rig.call("Read", json!({"path":"small"})),
+    )
+    .await
+    .unwrap();
+    assert!(read.success && read.content.contains("worker remains responsive"));
+    assert_eq!(
+        rig.tools.drain().await.unwrap_err().kind,
+        ErrorKind::Unavailable
+    );
+    release.send(()).unwrap();
+    let pid = observed.await.unwrap();
+    let warning = time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rig.tools.drain().await {
+                Ok(warning) => break warning.unwrap(),
+                Err(error) => assert_eq!(error.kind, ErrorKind::Unavailable),
+            }
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(warning.detail.contains("launch still pending"));
+    assert!(!running(pid));
+    assert_eq!(unsafe { libc::getsid(pid) }, -1);
+    assert_eq!(rig.tools.state.processes.available_permits(), MAX_PROCESSES);
+}
+
+#[tokio::test]
+async fn slow_glob_consumers_keep_all_paths_without_starving_small_reads() {
+    let rig = Rig::new(json!({}), Ports::default());
+    let gate = CancellationToken::new();
+    let _release_on_drop = gate.clone().drop_guard();
+    let (ready, mut producers) = tokio::sync::mpsc::channel(4);
+    *rig.tools.state.glob_gate.lock().unwrap() = Some((ready, gate.clone()));
+    for n in 0..160 {
+        std::fs::write(rig.file(&format!("sample-{n:03}.txt")), "data").unwrap();
+    }
+    let mut jobs = Vec::new();
+    for _ in 0..4 {
+        jobs.push(
+            rig.launch(
+                rig.request("Glob", json!({"pattern":"sample-*.txt"}), true),
+                CancellationToken::new(),
+            )
+            .await,
+        );
+    }
+    for _ in 0..4 {
+        time::timeout(Duration::from_secs(2), producers.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let small = time::timeout(
+        Duration::from_millis(300),
+        rig.call("Read", json!({"path":"sample-159.txt"})),
+    )
+    .await
+    .unwrap();
+    assert!(small.success && small.content.contains("data"));
+    time::sleep(Duration::from_millis(600)).await;
+    gate.cancel();
+    for job in jobs {
+        let result = time::timeout(Duration::from_secs(3), job)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            result.success && result.content.ends_with("[... 60 more files]"),
+            "{}",
+            result.content
+        );
+        assert_eq!(result.content.lines().count(), 101);
+    }
+    assert_eq!(rig.tools.state.processes.available_permits(), MAX_PROCESSES);
+}
+
+#[test]
+fn glob_metadata_failure_uses_original_order_and_exact_total() {
+    let (send, receive) = tokio::sync::mpsc::channel(3);
+    for name in ["older", "vanished", "newer"] {
+        send.try_send(name.into()).unwrap();
+    }
+    drop(send);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("older"), b"old").unwrap();
+    let (count, paths) = super::search::glob_results(receive, &CancellationToken::new(), |name| {
+        if name == "vanished" {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        }
+        std::fs::metadata(dir.path().join(name))
+    })
+    .ok()
+    .unwrap();
+    assert_eq!(count, 3);
+    assert_eq!(paths, ["older", "vanished", "newer"]);
+}
+
+#[test]
+fn literal_lookaround_matches_base_without_permitting_uncertain_rules() {
+    use super::bash::allowed;
+    for (rule, yes, no) in [
+        (r"^printf (?=yes$)yes$", "printf yes", "printf yes; :"),
+        (r"^printf (?!no$)", "printf yes", "printf no"),
+        (r"(?<=printf )yes$", "printf yes", "echo yes"),
+        (r"(?<!printf )yes$", "echo yes", "printf yes"),
+        (r"(?<=a)aba", "aaba", "aba"),
+    ] {
+        let rules = json!([rule]);
+        assert!(allowed(yes, Some(&rules)), "{rule} / {yes}");
+        assert!(!allowed(no, Some(&rules)), "{rule} / {no}");
+    }
+    for rule in [
+        "^printf (?=yes.*)",
+        "(?i)^printf (?=yes)",
+        "(?<=yes|no)ok",
+        "(?<=[a-z])ok",
+    ] {
+        assert!(!allowed("printf yesok", Some(&json!([rule]))));
+    }
 }

@@ -1,4 +1,4 @@
-use std::{future::Future, io, path::PathBuf, sync::Arc, time::Duration};
+use std::{future::Future, path::PathBuf, sync::Arc, time::Duration};
 
 use regex::RegexBuilder;
 use serde_json::{Value, json};
@@ -17,7 +17,7 @@ use crate::boundary::{
 use super::{
     Arguments, CancellationToken, Completion, ErrorKind, GatewayError, Result, SessionYolo, State,
     ToolRequest, ToolResult, ask, cancelled, check_cancel, output,
-    process::{self, End, Process},
+    process::{self, End, Running},
     python_lines, python_space, rejected, warning,
 };
 
@@ -84,14 +84,22 @@ pub(super) async fn execute(
     let deadline = start
         .checked_add(start_budget)
         .ok_or_else(|| rejected("Bash: timeout is out of range"))?;
-    let mut child = Process::spawn(&mut shell)
-        .map_err(|error| rejected(format!("[exit code: -1]\nError executing command: {error}")))?;
-    let stdout = child.child().stdout.take().expect("piped stdout");
-    let stderr = child.child().stderr.take().expect("piped stderr");
     let limits = Limits::from_config(config.effective().get("tool_result_truncate"));
     let stop = CancellationToken::new();
     let _stop_on_drop = stop.clone().drop_guard();
-    let cleanup = child.start_cleanup(state, permit, deadline, cancel.clone(), stop);
+    let Running {
+        stdout,
+        stderr,
+        owner,
+    } = process::start(state, permit, shell, deadline, cancel, &stop, true)
+        .await
+        .map_err(|error| {
+            if cancel.is_cancelled() {
+                cancelled().into()
+            } else {
+                rejected(format!("[exit code: -1]\nError executing command: {error}"))
+            }
+        })?;
     let cut = cancel.child_token();
     let drains = async {
         tokio::join!(
@@ -101,11 +109,7 @@ pub(super) async fn execute(
     };
     let (finished, measured) = oneshot::channel();
     let settle = async {
-        let result = cleanup
-            .await
-            .map_err(io::Error::other)
-            .map_err(process::io_failure)
-            .and_then(|result| result);
+        let result = process::outcome(owner.await);
         let elapsed = start.elapsed();
         let publish = matches!(result, Ok((End::Exited | End::TimedOut, _)));
         let _ = finished.send(publish.then_some(elapsed));
@@ -169,7 +173,7 @@ pub(super) async fn execute(
     })
 }
 
-fn allowed(command: &str, patterns: Option<&Value>) -> bool {
+pub(super) fn allowed(command: &str, patterns: Option<&Value>) -> bool {
     patterns.and_then(Value::as_array).into_iter().flatten().any(|value| {
         let Some(pattern) = value.as_str() else { return false; };
         if pattern.len() > 4096 { return false; }
@@ -180,6 +184,11 @@ fn allowed(command: &str, patterns: Option<&Value>) -> bool {
             return false;
         }
         let (flags, body) = global_flags(pattern);
+        if flags.is_empty() && command.len() <= 64 * 1024 && command.is_ascii() && body.is_ascii()
+            && let Some(matched) = literal_lookaround(command, body)
+        {
+            return matched;
+        }
         let ascii = command.is_ascii() && body.is_ascii();
         if (!ascii && flags.contains('i')) || !supported_pattern(body, ascii) {
             tracing::warn!("safe_command_patterns entry is outside the supported Python regex subset");
@@ -200,6 +209,69 @@ fn allowed(command: &str, patterns: Option<&Value>) -> bool {
             }
         }
     })
+}
+
+fn literal_lookaround(command: &str, rule: &str) -> Option<bool> {
+    fn literal(raw: &str) -> Option<&str> {
+        (!raw.is_empty()
+            && raw
+                .bytes()
+                .all(|b| b.is_ascii() && !b".^$*+?[]\\|(){}".contains(&b)))
+        .then_some(raw)
+    }
+
+    if let Some((prefix, tail)) = rule
+        .strip_prefix('^')
+        .and_then(|rule| rule.split_once("(?"))
+    {
+        let prefix = literal(prefix)?;
+        let (positive, tail) = match tail.as_bytes().first()? {
+            b'=' => (true, &tail[1..]),
+            b'!' => (false, &tail[1..]),
+            _ => return None,
+        };
+        let (assertion, suffix) = tail.split_once(')')?;
+        let assertion_end = assertion.ends_with('$');
+        let assertion = literal(assertion.strip_suffix('$').unwrap_or(assertion))?;
+        let suffix_end = suffix.ends_with('$');
+        let suffix = suffix.strip_suffix('$').unwrap_or(suffix);
+        if !suffix.is_empty() {
+            literal(suffix)?;
+        }
+        return Some(command.strip_prefix(prefix).is_some_and(|rest| {
+            let asserted = if assertion_end {
+                rest == assertion
+            } else {
+                rest.starts_with(assertion)
+            };
+            asserted == positive
+                && if suffix_end {
+                    rest == suffix
+                } else {
+                    rest.starts_with(suffix)
+                }
+        }));
+    }
+    let (positive, tail) = if let Some(tail) = rule.strip_prefix("(?<=") {
+        (true, tail)
+    } else {
+        (false, rule.strip_prefix("(?<!")?)
+    };
+    let (assertion, suffix) = tail.split_once(')')?;
+    let assertion = literal(assertion)?;
+    let end = suffix.ends_with('$');
+    let suffix = literal(suffix.strip_suffix('$').unwrap_or(suffix))?;
+    Some(
+        command
+            .as_bytes()
+            .windows(suffix.len())
+            .enumerate()
+            .any(|(at, bytes)| {
+                bytes == suffix.as_bytes()
+                    && (!end || at + bytes.len() == command.len())
+                    && command[..at].ends_with(assertion) == positive
+            }),
+    )
 }
 
 fn global_flags(pattern: &str) -> (&str, &str) {

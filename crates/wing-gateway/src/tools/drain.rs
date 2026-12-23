@@ -13,7 +13,8 @@ pub(super) const RETRY_INTERVAL: Duration = Duration::from_millis(200);
 #[derive(Default)]
 struct State {
     pending: BTreeMap<Uuid, String>,
-    warning: Option<String>,
+    warnings: BTreeMap<Uuid, String>,
+    shutting_down: bool,
 }
 
 impl State {
@@ -44,14 +45,24 @@ impl Cleanup {
         });
     }
 
+    pub(super) fn begin_shutdown(&self) {
+        self.0.send_if_modified(|state| {
+            let started = !state.shutting_down;
+            state.shutting_down = true;
+            started
+        });
+    }
+
     pub(super) fn settled(&self, owner: Uuid, warning: Option<&str>) {
         self.0.send_if_modified(|state| {
             let pending = state.pending.remove(&owner);
-            if let Some(warning) = warning.or(pending.as_deref()) {
-                state.warning.get_or_insert_with(|| warning.to_owned());
+            if state.shutting_down
+                && let Some(warning) = warning.or(pending.as_deref())
+            {
+                state.warnings.insert(owner, warning.to_owned());
                 true
             } else {
-                false
+                pending.is_some()
             }
         });
     }
@@ -73,7 +84,11 @@ impl Cleanup {
                 if let Some(error) = state.pending_error() {
                     return Err(error);
                 }
-                Ok(state.warning.as_ref().map(|error| GatewayError::new(ErrorKind::Internal, error.clone())))
+                let warning = (!state.warnings.is_empty()).then(|| {
+                    let detail = state.warnings.values().map(String::as_str).collect::<Vec<_>>().join("\n");
+                    GatewayError::new(ErrorKind::Internal, detail)
+                });
+                Ok(warning)
             },
             error = self.wait_for_pending() => Err(error),
         }

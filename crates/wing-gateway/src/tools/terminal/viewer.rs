@@ -90,7 +90,7 @@ pub(super) async fn serve(
         biased;
         reason = viewer.lease.closed() => reason,
         () = stop.cancelled() => Close(1001, "gateway shutting down"),
-        result = receive_frames(&viewer, &mut receive) => match result {
+        result = receive_frames(&terminals, &viewer, &mut receive) => match result {
             Some(reason) => reason,
             None => { peer_closed = true; Close(1000, "") }
         },
@@ -152,53 +152,78 @@ async fn close(writer: &mut Writer, Close(code, reason): Close) {
     let _ = timeout(CLOSE_TIMEOUT, writer.send(Message::Close(Some(close)))).await;
 }
 
-async fn receive_frames(viewer: &Viewer, receiver: &mut SplitStream<Socket>) -> Option<Close> {
+enum Incoming {
+    Input(Bytes),
+    Resize(Size),
+    Ignore,
+}
+
+async fn next_input(
+    terminals: &Terminals,
+    receiver: &mut SplitStream<Socket>,
+) -> std::result::Result<Option<Incoming>, Close> {
+    let Some(Ok(message)) = receiver.next().await else {
+        return Ok(None);
+    };
+    match message {
+        Message::Close(_) => Ok(None),
+        Message::Binary(data) => Ok(Some(Incoming::Input(terminals.charge_input(data)?))),
+        Message::Text(text) => {
+            let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                return Ok(Some(Incoming::Ignore));
+            };
+            if value.get("type").and_then(Value::as_str) != Some("resize") {
+                return Ok(Some(Incoming::Ignore));
+            }
+            let (Some(cols), Some(rows)) =
+                (dimension(value.get("cols")), dimension(value.get("rows")))
+            else {
+                return Err(Close(4008, "invalid terminal size"));
+            };
+            Ok(Some(Incoming::Resize(Size { cols, rows })))
+        }
+        _ => Ok(Some(Incoming::Ignore)),
+    }
+}
+
+async fn receive_frames(
+    terminals: &Terminals,
+    viewer: &Viewer,
+    receiver: &mut SplitStream<Socket>,
+) -> Option<Close> {
     let mut queued = None;
     loop {
         let message = match queued.take() {
             Some(message) => message,
-            None => match receiver.next().await {
-                Some(Ok(message)) => message,
-                _ => return None,
+            None => match next_input(terminals, receiver).await {
+                Ok(Some(message)) => message,
+                Ok(None) => return None,
+                Err(reason) => return Some(reason),
             },
         };
         match message {
-            Message::Close(_) => return None,
-            Message::Binary(data) => {
+            Incoming::Resize(size) => viewer.resize(size),
+            Incoming::Input(data) => {
                 let write = timeout(WRITE_TIMEOUT, viewer.input(data));
                 tokio::pin!(write);
-                // One bounded frame of read-ahead lets a peer close while PTY input is blocked.
                 loop {
                     tokio::select! {
                         result = &mut write => {
                             if result.is_err() { return Some(Close(1013, "terminal input stalled")); }
                             break;
                         }
-                        next = receiver.next(), if queued.is_none() => {
+                        next = next_input(terminals, receiver), if queued.is_none() => {
                             match next {
-                                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {},
-                                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
-                                Some(Ok(message)) => queued = Some(message),
+                                Ok(Some(Incoming::Ignore)) => {},
+                                Ok(Some(message)) => queued = Some(message),
+                                Ok(None) => return None,
+                                Err(reason) => return Some(reason),
                             }
                         }
                     }
                 }
             }
-            Message::Text(text) => {
-                let Ok(value) = serde_json::from_str::<Value>(&text) else {
-                    continue;
-                };
-                if value.get("type").and_then(Value::as_str) != Some("resize") {
-                    continue;
-                }
-                let (Some(cols), Some(rows)) =
-                    (dimension(value.get("cols")), dimension(value.get("rows")))
-                else {
-                    return Some(Close(4008, "invalid terminal size"));
-                };
-                viewer.resize(Size { cols, rows });
-            }
-            _ => {}
+            Incoming::Ignore => {}
         }
     }
 }

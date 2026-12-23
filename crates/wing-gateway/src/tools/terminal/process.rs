@@ -18,7 +18,9 @@ pub(super) struct Size {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix {
     use super::*;
-    use crate::tools::process::{Members, exited, live_members, signal_group};
+    use crate::tools::process::{
+        Group, Members, exited, live_members, signal_group, verify_membership,
+    };
     use nix::pty::Winsize;
     use std::{
         os::{
@@ -41,8 +43,9 @@ mod unix {
         child: Child,
         pid: i32,
         reaped: bool,
+        group: Group,
+        cached_exit: Option<Exit>,
         ready_to_reap: Option<Exit>,
-        shell_group_signalled: bool,
     }
 
     impl Pty {
@@ -52,6 +55,8 @@ mod unix {
             session_id: Option<&str>,
             size: Size,
         ) -> io::Result<Self> {
+            verify_membership(Members::Session(0))
+                .map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error))?;
             let win = Winsize {
                 ws_row: size.rows,
                 ws_col: size.cols,
@@ -97,8 +102,9 @@ mod unix {
                 child,
                 pid,
                 reaped: false,
+                group: Group::new(pid),
+                cached_exit: None,
                 ready_to_reap: None,
-                shell_group_signalled: false,
             })
         }
 
@@ -107,6 +113,9 @@ mod unix {
         }
 
         pub fn status(&self) -> io::Result<Option<Exit>> {
+            if self.cached_exit.is_some() {
+                return Ok(self.cached_exit);
+            }
             let Some(info) = exited(self.pid)? else {
                 return Ok(None);
             };
@@ -179,15 +188,26 @@ mod unix {
         }
 
         async fn stop_shell(&mut self) -> io::Result<()> {
-            if !self.shell_group_signalled && self.wait_for_shell().await? {
-                return Ok(());
-            }
+            self.wait_for_shell().await?;
             for signal in [libc::SIGTERM, libc::SIGKILL] {
-                signal_group(self.pid, signal)?;
-                self.shell_group_signalled = true;
+                self.group.signal(signal)?;
                 let deadline = Instant::now() + GRACE;
                 loop {
-                    if live_members(Members::Group(self.pid), None).await? == 0 {
+                    if !self.reaped
+                        && self.group.survives_leader_reap()
+                        && let Some(exit) = self.status()?
+                    {
+                        match self.child.try_wait() {
+                            Ok(Some(status)) => self.cached_exit = Some(exit_status(status)),
+                            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
+                                self.cached_exit = Some(exit)
+                            }
+                            Ok(None) => {}
+                            Err(error) => return Err(error),
+                        }
+                        self.reaped = self.cached_exit.is_some();
+                    }
+                    if self.group.is_empty().await? {
                         return Ok(());
                     }
                     if Instant::now() >= deadline {
@@ -245,10 +265,9 @@ mod unix {
 
     impl Drop for Pty {
         fn drop(&mut self) {
-            if !self.reaped
-                && self.ready_to_reap.is_none()
-                && self.status().is_ok()
-                && let Err(error) = signal_group(self.pid, libc::SIGKILL)
+            if self.ready_to_reap.is_none()
+                && (self.reaped || self.status().is_ok())
+                && let Err(error) = self.group.signal(libc::SIGKILL)
             {
                 tracing::error!(%error, pid = self.pid, "failed to kill dropped terminal shell group");
             }

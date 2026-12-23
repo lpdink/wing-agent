@@ -38,6 +38,7 @@ const MAX_CALLS: usize = 32;
 const MAX_BLOCKING: usize = 4;
 const MAX_MEDIA_WRITES: usize = 4;
 const MAX_PROCESSES: usize = 8;
+const MAX_GLOB_SCANS: usize = 4;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 enum Tool {
@@ -100,6 +101,11 @@ struct State {
     blocking: Semaphore,
     media_writes: Semaphore,
     processes: Arc<Semaphore>,
+    glob_scans: Arc<Semaphore>,
+    #[cfg(test)]
+    spawn_gate: Mutex<Option<process::SpawnGate>>,
+    #[cfg(test)]
+    glob_gate: Mutex<Option<(tokio::sync::mpsc::Sender<()>, CancellationToken)>>,
     cleanup: super::drain::Cleanup,
     #[cfg(test)]
     cleanup_gate: Mutex<Option<CancellationToken>>,
@@ -137,6 +143,11 @@ impl Builtins {
                 blocking: Semaphore::new(MAX_BLOCKING),
                 media_writes: Semaphore::new(MAX_MEDIA_WRITES),
                 processes: Arc::new(Semaphore::new(MAX_PROCESSES)),
+                glob_scans: Arc::new(Semaphore::new(MAX_GLOB_SCANS)),
+                #[cfg(test)]
+                spawn_gate: Mutex::default(),
+                #[cfg(test)]
+                glob_gate: Mutex::default(),
                 cleanup: super::drain::Cleanup::default(),
                 #[cfg(test)]
                 cleanup_gate: Mutex::default(),
@@ -252,6 +263,7 @@ impl Builtins {
     }
 
     pub(super) fn stop(&self) {
+        self.begin_shutdown_reporting();
         let mut admission = self.state.admission.lock().unwrap();
         if let Some(calls) = admission.take() {
             for active in calls.into_values() {
@@ -375,6 +387,10 @@ impl ToolExecutor for Builtins {
 }
 
 impl Builtins {
+    pub(super) fn begin_shutdown_reporting(&self) {
+        self.state.cleanup.begin_shutdown();
+    }
+
     pub(super) async fn wait_for_pending_cleanup(&self) -> GatewayError {
         self.state.cleanup.wait_for_pending().await
     }

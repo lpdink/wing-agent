@@ -100,6 +100,12 @@ impl Tools {
         self.terminals.clone()
     }
 
+    /// Marks the start of runtime shutdown before an earlier owner begins to cancel its calls.
+    pub fn begin_shutdown_reporting(&self) {
+        self.builtins.begin_shutdown_reporting();
+        self.terminals.begin_shutdown_reporting();
+    }
+
     /// Lets an earlier runtime owner report cleanup pending while its calls still own their results.
     pub async fn wait_for_pending_cleanup(&self) -> GatewayError {
         tokio::select! {
@@ -252,7 +258,13 @@ impl crate::config::RuntimeDrain for Tools {
             self.host.shutdown(),
             self.terminals.drain(),
         )?;
-        Ok(builtins.or(terminals))
+        Ok(match (builtins, terminals) {
+            (Some(builtin), Some(terminal)) => Some(GatewayError::new(
+                ErrorKind::Internal,
+                format!("{}\n{}", builtin.detail, terminal.detail),
+            )),
+            (builtin, terminal) => builtin.or(terminal),
+        })
     }
 }
 

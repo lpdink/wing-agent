@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use serde::Serialize;
 use tokio::{
-    sync::{Semaphore, mpsc, oneshot, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     time::{Instant, MissedTickBehavior, interval, interval_at},
 };
 use tokio_util::task::TaskTracker;
@@ -35,6 +35,7 @@ use super::{
 
 const MAX_TERMINALS: usize = 8;
 const VIEWER_QUEUE: usize = 64;
+const INPUT_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const INPUT_CHUNK: usize = 64 * 1024;
 const IDLE: Duration = Duration::from_secs(30 * 60);
 const REAP_INTERVAL: Duration = Duration::from_secs(60);
@@ -65,7 +66,7 @@ pub struct Terminals {
     slots: Arc<Semaphore>,
     stop: CancellationToken,
     tasks: TaskTracker,
-    reaper: Arc<Semaphore>,
+    reaper: Mutex<Option<watch::Receiver<ReaperStatus>>>,
     weak: Weak<Self>,
     replay_slots: Arc<Semaphore>,
     filesystem_slots: Arc<Semaphore>,
@@ -77,6 +78,7 @@ pub struct Terminals {
     #[cfg(test)]
     io_panic: Mutex<Option<CancellationToken>>,
     pub(super) viewers: Arc<Semaphore>,
+    input_bytes: Arc<Semaphore>,
 }
 
 #[derive(Default)]
@@ -176,6 +178,14 @@ pub(super) struct Terminal {
     resize: watch::Sender<(Size, bool)>,
 }
 
+#[derive(Clone, Default)]
+enum ReaperStatus {
+    #[default]
+    Running,
+    Stopped,
+    Failed(String),
+}
+
 enum CloseProgress {
     Pending(String),
     Settled,
@@ -187,6 +197,17 @@ struct Input {
     ack: oneshot::Sender<()>,
 }
 
+struct ViewerInput {
+    data: Box<[u8]>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for ViewerInput {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
 impl Terminals {
     pub(in crate::tools) fn new() -> Arc<Self> {
         Arc::new_cyclic(|weak| Self {
@@ -194,7 +215,7 @@ impl Terminals {
             slots: Arc::new(Semaphore::new(MAX_TERMINALS)),
             stop: CancellationToken::new(),
             tasks: TaskTracker::new(),
-            reaper: Arc::new(Semaphore::new(1)),
+            reaper: Mutex::default(),
             weak: weak.clone(),
             replay_slots: Arc::new(Semaphore::new(4)),
             filesystem_slots: Arc::new(Semaphore::new(8)),
@@ -206,7 +227,23 @@ impl Terminals {
             #[cfg(test)]
             io_panic: Mutex::default(),
             viewers: Arc::new(Semaphore::new(32)),
+            input_bytes: Arc::new(Semaphore::new(INPUT_BYTES)),
         })
+    }
+
+    pub(super) fn charge_input(&self, input: Bytes) -> std::result::Result<Bytes, Close> {
+        let size = u32::try_from(input.len())
+            .map_err(|_| Close(1013, "terminal input capacity exhausted"))?;
+        let permit = self
+            .input_bytes
+            .clone()
+            .try_acquire_many_owned(size)
+            .map_err(|_| Close(1013, "terminal input capacity exhausted"))?;
+        // Slices staged to the PTY retain this allocation and its charge across viewer changes.
+        Ok(Bytes::from_owner(ViewerInput {
+            data: Box::from(input.as_ref()),
+            _permit: permit,
+        }))
     }
 
     pub fn count(&self) -> usize {
@@ -366,7 +403,12 @@ impl Terminals {
                     Some(errno) => format!("[Errno {errno}] {error}"),
                     None => error.to_string(),
                 };
-                let _ = reply.send(Err(GatewayError::new(ErrorKind::InvalidInput, detail)));
+                let kind = if error.kind() == io::ErrorKind::Unsupported {
+                    ErrorKind::Unavailable
+                } else {
+                    ErrorKind::InvalidInput
+                };
+                let _ = reply.send(Err(GatewayError::new(kind, detail)));
                 return;
             }
             Err(error) => {
@@ -490,7 +532,7 @@ impl Terminals {
                 }
             }
         };
-        cleanup.settled(owner, warning.as_deref().filter(|_| stop.is_cancelled()));
+        cleanup.settled(owner, warning.as_deref());
         term.exited(exit);
         drop(slot);
         if let Some(service) = service.upgrade() {
@@ -529,17 +571,34 @@ impl Terminals {
         Ok(true)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn start_reaper(&self) {
-        let Ok(permit) = self.reaper.clone().try_acquire_owned() else {
-            return;
-        };
-        let weak = self.weak.clone();
-        let stop = self.stop.clone();
-        self.tasks.spawn(async move {
-            let _permit = permit;
-            reap_periodically(weak, &stop, &stop).await;
-        });
+    fn start_reaper(&self) -> watch::Receiver<ReaperStatus> {
+        let mut reaper = self.reaper.lock().unwrap();
+        reaper
+            .get_or_insert_with(|| {
+                let (report, receiver) = watch::channel(ReaperStatus::Running);
+                let weak = self.weak.clone();
+                let stop = self.stop.clone();
+                self.tasks.spawn(async move {
+                    let result = io_attempt(
+                        async {
+                            reap_periodically(weak, &stop).await;
+                            Ok(())
+                        },
+                        "terminal reaper panicked",
+                    )
+                    .await;
+                    let status = match result {
+                        Ok(()) => ReaperStatus::Stopped,
+                        Err(error) => {
+                            tracing::error!(%error, "terminal reaper failed");
+                            ReaperStatus::Failed(error.to_string())
+                        }
+                    };
+                    report.send_replace(status);
+                });
+                receiver
+            })
+            .clone()
     }
 
     pub async fn reap(&self) -> Vec<String> {
@@ -584,6 +643,7 @@ impl Terminals {
 
 impl Terminals {
     pub(in crate::tools) fn begin_shutdown(&self) {
+        self.begin_shutdown_reporting();
         let mut registry = self.registry.lock().unwrap();
         for terminal in registry.live.values() {
             terminal.close_viewer(Close(1000, "terminal closed"));
@@ -591,6 +651,10 @@ impl Terminals {
         self.stop.cancel();
         self.tasks.close();
         registry.live.clear();
+    }
+
+    pub(in crate::tools) fn begin_shutdown_reporting(&self) {
+        self.cleanup.begin_shutdown();
     }
 
     pub(in crate::tools) async fn wait_for_pending_cleanup(&self) -> GatewayError {
@@ -623,26 +687,34 @@ impl Shutdown for Terminals {
 #[async_trait::async_trait]
 impl BackgroundService for Terminals {
     async fn run(&self, stop: CancellationToken) -> Result<()> {
-        let _periodic = self.reaper.try_acquire().map_err(|_| {
-            GatewayError::new(ErrorKind::Conflict, "terminal reaper already running")
-        })?;
-        reap_periodically(self.weak.clone(), &self.stop, &stop).await;
-        Ok(())
+        let mut reaper = {
+            let _admission = self.registry.lock().unwrap();
+            if self.stop.is_cancelled() || stop.is_cancelled() {
+                return Ok(());
+            }
+            self.start_reaper()
+        };
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => Ok(()),
+            status = reaper.wait_for(|status| !matches!(status, ReaperStatus::Running)) => {
+                match status.as_deref() {
+                    Ok(ReaperStatus::Stopped) => Ok(()),
+                    Ok(ReaperStatus::Failed(error)) => Err(GatewayError::new(ErrorKind::Internal, error.clone())),
+                    _ => Err(GatewayError::new(ErrorKind::Internal, "terminal reaper lost its owner")),
+                }
+            }
+        }
     }
 }
 
-async fn reap_periodically(
-    owner: Weak<Terminals>,
-    stopped: &CancellationToken,
-    stop: &CancellationToken,
-) {
+async fn reap_periodically(owner: Weak<Terminals>, stop: &CancellationToken) {
     let mut ticks = interval_at(Instant::now() + REAP_INTERVAL, REAP_INTERVAL);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             biased;
             () = stop.cancelled() => return,
-            () = stopped.cancelled() => return,
             _ = ticks.tick() => {
                 let Some(terminals) = owner.upgrade() else { return };
                 terminals.reap().await;

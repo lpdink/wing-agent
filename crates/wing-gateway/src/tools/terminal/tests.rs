@@ -594,13 +594,14 @@ async fn terminal_reap_reclaims_capacity_and_exempts_attached_viewer() {
         rig.request("/api/terminal/list", None).await.1["terminals"][0]["id"],
         new["id"]
     );
-    let rejected = timeout(
-        Duration::from_millis(100),
-        terminals.run(CancellationToken::new()),
-    )
-    .await
-    .unwrap();
-    assert_eq!(rejected.unwrap_err().kind, ErrorKind::Conflict);
+    let stop = CancellationToken::new();
+    let mut observed = Box::pin(terminals.run(stop.clone()));
+    assert!(futures_util::poll!(&mut observed).is_pending());
+    stop.cancel();
+    timeout(Duration::from_millis(100), observed)
+        .await
+        .unwrap()
+        .unwrap();
     rig.finish().await;
     assert_eq!(terminals.count(), 0);
 }
@@ -1477,6 +1478,7 @@ async fn screen_panic_leaves_the_pty_owner_recoverable() {
     assert_ne!(unsafe { libc::getpgid(job) }, sid);
     panic_now.cancel();
     closed(&mut viewer, 1011, "terminal I/O failed").await;
+    rig.tools.begin_shutdown_reporting();
     let pending = timeout(WAIT, rig.tools.wait_for_pending_cleanup())
         .await
         .unwrap();
@@ -1551,13 +1553,7 @@ async fn reap_counts_one_late_cleanup_after_reporting_pending() {
     assert!(terminals.reap_at(future).await.is_empty());
     assert_eq!(terminals.reaped().idle, 1);
     assert!(!terminals.close(id(&terminal)).await.unwrap());
-    assert!(
-        rig.finish_with_result()
-            .await
-            .unwrap_err()
-            .detail
-            .contains("cleanup temporarily blocked")
-    );
+    rig.finish_with_result().await.unwrap();
 }
 
 #[cfg(target_os = "linux")]
@@ -1590,4 +1586,88 @@ async fn shutdown_kills_the_shell_group_when_hangup_and_term_are_ignored() {
     assert_eq!(unsafe { libc::getsid(sid) }, -1);
     assert!(!live_pid(child));
     assert_eq!(terminals.slots_in_use(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn shutdown_checks_the_main_group_even_after_the_shell_has_exited() {
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("leader-exits");
+    std::fs::write(&path, "#!/bin/sh\n( trap '' HUP TERM; echo ready > readiness; exec sleep 30 ) &\nprintf '%s\\n' \"$!\" > group.pid\nwhile [ ! -e readiness ]; do sleep 0.01; done\nexit 0\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let terminals = super::Terminals::new();
+    let info = terminals
+        .create(super::service::Create {
+            cwd: work.path().to_owned(),
+            shell: path.to_str().unwrap().to_owned(),
+            session_id: None,
+            size: super::process::Size { cols: 80, rows: 24 },
+        })
+        .await
+        .unwrap();
+    let sid = info.pid as i32;
+    let member = find_pid(work.path().join("group.pid")).await;
+    timeout(WAIT, async {
+        while live_pid(sid) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(unsafe { libc::getpgid(member) }, sid);
+    assert!(live_pid(member));
+    timeout(WAIT, terminals.shutdown()).await.unwrap().unwrap();
+    assert!(!live_pid(member));
+    assert_eq!(unsafe { libc::getsid(sid) }, -1);
+    assert_eq!(terminals.slots_in_use(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn supervised_reaper_joins_the_cycle_already_started_by_create() {
+    let rig = Rig::start(false).await;
+    let terminal = rig.create().await;
+    let terminals = rig.tools.terminals();
+    let stop = CancellationToken::new();
+    let mut supervisor = Box::pin(terminals.run(stop.clone()));
+    assert!(futures_util::poll!(&mut supervisor).is_pending());
+    let future = Instant::now() + Duration::from_secs(31 * 60);
+    assert_eq!(
+        terminals.reap_at(future).await,
+        vec![id(&terminal).to_owned()]
+    );
+    assert!(terminals.reap_at(future).await.is_empty());
+    assert_eq!(terminals.reaped().idle, 1);
+    stop.cancel();
+    supervisor.await.unwrap();
+    rig.finish().await;
+}
+
+#[test]
+fn pty_input_slices_hold_byte_credit_across_viewer_replacement() {
+    let terminals = super::Terminals::new();
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        let mut message = terminals
+            .charge_input(Bytes::from(vec![7; 16 * 1024 * 1024]))
+            .ok()
+            .unwrap();
+        held.push(message.split_to(64));
+        drop(message);
+    }
+    assert!(
+        terminals
+            .charge_input(Bytes::from_static(b"next viewer"))
+            .is_err()
+    );
+    drop(held.pop().unwrap());
+    assert_eq!(
+        terminals
+            .charge_input(Bytes::from_static(b"next viewer"))
+            .ok()
+            .unwrap()
+            .as_ref(),
+        b"next viewer"
+    );
 }

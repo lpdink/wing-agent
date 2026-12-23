@@ -1,24 +1,18 @@
 use std::{
-    cmp::Reverse,
-    collections::BinaryHeap,
-    ffi::OsString,
-    io,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
+    cmp::Reverse, collections::BinaryHeap, ffi::OsString, io, path::Path, sync::Arc, time::Duration,
 };
 
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
     process::Command,
-    sync::mpsc,
+    sync::{OwnedSemaphorePermit, mpsc},
     time::{self, Instant},
 };
 
 use super::{
     Arguments, CancellationToken, State, Tool, ToolOutput, ToolRequest, ToolResult, cancelled,
     check_cancel, output, path_for,
-    process::{self, End, Process},
+    process::{self, End, Running},
     rejected,
 };
 
@@ -115,16 +109,41 @@ pub(super) async fn execute(
         command.args(["-e", args.text("pattern"), "--"]).arg(target);
     }
     let (run, glob) = if tool == Tool::Glob {
+        let scan_slot = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(cancelled().into()),
+            slot = state.glob_scans.clone().acquire_owned() => slot.map_err(|_| super::overloaded("Glob metadata"))?,
+        };
+        let permit = state.process_permit(cancel).await?;
         let (paths, receive) = mpsc::channel(PENDING_PATHS);
         let worker_cancel = cancel.clone();
         let cwd = path.clone();
-        let scan = state.blocking(cancel, move || glob_results(cwd, receive, &worker_cancel));
-        let shell = async move { run(state, &mut command, Capture::Paths(&paths), cancel).await };
-        let (run, glob) = tokio::join!(shell, scan);
+        #[cfg(test)]
+        let gate = state.glob_gate.lock().unwrap().clone();
+        let scan = state.tasks.spawn_blocking(move || {
+            let _scan_slot = scan_slot;
+            glob_results(receive, &worker_cancel, |line| {
+                #[cfg(test)]
+                if let Some((started, release)) = &gate
+                    && !release.is_cancelled()
+                {
+                    let _ = started.try_send(());
+                    tokio::runtime::Handle::current().block_on(release.cancelled());
+                }
+                cwd.join(line).metadata()
+            })
+        });
+        let run = run(state, command, permit, Capture::Paths(&paths), cancel).await;
+        drop(paths);
+        let glob = scan
+            .await
+            .map_err(io::Error::other)
+            .map_err(process::io_failure)?;
         (run?, Some(glob?))
     } else {
+        let permit = state.process_permit(cancel).await?;
         (
-            run(state, &mut command, Capture::Lines(limit), cancel).await?,
+            run(state, command, permit, Capture::Lines(limit), cancel).await?,
             None,
         )
     };
@@ -180,26 +199,36 @@ pub(super) async fn execute(
     Ok(output(result, true))
 }
 
-fn glob_results(
-    path: PathBuf,
+pub(super) fn glob_results(
     mut receive: mpsc::Receiver<String>,
     cancel: &CancellationToken,
+    metadata: impl Fn(&str) -> io::Result<std::fs::Metadata>,
 ) -> ToolResult<(usize, Vec<String>)> {
     let mut newest = BinaryHeap::new();
     let mut count = 0;
+    let mut fallback = false;
+    let mut first = Vec::new();
+    let mut total = 0;
     while let Some(line) = receive.blocking_recv() {
         check_cancel(cancel)?;
-        let meta = match path.join(&line).metadata() {
-            Ok(meta) if meta.is_file() => meta,
+        total += 1;
+        if first.len() < GLOB_RESULTS {
+            first.push(line.clone());
+        }
+        if fallback {
+            continue;
+        }
+        let modified = match metadata(&line) {
+            Ok(meta) if meta.is_file() => meta.modified(),
             Ok(_) => continue,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(rejected(format!(
-                    "glob: error reading metadata for '{line}': {error}"
-                )));
-            }
+            Err(error) => Err(error),
         };
-        let entry = Reverse((meta.modified().ok(), Reverse(count), line));
+        let Ok(modified) = modified else {
+            fallback = true;
+            continue;
+        };
+        let entry = Reverse((modified, Reverse(count), line));
         count += 1;
         if newest.len() < GLOB_RESULTS {
             newest.push(entry);
@@ -208,6 +237,9 @@ fn glob_results(
         {
             *oldest = entry;
         }
+    }
+    if fallback {
+        return Ok((total, first));
     }
     let paths = newest
         .into_sorted_vec()
@@ -242,22 +274,38 @@ struct RgResult {
 
 async fn run(
     state: &Arc<State>,
-    command: &mut Command,
+    command: Command,
+    permit: OwnedSemaphorePermit,
     capture: Capture<'_>,
     cancel: &CancellationToken,
 ) -> ToolResult<RgResult> {
-    let permit = state.process_permit(cancel).await?;
     check_cancel(cancel)?;
-    let mut child = Process::spawn(command).map_err(|error| {
-        if error.kind() == io::ErrorKind::NotFound {
+    let stop = CancellationToken::new();
+    let _stop_on_drop = stop.clone().drop_guard();
+    let Running {
+        stdout,
+        stderr,
+        mut owner,
+    } = process::start(
+        state,
+        permit,
+        command,
+        Instant::now() + SEARCH_BUDGET,
+        cancel,
+        &stop,
+        false,
+    )
+    .await
+    .map_err(|error| {
+        if cancel.is_cancelled() {
+            cancelled().into()
+        } else if error.kind() == io::ErrorKind::NotFound {
             rejected("ripgrep (rg) not found. Please install ripgrep.")
         } else {
             rejected(format!("ripgrep: {error}"))
         }
     })?;
-    let stdout = child.child().stdout.take().expect("piped stdout");
-    let stderr = child.child().stderr.take().expect("piped stderr");
-    let stop = CancellationToken::new();
+    let complete_paths = matches!(capture, Capture::Paths(_));
     let cut = cancel.child_token();
     let read = async {
         tokio::join!(
@@ -265,28 +313,23 @@ async fn run(
             read_tail(stderr, &cut)
         )
     };
-    let _stop_on_drop = stop.clone().drop_guard();
-    let mut settle = child.start_cleanup(
-        state,
-        permit,
-        Instant::now() + SEARCH_BUDGET,
-        cancel.clone(),
-        stop.clone(),
-    );
     tokio::pin!(read);
     let (settled, (lines, stderr)) = tokio::select! {
-        pipes = &mut read => (settle.await, pipes),
-        settled = &mut settle => {
-            let pipes = match time::timeout(Duration::from_millis(500), &mut read).await {
-                Ok(pipes) => pipes,
-                Err(_) => { cut.cancel(); read.await }
+        pipes = &mut read => (process::outcome(owner.await), pipes),
+        joined = &mut owner => {
+            let settled = process::outcome(joined);
+            let pipes = if complete_paths && matches!(settled, Ok((End::Exited, _))) {
+                read.await
+            } else {
+                match time::timeout(Duration::from_millis(500), &mut read).await {
+                    Ok(pipes) => pipes,
+                    Err(_) => { cut.cancel(); read.await }
+                }
             };
             (settled, pipes)
         }
     };
-    let (end, status) = settled
-        .map_err(io::Error::other)
-        .map_err(process::io_failure)??;
+    let (end, status) = settled?;
     check_cancel(cancel)?;
     let code = match end {
         End::TimedOut => return Err(rejected("ripgrep command timed out")),
