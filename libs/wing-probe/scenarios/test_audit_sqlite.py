@@ -143,6 +143,8 @@ async def test_audit_lock_does_not_block_delivery_and_shutdown_drains(
         async with asyncio.timeout(2):
             await session.send("under lock")
             await session.watch.expect("user_message_accepted")
+            await asyncio.sleep(0.1)  # 持锁跨过审计首批的 50 ms 窗口。
+            await probe.driver_required.http.request("GET", "/api/wake/list")
             await probe.driver_required.http.request("GET", "/api/session/list")
         blocker.execute("ROLLBACK")
     result = await session.watch.expect("turn_result")

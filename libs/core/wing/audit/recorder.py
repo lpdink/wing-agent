@@ -78,8 +78,7 @@ def _stamp(created_at: datetime) -> tuple[int, str]:
 class AuditRecorder:
     """将 EventBus 事件和成功投递的定向答复写入 ``wing.db``。
 
-    ``database`` 缺省时每次写入现取进程单例 ``get_database()``——``reset_database()``
-    之后的状态切换对已订阅的记录器透明（测试隔离依赖这一点）。
+    未注入 ``database`` 时，同步写使用进程单例，网关批写线程按单例路径打开独立连接。
     """
 
     def __init__(self, database: Database | None = None) -> None:
@@ -89,7 +88,7 @@ class AuditRecorder:
     def start(self) -> None:
         """网关 lifespan 启动批写，独立使用时仍同步写入。"""
         if self._writer is None:
-            self._writer = AuditWriter(self._db)
+            self._writer = AuditWriter(self._database)
 
     def flush(self) -> None:
         writer = self._writer

@@ -1,16 +1,15 @@
-"""Bounded FIFO for gateway audit writes. Only the writer thread touches SQLite."""
+"""Bounded FIFO for gateway audit writes on a dedicated SQLite connection."""
 
 from __future__ import annotations
 
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from wing.common.logger import log
-from wing.db import Database
+from wing.db import Database, get_database
 from wing.telemetry.errors import record_error
 
 _CAPACITY = 4096
@@ -46,12 +45,13 @@ def write_batch(db: Database, rows: list[AuditRow]) -> None:
 
 
 class AuditWriter:
-    def __init__(self, database: Callable[[], Database]) -> None:
+    def __init__(self, database: Database | None) -> None:
         self._database = database
         self._pending: deque[tuple[float, AuditRow]] = deque()
         self._condition = threading.Condition()
         self._accepted = self._finished = self._flush_to = 0
         self._closing = False
+        self._dropped = 0
         self._thread = threading.Thread(
             target=self._run, name="wing-audit", daemon=True
         )
@@ -60,13 +60,19 @@ class AuditWriter:
     def submit(self, row: AuditRow) -> None:
         with self._condition:
             # 容量包含在途事务，慢盘时不让生产者等空位。
-            if self._closing or self._accepted - self._finished >= _CAPACITY:
-                record_error("db", "audit_dropped")
+            if not self._closing and self._accepted - self._finished < _CAPACITY:
+                self._pending.append((time.monotonic(), row))
+                self._accepted += 1
+                if len(self._pending) in (1, _BATCH_SIZE):
+                    self._condition.notify_all()
                 return
-            self._pending.append((time.monotonic(), row))
-            self._accepted += 1
-            if len(self._pending) in (1, _BATCH_SIZE):
-                self._condition.notify_all()
+            self._dropped += 1
+            first_drop = self._dropped == 1
+        record_error("db", "audit_dropped")
+        if first_drop:
+            log.warning(
+                "audit: queue unavailable, dropping rows (usage may be incomplete)"
+            )
 
     def flush(self) -> None:
         """Worker-side read barrier. Later arrivals cannot starve a query."""
@@ -100,12 +106,28 @@ class AuditWriter:
             return [self._pending.popleft()[1] for _ in range(count)]
 
     def _run(self) -> None:
-        while rows := self._take_batch():
-            try:
-                write_batch(self._database(), rows)
-            except Exception:
-                log.exception("audit: failed to write batch of %d rows", len(rows))
-            finally:
-                with self._condition:
-                    self._finished += len(rows)
-                    self._condition.notify_all()
+        db = self._database
+        try:
+            while rows := self._take_batch():
+                try:
+                    if db is None:
+                        # 独立连接让 SQLite 等锁与 COMMIT 不占 Wake / 目录读取的门面锁。
+                        shared = get_database()
+                        if shared.ready:
+                            db = Database(shared.path)
+                    if db is not None:
+                        write_batch(db, rows)
+                except Exception:
+                    log.exception("audit: failed to write batch of %d rows", len(rows))
+                finally:
+                    with self._condition:
+                        self._finished += len(rows)
+                        dropped, self._dropped = self._dropped, 0
+                        self._condition.notify_all()
+                if dropped:
+                    log.warning(
+                        "audit: queue drained below capacity, dropped %d rows", dropped
+                    )
+        finally:
+            if self._database is None and db is not None:
+                db.close()

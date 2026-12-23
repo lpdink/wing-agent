@@ -355,6 +355,8 @@ def test_writer_limits_in_flight_rows_and_recovers(tmp_path, monkeypatch):
 
     recorder, db = _recorder(tmp_path)
     errors = Mock()
+    warning = Mock()
+    monkeypatch.setattr(writer.log, "warning", warning)
     monkeypatch.setattr(writer, "record_error", errors)
     monkeypatch.setattr(writer, "_CAPACITY", 2)
     started = threading.Event()
@@ -376,9 +378,11 @@ def test_writer_limits_in_flight_rows_and_recovers(tmp_path, monkeypatch):
         recorder.on_event(_llm_event(prompt_tokens=2))
         recorder.on_event(_llm_event(prompt_tokens=3))
         errors.assert_called_once_with("db", "audit_dropped")
+        assert "usage may be incomplete" in warning.call_args.args[0]
     finally:
         release.set()
         recorder.stop()
+    assert "below capacity" in warning.call_args.args[0]
     assert [row[0] for row in db.query("SELECT prompt_tokens FROM audit_llm_call")] == [
         2
     ]
@@ -406,3 +410,29 @@ def test_bad_row_cannot_rollback_other_usage(tmp_path, monkeypatch):
     ] == [1, 3]
     assert db.query("SELECT SUM(prompt_tokens) FROM usage_rollup")[0][0] == 4
     db.close()
+
+
+def test_gateway_writer_has_its_own_connection(monkeypatch):
+    from wing.audit import writer
+
+    shared = get_database()
+    connections = []
+    write = writer.write_batch
+
+    def observe(db, rows):
+        connections.append(db)
+        write(db, rows)
+
+    monkeypatch.setattr(writer, "write_batch", observe)
+    recorder = AuditRecorder()
+    recorder.start()
+    try:
+        with shared.transaction() as txn:
+            assert txn.live
+            recorder.on_event(_llm_event())
+        recorder.flush()
+        assert shared.query("SELECT COUNT(*) FROM audit_llm_call")[0][0] == 1
+    finally:
+        recorder.stop()
+    assert connections[0] is not shared and not connections[0].ready
+    assert shared.ready
