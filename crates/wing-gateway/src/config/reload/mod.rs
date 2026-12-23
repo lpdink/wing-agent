@@ -304,17 +304,20 @@ pub struct RuntimeConfigSource {
 
 impl RuntimeConfigSource {
     pub fn current(&self) -> Result<Arc<Snapshot>> {
+        self.read(ConfigService::request_snapshot)
+    }
+
+    fn read(
+        &self,
+        published: fn(&ConfigService) -> Result<Arc<Snapshot>>,
+    ) -> Result<Arc<Snapshot>> {
         let staged = self.staged.read().map_err(|_| state_error())?.clone();
         match staged {
             Some(snapshot) => {
                 check_stop(&self.stop)?;
                 Ok(snapshot)
             }
-            None => self
-                .config
-                .upgrade()
-                .ok_or_else(state_error)?
-                .request_snapshot(),
+            None => published(self.config.upgrade().ok_or_else(state_error)?.as_ref()),
         }
     }
 
@@ -346,6 +349,10 @@ impl RuntimeConfigSource {
 impl ConfigSource for RuntimeConfigSource {
     fn snapshot(&self) -> Result<Arc<dyn ConfigSnapshot>> {
         Ok(self.current()?)
+    }
+
+    fn latest_snapshot(&self) -> Result<Arc<dyn ConfigSnapshot>> {
+        Ok(self.read(ConfigService::current)?)
     }
 
     fn prompt_source(&self) -> Option<&dyn PromptSource> {

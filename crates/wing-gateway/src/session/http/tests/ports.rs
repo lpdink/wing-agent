@@ -599,6 +599,18 @@ impl ConnectionRegistry for Registry {
         }
         Err(error(ErrorKind::NotFound, "client not connected"))
     }
+    fn bind_session_with_initial(
+        &self,
+        key: &ConnectionKey,
+        mut subscription: EventSubscription,
+        initial: Vec<Event>,
+    ) -> Result<()> {
+        use futures_util::StreamExt;
+        subscription.events = Box::pin(
+            futures_util::stream::iter(initial.into_iter().map(Ok)).chain(subscription.events),
+        );
+        self.bind_session(key, subscription)
+    }
     fn unbind_session(&self, key: &ConnectionKey, sid: &str) {
         if let Some(link) = self
             .links
@@ -629,6 +641,18 @@ impl ConnectionRegistry for Registry {
         }
         link.generation = generation;
         link.list = Some(frames);
+        Ok(())
+    }
+    fn unbind_list_through(&self, key: &ConnectionKey, generation: u64) -> Result<()> {
+        let mut links = self.links.lock().unwrap();
+        let link = links
+            .get_mut(&key.client_id)
+            .filter(|link| &link.key == key)
+            .ok_or_else(|| error(ErrorKind::NotFound, "lost connection"))?;
+        if generation >= link.generation {
+            link.generation = generation;
+            link.list = None;
+        }
         Ok(())
     }
     fn unbind_list(&self, key: &ConnectionKey, generation: u64) {

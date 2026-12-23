@@ -185,8 +185,13 @@ impl Provider {
         let incoming_bytes = self.incoming_bytes.clone();
         let tracker = self.workers.clone();
         let parent = tracing::Span::current();
-        let span = if let Some(session) = &identity.session_id {
-            tracing::info_span!(parent: &parent, "wing_session", session_id = session.as_str(), request_id = identity.request_id.as_deref().unwrap_or_default())
+        let span = if let Some(session) = &identity.session_id
+            && (identity.request_id.is_some()
+                || parent
+                    .metadata()
+                    .is_none_or(|metadata| metadata.name() != "wing_session"))
+        {
+            tracing::info_span!(parent: &parent, "wing_session", session_id = session.as_str(), request_id = identity.request_id.as_deref())
         } else {
             parent
         };

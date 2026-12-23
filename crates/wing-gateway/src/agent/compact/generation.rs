@@ -1,0 +1,295 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+use futures_util::StreamExt;
+use serde_json::json;
+
+use crate::boundary::{
+    CancellationToken, Document, ErrorKind, GatewayError, Result,
+    agent::AgentRequestSnapshot,
+    message::RequestContext,
+    model::{ContentBlock, ModelContent, ModelMessage},
+    provider::{CacheObservation, ModelFrame, ModelRequest, Usage},
+};
+
+use super::super::{
+    Factory, check_cancel, document_bytes,
+    history::{self, Journal, compute, object},
+};
+use super::{
+    AUX_KEY, AUX_WRITE_GUARD, Candidate, CompactionSignal, HistoryOwner, MAX_COMPACT_BYTES,
+    discard_guarded, project, template,
+};
+
+const MAX_SUMMARY_BYTES: usize = 4 * 1024 * 1024;
+
+pub(super) struct Plan {
+    pub(super) snapshot: AgentRequestSnapshot,
+    pub(super) records: Vec<Arc<Document>>,
+    pub(super) start: String,
+    pub(super) end: String,
+    pub(super) instruction: Option<String>,
+}
+
+pub(super) struct Compactor {
+    pub(super) factory: Factory,
+    pub(super) journal: Arc<Journal>,
+    pub(super) owner: Option<Arc<dyn HistoryOwner>>,
+    pub(super) context: RequestContext,
+    pub(super) mode: &'static str,
+}
+
+impl Compactor {
+    pub(super) fn observe(&self, signal: CompactionSignal<'_>) {
+        tracing::debug!(session_id = %self.context.session_id, mode = self.mode, ?signal, "agent compaction");
+        if let Some(owner) = &self.owner {
+            owner.compaction_observed(&self.context.session_id, self.mode, signal);
+        }
+    }
+
+    pub(super) fn background_failed(&self, reported: &AtomicBool, error: &GatewayError) {
+        if !reported.swap(true, Ordering::AcqRel) {
+            tracing::warn!(session_id = %self.context.session_id, %error, "background compact failed");
+            let _ = self.journal.publish(history::event(&self.context, "notice", object(json!({
+                "level": "warning", "message": "Background compaction failed. It will retry when the context is ready.",
+            }))));
+        }
+    }
+
+    pub(super) async fn generate(
+        &self,
+        plan: Plan,
+        cancel: &CancellationToken,
+    ) -> Result<Candidate> {
+        self.observe(CompactionSignal::Started);
+        let started = std::time::Instant::now();
+        let mut usage = None;
+        let (result, outcome) = match self.request(plan, &mut usage, cancel).await {
+            Ok(candidate) => (Ok(candidate), "generated"),
+            Err(error) => {
+                let outcome = if error.kind == ErrorKind::Cancelled {
+                    "cancelled"
+                } else if error.detail == "can't extract summary" {
+                    "missing_tags"
+                } else if error.detail == "compact provider returned no response" {
+                    "no_response"
+                } else {
+                    "provider_error"
+                };
+                (Err(error), outcome)
+            }
+        };
+        self.observe(CompactionSignal::Generation {
+            outcome,
+            elapsed: started.elapsed(),
+            usage: usage.as_ref(),
+        });
+        result
+    }
+
+    async fn request(
+        &self,
+        plan: Plan,
+        final_usage: &mut Option<Usage>,
+        cancel: &CancellationToken,
+    ) -> Result<Candidate> {
+        let Plan {
+            mut snapshot,
+            records,
+            start,
+            end,
+            instruction,
+        } = plan;
+        let count = records.len();
+        let original = snapshot.prefix.messages.clone();
+        snapshot.prefix.messages = compute(&self.factory.workers, cancel, move || {
+            Ok(original[..count + 1]
+                .iter()
+                .cloned()
+                .map(template::without_media)
+                .collect())
+        })
+        .await?;
+        let provider_name = snapshot.model.provider_name.clone();
+        let model_name = snapshot.model.model_name.clone();
+        let token = cancel.child_token();
+        let _stop = token.clone().drop_guard();
+        let mut call = self
+            .factory
+            .deps
+            .provider
+            .generate(
+                ModelRequest {
+                    snapshot: snapshot.prefix,
+                    tail: Some(ModelMessage {
+                        uuid: None,
+                        content: ModelContent::User {
+                            text: template::instruction(instruction.as_deref()),
+                            media: Vec::new(),
+                            origin_session_id: None,
+                        },
+                    }),
+                    model: snapshot.model,
+                    session_id: Some(self.context.session_id.clone()),
+                    media: None,
+                    thinking: snapshot.thinking,
+                    reasoning_effort: snapshot.reasoning_effort,
+                    stream: false,
+                    cache_probe: true,
+                },
+                token,
+            )
+            .await?;
+        let mut response = None;
+        while let Some(frame) = call.frames.next().await {
+            match frame? {
+                ModelFrame::AttemptStarted(_) => response = None,
+                ModelFrame::Completed {
+                    blocks,
+                    usage,
+                    tool_attempted,
+                    cache_parts,
+                } => {
+                    response = Some((blocks, usage, tool_attempted, cache_parts));
+                }
+                _ => {}
+            }
+        }
+        check_cancel(cancel)?;
+        let (blocks, usage, tools, parts) = response.ok_or_else(|| {
+            GatewayError::new(
+                ErrorKind::Unavailable,
+                "compact provider returned no response",
+            )
+        })?;
+        *final_usage = Some(usage.clone());
+        let messages = self.factory.workers.clone();
+        let (compact_content, format) = compute(&messages, cancel, move || {
+            let mut text = String::new();
+            let mut attempted = tools;
+            for block in blocks {
+                match block {
+                    ContentBlock::Text(part) => {
+                        if text.len().saturating_add(part.len()) > MAX_SUMMARY_BYTES {
+                            return Err(GatewayError::new(
+                                ErrorKind::Overloaded,
+                                "compact summary exceeds its byte budget",
+                            ));
+                        }
+                        text.push_str(&part);
+                    }
+                    ContentBlock::ToolUse(_) => attempted = true,
+                    ContentBlock::Thinking { .. } => {}
+                }
+            }
+            let Some((summary, format)) = template::extract(&text, attempted) else {
+                return Ok((None, "missing_tags"));
+            };
+            let (interval, _) = project(&records, None)?;
+            let content = template::render(&summary, &interval, &records);
+            if content.len() > MAX_COMPACT_BYTES {
+                return Err(GatewayError::new(
+                    ErrorKind::Overloaded,
+                    "compact node exceeds its byte budget",
+                ));
+            }
+            Ok((Some(content), format))
+        })
+        .await?;
+        self.observe(CompactionSignal::Output(format));
+        let compact_content = compact_content
+            .ok_or_else(|| GatewayError::new(ErrorKind::InvalidInput, "can't extract summary"))?;
+        if !parts.is_empty()
+            && let Err(error) = self
+                .factory
+                .deps
+                .cache
+                .record(
+                    CacheObservation {
+                        session_id: self.context.session_id.clone(),
+                        parts,
+                        purpose: "compact".into(),
+                        model: model_name,
+                        provider: provider_name,
+                        prompt_tokens: usage.prompt_tokens,
+                        cached_tokens: usage.cached_tokens,
+                        advance_head: true,
+                    },
+                    cancel,
+                )
+                .await
+            && error.kind != ErrorKind::Cancelled
+        {
+            tracing::warn!(kind = ?error.kind, "compact cache observation could not be recorded");
+            let _ = self.journal.publish(history::event(&self.context, "notice", object(json!({
+                "level": "warning", "message": "Compaction cache observation could not be recorded.",
+            }))));
+        }
+        check_cancel(cancel)?;
+        Ok(Candidate {
+            compact_content,
+            start_uuid: start,
+            end_uuid: end,
+            usage: Some(history::usage_document(&usage)),
+            timestamp: history::now().format("%Y-%m-%dT%H:%M:%S%.6f").to_string(),
+            cut: Some(count),
+        })
+    }
+
+    pub(super) async fn prepare_pending(
+        &self,
+        plan: Plan,
+        cancel: &CancellationToken,
+    ) -> Result<Candidate> {
+        let candidate = self.generate(plan, cancel).await?;
+        check_cancel(cancel)?;
+        let (candidate, data) = compute(&self.factory.workers, cancel, move || {
+            let data = serde_json::to_value(&candidate).map_err(|error| {
+                GatewayError::new(
+                    ErrorKind::Internal,
+                    format!("compact candidate encoding failed: {error}"),
+                )
+            })?;
+            let data = object(data);
+            if document_bytes(&data)? > 2 * MAX_COMPACT_BYTES {
+                return Err(GatewayError::new(
+                    ErrorKind::Overloaded,
+                    "pending compaction aux exceeds its byte budget",
+                ));
+            }
+            Ok((candidate, data))
+        })
+        .await?;
+        let log = self.journal.log();
+        let candidate_id = candidate.id().to_string();
+        log.write_aux(
+            AUX_WRITE_GUARD,
+            object(json!({"discarded": candidate_id})),
+            cancel,
+        )
+        .await?;
+        let result = async {
+            log.write_aux(AUX_KEY, data, cancel).await?;
+            check_cancel(cancel)?;
+            log.delete_aux(AUX_WRITE_GUARD, &CancellationToken::new())
+                .await
+        }
+        .await;
+        if let Err(error) = result {
+            discard_guarded(log, &candidate_id)
+                .await
+                .map_err(|cleanup| {
+                    GatewayError::new(
+                        ErrorKind::WriteUncertain,
+                        format!(
+                            "pending compact write {candidate_id} could not be retired: {cleanup}"
+                        ),
+                    )
+                })?;
+            return Err(error);
+        }
+        Ok(candidate)
+    }
+}

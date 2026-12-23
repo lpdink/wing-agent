@@ -128,6 +128,10 @@ pub trait Agent: Send {
         settings: AgentSettings,
         cancel: &CancellationToken,
     ) -> Result<()>;
+    /// Installs a prepared resource update on the exclusive writer if one is pending.
+    async fn apply_resource_refresh(&mut self, _cancel: &CancellationToken) -> Result<()> {
+        Ok(())
+    }
     async fn run_turn(
         &mut self,
         input: TurnInput,

@@ -81,6 +81,18 @@ impl ConnectionRegistry for Registry {
             .insert(subscription.session_id.clone(), subscription);
         Ok(())
     }
+    fn bind_session_with_initial(
+        &self,
+        key: &ConnectionKey,
+        mut subscription: EventSubscription,
+        initial: Vec<Event>,
+    ) -> Result<()> {
+        use futures_util::StreamExt;
+        subscription.events = Box::pin(
+            futures_util::stream::iter(initial.into_iter().map(Ok)).chain(subscription.events),
+        );
+        self.bind_session(key, subscription)
+    }
     fn unbind_session(&self, key: &ConnectionKey, sid: &str) {
         if key == &self.key {
             self.sessions.lock().unwrap().remove(sid);
@@ -99,6 +111,14 @@ impl ConnectionRegistry for Registry {
                 .is_none_or(|(previous, _)| *previous < generation)
         );
         *list = Some((generation, stream));
+        Ok(())
+    }
+    fn unbind_list_through(&self, key: &ConnectionKey, generation: u64) -> Result<()> {
+        self.current(key)?;
+        self.list
+            .lock()
+            .unwrap()
+            .take_if(|(active, _)| *active <= generation);
         Ok(())
     }
     fn unbind_list(&self, key: &ConnectionKey, generation: u64) {
@@ -709,3 +729,5 @@ async fn composed_rewind_refreshes_after_cancelled_http_and_recomputes_cold_stat
     );
     restarted.shutdown().await.unwrap();
 }
+
+pub(super) mod wire;

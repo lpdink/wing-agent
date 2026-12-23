@@ -1,3 +1,6 @@
+#[path = "aside/tests.rs"]
+mod aside_tests;
+
 use std::{
     collections::{HashSet, VecDeque},
     io::Write,
@@ -203,14 +206,41 @@ impl HistoryLog for Disk {
         self.batches.lock().unwrap().push(kinds);
         Ok(())
     }
-    async fn read_aux(&self, _: &str, _: &CancellationToken) -> Result<Option<Document>> {
-        panic!("unused test aux port")
+    async fn read_aux(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Document>> {
+        check_cancel(cancel)?;
+        let path = self.path.with_file_name(format!("{key}.json"));
+        match tokio::fs::read(&path).await {
+            Ok(data) => Ok(Some(
+                serde_json::from_slice(&data).unwrap_or_else(|_| object(json!({"corrupt": true}))),
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(io_error(error)),
+        }
     }
-    async fn write_aux(&self, _: &str, _: Document, _: &CancellationToken) -> Result<()> {
-        panic!("unused test aux port")
+    async fn write_aux(&self, key: &str, data: Document, cancel: &CancellationToken) -> Result<()> {
+        check_cancel(cancel)?;
+        let path = self.path.with_file_name(format!("{key}.json"));
+        tokio::task::spawn_blocking(move || {
+            let mut staged =
+                tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(io_error)?;
+            serde_json::to_writer(&mut staged, &data).unwrap();
+            staged.as_file().sync_all().map_err(io_error)?;
+            staged
+                .persist(path)
+                .map_err(|error| io_error(error.error))?;
+            Ok(())
+        })
+        .await
+        .unwrap()
     }
-    async fn delete_aux(&self, _: &str, _: &CancellationToken) -> Result<()> {
-        panic!("unused test aux port")
+    async fn delete_aux(&self, key: &str, cancel: &CancellationToken) -> Result<()> {
+        check_cancel(cancel)?;
+        let path = self.path.with_file_name(format!("{key}.json"));
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(io_error(error)),
+        }
     }
     async fn seal(&self) -> Result<()> {
         panic!("session owns sealing")
@@ -393,7 +423,7 @@ impl ToolExecutor for TestTools {
             description: "Test port adapter".into(),
             params: ["mode", "path", "content"]
                 .into_iter()
-                .map(|name| object(json!({"name": name})))
+                .map(|name| object(json!({"name": name,"type":"string"})))
                 .collect(),
             strict_args: true,
         })
@@ -1556,7 +1586,7 @@ async fn tool_infrastructure_failure_is_a_paired_execution_failure() {
 
 #[tokio::test]
 async fn configured_prompt_is_frozen_and_resource_facts_are_projected() {
-    let fixture = Fixture::new(vec![]);
+    let fixture = Fixture::new(vec![vec![]]);
     let root = fixture.temp.path();
     tokio::fs::write(root.join("rules.md"), "A rule\r\n")
         .await
@@ -1596,12 +1626,12 @@ async fn configured_prompt_is_frozen_and_resource_facts_are_projected() {
     assert!(
         matches!(&new.prefix.messages[0].content, ModelContent::System(text) if text.starts_with("system\n\nchanged\n\n") && text.contains("A rule\n") && text.contains("## box\ntest skill") && !text.contains("body stays out"))
     );
-    assert!(
-        agent
-            .compact(context("compact"), None, CancellationToken::new())
-            .await
-            .is_err()
-    );
+    let pre_cancelled = CancellationToken::new();
+    pre_cancelled.cancel();
+    assert!(matches!(
+        agent.compact(context("compact"), None, pre_cancelled).await,
+        Err(error) if error.kind == ErrorKind::Conflict
+    ));
     assert!(
         fixture
             .factory
@@ -2821,3 +2851,6 @@ async fn uncertain_conclusion_invalidates_request_snapshot() {
         "turn_result"
     );
 }
+
+#[path = "compact/tests.rs"]
+mod compaction;

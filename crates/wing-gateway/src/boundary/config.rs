@@ -57,6 +57,10 @@ pub struct AgentTemplate {
 }
 
 pub trait ConfigSnapshot: Send + Sync {
+    fn generation_id(&self) -> Option<u64> {
+        None
+    }
+
     fn model(&self, id: &str) -> Result<ModelBinding>;
     fn provider(&self, name: &str) -> Result<Arc<ProviderConfig>>;
     fn template(&self, name: Option<&str>) -> Result<AgentTemplate>;
@@ -77,6 +81,11 @@ pub trait ConfigSnapshot: Send + Sync {
 pub trait ConfigSource: Send + Sync {
     /// Returns one immutable generation. New reads after reload obtain the new generation.
     fn snapshot(&self) -> Result<Arc<dyn ConfigSnapshot>>;
+
+    /// Checks preparation against the live generation even within a pinned request.
+    fn latest_snapshot(&self) -> Result<Arc<dyn ConfigSnapshot>> {
+        self.snapshot()
+    }
 
     fn prompt_source(&self) -> Option<&dyn PromptSource> {
         None
