@@ -80,17 +80,8 @@ impl WakeService {
                 }) else {
                     break;
                 };
-                let (signal, deferred) = pending.remove(position).unwrap();
+                let (signal, _) = pending.remove(position).unwrap();
                 let source = signal.scope.source.clone();
-                if deferred.is_some()
-                    && self
-                        .local()
-                        .latest_done
-                        .get(&source)
-                        .is_some_and(|latest| *latest > signal.sequence.number)
-                {
-                    continue;
-                }
                 active.insert(source.clone());
                 processing.push(Box::pin(async move {
                     let deferred = self.dispatch_signal(signal, stop).await;
@@ -130,16 +121,18 @@ impl WakeService {
     ) -> Option<Signal> {
         let scope = &signal.scope;
         let number = signal.sequence.number;
-        if signal.revoked.load(Ordering::Acquire) || self.scope_blocked(scope, number) {
+        if signal.revoked.load(Ordering::Acquire) || self.scope_blocked(scope, number, signal.held)
+        {
             return None;
         }
         if stop.is_cancelled() {
             self.mark_loss_through(scope.clone(), STOPPED_SIGNAL, number);
             return None;
         }
+        let superseded = self.local().superseded_done(scope, number);
         let through = match self
             .store
-            .fence(scope.source.clone(), scope.kind, stop)
+            .fence(scope.source.clone(), scope.kind, superseded, stop)
             .await
         {
             Ok(Some(through)) => through,
@@ -197,7 +190,7 @@ impl WakeService {
             event,
             revoked,
             sequence: _sequence,
-            held: _,
+            held,
             _count,
             _bytes,
         } = signal;
@@ -216,7 +209,7 @@ impl WakeService {
         };
         let mut after = None;
         loop {
-            if revoked.load(Ordering::Acquire) || self.scope_blocked(&scope, number) {
+            if revoked.load(Ordering::Acquire) || self.scope_blocked(&scope, number, held) {
                 return None;
             }
             if stop.is_cancelled() {
@@ -259,7 +252,8 @@ impl WakeService {
                         if revoked.load(Ordering::Acquire) {
                             return true;
                         }
-                        if let Some(claim) = self.claim(id, Some((scope, number)), stop).await {
+                        if let Some(claim) = self.claim(id, Some((scope, number, held)), stop).await
+                        {
                             let content = claim
                                 .trigger
                                 .prompt
@@ -299,9 +293,10 @@ impl WakeService {
         }
     }
 
-    fn scope_blocked(&self, scope: &Scope, number: u64) -> bool {
+    fn scope_blocked(&self, scope: &Scope, number: u64, held: bool) -> bool {
         let local = self.local();
         local.disabled
+            || (held && local.superseded_done(scope, number))
             || local
                 .losses
                 .get(scope)
@@ -403,13 +398,13 @@ impl WakeService {
     async fn claim<'a>(
         &'a self,
         id: i64,
-        signal: Option<(&Scope, u64)>,
+        signal: Option<(&Scope, u64, bool)>,
         stop: &CancellationToken,
     ) -> Option<Claim<'a>> {
         let _serial = self.mutation.lock().await;
         if stop.is_cancelled()
             || self.local().disabled
-            || signal.is_some_and(|(scope, number)| self.scope_blocked(scope, number))
+            || signal.is_some_and(|(scope, number, held)| self.scope_blocked(scope, number, held))
         {
             return None;
         }

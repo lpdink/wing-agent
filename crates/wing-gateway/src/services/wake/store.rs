@@ -20,8 +20,8 @@ const MAX_REVERSE_NODES: usize = 4096;
 const MAX_REACH_EDGES: i64 = 32_768;
 const LIST_PAGE_BYTES: usize = 1024 * 1024;
 const MAX_ERROR_CHARS: usize = 500;
-const ARCHIVE_TABLE_EXISTS: &str = "SELECT 1 FROM sqlite_schema
-    WHERE type='table' AND name='wake_archive_cancellation'";
+const ARCHIVE_TABLE: &str = "wake_archive_cancellation";
+const COMPLETED_ARCHIVE_TABLE: &str = "wake_archive_completed";
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -51,6 +51,7 @@ pub(super) struct Trigger {
     pub(super) prompt: Option<String>,
     pub(super) state: String,
     pub(super) count: i64,
+    pub(super) remaining_done: Option<i64>,
     pub(super) last_fire: Option<i64>,
     pub(super) last_error: Option<String>,
     pub(super) created: i64,
@@ -74,6 +75,7 @@ impl Trigger {
             prompt: row.get("prompt")?,
             state: row.get("state")?,
             count: row.get("fire_count")?,
+            remaining_done: row.get("remaining_done")?,
             last_fire: row.get("last_fire_at_ms")?,
             last_error: row.get("last_error")?,
             created: row.get("created_at_ms")?,
@@ -111,6 +113,13 @@ impl ArchiveCancellation {
             generation: generation.to_string(),
         }
     }
+}
+
+pub(super) enum VerifiedArchive {
+    Missing,
+    Pending,
+    Completed(usize),
+    Conflict,
 }
 
 pub(super) struct Store(pub(super) Arc<dyn Database>);
@@ -254,7 +263,7 @@ impl Store {
         self.execute(
             |conn| {
                 check_trigger_table(conn)?;
-                if !conn.prepare(ARCHIVE_TABLE_EXISTS)?.exists([])? {
+                if !archive_table_exists(conn, ARCHIVE_TABLE)? {
                     return Ok(HashSet::new());
                 }
                 let newest = newest_trigger(conn)?;
@@ -289,14 +298,7 @@ impl Store {
         let sid = archive.sid.clone();
         let generation = archive.generation.clone();
         self.write(move |tx| {
-            // This receipt records only the Wake work requested after a confirmed move.
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS wake_archive_cancellation (
-                    session_id TEXT NOT NULL, generation TEXT NOT NULL,
-                    through_id INTEGER NOT NULL CHECK (through_id >= 0),
-                    PRIMARY KEY (session_id, generation)
-                ) WITHOUT ROWID",
-            )?;
+            ensure_archive_table(tx)?;
             let newest = newest_trigger(tx)?;
             if let Some(previous) = archive_cutoff(tx, &sid, &generation)? {
                 return check_cutoff(previous, newest);
@@ -342,16 +344,68 @@ impl Store {
         .await
     }
 
+    pub(super) async fn archive_wake_cutoff(&self, cancel: &CancellationToken) -> Result<i64> {
+        self.execute(|conn| newest_trigger(conn), cancel).await
+    }
+
+    pub(super) async fn verified_archive(
+        &self,
+        archive: &ArchiveCancellation,
+        through: i64,
+    ) -> Result<VerifiedArchive> {
+        let sid = archive.sid.clone();
+        let generation = archive.generation.clone();
+        self.execute(
+            move |conn| verified_archive(conn, &sid, &generation, through),
+            &CancellationToken::new(),
+        )
+        .await
+    }
+
+    pub(super) async fn remember_verified_archive(
+        &self,
+        archive: &ArchiveCancellation,
+        through: i64,
+    ) -> Result<VerifiedArchive> {
+        let sid = archive.sid.clone();
+        let generation = archive.generation.clone();
+        self.write(
+            move |tx| match verified_archive(tx, &sid, &generation, through)? {
+                VerifiedArchive::Missing => {
+                    ensure_archive_table(tx)?;
+                    if tx.execute(
+                        "INSERT INTO wake_archive_cancellation (session_id, generation, through_id)
+                         VALUES (?1, ?2, ?3)",
+                        params![sid, generation, through],
+                    )? != 1
+                        || archive_cutoff(tx, &sid, &generation)? != Some(through)
+                    {
+                        return Err(rusqlite::Error::InvalidQuery);
+                    }
+                    Ok(VerifiedArchive::Pending)
+                }
+                state => Ok(state),
+            },
+        )
+        .await
+    }
+
     pub(super) async fn settle_archive(
         &self,
         archive: &ArchiveCancellation,
         through: i64,
+        keep_completion: bool,
     ) -> (Result<usize>, Option<usize>) {
         let (count, mut witnessed) = oneshot::channel();
         let sid = archive.sid.clone();
         let generation = archive.generation.clone();
         let result = self.write(move |tx| {
             if archive_cutoff(tx, &sid, &generation)? != Some(through) {
+                if keep_completion
+                    && let VerifiedArchive::Completed(count) = verified_archive(tx, &sid, &generation, through)?
+                {
+                    return Ok(count);
+                }
                 return Err(rusqlite::Error::InvalidQuery);
             }
             let changed = tx.execute(
@@ -362,7 +416,13 @@ impl Store {
             if tx.execute(
                 "DELETE FROM wake_archive_cancellation WHERE session_id=?1 AND generation=?2 AND through_id=?3",
                 params![sid, generation, through],
-            )? != 1 || !archive_settled(tx, &sid, &generation, through)? {
+            )? != 1 {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            if keep_completion {
+                save_archive_completion(tx, &sid, &generation, through, changed)?;
+            }
+            if !archive_settled(tx, &sid, &generation, through)? {
                 return Err(rusqlite::Error::InvalidQuery);
             }
             let _ = count.send(changed);
@@ -375,14 +435,15 @@ impl Store {
         &self,
         source: String,
         kind: SignalKind,
+        superseded: bool,
         cancel: &CancellationToken,
     ) -> Result<Option<i64>> {
         self.execute(
             move |conn| {
                 conn.query_row(
                     "SELECT max(id) FROM wake_trigger WHERE source_session_id=?1 AND state='active'
-             AND kind='session' AND on_events IN (?2,'done,ask')",
-                    params![source, kind.text()],
+             AND kind='session' AND on_events IN (?2,'done,ask') AND (NOT ?3 OR remaining_done IS NOT 1)",
+                    params![source, kind.text(), superseded],
                     |row| row.get(0),
                 )
             },
@@ -600,6 +661,100 @@ fn check_cutoff(through: i64, newest: i64) -> rusqlite::Result<i64> {
         return Ok(through);
     }
     Err(rusqlite::Error::InvalidQuery)
+}
+
+fn archive_table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+    conn.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1")?
+        .exists([table])
+}
+
+fn ensure_archive_table(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS wake_archive_cancellation (
+            session_id TEXT NOT NULL, generation TEXT NOT NULL,
+            through_id INTEGER NOT NULL CHECK (through_id >= 0),
+            PRIMARY KEY (session_id, generation)
+        ) WITHOUT ROWID",
+    )
+}
+
+fn verified_archive(
+    conn: &Connection,
+    sid: &str,
+    generation: &str,
+    through: i64,
+) -> rusqlite::Result<VerifiedArchive> {
+    if archive_table_exists(conn, COMPLETED_ARCHIVE_TABLE)? {
+        let completed = conn.query_row(
+            "SELECT session_id, through_id, canceled FROM wake_archive_completed WHERE operation=?1",
+            [generation],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+        ).optional()?;
+        if let Some((owner, cutoff, count)) = completed {
+            return Ok(if owner == sid && cutoff == through {
+                VerifiedArchive::Completed(usize::try_from(count).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        2,
+                        rusqlite::types::Type::Integer,
+                        Box::new(error),
+                    )
+                })?)
+            } else {
+                VerifiedArchive::Conflict
+            });
+        }
+    }
+    if archive_table_exists(conn, ARCHIVE_TABLE)? {
+        let conflict = conn
+            .prepare(
+                "SELECT 1 FROM wake_archive_cancellation
+             WHERE (session_id=?1 OR generation=?2)
+               AND NOT (session_id=?1 AND generation=?2 AND through_id=?3)",
+            )?
+            .exists(params![sid, generation, through])?;
+        if conflict {
+            return Ok(VerifiedArchive::Conflict);
+        }
+        if archive_cutoff(conn, sid, generation)?.is_some() {
+            check_cutoff(through, newest_trigger(conn)?)?;
+            return Ok(VerifiedArchive::Pending);
+        }
+    }
+    check_cutoff(through, newest_trigger(conn)?)?;
+    Ok(VerifiedArchive::Missing)
+}
+
+fn save_archive_completion(
+    conn: &Connection,
+    sid: &str,
+    generation: &str,
+    through: i64,
+    changed: usize,
+) -> rusqlite::Result<()> {
+    let changed = i64::try_from(changed)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS wake_archive_completed (
+            operation TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+            through_id INTEGER NOT NULL CHECK (through_id >= 0),
+            canceled INTEGER NOT NULL CHECK (canceled >= 0)
+        ) WITHOUT ROWID",
+    )?;
+    if conn.execute(
+        "INSERT INTO wake_archive_completed (operation, session_id, through_id, canceled)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![generation, sid, through, changed],
+    )? != 1
+        || !conn
+            .prepare(
+                "SELECT 1 FROM wake_archive_completed
+         WHERE operation=?1 AND session_id=?2 AND through_id=?3 AND canceled=?4",
+            )?
+            .exists(params![generation, sid, through, changed])?
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(())
 }
 
 fn archive_cutoff(conn: &Connection, sid: &str, generation: &str) -> rusqlite::Result<Option<i64>> {

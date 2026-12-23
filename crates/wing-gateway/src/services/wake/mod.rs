@@ -1,3 +1,4 @@
+mod archive;
 mod dispatch;
 mod envelope;
 mod routes;
@@ -151,6 +152,7 @@ struct Loss {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ArchiveFence {
     Confirmed(Uuid),
+    Verified { operation: Uuid, through: i64 },
     Unverified,
 }
 
@@ -172,7 +174,15 @@ struct Local {
 }
 
 impl Local {
-    fn blocks(&self, trigger: &Trigger, signal: Option<(&Scope, u64)>) -> bool {
+    fn superseded_done(&self, scope: &Scope, sequence: u64) -> bool {
+        scope.kind == SignalKind::Done
+            && self
+                .latest_done
+                .get(&scope.source)
+                .is_some_and(|latest| *latest > sequence)
+    }
+
+    fn blocks(&self, trigger: &Trigger, signal: Option<(&Scope, u64, bool)>) -> bool {
         let activated = self.activated_after.get(&trigger.id).copied();
         self.disabled
             || self.stalled.contains(&trigger.id)
@@ -182,8 +192,11 @@ impl Local {
                 .source
                 .as_ref()
                 .is_some_and(|source| self.archives.contains_key(source))
-            || signal.is_some_and(|(scope, sequence)| {
-                activated.is_some_and(|fence| sequence <= fence)
+            || signal.is_some_and(|(scope, sequence, held)| {
+                // The final quota unit must see the latest acknowledgement.
+                ((held || trigger.remaining_done == Some(1))
+                    && self.superseded_done(scope, sequence))
+                    || activated.is_some_and(|fence| sequence <= fence)
                     || self.losses.iter().any(|(lost, loss)| {
                         lost.source == scope.source
                             && includes_event(&trigger.events, lost.kind)
@@ -647,7 +660,7 @@ impl WakeService {
         .await;
         match result {
             Ok(count) => {
-                self.finish_archive(&sid, generation);
+                self.finish_archive(&sid, ArchiveFence::Confirmed(generation));
                 Ok(count)
             }
             Err(error) => {
@@ -658,7 +671,7 @@ impl WakeService {
     }
 
     async fn settle_archive(&self, archive: &ArchiveCancellation, through: i64) -> Result<usize> {
-        let (result, witnessed) = self.store.settle_archive(archive, through).await;
+        let (result, witnessed) = self.store.settle_archive(archive, through, false).await;
         let Err(error) = result else { return result };
         self.metrics.write_lost();
         if error.kind == ErrorKind::WriteUncertain
@@ -670,9 +683,9 @@ impl WakeService {
         Err(error)
     }
 
-    fn finish_archive(&self, sid: &str, generation: Uuid) {
+    fn finish_archive(&self, sid: &str, fence: ArchiveFence) {
         let mut local = self.local();
-        if local.archives.get(sid) == Some(&ArchiveFence::Confirmed(generation)) {
+        if local.archives.get(sid) == Some(&fence) {
             local.archives.remove(sid);
         }
         self.timers_changed.notify_one();
@@ -969,24 +982,6 @@ impl WakeService {
     async fn cancel_session_wakes(&self, sid: &str) -> Result<usize> {
         let generation = {
             let mut local = self.local();
-            for (scope, flag) in &local.queued {
-                if scope.source == sid
-                    && let Some(flag) = flag.upgrade()
-                {
-                    flag.store(true, Ordering::Release);
-                }
-            }
-            local.queued.retain(|scope, _| scope.source != sid);
-            for check in local.checking.values_mut() {
-                if check.target == sid || check.source.as_deref() == Some(sid) {
-                    check.revoked = true;
-                }
-            }
-            for attempt in local.in_flight.values() {
-                if attempt.target == sid || attempt.source.as_deref() == Some(sid) {
-                    attempt.cancel.cancel();
-                }
-            }
             if local.archives.len() == LOSS_LIMIT && !local.archives.contains_key(sid) {
                 tracing::error!(
                     session_id = sid,
@@ -1002,14 +997,13 @@ impl WakeService {
                 .archives
                 .entry(sid.to_owned())
                 .or_insert_with(|| ArchiveFence::Confirmed(Uuid::new_v4()));
-            match fence {
-                ArchiveFence::Confirmed(generation) => *generation,
-                ArchiveFence::Unverified => {
-                    return Err(unavailable(
-                        "archive cleanup requires a verified move receipt",
-                    ));
-                }
-            }
+            let ArchiveFence::Confirmed(generation) = *fence else {
+                return Err(unavailable(
+                    "archive cleanup requires a verified move receipt",
+                ));
+            };
+            local.revoke_archive_work(sid, i64::MAX);
+            generation
         };
         self.activity.advance();
         if !self.running.load(Ordering::Acquire) {
@@ -1071,12 +1065,17 @@ impl WakeEvents for WakeService {
 }
 
 pub(crate) struct WakeStartup {
-    pending_archives: Result<HashSet<String>>,
+    disabled: bool,
 }
 
 impl WakeService {
     pub(crate) async fn prepare_start(&self, stop: &CancellationToken) -> Result<WakeStartup> {
         self.sessions()?;
+        let _serial = tokio::select! {
+            biased;
+            () = stop.cancelled() => return Err(GatewayError::new(ErrorKind::Cancelled, "wake startup cancelled")),
+            serial = self.mutation.lock() => serial,
+        };
         let pending_archives = self.store.startup_archives(stop).await;
         if stop.is_cancelled() {
             return Err(GatewayError::new(
@@ -1084,7 +1083,26 @@ impl WakeService {
                 "wake startup cancelled",
             ));
         }
-        Ok(WakeStartup { pending_archives })
+        match pending_archives {
+            Ok(pending) => {
+                let mut local = self.local();
+                for sid in pending {
+                    if !local.archives.contains_key(&sid) {
+                        self.metrics.dispatch_failed();
+                        tracing::error!(
+                            session_id = sid,
+                            "wake blocked for session: archive cleanup requires a verified move receipt"
+                        );
+                        local.archives.insert(sid, ArchiveFence::Unverified);
+                    }
+                }
+                Ok(WakeStartup { disabled: false })
+            }
+            Err(error) => {
+                tracing::error!(?error, "wake disabled: wing.db startup inspection failed");
+                Ok(WakeStartup { disabled: true })
+            }
+        }
     }
 
     pub(crate) async fn run_prepared(
@@ -1099,8 +1117,7 @@ impl WakeService {
         } = self.receivers.lock().unwrap().take().ok_or_else(|| {
             GatewayError::new(ErrorKind::Conflict, "wake dispatcher can only run once")
         })?;
-        if let Err(error) = &startup.pending_archives {
-            tracing::error!(?error, "wake disabled: wing.db startup inspection failed");
+        if startup.disabled {
             {
                 let mut local = self.local();
                 local.disable();
@@ -1116,14 +1133,6 @@ impl WakeService {
             );
             self.running.store(false, Ordering::Release);
             return Ok(());
-        }
-        for sid in startup.pending_archives.unwrap_or_default() {
-            self.metrics.dispatch_failed();
-            tracing::error!(
-                session_id = sid,
-                "wake blocked for session: archive cleanup requires a verified move receipt"
-            );
-            self.local().archives.insert(sid, ArchiveFence::Unverified);
         }
         self.running.store(true, Ordering::Release);
         self.started.notify_waiters();
