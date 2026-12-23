@@ -192,7 +192,8 @@ enum Plain {
     Bool(bool),
     RawScalar,
     Merge,
-    Integer(i64),
+    Integer(i128),
+    Float(f64),
 }
 
 fn walk_yaml(source: &str, visit: &mut impl FnMut(&YamlNode)) {
@@ -272,6 +273,13 @@ fn source_for_serde(source: &str) -> Result<Cow<'_, str>, serde_yaml_ng::Error> 
                     unknown_tag = true;
                 }
             }
+            YamlNode::Scalar(_) if matches!(legacy_integer(value), Some(Plain::RawScalar)) => {
+                edits.push((
+                    start,
+                    start + value.len(),
+                    format!("!wing-settings-integer {}", Value::String(value.to_owned())),
+                ));
+            }
             YamlNode::Scalar(_) if yaml_12_only_number(value) => {
                 edits.push((
                     start,
@@ -307,7 +315,7 @@ fn yaml_12_only_number(value: &str) -> bool {
     static NUMBER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let regex = NUMBER.get_or_init(|| {
         regex::Regex::new(
-            r"^[+-]?(?:0o[0-7]+|0[0-9]*[89][0-9]*|[0-9]+[eE][+-]?[0-9]+|[0-9]*\.[0-9]*[eE][0-9]+)$",
+            r"^(?:[+-]?(?:0o[0-7]+|0[0-9]*[89][0-9]*|[0-9]+[eE][+-]?[0-9]+|[0-9]*\.[0-9]*[eE][0-9]+)|[+-]\.[0-9]+(?:[eE][+-]?[0-9]+)?)$",
         )
         .expect("YAML 1.2 numeric forms absent from PyYAML")
     });
@@ -332,21 +340,82 @@ fn legacy_scalar(value: &str) -> Option<Plain> {
             if timestamp.is_match(value) {
                 return Some(Plain::RawScalar);
             }
-            let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
-            if digits.len() > 1
-                && digits.starts_with('0')
-                && digits.bytes().all(|b| matches!(b, b'0'..=b'7' | b'_'))
-            {
-                let magnitude = i64::from_str_radix(&digits.replace('_', ""), 8).ok()?;
-                return Some(Plain::Integer(if value.starts_with('-') {
-                    -magnitude
-                } else {
-                    magnitude
-                }));
-            }
-            None
+            sexagesimal(value)
+                .or_else(|| legacy_integer(value))
+                .or_else(|| underscored_float(value))
         }
     }
+}
+
+fn sexagesimal(value: &str) -> Option<Plain> {
+    static NUMBER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let matcher = NUMBER.get_or_init(|| {
+        regex::Regex::new(r"^([+-]?)([0-9][0-9_]*(?::[0-5]?[0-9])+)(\.[0-9_]*)?$")
+            .expect("PyYAML sexagesimal number")
+    });
+    let captures = matcher.captures(value)?;
+    let digits = captures.get(2)?.as_str();
+    let negative = &captures[1] == "-";
+    let magnitude = digits.split(':').try_fold(0_i128, |sum, part| {
+        sum.checked_mul(60)?
+            .checked_add(part.replace('_', "").parse().ok()?)
+    });
+    if let Some(fraction) = captures.get(3) {
+        let Some(integer) = magnitude else {
+            return Some(Plain::RawScalar);
+        };
+        let text = format!(
+            "{}{integer}{}",
+            &captures[1],
+            fraction.as_str().replace('_', "")
+        );
+        return text.parse().ok().map(Plain::Float);
+    }
+    if digits.starts_with('0') {
+        return None;
+    }
+    Some(magnitude.map_or(Plain::RawScalar, |int| {
+        Plain::Integer(if negative { -int } else { int })
+    }))
+}
+
+fn legacy_integer(value: &str) -> Option<Plain> {
+    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let (digits, radix) = if let Some(binary) = digits.strip_prefix("0b") {
+        (binary, 2)
+    } else if let Some(hex) = digits.strip_prefix("0x") {
+        (hex, 16)
+    } else if digits.len() > 1 && digits.starts_with('0') {
+        (digits, 8)
+    } else if digits.contains('_') || digits.len() >= 39 {
+        (digits, 10)
+    } else {
+        return None;
+    };
+    if !digits.chars().any(|ch| ch.is_digit(radix))
+        || !digits.chars().all(|ch| ch == '_' || ch.is_digit(radix))
+    {
+        return None;
+    }
+    let magnitude = i128::from_str_radix(&digits.replace('_', ""), radix);
+    Some(magnitude.map_or(Plain::RawScalar, |int| {
+        Plain::Integer(if value.starts_with('-') { -int } else { int })
+    }))
+}
+
+fn underscored_float(value: &str) -> Option<Plain> {
+    if !value.contains('_') {
+        return None;
+    }
+    static FLOAT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let float = FLOAT.get_or_init(|| {
+        regex::Regex::new(r"^(?:[-+]?[0-9][0-9_]*\.[0-9_]*|\.[0-9][0-9_]*)(?:[eE][-+][0-9]+)?$")
+            .expect("PyYAML decimal number")
+    });
+    float
+        .is_match(value)
+        .then(|| value.replace('_', "").parse().ok().map(Plain::Float))
+        .flatten()
 }
 
 #[derive(Clone, Copy)]
@@ -400,10 +469,13 @@ impl<'de> Visitor<'de> for YamlReader<'_> {
     }
 
     fn visit_i128<E: de::Error>(self, value: i128) -> Result<YamlValue, E> {
-        Ok(i64::try_from(value).map_or_else(
-            |_| YamlValue::RawScalar(value.to_string()),
-            |value| YamlValue::Scalar(value.into()),
-        ))
+        if let Ok(value) = i64::try_from(value) {
+            return self.visit_i64(value);
+        }
+        if let Ok(value) = u64::try_from(value) {
+            return self.visit_u64(value);
+        }
+        Ok(YamlValue::RawScalar(value.to_string()))
     }
 
     fn visit_u128<E: de::Error>(self, value: u128) -> Result<YamlValue, E> {
@@ -435,7 +507,8 @@ impl<'de> Visitor<'de> for YamlReader<'_> {
             .and_then(|offset| self.styles.get(&offset));
         match style {
             Some(Plain::Bool(value)) => self.visit_bool(*value),
-            Some(Plain::Integer(value)) => self.visit_i64(*value),
+            Some(Plain::Integer(value)) => self.visit_i128(*value),
+            Some(Plain::Float(value)) => self.visit_f64(*value),
             Some(Plain::RawScalar) => Ok(YamlValue::RawScalar(value.to_owned())),
             Some(Plain::Merge) => Ok(YamlValue::Merge),
             None => self.visit_str(value),
@@ -464,6 +537,11 @@ impl<'de> Visitor<'de> for YamlReader<'_> {
     fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<YamlValue, A::Error> {
         let (tag, variant) = data.variant::<String>()?;
         let (tag, value) = match tag.as_str() {
+            "wing-settings-integer" => {
+                let value: String = variant.newtype_variant()?;
+                self.visit_str::<A::Error>(&value)?;
+                return Ok(YamlValue::RawScalar(value));
+            }
             "wing-settings-binary" | "wing-settings-timestamp" => {
                 let text: String = variant.newtype_variant()?;
                 let tag = if tag == "wing-settings-binary" {

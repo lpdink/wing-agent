@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use serde_json::Value;
 
 use super::super::{
-    catalog::{Kind, Node, Problem, child_path, clamp, map_path, mask_extensions},
+    catalog::{Kind, Node, Problem, child_path, clamp, extension_map, map_path, mask_extensions},
     input::{YamlKey, YamlMap, YamlValue},
 };
 
@@ -47,6 +47,7 @@ fn text(value: &YamlValue) -> Option<&str> {
 pub(super) struct Resolution {
     pub(super) value: YamlValue,
     pub(super) warnings: Vec<String>,
+    pub(super) problems: Vec<Problem>,
 }
 
 pub(super) fn resolve(node: &Node, incoming: YamlValue, old: Option<&YamlValue>) -> Resolution {
@@ -57,6 +58,7 @@ pub(super) fn resolve(node: &Node, incoming: YamlValue, old: Option<&YamlValue>)
     Resolution {
         value,
         warnings: notices.dropped,
+        problems: notices.problems,
     }
 }
 
@@ -64,6 +66,7 @@ pub(super) fn resolve(node: &Node, incoming: YamlValue, old: Option<&YamlValue>)
 struct Notices {
     dropped: Vec<String>,
     positional: Vec<String>,
+    problems: Vec<Problem>,
 }
 
 #[derive(Clone, Copy)]
@@ -245,18 +248,7 @@ fn identity_of<'a>(field_name: Option<&str>, item: &'a YamlValue) -> Option<&'a 
 }
 
 fn extension_projection(map: &YamlMap) -> Value {
-    let mut problems = super::super::catalog::Problems::default();
-    let projected = super::super::catalog::project_yaml(
-        YamlValue::Mapping(map.clone()),
-        None,
-        "",
-        &mut problems,
-    );
-    mask_extensions(
-        projected.as_object().expect("mapping projection"),
-        "",
-        &mut Default::default(),
-    )
+    mask_extensions(&extension_map(map), "", &mut Default::default())
 }
 
 fn omitted_extension(previous: Previous<'_>) -> Option<YamlValue> {
@@ -294,20 +286,27 @@ fn restore_extensions(
         };
         if let YamlKey::Text(key_name) = key
             && key_name == "thinking"
-            && let Some(visible_thinking) = visible.get("thinking").and_then(Value::as_object)
+            && let Some(old_thinking) = object(Some(&preserved))
         {
+            let visible_thinking = visible.get("thinking").and_then(Value::as_object);
             let replacement = incoming
                 .entry(key.clone())
                 .or_insert_with(|| YamlValue::Mapping(YamlMap::new()));
             if let YamlValue::Mapping(replacement) = replacement {
-                for (nested, value) in object(Some(&preserved)).into_iter().flatten() {
-                    if !matches!(nested, YamlKey::Text(name) if visible_thinking.contains_key(name))
+                for (nested, value) in old_thinking {
+                    if !matches!(nested, YamlKey::Text(name) if visible_thinking.is_some_and(|map| map.contains_key(name)))
                     {
                         replacement
                             .entry(nested.clone())
                             .or_insert_with(|| value.clone());
                     }
                 }
+            } else {
+                notices.problems.push(Problem::field(
+                    &child_path(path, "thinking"),
+                    "conflict",
+                    "Changing this mapping to a scalar or list would remove hidden settings",
+                ));
             }
         } else {
             incoming.entry(key.clone()).or_insert(preserved);

@@ -33,6 +33,14 @@ impl SetRequest {
             #[serde(borrow)]
             document: &'a RawValue,
         }
+        if body
+            .iter()
+            .copied()
+            .find(|byte| !byte.is_ascii_whitespace())
+            != Some(b'{')
+        {
+            return None;
+        }
         let envelope: Envelope<'_> = serde_json::from_slice(body).ok()?;
         let raw = envelope.document.get();
         let document = match serde_json::from_str(raw) {
@@ -109,6 +117,9 @@ pub(super) fn save(path: &Path, request: SetRequest) -> Result<Outcome> {
     let incoming = document::resolve(root, document::from_json(document.into()), raw.as_ref());
     warnings.extend(incoming.warnings);
     let mut problems = catalog::Problems::default();
+    for problem in incoming.problems {
+        problems.push(problem);
+    }
     let sparse = catalog::project_yaml(incoming.value.clone(), Some(root), "", &mut problems);
     let effective = root.effective(Some(&sparse), "", &mut problems);
     super::super::snapshot::validate(&effective, &mut problems);
@@ -138,14 +149,17 @@ pub(super) fn save(path: &Path, request: SetRequest) -> Result<Outcome> {
         .as_ref()
         .map(|(bytes, _)| backup_stage(parent, &backup, bytes))
         .transpose()?;
-    let current = read(path, MAX_CONFIG_BYTES)?;
-    if current.as_ref().map(|(bytes, _)| bytes) != prior.as_ref().map(|(bytes, _)| bytes) {
-        return Err(conflict(&fingerprint(
-            current.as_ref().map(|(bytes, _)| bytes.as_slice()),
-        )));
-    }
+    let verify = || verify_disk(path, prior.as_ref().map(|(bytes, _)| bytes.as_slice()));
+    verify()?;
     let backup_path = if let Some((next_backup, previous_backup)) = staged_backup {
-        replace_with_backup(new_file, path, next_backup, &backup, previous_backup)?;
+        replace_with_backup(
+            new_file,
+            path,
+            next_backup,
+            &backup,
+            previous_backup,
+            verify,
+        )?;
         Some(backup.to_string_lossy().into_owned())
     } else {
         match new_file.persist_noclobber(path) {
@@ -177,6 +191,15 @@ pub(super) fn save(path: &Path, request: SetRequest) -> Result<Outcome> {
         backup_path,
         warnings,
     })
+}
+
+pub(super) fn verify_disk(path: &Path, before: Option<&[u8]>) -> Result<()> {
+    let current = read(path, MAX_CONFIG_BYTES)?;
+    let bytes = current.as_ref().map(|(bytes, _)| bytes.as_slice());
+    if bytes != before {
+        return Err(conflict(&fingerprint(bytes)));
+    }
+    Ok(())
 }
 
 fn read(path: &Path, limit: usize) -> Result<Option<(Vec<u8>, Permissions)>> {
@@ -229,9 +252,11 @@ pub(super) fn replace_with_backup(
     backup: NamedTempFile,
     backup_path: &Path,
     previous_backup: Option<NamedTempFile>,
+    verify: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     persist(backup, backup_path)?;
-    if let Err(error) = persist(file, path) {
+    // Backup replacement can take time. Recheck disk before replacing the main file.
+    if let Err(error) = verify().and_then(|()| persist(file, path)) {
         let restored = match previous_backup {
             Some(previous) => previous
                 .persist(backup_path)

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    input::{YamlKey, YamlValue},
+    input::{YamlKey, YamlMap, YamlValue},
     public_url,
 };
 use crate::boundary::Document;
@@ -145,6 +145,19 @@ pub(super) fn project_yaml(
                     .collect(),
             )
         }
+        YamlValue::Mapping(map)
+            if schema.is_some_and(|node| node.kind == Kind::Map && node.element.is_none()) =>
+        {
+            let projected = extension_map(&map);
+            if projected.len() != map.len() {
+                problems.push(Problem::field(
+                    path,
+                    "invalid_value",
+                    "Freeform values must have a lossless JSON representation",
+                ));
+            }
+            Value::Object(projected)
+        }
         YamlValue::Mapping(map) => Value::Object(
             map.into_iter()
                 .filter_map(|(key, value)| {
@@ -173,6 +186,50 @@ pub(super) fn project_yaml(
                 })
                 .collect(),
         ),
+    }
+}
+
+pub(super) fn extension_map(map: &YamlMap) -> Document {
+    let mut projected = Document::new();
+    let mut used = std::collections::HashSet::new();
+    let mut collisions = std::collections::HashSet::new();
+    for (key, value) in map {
+        if let Some(key) = extension_key(key) {
+            if !used.insert(key.clone()) {
+                collisions.insert(key);
+            } else if let Some(value) = extension_json(value) {
+                projected.insert(key, value);
+            }
+        }
+    }
+    projected.retain(|key, _| !collisions.contains(key));
+    projected
+}
+
+fn extension_key(key: &YamlKey) -> Option<String> {
+    match key {
+        YamlKey::Text(key) => Some(key.clone()),
+        YamlKey::Scalar { yaml, .. } => {
+            let scalar = serde_json::from_str::<Value>(yaml).ok()?;
+            Some(scalar.to_string())
+        }
+        YamlKey::Unsupported => None,
+    }
+}
+
+fn extension_json(value: &YamlValue) -> Option<Value> {
+    match value {
+        YamlValue::Scalar(value) => Some(value.clone()),
+        YamlValue::List(items) => items
+            .iter()
+            .map(extension_json)
+            .collect::<Option<Vec<_>>>()
+            .map(Value::Array),
+        YamlValue::Mapping(map) => {
+            let projected = extension_map(map);
+            (projected.len() == map.len()).then_some(Value::Object(projected))
+        }
+        YamlValue::Tagged(..) | YamlValue::RawScalar(_) | YamlValue::Merge => None,
     }
 }
 

@@ -759,6 +759,7 @@ fn failing_main_rename_restores_backups_with_or_without_previous_bytes() {
             stage(b"old config"),
             &bak,
             old.map(stage),
+            || Ok(()),
         )
         .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Internal);
@@ -887,4 +888,203 @@ async fn failed_or_unpublished_activation_keeps_setup_and_reports_a_public_probl
         assert!(!status.to_string().contains("private activated detail"));
         assert_eq!(sandbox.config.current().unwrap().generation(), 1);
     }
+}
+
+#[tokio::test]
+async fn legacy_sexagesimal_and_typed_freeform_values_survive_unrelated_edit() {
+    let original = MINIMAL.replace("api_key: probe-key", "api_key: probe-key\n  extra_body: {custom: {7: seven}, thinking: {type: enabled, private: sensitive}, stop: END}")
+        + "future: {duration: 1:20, text: '1:20', fractional: -1:20.5, default_underscores: 2_048, ratio: 1_000.125, signed_text: +.25, huge: 12345678901234567890123456789012345678901234567890}\n";
+    let sandbox = Sandbox::new(&original);
+    let router = settings_routes(SettingsService::standalone(sandbox.config.clone()));
+    let mut current = get(&router, "get").await;
+    assert_eq!(current["problems"], json!([]));
+    assert_eq!(
+        current["values"]["providers"][0]["extra_body"],
+        json!({"thinking":{"type":"enabled"},"stop":"END"})
+    );
+    assert_eq!(
+        current["secrets"]["providers[0].extra_body"]["state"],
+        "set"
+    );
+    assert!(!current.to_string().contains("sensitive"));
+    current["values"]["yolo"] = json!(true);
+    let receipt = set(&router, &current["fingerprint"], &current["values"]).await;
+    assert_eq!(receipt["changed"], json!(["yolo"]));
+    assert_eq!(receipt["ok"], true, "{receipt}");
+    let current = get(&router, "get").await;
+    let output = fs::read_to_string(&sandbox.path).unwrap();
+    assert!(output.contains("duration: 80"), "{output}");
+    assert!(output.contains("text: \"1:20\""), "{output}");
+    assert!(output.contains("fractional: -80.5"), "{output}");
+    assert!(output.contains("default_underscores: 2048"), "{output}");
+    assert!(output.contains("ratio: 1000.125"), "{output}");
+    assert!(output.contains("signed_text: \"+.25\""), "{output}");
+    assert!(
+        output.contains("huge: 12345678901234567890123456789012345678901234567890"),
+        "{output}"
+    );
+    assert!(output.contains("7: seven"), "{output}");
+    let snapshot = sandbox.config.current().unwrap();
+    assert_eq!(
+        snapshot.provider("probe").unwrap().options["extra_body"]["custom"],
+        json!({"7":"seven"})
+    );
+    let mut edit = current["values"].clone();
+    edit["providers"][0]["extra_body"]["thinking"] = json!(false);
+    let receipt = set(&router, &current["fingerprint"], &edit).await;
+    assert_eq!(receipt["ok"], false, "{receipt}");
+    assert_eq!(
+        receipt["problems"][0]["path"],
+        "providers[0].extra_body.thinking"
+    );
+    assert_eq!(receipt["problems"][0]["kind"], "conflict");
+    assert!(!receipt.to_string().contains("sensitive"));
+    assert_eq!(fs::read_to_string(&sandbox.path).unwrap(), output);
+    assert_eq!(fs::read(sandbox.backup()).unwrap(), original.as_bytes());
+}
+
+#[test]
+fn editor_committing_after_backup_is_detected_and_previous_backup_restored() {
+    use std::io::Write;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.yaml");
+    let backup = directory.path().join("config.yaml.bak");
+    fs::write(&path, b"base").unwrap();
+    fs::write(&backup, b"old backup").unwrap();
+    let stage = |bytes: &[u8]| {
+        let mut file = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+        file.write_all(bytes).unwrap();
+        file
+    };
+    save::verify_disk(&path, Some(b"base")).unwrap();
+    let failure = save::replace_with_backup(
+        stage(b"incoming"),
+        &path,
+        stage(b"base"),
+        &backup,
+        Some(stage(b"old backup")),
+        || {
+            assert_eq!(fs::read(&backup).unwrap(), b"base");
+            stage(b"external editor").persist(&path).unwrap();
+            save::verify_disk(&path, Some(b"base"))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(failure.kind, ErrorKind::Conflict);
+    assert_eq!(fs::read(&path).unwrap(), b"external editor");
+    assert_eq!(fs::read(&backup).unwrap(), b"old backup");
+}
+
+#[derive(Default)]
+struct FailingAfterDisconnect {
+    committed: Notify,
+    release: Notify,
+    recover: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl SettingsActivation for FailingAfterDisconnect {
+    async fn activate(&self, candidate: &SettingsCandidate) -> Result<SettingsEffect> {
+        if self.recover.load(Ordering::Relaxed) {
+            return Recorder::default().activate(candidate).await;
+        }
+        self.committed.notify_one();
+        self.release.notified().await;
+        Err(GatewayError::new(ErrorKind::Internal, "private detail"))
+    }
+
+    async fn settings_changed(&self, _: &SavedSettings) -> Result<()> {
+        Err(GatewayError::new(
+            ErrorKind::Unavailable,
+            "private notification detail",
+        ))
+    }
+}
+
+#[tokio::test]
+async fn detached_save_retains_failure_and_manual_reload_clears_only_activation_failure() {
+    let sandbox = Sandbox::new(MINIMAL);
+    let activation = Arc::new(FailingAfterDisconnect::default());
+    let settings = SettingsService::new(sandbox.config.clone(), activation.clone());
+    let router = settings_routes(settings.clone());
+    let mut current = get(&router, "get").await;
+    current["values"]["yolo"] = json!(true);
+    let request = tokio::spawn({
+        let router = router.clone();
+        async move { set(&router, &current["fingerprint"], &current["values"]).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), activation.committed.notified())
+        .await
+        .unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    activation.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while settings.last_failure().unwrap().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let status = get(&router, "status").await;
+    assert_eq!(status["valid"], false);
+    assert_eq!(status["setup_mode"], false);
+    assert!(
+        status["problems"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("activation failed")
+    );
+    assert!(!status.to_string().contains("private detail"));
+    assert_eq!(parsed(&sandbox.path)["yolo"], true);
+    assert_eq!(sandbox.config.current().unwrap().generation(), 1);
+    activation.recover.store(true, Ordering::Relaxed);
+    assert!(settings.reload().await.unwrap().ok);
+    assert_eq!(get(&router, "status").await["valid"], true);
+    settings.shutdown().await.unwrap();
+    let retained = settings.last_failure().unwrap().unwrap();
+    assert_eq!(retained.notification, Some(ErrorKind::Unavailable));
+    assert!(retained.activation.is_empty());
+    assert_eq!(retained.fingerprint, status["fingerprint"]);
+}
+
+#[tokio::test]
+async fn settings_and_preview_reject_positional_json_and_preview_matches_base_integer_grammar() {
+    let sandbox = Sandbox::new(MINIMAL);
+    let router = super::super::routes(sandbox.config, Arc::new(NoTools));
+    let (status, _) = post(&router, "/api/settings/set", json!([null, minimal()])).await;
+    assert_eq!(status, 422);
+    assert_eq!(fs::read(&sandbox.path).unwrap(), MINIMAL.as_bytes());
+    assert!(!sandbox.path.with_file_name("config.yaml.bak").exists());
+    let path = "/api/agent/resolve";
+    for invalid in [
+        json!([]),
+        json!([null, null, null, null]),
+        json!({"agent":[null,null,null,null,null,null,null]}),
+        json!({"agent":{"max_turns":"3e0"}}),
+        json!({"agent":{"max_turns":"3.0_0"}}),
+        json!({"agent":{"max_turns":"3."}}),
+    ] {
+        assert_eq!(post(&router, path, invalid).await.0, 422);
+    }
+    for accepted in [
+        "1_000",
+        "003.0",
+        " +3.000 ",
+        "99999999999999999999999999999999999.0",
+    ] {
+        let (status, response) = post(&router, path, json!({"agent":{"max_turns":accepted}})).await;
+        assert_eq!(status, 200, "{accepted}: {response}");
+    }
+    let (status, response) = request(
+        &router,
+        "POST",
+        path,
+        None,
+        r#"{"agent":{"append_syst\u0065m_prompt":"\ud800"}}"#,
+    )
+    .await;
+    let reference: Value = serde_json::from_str(WIRE).unwrap();
+    assert_eq!(status, 400);
+    assert_eq!(response, reference["preview_surrogate"]["response"]);
 }

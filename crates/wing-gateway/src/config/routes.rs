@@ -204,6 +204,10 @@ async fn settings_read(settings: Arc<SettingsService>, include_values: bool) -> 
         let setup_mode = setup.is_some();
         if let Some(boot_problems) = setup {
             merge_problems(&mut problems, &boot_problems);
+        } else if let Some(failure) = service.last_failure()?
+            && failure.fingerprint == fingerprint
+        {
+            problems.extend(failure.activation);
         }
         if include_values {
             let mut secrets = Document::new();
@@ -315,12 +319,13 @@ struct AgentOverride {
     #[serde(default, deserialize_with = "optional_bool")]
     yolo: Option<bool>,
     #[serde(default, rename = "max_turns", deserialize_with = "optional_integer")]
-    _max_turns: Option<i64>,
+    _max_turns: Option<()>,
 }
 
 #[derive(Deserialize)]
 struct ResolveAgent {
     template: Option<String>,
+    #[serde(default, deserialize_with = "optional_agent")]
     agent: Option<AgentOverride>,
     #[serde(default, deserialize_with = "optional_bool")]
     thinking: Option<bool>,
@@ -337,12 +342,48 @@ fn optional_bool<'de, D: Deserializer<'de>>(
         .transpose()
 }
 
+fn optional_agent<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<AgentOverride>, D::Error> {
+    Option::<Box<RawValue>>::deserialize(deserializer)?
+        .map(|raw| {
+            if !raw.get().starts_with('{') {
+                return Err(de::Error::custom("expected an agent object"));
+            }
+            serde_json::from_str(raw.get()).map_err(de::Error::custom)
+        })
+        .transpose()
+}
+
 fn optional_integer<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> std::result::Result<Option<i64>, D::Error> {
-    Option::<Value>::deserialize(deserializer)?
-        .map(|value| {
-            catalog::integer(&value).ok_or_else(|| de::Error::custom("expected an integer"))
+) -> std::result::Result<Option<()>, D::Error> {
+    Option::<Box<RawValue>>::deserialize(deserializer)?
+        .map(|raw| {
+            let text = raw.get();
+            let valid = if text.starts_with('"') {
+                static INT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+                let int = INT.get_or_init(|| {
+                    regex::Regex::new(r"^[+-]?[0-9]+(?:_[0-9]+)*(?:\.0+)?$")
+                        .expect("integer string grammar")
+                });
+                serde_json::from_str::<String>(text).is_ok_and(|value| int.is_match(value.trim()))
+            } else if matches!(text, "true" | "false")
+                || text
+                    .strip_prefix('-')
+                    .unwrap_or(text)
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+            {
+                true
+            } else {
+                text.parse::<f64>().is_ok_and(|value| {
+                    value.fract() == 0.0 && (i64::MIN as f64..-(i64::MIN as f64)).contains(&value)
+                })
+            };
+            valid
+                .then_some(())
+                .ok_or_else(|| de::Error::custom("expected an integer"))
         })
         .transpose()
 }
@@ -356,6 +397,14 @@ async fn resolve_agent(
         Ok(body) => body,
         Err(error) => return error.response(),
     };
+    if body
+        .iter()
+        .copied()
+        .find(|byte| !byte.is_ascii_whitespace())
+        != Some(b'{')
+    {
+        return invalid_body("Invalid agent resolution request");
+    }
     let body = match serde_json::from_slice::<ResolveAgent>(&body) {
         Ok(body) => body,
         Err(_) => {
@@ -395,7 +444,7 @@ fn invalid_preview_text(body: &[u8]) -> Option<String> {
             return Some(format!("{name} must be UTF-8 encodable"));
         }
     }
-    let agent: HashMap<&str, &RawValue> = serde_json::from_str(fields.agent?.get()).ok()?;
+    let agent: HashMap<String, &RawValue> = serde_json::from_str(fields.agent?.get()).ok()?;
     for name in [
         "model_id",
         "system_prompt",

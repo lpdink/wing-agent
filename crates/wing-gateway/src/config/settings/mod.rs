@@ -122,10 +122,19 @@ pub struct SavedSettings {
     pub setup_mode_exited: bool,
 }
 
+/// Most recent post-commit failure, retained even if the saving client disconnected.
+#[derive(Clone)]
+pub struct SettingsFailure {
+    pub fingerprint: String,
+    pub activation: Vec<Problem>,
+    pub notification: Option<ErrorKind>,
+}
+
 #[async_trait::async_trait]
 pub trait SettingsActivation: Send + Sync {
     /// Apply this candidate and return public, value-free diagnostics. Do not re-enter a config mutation.
     /// In setup, publish only after the runtime and its background services are ready.
+    /// Bound activation I/O and timeouts in the services that own them.
     async fn activate(&self, candidate: &SettingsCandidate) -> Result<SettingsEffect>;
 
     /// Publish once per successful disk save, including saves with a failed activation step.
@@ -139,6 +148,7 @@ pub struct SettingsService {
     config: Arc<ConfigService>,
     activation: Arc<dyn SettingsActivation>,
     setup: RwLock<Option<Vec<Problem>>>,
+    last_failure: RwLock<Option<SettingsFailure>>,
     slots: Arc<Semaphore>,
     tasks: TaskTracker,
     admission: Mutex<()>,
@@ -154,6 +164,7 @@ impl SettingsService {
             config,
             activation,
             setup: RwLock::new(setup),
+            last_failure: RwLock::new(None),
             slots: Arc::new(Semaphore::new(MAX_PENDING)),
             tasks: TaskTracker::new(),
             admission: Mutex::new(()),
@@ -170,6 +181,10 @@ impl SettingsService {
 
     pub fn setup_problems(&self) -> Result<Option<Vec<Problem>>> {
         Ok(self.setup.read().map_err(|_| state_error())?.clone())
+    }
+
+    pub fn last_failure(&self) -> Result<Option<SettingsFailure>> {
+        Ok(self.last_failure.read().map_err(|_| state_error())?.clone())
     }
 
     /// Set a named setup problem for a platform assembly failure, before serving requests.
@@ -227,8 +242,35 @@ impl SettingsService {
         warnings.append(&mut effect.warnings);
         let setup_mode_exited = setup_mode && effect.reload.ok;
         change.setup_mode_exited = setup_mode_exited;
-        if let Err(error) = self.activation.settings_changed(&change).await {
-            warnings.push(format!("settings_changed event failed ({:?})", error.kind));
+        let notification = self
+            .activation
+            .settings_changed(&change)
+            .await
+            .err()
+            .map(|error| error.kind);
+        if let Some(kind) = notification {
+            warnings.push(format!("settings_changed event failed ({kind:?})"));
+        }
+        let activation = activation_problems(&effect.reload);
+        let failed = !activation.is_empty() || notification.is_some();
+        if failed {
+            let steps = effect
+                .reload
+                .results
+                .iter()
+                .filter_map(|item| (!item.ok).then_some(item.name))
+                .collect::<Vec<_>>();
+            tracing::error!(fingerprint = %change.fingerprint, ?steps, ?notification, "settings saved with post-commit failures");
+        }
+        match self.last_failure.write() {
+            Ok(mut state) => {
+                *state = failed.then(|| SettingsFailure {
+                    fingerprint: change.fingerprint.clone(),
+                    activation,
+                    notification,
+                })
+            }
+            Err(_) => warnings.push("could not retain settings activation diagnostics".into()),
         }
         Ok(SetResponse {
             ok: true,
@@ -289,15 +331,36 @@ impl SettingsService {
                 }
                 Ok(disk
                     .effective
+                    .map(|effective| (effective, disk.fingerprint))
                     .ok_or_else(|| reload_detail(disk.reason, disk.empty, &path, &disk.problems)))
             })
             .await?;
             match read {
-                Ok(effective) => Ok(service.activate(effective, generation, false).await.reload),
+                Ok((effective, fingerprint)) => {
+                    let effect = service.activate(effective, generation, false).await;
+                    if effect.reload.ok {
+                        service.clear_activation_failure(&fingerprint)?;
+                    }
+                    Ok(effect.reload)
+                }
                 Err(detail) => Ok(ReloadReport::failed("config.yaml", detail)),
             }
         })
         .await
+    }
+
+    fn clear_activation_failure(&self, fingerprint: &str) -> Result<()> {
+        let mut state = self.last_failure.write().map_err(|_| state_error())?;
+        if let Some(failure) = state
+            .as_mut()
+            .filter(|failure| failure.fingerprint == fingerprint)
+        {
+            failure.activation.clear();
+            if failure.notification.is_none() {
+                *state = None;
+            }
+        }
+        Ok(())
     }
 
     async fn activate(
@@ -336,21 +399,7 @@ impl SettingsService {
             });
         }
         if setup_mode {
-            let problems = (!effect.reload.ok).then(|| {
-                effect
-                    .reload
-                    .results
-                    .iter()
-                    .filter(|item| !item.ok)
-                    .map(|item| {
-                        Problem::document(format!(
-                            "{}: {}",
-                            item.name,
-                            item.detail.as_deref().unwrap_or("activation failed")
-                        ))
-                    })
-                    .collect::<Vec<_>>()
-            });
+            let problems = (!effect.reload.ok).then(|| activation_problems(&effect.reload));
             match self.setup.write() {
                 Ok(mut setup) => *setup = problems,
                 Err(_) => effect.reload = ReloadReport::failed("runtime", state_error().detail),
@@ -407,6 +456,32 @@ impl Shutdown for SettingsService {
         self.tasks.wait().await;
         Ok(())
     }
+}
+
+fn activation_problems(report: &ReloadReport) -> Vec<Problem> {
+    if report.ok {
+        return Vec::new();
+    }
+    let mut problems = report
+        .results
+        .iter()
+        .filter(|item| !item.ok)
+        .map(|item| {
+            let mut problem = Problem::document(format!(
+                "{}: {}",
+                item.name,
+                item.detail.as_deref().unwrap_or("activation failed")
+            ));
+            problem.hint = Some("配置已保存，请检查失败的生效步骤后重试");
+            problem
+        })
+        .collect::<Vec<_>>();
+    if problems.is_empty() {
+        problems.push(Problem::document(
+            "runtime: configuration activation failed",
+        ));
+    }
+    problems
 }
 
 struct ConfigOnly;
