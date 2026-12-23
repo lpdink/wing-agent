@@ -2,7 +2,7 @@ use super::*;
 use crate::boundary::{event::Event, services::SessionMaintenance, storage::MediaRef};
 use crate::session::api::SessionUpdate;
 
-async fn bounded<T>(future: impl Future<Output = T>) -> T {
+pub(super) async fn bounded<T>(future: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(8), future)
         .await
         .unwrap()
@@ -1027,23 +1027,29 @@ async fn definite_interruption_report_failure_is_visible_and_leaves_writes_avail
 #[derive(Default)]
 struct BlockingAskWake {
     entered: Notify,
+    done_entered: Notify,
     release: Notify,
-    delivered: Notify,
+    accepted: Notify,
+    order: Mutex<Vec<(String, Option<ErrorKind>)>>,
 }
 
 #[async_trait]
 impl WakeEvents for BlockingAskWake {
     async fn accept(&self, signal: WakeSignal, cancel: &CancellationToken) -> Result<()> {
         match signal {
-            WakeSignal::Ask(event) if event.fields["tool_call_id"] == "first" => {
-                self.entered.notify_one();
-                tokio::select! {
-                    () = cancel.cancelled() => return Err(error(ErrorKind::Cancelled,"test Wake cancelled")),
-                    () = self.release.notified() => {},
+            WakeSignal::Ask(event) => {
+                let call = event.fields["tool_call_id"].as_str().unwrap();
+                if call == "first" {
+                    self.entered.notify_one();
+                    cancel.cancelled().await;
                 }
+                self.order.lock().unwrap().push((call.into(), None));
+                self.accepted.notify_one();
             }
-            WakeSignal::TurnResult(_) => self.delivered.notify_one(),
-            _ => {}
+            WakeSignal::TurnResult(_) => {
+                self.done_entered.notify_one();
+                self.release.notified().await;
+            }
         }
         Ok(())
     }
@@ -1053,15 +1059,13 @@ impl WakeEvents for BlockingAskWake {
     }
 }
 
-#[derive(Default)]
-struct LostAsks(Mutex<Vec<(String, ErrorKind)>>);
-
-impl crate::session::WakeRejection for LostAsks {
+impl crate::session::WakeRejection for BlockingAskWake {
     fn rejected_ask(&self, event: &Event, kind: ErrorKind) -> Result<()> {
-        self.0
-            .lock()
-            .unwrap()
-            .push((event.fields["tool_call_id"].as_str().unwrap().into(), kind));
+        assert_eq!(event.session_id.as_deref(), Some("wake-intent"));
+        self.order.lock().unwrap().push((
+            event.fields["tool_call_id"].as_str().unwrap().into(),
+            Some(kind),
+        ));
         Ok(())
     }
 }
@@ -1070,14 +1074,10 @@ impl crate::session::WakeRejection for LostAsks {
 async fn wake_intent_survives_local_capacity_and_ask_rejection_settles_once() {
     let f = Fixture::new();
     let wake = Arc::new(BlockingAskWake::default());
-    let rejected = Arc::new(LostAsks::default());
     let owner = f.sessions_with_wake(wake.clone());
-    owner.install_wake_rejection(rejected.clone()).unwrap();
+    owner.install_wake_rejection(wake.clone()).unwrap();
     assert_eq!(
-        owner
-            .install_wake_rejection(rejected.clone())
-            .unwrap_err()
-            .kind,
+        owner.install_wake_rejection(wake.clone()).unwrap_err().kind,
         ErrorKind::Conflict
     );
     let id = "wake-intent";
@@ -1102,8 +1102,8 @@ async fn wake_intent_survives_local_capacity_and_ask_rejection_settles_once() {
     }
     assert_eq!(ask("rejected").unwrap_err().kind, ErrorKind::Overloaded);
     assert_eq!(
-        *rejected.0.lock().unwrap(),
-        [("rejected".into(), ErrorKind::Overloaded)]
+        *wake.order.lock().unwrap(),
+        [("rejected".into(), Some(ErrorKind::Overloaded))]
     );
     let mut watch = f.sub(&owner, id, false).await;
     f.send(&owner, id, "ordinary", "ok").await.unwrap();
@@ -1120,8 +1120,29 @@ async fn wake_intent_survives_local_capacity_and_ask_rejection_settles_once() {
             will_run_again: true
         }
     );
+    bounded(wake.done_entered.notified()).await;
+    ask("after-loss").unwrap();
     wake.release.notify_one();
-    bounded(wake.delivered.notified()).await;
+    bounded(wake.accepted.notified()).await;
+    assert_eq!(
+        *wake.order.lock().unwrap(),
+        [
+            ("rejected".into(), Some(ErrorKind::Overloaded)),
+            ("after-loss".into(), None)
+        ]
+    );
+    live.bus
+        .publish(
+            Audience::Session,
+            event(
+                id,
+                "ask",
+                "ask_settled",
+                object(json!({"tool_call_id":"after-loss"})),
+                false,
+            ),
+        )
+        .unwrap();
     assert_eq!(
         WakeSessions::state(owner.as_ref(), id, &f.cancel)
             .await
@@ -1129,6 +1150,14 @@ async fn wake_intent_survives_local_capacity_and_ask_rejection_settles_once() {
         WakeSessionState::Live {
             will_run_again: false
         }
+    );
+    live.wake_stop.cancel();
+    let worker = live.wake_worker.lock().unwrap().take().unwrap();
+    bounded(worker).await.unwrap().unwrap();
+    assert_eq!(ask("closed").unwrap_err().kind, ErrorKind::Unavailable);
+    assert_eq!(
+        wake.order.lock().unwrap().last(),
+        Some(&("closed".into(), Some(ErrorKind::Unavailable)))
     );
     owner.shutdown().await.unwrap();
 }

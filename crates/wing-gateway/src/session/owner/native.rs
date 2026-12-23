@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     future::Future,
     sync::{Arc, Mutex, OnceLock, Weak},
 };
@@ -43,11 +44,24 @@ impl Native {
         &self,
         sid: &str,
         references: &[String],
-    ) -> Result<Vec<String>> {
+    ) -> Result<Option<Vec<String>>> {
+        let mut names = HashSet::new();
+        let mut collision = false;
         let mut usable = Vec::with_capacity(references.len());
         for reference in references {
             match self.tools.resolve(reference) {
-                Ok(_) => usable.push(reference.clone()),
+                Ok(tool) => {
+                    if !names.insert(tool.effective_llm_name().to_owned()) {
+                        tracing::warn!(
+                            session_id = sid,
+                            tool_reference = reference,
+                            llm_name = tool.effective_llm_name(),
+                            "recorded tools have conflicting LLM bindings"
+                        );
+                        collision = true;
+                    }
+                    usable.push(reference.clone());
+                }
                 Err(err) if matches!(err.kind, ErrorKind::NotFound | ErrorKind::InvalidInput) => {
                     tracing::warn!(
                         session_id = sid,
@@ -58,7 +72,7 @@ impl Native {
                 Err(err) => return Err(err),
             }
         }
-        Ok(usable)
+        Ok((!collision).then_some(usable))
     }
 }
 
@@ -146,6 +160,8 @@ struct Hydration {
 
 impl OpenedAgent {
     pub(super) fn install_projection(&self, state: &mut State) {
+        state.dream_generation = state.dream_generation.wrapping_add(1);
+        state.dream_source = None;
         self.hydration.apply(state);
     }
 }
@@ -258,18 +274,8 @@ impl Owner {
             })
             .unwrap_or(false)
     }
-}
 
-fn stats(value: &ContextStats) -> Document {
-    object(json!({
-        "message_count": value.message_count, "total_tokens": value.total_tokens,
-        "context_window_tokens": value.context_window_tokens, "system_prompt_parts": [],
-    }))
-}
-
-#[async_trait]
-impl HistoryOwner for Owner {
-    async fn confirmed_tail(
+    async fn read_confirmed_tail(
         &self,
         id: &str,
         rows: usize,
@@ -296,12 +302,7 @@ impl HistoryOwner for Owner {
             .confirmed_tail(rows, tip, state.tip.as_deref()))
     }
 
-    async fn recovered_compaction(
-        &self,
-        id: &str,
-        tip: Option<&str>,
-        _rejected_roots: &[String],
-    ) -> Result<()> {
+    fn record_compaction_recovery(&self, id: &str, tip: Option<&str>) -> Result<()> {
         if Self::during_open(id, |opening| opening.tip = Some(tip.map(str::to_owned))) {
             return Ok(());
         }
@@ -310,31 +311,7 @@ impl HistoryOwner for Owner {
         Ok(())
     }
 
-    fn context_opened(&self, id: &str, value: &ContextStats) {
-        if !Self::during_open(id, |opening| opening.stats = Some(stats(value)))
-            && let Ok(live) = self.live(id)
-        {
-            live.state.lock().unwrap().stats = stats(value);
-        }
-    }
-
-    fn compaction_observed(&self, _id: &str, mode: &'static str, signal: CompactionSignal<'_>) {
-        let automatic = mode != "manual";
-        let metrics = &self.ops.metrics;
-        match signal {
-            CompactionSignal::Started => metrics.compaction_started(automatic),
-            CompactionSignal::Generation {
-                outcome,
-                elapsed,
-                usage,
-            } => metrics.compaction_generation(automatic, outcome, elapsed, usage),
-            CompactionSignal::Output(format) => metrics.compaction_output(automatic, format),
-            CompactionSignal::Finished(outcome) => metrics.compaction_finished(automatic, outcome),
-            CompactionSignal::Applied { .. } => {}
-        }
-    }
-
-    async fn refresh(&self, cut: RefreshCut) -> Result<()> {
+    fn refresh_history(&self, cut: RefreshCut) -> Result<()> {
         let live = self.live(&cut.context.session_id)?;
         let mut state = live.state.lock().unwrap();
         if state.tip != cut.confirmed_tip
@@ -382,6 +359,63 @@ impl HistoryOwner for Owner {
             ),
         );
         Ok(())
+    }
+}
+
+fn stats(value: &ContextStats) -> Document {
+    object(json!({
+        "message_count": value.message_count, "total_tokens": value.total_tokens,
+        "context_window_tokens": value.context_window_tokens, "system_prompt_parts": [],
+    }))
+}
+
+#[async_trait]
+impl HistoryOwner for Owner {
+    async fn confirmed_tail(
+        &self,
+        id: &str,
+        rows: usize,
+        tip: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<TailUpdate> {
+        self.read_confirmed_tail(id, rows, tip, cancel).await
+    }
+
+    async fn recovered_compaction(
+        &self,
+        id: &str,
+        tip: Option<&str>,
+        _rejected_roots: &[String],
+    ) -> Result<()> {
+        self.record_compaction_recovery(id, tip)
+    }
+
+    fn context_opened(&self, id: &str, value: &ContextStats) {
+        if !Self::during_open(id, |opening| opening.stats = Some(stats(value)))
+            && let Ok(live) = self.live(id)
+        {
+            live.state.lock().unwrap().stats = stats(value);
+        }
+    }
+
+    fn compaction_observed(&self, _id: &str, mode: &'static str, signal: CompactionSignal<'_>) {
+        let automatic = mode != "manual";
+        let metrics = &self.ops.metrics;
+        match signal {
+            CompactionSignal::Started => metrics.compaction_started(automatic),
+            CompactionSignal::Generation {
+                outcome,
+                elapsed,
+                usage,
+            } => metrics.compaction_generation(automatic, outcome, elapsed, usage),
+            CompactionSignal::Output(format) => metrics.compaction_output(automatic, format),
+            CompactionSignal::Finished(outcome) => metrics.compaction_finished(automatic, outcome),
+            CompactionSignal::Applied { .. } => {}
+        }
+    }
+
+    async fn refresh(&self, cut: RefreshCut) -> Result<()> {
+        self.refresh_history(cut)
     }
 }
 

@@ -26,6 +26,8 @@ pub trait FeedbackDelivery: Send + Sync {
 }
 
 /// Settles an Ask rejected before it could reach the Wake service.
+/// Runs in the same per-session ordering as `WakeEvents::accept` polls for Ask.
+/// The implementation records the loss synchronously without re-entering session publication.
 pub trait WakeRejection: Send + Sync {
     fn rejected_ask(&self, event: &crate::boundary::event::Event, kind: ErrorKind) -> Result<()>;
 }

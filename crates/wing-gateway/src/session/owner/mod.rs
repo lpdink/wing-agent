@@ -493,15 +493,20 @@ impl Core {
                 !creating,
             )?;
             if !creating && let Some(native) = &self.native {
-                let mut selected = native.recover_tool_references(&id, &settings.tool_refs)?;
-                if selected.is_empty()
-                    && !settings.tool_refs.is_empty()
-                    && meta.get("tools").is_some_and(Value::is_array)
-                {
+                let selected = native.recover_tool_references(&id, &settings.tool_refs)?;
+                let recorded = meta.get("tools").is_some_and(Value::is_array);
+                let fallback = recorded
+                    && selected
+                        .as_ref()
+                        .is_none_or(|refs| refs.is_empty() && !settings.tool_refs.is_empty());
+                let selected = if fallback {
                     let template = config.template(Some(&template))?;
-                    selected = native.recover_tool_references(&id, &template.tool_refs)?;
-                }
-                settings.tool_refs = selected;
+                    native.recover_tool_references(&id, &template.tool_refs)?
+                } else {
+                    selected
+                };
+                settings.tool_refs =
+                    selected.ok_or_else(|| invalid("conflicting template tool bindings"))?;
             }
             let aligned = if !creating
                 && settings.model.model_id.is_some()
@@ -805,7 +810,7 @@ impl Core {
 
     async fn adopt(
         &self,
-        live: &Live,
+        live: &Arc<Live>,
         request: CreateSession,
         cancel: &CancellationToken,
     ) -> Result<()> {
@@ -819,7 +824,9 @@ impl Core {
         }
         let mut meta = (*live.state.lock().unwrap().meta).clone();
         let (_, changed) = metadata::apply_tags(live.id(), &mut meta, request.tags, Vec::new())?;
-        if let Some(agent) = request.agent {
+        if let Some(agent) = request.agent.filter(|overrides| {
+            overrides.model_id.is_some() || overrides.effort.is_some() || overrides.tools.is_some()
+        }) {
             let mut settings = live.state.lock().unwrap().settings.clone();
             let config = self.deps.config.snapshot()?;
             if let Some(id) = agent.model_id {
@@ -843,7 +850,7 @@ impl Core {
 
     async fn configure(
         &self,
-        live: &Live,
+        live: &Arc<Live>,
         meta: Document,
         settings: AgentSettings,
         cancel: &CancellationToken,
@@ -860,7 +867,8 @@ impl Core {
             }
         }
         let previous = live.state.lock().unwrap().settings.clone();
-        if self.native.is_none() && settings.tool_refs != previous.tool_refs {
+        let replacing = self.native.is_none() && settings.tool_refs != previous.tool_refs;
+        if replacing {
             let replacement = self
                 .open_replacement(live, settings.clone(), live.log.clone(), cancel)
                 .await?;
@@ -868,6 +876,7 @@ impl Core {
                 operations::close_replaced(live, replacement.agent).await;
                 return Err(err);
             }
+            live.close_dream().await;
             if let Some(retired) = operations::install_agent(live, &mut agent, replacement) {
                 operations::close_replaced(live, retired).await;
             }
@@ -890,7 +899,13 @@ impl Core {
             let mut state = live.state.lock().unwrap();
             state.meta = Arc::new(meta);
             state.settings = settings;
+            state.dream_source = None;
             state.apply_permission = false;
+        }
+        if replacing {
+            live.attach_dream(self.dream.get());
+        } else if let Some(dream) = live.dream_session() {
+            dream.leave_idle();
         }
         live.notify_list();
         Ok(())
@@ -1012,7 +1027,7 @@ impl Sessions {
                     let mut state = live.state.lock().unwrap();
                     state.require_open().map(|()| {
                         live.bus.send(&Audience::Session, event(live.id(), &request_id, "delivered", Document::new(), false));
-                        if let Some(dream) = live.dream.get() { dream.leave_idle(); }
+                        if let Some(dream) = live.dream_session_at(state.dream_generation) { dream.leave_idle(); }
                         let queued = state.enqueue(message);
                         state.touched = std::time::Instant::now();
                         live.bus.send(
@@ -1038,7 +1053,8 @@ impl Sessions {
         let id = session_id.to_owned();
         self.admit(cancel, true, move |core, cancel| async move {
             let live = core.require_live(&id, &cancel).await?;
-            let _dream_interrupt = live.dream.get().map(|dream| dream.interrupting());
+            let dream = live.dream_session();
+            let dream_interrupt = dream.as_ref().map(|dream| dream.interrupting());
             let (idle, controls, turn) = {
                 let mut state = live.state.lock().unwrap();
                 if state.closing {
@@ -1106,6 +1122,7 @@ impl Sessions {
                     }
                 }
             };
+            drop(dream_interrupt);
             live.state.lock().unwrap().idle_interrupts -= 1;
             live.ready.notify_one();
             outcome

@@ -14,7 +14,8 @@ use crate::{
     storage, tools,
 };
 
-use super::*;
+use super::{repair::bounded, *};
+use futures_util::TryStreamExt;
 
 #[derive(Default)]
 struct Provider(Mutex<VecDeque<Script>>);
@@ -845,10 +846,16 @@ async fn request_ids_share_http_and_ws_admission_across_prepare_and_agent_replac
     owner.shutdown().await.unwrap();
 }
 
+type InterruptBlock = (
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
 #[derive(Default)]
 struct DreamObserver {
     calls: Arc<Mutex<Vec<&'static str>>>,
     idle: Arc<Notify>,
+    interrupt_block: Arc<Mutex<Option<InterruptBlock>>>,
     snapshot: Mutex<Option<crate::session::DreamSnapshotSource>>,
 }
 
@@ -864,6 +871,7 @@ impl crate::session::DreamBridge for DreamObserver {
         Some(Arc::new(DreamWatch {
             calls: self.calls.clone(),
             idle: self.idle.clone(),
+            interrupt_block: self.interrupt_block.clone(),
         }))
     }
 }
@@ -871,12 +879,20 @@ impl crate::session::DreamBridge for DreamObserver {
 struct DreamWatch {
     calls: Arc<Mutex<Vec<&'static str>>>,
     idle: Arc<Notify>,
+    interrupt_block: Arc<Mutex<Option<InterruptBlock>>>,
 }
-struct DreamInterrupt(Arc<Mutex<Vec<&'static str>>>);
+struct DreamInterrupt {
+    calls: Arc<Mutex<Vec<&'static str>>>,
+    block: Option<InterruptBlock>,
+}
 
 impl Drop for DreamInterrupt {
     fn drop(&mut self) {
-        self.0.lock().unwrap().push("interrupt-settled");
+        if let Some((entered, released)) = self.block.take() {
+            entered.send(()).unwrap();
+            released.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        self.calls.lock().unwrap().push("interrupt-settled");
     }
 }
 
@@ -897,7 +913,10 @@ impl crate::session::SessionDream for DreamWatch {
     }
     fn interrupting(&self) -> Box<dyn Send + '_> {
         self.calls.lock().unwrap().push("interrupting");
-        Box::new(DreamInterrupt(self.calls.clone()))
+        Box::new(DreamInterrupt {
+            calls: self.calls.clone(),
+            block: self.interrupt_block.lock().unwrap().take(),
+        })
     }
     fn pause_idle_for_compaction(&self) {
         unreachable!()
@@ -922,10 +941,20 @@ impl crate::session::SessionDream for DreamWatch {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn installed_dream_uses_real_confirmed_tool_prefix_and_interrupt_lifetime() {
     let f = Real::open().await;
-    let owner = f.owner(f.agents.clone());
+    let file = Fixture::new();
+    let owner = new(SessionDependencies {
+        file_store: file.store.clone(),
+        memory_store: f.storage.memory.clone(),
+        config: f.config.clone(),
+        agents: f.agents.clone(),
+        memory: None,
+        cache: Arc::new(Cache),
+        wake: Arc::new(Wake::default()),
+    })
+    .unwrap();
     let hook = Arc::new(DreamObserver::default());
     let precheck = context("unloaded", "turn");
     assert_eq!(
@@ -988,7 +1017,15 @@ async fn installed_dream_uses_real_confirmed_tool_prefix_and_interrupt_lifetime(
     owner.post(answer, &f.cancel).await.unwrap();
     take(&mut watch, "tool_result_turn").await;
     assert_eq!(take(&mut watch, "text").await.fields["content"], "partial");
-    let rows = f.rows(id).await;
+    let entry = file.store.resolve(id, &f.cancel).await.unwrap().unwrap();
+    let log = file.store.open_log(&entry, &f.cancel).await.unwrap();
+    let rows = log
+        .records(f.cancel.clone())
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
     let assistant = rows.iter().find(|row| row["role"] == "assistant").unwrap()["uuid"]
         .as_str()
         .unwrap();
@@ -1031,9 +1068,16 @@ async fn installed_dream_uses_real_confirmed_tool_prefix_and_interrupt_lifetime(
         "AskUserQuestion"
     );
     assert!(captured.stream && captured.cache_probe);
-    owner.interrupt(id, &f.cancel).await.unwrap();
+    let (blocking, entered) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    *hook.interrupt_block.lock().unwrap() = Some((blocking, released));
+    let interrupt = tokio::spawn({
+        let owner = owner.clone();
+        let cancel = f.cancel.clone();
+        async move { owner.interrupt(id, &cancel).await }
+    });
+    bounded(entered).await.unwrap();
     take(&mut watch, "interrupted").await;
-    assert_eq!(owner.live_counts(), ([2, 0, 0], 0));
     f.provider
         .0
         .lock()
@@ -1043,10 +1087,82 @@ async fn installed_dream_uses_real_confirmed_tool_prefix_and_interrupt_lifetime(
         .post(input(id, "complete", "ordinary"), &f.cancel)
         .await
         .unwrap();
+    {
+        let state = live.state.lock().unwrap();
+        assert!(state.active.is_none());
+        assert!(!state.queue.is_empty());
+        assert_eq!(state.idle_interrupts, 1);
+    }
+    release.send(()).unwrap();
+    bounded(interrupt).await.unwrap().unwrap();
     take(&mut watch, "done").await;
-    tokio::time::timeout(Duration::from_secs(3), hook.idle.notified())
-        .await
-        .unwrap();
+    bounded(hook.idle.notified()).await;
+    let old_snapshot = hook.snapshot.lock().unwrap().as_ref().unwrap().clone();
+    let mut settings = live.state.lock().unwrap().settings.clone();
+    settings.reasoning_effort = Some("high".into());
+    let workspace = f.root.path().join("project");
+    std::fs::create_dir(&workspace).unwrap();
+    settings.workspace = Some(workspace);
+    let mut meta = (*live.state.lock().unwrap().meta).clone();
+    meta.insert("reasoning_effort".into(), json!("high"));
+    meta.insert("workspace".into(), json!(settings.workspace));
+    *file.store.faults.slow_save.lock().unwrap() = Some(id.into());
+    *file.store.faults.fail_save.lock().unwrap() = Some(id.into());
+    let mut update = tokio::spawn({
+        let owner = owner.clone();
+        let live = live.clone();
+        let cancel = f.cancel.clone();
+        async move {
+            let _gate = live.gate.serial.lock().await;
+            owner.core.configure(&live, meta, settings, &cancel).await
+        }
+    });
+    bounded(async {
+        tokio::select! {
+            () = file.store.faults.entered.notified() => {},
+            early = &mut update => panic!("metadata did not reach the commit boundary: {early:?}"),
+        }
+    })
+    .await;
+    assert_eq!(
+        live.control
+            .lock()
+            .unwrap()
+            .port
+            .request_snapshot()
+            .unwrap()
+            .reasoning_effort
+            .as_deref(),
+        Some("high")
+    );
+    let during = old_snapshot().unwrap();
+    assert_eq!(
+        during.request.reasoning_effort,
+        captured.request.reasoning_effort
+    );
+    assert_eq!(during.workspace, captured.workspace);
+    assert!(Arc::ptr_eq(
+        &during.request.prefix.messages,
+        &captured.request.prefix.messages
+    ));
+    file.store.faults.release.notify_one();
+    assert_eq!(
+        bounded(update).await.unwrap().unwrap_err().kind,
+        ErrorKind::Unavailable
+    );
+    assert_eq!(old_snapshot().unwrap().workspace, captured.workspace);
+    assert!(old_snapshot().unwrap().stream);
+
+    let mut replace = create(id);
+    replace.agent = Some(AgentOverrides {
+        tools: Some(vec!["TodoWrite".into()]),
+        ..Default::default()
+    });
+    owner.create(replace, &f.cancel).await.unwrap();
+    assert!(matches!(old_snapshot(),Err(err) if err.kind==ErrorKind::HistoryChanged));
+    assert!(
+        matches!(hook.snapshot.lock().unwrap().as_ref().unwrap()(),Err(err) if err.kind==ErrorKind::Unavailable)
+    );
     owner.shutdown().await.unwrap();
     assert_eq!(
         *hook.calls.lock().unwrap(),
@@ -1056,11 +1172,13 @@ async fn installed_dream_uses_real_confirmed_tool_prefix_and_interrupt_lifetime(
             "started",
             "committed",
             "interrupting",
-            "interrupt-settled",
             "admitted",
+            "interrupt-settled",
             "started",
             "idle",
-            "closed"
+            "closed",
+            "attach",
+            "closed",
         ]
     );
     f.close().await;
@@ -1235,6 +1353,30 @@ async fn integrated_owner_case() {
         .save_metadata(&entry, meta, &token)
         .await
         .unwrap();
+    let resumed = owner
+        .resume(
+            id,
+            Some(AgentOverrides {
+                system_prompt: Some("ignored at resume".into()),
+                effort: Some("low".into()),
+                ..Default::default()
+            }),
+            &token,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed.session_id, id);
+    let resumed_meta = storage
+        .file
+        .metadata(&entry, &token)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed_meta["reasoning_effort"], "low");
+    assert_ne!(
+        resumed_meta.get("system_prompt"),
+        Some(&json!("ignored at resume"))
+    );
     let mut cold = owner
         .subscribe(
             SessionSubscription {
@@ -1265,6 +1407,51 @@ async fn integrated_owner_case() {
     );
     take(&mut cold, "done").await;
     drop(cold);
+    for (stored, names) in [
+        (
+            json!(["AskUserQuestion", "default.AskUserQuestion"]),
+            vec!["AskUserQuestion", "TodoWrite"],
+        ),
+        (json!(["NoSuchTool", "TodoWrite"]), vec!["TodoWrite"]),
+        (json!([]), vec![]),
+    ] {
+        assert!(owner.release(id, &token).await.unwrap().0);
+        let mut recorded = storage
+            .file
+            .metadata(&entry, &token)
+            .await
+            .unwrap()
+            .unwrap();
+        recorded.insert("tools".into(), stored.clone());
+        storage
+            .file
+            .save_metadata(&entry, recorded, &token)
+            .await
+            .unwrap();
+        let mut reload = owner
+            .subscribe(
+                SessionSubscription {
+                    session_id: id.into(),
+                    client_id: "tools".into(),
+                    replay: true,
+                    kinds: None,
+                },
+                token.child_token(),
+            )
+            .await
+            .unwrap();
+        let event = take(&mut reload, "session_init").await;
+        assert_eq!(event.fields["tools"], json!(names));
+        assert_eq!(
+            storage
+                .file
+                .metadata(&entry, &token)
+                .await
+                .unwrap()
+                .unwrap()["tools"],
+            stored
+        );
+    }
     let (child, draft) = owner.fork(id, "current", &token).await.unwrap();
     assert_eq!(draft.as_deref(), Some(""));
     let child_entry = storage.file.resolve(&child, &token).await.unwrap().unwrap();

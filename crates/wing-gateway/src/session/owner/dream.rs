@@ -55,8 +55,12 @@ pub trait SessionDream: Send + Sync {
 
 pub(super) struct DreamSource {
     assistant_uuid: String,
-    stream: bool,
-    cache_probe: bool,
+    snapshot: DreamSnapshot,
+}
+
+pub(super) struct DreamAttachment {
+    generation: u64,
+    session: Arc<dyn SessionDream>,
 }
 
 impl Sessions {
@@ -108,13 +112,43 @@ impl Live {
         let Some(bridge) = bridge.filter(|_| self.stored.backend == "file") else {
             return;
         };
+        let generation = self.state.lock().unwrap().dream_generation;
         let live = Arc::downgrade(self);
-        if let Some(dream) = bridge.attach(
+        if let Some(session) = bridge.attach(
             self.id().to_owned(),
             self.bus.clone(),
-            Arc::new(move || snapshot(&live)),
+            Arc::new(move || snapshot(&live, generation)),
         ) {
-            let _ = self.dream.set(dream);
+            let mut dream = self.dream.lock().unwrap();
+            debug_assert!(dream.is_none());
+            *dream = Some(DreamAttachment {
+                generation,
+                session,
+            });
+        }
+    }
+
+    pub(super) fn dream_session(&self) -> Option<Arc<dyn SessionDream>> {
+        self.dream_session_at(self.state.lock().unwrap().dream_generation)
+    }
+
+    pub(super) fn dream_session_at(&self, generation: u64) -> Option<Arc<dyn SessionDream>> {
+        self.dream
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|dream| dream.generation == generation)
+            .map(|dream| dream.session.clone())
+    }
+
+    pub(super) async fn close_dream(&self) {
+        let attachment = {
+            let mut state = self.state.lock().unwrap();
+            state.dream_source = None;
+            self.dream.lock().unwrap().take()
+        };
+        if let Some(dream) = attachment {
+            dream.session.close().await;
         }
     }
 
@@ -125,11 +159,11 @@ impl Live {
         stream: bool,
         cache_probe: bool,
     ) -> Result<()> {
-        let Some(dream) = self.dream.get() else {
-            return Ok(());
-        };
-        {
+        let dream = {
             let mut state = self.state.lock().unwrap();
+            let Some(dream) = self.dream_session_at(state.dream_generation) else {
+                return Ok(());
+            };
             state.require_open()?;
             if !state.active.as_ref().is_some_and(|active| {
                 active.request == context.request_id && !active.cancel.is_cancelled()
@@ -173,18 +207,35 @@ impl Live {
                     "Dream confirmation does not match the installed assistant",
                 ));
             }
+            let message_uuid = request
+                .prefix
+                .messages
+                .iter()
+                .rev()
+                .find_map(|message| message.uuid.clone());
             state.dream_source = Some(DreamSource {
                 assistant_uuid: assistant_uuid.into(),
-                stream,
-                cache_probe,
+                snapshot: DreamSnapshot {
+                    request,
+                    files: self.files.clone(),
+                    message_uuid,
+                    workspace: state
+                        .settings
+                        .workspace
+                        .as_ref()
+                        .map(|path| path.to_string_lossy().into_owned()),
+                    stream,
+                    cache_probe,
+                },
             });
-        }
+            dream
+        };
         dream.main_call_committed();
         Ok(())
     }
 }
 
-fn snapshot(live: &Weak<Live>) -> Result<DreamSnapshot> {
+fn snapshot(live: &Weak<Live>, generation: u64) -> Result<DreamSnapshot> {
     let live = live.upgrade().ok_or_else(|| {
         error(
             ErrorKind::HistoryChanged,
@@ -193,30 +244,31 @@ fn snapshot(live: &Weak<Live>) -> Result<DreamSnapshot> {
     })?;
     let state = live.state.lock().unwrap();
     state.require_open()?;
+    if state.dream_generation != generation {
+        return Err(error(
+            ErrorKind::HistoryChanged,
+            "Dream agent generation was replaced",
+        ));
+    }
     let source = state.dream_source.as_ref().ok_or_else(|| {
         error(
             ErrorKind::Unavailable,
             "Dream has no committed main call settings",
         )
     })?;
-    let request = live.control.lock().unwrap().port.request_snapshot()?;
-    let message_uuid = request
-        .prefix
-        .messages
-        .iter()
-        .rev()
-        .find_map(|message| message.uuid.clone());
+    let snapshot = &source.snapshot;
     Ok(DreamSnapshot {
-        request,
-        files: live.files.clone(),
-        message_uuid,
-        workspace: state
-            .settings
-            .workspace
-            .as_ref()
-            .map(|path| path.to_string_lossy().into_owned()),
-        stream: source.stream,
-        cache_probe: source.cache_probe,
+        request: AgentRequestSnapshot {
+            prefix: snapshot.request.prefix.clone(),
+            model: snapshot.request.model.clone(),
+            thinking: snapshot.request.thinking,
+            reasoning_effort: snapshot.request.reasoning_effort.clone(),
+        },
+        files: snapshot.files.clone(),
+        message_uuid: snapshot.message_uuid.clone(),
+        workspace: snapshot.workspace.clone(),
+        stream: snapshot.stream,
+        cache_probe: snapshot.cache_probe,
     })
 }
 

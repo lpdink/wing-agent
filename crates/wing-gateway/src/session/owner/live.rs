@@ -64,6 +64,7 @@ pub(super) struct State {
     wake_pending: usize,
     wake_accepting: bool,
     pub(super) dream_source: Option<super::dream::DreamSource>,
+    pub(super) dream_generation: u64,
     pub(super) asks: IndexSet<String>,
     pub(super) text: String,
     pub(super) reasoning: String,
@@ -144,6 +145,7 @@ impl State {
             wake_pending: 0,
             wake_accepting: false,
             dream_source: None,
+            dream_generation: 0,
             asks: IndexSet::new(),
             text: String::new(),
             reasoning: String::new(),
@@ -212,6 +214,15 @@ impl State {
         } else {
             SessionStatus::Idle
         }
+    }
+
+    fn can_start_turn(&self) -> bool {
+        !self.fenced
+            && !self.closing
+            && self.idle_interrupts == 0
+            && !self.queue.is_empty()
+            && self.compact.is_none()
+            && !self.compact_tool_update
     }
 
     pub(super) fn require_open(&self) -> Result<()> {
@@ -540,15 +551,21 @@ pub(super) struct Refresh {
 
 type Control = Arc<Mutex<super::native::InstalledControl>>;
 
+pub(super) struct WakeHandoff {
+    signal: WakeSignal,
+    ask_epoch: Option<CancellationToken>,
+}
+
 pub(super) struct Bus {
     pub(super) subscribers: Hub<Delivery, Filter>,
     state: Arc<Mutex<State>>,
     list: Arc<ListHub>,
     id: String,
-    wake: mpsc::Sender<WakeSignal>,
+    wake: mpsc::Sender<WakeHandoff>,
     ops: Option<Arc<crate::services::ops::Ops>>,
     control: OnceLock<Control>,
     wake_rejection: Arc<OnceLock<Arc<dyn super::WakeRejection>>>,
+    ask_epoch: Mutex<CancellationToken>,
 }
 
 pub(super) fn changed(hub: &ListHub, id: &str) {
@@ -637,6 +654,7 @@ fn document_size(doc: &Document) -> usize {
 impl EventSink for Bus {
     fn publish(&self, audience: Audience, mut event: Event) -> Result<()> {
         event.session_id = Some(self.id.clone());
+        let mut ask_epoch = (event.kind == "ask").then(|| self.ask_epoch.lock().unwrap());
         let mut state = self.state.lock().unwrap();
         state.touched = Instant::now();
         state.revision = state.revision.wrapping_add(1);
@@ -646,7 +664,7 @@ impl EventSink for Bus {
             return Ok(());
         }
         let status = state.status();
-        let ask = if event.kind == "ask" {
+        let ask = if let Some(epoch) = ask_epoch.as_mut() {
             let id = str_field(&event.fields, "tool_call_id")
                 .filter(|id| !id.is_empty())
                 .ok_or_else(|| error(ErrorKind::Internal, "Ask event missing tool_call_id"))?;
@@ -659,16 +677,25 @@ impl EventSink for Bus {
                     };
                     tracing::error!(session_id = self.id, request_id = %event.request_id, tool_call_id = id, ?kind, "Ask rejected before publication: wake handoff unavailable");
                     drop(state);
-                    if let Some(port) = self.wake_rejection.get()
-                        && let Err(err) = port.rejected_ask(&event, kind)
-                    {
-                        tracing::error!(session_id=self.id,%err,"could not settle rejected Ask with Wake");
+                    if let Some(port) = self.wake_rejection.get() {
+                        // Inventory still local must not receive a Wake sequence beyond this loss.
+                        epoch.cancel();
+                        **epoch = CancellationToken::new();
+                        if let Err(err) = port.rejected_ask(&event, kind) {
+                            tracing::error!(session_id=self.id,%err,"could not settle rejected Ask with Wake");
+                        }
                     }
                     return Err(error(kind, "Ask wake handoff unavailable"));
                 }
             };
             state.asks.insert(id.into());
-            Some((slot, WakeSignal::Ask(event.clone())))
+            Some((
+                slot,
+                WakeHandoff {
+                    signal: WakeSignal::Ask(event.clone()),
+                    ask_epoch: Some((**epoch).clone()),
+                },
+            ))
         } else {
             None
         };
@@ -837,7 +864,7 @@ pub(super) struct Live {
     pub(super) wake_stop: CancellationToken,
     pub(super) wake_abort: CancellationToken,
     pub(super) wake_changed: watch::Sender<()>,
-    pub(super) dream: OnceLock<Arc<dyn super::SessionDream>>,
+    pub(super) dream: Mutex<Option<super::dream::DreamAttachment>>,
     pub(super) ops: Option<Arc<crate::services::ops::Ops>>,
 }
 
@@ -846,7 +873,7 @@ impl Live {
         state: Arc<Mutex<State>>,
         list: Arc<ListHub>,
         id: String,
-        wake: mpsc::Sender<WakeSignal>,
+        wake: mpsc::Sender<WakeHandoff>,
         ops: Option<Arc<crate::services::ops::Ops>>,
         wake_rejection: Arc<OnceLock<Arc<dyn super::WakeRejection>>>,
     ) -> Arc<Bus> {
@@ -859,6 +886,7 @@ impl Live {
             ops,
             control: OnceLock::new(),
             wake_rejection,
+            ask_epoch: Mutex::default(),
         })
     }
 
@@ -946,16 +974,15 @@ impl Live {
                 break;
             }
             let notified = self.ready.notified();
-            let mut agent_guard = self.agent.lock().await;
+            let ready = self.state.lock().unwrap().can_start_turn();
+            let mut agent_guard = if ready {
+                Some(self.agent.lock().await)
+            } else {
+                None
+            };
             let batch = {
                 let mut state = self.state.lock().unwrap();
-                if state.fenced
-                    || state.closing
-                    || state.idle_interrupts != 0
-                    || state.queue.is_empty()
-                    || state.compact.is_some()
-                    || state.compact_tool_update
-                {
+                if agent_guard.is_none() || !state.can_start_turn() {
                     None
                 } else {
                     let messages = state.take_batch();
@@ -990,12 +1017,12 @@ impl Live {
                 }
                 continue;
             };
-            if let Some(dream) = self.dream.get() {
+            if let Some(dream) = self.dream_session() {
                 dream.start_turn();
             }
             self.notify_list();
             let request_id = input.context.request_id.clone();
-            let Some(agent) = agent_guard.as_mut() else {
+            let Some(agent) = agent_guard.as_deref_mut().and_then(Option::as_mut) else {
                 break;
             };
             use futures_util::FutureExt;
@@ -1032,7 +1059,11 @@ impl Live {
             finished.cancel();
             if let Some(signal) = signal {
                 // Both the agent guard and the session gate have been released here.
-                if self.bus.wake.send(signal).await.is_err() {
+                let handoff = WakeHandoff {
+                    signal,
+                    ask_epoch: None,
+                };
+                if self.bus.wake.send(handoff).await.is_err() {
                     self.state.lock().unwrap().wake_pending -= 1;
                     self.wake_failure("turn wake handoff closed before admission");
                 }
@@ -1043,7 +1074,7 @@ impl Live {
     pub(super) async fn run_wake(
         self: Arc<Self>,
         wake: Arc<dyn WakeEvents>,
-        mut signals: mpsc::Receiver<WakeSignal>,
+        mut signals: mpsc::Receiver<WakeHandoff>,
     ) -> Result<()> {
         let mut closing_result = Ok(());
         loop {
@@ -1107,7 +1138,8 @@ impl Live {
         }
     }
 
-    async fn handoff(&self, wake: &dyn WakeEvents, signal: WakeSignal) -> Result<()> {
+    async fn handoff(&self, wake: &dyn WakeEvents, handoff: WakeHandoff) -> Result<()> {
+        let WakeHandoff { signal, ask_epoch } = handoff;
         let event = match &signal {
             WakeSignal::Ask(event) | WakeSignal::TurnResult(event) => event,
         };
@@ -1117,14 +1149,24 @@ impl Live {
             event.uuid.clone(),
         );
         let tool_call_id = str_field(&event.fields, "tool_call_id").map(str::to_owned);
-        let done = matches!(signal, WakeSignal::TurnResult(_));
         let handoff = async {
+            use std::future::Future;
             let accept = wake.accept(signal, &self.wake_abort);
             tokio::pin!(accept);
-            if !done {
-                return accept.await;
+            if let Some(epoch) = ask_epoch {
+                let admitted = std::future::poll_fn(|cx| {
+                    let _ordering = self.bus.ask_epoch.lock().unwrap();
+                    if epoch.is_cancelled() {
+                        return std::task::Poll::Ready(Ok(()));
+                    }
+                    accept.as_mut().poll(cx)
+                });
+                return tokio::select! {
+                    biased;
+                    () = epoch.cancelled() => Ok(()),
+                    result = admitted => result,
+                };
             }
-            use std::future::Future;
             // S8 registers its sequence before returning Ready; readers wait only during that poll.
             std::future::poll_fn(|cx| {
                 self.state.lock().unwrap().wake_accepting = true;
@@ -1389,7 +1431,7 @@ impl Live {
             ops.metrics.turn_completed(subtype, elapsed, rounds);
         }
         if subtype == "success"
-            && let Some(dream) = self.dream.get()
+            && let Some(dream) = self.dream_session()
         {
             let idle = {
                 let state = self.state.lock().unwrap();
@@ -1397,6 +1439,7 @@ impl Live {
                     && !state.fenced
                     && state.queue.is_empty()
                     && state.compact.is_none()
+                    && state.idle_interrupts == 0
                     && !self.stop.is_cancelled()
             };
             if idle {
@@ -1503,9 +1546,7 @@ impl Live {
             );
         }
         let workers = async {
-            if let Some(dream) = self.dream.get() {
-                dream.close().await;
-            }
+            self.close_dream().await;
             let worker = self.worker.lock().unwrap().take();
             let joined = if let Some(worker) = worker {
                 worker
