@@ -120,7 +120,7 @@ impl Compactor {
             .factory
             .deps
             .provider
-            .generate(
+            .generate_for_request(
                 ModelRequest {
                     snapshot: snapshot.prefix,
                     tail: Some(ModelMessage {
@@ -139,6 +139,7 @@ impl Compactor {
                     stream: false,
                     cache_probe: true,
                 },
+                &self.context.request_id,
                 token,
             )
             .await?;

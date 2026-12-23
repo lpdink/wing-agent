@@ -6,12 +6,27 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::boundary::{Document, config::ConfigSource, provider::Usage};
+use crate::{
+    boundary::{Document, config::ConfigSource, provider::Usage},
+    services::{MemoryMetrics, Services},
+};
 
 use super::usage::{model_spec, provider_spec};
 
 const SERIES_LIMIT: usize = 512;
 const LABEL_LIMIT: usize = 256;
+const DEFAULT_BUCKETS: &[f64] = &[
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1., 2.5, 5., 10., 30., 60.,
+];
+const COMPACT_FORMATS: &[&str] = &[
+    "missing_tags",
+    "empty_summary",
+    "tool_attempted",
+    "noncanonical",
+    "valid",
+];
+const ASIDE_PURPOSES: &[&str] = &["btw", "dream", "other"];
+const ASIDE_OUTCOMES: &[&str] = &["success", "error", "cancelled"];
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -64,7 +79,7 @@ families! {
     Sessions: "wing_sessions_live", "In-memory sessions by status", ["status"], Gauge;
     Asks: "wing_asks_open", "Pending asks in live sessions", [], Gauge;
     Inflight: "wing_provider_inflight", "In-flight LLM calls including retries", ["provider"], Gauge;
-    Subscribers: "wing_event_bus_subscribers", "In-process event subscribers", [], Gauge;
+    Subscribers: "wing_event_bus_subscribers", "Current subscribers of the process event bus", [], Gauge;
     Cpu: "wing_process_cpu_seconds_total", "Process CPU time in seconds", [], Counter;
     PeakRss: "wing_process_resident_memory_peak_bytes", "Peak process resident memory in bytes", [], Gauge;
     OpenFds: "wing_process_open_fds", "Open process file descriptors", [], Gauge;
@@ -109,17 +124,30 @@ families! {
     JobFailures: "wing_background_job_failures_total", "Background job executions that failed", ["job"], Counter;
     JobDuration: "wing_background_job_duration_seconds", "Duration of the latest job execution", ["job"], Gauge;
     JobSuccess: "wing_background_job_last_success_timestamp_seconds", "Unix timestamp of the latest successful job execution", ["job"], Gauge;
-    StallDump: "wing_event_loop_stall_dumps_total", "Event loop stall diagnostic dumps", [], Counter;
+    StallDump: "wing_event_loop_stall_dumps_total", "Event loop stall stack dumps", [], Counter;
     CompactStarted: "wing_compaction_started_total", "Compaction generations started", ["mode"], Counter;
     CompactGeneration: "wing_compaction_generation_total", "Compaction generation outcomes", ["mode", "outcome"], Counter;
     CompactOutput: "wing_compaction_output_total", "Compaction response formats", ["mode", "format"], Counter;
     CompactEnd: "wing_compactions_total", "Compaction outcomes", ["mode", "outcome"], Counter;
-    CompactDuration: "wing_compaction_duration_seconds", "Time spent in compaction calls", ["mode"], Histogram(&[1., 5., 15., 60., 300., 900.]);
+    CompactDuration: "wing_compaction_duration_seconds", "Time spent in compaction calls", ["mode"], Histogram(DEFAULT_BUCKETS);
     CompactTokens: "wing_compaction_tokens_total", "Tokens used by compaction calls", ["mode", "kind"], Counter;
-    AsideStarted: "wing_aside_started_total", "Aside calls started", ["purpose"], Counter;
-    AsideFinished: "wing_aside_finished_total", "Aside calls finished", ["purpose", "outcome"], Counter;
-    Recycled: "wing_ws_clients_recycled_total", "Slow WebSocket clients recycled", ["reason"], Counter;
-    AuthRejected: "wing_auth_rejections_total", "Authentication and authorization rejections", ["reason"], Counter;
+    AsideStarted: "wing_aside_started_total", "Aside generations started", ["purpose"], Counter;
+    AsideFinished: "wing_aside_finished_total", "Aside generation outcomes", ["purpose", "outcome"], Counter;
+    MemoryHits: "wing_memory_hits_total", "Memory summaries returned by lists and searches", ["source"], Counter;
+    MemoryReads: "wing_memory_reads_total", "Memory details returned by ID", ["source"], Counter;
+    TraceAttribution: "wing_memory_trace_attribution_ratio", "Fraction of trace actions with recorded attribution", ["field"], Gauge;
+    Recycled: "wing_ws_clients_recycled_total", "Event WS connections recycled", ["reason"], Counter;
+    WsBytes: "wing_ws_outbound_bytes_total", "UTF-8 bytes sent by the event WS sender", [], Counter;
+    WsFrames: "wing_ws_outbound_frames_total", "Frames sent by the event WS sender", [], Counter;
+    WsChunked: "wing_ws_events_chunked_total", "Event WS payloads split into multiple frames", [], Counter;
+    WsDelivery: "wing_ws_delivery_seconds", "Time from scheduling an event to sending all its frames", [], Histogram(DEFAULT_BUCKETS);
+    HydrationDuration: "wing_session_hydration_seconds", "Time to load and register a resumed session", [], Histogram(DEFAULT_BUCKETS);
+    StoreAppend: "wing_store_append_seconds", "Time to serialize and write a history append batch", [], Histogram(DEFAULT_BUCKETS);
+    StoreBytes: "wing_store_written_bytes_total", "UTF-8 bytes committed to history logs", [], Counter;
+    MediaUploads: "wing_media_uploads_total", "Successful media uploads", [], Counter;
+    MediaBytes: "wing_media_upload_bytes_total", "Bytes accepted in successful media uploads", [], Counter;
+    TerminalsReaped: "wing_terminals_reaped_total", "Unwatched terminals reaped, by reason", ["reason"], Counter;
+    AuthRejected: "wing_auth_rejections_total", "HTTP requests rejected by gateway auth", ["reason"], Counter;
 }
 
 #[derive(Clone)]
@@ -169,8 +197,11 @@ pub struct RuntimeMetrics {
     pub setup_mode: bool,
     pub ws_clients: Option<u64>,
     pub ws_backlog: Option<(u64, u64)>,
+    pub ws_recycled: Option<[u64; 3]>,
     pub remote_tool_hosts: Option<u64>,
     pub terminals: Option<u64>,
+    pub terminals_reaped: Option<[u64; 2]>,
+    pub media_uploads: Option<(u64, u64)>,
 
     pub core_path: Option<PathBuf>,
     pub live_sessions: Option<[u64; 3]>,
@@ -180,6 +211,14 @@ pub struct RuntimeMetrics {
     pub collector_failures: Vec<CollectorFailure>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct AsideCounts {
+    pub started: u64,
+    pub success: u64,
+    pub error: u64,
+    pub cancelled: u64,
+}
+
 /// Snapshot comes from the owners' live state. Called under a bounded, blocking scrape worker.
 pub trait MetricsSource: Send + Sync {
     fn snapshot(&self) -> RuntimeMetrics;
@@ -187,6 +226,11 @@ pub trait MetricsSource: Send + Sync {
     /// Read directly from the S0 mode latch, including when config snapshots are unavailable.
     fn in_setup_mode(&self) -> bool;
     fn database_ready(&self) -> Option<bool>;
+
+    /// Snapshot of the S4 owner, ordered by `btw`, then `other`. Dream belongs to S8.
+    fn aside_counts(&self) -> Option<[AsideCounts; 2]> {
+        None
+    }
 }
 
 pub enum ErrorSignal {
@@ -216,13 +260,25 @@ pub struct Metrics {
 
 impl Metrics {
     pub(super) fn new(config: Arc<dyn ConfigSource>) -> Self {
-        Self {
+        let metrics = Self {
             config,
             series: SPECS.iter().map(|_| Mutex::default()).collect(),
             started: Instant::now(),
             epoch: epoch_now(),
-            loop_lag: Mutex::default(),
+            loop_lag: Mutex::new(Some((0., 0.))),
+        };
+        for mode in ["manual", "auto"] {
+            for format in COMPACT_FORMATS {
+                metrics.increment(Family::CompactOutput, &[mode, format], 0);
+            }
         }
+        for purpose in ASIDE_PURPOSES {
+            metrics.increment(Family::AsideStarted, &[purpose], 0);
+            for outcome in ASIDE_OUTCOMES {
+                metrics.increment(Family::AsideFinished, &[purpose, outcome], 0);
+            }
+        }
+        metrics
     }
 
     fn update(&self, family: Family, labels: &[&str], update: impl FnOnce(&mut Sample)) {
@@ -347,6 +403,31 @@ impl Metrics {
         self.increment(Family::Hydrated, &[], 1);
     }
 
+    /// Use this instead of `session_hydrated` when the resume duration is available.
+    pub fn session_hydrated_with_duration(&self, elapsed: Duration) {
+        self.session_hydrated();
+        self.observe(Family::HydrationDuration, &[], elapsed.as_secs_f64());
+    }
+
+    /// Record an actual committed append to a file-backed history log.
+    pub fn history_appended(&self, bytes: u64, elapsed: Duration) {
+        self.increment(Family::StoreBytes, &[], bytes);
+        self.observe(Family::StoreAppend, &[], elapsed.as_secs_f64());
+    }
+
+    pub fn media_uploaded(&self, bytes: u64) {
+        self.increment(Family::MediaUploads, &[], 1);
+        self.increment(Family::MediaBytes, &[], bytes);
+    }
+
+    pub fn terminal_reaped(&self, exited: bool) {
+        self.increment(
+            Family::TerminalsReaped,
+            &[if exited { "exited" } else { "idle" }],
+            1,
+        );
+    }
+
     pub fn turn_completed(&self, subtype: &str, elapsed: Option<Duration>, rounds: u64) {
         if !["success", "error_during_execution", "error_max_turns"].contains(&subtype) {
             return;
@@ -432,21 +513,18 @@ impl Metrics {
     }
 
     pub fn cache_observed(&self, verdict: &str, expected_tokens: Option<u64>) {
-        self.increment(
-            Family::CacheVerdicts,
-            &[bounded(
-                verdict,
-                &[
-                    "block_granularity",
-                    "cold",
-                    "cold_expired",
-                    "hit",
-                    "prefix_broken",
-                    "provider_underdelivered",
-                ],
-            )],
-            1,
-        );
+        if [
+            "block_granularity",
+            "cold",
+            "cold_expired",
+            "hit",
+            "prefix_broken",
+            "provider_underdelivered",
+        ]
+        .contains(&verdict)
+        {
+            self.increment(Family::CacheVerdicts, &[verdict], 1);
+        }
         if let Some(tokens) = expected_tokens {
             self.increment(Family::CacheExpected, &[], tokens);
         }
@@ -523,6 +601,17 @@ impl Metrics {
         usage: Option<&Usage>,
     ) {
         let mode = compact_mode(automatic);
+        let outcome = bounded(
+            outcome,
+            &[
+                "generated",
+                "cancelled",
+                "no_response",
+                "missing_tags",
+                "provider_error",
+                "internal_error",
+            ],
+        );
         self.increment(Family::CompactGeneration, &[mode, outcome], 1);
         self.observe(Family::CompactDuration, &[mode], elapsed.as_secs_f64());
         if let Some(usage) = usage {
@@ -531,23 +620,64 @@ impl Metrics {
     }
 
     pub fn compaction_output(&self, automatic: bool, format: &str) {
-        self.increment(Family::CompactOutput, &[compact_mode(automatic), format], 1);
+        self.increment(
+            Family::CompactOutput,
+            &[compact_mode(automatic), bounded(format, COMPACT_FORMATS)],
+            1,
+        );
     }
 
     pub fn compaction_finished(&self, automatic: bool, outcome: &str) {
+        let outcome = bounded(outcome, &["applied", "discarded", "failed", "cancelled"]);
         self.increment(Family::CompactEnd, &[compact_mode(automatic), outcome], 1);
     }
 
     pub fn aside_started(&self, purpose: &str) {
-        self.increment(Family::AsideStarted, &[purpose], 1);
+        self.increment(Family::AsideStarted, &[bounded(purpose, ASIDE_PURPOSES)], 1);
     }
     pub fn aside_finished(&self, purpose: &str, outcome: &str) {
-        self.increment(Family::AsideFinished, &[purpose, outcome], 1);
+        self.increment(
+            Family::AsideFinished,
+            &[
+                bounded(purpose, ASIDE_PURPOSES),
+                bounded(outcome, ASIDE_OUTCOMES),
+            ],
+            1,
+        );
+    }
+    /// Count each successfully sent application text frame, including chunk envelopes.
+    pub fn ws_frame_sent(&self, utf8_bytes: u64) {
+        self.increment(Family::WsBytes, &[], utf8_bytes);
+        self.increment(Family::WsFrames, &[], 1);
+    }
+    pub fn ws_event_chunked(&self) {
+        self.increment(Family::WsChunked, &[], 1);
+    }
+    /// Observe scheduling through the last successfully sent frame of the event.
+    pub fn ws_event_delivered(&self, elapsed: Duration) {
+        self.observe(Family::WsDelivery, &[], elapsed.as_secs_f64());
     }
     pub fn ws_recycled(&self, reason: &str) {
-        self.increment(Family::Recycled, &[reason], 1);
+        self.increment(
+            Family::Recycled,
+            &[bounded(
+                reason,
+                &["backlog_exceeded", "write_timeout", "send_failed"],
+            )],
+            1,
+        );
     }
     pub fn auth_rejected(&self, reason: &str) {
+        let reason = bounded(
+            reason,
+            &[
+                "setup_non_loopback",
+                "setup_non_loopback_bind",
+                "missing_key",
+                "invalid_key",
+                "role_forbidden",
+            ],
+        );
         self.increment(Family::AuthRejected, &[reason], 1);
     }
     pub fn stall_dumped(&self) {
@@ -600,13 +730,14 @@ impl Metrics {
         }
     }
 
-    pub(super) fn heartbeat(&self, delay: Duration) {
+    /// Record the owning event loop sampler's scheduling delay.
+    pub fn heartbeat(&self, delay: Duration) {
         let delay = delay.as_secs_f64();
         let mut lag = self.loop_lag.lock().unwrap();
         *lag = Some((delay, lag.map_or(delay, |(_, max)| max.max(delay))));
     }
 
-    pub(super) fn render(&self, source: &dyn MetricsSource) -> String {
+    pub(super) fn render(&self, source: &dyn MetricsSource, services: Option<&Services>) -> String {
         let began = Instant::now();
         let now = source.snapshot();
         let mut live = BTreeMap::<usize, Series>::new();
@@ -677,6 +808,30 @@ impl Metrics {
             live.remove(&(family as usize));
             self.increment(Family::CollectorErrors, &[SPECS[family as usize].name], 1);
         }
+        if let Some(counts) = now.ws_recycled {
+            let labels = ["backlog_exceeded", "write_timeout", "send_failed"];
+            live.insert(Family::Recycled as usize, counter_samples(labels, counts));
+        }
+        if let Some(counts) = now.terminals_reaped {
+            live.insert(
+                Family::TerminalsReaped as usize,
+                counter_samples(["exited", "idle"], counts),
+            );
+        }
+        if let Some((uploads, bytes)) = now.media_uploads {
+            for (family, count) in [(Family::MediaUploads, uploads), (Family::MediaBytes, bytes)] {
+                live.insert(
+                    family as usize,
+                    BTreeMap::from([(vec![], Sample::Integer(count.into()))]),
+                );
+            }
+        }
+        let memory = services
+            .and_then(Services::memory_workers)
+            .map(|memory| memory.snapshot());
+        let wake_errors = services.map(|services| services.wake().error_counts());
+        let reads = services.map(Services::memory_read_metrics);
+        let aside = source.aside_counts();
         let mut output = String::new();
         for (index, spec) in SPECS.iter().enumerate() {
             let _ = writeln!(
@@ -687,12 +842,49 @@ impl Metrics {
                 spec.name,
                 spec.kind.name()
             );
-            let dynamic = live
+            let mut dynamic = live
                 .remove(&index)
                 .unwrap_or_else(|| self.series[index].lock().unwrap().clone());
+            if let Some(memory) = &memory {
+                add_memory_samples(index, memory, &mut dynamic);
+            }
+            if let Some(aside) = aside {
+                add_aside_samples(index, aside, &mut dynamic);
+            }
+            if let Some(reads) = reads
+                && (index == Family::MemoryReads as usize || index == Family::MemoryHits as usize)
+            {
+                for (source, read, hits) in reads {
+                    let count = if index == Family::MemoryReads as usize {
+                        read
+                    } else {
+                        hits
+                    };
+                    dynamic.insert(vec![source.into()], Sample::Integer(count.into()));
+                }
+            }
+            if index == Family::Errors as usize
+                && let Some(counts) = wake_errors
+            {
+                for (kind, count) in counts {
+                    if count != 0 {
+                        let labels = vec!["wake".into(), kind.into()];
+                        let sample = dynamic.entry(labels).or_insert(Sample::Integer(0));
+                        if let Sample::Integer(total) = sample {
+                            *total += u128::from(count);
+                        }
+                    }
+                }
+            }
             for (labels, sample) in dynamic {
                 render_sample(&mut output, spec, &labels, sample);
             }
+        }
+        if let Some(services) = services {
+            services.wake().write_metrics(&mut output);
+        }
+        if let Some(memory) = memory {
+            let _ = memory.dream.write_prometheus(&mut output);
         }
         self.set(Family::Scrape, &[], began.elapsed().as_secs_f64());
         output
@@ -705,6 +897,51 @@ impl Metrics {
             *max = 0.;
         }
         lag
+    }
+}
+
+fn counter_samples<const N: usize>(labels: [&str; N], counts: [u64; N]) -> Series {
+    labels
+        .into_iter()
+        .zip(counts)
+        .map(|(label, count)| (vec![label.into()], Sample::Integer(count.into())))
+        .collect()
+}
+
+fn add_aside_samples(index: usize, counts: [AsideCounts; 2], series: &mut Series) {
+    for (purpose, count) in ["btw", "other"].into_iter().zip(counts) {
+        if index == Family::AsideStarted as usize {
+            series.insert(vec![purpose.into()], Sample::Integer(count.started.into()));
+        } else if index == Family::AsideFinished as usize {
+            let outcomes = [count.success, count.error, count.cancelled];
+            for (&outcome, count) in ASIDE_OUTCOMES.iter().zip(outcomes) {
+                series.insert(
+                    vec![purpose.into(), outcome.into()],
+                    Sample::Integer(count.into()),
+                );
+            }
+        }
+    }
+}
+
+fn add_memory_samples(index: usize, memory: &MemoryMetrics, series: &mut Series) {
+    let mut counter = |labels: Vec<String>, count: u64| {
+        series.insert(labels, Sample::Integer(count.into()));
+    };
+    if index == Family::AsideStarted as usize {
+        counter(vec!["dream".into()], memory.dream.aside_started());
+    } else if index == Family::AsideFinished as usize {
+        for (outcome, count) in memory.dream.aside_finished() {
+            counter(vec!["dream".into(), outcome.into()], count);
+        }
+    } else if index == Family::TraceAttribution as usize
+        && let Some(trace) = memory.trace
+    {
+        for (field, ratio) in trace.attribution_ratios() {
+            if let Some(ratio) = ratio {
+                series.insert(vec![field.into()], Sample::Gauge(ratio));
+            }
+        }
     }
 }
 

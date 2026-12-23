@@ -40,6 +40,7 @@ const BASE_WIRE: &str = include_str!("fixtures/base-wire.json");
 pub(in crate::services) struct FileDb {
     directory: Arc<tempfile::TempDir>,
     before_write: Option<Arc<Gate>>,
+    read_only: bool,
     fail_after_job: AtomicBool,
 }
 
@@ -67,6 +68,7 @@ impl FileDb {
         Arc::new(Self {
             directory: Arc::new(tempfile::tempdir().unwrap()),
             before_write,
+            read_only: false,
             fail_after_job: AtomicBool::new(false),
         })
     }
@@ -75,6 +77,7 @@ impl FileDb {
         Arc::new(Self {
             directory: self.directory.clone(),
             before_write: gate,
+            read_only: true,
             fail_after_job: false.into(),
         })
     }
@@ -104,8 +107,14 @@ impl Database for FileDb {
         }
         let path = self.path();
         let fail = self.fail_after_job.swap(false, Ordering::SeqCst);
+        let read_only = self.read_only;
         tokio::task::spawn_blocking(move || {
-            let mut conn = Connection::open(path).map_err(sql)?;
+            let mut conn = if read_only {
+                Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            } else {
+                Connection::open(path)
+            }
+            .map_err(sql)?;
             job(&mut conn)?;
             if fail {
                 return Err(GatewayError::new(
@@ -254,7 +263,7 @@ pub(in crate::services) fn uri(params: &Value) -> String {
 async fn routes_match_base_python_wire_using_both_usage_sources() {
     let db = FileDb::fixture();
     let ops = new_ops(db.clone());
-    let (_, worker) = start(&ops.audit).await;
+    let (cancel, worker) = start(&ops.audit).await;
     let router = routes(ops.clone(), live());
     let base = fixture();
     let cases = base["usage"].as_object().unwrap();
@@ -293,7 +302,11 @@ async fn routes_match_base_python_wire_using_both_usage_sources() {
     }
     let response = get(&router, "/api/usage?since=all&group_by=day").await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(rollup::built(&db.open()).unwrap());
+    assert!(!rollup::built(&db.open()).unwrap());
+    let (_, rebuilt) = tokio::join!(ops.rollup.requested.notified(), async {
+        ops.rollup.advance(16, &cancel).await
+    });
+    assert!(rebuilt.unwrap());
     ops.audit.shutdown().await.unwrap();
     worker.await.unwrap().unwrap();
 }
@@ -352,6 +365,11 @@ async fn usage_query_errors_and_confirmed_degraded_database() {
         let actual: Value = serde_json::from_slice(&body(response).await).unwrap();
         assert_eq!(actual["totals"]["llm_calls"], 0);
     }
+    assert!(
+        !ops.metrics
+            .render(live().as_ref(), None)
+            .contains("wing_errors_total{component=\"db\",kind=\"degraded\"}")
+    );
     ops.audit.shutdown().await.unwrap();
     worker.await.unwrap().unwrap();
 }
@@ -506,11 +524,8 @@ async fn audit_rollback_and_lost_acknowledgement_are_visible() {
     );
     assert_eq!(db.count("audit_user_message"), 5);
     db.fail_after_job.store(true, Ordering::SeqCst);
-    let uncertain = ops.audit.submit(message("root", None), &cancel).unwrap();
-    assert_eq!(
-        uncertain.committed().await.unwrap_err().kind,
-        ErrorKind::WriteUncertain
-    );
+    let recovered = ops.audit.submit(message("root", None), &cancel).unwrap();
+    recovered.committed().await.unwrap();
     assert_eq!(db.count("audit_user_message"), 6);
     assert!(ops.audit.shutdown().await.is_err());
     worker.await.unwrap().unwrap();
@@ -772,7 +787,7 @@ impl std::io::Write for LogBuffer {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn logging_correlates_concurrent_turns_and_session_only_tasks() {
     use tracing::Instrument;
     let output = LogBuffer::default();
@@ -783,36 +798,91 @@ async fn logging_correlates_concurrent_turns_and_session_only_tasks() {
             .with_ansi(false)
             .with_writer(move || writer.clone()),
     );
-    async {
+    let (headers_1, headers_2, turn_line, compact, release, outside) = async {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let turn = |sid, request| {
-            async move {
-                tokio::task::yield_now().await;
-                tracing::info!("correlated {sid}");
-            }
-            .instrument(session_span(sid, request))
+            let barrier = barrier.clone();
+            let span = session_span(sid, Some(request));
+            tokio::spawn(
+                async move {
+                    barrier.wait().await;
+                    let line = line!() + 1;
+                    ops_log!(openai_stream_headers);
+                    line
+                }
+                .instrument(span)
+                .with_current_subscriber(),
+            )
         };
-        tokio::join!(
-            turn("one", Some("request-1")),
-            turn("two", Some("request-2")),
-            turn("session-only", None)
-        );
+        let one = turn("one", "request-1");
+        let two = turn("two", "request-2");
+        let headers_1 = one.await.unwrap();
+        let headers_2 = two.await.unwrap();
+        let turn_line = session_span("one", Some("request-1")).in_scope(|| {
+            let line = line!() + 1;
+            tracing::info!("run with message, turn 1");
+            line
+        });
+        let (compact, release) = async {
+            let compact = async {
+                tokio::task::yield_now().await;
+                let line = line!() + 1;
+                ops_log!(openai_sync_completed);
+                line
+            }
+            .instrument(session_span("one", None))
+            .await;
+            let release = {
+                let span = session_span("one", None);
+                let dispatch = tracing::dispatcher::get_default(Clone::clone);
+                tokio::task::spawn_blocking(move || {
+                    tracing::dispatcher::with_default(&dispatch, || {
+                        span.in_scope(|| {
+                            let line = line!() + 1;
+                            ops_log!(session_evicted, "one", "released");
+                            line
+                        })
+                    })
+                })
+                .await
+                .unwrap()
+            };
+            (compact, release)
+        }
+        .instrument(session_span("one", Some("must-not-leak")))
+        .await;
+        let outside = line!() + 1;
+        tracing::info!("outside any session");
+        (headers_1, headers_2, turn_line, compact, release, outside)
     }
     .with_subscriber(subscriber)
     .await;
     let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
-    for (correlation, message) in [
-        ("one request-1", "one"),
-        ("two request-2", "two"),
-        ("session-only", "session-only"),
+    for (correlation, line, message) in [
+        (
+            "[one request-1] - ",
+            headers_1,
+            "[DONE] openai_compat response header received",
+        ),
+        (
+            "[two request-2] - ",
+            headers_2,
+            "[DONE] openai_compat response header received",
+        ),
+        ("[one request-1] - ", turn_line, "run with message, turn 1"),
+        ("[one] - ", compact, "[DONE] openai_compat sync call"),
+        ("[one] - ", release, "Session evicted: one (released)"),
+        ("", outside, "outside any session"),
     ] {
+        let suffix =
+            format!(" - INFO - {correlation}wing/services/ops/tests.rs:{line} - {message}");
         assert!(
-            text.lines().any(|line| line.contains(&format!(
-                " - INFO - [{correlation}] - wing/services/ops/tests.rs:"
-            )) && line.ends_with(&format!(" - correlated {message}"))),
-            "{text}"
+            text.lines().any(|line| line.ends_with(&suffix)),
+            "expected {suffix} in {text}"
         );
     }
-    assert!(!text.contains('\x1b'));
+    assert_eq!(text.lines().count(), 6);
+    assert!(!text.contains(''));
 }
 
 pub(in crate::services) struct Store {
@@ -1174,7 +1244,7 @@ async fn metrics_records_domain_signals_and_keeps_failed_job_timestamp() {
     m.compaction_started(true);
     m.compaction_generation(
         false,
-        "success",
+        "generated",
         Duration::from_millis(874),
         Some(&Usage {
             prompt_tokens: 31,
@@ -1183,18 +1253,26 @@ async fn metrics_records_domain_signals_and_keeps_failed_job_timestamp() {
             ..Default::default()
         }),
     );
-    m.compaction_generation(true, "error", Duration::from_millis(20), None);
-    m.compaction_output(false, "summary");
-    m.compaction_finished(false, "completed");
-    m.aside_started("default");
-    m.aside_finished("default", "success");
-    m.ws_recycled("backlog");
-    m.auth_rejected("missing");
+    m.compaction_generation(true, "provider_error", Duration::from_millis(20), None);
+    m.compaction_output(false, "valid");
+    m.compaction_finished(false, "applied");
+    m.aside_started("btw");
+    m.aside_finished("btw", "success");
+    m.ws_recycled("backlog_exceeded");
+    m.auth_rejected("missing_key");
     m.stall_dumped();
     m.event_fanout(Duration::from_millis(3), 1);
     m.session_evicted("archived");
     m.session_archived(true);
-    m.session_hydrated();
+    m.session_hydrated_with_duration(Duration::from_millis(10));
+    m.history_appended(420, Duration::from_millis(9));
+    m.media_uploaded(900);
+    m.terminal_reaped(true);
+    m.terminal_reaped(false);
+    m.ws_frame_sent(6);
+    m.ws_frame_sent(20);
+    m.ws_event_chunked();
+    m.ws_event_delivered(Duration::from_millis(6));
     for signal in [
         OversizedWsFrame,
         DatabaseBusy,
@@ -1211,7 +1289,7 @@ async fn metrics_records_domain_signals_and_keeps_failed_job_timestamp() {
     m.heartbeat(Duration::from_millis(4));
     m.job_finished("job-test", Duration::from_millis(103), true);
     m.job_finished("job-test", Duration::from_millis(51), false);
-    let scrape = m.render(live().as_ref());
+    let scrape = m.render(live().as_ref(), None);
     for expected in [
         "wing_interrupts_total 1",
         "wing_user_messages_total 1",
@@ -1223,20 +1301,33 @@ async fn metrics_records_domain_signals_and_keeps_failed_job_timestamp() {
         "wing_llm_retries_total{stage=\"generation\"} 1",
         "wing_compaction_started_total{mode=\"manual\"} 1",
         "wing_compaction_started_total{mode=\"auto\"} 1",
-        "wing_compaction_generation_total{mode=\"auto\",outcome=\"error\"} 1",
+        "wing_compaction_generation_total{mode=\"auto\",outcome=\"provider_error\"} 1",
         "wing_compaction_tokens_total{mode=\"manual\",kind=\"prompt\"} 31",
-        "wing_compaction_output_total{mode=\"manual\",format=\"summary\"} 1",
-        "wing_compactions_total{mode=\"manual\",outcome=\"completed\"} 1",
-        "wing_aside_started_total{purpose=\"default\"} 1",
-        "wing_aside_finished_total{purpose=\"default\",outcome=\"success\"} 1",
-        "wing_ws_clients_recycled_total{reason=\"backlog\"} 1",
-        "wing_auth_rejections_total{reason=\"missing\"} 1",
+        "wing_compaction_output_total{mode=\"manual\",format=\"valid\"} 1",
+        "wing_compactions_total{mode=\"manual\",outcome=\"applied\"} 1",
+        "wing_aside_started_total{purpose=\"btw\"} 1",
+        "wing_aside_finished_total{purpose=\"btw\",outcome=\"success\"} 1",
+        "wing_ws_clients_recycled_total{reason=\"backlog_exceeded\"} 1",
+        "wing_auth_rejections_total{reason=\"missing_key\"} 1",
         "wing_event_loop_stall_dumps_total 1",
         "wing_event_bus_fanout_seconds_count 1",
         "wing_event_bus_subscriber_errors_total 1",
         "wing_sessions_evicted_total{reason=\"archived\"} 1",
         "wing_sessions_archived_total{trigger=\"auto\"} 1",
         "wing_session_hydrations_total 1",
+        "wing_session_hydration_seconds_count 1",
+        "wing_store_written_bytes_total 420",
+        "wing_store_append_seconds_count 1",
+        "wing_media_uploads_total 1",
+        "wing_media_upload_bytes_total 900",
+        "wing_terminals_reaped_total{reason=\"exited\"} 1",
+        "wing_terminals_reaped_total{reason=\"idle\"} 1",
+        "wing_ws_outbound_bytes_total 26",
+        "wing_ws_outbound_frames_total 2",
+        "wing_ws_events_chunked_total 1",
+        "wing_ws_delivery_seconds_bucket{le=\"0.005\"} 0",
+        "wing_ws_delivery_seconds_bucket{le=\"0.01\"} 1",
+        "wing_ws_delivery_seconds_count 1",
         "wing_errors_total{component=\"wake\",kind=\"dispatch_failed\"} 1",
         "wing_event_loop_lag_seconds 0.004",
         "wing_event_loop_lag_max_seconds 0.014",
@@ -1245,7 +1336,7 @@ async fn metrics_records_domain_signals_and_keeps_failed_job_timestamp() {
     ] {
         assert!(scrape.contains(expected), "missing {expected}");
     }
-    let next = m.render(live().as_ref());
+    let next = m.render(live().as_ref(), None);
     assert!(next.contains("wing_event_loop_lag_max_seconds 0\n"));
     assert!(next.contains("wing_metrics_scrape_duration_seconds "));
     assert!(!scrape.contains("private-reason"));
@@ -1314,6 +1405,12 @@ async fn usage_rejects_parallel_overflow_and_reports_unconfirmed_writes() {
     });
     let db = FileDb::new(Some(gate.clone()));
     db.open().execute_batch(BASE_DB).unwrap();
+    db.open()
+        .execute_batch(
+            "CREATE TRIGGER refuse_unknown BEFORE INSERT ON audit_user_message
+        BEGIN SELECT RAISE(ABORT, 'refused audit write'); END;",
+        )
+        .unwrap();
     let ops = new_ops(db.clone());
     let (cancel, worker) = start(&ops.audit).await;
     let router = routes(ops.clone(), live());
@@ -1480,7 +1577,7 @@ async fn maintenance_runs_storage_and_session_callbacks_only_under_supervision()
         .await
         .unwrap();
     assert!(sessions.flushed.load(Ordering::SeqCst));
-    let text = ops.metrics.render(live().as_ref());
+    let text = ops.metrics.render(live().as_ref(), None);
     assert!(text.contains("wing_background_job_failures_total{job=\"session-archive\"} 1"));
     assert!(
         text.contains(
@@ -1513,7 +1610,7 @@ async fn cancelling_periodic_work_waits_for_callback_cleanup() {
 }
 
 #[tokio::test]
-async fn prefix_ignores_later_failures_but_remembers_earlier_ones() {
+async fn usage_reads_confirmed_facts_after_a_definite_rollback() {
     let gate = Arc::new(Gate {
         started: Semaphore::new(0),
         proceed: Semaphore::new(0),
@@ -1545,7 +1642,17 @@ async fn prefix_ignores_later_failures_but_remembers_earlier_ones() {
     healthy.committed().await.unwrap();
     let router = routes(ops.clone(), live());
     let response = get(&router, "/api/usage?since=all").await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.status(), StatusCode::OK);
+    let report: Value = serde_json::from_slice(&body(response).await).unwrap();
+    let committed: i64 = db
+        .open()
+        .query_row(
+            "SELECT COUNT(*) FROM audit_user_message WHERE tool_call_id IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(report["totals"]["user_messages"], committed);
     assert_eq!(db.count("audit_user_message"), 6);
     assert!(ops.audit.shutdown().await.is_err());
     worker.await.unwrap().unwrap();
@@ -1723,15 +1830,688 @@ async fn real_wal_write_lock_times_out_without_commit_or_deadlock() {
     let (cancel, worker) = start(&ops.audit).await;
     let began = std::time::Instant::now();
     let receipt = ops.audit.submit(message("root", None), &cancel).unwrap();
-    let error = tokio::time::timeout(Duration::from_secs(2), receipt.committed())
+    let error = tokio::time::timeout(Duration::from_secs(7), receipt.committed())
         .await
         .unwrap()
         .unwrap_err();
-    assert_eq!(error.kind, ErrorKind::Unavailable);
-    assert!(began.elapsed() >= Duration::from_millis(200));
+    assert_eq!(error.kind, ErrorKind::TimedOut);
+    assert!(
+        ops.metrics
+            .render(live().as_ref(), None)
+            .contains("wing_errors_total{component=\"db\",kind=\"busy\"} 1")
+    );
+    assert!(began.elapsed() >= Duration::from_secs(4));
     assert!(!writer.is_autocommit());
     assert_eq!(db.count("audit_user_message"), 4);
     writer.execute_batch("ROLLBACK").unwrap();
     assert!(ops.audit.shutdown().await.is_err());
     worker.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn audit_retries_known_busy_without_replaying_an_unconfirmed_commit() {
+    let db = FileDb::fixture();
+    let writer = db.open();
+    writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let ops = new_ops(db.clone());
+    let (cancel, worker) = start(&ops.audit).await;
+    let receipt = ops.audit.submit(message("root", None), &cancel).unwrap();
+    let mut commit = std::pin::pin!(receipt.committed());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(400), &mut commit)
+            .await
+            .is_err()
+    );
+    writer.execute_batch("ROLLBACK").unwrap();
+    tokio::time::timeout(Duration::from_secs(2), commit)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(db.count("audit_user_message"), 5);
+    ops.audit.shutdown().await.unwrap();
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn long_day_window_matches_base_and_idle_bodies_release_admission() {
+    let db = FileDb::fixture();
+    db.open()
+        .pragma_update(None, "journal_mode", "WAL")
+        .unwrap();
+    let ops = new_ops(db);
+    let (stop, worker) = start(&ops.audit).await;
+    let router = routes(ops.clone(), live());
+    let expected: Value =
+        serde_json::from_str(include_str!("fixtures/base-day-summary.json")).unwrap();
+    let url = uri(&expected["params"]);
+
+    let mut parked = Vec::new();
+    for _ in 0..2 {
+        let response = get(&router, &url).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        parked.push(response);
+    }
+    assert_eq!(
+        get(&router, &url).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        get(&router, "/api/usage?since=all").await.status(),
+        StatusCode::OK
+    );
+    let response = tokio::time::timeout(Duration::from_secs(7), async {
+        loop {
+            let response = get(&router, &url).await;
+            if response.status() != StatusCode::SERVICE_UNAVAILABLE {
+                break response;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let idle = parked.pop().unwrap();
+    assert!(idle.into_body().collect().await.is_err());
+    drop(parked);
+    let mut current: Value = serde_json::from_slice(&body(response).await).unwrap();
+    let rows = current.as_object_mut().unwrap().remove("rows").unwrap();
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), expected["count"].as_u64().unwrap() as usize);
+    assert_eq!(rows.first().unwrap(), &expected["first"]);
+    assert_eq!(rows.last().unwrap(), &expected["last"]);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["sessions"] != 0)
+            .collect::<Vec<_>>(),
+        expected["activity"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(current, expected["wire"]);
+    stop.cancel();
+    ops.audit.shutdown().await.unwrap();
+    worker.await.unwrap().unwrap();
+}
+
+fn real_dependencies(
+    storage: &crate::storage::Storage,
+    config: Arc<dyn ConfigSource>,
+) -> crate::boundary::services::ServiceDependencies {
+    let ports = Arc::new(UnusedPorts);
+    crate::boundary::services::ServiceDependencies {
+        config,
+        database: storage.db.clone(),
+        history: storage.history.clone(),
+        provider: ports.clone(),
+        wake_sessions: ports.clone(),
+        maintenance: Arc::new(MaintenanceSessions {
+            evicted: Semaphore::new(0),
+            archived: Semaphore::new(0),
+            flushed: false.into(),
+        }),
+        memory: ports,
+    }
+}
+
+async fn wait_for_metric(ops: &Ops, sample: &str, budget: Duration) {
+    tokio::time::timeout(budget, async {
+        while !ops
+            .metrics
+            .render(live().as_ref(), None)
+            .lines()
+            .any(|line| line.starts_with(sample))
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("did not observe {sample}"));
+}
+
+fn seed_reclaim(db: &FileDb) {
+    db.open()
+        .execute_batch(
+            "CREATE TABLE reclaimed (value BLOB);
+        INSERT INTO reclaimed VALUES(zeroblob(71303168));
+        DELETE FROM reclaimed;",
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn maintenance_uses_s2_spill_retention_and_reclaim_on_base_database() {
+    use crate::boundary::config::Paths;
+    let db = FileDb::fixture();
+    let core = db.directory.path().to_owned();
+    let sessions = core.join("sessions");
+    let tmp = core.join("tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let old = std::fs::File::create(tmp.join("wing_truncated_old.txt")).unwrap();
+    let old_time = std::time::SystemTime::now() - Duration::from_secs(8 * 86_400);
+    old.set_times(std::fs::FileTimes::new().set_modified(old_time))
+        .unwrap();
+    let oldest_retained = tmp.join("wing_truncated_yesterday.txt");
+    let fresh = tmp.join("wing_truncated_fresh.txt");
+    for (path, size) in [(&oldest_retained, 129 << 20), (&fresh, 128 << 20)] {
+        std::fs::File::create(path).unwrap().set_len(size).unwrap();
+    }
+    std::fs::File::open(&oldest_retained)
+        .unwrap()
+        .set_times(
+            std::fs::FileTimes::new()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)),
+        )
+        .unwrap();
+    let foreign = tmp.join("unrelated.txt");
+    std::fs::write(&foreign, "keep").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&foreign, tmp.join("wing_truncated_link.txt")).unwrap();
+    seed_reclaim(&db);
+    let before = std::fs::metadata(db.path()).unwrap().len();
+    assert!(before > 64 << 20);
+    let stop = CancellationToken::new();
+    let paths = Paths { core, sessions };
+    let storage = Arc::new(
+        crate::storage::open(paths.clone(), stop.clone())
+            .await
+            .unwrap(),
+    );
+    let deps = real_dependencies(&storage, config(true));
+    let ops = Ops::new(deps.config.clone(), storage.db.clone(), db.read_lane(None)).unwrap();
+    let maintenance = Maintenance::new(ops.clone(), &deps, vec![storage.file.clone()]).unwrap();
+    assert!(oldest_retained.exists());
+    maintenance.bind_storage(storage.clone()).unwrap();
+    assert_eq!(
+        maintenance.bind_storage(storage.clone()).unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+    assert_eq!(std::fs::metadata(db.path()).unwrap().len(), before);
+    let (audit_stop, audit_task) = start(&ops.audit).await;
+    let maintenance_stop = CancellationToken::new();
+    let began = std::time::Instant::now();
+    let task = tokio::spawn({
+        let cancel = maintenance_stop.clone();
+        async move { maintenance.run(cancel).await }
+    });
+    wait_for_metric(
+        &ops,
+        "wing_background_job_last_success_timestamp_seconds{job=\"spill-retention\"}",
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(!tmp.join("wing_truncated_old.txt").exists());
+    assert!(!oldest_retained.exists());
+    assert!(fresh.exists());
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"keep");
+    #[cfg(unix)]
+    assert!(tmp.join("wing_truncated_link.txt").is_symlink());
+    assert!(
+        !ops.metrics
+            .render(live().as_ref(), None)
+            .contains("last_success_timestamp_seconds{job=\"db-reclaim\"}")
+    );
+
+    let receipt = ops
+        .audit
+        .submit(message("root", None), &audit_stop)
+        .unwrap();
+    receipt.committed().await.unwrap();
+    wait_for_metric(
+        &ops,
+        "wing_background_job_last_success_timestamp_seconds{job=\"db-reclaim\"}",
+        Duration::from_secs(18),
+    )
+    .await;
+    assert!(began.elapsed() >= Duration::from_secs(15));
+    assert!(std::fs::metadata(db.path()).unwrap().len() < before / 4);
+    assert_eq!(db.count("audit_user_message"), 5);
+    maintenance_stop.cancel();
+    task.await.unwrap().unwrap();
+    ops.audit.shutdown().await.unwrap();
+    audit_task.await.unwrap().unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+    let restarted = crate::storage::open(paths, CancellationToken::new())
+        .await
+        .unwrap();
+    let sessions = query(&*restarted.db, &CancellationToken::new(), |conn| {
+        conn.query_row("SELECT COUNT(*) FROM session_catalog", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .map_err(sql)
+    })
+    .await
+    .unwrap();
+    assert_eq!(sessions, 3);
+    let restarted_ops = Ops::new(config(true), restarted.db.clone(), db.read_lane(None)).unwrap();
+    let (_, restarted_audit) = start(&restarted_ops.audit).await;
+    let router = routes(restarted_ops.clone(), live());
+    let value: Value = serde_json::from_slice(
+        &body(
+            get(
+                &router,
+                "/api/usage?since=2026-02-01&until=2026-02-02&group_by=origin",
+            )
+            .await,
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(value["totals"]["user_messages"], 4);
+    assert_eq!(value["totals"]["human_messages"], 2);
+    restarted_ops.audit.shutdown().await.unwrap();
+    restarted_audit.await.unwrap().unwrap();
+    restarted.shutdown.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn failed_maintenance_is_visible_while_other_storage_work_continues() {
+    use crate::boundary::config::Paths;
+    let db = FileDb::fixture();
+    let core = db.directory.path().to_owned();
+    std::os::unix::fs::symlink("tmp", core.join("tmp")).unwrap();
+    seed_reclaim(&db);
+    let paths = Paths {
+        sessions: core.join("sessions"),
+        core,
+    };
+    let cancel = CancellationToken::new();
+    let storage = Arc::new(crate::storage::open(paths, cancel.clone()).await.unwrap());
+    let deps = real_dependencies(&storage, config(true));
+    let read_lane = db.read_lane(None);
+    let ops = Ops::new(deps.config.clone(), storage.db.clone(), read_lane.clone()).unwrap();
+    let maintenance = Maintenance::new(ops.clone(), &deps, vec![storage.file.clone()]).unwrap();
+    maintenance.bind_storage(storage.clone()).unwrap();
+    let stop = CancellationToken::new();
+    let owner = tokio::spawn({
+        let maintenance = maintenance.clone();
+        let stop = stop.clone();
+        async move { maintenance.run(stop).await }
+    });
+    wait_for_metric(
+        &ops,
+        "wing_background_job_failures_total{job=\"spill-retention\"} 1",
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(
+        !ops.metrics
+            .render(live().as_ref(), None)
+            .contains("last_success_timestamp_seconds{job=\"spill-retention\"}")
+    );
+
+    let writer = db.open();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let reclaim = tokio::spawn({
+        let request = cancel.child_token();
+        async move { maintenance.reclaim(&request).await }
+    });
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    assert!(!reclaim.is_finished());
+    let responsive = std::time::Instant::now();
+    let (loaded, rows, ()) = tokio::time::timeout(Duration::from_millis(175), async {
+        tokio::join!(
+            storage.file.claim("responsive", &cancel),
+            query(&*read_lane, &cancel, |conn| {
+                conn.query_row("SELECT COUNT(*) FROM audit_llm_call", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .map_err(sql)
+            }),
+            tokio::time::sleep(Duration::from_millis(10)),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(loaded.unwrap().id, "responsive");
+    assert_eq!(rows.unwrap(), 4);
+    eprintln!(
+        "file session, independent WAL query and Tokio timer elapsed {:?} during SQLite lock",
+        responsive.elapsed()
+    );
+    assert_eq!(
+        reclaim.await.unwrap().unwrap_err().kind,
+        ErrorKind::TimedOut
+    );
+    assert!(
+        ops.metrics
+            .render(live().as_ref(), None)
+            .contains("wing_errors_total{component=\"db\",kind=\"busy\"} 1")
+    );
+    writer.execute_batch("ROLLBACK").unwrap();
+    stop.cancel();
+    owner.await.unwrap().unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn usage_reads_warm_and_cold_wal_while_main_owner_is_blocked() {
+    use crate::boundary::config::Paths;
+    let db = FileDb::fixture();
+    let core = db.directory.path().to_owned();
+    let storage = Arc::new(
+        crate::storage::open(
+            Paths {
+                sessions: core.join("sessions"),
+                core,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap(),
+    );
+    let deps = real_dependencies(&storage, config(true));
+    let ops = Ops::new(deps.config.clone(), storage.db.clone(), db.read_lane(None)).unwrap();
+    let maintenance = Maintenance::new(ops.clone(), &deps, vec![storage.file.clone()]).unwrap();
+    maintenance.bind_storage(storage.clone()).unwrap();
+    let (audit_stop, audit) = start(&ops.audit).await;
+    ops.audit
+        .submit(message("root", None), &audit_stop)
+        .unwrap()
+        .committed()
+        .await
+        .unwrap();
+    let (started, holding) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let database = storage.db.clone();
+    let disk = tokio::spawn(async move {
+        database
+            .execute(
+                Box::new(move |_| {
+                    started.send(()).unwrap();
+                    blocked.recv_timeout(Duration::from_secs(4)).unwrap();
+                    Ok(())
+                }),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+    });
+    holding.await.unwrap();
+    let router = routes(ops.clone(), live());
+    let stop = CancellationToken::new();
+    let maintenance_task = tokio::spawn({
+        let stop = stop.clone();
+        async move { maintenance.run(stop).await }
+    });
+    let url = "/api/usage?since=all&until=2026-02-03&group_by=origin";
+    let compare = async {
+        let warm = body(get(&router, url).await).await;
+        db.open()
+            .execute("DELETE FROM usage_rollup_meta", [])
+            .unwrap();
+        let cold = body(get(&router, url).await).await;
+        (warm, cold)
+    };
+    let pair = tokio::time::timeout(Duration::from_millis(350), compare).await;
+    release.send(()).unwrap();
+    disk.await.unwrap();
+    let (warm, cold) = pair.expect("usage read waited for the main writer");
+    assert_eq!(warm, cold);
+    let value: Value = serde_json::from_slice(&cold).unwrap();
+    assert_eq!(value["totals"]["user_messages"], 4);
+    wait_for_metric(
+        &ops,
+        "wing_background_job_last_success_timestamp_seconds{job=\"usage-rollup\"}",
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(rollup::built(&db.open()).unwrap());
+    stop.cancel();
+    maintenance_task.await.unwrap().unwrap();
+    ops.audit.shutdown().await.unwrap();
+    audit.await.unwrap().unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_usage_skips_unattributable_buckets_without_losing_totals() {
+    let db = FileDb::fixture();
+    db.open()
+        .execute_batch(
+            "DELETE FROM usage_rollup_meta;
+        UPDATE audit_llm_call SET provider=X'0112' WHERE id=1;
+        UPDATE audit_llm_call SET model=X'0203', session_id=X'0405' WHERE id=2;
+        UPDATE audit_tool_call SET tool_name=X'0607' WHERE id=1;",
+        )
+        .unwrap();
+    let expected: Value =
+        serde_json::from_str(include_str!("fixtures/base-legacy-usage.json")).unwrap();
+    for build in [false, true] {
+        let ops = new_ops(db.clone());
+        let (cancel, audit) = start(&ops.audit).await;
+        let router = routes(ops.clone(), live());
+        if build {
+            assert!(ops.rollup.advance(16, &cancel).await.unwrap());
+        }
+        for (group, expected) in expected.as_object().unwrap() {
+            let response = get(
+                &router,
+                &format!("/api/usage?since=all&until=2026-02-03&group_by={group}"),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{group}");
+            let value: Value = serde_json::from_slice(&body(response).await).unwrap();
+            assert_eq!(&value, expected, "{group} built={build}");
+        }
+        ops.audit.shutdown().await.unwrap();
+        audit.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn database_queue_timeout_does_not_increment_sqlite_busy() {
+    struct ExpiredQueue;
+    #[async_trait]
+    impl Database for ExpiredQueue {
+        async fn execute(&self, _: SqliteJob, _: &CancellationToken) -> Result<()> {
+            Err(GatewayError::new(
+                ErrorKind::TimedOut,
+                "SQLite job expired in the main queue before it started",
+            ))
+        }
+    }
+    let db = FileDb::empty();
+    let ops = Ops::new(config(true), Arc::new(ExpiredQueue), db.read_lane(None)).unwrap();
+    let (cancel, audit) = start(&ops.audit).await;
+    assert_eq!(
+        ops.audit
+            .submit(message("root", None), &cancel)
+            .unwrap()
+            .committed()
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::TimedOut
+    );
+    let scrape = ops.metrics.render(live().as_ref(), None);
+    assert!(scrape.contains("wing_errors_total{component=\"db\",kind=\"write_failed\"} 1"));
+    assert!(!scrape.contains("wing_errors_total{component=\"db\",kind=\"busy\"}"));
+    assert!(ops.audit.shutdown().await.is_err());
+    audit.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn scrape_workers_are_bounded_and_panic_is_visible() {
+    struct ScrapeGate {
+        started: Semaphore,
+        release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl MetricsSource for ScrapeGate {
+        fn snapshot(&self) -> RuntimeMetrics {
+            self.started.add_permits(1);
+            let (done, signal) = &*self.release;
+            let guard = done.lock().unwrap();
+            drop(signal.wait_while(guard, |done| !*done).unwrap());
+            panic!("injected collector failure");
+        }
+        fn in_setup_mode(&self) -> bool {
+            false
+        }
+        fn database_ready(&self) -> Option<bool> {
+            Some(true)
+        }
+    }
+
+    let source = Arc::new(ScrapeGate {
+        started: Semaphore::new(0),
+        release: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+    });
+    let router = routes(new_ops(FileDb::empty()), source.clone());
+    let a = tokio::spawn({
+        let router = router.clone();
+        async move { get(&router, "/metrics").await }
+    });
+    let b = tokio::spawn({
+        let router = router.clone();
+        async move { get(&router, "/metrics").await }
+    });
+    source.started.acquire_many(2).await.unwrap().forget();
+    let over = get(&router, "/metrics").await;
+    let (done, signal) = &*source.release;
+    *done.lock().unwrap() = true;
+    signal.notify_all();
+    assert_eq!(over.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(a.await.unwrap().status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(b.await.unwrap().status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let head = router
+        .oneshot(
+            Request::builder()
+                .method("HEAD")
+                .uri("/api/usage")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(head.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(head.headers()[axum::http::header::ALLOW], "GET");
+}
+
+#[tokio::test]
+async fn maintenance_rejects_wrong_storage_and_duplicate_terminal_binding() {
+    struct Terminals;
+    #[async_trait]
+    impl TerminalReaper for Terminals {
+        async fn reap(&self, _: Duration, _: &CancellationToken) -> Result<()> {
+            panic!("a stopped owner must not reap terminals")
+        }
+    }
+    let db = FileDb::fixture();
+    let open = || {
+        crate::storage::open(
+            crate::boundary::config::Paths {
+                core: db.directory.path().to_path_buf(),
+                sessions: db.directory.path().join("sessions"),
+            },
+            CancellationToken::new(),
+        )
+    };
+    let storage = Arc::new(open().await.unwrap());
+    let another = FileDb::empty();
+    let wrong = Arc::new(
+        crate::storage::open(
+            crate::boundary::config::Paths {
+                core: another.directory.path().to_path_buf(),
+                sessions: another.directory.path().join("sessions"),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap(),
+    );
+    let invalid_config = config_from(
+        json!({"sessions":{"eviction":{"sweep_interval_seconds":0}}})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    let invalid = real_dependencies(&storage, invalid_config);
+    let deps = real_dependencies(&storage, config(true));
+    let ops = Ops::new(
+        deps.config.clone(),
+        deps.database.clone(),
+        db.read_lane(None),
+    )
+    .unwrap();
+    assert!(
+        matches!(Maintenance::new(ops.clone(), &invalid, vec![]), Err(e) if e.kind == ErrorKind::InvalidInput)
+    );
+    let maintenance = Maintenance::new(ops, &deps, vec![]).unwrap();
+    assert_eq!(
+        maintenance.bind_storage(wrong.clone()).unwrap_err().kind,
+        ErrorKind::InvalidInput
+    );
+    maintenance.bind_terminals(Arc::new(Terminals)).unwrap();
+    assert_eq!(
+        maintenance
+            .bind_terminals(Arc::new(Terminals))
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    let stop = CancellationToken::new();
+    stop.cancel();
+    maintenance.run(stop).await.unwrap();
+    wrong.shutdown.shutdown().await.unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn aside_snapshot_uses_owner_totals_once_on_each_scrape() {
+    struct AsideOwner;
+    impl MetricsSource for AsideOwner {
+        fn snapshot(&self) -> RuntimeMetrics {
+            RuntimeMetrics::default()
+        }
+        fn in_setup_mode(&self) -> bool {
+            false
+        }
+        fn database_ready(&self) -> Option<bool> {
+            Some(true)
+        }
+        fn aside_counts(&self) -> Option<[AsideCounts; 2]> {
+            Some([
+                AsideCounts {
+                    started: 5,
+                    success: 2,
+                    error: 1,
+                    cancelled: 1,
+                },
+                AsideCounts {
+                    started: 1,
+                    success: 0,
+                    error: 0,
+                    cancelled: 1,
+                },
+            ])
+        }
+    }
+    let ops = new_ops(FileDb::fixture());
+    ops.metrics.aside_started("btw");
+    ops.metrics.aside_finished("btw", "success");
+    let app = routes(ops, Arc::new(AsideOwner));
+    for _ in 0..2 {
+        let response = get(&app, "/metrics").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = String::from_utf8(body(response).await.to_vec()).unwrap();
+        for sample in [
+            "wing_aside_started_total{purpose=\"btw\"} 5",
+            "wing_aside_finished_total{purpose=\"btw\",outcome=\"success\"} 2",
+            "wing_aside_finished_total{purpose=\"other\",outcome=\"cancelled\"} 1",
+            "wing_aside_started_total{purpose=\"dream\"} 0",
+            "# TYPE wing_aside_finished_total counter",
+        ] {
+            assert_eq!(
+                text.lines().filter(|line| *line == sample).count(),
+                1,
+                "{sample}"
+            );
+        }
+    }
 }

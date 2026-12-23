@@ -27,7 +27,7 @@ use crate::{
         tools::{ToolExecutor, ToolOutput, ToolRequest},
     },
     config::RuntimeConfigSource,
-    services::ops::Ops,
+    services::{dream::DreamService, ops::Ops},
     storage::Storage,
 };
 
@@ -37,17 +37,32 @@ pub(super) struct Native {
     pub(super) agents: Arc<Factory>,
     pub(super) storage: Arc<Storage>,
     pub(super) tools: Arc<dyn crate::boundary::tools::ToolExecutor>,
+    dream: Arc<DreamService>,
+}
+
+pub struct IntegratedServices {
+    pub memory: Option<Arc<dyn crate::boundary::services::MemoryAccess>>,
+    pub wake: Arc<dyn WakeEvents>,
+    pub ops: Arc<Ops>,
+    pub tools: Arc<crate::tools::Tools>,
+    pub dream: Arc<DreamService>,
+    pub aside_metrics: Arc<agent::aside::Metrics>,
 }
 
 pub fn new_integrated(
     storage: Arc<Storage>,
     config: Arc<RuntimeConfigSource>,
     mut agent: AgentDependencies,
-    memory: Option<Arc<dyn crate::boundary::services::MemoryAccess>>,
-    wake: Arc<dyn WakeEvents>,
-    ops: Arc<Ops>,
-    tools: Arc<crate::tools::Tools>,
+    services: IntegratedServices,
 ) -> Result<Arc<Sessions>> {
+    let IntegratedServices {
+        memory,
+        wake,
+        ops,
+        tools,
+        dream,
+        aside_metrics,
+    } = services;
     let owner = Arc::new(Owner {
         core: OnceLock::new(),
         ops: ops.clone(),
@@ -59,7 +74,7 @@ pub fn new_integrated(
     agent.tools = tool_bridge.clone();
     let source = agent.config.clone();
     let cache = agent.cache.clone();
-    let agents = agent::new_staged(agent, config.clone(), owner.clone());
+    let agents = agent::new_staged(agent, config.clone(), owner.clone(), aside_metrics);
     let deps = SessionDependencies {
         file_store: storage.file.clone(),
         memory_store: storage.memory.clone(),
@@ -80,6 +95,7 @@ pub fn new_integrated(
             agents,
             storage,
             tools: tool_bridge.clone(),
+            dream,
         }),
     );
     let _ = owner.core.set(Arc::downgrade(&sessions.core));
@@ -198,13 +214,35 @@ impl Core {
     pub(super) async fn open_agent(
         &self,
         session: AgentSession,
+        file_backed: bool,
         cancel: &CancellationToken,
     ) -> Result<OpenedAgent> {
         let (agent, native, hydration) = if let Some(native) = &self.native {
             OPENING
                 .scope((session.session_id.clone(), Mutex::default()), async {
+                    let files = session.files.clone();
+                    let events = session.events.clone();
+                    let session_id = session.session_id.clone();
                     let runtime = native.agents.open_controlled(session, cancel).await?;
                     let control = runtime.session_control();
+                    let snapshot = Arc::downgrade(&control);
+                    if let Some(dream) =
+                        native
+                            .dream
+                            .session(session_id, file_backed, events, move || {
+                                snapshot
+                                    .upgrade()
+                                    .ok_or_else(|| {
+                                        error(
+                                            ErrorKind::Unavailable,
+                                            "Dream agent generation is closed",
+                                        )
+                                    })?
+                                    .dream_snapshot(files.clone())
+                            })
+                    {
+                        let _ = control.dream.set(Arc::new(dream));
+                    }
                     let hydration =
                         OPENING.with(|(_, value)| std::mem::take(&mut *value.lock().unwrap()));
                     Ok::<_, crate::boundary::GatewayError>((

@@ -1,6 +1,9 @@
 use std::{
     collections::{BTreeSet, VecDeque},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -534,13 +537,28 @@ pub(super) struct Refresh {
 
 type Control = Arc<Mutex<super::native::InstalledControl>>;
 
+pub(super) enum WakeHandoff {
+    Ask(Event),
+    Done(Event, PendingDone),
+}
+
+pub(super) struct PendingDone(Arc<AtomicUsize>);
+
+impl Drop for PendingDone {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 pub(super) struct Bus {
     pub(super) subscribers: Hub<Delivery, Filter>,
     state: Arc<Mutex<State>>,
     list: Arc<ListHub>,
     id: String,
-    wake: mpsc::Sender<WakeSignal>,
+    wake: mpsc::Sender<WakeHandoff>,
+    wake_events: Arc<dyn WakeEvents>,
     ops: Option<Arc<crate::services::ops::Ops>>,
+    database: Option<crate::storage::database::DatabaseReadiness>,
     control: OnceLock<Control>,
 }
 
@@ -600,15 +618,23 @@ impl Bus {
     }
 
     fn send_delivery(&self, audience: &Audience, kind: &str, delivery: Delivery) {
-        self.subscribers
-            .publish(delivery, Delivery::size, |filter| match audience {
-                Audience::Session => filter
-                    .kinds
-                    .as_ref()
-                    .is_none_or(|kinds| kinds.contains(kind)),
-                Audience::Client(id) => filter.client_id == *id,
-                Audience::Global => true,
-            });
+        let started = Instant::now();
+        if let Some(ops) = &self.ops {
+            ops.metrics.event_published(kind);
+        }
+        let rejected =
+            self.subscribers
+                .publish(delivery, Delivery::size, |filter| match audience {
+                    Audience::Session => filter
+                        .kinds
+                        .as_ref()
+                        .is_none_or(|kinds| kinds.contains(kind)),
+                    Audience::Client(id) => filter.client_id == *id,
+                    Audience::Global => true,
+                });
+        if let Some(ops) = &self.ops {
+            ops.metrics.event_fanout(started.elapsed(), rejected);
+        }
     }
 }
 
@@ -650,12 +676,16 @@ impl EventSink for Bus {
                         mpsc::error::TrySendError::Full(()) => ErrorKind::Overloaded,
                         mpsc::error::TrySendError::Closed(()) => ErrorKind::Unavailable,
                     };
+                    drop(state);
+                    if let Err(error) = self.wake_events.report_rejected_ask(&self.id) {
+                        tracing::error!(session_id = self.id, %error, "Wake could not take ownership of rejected Ask");
+                    }
                     tracing::error!(session_id = self.id, request_id = %event.request_id, tool_call_id = id, ?kind, "Ask rejected before publication: wake handoff unavailable");
                     return Err(error(kind, "Ask wake handoff unavailable"));
                 }
             };
             state.asks.insert(id.into());
-            Some((slot, WakeSignal::Ask(event.clone())))
+            Some((slot, WakeHandoff::Ask(event.clone())))
         } else {
             None
         };
@@ -712,9 +742,6 @@ impl EventSink for Bus {
             }
             "context_stats" => state.stats = event.fields.clone(),
             "user_message_accepted" => {
-                if let Some(ops) = &self.ops {
-                    super::bridges::audit_accepted(ops, &self.id, &event);
-                }
                 state.count("user_messages", 1);
                 if str_field(&event.fields, "sender") == Some("user") {
                     state.count("human_messages", 1);
@@ -773,6 +800,15 @@ impl EventSink for Bus {
         {
             changed(&self.list, &self.id);
         }
+        if matches!(audience, Audience::Session)
+            && let Some(ops) = &self.ops
+        {
+            let durable = self
+                .database
+                .as_ref()
+                .is_none_or(|database| database.is_ready());
+            ops.observe_agent_event(&event, durable);
+        }
         if event.kind != "llm_call_finished" {
             self.send(&audience, event);
         }
@@ -823,6 +859,7 @@ pub(super) struct Live {
     pub(super) wake_worker: Mutex<Option<JoinHandle<Result<()>>>>,
     pub(super) wake_stop: CancellationToken,
     pub(super) wake_abort: CancellationToken,
+    pub(super) pending_done: Arc<AtomicUsize>,
     pub(super) ops: Option<Arc<crate::services::ops::Ops>>,
 }
 
@@ -831,8 +868,10 @@ impl Live {
         state: Arc<Mutex<State>>,
         list: Arc<ListHub>,
         id: String,
-        wake: mpsc::Sender<WakeSignal>,
+        wake: mpsc::Sender<WakeHandoff>,
+        wake_events: Arc<dyn WakeEvents>,
         ops: Option<Arc<crate::services::ops::Ops>>,
+        database: Option<crate::storage::database::DatabaseReadiness>,
     ) -> Arc<Bus> {
         Arc::new(Bus {
             subscribers: Hub::default(),
@@ -840,13 +879,26 @@ impl Live {
             list,
             id,
             wake,
+            wake_events,
             ops,
+            database,
             control: OnceLock::new(),
         })
     }
 
     pub(super) fn id(&self) -> &str {
         &self.stored.entry.id
+    }
+
+    pub(super) fn dream(&self) -> Option<Arc<crate::services::dream::DreamSession>> {
+        self.control
+            .lock()
+            .unwrap()
+            .native
+            .as_ref()?
+            .dream
+            .get()
+            .cloned()
     }
 
     pub(super) fn notify_list(&self) {
@@ -944,6 +996,9 @@ impl Live {
                 {
                     None
                 } else {
+                    if let Some(dream) = self.dream() {
+                        dream.start_turn();
+                    }
                     let messages = state.take_batch();
                     let context = messages[0].context.clone();
                     let cancel = self.stop.child_token();
@@ -1031,7 +1086,7 @@ impl Live {
     pub(super) async fn run_wake(
         self: Arc<Self>,
         wake: Arc<dyn WakeEvents>,
-        mut signals: mpsc::Receiver<WakeSignal>,
+        mut signals: mpsc::Receiver<WakeHandoff>,
     ) -> Result<()> {
         let mut closing_result = Ok(());
         loop {
@@ -1087,9 +1142,9 @@ impl Live {
         );
     }
 
-    async fn handoff(&self, wake: &dyn WakeEvents, signal: WakeSignal) -> Result<()> {
+    async fn handoff(&self, wake: &dyn WakeEvents, signal: WakeHandoff) -> Result<()> {
         let event = match &signal {
-            WakeSignal::Ask(event) | WakeSignal::TurnResult(event) => event,
+            WakeHandoff::Ask(event) | WakeHandoff::Done(event, _) => event,
         };
         let (request_id, kind, uuid) = (
             event.request_id.clone(),
@@ -1097,7 +1152,20 @@ impl Live {
             event.uuid.clone(),
         );
         let tool_call_id = str_field(&event.fields, "tool_call_id").map(str::to_owned);
-        let handoff = wake.accept(signal, &self.wake_abort);
+        let handoff = async {
+            match signal {
+                WakeHandoff::Ask(event) => {
+                    wake.accept(WakeSignal::Ask(event), &self.wake_abort).await
+                }
+                WakeHandoff::Done(event, pending) => {
+                    let mut pending = Some(pending);
+                    wake.accept_done(event, &self.wake_abort, &mut || {
+                        pending.take();
+                    })
+                    .await
+                }
+            }
+        };
         tokio::pin!(handoff);
         let result = match tokio::time::timeout(Duration::from_secs(5), &mut handoff).await {
             Ok(result) => result,
@@ -1116,7 +1184,11 @@ impl Live {
         result
     }
 
-    async fn finish_turn(&self, request: &str, outcome: Result<TurnOutcome>) -> Option<WakeSignal> {
+    async fn finish_turn(
+        &self,
+        request: &str,
+        outcome: Result<TurnOutcome>,
+    ) -> Option<WakeHandoff> {
         let mut gate = self.gate.serial.lock().await;
         let asides = {
             let state = self.state.lock().unwrap();
@@ -1236,7 +1308,7 @@ impl Live {
         }
     }
 
-    async fn failed_turn(&self, request: &str, detail: String) -> Option<WakeSignal> {
+    async fn failed_turn(&self, request: &str, detail: String) -> Option<WakeHandoff> {
         self.report_failed_turn(request, detail, true).await
     }
 
@@ -1245,7 +1317,7 @@ impl Live {
         request: &str,
         detail: String,
         persist: bool,
-    ) -> Option<WakeSignal> {
+    ) -> Option<WakeHandoff> {
         let mut report = event(
             self.id(),
             request,
@@ -1269,7 +1341,7 @@ impl Live {
         &self,
         mut result: Event,
         mut report: Option<Event>,
-    ) -> Option<WakeSignal> {
+    ) -> Option<WakeHandoff> {
         if let Some(event) = &mut report {
             let _ = self.persist_report(event).await;
         }
@@ -1325,17 +1397,10 @@ impl Live {
                 state.dirty = false;
             }
         }
+        self.pending_done.fetch_add(1, Ordering::Release);
+        let pending = PendingDone(self.pending_done.clone());
         let late = self.complete_state();
         self.report_dropped(&result.request_id, late);
-        self.bus.send(&Audience::Session, result.clone());
-        if let Some(report) = report {
-            self.bus.send(&Audience::Session, report);
-        }
-        if let Some(error) = settlement_error {
-            self.bus.send(&Audience::Session, error);
-        }
-        self.bus.send(&Audience::Session, done);
-        self.refresh_fenced(&result.request_id);
         if let Some(ops) = &self.ops {
             let elapsed = result
                 .fields
@@ -1349,7 +1414,33 @@ impl Live {
                 .unwrap_or_default();
             ops.metrics.turn_completed(subtype, elapsed, rounds);
         }
-        Some(WakeSignal::TurnResult(result))
+        self.bus.send(&Audience::Session, result.clone());
+        if let Some(report) = report {
+            self.bus.send(&Audience::Session, report);
+        }
+        if let Some(error) = settlement_error {
+            self.bus.send(&Audience::Session, error);
+        }
+        self.bus.send(&Audience::Session, done);
+        self.refresh_fenced(&result.request_id);
+        let idle = {
+            let state = self.state.lock().unwrap();
+            !state.fenced
+                && !state.closing
+                && !self.stop.is_cancelled()
+                && state.queue.is_empty()
+                && state.preparing.is_empty()
+                && state.idle_interrupts == 0
+                && state.compact.is_none()
+                && !state.compact_tool_update
+        };
+        if subtype == "success"
+            && idle
+            && let Some(dream) = self.dream()
+        {
+            dream.enter_idle();
+        }
+        Some(WakeHandoff::Done(result, pending))
     }
 
     pub(super) async fn persist_report(&self, event: &mut Event) -> Result<()> {
@@ -1478,12 +1569,12 @@ impl Live {
                 workers.await
             }
         };
-        self.bus.subscribers.close();
         let close = if let Some(agent) = self.agent.lock().await.take() {
             agent.close().await
         } else {
             Ok(())
         };
+        self.bus.subscribers.close();
         let flush = if flush_usage {
             super::operations::flush(self).await
         } else {

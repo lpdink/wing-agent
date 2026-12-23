@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, OnceLock, RwLock},
 };
 
 use async_trait::async_trait;
@@ -10,6 +10,7 @@ use crate::boundary::{
     CancellationToken, ErrorKind, GatewayError, Result,
     agent::{AgentControl, AgentRequestSnapshot, FeedbackAnswer},
     provider::{ModelProgress, StreamSnapshot},
+    storage::SessionFiles,
 };
 
 use super::{InstalledConfiguration, check_cancel, configuration::Updates};
@@ -55,6 +56,7 @@ pub struct SessionControl {
     pub(super) progress: RwLock<Option<Arc<dyn ModelProgress>>>,
     pub(super) request: RwLock<Option<PublishedRequest>>,
     pub(super) updates: Updates,
+    pub(crate) dream: OnceLock<Arc<crate::services::dream::DreamSession>>,
     pub(super) resources: Option<super::ResourceRefresh>,
 }
 
@@ -103,6 +105,35 @@ impl SessionControl {
             .filter(|request| !request.blocked)
             .map(|request| request.configuration.clone())
             .ok_or_else(no_request)
+    }
+
+    pub(crate) fn dream_snapshot(
+        &self,
+        files: Arc<dyn SessionFiles>,
+    ) -> Result<crate::services::dream::DreamSnapshot> {
+        let stored = self.request.read().unwrap();
+        let stored = stored
+            .as_ref()
+            .filter(|state| !state.blocked)
+            .ok_or_else(no_request)?;
+        let request = stored.snapshot();
+        Ok(crate::services::dream::DreamSnapshot {
+            message_uuid: request
+                .prefix
+                .messages
+                .last()
+                .and_then(|message| message.uuid.clone()),
+            workspace: stored
+                .configuration
+                .settings
+                .workspace
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            request,
+            files,
+            stream: true,
+            cache_probe: true,
+        })
     }
 
     pub(super) fn stored_prefix(&self) -> Result<crate::boundary::model::RequestSnapshot> {
@@ -230,17 +261,22 @@ impl AgentControl for SessionControl {
 
     fn request_snapshot(&self) -> Result<AgentRequestSnapshot> {
         let request = self.request.read().unwrap();
-        let request = &request
+        Ok(request
             .as_ref()
             .filter(|request| !request.blocked)
             .ok_or_else(no_request)?
-            .request;
-        Ok(AgentRequestSnapshot {
-            prefix: request.prefix.clone(),
-            model: request.model.clone(),
-            thinking: request.thinking,
-            reasoning_effort: request.reasoning_effort.clone(),
-        })
+            .snapshot())
+    }
+}
+
+impl PublishedRequest {
+    fn snapshot(&self) -> AgentRequestSnapshot {
+        AgentRequestSnapshot {
+            prefix: self.request.prefix.clone(),
+            model: self.request.model.clone(),
+            thinking: self.request.thinking,
+            reasoning_effort: self.request.reasoning_effort.clone(),
+        }
     }
 }
 

@@ -76,6 +76,16 @@ pub struct ModelCall {
 pub trait ModelProvider: Send + Sync {
     async fn generate(&self, request: ModelRequest, cancel: CancellationToken)
     -> Result<ModelCall>;
+
+    /// Associates the real outer request ID with this call's observations.
+    async fn generate_for_request(
+        &self,
+        request: ModelRequest,
+        _request_id: &str,
+        cancel: CancellationToken,
+    ) -> Result<ModelCall> {
+        self.generate(request, cancel).await
+    }
 }
 
 pub struct CacheObservation {

@@ -673,12 +673,28 @@ impl Core {
                 }
             }
             let retired = if update.agent.is_some() {
+                let dream = live.dream();
+                let transition = dream
+                    .as_deref()
+                    .map(|dream| dream.begin_rewind())
+                    .transpose()?;
                 let replacement = self
                     .open_replacement(live, settings.clone(), live.log.clone(), cancel)
                     .await?;
+                if let Some(transition) = &transition {
+                    transition.drain_writes().await;
+                }
                 if let Err(err) = commit_settings(live, &meta, cancel).await {
+                    if err.kind == ErrorKind::WriteUncertain
+                        && let Some(transition) = transition
+                    {
+                        transition.fence();
+                    }
                     close_replaced(live, replacement.agent).await;
                     return Err(err);
+                }
+                if let Some(transition) = transition {
+                    transition.commit();
                 }
                 install_agent(live, &mut owner, replacement)
             } else {
@@ -781,6 +797,7 @@ impl Core {
                 events: live.bus.clone(),
                 memory: self.deps.memory.clone(),
             },
+            live.stored.backend == "file",
             cancel,
         )
         .await
@@ -797,7 +814,8 @@ impl Core {
             ));
         }
         live.gate.check_generation(live.stored.generation())?;
-        {
+        let dream = live.dream();
+        let transition = {
             let mut state = live.state.lock().unwrap();
             if state.metadata_fenced {
                 return Err(error(
@@ -833,8 +851,13 @@ impl Core {
                     "session cannot be released while pinned",
                 ));
             }
+            let transition = dream
+                .as_deref()
+                .map(|dream| dream.try_release())
+                .transpose()?;
             state.closing = true;
-        }
+            transition
+        };
         let fenced = live.state.lock().unwrap().fenced;
         if !fenced && let Err(err) = flush(&live).await {
             live.state.lock().unwrap().closing = false;
@@ -846,6 +869,9 @@ impl Core {
                 session_id = live.id(),
                 "usage flush skipped while releasing a fenced session"
             );
+        }
+        if let Some(transition) = transition {
+            transition.commit();
         }
         let closed = live.close(!fenced).await;
         self.live.lock().unwrap().remove(live.id());
@@ -1312,19 +1338,35 @@ impl Core {
             check_cancel(cancel)?;
             let prepared = Arc::new(rewind::PreparedRewind::new(live.log.clone(), node));
             let settings = live.state.lock().unwrap().settings.clone();
+            let dream = live.dream();
+            let transition = dream
+                .as_deref()
+                .map(|dream| dream.begin_rewind())
+                .transpose()?;
             // Validate the prospective chain with the actual agent before writing its new tip.
             let replacement = self
                 .open_replacement(live, settings, prepared.clone(), cancel)
                 .await?;
+            if let Some(transition) = &transition {
+                transition.drain_writes().await;
+            }
             let committed = match check_cancel(cancel) {
                 Ok(()) => prepared.commit().await,
                 Err(err) => Err(err),
             };
             if let Err(err) = committed {
+                if err.kind == ErrorKind::WriteUncertain
+                    && let Some(transition) = transition
+                {
+                    transition.fence();
+                }
                 if let Err(close) = replacement.agent.close().await {
                     tracing::error!(session_id=live.id(), %close, "uncommitted rewind agent did not close cleanly");
                 }
                 return Err(err);
+            }
+            if let Some(transition) = transition {
+                transition.commit();
             }
             if let Some(previous) = install_agent(live, &mut agent, replacement) {
                 close_replaced(live, previous).await;
@@ -1404,6 +1446,9 @@ impl Core {
                     ErrorKind::Conflict,
                     "session is not idle; interrupt the running turn before compacting",
                 ));
+            }
+            if let Some(dream) = live.dream() {
+                dream.pause_idle_for_compaction();
             }
             state.compact = Some(operation.clone());
             state.compact_invalidated = false;
@@ -1490,6 +1535,9 @@ impl Core {
             let mut state = live.state.lock().unwrap();
             state.compact = None;
             state.compact_invalidated = false;
+        }
+        if let Some(dream) = live.dream() {
+            dream.resume_idle_after_compaction();
         }
         operation.finished.cancel();
         live.ready.notify_one();

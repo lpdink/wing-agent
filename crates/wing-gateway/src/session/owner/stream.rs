@@ -125,21 +125,31 @@ impl<T: Clone + Send + Sync + 'static, F: Send + 'static> Hub<T, F> {
             .any(|member| !member.cancel.is_cancelled())
     }
 
+    pub(super) fn subscriber_count(&self) -> u64 {
+        self.members
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|member| !member.cancel.is_cancelled() && !member.sender.is_closed())
+            .count() as u64
+    }
+
     pub(super) fn publish(
         &self,
         value: T,
         size: impl FnOnce(&T) -> usize,
         accepts: impl Fn(&F) -> bool,
-    ) {
+    ) -> u64 {
         let mut members = self.members.lock().unwrap();
         if !members
             .values()
             .any(|member| !member.cancel.is_cancelled() && accepts(&member.filter))
         {
-            return;
+            return 0;
         }
         let size = size(&value);
         let value = Arc::new(value);
+        let mut rejected = 0;
         members.retain(|_, member| {
             if member.cancel.is_cancelled() || member.sender.is_closed() {
                 return false;
@@ -156,10 +166,12 @@ impl<T: Clone + Send + Sync + 'static, F: Send + 'static> Hub<T, F> {
             if previous.saturating_add(size) > QUEUE_BYTES || member.sender.try_send(item).is_err()
             {
                 member.budget.lagged.store(true, Ordering::Release);
+                rejected += 1;
                 return false;
             }
             true
         });
+        rejected
     }
 
     pub(super) fn retire_lagged(&self) {

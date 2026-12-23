@@ -1,0 +1,97 @@
+{
+  "params": {
+    "since": "1900-01-01",
+    "until": "2026-02-03",
+    "group_by": "day",
+    "limit": 1
+  },
+  "count": 46055,
+  "first": {
+    "sessions": 0,
+    "user_messages": 0,
+    "human_messages": 0,
+    "llm_calls": 0,
+    "tool_calls": 0,
+    "tool_errors": 0,
+    "prompt_tokens": 0,
+    "completion_tokens": 0,
+    "cached_tokens": 0,
+    "llm_time_ms": 0,
+    "tool_time_ms": 0,
+    "key": "1900-01-01",
+    "label": null,
+    "parent_session_id": null
+  },
+  "last": {
+    "sessions": 0,
+    "user_messages": 0,
+    "human_messages": 0,
+    "llm_calls": 0,
+    "tool_calls": 0,
+    "tool_errors": 0,
+    "prompt_tokens": 0,
+    "completion_tokens": 0,
+    "cached_tokens": 0,
+    "llm_time_ms": 0,
+    "tool_time_ms": 0,
+    "key": "2026-02-03",
+    "label": null,
+    "parent_session_id": null
+  },
+  "activity": [
+    {
+      "sessions": 2,
+      "user_messages": 3,
+      "human_messages": 1,
+      "llm_calls": 2,
+      "tool_calls": 2,
+      "tool_errors": 1,
+      "prompt_tokens": 125,
+      "completion_tokens": 6,
+      "cached_tokens": 4,
+      "llm_time_ms": 62,
+      "tool_time_ms": 14,
+      "key": "2026-02-01",
+      "label": null,
+      "parent_session_id": null
+    },
+    {
+      "sessions": 1,
+      "user_messages": 0,
+      "human_messages": 0,
+      "llm_calls": 2,
+      "tool_calls": 0,
+      "tool_errors": 0,
+      "prompt_tokens": 13,
+      "completion_tokens": 6,
+      "cached_tokens": 4,
+      "llm_time_ms": 62,
+      "tool_time_ms": 0,
+      "key": "2026-02-02",
+      "label": null,
+      "parent_session_id": null
+    }
+  ],
+  "wire": {
+    "range": {
+      "since": "1900-01-01",
+      "until": "2026-02-03",
+      "data_since": "2026-02-01"
+    },
+    "group_by": "day",
+    "totals": {
+      "sessions": 2,
+      "user_messages": 3,
+      "human_messages": 1,
+      "llm_calls": 4,
+      "tool_calls": 2,
+      "tool_errors": 1,
+      "prompt_tokens": 138,
+      "completion_tokens": 12,
+      "cached_tokens": 8,
+      "llm_time_ms": 124,
+      "tool_time_ms": 14
+    },
+    "truncated": false
+  }
+}

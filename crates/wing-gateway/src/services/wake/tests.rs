@@ -6,7 +6,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -979,6 +979,7 @@ async fn failed_archive_write_leaves_a_visible_failure_and_blocks_timer() {
     db.sql("CREATE TRIGGER deny_cancel BEFORE UPDATE OF state ON wake_trigger WHEN NEW.state='canceled' BEGIN SELECT RAISE(ABORT,'deny'); END").await;
     let failed = request(service, "/api/wake/cancel", Some(json!({"id":id(&timer)}))).await;
     assert_eq!(failed.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(service.error_counts()[0], ("write_lost", 1));
     assert_eq!(row(service, id(&timer)).await["state"], "active");
     assert!(
         service
@@ -1039,7 +1040,10 @@ async fn unavailable_and_unconfirmed_db_operations_stay_distinct_from_absence() 
     db.offline.store(false, Ordering::Release);
     db.drop_receipt.store(true, Ordering::Release);
     let store = Store(db);
-    let error = store.cancel(101).await.unwrap_err();
+    let error = store
+        .cancel(101, Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::WriteUncertain);
 }
 
@@ -1682,13 +1686,18 @@ async fn startup_with_a_directory_for_wing_db_leaves_wake_disarmed() {
     service.attach_sessions(sessions.clone()).unwrap();
     let run = Running::start(service).await;
     assert!(run.service.local().disabled);
-    assert_eq!(
+    let cancel = CancellationToken::new();
+    for event in ["done", "ask"] {
         run.service
-            .accept(signal("done", "source"), &CancellationToken::new())
+            .accept(signal(event, "source"), &cancel)
             .await
-            .unwrap_err()
-            .kind,
-        ErrorKind::Unavailable
+            .unwrap();
+    }
+    run.service.report_rejected_ask("source").unwrap();
+    assert!(sessions.contents().is_empty());
+    assert_eq!(
+        run.service.error_counts(),
+        [("write_lost", 0), ("dispatch_failed", 0)]
     );
     assert_eq!(
         request(
@@ -1776,4 +1785,120 @@ async fn queued_downstream_done_holds_its_parent_before_any_claim() {
         .collect();
     assert_eq!(root.len(), 1);
     assert!(root[0].content.contains("latest result"));
+}
+
+#[tokio::test]
+async fn rejected_ask_revokes_pending_delivery_and_settles_before_shutdown() {
+    let (_dir, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    let gate = Gate::new("target", false);
+    *sessions.gate.lock().unwrap() = Some(gate.clone());
+    let run = Running::launch(db.clone(), &sessions).await;
+    let combined = create(&run.service, session("source", "target")).await;
+    let done_only = create(
+        &run.service,
+        json!({
+            "kind":"session", "target_session_id":"other", "source_session_id":"source", "on_events":"done"
+        }),
+    )
+    .await;
+    emit(&run.service, "ask", "source").await;
+    tokio::time::timeout(TIMEOUT, gate.entered.notified())
+        .await
+        .unwrap();
+    let rejected = run.service.clone();
+    rejected.report_rejected_ask("source").unwrap();
+    run.stop().await;
+    assert_eq!(
+        rejected.report_rejected_ask("source").unwrap_err().kind,
+        ErrorKind::Unavailable
+    );
+    let reopened = Running::launch(db, &sessions).await;
+    let failed = row(&reopened.service, id(&combined)).await;
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["last_error"], "Ask rejected before Wake handoff");
+    assert_eq!(failed["fire_count"], 0);
+    assert_eq!(
+        row(&reopened.service, id(&done_only)).await["state"],
+        "active"
+    );
+    assert!(sessions.contents().is_empty());
+    reopened.stop().await;
+}
+
+#[tokio::test]
+async fn stalled_wake_admission_allows_another_source_and_reports_loss_write_on_stop() {
+    let (_dir, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    let gate = Gate::new("target", false);
+    *sessions.gate.lock().unwrap() = Some(gate.clone());
+    let run = Running::launch(db.clone(), &sessions).await;
+    let slow = create(&run.service, session("source", "target")).await;
+    let peer = create(&run.service, session("leaf", "other")).await;
+    emit(&run.service, "ask", "source").await;
+    tokio::time::timeout(TIMEOUT, gate.entered.notified())
+        .await
+        .unwrap();
+    let start = Instant::now();
+    emit(&run.service, "done", "leaf").await;
+    let peer = until_row(&run.service, id(&peer), |row| row["state"] == "done").await;
+    assert_eq!(peer["fire_count"], 1);
+    assert_eq!(row(&run.service, id(&slow)).await["fire_count"], 0);
+    eprintln!(
+        "Wake peer settled in {:?} with first admission held",
+        start.elapsed()
+    );
+    db.sql("CREATE TRIGGER denied BEFORE UPDATE OF state ON wake_trigger WHEN NEW.state='failed' BEGIN SELECT RAISE(ABORT,'denied'); END").await;
+    assert_eq!(
+        run.service.report_rejected_ask("").unwrap_err().kind,
+        ErrorKind::InvalidInput
+    );
+    run.service.report_rejected_ask("source").unwrap();
+    run.stop.cancel();
+    let failure = tokio::time::timeout(TIMEOUT, run.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(failure.kind, ErrorKind::Unavailable);
+    assert!(run.service.error_counts()[0].1 > 0);
+    assert_eq!(sessions.contents().len(), 1);
+}
+
+#[tokio::test]
+async fn archive_with_lost_committed_receipt_allows_registration_after_restore() {
+    let (_dir, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    let run = Running::launch(db.clone(), &sessions).await;
+    let incoming = create(&run.service, session("source", "target")).await;
+    let outgoing = create(&run.service, session("target", "other")).await;
+    sessions.set("target", WakeSessionState::Archived);
+    db.drop_write_receipt.store(true, Ordering::Release);
+    let already_cancelled = CancellationToken::new();
+    already_cancelled.cancel();
+    assert_eq!(
+        run.service
+            .cancel_for_session("target", &already_cancelled)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(row(&run.service, id(&incoming)).await["state"], "canceled");
+    assert_eq!(row(&run.service, id(&outgoing)).await["state"], "canceled");
+    assert_eq!(run.service.error_counts()[0].1, 1);
+    sessions.set(
+        "target",
+        WakeSessionState::Live {
+            will_run_again: false,
+        },
+    );
+    let active = create(&run.service, session("source", "target")).await;
+    assert_ne!(id(&incoming), id(&active));
+    emit(&run.service, "done", "source").await;
+    assert_eq!(
+        until_row(&run.service, id(&active), |row| row["state"] == "done").await["fire_count"],
+        1
+    );
+    assert_eq!(sessions.contents().len(), 1);
+    run.stop().await;
 }

@@ -1,6 +1,9 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -215,7 +218,7 @@ impl Store {
         }, cancel).await
     }
 
-    pub(super) async fn cancel(&self, id: i64) -> Result<Option<bool>> {
+    pub(super) async fn cancel(&self, id: i64, attempted: Arc<AtomicBool>) -> Result<Option<bool>> {
         self.write(move |tx| {
             let state = tx
                 .query_row("SELECT state FROM wake_trigger WHERE id=?1", [id], |row| {
@@ -223,6 +226,7 @@ impl Store {
                 })
                 .optional()?;
             if state.as_deref() == Some("active") {
+                attempted.store(true, Ordering::Release);
                 tx.execute(
                     "UPDATE wake_trigger SET state='canceled', next_fire_at_ms=NULL WHERE id=?1",
                     [id],
@@ -234,13 +238,34 @@ impl Store {
         .await
     }
 
-    pub(super) async fn archive(&self, sid: String) -> Result<usize> {
-        self.write(move |tx| {
-            tx.execute(
-            "UPDATE wake_trigger SET state='canceled', next_fire_at_ms=NULL WHERE state='active'
-             AND (source_session_id=?1 OR target_session_id=?1)", [sid],
+    pub(super) async fn archive(&self, sid: String) -> (Result<usize>, Option<usize>) {
+        let (count, mut witnessed) = oneshot::channel();
+        let result = self
+            .write(move |tx| {
+                let changed = tx.execute(
+                "UPDATE wake_trigger SET state='canceled', next_fire_at_ms=NULL WHERE state='active'
+                 AND (source_session_id=?1 OR target_session_id=?1)",
+                [sid],
+            )?;
+                let _ = count.send(changed);
+                Ok(changed)
+            })
+            .await;
+        (result, witnessed.try_recv().ok())
+    }
+
+    pub(super) async fn has_active_for_session(&self, sid: String) -> Result<bool> {
+        self.execute(
+            move |conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM wake_trigger WHERE state='active'
+                 AND (source_session_id=?1 OR target_session_id=?1))",
+                    [sid],
+                    |row| row.get(0),
+                )
+            },
+            &CancellationToken::new(),
         )
-        })
         .await
     }
 

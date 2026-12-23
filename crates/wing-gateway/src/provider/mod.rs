@@ -271,8 +271,30 @@ impl ModelProvider for Provider {
         request: ModelRequest,
         cancel: CancellationToken,
     ) -> Result<ModelCall> {
-        let ProviderCall { frames, progress } =
-            self.generate_call(request, None, cancel, false).await?;
+        self.generate_model_frames(request, None, cancel).await
+    }
+
+    async fn generate_for_request(
+        &self,
+        request: ModelRequest,
+        request_id: &str,
+        cancel: CancellationToken,
+    ) -> Result<ModelCall> {
+        self.generate_model_frames(request, Some(request_id.to_owned()), cancel)
+            .await
+    }
+}
+
+impl Provider {
+    async fn generate_model_frames(
+        &self,
+        request: ModelRequest,
+        request_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<ModelCall> {
+        let ProviderCall { frames, progress } = self
+            .generate_call(request, request_id, cancel, false)
+            .await?;
         let frames = frames.filter_map(|frame| {
             std::future::ready(match frame {
                 Ok(ProviderFrame::Model(frame)) => Some(Ok(frame)),

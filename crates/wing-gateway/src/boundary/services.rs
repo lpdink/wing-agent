@@ -52,6 +52,26 @@ pub enum WakeSignal {
 pub trait WakeEvents: Send + Sync {
     /// Confirms bounded handoff of a complete live signal or reports an explicit failure.
     async fn accept(&self, signal: WakeSignal, cancel: &CancellationToken) -> Result<()>;
+    /// Transfers locally pending Done intent at the receiver's admission boundary.
+    async fn accept_done(
+        &self,
+        signal: Event,
+        cancel: &CancellationToken,
+        transferred: &mut (dyn FnMut() + Send),
+    ) -> Result<()> {
+        let result = self.accept(WakeSignal::TurnResult(signal), cancel).await;
+        transferred();
+        result
+    }
+
+    /// Records local Ask rejection without publishing a successful Ask signal.
+    fn report_rejected_ask(&self, _session_id: &str) -> Result<()> {
+        Err(super::GatewayError::new(
+            super::ErrorKind::Unavailable,
+            "Ask loss owner is unavailable",
+        ))
+    }
+
     /// Cancels active triggers targeting or sourced from a session after archive commits.
     async fn cancel_for_session(
         &self,

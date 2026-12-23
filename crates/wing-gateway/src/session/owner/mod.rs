@@ -45,7 +45,7 @@ use self::{
 };
 
 pub use bridges::{FeedbackDelivery, SessionBridges};
-pub use native::new_integrated;
+pub use native::{IntegratedServices, new_integrated};
 
 pub struct Sessions {
     core: Arc<Core>,
@@ -220,12 +220,14 @@ fn archived(id: &str) -> GatewayError {
 }
 
 impl Sessions {
-    pub(crate) fn live_counts(&self) -> ([u64; 3], u64) {
+    pub(crate) fn operational_counts(&self) -> ([u64; 3], u64, u64) {
         use crate::boundary::session::SessionStatus;
         let live: Vec<_> = self.core.live.lock().unwrap().values().cloned().collect();
         let mut counts = [0; 3];
         let mut asks = 0;
+        let mut subscribers = self.core.list.subscriber_count();
         for live in live {
+            subscribers += live.bus.subscribers.subscriber_count();
             let state = live.state.lock().unwrap();
             let index = match state.status() {
                 SessionStatus::Idle => 0,
@@ -236,7 +238,7 @@ impl Sessions {
             counts[index] += 1;
             asks += state.asks.len() as u64;
         }
-        (counts, asks)
+        (counts, asks, subscribers)
     }
 
     pub(crate) async fn drain_archives(&self) {
@@ -639,7 +641,11 @@ impl Core {
             self.list.clone(),
             id.clone(),
             wake_tx,
+            self.deps.wake.clone(),
             self.bridges.ops.clone(),
+            self.native
+                .as_ref()
+                .map(|native| native.storage.database_readiness()),
         );
         let opened = self
             .open_agent(
@@ -651,6 +657,7 @@ impl Core {
                     events: bus.clone(),
                     memory: self.deps.memory.clone(),
                 },
+                resolved.backend == "file",
                 cancel,
             )
             .await?;
@@ -670,6 +677,7 @@ impl Core {
             wake_worker: Mutex::default(),
             wake_stop: CancellationToken::new(),
             wake_abort: CancellationToken::new(),
+            pending_done: Arc::default(),
             ops: self.bridges.ops.clone(),
         });
         if creating {
@@ -1077,6 +1085,9 @@ impl Sessions {
                     state.require_open().map(|()| {
                         live.bus.send(&Audience::Session, event(live.id(), &request_id, "delivered", Document::new(), false));
                         let queued = state.enqueue(message);
+                        if let Some(dream) = live.dream() {
+                            dream.leave_idle();
+                        }
                         state.touched = std::time::Instant::now();
                         live.bus.send(
                             &Audience::Session,
@@ -1101,13 +1112,14 @@ impl Sessions {
         let id = session_id.to_owned();
         self.admit(cancel, true, move |core, cancel| async move {
             let live = core.require_live(&id, &cancel).await?;
-            let (idle, controls, turn) = {
+            let (idle, controls, turn, dream_interrupt) = {
                 let mut state = live.state.lock().unwrap();
                 if state.closing {
                     return Err(error(ErrorKind::Conflict, "session is closing"));
                 }
                 let dropped = state.drop_queue();
                 state.idle_interrupts += 1;
+                let dream_interrupt = live.dream().map(|dream| dream.interrupting());
                 let controls: Vec<_> = state
                     .compact
                     .iter()
@@ -1122,9 +1134,9 @@ impl Sessions {
                     active.interrupted = true;
                     let finished = active.finished.clone();
                     active.cancel.cancel();
-                    (None, controls, Some(finished))
+                    (None, controls, Some(finished), dream_interrupt)
                 } else {
-                    (Some(dropped), controls, None)
+                    (Some(dropped), controls, None, dream_interrupt)
                 }
             };
             let settled = async {
@@ -1168,6 +1180,7 @@ impl Sessions {
                     }
                 }
             };
+            drop(dream_interrupt);
             live.state.lock().unwrap().idle_interrupts -= 1;
             live.ready.notify_one();
             outcome
@@ -1451,7 +1464,8 @@ impl Sessions {
                     && !state.fenced
                     && (state.active.is_some()
                         || !state.queue.is_empty()
-                        || !state.asks.is_empty()),
+                        || !state.asks.is_empty()
+                        || live.pending_done.load(std::sync::atomic::Ordering::Acquire) != 0),
             }
         }
         if let Some(live) = self.core.live(session_id) {

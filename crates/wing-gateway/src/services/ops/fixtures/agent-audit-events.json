@@ -1,0 +1,56 @@
+[
+  {
+    "created_at": "2025-05-02T03:04:05",
+    "type": "user_message_accepted",
+    "session_id": "audit-source",
+    "request_id": "request",
+    "content": "prompt",
+    "origin_request_id": "",
+    "sender": "wake",
+    "origin_session_id": "wake-source"
+  },
+  {
+    "created_at": "2025-05-02T03:04:05",
+    "type": "tool_call_result",
+    "session_id": "audit-source",
+    "request_id": "request",
+    "tool_name": "Bash",
+    "tool_args": {},
+    "tool_call_id": "executed",
+    "tool_result": "output",
+    "tool_success": true,
+    "model": "",
+    "tool_media": [],
+    "duration_ms": 12
+  },
+  {
+    "created_at": "2025-05-02T03:04:05",
+    "type": "tool_call_result",
+    "session_id": "audit-source",
+    "request_id": "request",
+    "tool_name": "Bash",
+    "tool_args": {},
+    "tool_call_id": "rejected",
+    "tool_result": "output",
+    "tool_success": false,
+    "model": "",
+    "tool_media": []
+  },
+  {
+    "created_at": "2025-05-02T03:04:05",
+    "type": "llm_call_metrics",
+    "session_id": "audit-source",
+    "request_id": "request",
+    "model": "model-one",
+    "provider": "provider-one",
+    "prompt_tokens": 13,
+    "completion_tokens": 5,
+    "cached_tokens": 3,
+    "first_chunk_rt_ms": 3.0,
+    "tokens_per_sec": 4.0,
+    "stop_reason": "stop",
+    "duration_ms": 15,
+    "cache_verdict": "hit",
+    "cache_diverged": ""
+  }
+]

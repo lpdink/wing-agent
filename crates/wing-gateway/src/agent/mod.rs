@@ -76,8 +76,9 @@ pub(crate) fn new_staged(
     deps: AgentDependencies,
     source: Arc<crate::config::RuntimeConfigSource>,
     owner: Arc<dyn compact::HistoryOwner>,
+    aside_metrics: Arc<aside::Metrics>,
 ) -> Arc<Factory> {
-    let mut factory = Factory::new(deps, None, Arc::default());
+    let mut factory = Factory::new(deps, None, aside_metrics);
     factory.resources = Some(source);
     factory.owner = Some(owner);
     factory.reload_resources_explicitly = true;
@@ -456,6 +457,9 @@ impl Agent for Runtime {
     }
 
     async fn close(mut self: Box<Self>) -> Result<()> {
+        if let Some(dream) = self.control.dream.get() {
+            dream.close().await;
+        }
         self.control.updates.close();
         self.control.clear_request();
         self.control.set_progress(None);
@@ -1014,6 +1018,9 @@ impl Runtime {
         generation_settings: &AgentSettings,
         cancel: &CancellationToken,
     ) -> Result<Vec<Execution>> {
+        let dream_confirmed = generated.dream_call_confirmed(&calls)
+            && calls.len() == executions.len()
+            && executions.iter().all(|execution| !execution.interrupted);
         let calls_count = calls.len();
         let model = generation_settings.model.model_name.clone();
         let workspace = generation_settings.workspace.clone();
@@ -1056,6 +1063,9 @@ impl Runtime {
                 error.detail = cause.detail.clone();
             }
             return Err(error);
+        }
+        if dream_confirmed && let Some(dream) = self.control.dream.get() {
+            dream.main_call_committed();
         }
         self.control.set_progress(None);
         if let Some(tokens) = prompt_tokens {

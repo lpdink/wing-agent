@@ -119,6 +119,16 @@ impl Generated {
         blocks
     }
 
+    pub(super) fn dream_call_confirmed(&self, calls: &[ToolCall]) -> bool {
+        match self.stop_reason.as_deref() {
+            Some("stop" | "end_turn" | "stop_sequence") => {
+                !self.attempted_tools && calls.is_empty()
+            }
+            Some("tool_calls" | "tool_use") => !calls.is_empty() && self.valid_calls(),
+            _ => false,
+        }
+    }
+
     fn valid_calls(&self) -> bool {
         let mut ids = HashSet::new();
         self.blocks.iter().all(|block| match block {
@@ -254,7 +264,7 @@ impl Runtime {
             .factory
             .deps
             .provider
-            .generate(
+            .generate_for_request(
                 ModelRequest {
                     snapshot: snapshot.prefix,
                     tail: None,
@@ -266,6 +276,7 @@ impl Runtime {
                     stream: true,
                     cache_probe: true,
                 },
+                &context.request_id,
                 child.clone(),
             )
             .await;
