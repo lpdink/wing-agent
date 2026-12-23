@@ -1,0 +1,111 @@
+use std::fmt;
+
+use tracing::{
+    Event, Id, Span, Subscriber,
+    field::{Field, Visit},
+    span::Attributes,
+};
+use tracing_subscriber::{
+    Layer,
+    fmt::{FmtContext, FormatEvent, FormatFields, format::Writer},
+    layer::Context,
+    registry::LookupSpan,
+};
+
+const CORRELATION: &str = "wing_session";
+
+pub fn session_span(session_id: &str, request_id: Option<&str>) -> Span {
+    tracing::info_span!(
+        CORRELATION,
+        session_id,
+        request_id = request_id.unwrap_or_default()
+    )
+}
+
+#[derive(Default)]
+struct Correlation {
+    session: String,
+    request: String,
+}
+
+impl Visit for Correlation {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        match field.name() {
+            "session_id" => self.session = display_id(value),
+            "request_id" => self.request = display_id(value),
+            _ => {}
+        }
+    }
+    fn record_debug(&mut self, _: &Field, _: &dyn fmt::Debug) {}
+}
+
+fn display_id(value: &str) -> String {
+    let mut display = String::new();
+    for ch in value.chars().take(256) {
+        if ch.is_control() {
+            display.extend(ch.escape_default());
+        } else {
+            display.push(ch);
+        }
+    }
+    display
+}
+
+pub struct CorrelationLayer;
+
+impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for CorrelationLayer {
+    fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+        if attrs.metadata().name() == CORRELATION
+            && let Some(span) = ctx.span(id)
+        {
+            let mut correlation = Correlation::default();
+            attrs.record(&mut correlation);
+            span.extensions_mut().insert(correlation);
+        }
+    }
+}
+
+pub struct CorrelationFormat;
+
+impl<S, N> FormatEvent<S, N> for CorrelationFormat
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+    N: for<'a> FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        ctx: &FmtContext<'_, S, N>,
+        mut writer: Writer<'_>,
+        event: &Event<'_>,
+    ) -> fmt::Result {
+        let meta = event.metadata();
+        write!(
+            writer,
+            "{} - {} - ",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+            meta.level()
+        )?;
+        if let Some(scope) = ctx.event_scope() {
+            for span in scope {
+                let extensions = span.extensions();
+                if let Some(correlation) = extensions.get::<Correlation>() {
+                    write!(writer, "[{}", correlation.session)?;
+                    if !correlation.request.is_empty() {
+                        write!(writer, " {}", correlation.request)?;
+                    }
+                    write!(writer, "] - ")?;
+                    break;
+                }
+            }
+        }
+        if let Some(file) = meta.file() {
+            let file = file
+                .rsplit_once("crates/wing-gateway/src/")
+                .map(|(_, path)| path)
+                .unwrap_or_else(|| file.rsplit('/').next().unwrap_or(file));
+            write!(writer, "wing/{file}:{} - ", meta.line().unwrap_or_default())?;
+        }
+        ctx.field_format().format_fields(writer.by_ref(), event)?;
+        writeln!(writer)
+    }
+}
