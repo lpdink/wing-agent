@@ -245,7 +245,7 @@ class _DailyFileHandler(logging.Handler):
         self, log_dir: Path, now: Callable[[], datetime] = datetime.now
     ) -> None:
         super().__init__()
-        self._log_dir = log_dir
+        self.directory = log_dir
         self._now = now
         self._day: date | None = None
         self._stream: IO[str] | None = None
@@ -269,12 +269,12 @@ class _DailyFileHandler(logging.Handler):
             except OSError:
                 pass
             self._stream = None
-        self._log_dir.mkdir(parents=True, exist_ok=True)
-        target = _daily_file(self._log_dir, day)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        target = _daily_file(self.directory, day)
         self._stream = target.open("a", encoding="utf-8")
         self._day = day
-        _update_new_symlink(self._log_dir, target)
-        _prune_old_logs(self._log_dir, day)
+        _update_new_symlink(self.directory, target)
+        _prune_old_logs(self.directory, day)
 
     def close(self) -> None:
         if self._stream is not None:
@@ -420,7 +420,7 @@ class _LogQueue(QueueHandler):
     ) -> bool:
         if (
             self.listener is None
-            or self.daily._log_dir != directory
+            or self.daily.directory != directory
             or self._now != now
         ):
             return False

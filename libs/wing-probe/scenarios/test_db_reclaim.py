@@ -23,6 +23,7 @@ from datetime import date
 from pathlib import Path
 
 import pytest
+from _log_helpers import wait_for_log
 
 from wing_probe import Probe, Turn, Usage, read_only_connect
 
@@ -40,9 +41,6 @@ RECLAIM_WITHIN_SECONDS = 60.0
 
 #: 等回收那行 INFO 落盘的时长上界（秒）。文件缩下去**不**代表日志已经写出来了。
 RECLAIM_LOG_WITHIN_SECONDS = 15.0
-
-#: 轮询日志的间隔（秒）。
-POLL_INTERVAL = 0.25
 
 
 def _bloat_and_drop(db_path: Path, *, bytes_: int = BLOAT_BYTES) -> None:
@@ -68,41 +66,6 @@ def _free_bytes(db_path: Path) -> int:
         free_pages = conn.execute("PRAGMA freelist_count").fetchone()[0]
         page_size = conn.execute("PRAGMA page_size").fetchone()[0]
     return int(free_pages) * int(page_size)
-
-
-def _log_files(probe: Probe) -> list[Path]:
-    """后端日志文件（``wing_*.log``；日志文件恒 DEBUG，不受 ``config.log.level`` 影响）。"""
-    return sorted((probe.env.wing_home / "core" / "logs").glob("wing_*.log"))
-
-
-def _logs_text(probe: Probe) -> str:
-    """把全部后端日志拼成一份文本（重启留下的前一个文件也在内）。"""
-    return "\n".join(
-        path.read_text(encoding="utf-8", errors="replace") for path in _log_files(probe)
-    )
-
-
-async def _wait_log_line(probe: Probe, needle: str, *, within: float) -> str:
-    """有界轮询后端日志直到出现 ``needle``。
-
-    守门意图是「命中回收**必须**留一行 INFO」，单点采样守不住它：``_reclaim_locked``
-    在 ``_truncate_wal``（文件此刻已经缩了）之后还要复检页账、构造 ``ReclaimResult``，
-    才 ``log.info("wing.db reclaimed: …")``。而 ``_wait_shrunk`` 一看到文件缩了就
-    立刻返回——单点读日志正好落在这几毫秒的窗口里，撞上就红。
-    """
-    deadline = time.monotonic() + within
-    text = _logs_text(probe)
-    while needle not in text:
-        if time.monotonic() >= deadline:
-            logs = _log_files(probe)
-            detail = "后端日志文件缺失" if not logs else f"{len(logs)} 个日志文件"
-            raise AssertionError(
-                f"{needle!r} 在 {within:g}s 内没出现在网关日志里（{detail}）：\n"
-                f"{text[-2000:] or '<日志为空>'}"
-            )
-        await asyncio.sleep(POLL_INTERVAL)
-        text = _logs_text(probe)
-    return text
 
 
 async def _wait_shrunk(db_path: Path, *, within: float) -> int:
@@ -168,9 +131,7 @@ async def test_restart_reclaims_the_free_pages(probe: Probe) -> None:
     assert version == version_before  # 回收不改 schema（不碰 MIGRATIONS）
 
     # 命中回收时留一行 INFO（日志文件恒 DEBUG，不受 config.log.level 影响）。
-    # 不能读一次就断言：文件缩下去的那一刻这行还没写（见 _wait_log_line）。
-    assert _log_files(probe), "后端日志文件缺失"
-    await _wait_log_line(probe, "wing.db reclaimed", within=RECLAIM_LOG_WITHIN_SECONDS)
+    await wait_for_log(probe, "wing.db reclaimed", within=RECLAIM_LOG_WITHIN_SECONDS)
 
     # 网关照常：健康检查与用量端点都 200
     health = await probe.driver_required.http.request("GET", "/api/health")

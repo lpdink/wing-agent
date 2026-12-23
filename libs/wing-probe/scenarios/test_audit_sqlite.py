@@ -21,6 +21,7 @@ import sqlite3
 from contextlib import closing
 
 import pytest
+from _log_helpers import wait_for_log
 
 from wing_probe import Probe, ToolCall, Turn, Usage, read_only_connect
 
@@ -122,11 +123,7 @@ async def test_unopenable_database_does_not_break_the_gateway(probe: Probe) -> N
     assert db_path.is_dir()
     assert not (probe.env.wing_home / "core" / "wing.db-wal").exists()
 
-    logs = sorted((probe.env.wing_home / "core" / "logs").glob("wing_*.log"))
-    assert logs, "后端日志文件缺失"
-    text = "\n".join(
-        path.read_text(encoding="utf-8", errors="replace") for path in logs
-    )
+    text = await wait_for_log(probe, f"disabled at {db_path.resolve()}:")
     assert "wing.db disabled" in text
 
 
