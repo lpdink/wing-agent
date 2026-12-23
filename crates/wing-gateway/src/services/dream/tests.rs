@@ -1779,7 +1779,7 @@ async fn assembled_services_share_live_memory_metrics_and_real_storage() {
     use crate::boundary::Shutdown;
     use crate::boundary::services::{ServiceDependencies, WakeEvents};
     use crate::services::{
-        ServiceAssembly, assemble, new_wake, open_memory_with_handle, ops,
+        ServiceAssembly, assemble, new_wake, open_memory_with_handle, open_service_storage, ops,
         ops::tests::{MaintenanceSessions, live},
         routes,
         tests::{Worker as Supervised, request, settled, subscribe, wire},
@@ -1794,19 +1794,25 @@ async fn assembled_services_share_live_memory_metrics_and_real_storage() {
     Arc::get_mut(&mut Arc::get_mut(&mut settings).unwrap().0)
         .unwrap()
         .effective["memory"]["index_history"] = json!(true);
-    let env = Env::new(settings).await;
-    let (files, _) = env.file(SID).await;
-    install_trace_history(&env.paths).await;
-    let core = env.paths.core.clone();
-    let provider = provider::new(env.config.clone()).unwrap();
-    let ledger = provider::cache_ledger(env.store.db.clone());
-    let (memory, handle) = open_memory_with_handle(env.config.clone(), env.store.memory_db.clone())
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        core: temp.path().join("core"),
+        sessions: temp.path().join("sessions"),
+    };
+    let cancel = CancellationToken::new();
+    let owned = open_service_storage(settings.clone(), paths.clone(), cancel.child_token())
         .await
         .unwrap();
-    let storage = Arc::new(env.store);
-    let read_port = FileDb::read_only(&core.join("wing.db"));
-    let ops = ops::Ops::new(env.config.clone(), storage.db.clone(), read_port).unwrap();
-    let wake = new_wake(env.config.clone(), storage.db.clone()).unwrap();
+    let memory = owned.memory();
+    let storage = owned.storage();
+    let entry = storage.file.claim(SID, &cancel).await.unwrap();
+    let files = storage.file.files(&entry, &cancel).await.unwrap();
+    install_trace_history(&paths).await;
+    let provider = provider::new(settings.clone()).unwrap();
+    let ledger = provider::cache_ledger(storage.db.clone());
+    let read_port = FileDb::read_only(&paths.core.join("wing.db"));
+    let ops = ops::Ops::new(settings.clone(), storage.db.clone(), read_port).unwrap();
+    let wake = new_wake(settings.clone(), storage.db.clone()).unwrap();
     let sessions = Sessions::standard();
     let maintenance = Arc::new(MaintenanceSessions {
         evicted: Semaphore::new(0),
@@ -1814,7 +1820,7 @@ async fn assembled_services_share_live_memory_metrics_and_real_storage() {
         flushed: false.into(),
     });
     let dependencies = || ServiceDependencies {
-        config: env.config.clone(),
+        config: settings.clone(),
         database: storage.db.clone(),
         history: storage.history.clone(),
         provider: provider.port.clone(),
@@ -1822,39 +1828,73 @@ async fn assembled_services_share_live_memory_metrics_and_real_storage() {
         maintenance: maintenance.clone(),
         memory: memory.port.clone(),
     };
-    let assembly = |sessions_root| ServiceAssembly {
-        storage: storage.clone(),
-        sessions_root,
-        memory: handle.clone(),
+    let assembly = |ops| ServiceAssembly {
+        storage: owned.clone(),
         cache: ledger.clone(),
-        ops: ops.clone(),
+        ops,
         metrics_source: live(),
         terminals: None,
     };
+    let second_paths = Paths {
+        core: temp.path().join("other-core"),
+        sessions: temp.path().join("other-history"),
+    };
+    let second = storage::open(second_paths.clone(), cancel.child_token())
+        .await
+        .unwrap();
+    let wrong_reads = FileDb::read_only(&second_paths.core.join("wing.db"));
+    let wrong_ops = ops::Ops::new(settings.clone(), storage.db.clone(), wrong_reads).unwrap();
+    assert_eq!(
+        assemble(dependencies(), wake.clone(), assembly(wrong_ops))
+            .await
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::InvalidInput
+    );
+    let mut wrong_history = dependencies();
+    wrong_history.history = second.history.clone();
+    assert_eq!(
+        assemble(wrong_history, wake.clone(), assembly(ops.clone()))
+            .await
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::InvalidInput
+    );
+    second.shutdown.shutdown().await.unwrap();
     let mut wrong = dependencies();
-    let (other, _) = open_memory_with_handle(env.config.clone(), storage.memory_db.clone())
+    let (other, _) = open_memory_with_handle(settings.clone(), storage.memory_db.clone())
         .await
         .unwrap();
     wrong.memory = other.port;
-    let wrong = assemble(wrong, wake.clone(), assembly(env.paths.sessions.clone())).await;
-    assert_eq!(wrong.err().unwrap().kind, ErrorKind::InvalidInput);
+    assert_eq!(
+        assemble(wrong, wake.clone(), assembly(ops.clone()))
+            .await
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::InvalidInput
+    );
     other.shutdown.shutdown().await.unwrap();
-    let missing = assemble(dependencies(), wake.clone(), assembly(core.join("missing"))).await;
-    assert_eq!(missing.err().unwrap().kind, ErrorKind::Unavailable);
-    let services = assemble(
-        dependencies(),
-        wake.clone(),
-        assembly(env.paths.sessions.clone()),
-    )
-    .await
-    .unwrap();
-    let repeated = assemble(
-        dependencies(),
-        wake.clone(),
-        assembly(env.paths.sessions.clone()),
-    )
-    .await;
-    assert_eq!(repeated.err().unwrap().kind, ErrorKind::Conflict);
+    let prepared = assembly(ops.clone())
+        .prepare(provider.port.clone())
+        .await
+        .unwrap();
+    let dream = prepared.dream().clone();
+    let services = prepared.attach(dependencies(), wake.clone()).unwrap();
+    assert!(Arc::ptr_eq(
+        services.memory_workers().unwrap().dream(),
+        &dream
+    ));
+    assert_eq!(
+        assemble(dependencies(), wake.clone(), assembly(ops.clone()))
+            .await
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::Conflict
+    );
     let bound = services.operational().unwrap();
     assert!(Arc::ptr_eq(&ops, &bound.ops));
     let app = routes(services.clone());
@@ -2044,10 +2084,10 @@ async fn assembled_services_share_live_memory_metrics_and_real_storage() {
     http_stop.cancel();
     server.await.unwrap().unwrap();
 
-    let reopened = storage::open(env.paths, CancellationToken::new())
+    let reopened = storage::open(paths, CancellationToken::new())
         .await
         .unwrap();
-    let memory = open_memory_with_dream(env.config, reopened.memory_db.clone())
+    let memory = open_memory_with_dream(settings, reopened.memory_db.clone())
         .await
         .unwrap()
         .0;

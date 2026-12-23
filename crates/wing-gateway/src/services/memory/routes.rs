@@ -16,12 +16,35 @@ use crate::boundary::{
 };
 
 use super::{
-    StorageFailure, failure,
+    ReadCounters, StorageFailure, failure,
     request::{BROWSE_FIELDS, ID_ERROR},
 };
 
 /// Registers Memory's public routes. Gateway authentication and setup guards belong to S0.
 pub fn routes(memory: Arc<dyn MemoryAccess>) -> Router<()> {
+    observed_routes(memory, None)
+}
+
+#[derive(Clone)]
+struct MemoryRoutes {
+    port: Arc<dyn MemoryAccess>,
+    counters: Option<Arc<ReadCounters>>,
+}
+
+impl MemoryRoutes {
+    async fn query(&self, options: Document, detail: bool) -> Result<Document, GatewayError> {
+        let response = self.port.query(options, &CancellationToken::new()).await?;
+        if let Some(counters) = &self.counters {
+            counters.record(&response, detail);
+        }
+        Ok(response)
+    }
+}
+
+pub(in crate::services) fn observed_routes(
+    port: Arc<dyn MemoryAccess>,
+    counters: Option<Arc<ReadCounters>>,
+) -> Router<()> {
     Router::new()
         .route("/api/memory", post(create))
         .route(
@@ -42,7 +65,7 @@ pub fn routes(memory: Arc<dyn MemoryAccess>) -> Router<()> {
             "/api/memory/{id}",
             get(get_one).patch(update).delete(delete),
         )
-        .with_state(memory)
+        .with_state(MemoryRoutes { port, counters })
 }
 
 struct HttpError(StatusCode, &'static str, String);
@@ -105,7 +128,23 @@ enum Body {
     Origin,
 }
 
-fn validate_body(body: &Document, shape: Body) -> Result<(), HttpError> {
+const PYTHON_INTEGER_DIGITS: usize = 4300;
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum PageField {
+    #[default]
+    Parsed,
+    IntegerOverflow,
+    Float,
+}
+
+#[derive(Default)]
+struct Pagination {
+    limit: PageField,
+    offset: PageField,
+}
+
+fn validate_body(body: &Document, shape: Body, page: &Pagination) -> Result<(), HttpError> {
     let required: &[&str] = match shape {
         Body::Create => &["summary", "content"],
         Body::Search => &["text"],
@@ -123,13 +162,24 @@ fn validate_body(body: &Document, shape: Body) -> Result<(), HttpError> {
     }
     let mut issues = Vec::new();
     for &key in &allowed {
+        if matches!(key, "limit" | "offset") {
+            let field = if key == "limit" {
+                page.limit
+            } else {
+                page.offset
+            };
+            if field == PageField::Float {
+                issues.push("Input should be a valid integer".into());
+                continue;
+            }
+        }
         match body.get(key) {
             None if required.contains(&key) => issues.push("Field required".into()),
             Some(value) if value.is_null() && !required.contains(&key) => {
                 issues.push("Value error, omit unused fields".into())
             }
             Some(Value::Object(origin)) if key == "origin" => {
-                if let Err(error) = validate_body(origin, Body::Origin) {
+                if let Err(error) = validate_body(origin, Body::Origin, &Pagination::default()) {
                     issues.push(error.2);
                 }
             }
@@ -200,7 +250,7 @@ async fn body(request: Request, shape: Body) -> Result<Document, HttpError> {
     }
     let raw: &RawValue =
         serde_json::from_slice(&bytes).map_err(|_| HttpError::validation("JSON decode error"))?;
-    let document = match raw.get().as_bytes()[0] {
+    let (mut document, page) = match raw.get().as_bytes()[0] {
         b'{' => parse_object(raw, shape)?,
         b'n' => return Err(HttpError::validation("Field required")),
         _ => {
@@ -209,64 +259,85 @@ async fn body(request: Request, shape: Body) -> Result<Document, HttpError> {
             ));
         }
     };
-    validate_body(&document, shape)?;
+    validate_body(&document, shape, &page)?;
+    let limit_overflow = page.limit == PageField::IntegerOverflow;
+    let offset_overflow = page.offset == PageField::IntegerOverflow;
+    if limit_overflow || offset_overflow {
+        super::request::Query::parse_page(&mut document, limit_overflow, offset_overflow)?;
+    }
     Ok(document)
 }
 
-fn parse_object(raw: &RawValue, shape: Body) -> Result<Document, HttpError> {
+fn parse_object(raw: &RawValue, shape: Body) -> Result<(Document, Pagination), HttpError> {
     let fields: IndexMap<String, &RawValue> =
         serde_json::from_str(raw.get()).map_err(|_| HttpError::validation("JSON decode error"))?;
-    fields
-        .into_iter()
-        .map(|(key, raw)| {
-            let token = raw.get();
-            let digits = token.strip_prefix('-').unwrap_or(token);
-            let value = if matches!(shape, Body::List | Body::Search)
-                && matches!(key.as_str(), "limit" | "offset")
-                && digits.bytes().all(|byte| byte.is_ascii_digit())
-            {
-                // Keep the integer type through request validation. An out-of-range value fails the domain check.
-                token
-                    .parse::<i64>()
-                    .map_or_else(|_| Value::from(u64::MAX), Value::from)
+    let mut pagination = Pagination::default();
+    let mut document = Document::new();
+    for (key, raw) in fields {
+        let token = raw.get();
+        let digits = token.strip_prefix('-').unwrap_or(token);
+        let integer = digits.bytes().all(|byte| byte.is_ascii_digit());
+        if integer && digits.len() > PYTHON_INTEGER_DIGITS {
+            return Err(HttpError(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "There was an error parsing the body".into(),
+            ));
+        }
+        if matches!(shape, Body::List | Body::Search) && matches!(key.as_str(), "limit" | "offset")
+        {
+            let flag = if key == "limit" {
+                &mut pagination.limit
             } else {
-                serde_json::from_str(token)
-                    .map_err(|_| HttpError::validation("JSON decode error"))?
+                &mut pagination.offset
             };
-            Ok((key, value))
-        })
-        .collect()
+            if integer {
+                match token.parse::<i64>() {
+                    Ok(number) => {
+                        document.insert(key, Value::from(number));
+                    }
+                    Err(_) => *flag = PageField::IntegerOverflow,
+                }
+                continue;
+            }
+            if digits.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                *flag = PageField::Float;
+                continue;
+            }
+        }
+        let value =
+            serde_json::from_str(token).map_err(|_| HttpError::validation("JSON decode error"))?;
+        document.insert(key, value);
+    }
+    Ok((document, pagination))
 }
 
 async fn create(
-    State(memory): State<Arc<dyn MemoryAccess>>,
+    State(memory): State<MemoryRoutes>,
     request: Request,
 ) -> Result<(StatusCode, Json<Value>), HttpError> {
     let options = body(request, Body::Create).await?;
     let created = memory
+        .port
         .write("create", options, &CancellationToken::new())
         .await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
 async fn list(
-    State(memory): State<Arc<dyn MemoryAccess>>,
+    State(memory): State<MemoryRoutes>,
     request: Request,
 ) -> Result<Json<Document>, HttpError> {
     let options = body(request, Body::List).await?;
-    Ok(Json(
-        memory.query(options, &CancellationToken::new()).await?,
-    ))
+    Ok(Json(memory.query(options, false).await?))
 }
 
 async fn search(
-    State(memory): State<Arc<dyn MemoryAccess>>,
+    State(memory): State<MemoryRoutes>,
     request: Request,
 ) -> Result<Json<Document>, HttpError> {
     let options = body(request, Body::Search).await?;
-    Ok(Json(
-        memory.query(options, &CancellationToken::new()).await?,
-    ))
+    Ok(Json(memory.query(options, false).await?))
 }
 
 fn invalid_decimal_id() -> HttpError {
@@ -285,13 +356,11 @@ async fn invalid_static_patch(request: Request) -> HttpError {
 }
 
 async fn get_one(
-    State(memory): State<Arc<dyn MemoryAccess>>,
+    State(memory): State<MemoryRoutes>,
     Path(id): Path<String>,
 ) -> Result<Json<Document>, HttpError> {
     let options = Document::from_iter([("id".into(), id_field(&id)?.into())]);
-    Ok(Json(
-        memory.query(options, &CancellationToken::new()).await?,
-    ))
+    Ok(Json(memory.query(options, true).await?))
 }
 
 fn patch_error(path: HttpError, body: Option<HttpError>) -> HttpError {
@@ -308,7 +377,7 @@ fn patch_error(path: HttpError, body: Option<HttpError>) -> HttpError {
 }
 
 async fn update(
-    State(memory): State<Arc<dyn MemoryAccess>>,
+    State(memory): State<MemoryRoutes>,
     Path(id): Path<String>,
     request: Request,
 ) -> Result<Json<Value>, HttpError> {
@@ -323,17 +392,19 @@ async fn update(
     };
     Ok(Json(
         memory
+            .port
             .write("update", options, &CancellationToken::new())
             .await?,
     ))
 }
 
 async fn delete(
-    State(memory): State<Arc<dyn MemoryAccess>>,
+    State(memory): State<MemoryRoutes>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, HttpError> {
     let options = Document::from_iter([("id".into(), id_field(&id)?.into())]);
     let id = memory
+        .port
         .write("delete", options, &CancellationToken::new())
         .await?;
     Ok(Json(json!({"id": id})))

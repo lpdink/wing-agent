@@ -191,12 +191,14 @@ impl Status {
 pub struct TraceIndexer {
     worker: Worker,
     started: CancellationToken,
+    running: std::sync::atomic::AtomicBool,
 }
 
 impl TraceIndexer {
     pub(super) fn new(memory: Arc<Memory>, root: Arc<str>, source: Arc<dyn HistorySource>) -> Self {
         Self {
             started: CancellationToken::new(),
+            running: std::sync::atomic::AtomicBool::new(false),
             worker: Worker {
                 store: store::Store { memory, root },
                 source,
@@ -210,13 +212,26 @@ impl TraceIndexer {
         self.worker.store.memory.trace_status.metrics()
     }
 
+    pub(in crate::services) fn check_running(&self) -> Result<()> {
+        if self.started.is_cancelled()
+            && self.running.load(std::sync::atomic::Ordering::Acquire)
+            && !self.worker.store.memory.stopping.is_cancelled()
+        {
+            return Ok(());
+        }
+        Err(GatewayError::new(
+            ErrorKind::Unavailable,
+            "Trace worker stopped",
+        ))
+    }
+
     pub(in crate::services) async fn wait_started(&self, stop: &CancellationToken) -> Result<()> {
         let closing = &self.worker.store.memory.stopping;
         tokio::select! {
             biased;
             () = stop.cancelled() => Err(GatewayError::new(ErrorKind::Cancelled, "Trace startup cancelled")),
             () = closing.cancelled() => Err(GatewayError::new(ErrorKind::Unavailable, "Memory has stopped")),
-            () = self.started.cancelled() => Ok(()),
+            () = self.started.cancelled() => self.check_running(),
         }
     }
 
@@ -231,6 +246,15 @@ impl TraceIndexer {
         if memory.stopping.is_cancelled() {
             return Ok(());
         }
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Running<'a>(&'a AtomicBool);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        self.running.store(true, Ordering::Release);
+        let _running_state = Running(&self.running);
         let token = stop.child_token();
         let drive = self.drive(&token, period);
         tokio::pin!(drive);

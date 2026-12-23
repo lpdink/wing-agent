@@ -796,6 +796,7 @@ impl Metrics {
             .and_then(Services::memory_workers)
             .map(|memory| memory.snapshot());
         let wake_errors = services.map(|services| services.wake().error_counts());
+        let reads = services.map(Services::memory_read_metrics);
         let mut output = String::new();
         for (index, spec) in SPECS.iter().enumerate() {
             let _ = writeln!(
@@ -811,6 +812,18 @@ impl Metrics {
                 .unwrap_or_else(|| self.series[index].lock().unwrap().clone());
             if let Some(memory) = &memory {
                 add_memory_samples(index, memory, &mut dynamic);
+            }
+            if let Some(reads) = reads
+                && (index == Family::MemoryReads as usize || index == Family::MemoryHits as usize)
+            {
+                for (source, read, hits) in reads {
+                    let count = if index == Family::MemoryReads as usize {
+                        read
+                    } else {
+                        hits
+                    };
+                    dynamic.insert(vec![source.into()], Sample::Integer(count.into()));
+                }
             }
             if index == Family::Errors as usize
                 && let Some(counts) = wake_errors
@@ -858,15 +871,6 @@ fn add_memory_samples(index: usize, memory: &MemoryMetrics, series: &mut Series)
     } else if index == Family::AsideFinished as usize {
         for (outcome, count) in memory.dream.aside_finished() {
             counter(vec!["dream".into(), outcome.into()], count);
-        }
-    } else if index == Family::MemoryReads as usize || index == Family::MemoryHits as usize {
-        for (source, reads, hits) in memory.reads {
-            let count = if index == Family::MemoryReads as usize {
-                reads
-            } else {
-                hits
-            };
-            counter(vec![source.into()], count);
         }
     } else if index == Family::TraceAttribution as usize
         && let Some(trace) = memory.trace

@@ -786,9 +786,8 @@ impl Drop for Worker<'_> {
     }
 }
 
-#[async_trait]
-impl BackgroundService for Audit {
-    async fn run(&self, stop: CancellationToken) -> Result<()> {
+impl Audit {
+    async fn write_pending(&self, stop: CancellationToken) -> Result<()> {
         {
             let mut queue = self.queue.lock().unwrap();
             if queue.progress.phase != Phase::New {
@@ -813,8 +812,14 @@ impl BackgroundService for Audit {
 }
 
 #[async_trait]
-impl Shutdown for Audit {
-    async fn shutdown(&self) -> Result<()> {
+impl BackgroundService for Audit {
+    async fn run(&self, stop: CancellationToken) -> Result<()> {
+        self.write_pending(stop).await
+    }
+}
+
+impl Audit {
+    async fn drain(&self) -> Result<()> {
         let mut receiver = self.progress.subscribe();
         self.close_admission();
         if matches!(receiver.wait_for(|p| p.phase == Phase::Closed).await,
@@ -826,6 +831,13 @@ impl Shutdown for Audit {
             ErrorKind::Unavailable,
             "audit shutdown included failed writes",
         ))
+    }
+}
+
+#[async_trait]
+impl Shutdown for Audit {
+    async fn shutdown(&self) -> Result<()> {
+        self.drain().await
     }
 }
 

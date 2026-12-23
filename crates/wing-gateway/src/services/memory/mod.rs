@@ -12,6 +12,7 @@ mod unicode15;
 
 pub use dream::DreamMemory;
 pub(super) use dream::{DreamNote, DreamOrigin, NoteText};
+pub(super) use routes::observed_routes;
 pub use routes::routes;
 pub use trace::{TraceIndexer, TraceMetrics};
 
@@ -156,8 +157,7 @@ fn report_failure(operation: &'static str, phase: &'static str, error: &GatewayE
 struct Memory {
     config: Arc<dyn ConfigSource>,
     db: Arc<dyn Database>,
-    reads: [AtomicU64; request::SOURCES.len()],
-    hits: [AtomicU64; request::SOURCES.len()],
+    counters: ReadCounters,
     index_history: bool,
     trace_status: trace::Status,
     trace_running: Mutex<()>,
@@ -225,14 +225,8 @@ impl MemoryHandle {
         self.0.assembled.store(false, Ordering::Release);
     }
 
-    pub(super) fn read_metrics(&self) -> [(&'static str, u64, u64); request::SOURCES.len()] {
-        std::array::from_fn(|i| {
-            (
-                request::SOURCES[i],
-                self.0.reads[i].load(Ordering::Relaxed),
-                self.0.hits[i].load(Ordering::Relaxed),
-            )
-        })
+    pub(super) fn read_metrics(&self) -> ReadMetrics {
+        self.0.counters.snapshot()
     }
 
     /// Use the file session root corresponding to the injected S2 history source.
@@ -280,8 +274,7 @@ pub async fn open_memory_with_handle(
     let handle = Arc::new(Memory {
         config,
         db,
-        reads: Default::default(),
-        hits: Default::default(),
+        counters: ReadCounters::default(),
         index_history,
         trace_status: trace::Status::new(index_history),
         trace_running: Mutex::new(()),
@@ -424,9 +417,8 @@ impl Memory {
 
 struct Port(Arc<Memory>);
 
-#[async_trait]
-impl MemoryAccess for Port {
-    async fn write(
+impl Port {
+    async fn write_note(
         &self,
         action: &str,
         options: Document,
@@ -445,7 +437,7 @@ impl MemoryAccess for Port {
             .await
     }
 
-    async fn query(&self, options: Document, cancel: &CancellationToken) -> Result<Document> {
+    async fn read_memory(&self, options: Document, cancel: &CancellationToken) -> Result<Document> {
         let request = request::Query::parse(options)?;
         let detail = matches!(request, request::Query::Get(_));
         let owner = self.0.clone();
@@ -456,15 +448,55 @@ impl MemoryAccess for Port {
                 sql::query(conn, request, owner.index_history, &warnings, cancel)
             })
             .await?;
-        // Only the validated page or detail returned to the caller contributes samples.
+        self.0.counters.record(&result, detail);
+        Ok(result)
+    }
+}
+
+#[async_trait]
+impl MemoryAccess for Port {
+    async fn write(
+        &self,
+        action: &str,
+        options: Document,
+        cancel: &CancellationToken,
+    ) -> Result<Value> {
+        self.write_note(action, options, cancel).await
+    }
+
+    async fn query(&self, options: Document, cancel: &CancellationToken) -> Result<Document> {
+        self.read_memory(options, cancel).await
+    }
+}
+
+pub(super) type ReadMetrics = [(&'static str, u64, u64); request::SOURCES.len()];
+
+#[derive(Default)]
+pub(super) struct ReadCounters {
+    reads: [AtomicU64; request::SOURCES.len()],
+    hits: [AtomicU64; request::SOURCES.len()],
+}
+
+impl ReadCounters {
+    pub(super) fn record(&self, result: &Document, detail: bool) {
+        // Read counts describe successful results, including the final page after lookahead is removed.
         if detail {
-            count_read(result.get("source"), &self.0.reads);
+            count_read(result.get("source"), &self.reads);
         } else if let Some(Value::Array(items)) = result.get("items") {
             for item in items {
-                count_read(item.get("source"), &self.0.hits);
+                count_read(item.get("source"), &self.hits);
             }
         }
-        Ok(result)
+    }
+
+    pub(super) fn snapshot(&self) -> ReadMetrics {
+        std::array::from_fn(|i| {
+            (
+                request::SOURCES[i],
+                self.reads[i].load(Ordering::Relaxed),
+                self.hits[i].load(Ordering::Relaxed),
+            )
+        })
     }
 }
 
@@ -477,9 +509,8 @@ fn count_read(source: Option<&Value>, counters: &[AtomicU64; request::SOURCES.le
     }
 }
 
-#[async_trait]
-impl Shutdown for Memory {
-    async fn shutdown(&self) -> Result<()> {
+impl Memory {
+    async fn drain(&self) -> Result<()> {
         {
             let _admission = self.admission.lock().await;
             self.stopping.cancel();
@@ -488,6 +519,13 @@ impl Shutdown for Memory {
         self.jobs.wait().await;
         let _trace_finished = self.trace_running.lock().await;
         Ok(())
+    }
+}
+
+#[async_trait]
+impl Shutdown for Memory {
+    async fn shutdown(&self) -> Result<()> {
+        self.drain().await
     }
 }
 

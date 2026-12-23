@@ -585,7 +585,11 @@ impl WakeService {
 
     async fn commit_cancel(&self, id: i64) -> Result<bool> {
         let _serial = self.mutation.lock().await;
-        let result = self.store.cancel(id).await;
+        let attempted = Arc::new(AtomicBool::new(false));
+        let result = self.store.cancel(id, attempted.clone()).await;
+        if result.is_err() && attempted.load(Ordering::Acquire) {
+            self.metrics.write_lost();
+        }
         if matches!(result, Ok(Some(_)))
             || matches!(&result, Err(error) if error.kind == ErrorKind::WriteUncertain)
         {
@@ -605,7 +609,6 @@ impl WakeService {
             if state.is_err() {
                 self.stall(id, "verify cancellation", result.as_ref().unwrap_err());
             }
-            self.metrics.write_lost();
             tracing::warn!(
                 trigger_id = id,
                 ?state,
@@ -617,22 +620,48 @@ impl WakeService {
 
     async fn commit_archive(&self, sid: String, generation: Uuid) -> Result<usize> {
         let _serial = self.mutation.lock().await;
-        match self.store.archive(sid.clone()).await {
-            Ok(count) => {
-                let mut local = self.local();
-                if local.archives.get(&sid) == Some(&generation) {
-                    local.archives.remove(&sid);
+        let (result, witnessed) = self.store.archive(sid.clone()).await;
+        let result = match result {
+            Err(error) if error.kind == ErrorKind::WriteUncertain => {
+                self.metrics.write_lost();
+                match self.store.has_active_for_session(sid.clone()).await {
+                    Ok(false) => {
+                        self.finish_archive(&sid, generation);
+                        return witnessed.ok_or(error);
+                    }
+                    Ok(true) => self.store.archive(sid.clone()).await.0,
+                    Err(check) => {
+                        tracing::warn!(
+                            session_id = sid,
+                            ?check,
+                            "wake: cannot confirm archive cancellation"
+                        );
+                        return Err(error);
+                    }
                 }
-                self.timers_changed.notify_one();
-                self.activity.advance();
+            }
+            result => result,
+        };
+        match result {
+            Ok(count) => {
+                self.finish_archive(&sid, generation);
                 Ok(count)
             }
             Err(error) => {
                 self.metrics.write_lost();
-                tracing::warn!(session_id = sid, error = ?error, "wake: archive cancellation did not commit");
+                tracing::warn!(session_id = sid, error = ?error, "wake: archive cancellation could not be confirmed");
                 Err(error)
             }
         }
+    }
+
+    fn finish_archive(&self, sid: &str, generation: Uuid) {
+        let mut local = self.local();
+        if local.archives.get(sid) == Some(&generation) {
+            local.archives.remove(sid);
+        }
+        self.timers_changed.notify_one();
+        self.activity.advance();
     }
 
     async fn run_control(&self, command: Control) {
@@ -797,9 +826,8 @@ impl WakeService {
     }
 }
 
-#[async_trait]
-impl WakeEvents for WakeService {
-    async fn accept(&self, signal: WakeSignal, cancel: &CancellationToken) -> Result<()> {
+impl WakeService {
+    fn enqueue_signal(&self, signal: WakeSignal, cancel: &CancellationToken) -> Result<()> {
         let (kind, event) = SignalKind::split(&signal);
         let source = event
             .session_id
@@ -901,7 +929,7 @@ impl WakeEvents for WakeService {
         ))
     }
 
-    async fn cancel_for_session(&self, sid: &str, _cancel: &CancellationToken) -> Result<usize> {
+    async fn cancel_session_wakes(&self, sid: &str) -> Result<usize> {
         let generation = Uuid::new_v4();
         {
             let mut local = self.local();
@@ -960,8 +988,18 @@ impl WakeEvents for WakeService {
 }
 
 #[async_trait]
-impl BackgroundService for WakeService {
-    async fn run(&self, stop: CancellationToken) -> Result<()> {
+impl WakeEvents for WakeService {
+    async fn accept(&self, signal: WakeSignal, cancel: &CancellationToken) -> Result<()> {
+        self.enqueue_signal(signal, cancel)
+    }
+
+    async fn cancel_for_session(&self, sid: &str, _cancel: &CancellationToken) -> Result<usize> {
+        self.cancel_session_wakes(sid).await
+    }
+}
+
+impl WakeService {
+    async fn dispatch(&self, stop: CancellationToken) -> Result<()> {
         self.sessions()?;
         let Receivers {
             signals,
@@ -1008,6 +1046,13 @@ impl BackgroundService for WakeService {
         self.running.store(false, Ordering::Release);
         self.started.notify_waiters();
         timers.and(losses)
+    }
+}
+
+#[async_trait]
+impl BackgroundService for WakeService {
+    async fn run(&self, stop: CancellationToken) -> Result<()> {
+        self.dispatch(stop).await
     }
 }
 

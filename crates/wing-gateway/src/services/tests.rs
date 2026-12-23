@@ -345,6 +345,21 @@ async fn merged_services_confirm_base_wire_and_drain_before_reopening() {
         wire(&app, "GET", &usage_path, None, StatusCode::OK).await,
         case["wire"]
     );
+    let detail = wire(&app, "GET", "/api/memory/1", None, StatusCode::OK).await;
+    assert_eq!(detail["source"], "explicit");
+    let (_, text) = request(&app, "GET", "/metrics", None).await;
+    assert_eq!(
+        text.lines()
+            .filter(|line| *line == "wing_memory_reads_total{source=\"explicit\"} 2")
+            .count(),
+        1
+    );
+    assert_eq!(
+        text.lines()
+            .filter(|line| *line == "# TYPE wing_memory_reads_total counter")
+            .count(),
+        1
+    );
     let maintenance = Worker::start(bound.maintenance.clone());
     timeout(DEADLINE, assembly.maintenance.archived.acquire())
         .await
@@ -792,20 +807,18 @@ async fn disabled_memory_workers_need_no_history_root_and_cannot_be_assembled_tw
         sessions: temp.path().join("sessions"),
     };
     let stop = CancellationToken::new();
-    let storage = Arc::new(
-        crate::storage::open(paths.clone(), stop.clone())
-            .await
-            .unwrap(),
-    );
     let config = ops_fixtures::config_from(
         json!({"memory":{"index_history":false,"dream_idle_seconds":null}})
             .as_object()
             .unwrap()
             .clone(),
     );
-    let (memory, handle) = open_memory_with_handle(config.clone(), storage.memory_db.clone())
+    let owned = open_service_storage(config.clone(), paths.clone(), stop.clone())
         .await
         .unwrap();
+    let storage = owned.storage();
+    let memory = owned.memory();
+    tokio::fs::remove_dir(&paths.sessions).await.unwrap();
     let reads = wake_fixtures::FileDb::read_only(&paths.core.join("wing.db"));
     let ops = Ops::new(config.clone(), storage.db.clone(), reads).unwrap();
     let sessions = wake_fixtures::Sessions::standard();
@@ -824,9 +837,7 @@ async fn disabled_memory_workers_need_no_history_root_and_cannot_be_assembled_tw
     };
     let terminal = Arc::new(UnusedTerminal);
     let assembly = || ServiceAssembly {
-        storage: storage.clone(),
-        sessions_root: temp.path().join("missing"),
-        memory: handle.clone(),
+        storage: owned.clone(),
         cache: crate::provider::cache_ledger(storage.db.clone()),
         ops: ops.clone(),
         metrics_source: ops_fixtures::live(),
@@ -885,4 +896,74 @@ impl TerminalReaper for UnusedTerminal {
     async fn reap(&self, _: Duration, _: &CancellationToken) -> Result<()> {
         panic!("construction must leave terminal maintenance stopped")
     }
+}
+
+#[tokio::test]
+async fn trace_only_services_stop_reporting_admission_ready_after_join() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = crate::boundary::config::Paths {
+        core: temp.path().join("core"),
+        sessions: temp.path().join("sessions"),
+    };
+    let config = ops_fixtures::config_from(
+        json!({"memory":{"index_history":true,"dream_idle_seconds":null}})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    let cancel = CancellationToken::new();
+    let owned = open_service_storage(config.clone(), paths.clone(), cancel.child_token())
+        .await
+        .unwrap();
+    let storage = owned.storage();
+    let reads = wake_fixtures::FileDb::read_only(&paths.core.join("wing.db"));
+    let ops = Ops::new(config.clone(), storage.db.clone(), reads).unwrap();
+    let wake = new_wake(config.clone(), storage.db.clone()).unwrap();
+    let sessions = wake_fixtures::Sessions::standard();
+    let deps = ServiceDependencies {
+        config,
+        database: storage.db.clone(),
+        history: storage.history.clone(),
+        provider: Arc::new(ops_fixtures::UnusedPorts),
+        wake_sessions: sessions,
+        maintenance: Arc::new(ops_fixtures::MaintenanceSessions {
+            evicted: Semaphore::new(0),
+            archived: Semaphore::new(0),
+            flushed: false.into(),
+        }),
+        memory: owned.memory().port.clone(),
+    };
+    let binding = ServiceAssembly {
+        storage: owned.clone(),
+        cache: crate::provider::cache_ledger(storage.db.clone()),
+        ops: ops.clone(),
+        metrics_source: ops_fixtures::live(),
+        terminals: None,
+    };
+    let services = assemble(deps, wake.clone(), binding).await.unwrap();
+    let wake = Worker::start(wake);
+    let audit = Worker::start(ops.audit.clone());
+    let trace_stop = CancellationToken::new();
+    let trace = tokio::spawn({
+        let services = services.clone();
+        let stop = trace_stop.clone();
+        async move { services.memory_workers().unwrap().run(stop).await }
+    });
+    timeout(DEADLINE, services.wait_ready(&cancel))
+        .await
+        .unwrap()
+        .unwrap();
+    trace_stop.cancel();
+    timeout(DEADLINE, trace).await.unwrap().unwrap().unwrap();
+    let unavailable = timeout(DEADLINE, services.wait_ready(&cancel))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(unavailable.kind, ErrorKind::Unavailable);
+    assert!(unavailable.detail.contains("Trace"));
+    wake.stop().await;
+    ops.audit.shutdown().await.unwrap();
+    audit.join().await;
+    owned.memory().shutdown.shutdown().await.unwrap();
+    storage.shutdown.shutdown().await.unwrap();
 }

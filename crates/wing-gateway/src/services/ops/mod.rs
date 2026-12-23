@@ -64,6 +64,22 @@ impl Ops {
             usage_reads,
         }))
     }
+    pub(super) async fn verify_usage_reads(&self, writes: &dyn Database) -> Result<()> {
+        let cancel = CancellationToken::new();
+        let _guard = cancel.clone().drop_guard();
+        let (write, read) = tokio::try_join!(
+            query(writes, &cancel, database_identity),
+            query(self.usage_reads.as_ref(), &cancel, database_identity),
+        )?;
+        if write.0.is_empty() || write.0 != read.0 || write.1 || !read.1 || !write.2 || !read.2 {
+            return Err(GatewayError::new(
+                ErrorKind::InvalidInput,
+                "usage requires a read-only connection to the same main WAL database file",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn matches_dependencies(
         &self,
         config: &Arc<dyn ConfigSource>,
@@ -71,6 +87,21 @@ impl Ops {
     ) -> bool {
         Arc::ptr_eq(&self.config, config) && self.audit.uses_database(database)
     }
+}
+
+fn database_identity(conn: &mut rusqlite::Connection) -> Result<(String, bool, bool)> {
+    let path = conn
+        .query_row(
+            "SELECT file FROM pragma_database_list WHERE name = 'main'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql)?;
+    let readonly = conn.is_readonly("main").map_err(sql)?;
+    let journal: String = conn
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .map_err(sql)?;
+    Ok((path, readonly, journal == "wal"))
 }
 
 async fn query<T: Send + 'static>(

@@ -147,6 +147,16 @@ impl DreamService {
         Some(DreamSession::new(self, idle, session_id, events, snapshot))
     }
 
+    pub(in crate::services) fn check_running(&self) -> Result<()> {
+        if self.started.is_cancelled() && !self.stop.is_cancelled() {
+            return Ok(());
+        }
+        Err(GatewayError::new(
+            ErrorKind::Unavailable,
+            "Dream worker stopped",
+        ))
+    }
+
     pub async fn wait_started(&self, cancel: &CancellationToken) -> Result<()> {
         tokio::select! {
             biased;
@@ -161,9 +171,8 @@ impl DreamService {
     }
 }
 
-#[async_trait]
-impl BackgroundService for DreamService {
-    async fn run(&self, stop: CancellationToken) -> Result<()> {
+impl DreamService {
+    async fn drive(&self, stop: CancellationToken) -> Result<()> {
         let mut receive = self
             .receive
             .lock()
@@ -208,6 +217,13 @@ impl BackgroundService for DreamService {
             ));
         }
         Ok(())
+    }
+}
+
+#[async_trait]
+impl BackgroundService for DreamService {
+    async fn run(&self, stop: CancellationToken) -> Result<()> {
+        self.drive(stop).await
     }
 }
 

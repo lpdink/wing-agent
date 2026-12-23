@@ -11,8 +11,11 @@ use std::{
 use async_trait::async_trait;
 
 use crate::boundary::{
-    BackgroundService, CancellationToken, ErrorKind, GatewayError, Result, provider::CacheLedger,
-    services::ServiceDependencies, storage::SessionStore,
+    BackgroundService, CancellationToken, ErrorKind, GatewayError, Managed, Result,
+    config::{ConfigSource, Paths},
+    provider::{CacheLedger, ModelProvider},
+    services::{MemoryAccess, ServiceDependencies},
+    storage::SessionStore,
 };
 
 pub mod dream;
@@ -24,7 +27,7 @@ pub use memory::{open_memory, open_memory_with_dream, open_memory_with_handle};
 pub use wake::{WakeService, new_wake};
 
 use dream::{DreamMetrics, DreamService};
-use memory::{MemoryHandle, TraceIndexer, TraceMetrics};
+use memory::{MemoryHandle, ReadCounters, ReadMetrics, TraceIndexer, TraceMetrics};
 use ops::{Maintenance, MetricsSource, Ops, TerminalReaper};
 
 use crate::storage::Storage;
@@ -34,6 +37,7 @@ pub struct Services {
     wake: Arc<WakeService>,
     operational: OnceLock<OperationalServices>,
     memory: Option<MemoryServices>,
+    http_memory: Option<Arc<ReadCounters>>,
 }
 
 pub struct OperationalServices {
@@ -43,15 +47,179 @@ pub struct OperationalServices {
     metrics_source: Arc<dyn MetricsSource>,
 }
 
-/// Real production owners needed after S3 construction. The sessions root must be the one opened by S2.
+/// Storage and Memory opened once for the same session root under S0's instance lock.
+pub struct ServiceStorage {
+    storage: Arc<Storage>,
+    config: Arc<dyn ConfigSource>,
+    sessions_root: PathBuf,
+    managed: Managed<dyn MemoryAccess>,
+    memory: MemoryHandle,
+}
+
+pub async fn open_service_storage(
+    config: Arc<dyn ConfigSource>,
+    mut paths: Paths,
+    stop: CancellationToken,
+) -> Result<Arc<ServiceStorage>> {
+    if stop.is_cancelled() {
+        return Err(GatewayError::new(
+            ErrorKind::Cancelled,
+            "services storage startup cancelled",
+        ));
+    }
+    let path_error = |error: std::io::Error| GatewayError {
+        kind: ErrorKind::Unavailable,
+        detail: "Cannot prepare the services sessions root.".into(),
+        source: Some(error.into()),
+    };
+    tokio::fs::create_dir_all(&paths.sessions)
+        .await
+        .map_err(path_error)?;
+    paths.sessions = tokio::fs::canonicalize(&paths.sessions)
+        .await
+        .map_err(path_error)?;
+    let sessions_root = paths.sessions.clone();
+    let storage = crate::storage::open(paths, stop.clone()).await?;
+    let result = open_memory_with_handle(config.clone(), storage.memory_db.clone()).await;
+    let (managed, memory) = match result {
+        Ok(memory) => memory,
+        Err(error) => {
+            if let Err(shutdown) = storage.shutdown.shutdown().await {
+                tracing::error!(%shutdown, "services storage rollback failed");
+            }
+            return Err(error);
+        }
+    };
+    if stop.is_cancelled() {
+        let (memory, storage) =
+            tokio::join!(managed.shutdown.shutdown(), storage.shutdown.shutdown());
+        memory.and(storage)?;
+        return Err(GatewayError::new(
+            ErrorKind::Cancelled,
+            "services storage startup cancelled",
+        ));
+    }
+    Ok(Arc::new(ServiceStorage {
+        storage: Arc::new(storage),
+        config,
+        sessions_root,
+        managed,
+        memory,
+    }))
+}
+
+impl ServiceStorage {
+    pub fn storage(&self) -> &Arc<Storage> {
+        &self.storage
+    }
+
+    pub fn memory(&self) -> &Managed<dyn MemoryAccess> {
+        &self.managed
+    }
+}
+
+/// Production owners available before S3/S4 construction.
 pub struct ServiceAssembly {
-    pub storage: Arc<Storage>,
-    pub sessions_root: PathBuf,
-    pub memory: MemoryHandle,
+    pub storage: Arc<ServiceStorage>,
     pub cache: Arc<dyn CacheLedger>,
     pub ops: Arc<Ops>,
     pub metrics_source: Arc<dyn MetricsSource>,
     pub terminals: Option<Arc<dyn TerminalReaper>>,
+}
+
+pub struct PreparedServices {
+    assembly: ServiceAssembly,
+    provider: Arc<dyn ModelProvider>,
+    memory: MemoryServices,
+}
+
+impl ServiceAssembly {
+    /// Validates the read connection and prepares Memory workers without running them.
+    pub async fn prepare(self, provider: Arc<dyn ModelProvider>) -> Result<PreparedServices> {
+        let storage = &self.storage;
+        if !self
+            .ops
+            .matches_dependencies(&storage.config, &storage.storage.db)
+        {
+            return Err(GatewayError::new(
+                ErrorKind::InvalidInput,
+                "services and ops must share the config and main database ports",
+            ));
+        }
+        self.ops
+            .verify_usage_reads(storage.storage.db.as_ref())
+            .await?;
+        let memory = storage.memory.clone();
+        let dream = DreamService::new(
+            storage.config.as_ref(),
+            memory.dream(),
+            provider.clone(),
+            self.cache.clone(),
+        )?;
+        let trace = memory
+            .history_index(
+                storage.storage.history.clone(),
+                storage.sessions_root.clone(),
+            )
+            .await?;
+        let memory = MemoryServices {
+            memory,
+            dream,
+            trace,
+            started: AtomicBool::new(false),
+        };
+        Ok(PreparedServices {
+            assembly: self,
+            provider,
+            memory,
+        })
+    }
+}
+
+impl PreparedServices {
+    pub fn dream(&self) -> &Arc<DreamService> {
+        self.memory.dream()
+    }
+
+    /// Completes one-time attachment after the real S3 owner exists.
+    pub fn attach(
+        self,
+        deps: ServiceDependencies,
+        wake: Arc<WakeService>,
+    ) -> Result<Arc<Services>> {
+        let Self {
+            assembly,
+            provider,
+            memory,
+        } = self;
+        let ServiceAssembly {
+            storage,
+            ops,
+            metrics_source,
+            terminals,
+            ..
+        } = assembly;
+        let stores = storage.storage();
+        if !Arc::ptr_eq(&deps.database, &stores.db)
+            || !Arc::ptr_eq(&deps.history, &stores.history)
+            || !Arc::ptr_eq(&deps.provider, &provider)
+            || !memory
+                .memory
+                .matches(&deps.config, &stores.memory_db, &deps.memory)
+        {
+            return Err(GatewayError::new(
+                ErrorKind::InvalidInput,
+                "services must share storage, provider and Memory owners",
+            ));
+        }
+        let operational =
+            OperationalServices::new(&deps, ops, stores.file.clone(), metrics_source)?;
+        operational.maintenance.bind_storage(stores.clone())?;
+        if let Some(terminals) = terminals {
+            operational.maintenance.bind_terminals(terminals)?;
+        }
+        attach(deps, wake, Some(operational), Some(memory))
+    }
 }
 
 pub struct MemoryServices {
@@ -84,6 +252,16 @@ impl MemoryServices {
             Ok(())
         };
         tokio::try_join!(dream, trace)?;
+        self.check_running()
+    }
+
+    fn check_running(&self) -> Result<()> {
+        if self.dream.enabled() {
+            self.dream.check_running()?;
+        }
+        if let Some(trace) = &self.trace {
+            trace.check_running()?;
+        }
         Ok(())
     }
 
@@ -91,7 +269,6 @@ impl MemoryServices {
         MemoryMetrics {
             dream: self.dream.metrics(),
             trace: self.trace.as_ref().map(|trace| trace.metrics()),
-            reads: self.memory.read_metrics(),
         }
     }
 }
@@ -99,12 +276,10 @@ impl MemoryServices {
 pub(super) struct MemoryMetrics {
     pub dream: DreamMetrics,
     pub trace: Option<TraceMetrics>,
-    pub reads: [(&'static str, u64, u64); 3],
 }
 
-#[async_trait]
-impl BackgroundService for MemoryServices {
-    async fn run(&self, stop: CancellationToken) -> Result<()> {
+impl MemoryServices {
+    async fn supervise(&self, stop: CancellationToken) -> Result<()> {
         if self.started.swap(true, Ordering::AcqRel) {
             return Err(already_bound("Memory workers already started"));
         }
@@ -132,6 +307,13 @@ impl BackgroundService for MemoryServices {
     }
 }
 
+#[async_trait]
+impl BackgroundService for MemoryServices {
+    async fn run(&self, stop: CancellationToken) -> Result<()> {
+        self.supervise(stop).await
+    }
+}
+
 async fn run_memory_worker(
     name: &str,
     worker: Option<&dyn BackgroundService>,
@@ -152,51 +334,16 @@ async fn run_memory_worker(
     result
 }
 
-/// Assembles every service without creating tasks. Failed setup leaves Wake available for retry.
+/// Assembles every service after S3 exists. `prepare` exposes Dream for earlier wiring.
 pub async fn assemble(
     deps: ServiceDependencies,
     wake: Arc<WakeService>,
     assembly: ServiceAssembly,
 ) -> Result<Arc<Services>> {
-    let ServiceAssembly {
-        storage,
-        sessions_root,
-        memory,
-        cache,
-        ops,
-        metrics_source,
-        terminals,
-    } = assembly;
-    if !Arc::ptr_eq(&deps.database, &storage.db)
-        || !Arc::ptr_eq(&deps.history, &storage.history)
-        || !memory.matches(&deps.config, &storage.memory_db, &deps.memory)
-    {
-        return Err(GatewayError::new(
-            ErrorKind::InvalidInput,
-            "services must share storage and Memory owners",
-        ));
-    }
-    let operational = OperationalServices::new(&deps, ops, storage.file.clone(), metrics_source)?;
-    operational.maintenance.bind_storage(storage)?;
-    if let Some(terminals) = terminals {
-        operational.maintenance.bind_terminals(terminals)?;
-    }
-    let dream = DreamService::new(
-        deps.config.as_ref(),
-        memory.dream(),
-        deps.provider.clone(),
-        cache,
-    )?;
-    let trace = memory
-        .history_index(deps.history.clone(), sessions_root)
-        .await?;
-    let memory = MemoryServices {
-        memory,
-        dream,
-        trace,
-        started: AtomicBool::new(false),
-    };
-    attach(deps, wake, Some(operational), Some(memory))
+    assembly
+        .prepare(deps.provider.clone())
+        .await?
+        .attach(deps, wake)
 }
 
 /// Attach the same Wake already passed to the session domain. This starts no workers.
@@ -226,17 +373,19 @@ fn attach(
         return Err(error);
     }
     let operational = operational.map_or_else(OnceLock::new, OnceLock::from);
+    let http_memory = memory.is_none().then(|| Arc::new(ReadCounters::default()));
     Ok(Arc::new(Services {
         deps,
         wake,
         operational,
         memory,
+        http_memory,
     }))
 }
 
 /// Mount the complete service router. Ops checks its binding at request time.
 pub fn routes(services: Arc<Services>) -> axum::Router {
-    memory::routes(services.deps.memory.clone())
+    memory::observed_routes(services.deps.memory.clone(), services.http_memory.clone())
         .merge(services.wake.routes())
         .merge(ops::gateway_routes(services))
 }
@@ -271,6 +420,16 @@ impl Services {
         self.memory.as_ref()
     }
 
+    pub(super) fn memory_read_metrics(&self) -> ReadMetrics {
+        if let Some(memory) = &self.memory {
+            return memory.memory.read_metrics();
+        }
+        self.http_memory
+            .as_ref()
+            .expect("compatibility Memory counters")
+            .snapshot()
+    }
+
     pub fn operational(&self) -> Result<&OperationalServices> {
         self.operational.get().ok_or_else(|| {
             GatewayError::new(
@@ -280,7 +439,7 @@ impl Services {
         })
     }
 
-    /// Check admission readiness while S0 supervises both worker joins.
+    /// Check admission readiness while S0 supervises the worker joins.
     /// Wake may settle in BASE degraded mode.
     pub async fn wait_ready(&self, stop: &CancellationToken) -> Result<()> {
         let operational = self.operational()?;
@@ -297,6 +456,9 @@ impl Services {
                 memory
             )?;
             self.wake.check_running()?;
+            if let Some(memory) = &self.memory {
+                memory.check_running()?;
+            }
             operational.ops.audit.check_ready()
         };
         tokio::select! {

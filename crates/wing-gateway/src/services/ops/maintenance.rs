@@ -197,9 +197,8 @@ impl Maintenance {
     }
 }
 
-#[async_trait]
-impl BackgroundService for Maintenance {
-    async fn run(&self, stop: CancellationToken) -> Result<()> {
+impl Maintenance {
+    async fn maintain(&self, stop: CancellationToken) -> Result<()> {
         if self.running.swap(true, Ordering::AcqRel) {
             return Err(GatewayError::new(
                 ErrorKind::Conflict,
@@ -274,6 +273,13 @@ impl BackgroundService for Maintenance {
             heartbeat(metrics, &stop),
         );
         Ok(())
+    }
+}
+
+#[async_trait]
+impl BackgroundService for Maintenance {
+    async fn run(&self, stop: CancellationToken) -> Result<()> {
+        self.maintain(stop).await
     }
 }
 
