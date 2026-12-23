@@ -75,14 +75,31 @@ pub(super) struct State {
     pub(super) dirty: bool,
     pub(super) usage_revision: u64,
     pub(super) active: Option<Active>,
-    pub(super) compact: Option<CancellationToken>,
-    pub(super) aside: Option<CancellationToken>,
+    pub(super) compact: Option<ControlOperation>,
+    pub(super) asides: IndexMap<String, ControlOperation>,
     pub(super) fenced: bool,
     pub(super) metadata_fenced: bool,
     pub(super) apply_permission: bool,
     pub(super) history_marker: bool,
     pub(super) closing: bool,
     pub(super) touched: Instant,
+}
+
+pub(super) const CONTROL_TIMEOUT: Duration = Duration::from_secs(18);
+
+#[derive(Clone)]
+pub(super) struct ControlOperation {
+    pub(super) cancel: CancellationToken,
+    pub(super) finished: CancellationToken,
+}
+
+impl ControlOperation {
+    pub(super) fn new(stop: &CancellationToken) -> Self {
+        Self {
+            cancel: stop.child_token(),
+            finished: CancellationToken::new(),
+        }
+    }
 }
 
 pub(super) struct Active {
@@ -132,13 +149,46 @@ impl State {
             usage_revision: 0,
             active: None,
             compact: None,
-            aside: None,
+            asides: IndexMap::new(),
             fenced: false,
             metadata_fenced: false,
             apply_permission: false,
             history_marker: false,
             closing: false,
             touched: Instant::now(),
+        }
+    }
+
+    fn observe_tool(&mut self, event: &Event) {
+        let Some(id) = str_field(&event.fields, "tool_call_id") else {
+            return;
+        };
+        if !self.reserve_snapshot(document_size(&event.fields)) {
+            return;
+        }
+        let tool = self.tools.entry(id.into()).or_insert_with(|| {
+            object(json!({
+                "tool_call_id":id, "args_fragment":"",
+            }))
+        });
+        if let Some(name) = str_field(&event.fields, "tool_name") {
+            tool.insert("tool_name".into(), name.into());
+        }
+        if let Some(chunk) = str_field(&event.fields, "args_fragment")
+            && let Some(Value::String(fragment)) = tool.get_mut("args_fragment")
+        {
+            fragment.push_str(chunk);
+        }
+        if event.fields.get("is_final") == Some(&Value::Bool(true)) {
+            tool.insert("is_final".into(), true.into());
+        }
+        if let Some(args) = event
+            .fields
+            .get("tool_args")
+            .filter(|args| args.is_object())
+        {
+            tool.insert("tool_args".into(), args.clone());
+            tool.insert("is_final".into(), true.into());
         }
     }
 
@@ -635,18 +685,7 @@ impl EventSink for Bus {
                 }
             }
             "assistant_turn" => state.clear_stream(),
-            "tool_call_stream" if state.reserve_snapshot(document_size(&event.fields)) => {
-                if let Some(id) = str_field(&event.fields, "tool_call_id") {
-                    let mut fragment = state
-                        .tools
-                        .shift_remove(id)
-                        .and_then(|doc| str_field(&doc, "args_fragment").map(str::to_owned))
-                        .unwrap_or_default();
-                    fragment
-                        .push_str(str_field(&event.fields, "args_fragment").unwrap_or_default());
-                    state.tools.insert(id.into(), object(json!({"tool_call_id":id,"tool_name":event.fields.get("tool_name"),"args_fragment":fragment})));
-                }
-            }
+            "tool_call_stream" | "tool_call" => state.observe_tool(&event),
             "tool_execution_timing" if state.reserve_snapshot(document_size(&event.fields)) => {
                 if let (Some(id), Some(timing)) = (
                     str_field(&event.fields, "tool_call_id"),
@@ -795,11 +834,17 @@ impl Live {
     }
 
     pub(super) async fn save(&self, meta: Document) -> Result<()> {
+        self.write_metadata(&meta).await?;
+        self.state.lock().unwrap().meta = Arc::new(meta);
+        self.notify_list();
+        Ok(())
+    }
+
+    pub(super) async fn write_metadata(&self, meta: &Document) -> Result<()> {
+        self.gate.check_generation(self.stored.generation())?;
         {
             let state = self.state.lock().unwrap();
-            if state.metadata_fenced
-                || *self.gate.volatile_fence.lock().unwrap() == Some(self.stored.generation())
-            {
+            if state.metadata_fenced {
                 return Err(error(
                     ErrorKind::WriteUncertain,
                     "session metadata requires recovery",
@@ -829,13 +874,33 @@ impl Live {
             }
             return Err(err);
         }
-        self.state.lock().unwrap().meta = Arc::new(meta);
-        self.notify_list();
         Ok(())
     }
 
     pub(super) async fn persist_event(&self, event: &Event) -> Result<()> {
         self.log.append_event(event).await
+    }
+
+    pub(super) async fn flush_during_turns(&self) {
+        let interval = Duration::from_secs(10);
+        let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                () = self.stop.cancelled() => return,
+                _ = timer.tick() => {}
+            }
+            if let Ok(_gate) = self.gate.serial.try_lock() {
+                let flush = {
+                    let state = self.state.lock().unwrap();
+                    state.active.is_some() && state.dirty && !state.fenced && !state.closing
+                };
+                if flush && let Err(err) = super::operations::flush(self).await {
+                    tracing::warn!(session_id=self.id(), %err, "in-flight session usage flush failed");
+                }
+            }
+        }
     }
 
     pub(super) async fn run(self: Arc<Self>) {
@@ -996,7 +1061,33 @@ impl Live {
     }
 
     async fn finish_turn(&self, request: &str, outcome: Result<TurnOutcome>) -> Option<WakeSignal> {
-        let _gate = self.gate.serial.lock().await;
+        let mut gate = self.gate.serial.lock().await;
+        let asides: Vec<_> = self
+            .state
+            .lock()
+            .unwrap()
+            .asides
+            .values()
+            .filter(|aside| aside.cancel.is_cancelled())
+            .map(|aside| aside.finished.clone())
+            .collect();
+        if !asides.is_empty() {
+            drop(gate);
+            let settled =
+                futures_util::future::join_all(asides.iter().map(CancellationToken::cancelled));
+            if tokio::time::timeout(CONTROL_TIMEOUT, settled)
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    session_id = self.id(),
+                    request,
+                    "interrupted aside did not settle before turn completion"
+                );
+            }
+            gate = self.gate.serial.lock().await;
+        }
+        let _gate = gate;
         let (interrupted, mut dropped) = {
             let mut state = self.state.lock().unwrap();
             if outcome
@@ -1143,7 +1234,7 @@ impl Live {
         }
         let end = now();
         let subtype = str_field(&result.fields, "subtype").unwrap_or("success");
-        let metadata = {
+        let (metadata, usage_revision) = {
             let mut state = self.state.lock().unwrap();
             state.count("turns", 1);
             let mut metadata = (*state.meta).clone();
@@ -1151,7 +1242,7 @@ impl Live {
             metadata.insert("last_turn_subtype".into(), subtype.into());
             metadata.insert("usage".into(), Value::Object(state.usage.clone()));
             state.meta = Arc::new(metadata.clone());
-            metadata
+            (metadata, state.usage_revision)
         };
         if let Err(err) = self.save(metadata).await {
             tracing::error!(session_id = self.id(), %err, "turn metadata persistence failed");
@@ -1166,7 +1257,10 @@ impl Live {
                 ),
             );
         } else {
-            self.state.lock().unwrap().dirty = false;
+            let mut state = self.state.lock().unwrap();
+            if state.usage_revision == usage_revision {
+                state.dirty = false;
+            }
         }
         let late = self.complete_state();
         self.report_dropped(&result.request_id, late);
@@ -1272,7 +1366,7 @@ impl Live {
             .send_modify(|version| *version = version.wrapping_add(1));
     }
 
-    pub(super) async fn close(&self) -> Result<()> {
+    pub(super) async fn close(&self, flush_usage: bool) -> Result<()> {
         self.stop.cancel();
         let dropped = {
             let mut state = self.state.lock().unwrap();
@@ -1333,8 +1427,13 @@ impl Live {
         } else {
             Ok(())
         };
+        let flush = if flush_usage {
+            super::operations::flush(self).await
+        } else {
+            Ok(())
+        };
         let sealed = self.log.seal().await;
-        joined.and(close).and(sealed)
+        joined.and(close).and(flush).and(sealed)
     }
 }
 

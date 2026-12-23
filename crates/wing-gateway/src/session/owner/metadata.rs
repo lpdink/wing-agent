@@ -309,26 +309,7 @@ pub(super) fn template_settings(
         }
         result => result?,
     };
-    let model = match str_field(meta, "model_id").map(|id| config.model(id)) {
-        Some(Ok(model)) => model,
-        Some(Err(e)) if !matches!(e.kind, ErrorKind::InvalidInput | ErrorKind::NotFound) => {
-            return Err(e);
-        }
-        _ => {
-            if let (Some(name), Some(provider)) = (
-                str_field(meta, "model_name"),
-                str_field(meta, "provider_name"),
-            ) {
-                if let Some(model) = find_binding(config, provider, name)? {
-                    model
-                } else {
-                    template.model
-                }
-            } else {
-                template.model
-            }
-        }
-    };
+    let model = recorded_model(config, meta)?.unwrap_or(template.model);
     let settings = AgentSettings {
         model,
         workspace: str_field(meta, "workspace").map(PathBuf::from),
@@ -360,6 +341,26 @@ pub(super) fn template_settings(
         reasoning_effort: str_field(meta, "reasoning_effort").map(str::to_owned),
     };
     Ok((template.name, settings))
+}
+
+pub(super) fn recorded_model(
+    config: &dyn ConfigSnapshot,
+    meta: &Document,
+) -> Result<Option<ModelBinding>> {
+    if let Some(id) = str_field(meta, "model_id") {
+        match config.model(id) {
+            Ok(model) => return Ok(Some(model)),
+            Err(err) if matches!(err.kind, ErrorKind::InvalidInput | ErrorKind::NotFound) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    match (
+        str_field(meta, "provider_name"),
+        str_field(meta, "model_name"),
+    ) {
+        (Some(provider), Some(name)) => find_binding(config, provider, name),
+        _ => Ok(None),
+    }
 }
 
 fn find_binding(

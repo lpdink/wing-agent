@@ -27,8 +27,10 @@ use crate::session::api::{
 };
 
 use super::{
-    Core, Live, Resolved, Sessions, error, history, invalid,
-    live::{changed, event},
+    Core, Gate, Live, Resolved, Sessions, error,
+    history::{self, ObservedLog},
+    invalid,
+    live::{ControlOperation, changed, event},
     metadata::{self, new_id, now, object, put, str_field},
     missing,
     projection::{self, Snapshot},
@@ -328,10 +330,7 @@ impl SessionHttp for Sessions {
                     metadata::apply_tags(&found.entry.id, &mut meta, add, remove)?;
                 if mutated {
                     check_cancel(&cancel)?;
-                    found
-                        .store
-                        .save_metadata(&found.entry, meta, &CancellationToken::new())
-                        .await?;
+                    found.save_cold(&gate, meta, &cancel).await?;
                     changed(&core.list, &found.entry.id);
                 }
                 Ok(result)
@@ -594,6 +593,7 @@ impl Core {
                 let mut state = live.state.lock().unwrap();
                 state.meta = Arc::new(meta);
                 state.settings = settings;
+                state.apply_permission = false;
             }
             if let Some(retired) = retired {
                 close_replaced(live, retired).await;
@@ -648,12 +648,19 @@ impl Core {
                 "session owner changed before release",
             ));
         }
+        live.gate.check_generation(live.stored.generation())?;
         {
             let mut state = live.state.lock().unwrap();
+            if state.metadata_fenced {
+                return Err(error(
+                    ErrorKind::WriteUncertain,
+                    "session metadata requires recovery",
+                ));
+            }
             if live.stored.backend != "file"
                 || state.active.is_some()
                 || state.compact.is_some()
-                || state.aside.is_some()
+                || !state.asides.is_empty()
                 || !state.queue.is_empty()
                 || state.idle_interrupts != 0
                 || live.bus.subscribers.has_subscribers()
@@ -677,7 +684,7 @@ impl Core {
                 "usage flush skipped while releasing a fenced session"
             );
         }
-        let closed = live.close().await;
+        let closed = live.close(!fenced).await;
         self.live.lock().unwrap().remove(live.id());
         live.notify_list();
         closed
@@ -692,6 +699,8 @@ impl Core {
     ) -> Result<Document> {
         let found = self.resolve(id, cancel).await?.ok_or_else(missing)?;
         let id = &found.entry.id;
+        let gate = self.gate(id);
+        gate.check_move()?;
         let already = found.entry.area == StorageArea::Archived;
         let outcome = |archived, changed, detail| {
             Ok(object(
@@ -732,6 +741,7 @@ impl Core {
                 "memory sessions cannot be archived",
             ));
         }
+        found.writable_log(&gate, cancel).await?;
         let commit = CancellationToken::new();
         if desired {
             let meta = found
@@ -768,7 +778,7 @@ impl Core {
                 .store
                 .archive(id, &commit)
                 .await
-                .map_err(archive_move_error)?;
+                .map_err(|err| archive_move_error(&gate, err))?;
             self.notify_archive(id);
             if let Err(err) = self.deps.wake.cancel_for_session(id, &commit).await {
                 tracing::error!(session_id=id,%err,"archive committed but wake cleanup failed");
@@ -782,7 +792,8 @@ impl Core {
                 .store
                 .restore(id, &commit)
                 .await
-                .map_err(archive_move_error)?;
+                .map_err(|err| archive_move_error(&gate, err))?;
+            self.notify_archive(id);
             let refresh = async {
                 let found = self.resolved_live(id, &commit).await?;
                 let mut meta = found
@@ -791,14 +802,12 @@ impl Core {
                     .await?
                     .unwrap_or_default();
                 meta.insert("last_interaction".into(), now().into());
-                found.store.save_metadata(&found.entry, meta, &commit).await
+                found.save_cold(&gate, meta, &commit).await
             };
             if let Err(err) = refresh.await {
                 tracing::warn!(session_id=id,%err,"restored session activity save failed");
+                return Err(err);
             }
-        }
-        if !desired {
-            self.notify_archive(id);
         }
         outcome(desired, true, if desired { "archived" } else { "restored" })
     }
@@ -841,7 +850,7 @@ impl Core {
         if draft.is_none() {
             return Err(missing());
         }
-        let (parent, settings) = {
+        let (parent, mut settings) = {
             let state = live.state.lock().unwrap();
             (state.meta.clone(), state.settings.clone())
         };
@@ -854,9 +863,14 @@ impl Core {
         meta.retain(|_, value| !value.is_null());
         metadata::record_model(&mut meta, &settings.model);
         let config = self.deps.config.snapshot()?;
-        let (_, current) =
-            metadata::template_settings(&*config, str_field(&meta, "template_name"), &meta, false)?;
-        metadata::record_model(&mut meta, &current.model);
+        if let Some(model) = metadata::recorded_model(&*config, &meta)? {
+            settings.model = model;
+            metadata::record_model(&mut meta, &settings.model);
+        }
+        let template = str_field(&parent, "template_name").map_or_else(
+            || config.template(None).map(|template| template.name),
+            |name| Ok(name.to_owned()),
+        )?;
         let child = new_id();
         let gate = self.gate(&child);
         let _child = gate.lock(cancel).await?;
@@ -875,7 +889,13 @@ impl Core {
         }
         check_cancel(cancel)?;
         let commit = CancellationToken::new();
-        let files = live.stored.store.files(&entry, &commit).await?;
+        let child = Resolved {
+            store: live.stored.store.clone(),
+            backend: live.stored.backend,
+            entry,
+        };
+        let child_log = child.writable_log(&gate, &commit).await?;
+        let files = child.store.files(&child.entry, &commit).await?;
         for media in media {
             match live.files.read(&media, &commit).await {
                 Ok(Some(bytes)) => {
@@ -887,20 +907,27 @@ impl Core {
                 Err(err) => tracing::warn!(%err,"fork media read failed"),
             }
         }
-        let child_log = live.stored.store.open_log(&entry, &commit).await?;
-        child_log.append(records, &commit).await?;
+        live.state.lock().unwrap().require_open()?;
+        let ids = records
+            .iter()
+            .filter_map(|row| str_field(row, "uuid").map(str::to_owned))
+            .collect();
+        if let Err(err) = child_log.append(records, &commit).await {
+            if err.kind == ErrorKind::WriteUncertain {
+                ObservedLog::write_fence(
+                    &*child_log,
+                    &gate,
+                    child.generation(),
+                    history::HISTORY_FENCE,
+                    ids,
+                    None,
+                )
+                .await;
+            }
+            return Err(err);
+        }
         let live = self
-            .open(
-                Resolved {
-                    store: live.stored.store.clone(),
-                    backend: live.stored.backend,
-                    entry,
-                },
-                meta,
-                gate,
-                true,
-                &commit,
-            )
+            .open(child, meta, gate, true, Some((template, settings)), &commit)
             .await?;
         Ok((live.id().into(), draft))
     }
@@ -1019,7 +1046,8 @@ impl Core {
             .try_lock()
             .map_err(|_| error(ErrorKind::Conflict, "session agent is in use"))?;
         let agent = agent.as_mut().ok_or_else(missing)?;
-        let token = live.stop.child_token();
+        let operation = ControlOperation::new(&live.stop);
+        let token = operation.cancel.clone();
         check_cancel(cancel)?;
         {
             let mut state = live.state.lock().unwrap();
@@ -1032,7 +1060,7 @@ impl Core {
             {
                 return Err(error(ErrorKind::Conflict, "session is busy"));
             }
-            state.compact = Some(token.clone());
+            state.compact = Some(operation.clone());
         }
         drop(gate);
         context.session_id = live.id().into();
@@ -1051,7 +1079,6 @@ impl Core {
             Ok((count("original_tokens")?, count("compressed_tokens")?))
         });
         let _gate = live.gate.serial.lock().await;
-        live.state.lock().unwrap().compact = None;
         if let Ok((original, compressed)) = response.as_ref() {
             let model = live.state.lock().unwrap().settings.model.model_name.clone();
             let mut notice = event(
@@ -1106,6 +1133,8 @@ impl Core {
                 );
             }
         }
+        live.state.lock().unwrap().compact = None;
+        operation.finished.cancel();
         live.ready.notify_one();
         response
     }
@@ -1122,20 +1151,38 @@ impl Core {
         super::metadata::validate_request_id(&context.request_id)?;
         let live = self.require_live(&context.session_id, cancel).await?;
         let gate = live.gate.lock(cancel).await?;
-        let token = live.stop.child_token();
+        let operation = ControlOperation::new(&live.stop);
+        let token = operation.cancel.clone();
         check_cancel(cancel)?;
         {
             let state = live.state.lock().unwrap();
             state.require_open()?;
-            if state.aside.is_some() {
+            if state.asides.contains_key(&context.request_id) {
+                return Err(invalid("aside request_id already in use"));
+            }
+            if state.asides.len() >= 8 {
+                return Err(error(ErrorKind::Overloaded, "too many concurrent asides"));
+            }
+            if state.idle_interrupts != 0 {
                 return Err(error(
                     ErrorKind::Conflict,
-                    "session already has an aside in progress",
+                    "session interruption is settling",
                 ));
             }
         }
         let snapshot = live.control.lock().unwrap().request_snapshot()?;
-        live.state.lock().unwrap().aside = Some(token.clone());
+        {
+            let mut state = live.state.lock().unwrap();
+            if state.idle_interrupts != 0 {
+                return Err(error(
+                    ErrorKind::Conflict,
+                    "session interruption is settling",
+                ));
+            }
+            state
+                .asides
+                .insert(context.request_id.clone(), operation.clone());
+        }
         drop(gate);
         context.session_id = live.id().into();
         let request_id = context.request_id.clone();
@@ -1153,12 +1200,55 @@ impl Core {
             self.deps.agents.aside(request, token.clone()),
         )
         .await;
-        let _gate = live.gate.serial.lock().await;
-        live.state.lock().unwrap().aside = None;
+        let mut state = live.state.lock().unwrap();
+        state.asides.shift_remove(&request_id);
+        operation.finished.cancel();
         result.map(|mut fields| {
             fields.insert("request_id".into(), request_id.into());
             fields
         })
+    }
+}
+
+impl Resolved {
+    async fn writable_log(
+        &self,
+        gate: &Gate,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<dyn HistoryLog>> {
+        gate.check_generation(self.generation())?;
+        let log = self.store.open_log(&self.entry, cancel).await?;
+        ObservedLog::check_write(&*log, cancel).await?;
+        Ok(log)
+    }
+
+    async fn save_cold(
+        &self,
+        gate: &Gate,
+        meta: Document,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let log = self.writable_log(gate, cancel).await?;
+        check_cancel(cancel)?;
+        let outcome = self
+            .store
+            .save_metadata(&self.entry, meta, &CancellationToken::new())
+            .await;
+        if outcome
+            .as_ref()
+            .is_err_and(|err| err.kind == ErrorKind::WriteUncertain)
+        {
+            ObservedLog::write_fence(
+                &*log,
+                gate,
+                self.generation(),
+                history::METADATA_FENCE,
+                Vec::new(),
+                None,
+            )
+            .await;
+        }
+        outcome
     }
 }
 
@@ -1173,7 +1263,11 @@ fn check_cancel(cancel: &CancellationToken) -> Result<()> {
     }
 }
 
-fn archive_move_error(mut err: GatewayError) -> GatewayError {
+fn archive_move_error(gate: &Gate, mut err: GatewayError) -> GatewayError {
+    if err.kind == ErrorKind::WriteUncertain {
+        gate.move_uncertain
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     if err.kind == ErrorKind::Unavailable
         && err
             .source
@@ -1296,18 +1390,7 @@ async fn prepare_update(
 
 async fn commit_settings(live: &Live, meta: &Document, cancel: &CancellationToken) -> Result<()> {
     check_cancel(cancel)?;
-    let result = live
-        .stored
-        .store
-        .save_metadata(&live.stored.entry, meta.clone(), &CancellationToken::new())
-        .await;
-    if result
-        .as_ref()
-        .is_err_and(|err| err.kind == ErrorKind::WriteUncertain)
-    {
-        live.state.lock().unwrap().fenced = true;
-    }
-    result
+    live.write_metadata(meta).await
 }
 
 fn install_agent(

@@ -210,15 +210,17 @@ impl Fixture {
     }
 
     fn sessions_with_agents(&self, agents: Arc<dyn AgentFactory>) -> Arc<Sessions> {
+        self.sessions_with_store(agents, self.storage.file.clone())
+    }
+
+    fn sessions_with_store(
+        &self,
+        agents: Arc<dyn AgentFactory>,
+        file_store: Arc<dyn SessionStore>,
+    ) -> Arc<Sessions> {
         super::super::new(SessionDependencies {
-            file_store: Arc::new(storage_adapter::TestStore(
-                self.storage.file.clone(),
-                self.archive_fault.clone(),
-            )),
-            memory_store: Arc::new(storage_adapter::TestStore(
-                self.storage.memory.clone(),
-                self.archive_fault.clone(),
-            )),
+            file_store,
+            memory_store: self.storage.memory.clone(),
             config: self.config.clone(),
             agents,
             memory: None,
@@ -1034,7 +1036,7 @@ async fn rewind_rejects_missing_or_cyclic_parents_and_event_targets() {
         object(json!({"uuid":"cycle","role":"event","type":"done","parent_uuid":"cycle"})),
         object(json!({"uuid":"cyclic-target","role":"user","content":"cycle","parent_uuid":"cycle"})),
     ], &f.stop).await.unwrap();
-    let (history, _) = history::History::load(&*log, f.stop.child_token())
+    let (history, _) = history::History::load(log.records(f.stop.child_token()).await.unwrap())
         .await
         .unwrap();
     for target in ["no-target", "missing-parent", "cyclic-target", "cycle"] {
@@ -1126,7 +1128,6 @@ fn metadata_preserves_legacy_model_meaning_and_validates_mutations() {
     assert!(metadata::apply_tags("x", &mut metadata, many, vec![]).is_err());
 }
 
-#[derive(Default)]
 struct Faults {
     fail_open: AtomicBool,
     fail_close: AtomicBool,
@@ -1134,6 +1135,25 @@ struct Faults {
     compact_mode: std::sync::atomic::AtomicU8,
     compact_started: tokio::sync::Notify,
     aside_started: tokio::sync::Notify,
+    hold_aside_settlement: AtomicBool,
+    aside_cancelled: tokio::sync::Semaphore,
+    finish_aside: tokio::sync::Semaphore,
+}
+
+impl Default for Faults {
+    fn default() -> Self {
+        Self {
+            fail_open: Default::default(),
+            fail_close: Default::default(),
+            fail_restore_settings: Default::default(),
+            compact_mode: Default::default(),
+            compact_started: Default::default(),
+            aside_started: Default::default(),
+            hold_aside_settlement: Default::default(),
+            aside_cancelled: tokio::sync::Semaphore::new(0),
+            finish_aside: tokio::sync::Semaphore::new(0),
+        }
+    }
 }
 
 struct ControlledFactory {
@@ -1152,6 +1172,10 @@ impl AgentFactory for ControlledFactory {
         assert_eq!(request.purpose.as_deref(), Some("btw"));
         self.faults.aside_started.notify_one();
         cancel.cancelled().await;
+        if self.faults.hold_aside_settlement.load(Ordering::Acquire) {
+            self.faults.aside_cancelled.add_permits(1);
+            self.faults.finish_aside.acquire().await.unwrap().forget();
+        }
         Err(error(
             ErrorKind::Cancelled,
             "aside cancelled after entering agent",
@@ -1257,14 +1281,14 @@ async fn compact_and_aside_hold_their_slots_until_actual_cancellation_settles() 
     assert_eq!(
         sessions
             .aside(
-                context("control", "second"),
+                context("control", "aside"),
                 "second".into(),
                 f.stop.child_token()
             )
             .await
             .unwrap_err()
             .kind,
-        ErrorKind::Conflict
+        ErrorKind::InvalidInput
     );
     assert_eq!(
         sessions.release("control", &f.stop).await.unwrap_err().kind,
@@ -1522,7 +1546,13 @@ async fn rewind_at_real_agent_history_limit_does_not_write_or_break_cold_resume(
 #[tokio::test]
 async fn committed_archive_notifies_and_revokes_wake_despite_later_read_overload() {
     let f = Fixture::open(json!({})).await;
-    let sessions = f.sessions();
+    let sessions = f.sessions_with_store(
+        f.agents.clone(),
+        Arc::new(storage_adapter::TestStore(
+            f.storage.file.clone(),
+            f.archive_fault.clone(),
+        )),
+    );
     let id = "archived-after-rename";
     f.claim(id, json!({"session_name":"archive this"})).await;
     let mut watch = sessions.watch_list(f.stop.child_token()).await.unwrap();
@@ -1849,5 +1879,260 @@ async fn compact_report_failure_is_visible_without_claiming_a_durable_event() {
             .is_none()
     );
     drop(sub);
+    f.finish(sessions).await;
+}
+
+#[tokio::test]
+async fn interrupt_waits_for_two_registered_asides_to_settle() {
+    let f = Fixture::open(json!({})).await;
+    let (sessions, faults) = controlled(&f);
+    f.create(&sessions, "controls", Some("Controls"), None)
+        .await;
+    let mut watch = f.sub(&sessions, "controls").await;
+    faults.hold_aside_settlement.store(true, Ordering::Release);
+    let mut pending = Vec::new();
+    for id in ["first", "second"] {
+        let owner = sessions.clone();
+        let token = f.stop.child_token();
+        pending.push(tokio::spawn(async move {
+            owner
+                .aside(context("controls", id), "question".into(), token)
+                .await
+        }));
+        tokio::time::timeout(Duration::from_secs(5), faults.aside_started.notified())
+            .await
+            .unwrap();
+    }
+    let interrupt = tokio::spawn({
+        let owner = sessions.clone();
+        let token = f.stop.child_token();
+        async move { owner.interrupt("controls", &token).await }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        faults.aside_cancelled.acquire_many(2),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .forget();
+    assert!(!interrupt.is_finished());
+    assert!(!f.dir("controls").join("history.jsonl").exists());
+    assert_eq!(
+        sessions
+            .release("controls", &f.stop)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    faults.finish_aside.add_permits(2);
+    for task in pending {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err()
+                .kind,
+            ErrorKind::Cancelled
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(5), interrupt)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let interrupted = event_of(&mut watch, "interrupted").await;
+    assert!(interrupted.uuid.is_some());
+    drop(watch);
+    assert!(sessions.release("controls", &f.stop).await.unwrap().0);
+    f.finish(sessions).await;
+}
+
+#[tokio::test]
+async fn cold_writes_keep_the_confirmed_store_boundary_after_acknowledgement_loss() {
+    let f = Fixture::open(json!({})).await;
+    let sessions = f.sessions_with_store(
+        f.agents.clone(),
+        Arc::new(storage_adapter::TestStore(
+            f.storage.file.clone(),
+            f.archive_fault.clone(),
+        )),
+    );
+    let cold = "cold-tag-ack";
+    f.claim(cold, json!({"session_name":"Cold tags"})).await;
+    f.archive_fault.store(5, Ordering::Release);
+    assert_eq!(
+        sessions
+            .tag(cold, vec!["definite".into()], vec![], &f.stop)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unavailable
+    );
+    assert!(
+        sessions
+            .tag(cold, vec!["definite".into()], vec![], &f.stop)
+            .await
+            .is_ok()
+    );
+    f.archive_fault.store(4, Ordering::Release);
+    assert_eq!(
+        sessions
+            .tag(cold, vec!["unknown".into()], vec![], &f.stop)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    let bytes = std::fs::read(f.dir(cold).join("metadata.json")).unwrap();
+    assert_eq!(
+        sessions
+            .tag(cold, vec!["second".into()], vec![], &f.stop)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(
+        sessions
+            .set_archived(cold, true, &f.stop)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(
+        std::fs::read(f.dir(cold).join("metadata.json")).unwrap(),
+        bytes
+    );
+    assert!(sessions.core.live(cold).is_none());
+
+    let created = "unregistered-ack";
+    f.archive_fault.store(4, Ordering::Release);
+    let create = || CreateSession {
+        session_id: Some(created.into()),
+        title: Some("uncertain create".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        sessions.create(create(), &f.stop).await.err().unwrap().kind,
+        ErrorKind::WriteUncertain
+    );
+    assert!(sessions.core.live(created).is_none());
+    assert_eq!(
+        sessions
+            .tag(created, vec!["blocked".into()], vec![], &f.stop)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(
+        sessions.create(create(), &f.stop).await.err().unwrap().kind,
+        ErrorKind::WriteUncertain
+    );
+    let mut adopt = create();
+    adopt.tags.push("blocked".into());
+    assert_eq!(
+        sessions.create(adopt, &f.stop).await.err().unwrap().kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(
+        sessions
+            .fork(created, "current", &f.stop)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(
+        sessions
+            .rewind(context(created, "rewind"), "current", &f.stop)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+
+    let restored = "restore-ack";
+    f.claim(restored, json!({"session_name":"Restore"})).await;
+    sessions
+        .set_archived(restored, true, &f.stop)
+        .await
+        .unwrap();
+    f.archive_fault.store(6, Ordering::Release);
+    assert_eq!(
+        sessions
+            .set_archived(restored, false, &f.stop)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    assert!(f.dir(restored).join("metadata.json").is_file());
+    assert_eq!(
+        sessions
+            .set_archived(restored, false, &f.stop)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(
+        sessions
+            .tag(restored, vec!["blocked".into()], vec![], &f.stop)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(
+        sessions
+            .resume(restored, None, &f.stop)
+            .await
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(
+        sessions.shutdown().await.unwrap_err().kind,
+        ErrorKind::WriteUncertain
+    );
+    f.storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cold_resume_aligns_a_reidentified_model_and_keeps_unidentified_records() {
+    let f = Fixture::open(json!({})).await;
+    let sessions = f.sessions();
+    for (sid, name, expected) in [
+        ("reidentified", "model-two", "two"),
+        ("unidentified", "old-model", "removed"),
+    ] {
+        let entry = f.claim(sid, json!({"session_name":"Old model","model_id":"removed","model_name":name,"provider_name":"probe"})).await;
+        sessions.resume(sid, None, &f.stop).await.unwrap();
+        let meta = f
+            .storage
+            .file
+            .metadata(&entry, &f.stop)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta["model_id"], expected);
+        assert_eq!(meta["model_name"], name);
+        let live = sessions.info(sid, &f.stop).await.unwrap();
+        assert_eq!(live["model"], name);
+        assert_eq!(
+            live["model_id"],
+            if expected == "removed" {
+                Value::Null
+            } else {
+                json!(expected)
+            }
+        );
+    }
     f.finish(sessions).await;
 }

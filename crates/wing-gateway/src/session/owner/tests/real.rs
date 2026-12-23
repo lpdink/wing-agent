@@ -6,7 +6,9 @@ use crate::{
         agent::AgentDependencies,
         config::{AgentOverrides, Paths},
         model::{ContentBlock, ToolCall},
-        provider::{ModelCall, ModelFrame, ModelProgress, ModelProvider, ModelRequest, Usage},
+        provider::{
+            ModelCall, ModelFrame, ModelProgress, ModelProvider, ModelRequest, ToolDelta, Usage,
+        },
         storage::StoredSession,
     },
     storage, tools,
@@ -75,6 +77,12 @@ impl ModelProvider for Provider {
         let frames = Box::pin(async_stream::try_stream! {
             yield ModelFrame::AttemptStarted(1);
             yield ModelFrame::Text(text.into());
+            if stop == "tool_calls" {
+                yield ModelFrame::ToolDelta(ToolDelta {
+                    id: "ask-real".into(), name: "AskUserQuestion".into(),
+                    args_fragment: String::new(), is_final: true,
+                });
+            }
             if hold { futures_util::future::pending::<()>().await; }
             yield ModelFrame::Completed { blocks, usage: Usage { prompt_tokens:20, completion_tokens:3, cached_tokens:4, stop_reason:Some(stop.into()), ..Default::default() },
                 tool_attempted:stop == "tool_calls", cache_parts:vec![] };
@@ -469,6 +477,156 @@ async fn native_metadata_permission_fault_allows_reclaim() {
         id
     );
     assert!(dir.join("metadata.json").exists());
+    owner.shutdown().await.unwrap();
+    f.close().await;
+}
+
+#[tokio::test]
+async fn native_ask_replay_and_stale_feedback_use_the_real_registry() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::composed::wire::{ADMIN, Gateway, frame};
+
+    let f = Real::open().await;
+    let owner = f.owner(f.agents.clone());
+    let gateway = Gateway::start(&owner).await;
+    let id = "wire-native-ask";
+    let (status, _) = gateway
+        .post(
+            "create",
+            json!({"session_id":id,"agent":{"tools":["AskUserQuestion"]}}),
+            "early",
+        )
+        .await;
+    assert_eq!(status.as_u16(), 200);
+    let mut early = gateway.connect("early", ADMIN).await.unwrap();
+    frame(&mut early, "connected").await;
+    gateway
+        .bind(
+            "early",
+            id,
+            false,
+            json!([
+                "tool_call_stream",
+                "tool_call",
+                "ask",
+                "ask_settled",
+                "done"
+            ]),
+        )
+        .await;
+    frame(&mut early, "session_init").await;
+    frame(&mut early, "context_stats").await;
+    f.provider
+        .0
+        .lock()
+        .unwrap()
+        .extend([Script::Ask, Script::Text("after feedback")]);
+    let send = gateway
+        .post(
+            "send",
+            json!({"session_id":id,"content":"ask me","request_id":"turn"}),
+            "early",
+        )
+        .await;
+    assert!(send.0.is_success());
+    let delta = frame(&mut early, "tool_call_stream").await;
+    assert_eq!(delta["is_final"], true);
+    assert_eq!(delta["args_fragment"], "");
+    let call = frame(&mut early, "tool_call").await;
+    assert_eq!(call["tool_args"]["questions"][0]["question"], "Continue?");
+    let ask = frame(&mut early, "ask").await;
+    assert_eq!(ask["tool_call_id"], "ask-real");
+
+    let mut late = gateway.connect("late", ADMIN).await.unwrap();
+    frame(&mut late, "connected").await;
+    gateway.bind("late", id, true, json!([])).await;
+    let cut = frame(&mut late, "sync_session").await;
+    assert_eq!(
+        cut["uncommitted"]["tool_calls"][0]["arguments"],
+        call["tool_args"]
+    );
+    assert_eq!(cut["uncommitted_tools"], json!([]));
+    assert_eq!(cut["status"], "waiting");
+    frame(&mut late, "session_init").await;
+    frame(&mut late, "context_stats").await;
+
+    early.send(Message::Text(json!({"session_id":id,"request_id":"answer","tool_call_id":"ask-real","content":"yes"}).to_string().into())).await.unwrap();
+    assert_eq!(frame(&mut early, "ask_settled").await["state"], "answered");
+    frame(&mut early, "done").await;
+    early.send(Message::Text(json!({"session_id":id,"request_id":"late-answer","tool_call_id":"ask-real","content":"again"}).to_string().into())).await.unwrap();
+    let failure = frame(&mut early, "error").await;
+    assert_eq!(failure["status_code"], 400);
+    assert_eq!(failure["error_code"], "feedback_waiter_inactive");
+    assert_eq!(failure["request_id"], "late-answer");
+    gateway.bind("late", id, true, json!([])).await;
+    let committed = frame(&mut late, "sync_session").await;
+    assert!(committed.get("uncommitted").is_none());
+    assert_eq!(
+        committed["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["role"] == "tool")
+            .count(),
+        1
+    );
+    drop(early);
+    drop(late);
+    gateway.end().await;
+    owner.shutdown().await.unwrap();
+    f.close().await;
+}
+
+#[tokio::test]
+async fn in_flight_usage_is_flushed_to_native_storage_before_turn_completion() {
+    let f = Real::open().await;
+    let owner = f.owner(f.agents.clone());
+    let id = "usage-in-flight";
+    owner.create(create(id), &f.cancel).await.unwrap();
+    f.provider.0.lock().unwrap().push_back(Script::Hold);
+    let mut watch = f.sub(&owner, id).await;
+    owner
+        .post(input(id, "hold", "active usage"), &f.cancel)
+        .await
+        .unwrap();
+    take(&mut watch, "text").await;
+    let entry = f
+        .storage
+        .file
+        .resolve(id, &f.cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(13), async {
+        let mut retry = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            retry.tick().await;
+            let meta = f
+                .storage
+                .file
+                .metadata(&entry, &f.cancel)
+                .await
+                .unwrap()
+                .unwrap();
+            if meta
+                .get("usage")
+                .is_some_and(|usage| usage["user_messages"] == 1)
+            {
+                assert!(!meta.contains_key("last_turn_end"));
+                break;
+            }
+        }
+    })
+    .await
+    .expect("in-flight usage was not written");
+    assert_eq!(
+        owner.status(id, &f.cancel).await.unwrap().status,
+        SessionStatus::Working
+    );
+    owner.interrupt(id, &f.cancel).await.unwrap();
+    take(&mut watch, "interrupted").await;
     owner.shutdown().await.unwrap();
     f.close().await;
 }

@@ -9,35 +9,6 @@ pub(super) struct TestStore(
     pub(super) Arc<std::sync::atomic::AtomicU8>,
 );
 
-struct TestLog(Arc<dyn HistoryLog>);
-
-fn aux_key(key: &str) -> &str {
-    // The frozen owner passes a filename, while S2 accepts a key and adds the extension.
-    key.strip_suffix(".json").unwrap_or(key)
-}
-
-#[async_trait]
-impl HistoryLog for TestLog {
-    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
-        self.0.records(cancel).await
-    }
-    async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
-        self.0.append(records, cancel).await
-    }
-    async fn read_aux(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Document>> {
-        self.0.read_aux(aux_key(key), cancel).await
-    }
-    async fn write_aux(&self, key: &str, data: Document, cancel: &CancellationToken) -> Result<()> {
-        self.0.write_aux(aux_key(key), data, cancel).await
-    }
-    async fn delete_aux(&self, key: &str, cancel: &CancellationToken) -> Result<()> {
-        self.0.delete_aux(aux_key(key), cancel).await
-    }
-    async fn seal(&self) -> Result<()> {
-        self.0.seal().await
-    }
-}
-
 #[async_trait]
 impl SessionStore for TestStore {
     async fn resolve(&self, id: &str, cancel: &CancellationToken) -> Result<Option<StoredSession>> {
@@ -69,7 +40,28 @@ impl SessionStore for TestStore {
         data: Document,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        self.0.save_metadata(entry, data, cancel).await
+        if self
+            .1
+            .compare_exchange(5, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return Err(error(
+                ErrorKind::Unavailable,
+                "metadata write rejected before commit",
+            ));
+        }
+        self.0.save_metadata(entry, data, cancel).await?;
+        if self
+            .1
+            .compare_exchange(4, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return Err(error(
+                ErrorKind::WriteUncertain,
+                "metadata commit acknowledgement lost",
+            ));
+        }
+        Ok(())
     }
     async fn summaries(
         &self,
@@ -83,7 +75,7 @@ impl SessionStore for TestStore {
         entry: &StoredSession,
         cancel: &CancellationToken,
     ) -> Result<Arc<dyn HistoryLog>> {
-        Ok(Arc::new(TestLog(self.0.open_log(entry, cancel).await?)))
+        self.0.open_log(entry, cancel).await
     }
     async fn files(
         &self,
@@ -100,7 +92,18 @@ impl SessionStore for TestStore {
         Ok(())
     }
     async fn restore(&self, id: &str, cancel: &CancellationToken) -> Result<()> {
-        self.0.restore(id, cancel).await
+        self.0.restore(id, cancel).await?;
+        if self
+            .1
+            .compare_exchange(6, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return Err(error(
+                ErrorKind::WriteUncertain,
+                "restore acknowledgement lost",
+            ));
+        }
+        Ok(())
     }
     async fn compress_archived(
         &self,

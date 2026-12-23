@@ -264,7 +264,7 @@ impl Snapshot {
         event(id, request, "sync_session", fields, false)
     }
 
-    fn draft<'a>(&'a self, chain: &[Arc<Document>]) -> (Option<Document>, Vec<&'a Document>) {
+    fn draft(&self, chain: &[Arc<Document>]) -> (Option<Document>, Vec<Document>) {
         let assistant = self
             .assistant
             .as_deref()
@@ -281,6 +281,18 @@ impl Snapshot {
             let Some(call) = str_field(tool, "tool_call_id") else {
                 continue;
             };
+            if message
+                .as_ref()
+                .and_then(|draft| draft.get("tool_calls"))
+                .and_then(Value::as_array)
+                .is_some_and(|calls| {
+                    calls
+                        .iter()
+                        .any(|entry| entry.get("id").and_then(Value::as_str) == Some(call))
+                })
+            {
+                continue;
+            }
             let arguments = tool
                 .get("tool_args")
                 .and_then(Value::as_object)
@@ -295,7 +307,7 @@ impl Snapshot {
                         .and_then(|raw| serde_json::from_str::<Document>(raw).ok())
                 });
             let Some(arguments) = arguments else {
-                pending.push(tool);
+                pending.push(object(json!({"tool_call_id":call,"tool_name":tool.get("tool_name"),"args_fragment":tool.get("args_fragment")})));
                 continue;
             };
             let draft = message.get_or_insert_with(|| {
@@ -304,11 +316,7 @@ impl Snapshot {
             let calls = draft
                 .entry("tool_calls")
                 .or_insert_with(|| Value::Array(Vec::new()));
-            if let Some(calls) = calls.as_array_mut()
-                && !calls
-                    .iter()
-                    .any(|entry| entry.get("id").and_then(Value::as_str) == Some(call))
-            {
+            if let Some(calls) = calls.as_array_mut() {
                 calls.push(json!({"id":call,"name":tool.get("tool_name"),"arguments":arguments}));
             }
         }

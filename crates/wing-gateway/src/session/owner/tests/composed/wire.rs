@@ -15,11 +15,11 @@ use crate::platform::{self, AccessMode, AuthPolicy, RequestPolicy, ws};
 use super::*;
 
 const WAIT: Duration = Duration::from_secs(8);
-const ADMIN: &str = "batch3-test-admin";
+pub(in crate::session::owner::tests) const ADMIN: &str = "batch3-test-admin";
 const TOOL: &str = "batch3-test-tool";
 type Peer = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-struct Gateway {
+pub(in crate::session::owner::tests) struct Gateway {
     address: SocketAddr,
     http: reqwest::Client,
     stop: CancellationToken,
@@ -28,7 +28,7 @@ struct Gateway {
 }
 
 impl Gateway {
-    async fn start(owner: &Arc<Sessions>) -> Self {
+    pub(in crate::session::owner::tests) async fn start(owner: &Arc<Sessions>) -> Self {
         let auth = Arc::new(AuthPolicy::from_effective(&object(json!({"gateway":{"auth":{"enabled":true,"keys":[{"key":ADMIN},{"key":TOOL,"role":"tool_runtime"}]}}}))).unwrap());
         let policy = RequestPolicy::new(
             "127.0.0.1".into(),
@@ -63,7 +63,7 @@ impl Gateway {
         }
     }
 
-    async fn connect(
+    pub(in crate::session::owner::tests) async fn connect(
         &self,
         id: &str,
         auth: &str,
@@ -104,12 +104,23 @@ impl Gateway {
         (response.status(), response.json().await.unwrap())
     }
 
-    async fn post(&self, route: &str, body: Value, client: &str) -> (StatusCode, Value) {
+    pub(in crate::session::owner::tests) async fn post(
+        &self,
+        route: &str,
+        body: Value,
+        client: &str,
+    ) -> (StatusCode, Value) {
         self.call(Method::POST, route, Some(&body.to_string()), client)
             .await
     }
 
-    async fn bind(&self, client: &str, sid: &str, replay: bool, kinds: Value) {
+    pub(in crate::session::owner::tests) async fn bind(
+        &self,
+        client: &str,
+        sid: &str,
+        replay: bool,
+        kinds: Value,
+    ) {
         let (status, body) = self
             .post(
                 "subscribe",
@@ -120,7 +131,7 @@ impl Gateway {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
-    async fn end(mut self) {
+    pub(in crate::session::owner::tests) async fn end(mut self) {
         self.stop.cancel();
         timeout(WAIT, self.serving.as_mut().unwrap())
             .await
@@ -144,7 +155,7 @@ impl Drop for Gateway {
     }
 }
 
-async fn frame(peer: &mut Peer, expected: &str) -> Value {
+pub(in crate::session::owner::tests) async fn frame(peer: &mut Peer, expected: &str) -> Value {
     let message = timeout(WAIT, peer.next()).await.unwrap().unwrap().unwrap();
     let Message::Text(text) = message else {
         panic!("unexpected WebSocket message {message:?}");
@@ -383,8 +394,16 @@ async fn composed_real_registry_replay_pending_cut_and_slow_feed() {
             json!({"tool_call_id":"partial","tool_name":"Read","args_fragment":"{\"path\":"}),
         ),
         (
-            "tool_execution_timing",
-            json!({"tool_call_id":"completed","timing":{"elapsed_ms":10,"running":true}}),
+            "tool_call_stream",
+            json!({"tool_call_id":"completed","tool_name":"Read","args_fragment":"","is_final":true}),
+        ),
+        (
+            "tool_call_stream",
+            json!({"tool_call_id":"empty-delta","tool_name":"Read","args_fragment":"","is_final":true}),
+        ),
+        (
+            "tool_call",
+            json!({"tool_call_id":"empty-delta","tool_name":"Read","tool_args":{"path":"from-start.txt"}}),
         ),
     ] {
         live.bus
@@ -394,9 +413,6 @@ async fn composed_real_registry_replay_pending_cut_and_slow_feed() {
             )
             .unwrap();
     }
-    live.state.lock().unwrap().tools.insert("empty-delta".to_owned(), object(json!({
-        "tool_call_id":"empty-delta", "tool_name":"Read", "args_fragment":"", "tool_args":{"path":"from-start.txt"},
-    })));
     let mut observer = gateway.connect("read", ADMIN).await.unwrap();
     frame(&mut observer, "connected").await;
     gateway

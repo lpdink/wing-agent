@@ -21,11 +21,9 @@ pub(super) struct History(Mutex<HashMap<String, Arc<Document>>>);
 
 impl History {
     pub(super) async fn load(
-        log: &dyn HistoryLog,
-        cancel: CancellationToken,
+        mut records: ResultStream<Document>,
     ) -> Result<(Arc<Self>, Option<String>)> {
         let history = Arc::new(Self::default());
-        let mut records = log.records(cancel.clone()).await?;
         let mut tip = None;
         while let Some(record) = records.next().await {
             let record = record?;
@@ -84,34 +82,25 @@ pub(super) struct ObservedLog {
     pub(super) gate: Arc<super::Gate>,
 }
 
-const HISTORY_FENCE: &str = "owner_history_uncertain";
-const METADATA_FENCE: &str = "owner_metadata_uncertain";
+pub(super) const HISTORY_FENCE: &str = "owner_history_uncertain";
+pub(super) const METADATA_FENCE: &str = "owner_metadata_uncertain";
 
 impl ObservedLog {
-    pub(super) async fn recover(
+    pub(super) async fn recovery_cut(
         log: &dyn HistoryLog,
-        state: &mut State,
         cancel: &CancellationToken,
-    ) -> Result<()> {
-        if let Some(marker) = log.read_aux(HISTORY_FENCE, cancel).await? {
-            let confirmed = str_field(&marker, "confirmed_tip")
-                .filter(|id| state.history.get(id).is_some())
-                .map(str::to_owned);
-            state.tip = confirmed.clone();
-            state.history_cut = Some(confirmed);
-            state.fenced = true;
-            state.history_marker = true;
+    ) -> Result<Option<Option<String>>> {
+        let Some(marker) = log.read_aux(HISTORY_FENCE, cancel).await? else {
+            return Ok(None);
+        };
+        match marker.get("confirmed_tip") {
+            Some(Value::Null) => Ok(Some(None)),
+            Some(Value::String(id)) if !id.is_empty() => Ok(Some(Some(id.clone()))),
+            _ => Err(error(
+                ErrorKind::WriteUncertain,
+                "invalid session history recovery marker",
+            )),
         }
-        match Self::check_metadata_write(log, cancel).await {
-            Ok(()) => {}
-            Err(err) if err.kind == ErrorKind::WriteUncertain => {
-                state.metadata_fenced = true;
-                state.fenced = true;
-                state.dirty = true;
-            }
-            Err(err) => return Err(err),
-        }
-        Ok(())
     }
 
     pub(super) async fn check_metadata_write(
@@ -157,16 +146,48 @@ impl ObservedLog {
         } else {
             None
         };
-        if let Err(err) = self
-            .storage
+        Self::write_fence(
+            &*self.storage,
+            &self.gate,
+            self.generation,
+            key,
+            records,
+            confirmed,
+        )
+        .await;
+    }
+
+    pub(super) async fn check_write(
+        log: &dyn HistoryLog,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        Self::check_metadata_write(log, cancel).await?;
+        if log.read_aux(HISTORY_FENCE, cancel).await?.is_some() {
+            return Err(error(
+                ErrorKind::WriteUncertain,
+                "session history requires recovery",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn write_fence(
+        log: &dyn HistoryLog,
+        gate: &super::Gate,
+        generation: super::StorageGeneration,
+        key: &str,
+        records: Vec<String>,
+        confirmed: Option<String>,
+    ) {
+        if let Err(err) = log
             .write_aux(
                 key,
-                object(json!({"records":records,"generation":self.generation.number,"confirmed_tip":confirmed})),
+                object(json!({"records":records,"generation":generation.number,"confirmed_tip":confirmed})),
                 &CancellationToken::new(),
             )
             .await
         {
-            *self.gate.volatile_fence.lock().unwrap() = Some(self.generation);
+            *gate.volatile_fence.lock().unwrap() = Some(generation);
             tracing::error!(%err, key, "could not persist session recovery marker; owner remains pinned");
         }
     }
@@ -281,22 +302,7 @@ fn is_input(record: &Document) -> bool {
 impl ObservedLog {
     async fn confirmed_records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
         let cutoff = self.state()?.lock().unwrap().history_cut.clone();
-        let Some(cutoff) = cutoff else {
-            return self.storage.records(cancel).await;
-        };
-        let Some(tip) = cutoff else {
-            return Ok(Box::pin(futures_util::stream::empty()));
-        };
-        let mut source = self.storage.records(cancel).await?;
-        Ok(Box::pin(async_stream::try_stream! {
-            while let Some(record) = source.next().await {
-                let record = record?;
-                let last = str_field(&record,"uuid") == Some(&tip);
-                yield record;
-                if last { return; }
-            }
-            Err(error(ErrorKind::WriteUncertain,"confirmed history prefix is no longer readable"))?;
-        }))
+        records_through(&*self.storage, cutoff, cancel).await
     }
 
     fn validate_aux_write(&self, key: &str) -> Result<()> {
@@ -316,6 +322,29 @@ impl ObservedLog {
     }
 }
 
+pub(super) async fn records_through(
+    storage: &dyn HistoryLog,
+    cutoff: Option<Option<String>>,
+    cancel: CancellationToken,
+) -> Result<ResultStream<Document>> {
+    let Some(cutoff) = cutoff else {
+        return storage.records(cancel).await;
+    };
+    let Some(tip) = cutoff else {
+        return Ok(Box::pin(futures_util::stream::empty()));
+    };
+    let mut source = storage.records(cancel).await?;
+    Ok(Box::pin(async_stream::try_stream! {
+        while let Some(record) = source.next().await {
+            let record = record?;
+            let last = str_field(&record,"uuid") == Some(&tip);
+            yield record;
+            if last { return; }
+        }
+        Err(error(ErrorKind::WriteUncertain,"confirmed history prefix is no longer readable"))?;
+    }))
+}
+
 #[async_trait]
 impl HistoryLog for ObservedLog {
     async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
@@ -329,10 +358,12 @@ impl HistoryLog for ObservedLog {
         self.storage.read_aux(key, cancel).await
     }
     async fn write_aux(&self, key: &str, data: Document, cancel: &CancellationToken) -> Result<()> {
+        let _writer = self.writer.lock().await;
         self.validate_aux_write(key)?;
         self.storage.write_aux(key, data, cancel).await
     }
     async fn delete_aux(&self, key: &str, cancel: &CancellationToken) -> Result<()> {
+        let _writer = self.writer.lock().await;
         self.validate_aux_write(key)?;
         self.storage.delete_aux(key, cancel).await
     }
