@@ -29,7 +29,7 @@ pub mod host;
 pub mod terminal;
 
 pub use builtin::SessionYolo;
-pub use host::{HostConnection, validate_selection};
+pub use host::{HostConnection, MediaUploadCounts, validate_selection};
 
 #[cfg(test)]
 mod tests;
@@ -94,6 +94,10 @@ impl Tools {
 
     pub fn remote_tool_host_count(&self) -> usize {
         self.host.count()
+    }
+
+    pub fn media_upload_counts(&self) -> MediaUploadCounts {
+        self.host.media_upload_counts()
     }
 
     /// The WS connection owner retains this lease for generation-bound completion and cleanup.

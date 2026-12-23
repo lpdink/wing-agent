@@ -20,7 +20,6 @@ mod unix {
     use super::*;
     use nix::pty::Winsize;
     use std::{
-        collections::BTreeSet,
         os::{
             fd::{AsRawFd, OwnedFd, RawFd},
             unix::process::ExitStatusExt,
@@ -30,7 +29,7 @@ mod unix {
     use tokio::{
         io::unix::AsyncFd,
         process::{Child, Command},
-        time::sleep,
+        time::{Instant, sleep},
     };
 
     const GRACE: Duration = Duration::from_secs(1);
@@ -198,16 +197,31 @@ mod unix {
 
         async fn stop_jobs(&self) -> io::Result<()> {
             for signal in [libc::SIGTERM, libc::SIGKILL] {
-                if self.status()?.is_some() && session_groups(self.pid, false).await?.is_empty() {
+                if self.wait_for_jobs(None).await? {
                     return Ok(());
                 }
-                sleep(GRACE).await;
-                let groups = session_groups(self.pid, self.status()?.is_none()).await?;
-                for group in groups {
-                    signal_group(group, signal)?;
-                }
+                session_members(self.pid, Some(signal)).await?;
             }
-            Ok(())
+            if self.wait_for_jobs(Some(libc::SIGKILL)).await? {
+                return Ok(());
+            }
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "terminal session still has live processes after SIGKILL",
+            ))
+        }
+
+        async fn wait_for_jobs(&self, signal: Option<i32>) -> io::Result<bool> {
+            let deadline = Instant::now() + GRACE;
+            loop {
+                if session_members(self.pid, signal).await? == 0 {
+                    return Ok(true);
+                }
+                if Instant::now() >= deadline {
+                    return Ok(false);
+                }
+                sleep(Duration::from_millis(40)).await;
+            }
         }
     }
 
@@ -239,15 +253,39 @@ mod unix {
 
     #[cfg(target_os = "macos")]
     fn open_pair(size: &Winsize) -> io::Result<(OwnedFd, OwnedFd)> {
-        use nix::{
-            fcntl::{FcntlArg, FdFlag, OFlag, fcntl},
-            pty::openpty,
+        use std::{
+            ffi::{CStr, OsStr},
+            fs::OpenOptions,
+            os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
         };
-        let pair = openpty(Some(size), None)?;
-        fcntl(&pair.master, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
-        fcntl(&pair.slave, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
-        fcntl(&pair.master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
-        Ok((pair.master, pair.slave))
+        let flags = libc::O_NOCTTY | libc::O_CLOEXEC;
+        let master: OwnedFd = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(flags | libc::O_NONBLOCK)
+            .open("/dev/ptmx")?
+            .into();
+        let fd = master.as_raw_fd();
+        let mut name = [0u8; 128];
+        // Darwin's TIOCPTYGNAME writes the slave pathname into a caller-owned buffer.
+        if unsafe { libc::grantpt(fd) } == -1
+            || unsafe { libc::unlockpt(fd) } == -1
+            || unsafe { libc::ioctl(fd, libc::TIOCPTYGNAME as libc::c_ulong, name.as_mut_ptr()) }
+                == -1
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let name = CStr::from_bytes_until_nul(&name).map_err(io::Error::other)?;
+        let slave: OwnedFd = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(flags)
+            .open(Path::new(OsStr::from_bytes(name.to_bytes())))?
+            .into();
+        if unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, size) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((master, slave))
     }
 
     fn exit_status(status: ExitStatus) -> Exit {
@@ -257,54 +295,146 @@ mod unix {
         }
     }
 
-    async fn session_groups(sid: i32, leader_alive: bool) -> io::Result<BTreeSet<i32>> {
-        tokio::task::spawn_blocking(move || {
-            let mut groups = BTreeSet::new();
-            if leader_alive {
-                groups.insert(sid);
-            }
-            // Check membership immediately before collecting a group. The shell's PID remains reserved.
-            let mut consider = |pid| {
-                if pid != sid && unsafe { libc::getsid(pid) } == sid {
-                    let group = unsafe { libc::getpgid(pid) };
-                    if group > 0 {
-                        groups.insert(group);
-                    }
-                }
+    async fn session_members(sid: i32, signal: Option<i32>) -> io::Result<usize> {
+        tokio::task::spawn_blocking(move || scan_members(sid, signal))
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    #[cfg(target_os = "linux")]
+    fn scan_members(sid: i32, signal: Option<i32>) -> io::Result<usize> {
+        let mut live = 0;
+        for entry in std::fs::read_dir("/proc")? {
+            let Some(pid) = entry?
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<i32>().ok())
+            else {
+                continue;
             };
-            #[cfg(target_os = "linux")]
-            for entry in std::fs::read_dir("/proc")? {
-                if let Some(pid) = entry?
-                    .file_name()
-                    .to_str()
-                    .and_then(|name| name.parse().ok())
-                {
-                    consider(pid);
-                }
+            if !linux_member(pid, sid)? {
+                continue;
             }
-            #[cfg(target_os = "macos")]
+            if let Some(signal) = signal {
+                signal_member(pid, sid, signal)?;
+            }
+            live += 1;
+        }
+        Ok(live)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_member(pid: i32, sid: i32) -> io::Result<bool> {
+        if unsafe { libc::getsid(pid) } != sid {
+            return Ok(false);
+        }
+        let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) || error.raw_os_error() == Some(libc::ESRCH) =>
             {
-                let output = std::process::Command::new("/bin/ps")
-                    .args(["-ax", "-o", "pid="])
-                    .output()?;
-                if !output.status.success() {
-                    return Err(io::Error::other("ps did not list PTY process groups"));
-                }
-                for pid in String::from_utf8_lossy(&output.stdout)
-                    .split_ascii_whitespace()
-                    .filter_map(|pid| pid.parse().ok())
-                {
-                    consider(pid);
-                }
+                return Ok(false);
             }
-            Ok(groups)
-        })
-        .await
-        .map_err(io::Error::other)?
+            Err(error) => return Err(error),
+        };
+        let Some(end) = stat.iter().rposition(|&byte| byte == b')') else {
+            return Ok(false);
+        };
+        let mut fields = stat[end + 1..]
+            .split(|byte| byte.is_ascii_whitespace())
+            .filter(|field| !field.is_empty());
+        let alive = !matches!(fields.next(), None | Some(b"Z" | b"X"));
+        let session = fields
+            .nth(2)
+            .and_then(|field| std::str::from_utf8(field).ok())
+            .and_then(|field| field.parse().ok());
+        Ok(alive && session == Some(sid))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn signal_member(pid: i32, sid: i32, signal: i32) -> io::Result<()> {
+        use std::os::fd::FromRawFd;
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd == -1 {
+            return signal_result(-1);
+        }
+        // Check membership after opening a stable process handle, then signal through that handle.
+        let process = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
+        if linux_member(pid, sid)? {
+            let result = unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    process.as_raw_fd(),
+                    signal,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                )
+            };
+            signal_result(result as i32)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn scan_members(sid: i32, signal: Option<i32>) -> io::Result<usize> {
+        let output = std::process::Command::new("/bin/ps")
+            .args(["-ax", "-o", "pid="])
+            .output()?;
+        if !output.status.success() {
+            return Err(io::Error::other("ps did not list PTY processes"));
+        }
+        let mut live = 0;
+        for pid in String::from_utf8_lossy(&output.stdout)
+            .split_ascii_whitespace()
+            .filter_map(|pid| pid.parse::<i32>().ok())
+        {
+            if unsafe { libc::getsid(pid) } != sid {
+                continue;
+            }
+            let Some(stamp) = mac_identity(pid) else {
+                continue;
+            };
+            if let Some(signal) = signal
+                && mac_identity(pid) == Some(stamp)
+                && unsafe { libc::getsid(pid) } == sid
+            {
+                signal_result(unsafe { libc::kill(pid, signal) })?;
+            }
+            live += 1;
+        }
+        Ok(live)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mac_identity(pid: i32) -> Option<(u64, u64)> {
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        let result = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if result != size {
+            return None;
+        }
+        let info = unsafe { info.assume_init() };
+        const SZOMB: u32 = 5;
+        (info.pbi_status != SZOMB).then_some((info.pbi_start_tvsec, info.pbi_start_tvusec))
     }
 
     fn signal_group(group: i32, signal: i32) -> io::Result<()> {
-        if unsafe { libc::kill(-group, signal) } == -1 {
+        signal_result(unsafe { libc::kill(-group, signal) })
+    }
+
+    fn signal_result(result: i32) -> io::Result<()> {
+        if result == -1 {
             let error = io::Error::last_os_error();
             if error.raw_os_error() != Some(libc::ESRCH) {
                 return Err(error);

@@ -141,7 +141,10 @@ async fn create(
     if cwd.as_ref().is_some_and(|path| path.as_os_str().is_empty()) {
         return Err(bad("cwd must be a directory"));
     }
-    let directory = directory(cwd).await?;
+    let directory = state
+        .terminals
+        .probe_directory(move || directory(cwd))
+        .await?;
     let terminal = state
         .terminals
         .create(Create {
@@ -154,54 +157,37 @@ async fn create(
     Ok(Json(json!({"terminal":terminal})))
 }
 
-async fn directory(cwd: Option<PathBuf>) -> HttpResult<PathBuf> {
-    // Keep cwd filesystem probes under a separate bounded blocking budget.
-    static CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
-    let permit = CHECKS.try_acquire().map_err(|_| {
-        HttpError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "service_unavailable",
-            "terminal filesystem capacity exhausted".into(),
-        )
-    })?;
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let cwd = match cwd {
-            Some(path) => expand_home(&path)?,
-            None => dirs::home_dir().ok_or_else(|| bad("could not determine home directory"))?,
-        };
-        let cwd = std::path::absolute(cwd).map_err(|error| bad(error.to_string()))?;
-        if !cwd.is_dir() {
-            return Err(bad(format!("cwd is not a directory: {}", cwd.display())));
-        }
-        Ok(cwd)
-    })
-    .await
-    .map_err(|error| {
-        tracing::error!(%error, "terminal directory probe failed");
-        HttpError(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            "Internal Server Error".into(),
-        )
-    })?
+fn directory(cwd: Option<PathBuf>) -> std::io::Result<PathBuf> {
+    let cwd = match cwd {
+        Some(path) => expand_home(&path)?,
+        None => dirs::home_dir()
+            .ok_or_else(|| std::io::Error::other("could not determine home directory"))?,
+    };
+    let cwd = std::path::absolute(cwd)?;
+    if !cwd.is_dir() {
+        return Err(std::io::Error::other(format!(
+            "cwd is not a directory: {}",
+            cwd.display()
+        )));
+    }
+    Ok(cwd)
 }
 
-fn expand_home(path: &Path) -> HttpResult<PathBuf> {
+pub(super) fn expand_home(path: &Path) -> std::io::Result<PathBuf> {
     let Some(text) = path.to_str().and_then(|text| text.strip_prefix('~')) else {
         return Ok(path.to_owned());
     };
     if text.is_empty() || text.starts_with('/') {
         return dirs::home_dir()
             .map(|home| home.join(text.trim_start_matches('/')))
-            .ok_or_else(|| bad("could not determine home directory"));
+            .ok_or_else(|| std::io::Error::other("could not determine home directory"));
     }
     let (user, suffix) = text.split_once('/').unwrap_or((text, ""));
     #[cfg(unix)]
     if let Some(home) = user_home(user) {
         return Ok(home.join(suffix.trim_start_matches('/')));
     }
-    Err(bad(format!(
+    Err(std::io::Error::other(format!(
         "Could not determine home directory for {user}"
     )))
 }

@@ -43,9 +43,7 @@ pub(super) async fn serve(
 ) {
     let (mut send, mut receive) = socket.split();
     let attachment = match size {
-        Some(size) => terminals
-            .attach(&id, size)
-            .ok_or(Close(4004, "terminal not found")),
+        Some(size) => terminals.attach(&id, size),
         None if terminals.contains(&id) => Err(Close(4008, "invalid terminal size")),
         None => Err(Close(4004, "terminal not found")),
     };
@@ -53,6 +51,7 @@ pub(super) async fn serve(
         viewer,
         info,
         replay,
+        truncated,
         mut output,
     } = match attachment {
         Ok(attachment) => attachment,
@@ -61,6 +60,31 @@ pub(super) async fn serve(
             return;
         }
     };
+    let attached = json!({"type":"attached", "id":info.id, "cols":info.cols, "rows":info.rows,
+        "pid":info.pid, "replayed":truncated});
+    let prepared = tokio::select! {
+        biased;
+        reason = viewer.lease.closed() => Err(reason),
+        () = stop.cancelled() => Err(Close(1001, "gateway shutting down")),
+        result = timeout(WRITE_TIMEOUT, async {
+            let replay = replay.await.map_err(|error| {
+                tracing::error!(%error, "terminal replay failed");
+                Close(1011, "terminal replay failed")
+            })?;
+            if !frame(&mut send, Message::Text(attached.to_string().into())).await
+                || !frame(&mut send, Message::Binary(replay)).await
+            {
+                return Err(Close(1013, "slow consumer"));
+            }
+            Ok(())
+        }) => result.unwrap_or(Err(Close(1013, "slow consumer"))),
+    };
+    if let Err(reason) = prepared {
+        viewer.lease.close(reason);
+        drop(viewer);
+        close(&mut send, reason).await;
+        return;
+    }
     let mut peer_closed = false;
     let reason = tokio::select! {
         biased;
@@ -71,15 +95,6 @@ pub(super) async fn serve(
             None => { peer_closed = true; Close(1000, "") }
         },
         reason = async {
-            let attached = json!({"type":"attached", "id":info.id, "cols":info.cols, "rows":info.rows,
-                "pid":info.pid, "replayed": replay.truncated});
-            if !frame(&mut send, Message::Text(attached.to_string().into())).await { return Close(1013, "slow consumer"); }
-            let Some(job) = terminals.build_replay(replay) else { return Close(1013, "terminal replay capacity exhausted"); };
-            let replay = match job.await {
-                Ok(bytes) => bytes,
-                Err(error) => { tracing::error!(%error, "terminal replay failed"); return Close(1011, "terminal replay failed"); }
-            };
-            if !frame(&mut send, Message::Binary(replay)).await { return Close(1013, "slow consumer"); }
             let mut next = info.exit.map(Output::Exit);
             loop {
                 let item = match next.take() { Some(item) => Some(item), None => output.recv().await };

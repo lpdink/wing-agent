@@ -377,6 +377,23 @@ async fn authenticates_before_managed_upgrade_and_validates_http_and_viewer_cont
             401 | 403
         ));
     }
+    for (endpoint, body, mime, expected) in [
+        ("create", "", "application/json", 400),
+        ("close", "", "application/json", 422),
+        ("create", "{", "application/json", 422),
+        ("create", "{}", "text/plain", 422),
+    ] {
+        let response = rig
+            .http
+            .post(rig.url(&format!("/api/terminal/{endpoint}")))
+            .bearer_auth("term-admin")
+            .header("content-type", mime)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), expected);
+    }
     let terminal = rig.create().await;
     assert_eq!(terminal["cwd"], rig.workspace.to_str().unwrap());
     let tid = id(&terminal);
@@ -522,13 +539,10 @@ async fn pty_preserves_binary_frames_resize_and_explicit_close_reaps_job_groups(
         json!({"ok":true,"closed":true})
     );
     closed(&mut ws, 1000, "terminal closed").await;
-    timeout(WAIT, async {
-        while live_pid(pid) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    assert!(
+        !live_pid(pid),
+        "close acknowledged before the background job stopped"
+    );
     assert!(!live_pid(terminal["pid"].as_i64().unwrap() as i32));
     rig.finish().await;
 }
@@ -548,6 +562,7 @@ async fn find_pid(path: PathBuf) -> i32 {
     .unwrap()
 }
 
+#[cfg(target_os = "linux")]
 fn live_pid(pid: i32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()
@@ -556,6 +571,16 @@ fn live_pid(pid: i32) -> bool {
                 .map(|(_, tail)| !tail.starts_with('Z'))
         })
         .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn live_pid(pid: i32) -> bool {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let state = String::from_utf8_lossy(&output.stdout);
+    output.status.success() && !state.trim().is_empty() && !state.trim_start().starts_with('Z')
 }
 
 #[tokio::test]
@@ -590,6 +615,7 @@ async fn terminal_reap_reclaims_capacity_and_exempts_attached_viewer() {
     attached(&mut viewer).await;
     let terminals = rig.tools.terminals();
     assert_eq!(terminals.count(), 8);
+    assert_eq!(terminals.slots_in_use(), 8);
     assert_eq!(terminals.reaped().exited, 1);
     let future = Instant::now() + Duration::from_secs(1801);
     assert_eq!(terminals.reap_at(future).await.len(), 7);
@@ -677,6 +703,22 @@ async fn real_main_ws_writer_reports_calls_timeout_reload_and_host_disconnect() 
             "Value error, tool name must not be empty"
         )
     );
+    for (value, detail) in [
+        (json!([]), "Input should be a valid boolean"),
+        (json!(0.5), "Input should be a valid boolean"),
+        (
+            json!(7),
+            "Input should be a valid boolean, unable to interpret input",
+        ),
+    ] {
+        let invalid = register(
+            json!([{"name":"Echo","params":[{"name":"arg","type":"boolean","required":value}]}]),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(invalid.json::<Value>().await.unwrap()["detail"], detail);
+    }
     let response = register(json!([{"name":"Echo","llm_name":"EchoFromSdk"}]))
         .send()
         .await
@@ -768,6 +810,13 @@ async fn live_storage_cold_media_files_and_workspace_headers() {
     let value: Value = resp.json().await.unwrap();
     assert_eq!(value["media"]["width"], 2);
     assert_eq!(value["media"]["height"], 3);
+    assert_eq!(
+        rig.tools.media_upload_counts(),
+        tools::MediaUploadCounts {
+            uploads: 1,
+            bytes: gif.len() as u64
+        }
+    );
     let reference = value["media"]["id"].as_str().unwrap();
     let read =
         format!("/api/session/media?session_id=cold&media_id={reference}&api_key=term-admin");
@@ -786,6 +835,7 @@ async fn live_storage_cold_media_files_and_workspace_headers() {
             .status(),
         400
     ); // query key authenticates this path in BASE.
+    assert_eq!(rig.tools.media_upload_counts().uploads, 1);
     let html = rig.workspace.join("test.html");
     tokio::fs::write(&html, b"<b>hello</b>").await.unwrap();
     let query: String = url::form_urlencoded::Serializer::new(String::new())
@@ -1020,4 +1070,204 @@ async fn terminal_formats_match_observed_base_when_requested() {
         assert_eq!(value, cases[label]["body"]);
     }
     rig.finish().await;
+}
+
+#[tokio::test]
+async fn exhausted_replay_budget_keeps_current_viewer_size_and_input_rights() {
+    let rig = Rig::start(false, true).await;
+    let terminal = rig.create().await;
+    let tid = id(&terminal);
+    let mut original = rig.open(tid, "80", "24", None, None).await.unwrap();
+    attached(&mut original).await;
+    let service = rig.tools.terminals();
+    let permits: Vec<_> = (0..4).map(|_| service.replay_slot().unwrap()).collect();
+    let mut over_budget = rig.open(tid, "101", "37", None, None).await.unwrap();
+    let _ = over_budget
+        .send(Message::Binary(Bytes::from_static(
+            b"touch unauthorized-input\r",
+        )))
+        .await;
+    let Message::Close(Some(close)) = message(&mut over_budget).await else {
+        panic!("over-budget viewer was admitted");
+    };
+    assert_eq!(close.code, CloseCode::from(1013));
+    assert_eq!(close.reason.as_str(), "terminal replay capacity exhausted");
+    let (_, listed) = rig.request("/api/terminal/list", None).await;
+    assert_eq!(
+        (
+            listed["terminals"][0]["cols"].as_u64(),
+            listed["terminals"][0]["rows"].as_u64()
+        ),
+        (Some(80), Some(24))
+    );
+    shell(&mut original, "stty size; printf 'viewer-%s\\n' retained\r").await;
+    let seen = read_until(&mut original, b"viewer-retained\r\n").await;
+    assert!(memchr::memmem::find(&seen, b"24 80\r\n").is_some());
+    assert!(!rig.workspace.join("unauthorized-input").exists());
+    drop(permits);
+    let mut replacement = rig.open(tid, "101", "37", None, None).await.unwrap();
+    assert_eq!(attached(&mut replacement).await.0["cols"], 101);
+    closed(&mut original, 4009, "superseded").await;
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn shutdown_joins_started_directory_probe_after_http_owner_abandons_it() {
+    let terminals = super::Terminals::new();
+    let (started, entered) = tokio::sync::oneshot::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let caller = {
+        let service = terminals.clone();
+        tokio::spawn(async move {
+            service
+                .probe_directory(move || {
+                    started.send(()).unwrap();
+                    gate.recv().unwrap();
+                    std::env::current_dir()
+                })
+                .await
+        })
+    };
+    entered.await.unwrap();
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    let mut shutdown = Box::pin(terminals.shutdown());
+    assert!(futures_util::poll!(&mut shutdown).is_pending());
+    release.send(()).unwrap();
+    timeout(WAIT, shutdown).await.unwrap().unwrap();
+    let refused = terminals
+        .probe_directory(|| panic!("directory probe ran after shutdown"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::Unavailable);
+}
+
+#[tokio::test]
+async fn workspace_honors_disjoint_ranges_and_ignores_excessive_raw_members() {
+    let rig = Rig::start(false, true).await;
+    let file = rig.workspace.join("ranges.txt");
+    let contents: Vec<u8> = (0..220).map(|i| b'a' + (i % 26) as u8).collect();
+    tokio::fs::write(&file, &contents).await.unwrap();
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("path", file.to_str().unwrap())
+        .finish();
+    let endpoint = rig.url(&format!("/api/workspace/read?{query}"));
+    let members = |n| {
+        format!(
+            "bytes={}",
+            (0..n)
+                .map(|i| format!("{}-{}", 2 * i, 2 * i))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    };
+    let multi = rig
+        .http
+        .get(&endpoint)
+        .header("range", members(17))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(multi.status(), 206);
+    let boundary = multi.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .strip_prefix("multipart/byteranges; boundary=")
+        .unwrap()
+        .to_owned();
+    let body = multi.text().await.unwrap();
+    let parts: Vec<_> = body.split(&format!("--{boundary}")).collect();
+    assert_eq!(parts.len(), 19);
+    for (i, part) in parts[1..18].iter().enumerate() {
+        let offset = i * 2;
+        assert_eq!(
+            *part,
+            format!(
+                "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Range: bytes {offset}-{offset}/220\r\n\r\n{}\r\n",
+                char::from(contents[offset])
+            )
+        );
+    }
+    let full = rig
+        .http
+        .get(&endpoint)
+        .header("range", members(101))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(full.status(), 200);
+    assert!(!full.headers().contains_key("content-range"));
+    assert_eq!(full.bytes().await.unwrap(), contents);
+    let head = rig
+        .http
+        .head(&endpoint)
+        .header("range", members(17))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), 206);
+    assert!(head.bytes().await.unwrap().is_empty());
+    rig.finish().await;
+}
+
+#[test]
+fn terminal_expands_home_without_following_a_named_users_workspace() {
+    use super::routes::expand_home;
+    use std::path::Path;
+    let current = dirs::home_dir().unwrap();
+    assert_eq!(expand_home(Path::new("~")).unwrap(), current);
+    assert_eq!(
+        expand_home(Path::new("~/sample")).unwrap(),
+        current.join("sample")
+    );
+    let named = expand_home(Path::new("~root/synthetic-pty-path")).unwrap();
+    assert!(named.is_absolute());
+    assert_eq!(named.file_name().unwrap(), "synthetic-pty-path");
+    assert!(expand_home(Path::new("~wing-pty-no-such-user-61079/path")).is_err());
+    assert_eq!(
+        expand_home(Path::new("relative/path")).unwrap(),
+        PathBuf::from("relative/path")
+    );
+}
+
+#[tokio::test]
+async fn directory_probe_admission_is_bounded_and_drains_after_stop() {
+    let terminals = super::Terminals::new();
+    let mut calls = Vec::new();
+    let (entered, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    for _ in 0..8 {
+        let (service, entered, gate) = (terminals.clone(), entered.clone(), gate.clone());
+        calls.push(tokio::spawn(async move {
+            service
+                .probe_directory(move || {
+                    entered.send(()).unwrap();
+                    drop(
+                        gate.1
+                            .wait_while(gate.0.lock().unwrap(), |released| !*released)
+                            .unwrap(),
+                    );
+                    std::env::current_dir()
+                })
+                .await
+        }));
+    }
+    for _ in 0..8 {
+        timeout(WAIT, started.recv()).await.unwrap().unwrap();
+    }
+    let full = terminals
+        .probe_directory(|| panic!("overloaded directory runner executed"))
+        .await;
+    assert_eq!(full.unwrap_err().kind, ErrorKind::Overloaded);
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    for call in calls {
+        timeout(WAIT, call).await.unwrap().unwrap().unwrap();
+    }
+    terminals.shutdown().await.unwrap();
+    let stopped = terminals
+        .attach("unused", super::process::Size { cols: 80, rows: 24 })
+        .err()
+        .unwrap();
+    assert_eq!(stopped.0, 1001);
 }

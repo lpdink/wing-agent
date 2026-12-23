@@ -5,6 +5,13 @@ use sha2::{Digest, Sha256};
 use super::routes::RouteError;
 use crate::boundary::storage::MediaRef;
 
+/// Snapshot of confirmed uploads. S8 can project these totals from the same Tools instance.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MediaUploadCounts {
+    pub uploads: u64,
+    pub bytes: u64,
+}
+
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 const FORMATS: &str = "gif/jpeg/png/webp";
 const MAX_NAME: usize = 255;

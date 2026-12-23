@@ -63,6 +63,7 @@ pub struct Terminals {
     tasks: TaskTracker,
     reaper: Semaphore,
     replay_slots: Arc<Semaphore>,
+    filesystem_slots: Arc<Semaphore>,
     reaped_exited: AtomicU64,
     reaped_idle: AtomicU64,
     failed_shutdown: AtomicBool,
@@ -133,7 +134,8 @@ pub(super) enum Output {
 pub(super) struct Attachment {
     pub viewer: Viewer,
     pub info: Info,
-    pub replay: Replay,
+    pub replay: tokio::task::JoinHandle<Bytes>,
+    pub truncated: bool,
     pub output: mpsc::Receiver<Output>,
 }
 
@@ -180,6 +182,7 @@ impl Terminals {
             tasks: TaskTracker::new(),
             reaper: Semaphore::new(1),
             replay_slots: Arc::new(Semaphore::new(4)),
+            filesystem_slots: Arc::new(Semaphore::new(8)),
             reaped_exited: AtomicU64::new(0),
             reaped_idle: AtomicU64::new(0),
             failed_shutdown: AtomicBool::new(false),
@@ -195,16 +198,44 @@ impl Terminals {
         MAX_TERMINALS - self.slots.available_permits()
     }
 
-    pub(super) fn build_replay(&self, replay: Replay) -> Option<tokio::task::JoinHandle<Bytes>> {
-        let _admission = self.registry.lock().unwrap();
-        if self.stop.is_cancelled() {
-            return None;
-        }
-        let permit = self.replay_slots.clone().try_acquire_owned().ok()?;
-        Some(self.tasks.spawn_blocking(move || {
-            let _permit = permit;
-            replay.into_bytes()
-        }))
+    pub(super) fn replay_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.replay_slots.clone().try_acquire_owned().ok()
+    }
+
+    pub(super) async fn probe_directory(
+        &self,
+        probe: impl FnOnce() -> io::Result<PathBuf> + Send + 'static,
+    ) -> Result<PathBuf> {
+        let cancel = self.stop.child_token();
+        let _guard = cancel.clone().drop_guard();
+        let work = {
+            let _admission = self.registry.lock().unwrap();
+            if cancel.is_cancelled() {
+                return Err(not_running());
+            }
+            let permit = self
+                .filesystem_slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| {
+                    GatewayError::new(
+                        ErrorKind::Overloaded,
+                        "terminal filesystem capacity exhausted",
+                    )
+                })?;
+            self.tasks.spawn_blocking(move || {
+                let _permit = permit;
+                if cancel.is_cancelled() {
+                    return Err(not_running());
+                }
+                probe()
+                    .map_err(|error| GatewayError::new(ErrorKind::InvalidInput, error.to_string()))
+            })
+        };
+        work.await.map_err(|error| {
+            tracing::error!(%error, "terminal directory probe failed");
+            GatewayError::new(ErrorKind::Internal, "terminal directory probe failed")
+        })?
     }
 
     pub fn reaped(&self) -> ReapCounts {
@@ -228,12 +259,29 @@ impl Terminals {
         self.registry.lock().unwrap().live.contains_key(id)
     }
 
-    pub(super) fn attach(&self, id: &str, size: Size) -> Option<Attachment> {
-        if self.stop.is_cancelled() {
-            return None;
-        }
+    pub(super) fn attach(&self, id: &str, size: Size) -> std::result::Result<Attachment, Close> {
         let registry = self.registry.lock().unwrap();
-        registry.live.get(id)?.attach(size)
+        if self.stop.is_cancelled() {
+            return Err(Close(1001, "gateway shutting down"));
+        }
+        let missing = || Close(4004, "terminal not found");
+        let terminal = registry.live.get(id).ok_or_else(missing)?;
+        let permit = self
+            .replay_slot()
+            .ok_or(Close(1013, "terminal replay capacity exhausted"))?;
+        let (viewer, info, history, output) = terminal.attach(size).ok_or_else(missing)?;
+        let truncated = history.truncated;
+        let replay = self.tasks.spawn_blocking(move || {
+            let _permit = permit;
+            history.into_bytes()
+        });
+        Ok(Attachment {
+            viewer,
+            info,
+            truncated,
+            replay,
+            output,
+        })
     }
 
     pub(super) async fn create(self: &Arc<Self>, create: Create) -> Result<Info> {
@@ -527,7 +575,10 @@ impl Terminal {
         )
     }
 
-    fn attach(self: &Arc<Self>, size: Size) -> Option<Attachment> {
+    fn attach(
+        self: &Arc<Self>,
+        size: Size,
+    ) -> Option<(Viewer, Info, Replay, mpsc::Receiver<Output>)> {
         let mut screen = self.screen.lock().unwrap();
         if screen.closed {
             return None;
@@ -545,15 +596,15 @@ impl Terminal {
             previous.lease.close(Close(4009, "superseded"));
         }
         self.set_size(&mut screen, size, true);
-        Some(Attachment {
-            viewer: Viewer {
+        Some((
+            Viewer {
                 lease,
                 terminal: self.clone(),
             },
-            info: screen.info.clone(),
-            replay: screen.history.snapshot(),
+            screen.info.clone(),
+            screen.history.snapshot(),
             output,
-        })
+        ))
     }
 
     fn set_size(&self, screen: &mut Screen, size: Size, redraw: bool) {

@@ -28,7 +28,7 @@ use super::{
 
 const MAX_DIR_ENTRIES: usize = 100_000;
 const CHUNK: usize = 64 * 1024;
-const MAX_RANGES: usize = 16;
+const MAX_RANGES: usize = 100;
 const FILENAME_ESCAPE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')
@@ -326,9 +326,10 @@ pub(super) async fn read(
         .get(header::IF_RANGE)
         .is_none_or(|value| value == &last_modified || value == &etag);
     let range = headers.get(header::RANGE).filter(|_| use_range);
-    let (sections, tail, length) = if let Some(range) = range {
-        let ranges = match parse_ranges(range.to_str().unwrap_or(""), size) {
-            Ok(ranges) => ranges,
+    let ranges = if let Some(range) = range {
+        match parse_ranges(range.to_str().unwrap_or(""), size) {
+            Ok(ranges) if ranges.is_empty() => None,
+            Ok(ranges) => Some(ranges),
             Err(RangeError::Malformed(message)) => {
                 return Ok(range_error(StatusCode::BAD_REQUEST, message, method, None));
             }
@@ -340,7 +341,11 @@ pub(super) async fn read(
                     Some(size),
                 ));
             }
-        };
+        }
+    } else {
+        None
+    };
+    let (sections, tail, length) = if let Some(ranges) = ranges {
         response = response.status(StatusCode::PARTIAL_CONTENT);
         if let [(start, end)] = ranges.as_slice() {
             response = response.header(header::CONTENT_RANGE, content_range(*start, *end, size));
@@ -483,14 +488,18 @@ fn content_range(start: u64, end: u64, size: u64) -> String {
 }
 
 fn parse_ranges(header: &str, size: u64) -> Result<Vec<(u64, u64)>, RangeError> {
-    if header.len() > 4096 {
-        return Err(RangeError::Malformed("Range header: too large"));
-    }
     let (unit, ranges) = header
         .split_once('=')
         .ok_or(RangeError::Malformed("Malformed range header."))?;
     if !unit.trim().eq_ignore_ascii_case("bytes") {
         return Err(RangeError::Malformed("Only support bytes range"));
+    }
+    // Starlette ignores a Range with more than 100 raw members, before parsing or merging them.
+    if memchr::memchr_iter(b',', ranges.as_bytes())
+        .nth(MAX_RANGES - 1)
+        .is_some()
+    {
+        return Ok(Vec::new());
     }
     let mut parsed = Vec::new();
     for part in ranges.split(',') {
@@ -539,9 +548,6 @@ fn parse_ranges(header: &str, size: u64) -> Result<Vec<(u64, u64)>, RangeError> 
         if let Some((_, previous_end)) = merged.last_mut().filter(|(_, end)| start <= *end) {
             *previous_end = (*previous_end).max(end);
         } else {
-            if merged.len() >= MAX_RANGES {
-                return Err(RangeError::Malformed("Range header: too many ranges"));
-            }
             merged.push((start, end));
         }
     }

@@ -17,6 +17,8 @@ use crate::boundary::{
     tools::{RemoteCall, RemoteResult, RemoteWrite, ToolHostWriter, ToolHosts, ToolOutput},
 };
 
+use super::MediaUploadCounts;
+
 pub(crate) const MAX_TOOLS: usize = 128;
 const MAX_HOSTS: usize = 128;
 const MAX_SCHEMA_BYTES_PER_HOST: usize = 256 * 1024;
@@ -30,6 +32,7 @@ pub struct Host {
     state: Mutex<State>,
     calls: Arc<Semaphore>,
     shutdown: tokio::sync::Mutex<()>,
+    media_uploads: Mutex<MediaUploadCounts>,
 }
 
 #[derive(Default)]
@@ -123,6 +126,7 @@ impl Host {
             state: Mutex::new(State::default()),
             calls: Arc::new(Semaphore::new(MAX_CALLS as usize)),
             shutdown: tokio::sync::Mutex::new(()),
+            media_uploads: Mutex::default(),
         })
     }
 
@@ -258,6 +262,16 @@ impl Host {
         }
         client.schema_bytes = schema_bytes;
         Ok(registered)
+    }
+
+    pub fn media_upload_counts(&self) -> MediaUploadCounts {
+        *self.media_uploads.lock().unwrap()
+    }
+
+    pub(super) fn record_media_upload(&self, bytes: usize) {
+        let mut counts = self.media_uploads.lock().unwrap();
+        counts.uploads = counts.uploads.saturating_add(1);
+        counts.bytes = counts.bytes.saturating_add(bytes as u64);
     }
 
     pub fn count(&self) -> usize {

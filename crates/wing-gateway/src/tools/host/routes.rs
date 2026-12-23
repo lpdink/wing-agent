@@ -516,9 +516,10 @@ fn parse_required(value: &Value) -> HttpResult<Value> {
     match (value.as_f64(), normalized.as_deref()) {
         (Some(0.0), _) | (_, Some("0" | "off" | "f" | "false" | "n" | "no")) => Ok(json!(false)),
         (Some(1.0), _) | (_, Some("1" | "on" | "t" | "true" | "y" | "yes")) => Ok(json!(true)),
-        _ => Err(RouteError::validation(
-            "Input should be a valid boolean, unable to interpret input",
-        )),
+        (number, text) if text.is_some() || number.is_some_and(|x| x.fract() == 0.0) => Err(
+            RouteError::validation("Input should be a valid boolean, unable to interpret input"),
+        ),
+        _ => Err(RouteError::validation("Input should be a valid boolean")),
     }
 }
 
@@ -750,11 +751,13 @@ async fn upload_media(
             Ok((media, data, permit))
         })
         .await?;
+    let bytes = data.len();
     initial
         .files
         .write_media(&media.id, data, &cancel)
         .await
         .map_err(upload_write_error)?;
+    state.host.record_media_upload(bytes);
     Ok(Json(json!({"ok": true, "media": media})))
 }
 
