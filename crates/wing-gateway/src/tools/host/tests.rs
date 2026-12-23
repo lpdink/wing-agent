@@ -101,20 +101,25 @@ impl SessionAccess for Sessions {
     async fn resources(&self, session_id: &str, _: &CancellationToken) -> Result<SessionResources> {
         self.checks.fetch_add(1, Ordering::SeqCst);
         let generation = self.generation.load(Ordering::SeqCst);
-        if !matches!(session_id, "sid" | "alias" | "memory" | "archive") {
-            return Err(err(ErrorKind::NotFound, "unknown session"));
+        match session_id {
+            "no-access" => return Err(err(ErrorKind::Forbidden, "access denied")),
+            "timed-out" => return Err(err(ErrorKind::TimedOut, "lookup timed out")),
+            "busy" => return Err(err(ErrorKind::Unavailable, "session unavailable")),
+            "broken" => return Err(err(ErrorKind::Internal, "private lookup error")),
+            "sid" | "alias" | "memory" | "archive" | "workspace-less" | "retarget" => {}
+            _ => return Err(err(ErrorKind::NotFound, "unknown session")),
         }
         if session_id == "archive" || generation == 0 {
             return Err(err(ErrorKind::SessionArchived, "session archived"));
         }
-        let sid = if session_id == "memory" {
-            "memory"
-        } else {
-            "sid"
+        let sid = match session_id {
+            "memory" => "memory",
+            "retarget" if generation == 2 => "other",
+            _ => "sid",
         };
         Ok(SessionResources {
             session_id: sid.into(),
-            workspace: Some(self.root.clone()),
+            workspace: (session_id != "workspace-less").then(|| self.root.clone()),
             files: Arc::new(Files {
                 root: self.root.join(sid),
                 generation,
@@ -1998,4 +2003,251 @@ fn workspace_cancelled_body_counts_its_fd_until_the_blocking_read_finishes() {
         let available = response(&f.router, request("HEAD", &read, Body::empty())).await;
         assert_eq!(available.status(), 200);
     });
+}
+
+#[tokio::test]
+async fn integrated_workspace_reports_unreadable_paths_and_malformed_ranges() {
+    let (f, _) = Fixture::integrated();
+    let path = f.workspace().join("data.bin");
+    std::fs::write(&path, [1, 2, 3]).unwrap();
+    let uri = format!("/api/workspace/read?path={}", path.display());
+    let reply = response(&f.router, request("GET", &uri, Body::empty())).await;
+    assert_eq!(reply.headers()["content-type"], "application/octet-stream");
+    for range in [
+        "bytes=none,0-2",
+        "bytes=-invalid,0-2",
+        "bytes=x-2,0-2",
+        "bytes=0-y,0-2",
+    ] {
+        let mut ranged = request("GET", &uri, Body::empty());
+        ranged.headers_mut().insert("range", range.parse().unwrap());
+        let reply = response(&f.router, ranged).await;
+        assert_eq!(reply.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            to_bytes(reply.into_body(), 16).await.unwrap().as_ref(),
+            [1, 2, 3]
+        );
+    }
+    let mut head = request("HEAD", &uri, Body::empty());
+    head.headers_mut()
+        .insert("range", "bytes=5-6".parse().unwrap());
+    let reply = response(&f.router, head).await;
+    assert_eq!(reply.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(reply.headers()["content-range"], "bytes */3");
+    assert!(to_bytes(reply.into_body(), 16).await.unwrap().is_empty());
+
+    for (path, status, detail) in [
+        (path.join("missing"), 400, "cannot read"),
+        (f.workspace().to_owned(), 400, "is a directory"),
+        (f.workspace().join("missing"), 404, "no such entry"),
+    ] {
+        let uri = format!("/api/workspace/read?path={}", path.display());
+        let reply = json_response(&f.router, request("GET", &uri, Body::empty()), status).await;
+        assert!(
+            reply["detail"].as_str().unwrap().contains(detail),
+            "{reply}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn integrated_upload_rejects_gateway_capacity_and_config_changes_before_writing() {
+    let (f, tools) = Fixture::integrated();
+    let media = "/api/session/media?session_id=sid";
+    let files = "/api/session/files?session_id=sid&name=notes.txt";
+    f.configure(json!({"files":{"max_bytes":536_870_912}, "images":{"max_bytes":1024}}));
+    let mut large = request("POST", files, Body::empty());
+    large
+        .headers_mut()
+        .insert("content-length", "268435457".parse().unwrap());
+    let outcome = json_response(&f.router, large, 503).await;
+    assert_eq!(outcome["detail"], "upload exceeds gateway buffer capacity");
+
+    let settings = f.settings.clone();
+    let body = Body::from_stream(futures_util::stream::once(async move {
+        settings.set(json!({"images":{"max_bytes":8}}));
+        Ok::<_, std::io::Error>(Bytes::from_static(PNG))
+    }));
+    let outcome = json_response(&f.router, request("POST", media, body), 400).await;
+    assert!(
+        outcome["detail"]
+            .as_str()
+            .unwrap()
+            .contains("image too large")
+    );
+    assert!(!f.workspace().join("sid").exists());
+    assert_eq!(tools.media_upload_counts().uploads, 0);
+
+    f.configure(json!({"files":{"max_bytes":1024}}));
+    let mut sized = request("POST", files, Body::empty());
+    sized
+        .headers_mut()
+        .insert("content-length", "10485760".parse().unwrap());
+    let value = json_response(&f.router, sized, 400).await;
+    assert_eq!(
+        value["detail"],
+        "file too large: 10.0 MB exceeds the 1.0 KB per-file limit (config files.max_bytes)"
+    );
+    let invalid_name = "/api/session/files?session_id=sid&name=a%27%22%5C%0A%0D%09.txt";
+    let value = json_response(&f.router, request("POST", invalid_name, Body::empty()), 400).await;
+    assert!(
+        value["detail"]
+            .as_str()
+            .unwrap()
+            .contains(r#"'a\'"\\\n\r\t.txt'"#)
+    );
+}
+
+#[tokio::test]
+async fn integrated_session_routes_preserve_failure_classes_and_refuse_retargeting() {
+    let (f, tools) = Fixture::integrated();
+    for (session, status, code, detail) in [
+        ("no-access", 403, "forbidden", "access denied"),
+        ("timed-out", 504, "gateway_timeout", "lookup timed out"),
+        ("busy", 503, "service_unavailable", "session unavailable"),
+        ("broken", 500, "internal_error", "Internal Server Error"),
+    ] {
+        let uri = format!("/api/session/files?session_id={session}&name=notes");
+        let reply = json_response(&f.router, request("POST", &uri, "body"), status).await;
+        assert_eq!(reply, json!({"error":code,"detail":detail}));
+    }
+    for (session, status, code, detail) in [
+        ("archive", 404, "session_archived", "session archived"),
+        ("workspace-less", 404, "not_found", "session not found"),
+        ("busy", 503, "service_unavailable", "session unavailable"),
+        ("broken", 500, "internal_error", "Internal Server Error"),
+    ] {
+        let req = request(
+            "POST",
+            "/api/terminal/create",
+            json!({"cols":80,"rows":24,"session_id":session}).to_string(),
+        );
+        let reply = json_response(&f.router, req, status).await;
+        assert_eq!(reply, json!({"error":code,"detail":detail}));
+    }
+    let invalid = json_response(
+        &f.router,
+        request("POST", "/api/terminal/create", "[]"),
+        422,
+    )
+    .await;
+    assert_eq!(invalid["error"], "validation_error");
+    assert_eq!(tools.terminals().count(), 0);
+
+    let generation = f.sessions.generation.clone();
+    let body = Body::from_stream(futures_util::stream::once(async move {
+        generation.store(2, Ordering::SeqCst);
+        Ok::<_, std::io::Error>(Bytes::from_static(b"private sample"))
+    }));
+    let uri = "/api/session/files?session_id=retarget&name=notes";
+    let reply = json_response(&f.router, request("POST", uri, body), 409).await;
+    assert_eq!(reply["detail"], "session changed during upload");
+    assert!(!f.workspace().join("sid").exists());
+    assert!(!f.workspace().join("other").exists());
+}
+
+#[tokio::test]
+async fn integrated_tool_host_bounds_connections_and_inflight_calls() {
+    let (f, tools) = Fixture::integrated();
+    f.configure(json!({"gateway":{"remote_tool_timeout":30}}));
+    let (writer, mut outbound) = channel(1);
+    let mut leases = Vec::new();
+    for number in 0..128 {
+        leases.push(
+            tools
+                .attach_connection(&format!("host{number}"), writer.clone())
+                .unwrap(),
+        );
+    }
+    assert_eq!(tools.remote_tool_host_count(), 128);
+    assert!(
+        matches!(tools.attach_connection("excess", writer), Err(e) if e.kind == ErrorKind::Overloaded)
+    );
+
+    let mut pending = Vec::new();
+    let cancel = CancellationToken::new();
+    for index in 0..9 {
+        let name = format!("host{index}");
+        add(&f.router, &name, "Echo").await;
+        let reference = format!("{name}.Echo");
+        if index == 8 {
+            let limit = finish(invoke_integrated(&tools, &reference, cancel.clone()))
+                .await
+                .unwrap();
+            assert!(!limit.success && limit.content.contains("pending call limit reached"));
+            assert!(outbound.try_recv().is_err());
+            break;
+        }
+        for _ in 0..32 {
+            pending.push(invoke_integrated(&tools, &reference, cancel.clone()));
+            let (_, receipt) = queued(&mut outbound).await;
+            receipt.send(Ok(())).unwrap();
+        }
+        let limit = finish(invoke_integrated(&tools, &reference, cancel.clone()))
+            .await
+            .unwrap();
+        assert!(!limit.success && limit.content.contains("pending call limit reached"));
+        assert!(outbound.try_recv().is_err());
+    }
+    cancel.cancel();
+    for run in pending {
+        assert!(matches!(finish(run).await, Err(e) if e.kind == ErrorKind::Cancelled));
+    }
+    let job = invoke_integrated(&tools, "host8.Echo", CancellationToken::new());
+    let (write, receipt) = queued(&mut outbound).await;
+    receipt.send(Ok(())).unwrap();
+    tools
+        .complete("host8", reply(&write, "reopened", false))
+        .unwrap();
+    let output = finish(job).await.unwrap();
+    assert!(output.success && output.content == "reopened");
+    drop(leases);
+    assert_eq!(tools.remote_tool_host_count(), 0);
+    tools.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn integrated_terminal_upgrade_rejects_unowned_or_declined_handoffs() {
+    use crate::tools::terminal::UpgradeOwner;
+    use axum::Extension;
+
+    let (_, tools) = Fixture::integrated();
+    let authorize: crate::platform::ws::HandshakeAuth = Arc::new(|_, _| Ok(false));
+    let route = tools::terminal_websocket(tools.clone(), authorize);
+    let stop = CancellationToken::new();
+    let install = |_| Err(err(ErrorKind::Unavailable, "upgrade stopped"));
+    let owner = UpgradeOwner::new(stop.clone(), install);
+    let owned = route.clone().layer(Extension(owner));
+    let get = || request("GET", "/ws/term", Body::empty());
+    assert_eq!(response(&owned, get()).await.status(), 400);
+    let mut upgrade = get();
+    upgrade.headers_mut().extend([
+        (axum::http::header::CONNECTION, "Upgrade".parse().unwrap()),
+        (axum::http::header::UPGRADE, "websocket".parse().unwrap()),
+        (
+            axum::http::header::SEC_WEBSOCKET_VERSION,
+            "13".parse().unwrap(),
+        ),
+        (
+            axum::http::header::SEC_WEBSOCKET_KEY,
+            "dGhlIHNhbXBsZSBub25jZQ==".parse().unwrap(),
+        ),
+    ]);
+    assert_eq!(response(&owned, upgrade).await.status(), 426);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws/term", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, owned).await.unwrap() });
+    let connected = timeout(WAIT, tokio_tungstenite::connect_async(&url))
+        .await
+        .unwrap();
+    assert!(matches!(connected, Err(tungstenite::Error::Http(reply)) if reply.status()==503));
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    stop.cancel();
+    let stopped = route.layer(Extension(UpgradeOwner::new(stop, |_| {
+        panic!("stopped owner was used")
+    })));
+    assert_eq!(response(&stopped, get()).await.status(), 503);
+    tools.shutdown().await.unwrap();
 }

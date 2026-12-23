@@ -627,8 +627,15 @@ async fn bash_timing_constructor_preserves_approval_and_process_results() {
         timeout(WAIT, allow.entered_ask.notified()).await.unwrap();
         assert!(!f.workspace().join("approved.txt").exists());
         assert!(allow.notices.lock().unwrap().is_empty());
+        if enabled {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert!(!f.workspace().join("approved.txt").exists());
+            assert!(allow.notices.lock().unwrap().is_empty());
+        }
+        let released = std::time::Instant::now();
         allow.approval.add_permits(1);
         let output = finish(run).await.unwrap();
+        let since_approval = released.elapsed().as_millis();
         assert!(!output.success && output.content.contains("[exit code: 7 |"));
         assert!(output.content.contains("actual-output"));
         assert_eq!(
@@ -649,7 +656,12 @@ async fn bash_timing_constructor_preserves_approval_and_process_results() {
                 );
                 assert_eq!(ended["timing"]["running"], false);
                 assert_eq!(ended["timing"]["timeout_secs"], 30.0);
-                assert!(ended["timing"]["elapsed_ms"].as_u64().unwrap() >= 50);
+                let elapsed = u128::from(ended["timing"]["elapsed_ms"].as_u64().unwrap());
+                assert!(elapsed >= 50);
+                assert!(
+                    elapsed <= since_approval + 1,
+                    "reported {elapsed} ms after approval {since_approval} ms ago"
+                );
             } else {
                 assert!(notices.is_empty());
             }
@@ -677,7 +689,9 @@ async fn bash_timing_cancellation_waits_for_real_process_cleanup() {
     let pid = timeout(WAIT, async {
         loop {
             if let Ok(text) = tokio::fs::read_to_string(f.workspace().join("shell.pid")).await
-                && let Ok(pid) = text.trim().parse::<i32>()
+                && let Some(record) = text.strip_suffix('\n')
+                && let Ok(pid) = record.parse::<i32>()
+                && pid > 0
             {
                 break pid;
             }
@@ -728,4 +742,159 @@ async fn bash_timing_respects_safe_pattern_fallback_and_preserves_signal_failure
     };
     assert_eq!(start["timing"]["running"], true);
     assert_eq!(end["timing"]["running"], false);
+}
+
+#[tokio::test]
+async fn selected_tools_report_invalid_arguments_and_leave_rejected_edits_untouched() {
+    let (f, tools) = Fixture::integrated();
+    let grep = bound_request(
+        &tools,
+        "Grep",
+        json!({"pattern":"needle", "head_limit": {"only'": ["\r\t\\\u{1}\u{2028}\"", null]}}),
+    );
+    let output = tools.execute(grep, CancellationToken::new()).await.unwrap();
+    assert!(!output.success);
+    assert_eq!(
+        output.content,
+        r#"grep: head_limit must be an integer, got {"only'": ['\r\t\\\x01\u2028"', None]}"#
+    );
+
+    const MIB: usize = 1024 * 1024;
+    let budget = "a".repeat(10 * MIB);
+    for (original, needle, replacement, reason) in [
+        (String::new(), "a", "b", "file is empty"),
+        ("a".repeat(4097), "a", "b", "too many replacements"),
+        (
+            "aaaa".into(),
+            "a",
+            budget.as_str(),
+            "resulting file exceeds",
+        ),
+        (format!("xx{budget}"), "x", "X", "total diff windows exceed"),
+    ] {
+        let path = f.workspace().join("edit-budget.txt");
+        std::fs::write(&path, &original).unwrap();
+        let edit = bound_request(
+            &tools,
+            "Edit",
+            json!({"path":path,"old_string":needle,"new_string":replacement,"replace_all":true}),
+        );
+        let output = tools.execute(edit, CancellationToken::new()).await.unwrap();
+        assert!(
+            !output.success && output.content.contains(reason),
+            "{}",
+            output.content
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    }
+    let path = f.workspace().join("too-large.txt");
+    let write = bound_request(
+        &tools,
+        "Write",
+        json!({"path":path,"content":"x".repeat(16 * MIB + 1)}),
+    );
+    let output = tools
+        .execute(write, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!output.success && output.content.contains("content exceeds 16 MiB"));
+    assert!(!path.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn selected_search_preserves_ripgrep_errors_and_bounded_output() {
+    let (f, tools) = Fixture::integrated();
+    let file = f.workspace().join("sample.txt");
+    std::fs::write(&file, "needle\n").unwrap();
+    let invalid_glob = bound_request(
+        &tools,
+        "Grep",
+        json!({"path":f.workspace(), "pattern":"needle", "glob":"["}),
+    );
+    let output = tools
+        .execute(invalid_glob, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!output.success && output.content.starts_with("grep: error:"));
+
+    let loop_path = f.workspace().join("loop");
+    std::os::unix::fs::symlink(&loop_path, &loop_path).unwrap();
+    let invalid_path = bound_request(&tools, "Grep", json!({"path":loop_path,"pattern":"needle"}));
+    let output = tools
+        .execute(invalid_path, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!output.success && output.content.starts_with("grep: "));
+    assert!(output.content.contains(loop_path.to_str().unwrap()));
+
+    const MIB: usize = 1024 * 1024;
+    let raw_search = || {
+        bound_request(
+            &tools,
+            "Grep",
+            json!({"path":file,"pattern":"needle","output_mode":"raw","head_limit":100}),
+        )
+    };
+    std::fs::write(&file, format!("needle{}\n", "x".repeat(MIB))).unwrap();
+    let output = tools
+        .execute(raw_search(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!output.success && output.content.contains("ripgrep output line exceeded"));
+
+    let line = format!("needle{}\n", "x".repeat(MIB - 16));
+    std::fs::write(&file, line.repeat(9)).unwrap();
+    let output = tools
+        .execute(raw_search(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(
+        output.success
+            && output
+                .content
+                .ends_with("[... truncated at 8 results (output byte limit)]")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn selected_file_tools_preserve_split_utf8_and_refuse_special_file_replacement() {
+    let (f, tools) = Fixture::integrated();
+    let path = f.workspace().join("split.txt");
+    let mut bytes = vec![b'x'; 65_539];
+    bytes.extend_from_slice("é\n".as_bytes());
+    std::fs::write(&path, bytes).unwrap();
+    let read = || bound_request(&tools, "Read", json!({"path":path,"limit":1}));
+    let output = tools
+        .execute(read(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(output.success && output.content.contains("utf-8"));
+    std::fs::write(&path, b"end\xc3").unwrap();
+    let output = tools
+        .execute(read(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(
+        output.success && output.content.contains("latin-1") && output.content.contains("endÃ")
+    );
+
+    let socket = f.workspace().join("in-use.sock");
+    let endpoint = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let write = bound_request(
+        &tools,
+        "Write",
+        json!({"path":socket,"content":"leave listener in place"}),
+    );
+    let output = tools
+        .execute(write, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!output.success && output.content.contains("Not a supported special file"));
+    assert_eq!(
+        endpoint.local_addr().unwrap().as_pathname(),
+        Some(socket.as_path())
+    );
+    std::os::unix::net::UnixStream::connect(socket).unwrap();
 }
