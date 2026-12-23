@@ -4,12 +4,14 @@ use std::sync::Arc;
 
 use axum::{
     Router,
+    extract::DefaultBodyLimit,
     routing::{get, post},
 };
 
 use super::api::SessionHttp;
 use crate::boundary::event::ConnectionRegistry;
 
+mod binding;
 mod dto;
 mod list;
 mod routes;
@@ -22,23 +24,29 @@ mod tests;
 struct HttpState {
     sessions: Arc<dyn SessionHttp>,
     connections: Arc<dyn ConnectionRegistry>,
-    scans: list::PendingScans,
+    bindings: binding::Connections,
     encoder: wire::Encoder,
 }
 
 /// Registers the session business endpoints for a shared owner and connection registry.
 pub fn routes(sessions: Arc<dyn SessionHttp>, connections: Arc<dyn ConnectionRegistry>) -> Router {
-    let state = HttpState {
+    router(HttpState {
         sessions,
         connections,
-        scans: list::PendingScans::default(),
+        bindings: binding::Connections::default(),
         encoder: wire::Encoder::default(),
-    };
+    })
+}
+
+fn router(state: HttpState) -> Router {
     Router::new()
         .route("/api/session/create", post(routes::create))
         .route("/api/session/resume", post(routes::resume))
         .route("/api/session/fork", post(routes::fork))
-        .route("/api/session/send", post(routes::send))
+        .route(
+            "/api/session/send",
+            post(routes::send).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .route("/api/session/subscribe", post(routes::subscribe))
         .route("/api/session/unsubscribe", post(routes::unsubscribe))
         .route("/api/session/list", get(list::list))

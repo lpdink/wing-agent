@@ -1,7 +1,7 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     io::{self, Write},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 
@@ -17,7 +17,9 @@ use serde_json::{Value, json};
 use tokio_util::sync::DropGuard;
 
 use super::{
-    HttpState, dto,
+    HttpState,
+    binding::{Bindings, ListScan},
+    dto,
     wire::{Body, ClientId, Encoder, HttpError, HttpResult, RequestCancel, ok},
 };
 use crate::{
@@ -33,65 +35,64 @@ const ROWS_PER_BATCH: usize = 8;
 const NOTICES_PER_BATCH: usize = 64;
 const FRAME_LIMIT: usize = 8 * 1024 * 1024;
 
-#[derive(Clone, Default)]
-pub(super) struct PendingScans(Arc<Mutex<HashMap<ConnectionKey, Arc<Scan>>>>);
-
-struct Scan {
-    generation: u64,
-    cancel: CancellationToken,
-}
-
 struct Reservation {
-    scans: PendingScans,
+    bindings: Arc<Bindings>,
     key: ConnectionKey,
-    scan: Arc<Scan>,
+    scan: Arc<ListScan>,
 }
 
-impl PendingScans {
-    fn reserve(&self, connection: &Connection, generation: u64) -> HttpResult<Reservation> {
-        let key = connection.key.clone();
-        let mut scans = self.0.lock().expect("session list scans lock poisoned");
-        if scans
-            .get(&key)
-            .is_some_and(|current| current.generation >= generation)
-        {
+impl Reservation {
+    fn reserve(
+        bindings: Arc<Bindings>,
+        connection: &Connection,
+        generation: u64,
+    ) -> HttpResult<Self> {
+        let mut list = bindings
+            .list
+            .lock()
+            .expect("session list bindings lock poisoned");
+        let threshold = list
+            .pending
+            .as_ref()
+            .map_or(list.generation, |scan| scan.generation);
+        if generation <= threshold {
             return Err(HttpError::new(
                 StatusCode::CONFLICT,
                 "session list generation is obsolete",
             ));
         }
-        let scan = Arc::new(Scan {
+        let scan = Arc::new(ListScan {
             generation,
             cancel: connection.closed.child_token(),
         });
-        if let Some(prior) = scans.insert(key.clone(), scan.clone()) {
+        if let Some(prior) = list.pending.replace(scan.clone()) {
             prior.cancel.cancel();
         }
-        Ok(Reservation {
-            scans: self.clone(),
-            key,
+        drop(list);
+        Ok(Self {
+            bindings,
+            key: connection.key.clone(),
             scan,
         })
     }
-}
 
-impl Reservation {
     fn bind(
         &self,
         state: &HttpState,
         frames: ResultStream<Document>,
         request: &CancellationToken,
     ) -> HttpResult<()> {
-        // Binding and invalidation share this short critical section. The registry never awaits.
-        let mut scans = self
-            .scans
-            .0
+        // Binding and invalidation share a per-connection critical section without I/O.
+        let mut list = self
+            .bindings
+            .list
             .lock()
-            .expect("session list scans lock poisoned");
+            .expect("session list bindings lock poisoned");
         if self.scan.cancel.is_cancelled()
             || request.is_cancelled()
-            || !scans
-                .get(&self.key)
+            || !list
+                .pending
+                .as_ref()
                 .is_some_and(|scan| Arc::ptr_eq(scan, &self.scan))
         {
             return Err(HttpError::invalidated());
@@ -103,23 +104,26 @@ impl Reservation {
                 ErrorKind::NotFound | ErrorKind::Cancelled => HttpError::invalidated(),
                 _ => error.into(),
             })?;
-        scans.remove(&self.key);
+        list.pending = None;
+        list.generation = self.scan.generation;
+        list.active = Some(self.scan.generation);
         Ok(())
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        let mut scans = self
-            .scans
-            .0
+        let mut list = self
+            .bindings
+            .list
             .lock()
-            .expect("session list scans lock poisoned");
-        if scans
-            .get(&self.key)
+            .expect("session list bindings lock poisoned");
+        if list
+            .pending
+            .as_ref()
             .is_some_and(|scan| Arc::ptr_eq(scan, &self.scan))
         {
-            scans.remove(&self.key);
+            list.pending = None;
             self.scan.cancel.cancel();
         }
     }
@@ -174,7 +178,11 @@ pub(super) async fn subscribe(
     Body(body): Body<dto::ListWatch>,
 ) -> HttpResult {
     let connection = authorize(&state, &client_id, &body)?;
-    let reservation = state.scans.reserve(&connection, body.generation)?;
+    let reservation = Reservation::reserve(
+        state.bindings.get(&connection),
+        &connection,
+        body.generation,
+    )?;
     let cancel = reservation.scan.cancel.clone();
     let guard = cancel.clone().drop_guard();
     let generation = body.generation;
@@ -235,23 +243,24 @@ pub(super) async fn unsubscribe(
 ) -> HttpResult {
     let connection = authorize(&state, &client_id, &body)?;
     request.check()?;
-    let mut scans = state
-        .scans
-        .0
+    let bindings = state.bindings.get(&connection);
+    let mut list = bindings
+        .list
         .lock()
-        .expect("session list scans lock poisoned");
-    if scans
-        .get(&connection.key)
-        .is_some_and(|scan| scan.generation == body.generation)
+        .expect("session list bindings lock poisoned");
+    if list
+        .pending
+        .as_ref()
+        .is_some_and(|scan| scan.generation <= body.generation)
     {
-        let scan = scans
-            .remove(&connection.key)
-            .expect("matching scan present");
+        let scan = list.pending.take().expect("matching scan present");
         scan.cancel.cancel();
     }
-    state
-        .connections
-        .unbind_list(&connection.key, body.generation);
+    if let Some(active) = list.active.filter(|active| *active <= body.generation) {
+        state.connections.unbind_list(&connection.key, active);
+        list.active = None;
+    }
+    list.generation = list.generation.max(body.generation);
     Ok(ok())
 }
 

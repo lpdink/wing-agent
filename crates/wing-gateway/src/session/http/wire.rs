@@ -8,9 +8,10 @@ use axum::{
 };
 use bytes::Bytes;
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::DropGuard;
 
+use super::HttpState;
 use crate::boundary::{CancellationToken, ErrorKind, GatewayError};
 
 pub(super) type HttpResult<T = Response> = Result<T, HttpError>;
@@ -207,10 +208,10 @@ fn is_json(headers: &HeaderMap) -> bool {
     })
 }
 
-impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Body<T> {
+impl<T: DeserializeOwned + Send + 'static> FromRequest<HttpState> for Body<T> {
     type Rejection = HttpError;
 
-    async fn from_request(request: Request, state: &S) -> HttpResult<Self> {
+    async fn from_request(request: Request, state: &HttpState) -> HttpResult<Self> {
         let json = is_json(request.headers());
         let bytes = Bytes::from_request(request, state)
             .await
@@ -230,33 +231,76 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Body<T> {
                 "Input should be a valid dictionary or object to extract fields from",
             ));
         }
+        if bytes.len() > 64 * 1024 {
+            return state
+                .encoder
+                .work(move || super::dto::decode(&bytes))
+                .await?
+                .map(Self);
+        }
         super::dto::decode(&bytes).map(Self)
     }
 }
 
 #[derive(Clone)]
-pub(super) struct Encoder(Arc<Semaphore>);
+pub(super) struct Encoder {
+    read: Arc<Semaphore>,
+    mutation: Arc<Semaphore>,
+}
+
+pub(super) struct Encoding(OwnedSemaphorePermit);
 
 impl Default for Encoder {
     fn default() -> Self {
-        Self(Arc::new(Semaphore::new(4)))
+        Self {
+            read: Arc::new(Semaphore::new(4)),
+            mutation: Arc::new(Semaphore::new(4)),
+        }
     }
 }
 
+fn acquire(pool: &Arc<Semaphore>) -> HttpResult<Encoding> {
+    pool.clone().try_acquire_owned().map(Encoding).map_err(|_| {
+        HttpError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "session response encoder is busy",
+        )
+    })
+}
+
 impl Encoder {
+    pub(super) fn reserve_mutation(&self) -> HttpResult<Encoding> {
+        acquire(&self.mutation)
+    }
+
     pub(super) async fn work<T, F>(&self, task: F) -> HttpResult<T>
     where
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        let permit = self.0.clone().try_acquire_owned().map_err(|_| {
-            HttpError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "session response encoder is busy",
-            )
-        })?;
+        acquire(&self.read)?.work(task).await
+    }
+
+    pub(super) async fn json<T: Serialize + Send + 'static>(&self, value: T) -> HttpResult {
+        self.encoded(move || value).await
+    }
+
+    pub(super) async fn encoded<T: Serialize, F: FnOnce() -> T + Send + 'static>(
+        &self,
+        value: F,
+    ) -> HttpResult {
+        acquire(&self.read)?.encoded(value).await
+    }
+}
+
+impl Encoding {
+    async fn work<T, F>(self, task: F) -> HttpResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            let _permit = self.0;
             task()
         })
         .await
@@ -266,12 +310,12 @@ impl Encoder {
         })
     }
 
-    pub(super) async fn json<T: Serialize + Send + 'static>(&self, value: T) -> HttpResult {
+    pub(super) async fn json<T: Serialize + Send + 'static>(self, value: T) -> HttpResult {
         self.encoded(move || value).await
     }
 
-    pub(super) async fn encoded<T: Serialize, F: FnOnce() -> T + Send + 'static>(
-        &self,
+    async fn encoded<T: Serialize, F: FnOnce() -> T + Send + 'static>(
+        self,
         value: F,
     ) -> HttpResult {
         let json = self

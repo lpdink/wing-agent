@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -61,6 +61,9 @@ pub(super) struct Owner {
     pub(super) resumes: Mutex<Vec<Option<AgentOverrides>>>,
     pub(super) posts: Mutex<Vec<InboundMessage>>,
     pub(super) updates: Mutex<Vec<(RequestContext, SessionUpdate)>>,
+    pub(super) fork_calls: AtomicUsize,
+    pub(super) rewind_calls: AtomicUsize,
+    pub(super) aside_calls: AtomicUsize,
     pub(super) filters: Mutex<Vec<SessionListFilter>>,
     pub(super) limits: Mutex<Vec<usize>>,
     pub(super) interrupt: Mutex<Vec<String>>,
@@ -91,6 +94,9 @@ impl Default for Owner {
             resumes: Mutex::default(),
             posts: Mutex::default(),
             updates: Mutex::default(),
+            fork_calls: AtomicUsize::new(0),
+            rewind_calls: AtomicUsize::new(0),
+            aside_calls: AtomicUsize::new(0),
             filters: Mutex::default(),
             limits: Mutex::default(),
             interrupt: Mutex::default(),
@@ -295,6 +301,7 @@ impl SessionHttp for Owner {
         target: &str,
         _: &CancellationToken,
     ) -> Result<(String, Option<String>)> {
+        self.fork_calls.fetch_add(1, Ordering::SeqCst);
         known(sid)?;
         Ok(("forked".to_owned(), (target == "current").then(String::new)))
     }
@@ -435,6 +442,7 @@ impl SessionHttp for Owner {
         target: &str,
         _: &CancellationToken,
     ) -> Result<Option<String>> {
+        self.rewind_calls.fetch_add(1, Ordering::SeqCst);
         known(&context.session_id)?;
         Ok((target != "current").then(|| "rewound".to_owned()))
     }
@@ -474,6 +482,7 @@ impl SessionHttp for Owner {
         content: String,
         _: CancellationToken,
     ) -> Result<Document> {
+        self.aside_calls.fetch_add(1, Ordering::SeqCst);
         known(&context.session_id)?;
         if context.session_id == "cancelled" {
             return Err(error(ErrorKind::Cancelled, "interrupted"));

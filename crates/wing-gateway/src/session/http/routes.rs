@@ -55,6 +55,7 @@ pub(super) async fn fork(
     request: RequestCancel,
     Body(body): Body<dto::Fork>,
 ) -> HttpResult {
+    let response = state.encoder.reserve_mutation()?;
     let (session_id, draft) = state
         .sessions
         .fork(&body.source_session_id, &body.target_uuid, &request.token)
@@ -65,7 +66,7 @@ pub(super) async fn fork(
         session_id: String,
         draft: Option<String>,
     }
-    state.encoder.json(Forked { session_id, draft }).await
+    response.json(Forked { session_id, draft }).await
 }
 
 pub(super) async fn send(
@@ -118,7 +119,12 @@ pub(super) async fn subscribe(
         .connections
         .lookup(&client_id)
         .map_err(HttpError::connection)?;
-    let stream_cancel = connection.closed.child_token();
+    let change =
+        state
+            .bindings
+            .get(&connection)
+            .begin(&body.session_id, true, &connection.closed)?;
+    let stream_cancel = change.cancel.clone();
     let guard = stream_cancel.clone().drop_guard();
     let subscription = SessionSubscription {
         session_id: body.session_id,
@@ -132,7 +138,7 @@ pub(super) async fn subscribe(
     } = tokio::select! {
         biased;
         () = request.token.cancelled() => return Err(HttpError::new(StatusCode::SERVICE_UNAVAILABLE, "request cancelled")),
-        () = stream_cancel.cancelled() => return Err(HttpError::bad("client not connected")),
+        () = stream_cancel.cancelled() => return Err(subscription_cancelled(&connection.closed)),
         result = state.sessions.subscribe(subscription, stream_cancel.clone()) => result.map_err(HttpError::missing_session)?,
     };
     let events = Box::pin(async_stream::stream! {
@@ -158,11 +164,23 @@ pub(super) async fn subscribe(
             "request cancelled",
         ));
     }
-    state
-        .connections
-        .bind_session(&connection.key, EventSubscription { session_id, events })
-        .map_err(HttpError::connection)?;
+    let canonical = session_id.clone();
+    if !change.apply(&canonical, true, || {
+        state
+            .connections
+            .bind_session(&connection.key, EventSubscription { session_id, events })
+            .map_err(HttpError::connection)
+    })? {
+        return Err(subscription_cancelled(&connection.closed));
+    }
     Ok(ok())
+}
+
+fn subscription_cancelled(closed: &crate::boundary::CancellationToken) -> HttpError {
+    if closed.is_cancelled() {
+        return HttpError::bad("client not connected");
+    }
+    HttpError::new(StatusCode::CONFLICT, "session subscription superseded")
 }
 
 pub(super) async fn unsubscribe(
@@ -178,15 +196,25 @@ pub(super) async fn unsubscribe(
         }
         Err(error) => return Err(error.into()),
     };
-    let canonical = state
-        .sessions
-        .canonical_session_id(&body.session_id, &request.token)
-        .await?;
+    let change =
+        state
+            .bindings
+            .get(&connection)
+            .begin(&body.session_id, false, &connection.closed)?;
+    let canonical = tokio::select! {
+        biased;
+        () = change.cancel.cancelled() => {
+            if connection.closed.is_cancelled() { return Ok(ok()); }
+            return Err(subscription_cancelled(&connection.closed));
+        }
+        result = state.sessions.canonical_session_id(&body.session_id, &request.token) => result?,
+    };
     request.check()?;
-    state.connections.unbind_session(
-        &connection.key,
-        canonical.as_deref().unwrap_or(&body.session_id),
-    );
+    let canonical = canonical.as_deref().unwrap_or(&body.session_id);
+    change.apply(canonical, false, || {
+        state.connections.unbind_session(&connection.key, canonical);
+        Ok(())
+    })?;
     Ok(ok())
 }
 
@@ -331,6 +359,7 @@ pub(super) async fn rewind(
     request: RequestCancel,
     Body(body): Body<dto::Rewind>,
 ) -> HttpResult {
+    let response = state.encoder.reserve_mutation()?;
     let draft = state
         .sessions
         .rewind(
@@ -344,7 +373,7 @@ pub(super) async fn rewind(
         ok: bool,
         draft: Option<String>,
     }
-    state.encoder.json(Rewound { ok: true, draft }).await
+    response.json(Rewound { ok: true, draft }).await
 }
 
 pub(super) async fn archive(
@@ -415,6 +444,7 @@ pub(super) async fn aside(
     request: RequestCancel,
     Body(body): Body<dto::Aside>,
 ) -> HttpResult {
+    let response = state.encoder.reserve_mutation()?;
     let context = dto::context(body.session_id, body.request_id);
     let request_id = context.request_id.clone();
     let mut result = state
@@ -428,5 +458,5 @@ pub(super) async fn aside(
             _ => HttpError::missing_session(error),
         })?;
     result.insert("request_id".to_owned(), Value::String(request_id));
-    state.encoder.json(with_ok(result)).await
+    response.json(with_ok(result)).await
 }

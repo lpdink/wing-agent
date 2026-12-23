@@ -835,7 +835,7 @@ async fn session_http_list_generation_replacement_and_scan_fencing() {
     assert!(harness.connections.has_list("client"));
     assert_eq!(watch(harness.router.clone(), "unsubscribe", 3).await.0, 200);
     assert!(!harness.connections.has_list("client"));
-    for reconnect in [false, true] {
+    for (generation, reconnect) in [(4, false), (5, true)] {
         let gate = Arc::new(Gate::default());
         harness
             .owner
@@ -843,12 +843,17 @@ async fn session_http_list_generation_replacement_and_scan_fencing() {
             .lock()
             .unwrap()
             .push_back(gate.clone());
-        let scanning = tokio::spawn(watch(harness.router.clone(), "subscribe", 4));
+        let scanning = tokio::spawn(watch(harness.router.clone(), "subscribe", generation));
         timeout(LIMIT, gate.entered.notified()).await.unwrap();
         if reconnect {
             harness.connections.connect("client");
         } else {
-            assert_eq!(watch(harness.router.clone(), "unsubscribe", 4).await.0, 200);
+            assert_eq!(
+                watch(harness.router.clone(), "unsubscribe", generation)
+                    .await
+                    .0,
+                200
+            );
         }
         assert_eq!(scanning.await.unwrap().0, 409);
         assert!(!harness.connections.has_list("client"));
@@ -1249,4 +1254,186 @@ async fn session_http_list_keeps_changes_during_new_snapshot() {
     assert_eq!(frame["seq"], 1);
     assert_eq!(frame["generation"], 2);
     assert_eq!(frame["upsert"][0]["id"], "new");
+}
+
+#[tokio::test]
+async fn session_http_list_unsubscribe_advances_lower_bound_before_reads() {
+    let harness = Harness::new();
+    assert_eq!(harness.watch(1).await.0, 200);
+    let gate = Arc::new(Gate::default());
+    harness
+        .owner
+        .watch_gates
+        .lock()
+        .unwrap()
+        .push_back(gate.clone());
+    let scanning = tokio::spawn(watch(harness.router.clone(), "subscribe", 2));
+    timeout(LIMIT, gate.entered.notified()).await.unwrap();
+    assert_eq!(watch(harness.router.clone(), "unsubscribe", 2).await.0, 200);
+    assert_eq!(scanning.await.unwrap().0, 409);
+    assert!(!harness.connections.has_list("client"));
+    harness.owner.io_failure.store(true, Ordering::SeqCst);
+    for old in [1, 2] {
+        assert_eq!(harness.watch(old).await.0, 409);
+    }
+    assert_eq!(harness.watch(3).await.0, 503);
+    harness.owner.io_failure.store(false, Ordering::SeqCst);
+    assert_eq!(harness.watch(3).await.0, 200);
+    assert_eq!(watch(harness.router.clone(), "unsubscribe", 2).await.0, 200);
+    assert!(harness.connections.has_list("client"));
+}
+
+#[tokio::test]
+async fn session_http_same_connection_unsubscribe_fences_old_binds() {
+    let harness = Harness::new();
+    for sid in ["wire-review", "alias"] {
+        let gate = Arc::new(Gate::default());
+        *harness.owner.subscribe_gate.lock().unwrap() = Some(gate.clone());
+        let started = tokio::spawn(call(
+            harness.router.clone(),
+            Method::POST,
+            "subscribe",
+            Some(json!({"session_id":sid})),
+            Some("client"),
+        ));
+        timeout(LIMIT, gate.entered.notified()).await.unwrap();
+        let result = harness
+            .call(
+                Method::POST,
+                "unsubscribe",
+                Some(json!({"session_id":"wire-review"})),
+                Some("client"),
+            )
+            .await;
+        assert_eq!(result.0, 200);
+        gate.release.notify_one();
+        assert_eq!(started.await.unwrap().0, 409);
+        assert!(!harness.connections.has_session("client", "wire-review"));
+        assert!(
+            harness
+                .owner
+                .subscribe_inputs
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .1
+                .is_cancelled()
+        );
+    }
+    let gate = Arc::new(Gate::default());
+    *harness.owner.resolve_gate.lock().unwrap() = Some(gate.clone());
+    let unbind = tokio::spawn(call(
+        harness.router.clone(),
+        Method::POST,
+        "unsubscribe",
+        Some(json!({"session_id":"alias"})),
+        Some("client"),
+    ));
+    timeout(LIMIT, gate.entered.notified()).await.unwrap();
+    assert_eq!(
+        harness
+            .call(
+                Method::POST,
+                "subscribe",
+                Some(json!({"session_id":"wire-review"})),
+                Some("client")
+            )
+            .await
+            .0,
+        200
+    );
+    gate.release.notify_one();
+    assert_eq!(unbind.await.unwrap().0, 200);
+    assert!(harness.connections.has_session("client", "wire-review"));
+}
+
+#[tokio::test]
+async fn session_http_mutating_routes_reserve_response_before_owner_calls() {
+    let harness = Harness::new();
+    let state = super::HttpState {
+        sessions: harness.owner.clone(),
+        connections: harness.connections.clone(),
+        bindings: super::binding::Connections::default(),
+        encoder: Encoder::default(),
+    };
+    let permits: Vec<_> = (0..4)
+        .map(|_| state.encoder.reserve_mutation().unwrap())
+        .collect();
+    let router = super::router(state);
+    let cases = [
+        (
+            "fork",
+            json!({"source_session_id":"wire-review","target_uuid":"current"}),
+            &harness.owner.fork_calls,
+        ),
+        (
+            "rewind",
+            json!({"session_id":"wire-review","target_uuid":"current"}),
+            &harness.owner.rewind_calls,
+        ),
+        (
+            "aside",
+            json!({"session_id":"wire-review","content":"aside"}),
+            &harness.owner.aside_calls,
+        ),
+    ];
+    for (path, body, count) in &cases {
+        assert_eq!(
+            call(router.clone(), Method::POST, path, Some(body.clone()), None)
+                .await
+                .0,
+            503
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+    }
+    assert_eq!(
+        call(
+            router.clone(),
+            Method::GET,
+            "status?session_id=wire-review",
+            None,
+            None
+        )
+        .await
+        .0,
+        200
+    );
+    drop(permits);
+    for (path, body, count) in cases {
+        let (status, response) = call(router.clone(), Method::POST, path, Some(body), None).await;
+        assert_eq!(status, 200);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        if path == "fork" {
+            assert_eq!(response["session_id"], "forked");
+        }
+    }
+}
+
+#[tokio::test]
+async fn session_http_send_accepts_long_base_body_and_applies_explicit_bound() {
+    let harness = Harness::new();
+    let live = harness.serve().await;
+    let content = "x".repeat(2 * 1024 * 1024);
+    let accepted = json!({"session_id":"wire-review","content":content}).to_string();
+    assert_eq!(
+        live.call(Method::POST, "send", Some(&accepted), None)
+            .await
+            .0,
+        200
+    );
+    let rejected =
+        json!({"session_id":"wire-review","content":"x".repeat(16 * 1024 * 1024)}).to_string();
+    assert_eq!(
+        live.call(Method::POST, "send", Some(&rejected), None)
+            .await
+            .0,
+        413
+    );
+    {
+        let posts = harness.owner.posts.lock().unwrap();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].content.len(), content.len());
+    }
+    live.close().await;
 }
