@@ -1,17 +1,29 @@
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, HashSet},
+    sync::Arc,
+};
 
 use serde_json::{Value, json};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::agent::InstalledResources;
 use crate::boundary::{
-    Document, Result, agent::AgentSettings, event::Event, session::SessionStatus,
+    CancellationToken, Document, ErrorKind, Result, agent::AgentSettings, event::Event,
+    session::SessionStatus,
 };
-use crate::session::api::{SessionIdentity, SessionListRow};
+use crate::session::{
+    api::{SessionIdentity, SessionListRow},
+    http::budget::{JsonBudget, MAX_SNAPSHOT_BYTES},
+};
 
 use super::{
+    error,
     history::{self, History},
     invalid,
     live::{Live, State, event},
     metadata::{object, sort_time, status_name, str_field, tag_meta, tags},
+    native::InstalledControl,
 };
 
 pub(super) fn validate_kinds(kinds: Option<&BTreeSet<String>>) -> Result<()> {
@@ -69,41 +81,126 @@ pub(super) fn validate_kinds(kinds: Option<&BTreeSet<String>>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn executable_tools(installed: &crate::agent::InstalledConfiguration) -> Vec<String> {
-    installed
-        .executable_tools
-        .iter()
-        .map(|tool| tool.effective_llm_name().to_owned())
-        .collect()
+#[derive(Clone, Default)]
+pub(super) struct AgentView {
+    pub(super) tools: Vec<String>,
+    pub(super) resources: Option<InstalledResources>,
 }
 
-pub(super) fn tools(live: &Live, settings: &AgentSettings) -> Vec<String> {
-    let control = live.control.lock().unwrap().clone();
-    if let Some(installed) = control
-        .native
-        .and_then(|native| native.installed_configuration().ok())
-    {
-        return executable_tools(&installed);
+impl From<Vec<String>> for AgentView {
+    fn from(tools: Vec<String>) -> Self {
+        Self {
+            tools,
+            resources: None,
+        }
     }
-    control.port.request_snapshot().map_or_else(
-        |_| settings.tool_refs.clone(),
-        |snapshot| {
-            snapshot
-                .prefix
-                .tools
-                .iter()
-                .map(|tool| tool.effective_llm_name().to_owned())
-                .collect()
-        },
-    )
+}
+
+impl AgentView {
+    pub(super) fn capture(control: &InstalledControl, settings: &AgentSettings) -> Self {
+        if let Some(native) = &control.native {
+            if let Ok(installed) = native.installed_configuration()
+                && same_resource_scope(settings, &installed.settings)
+            {
+                return Self {
+                    tools: installed
+                        .executable_tools
+                        .iter()
+                        .map(|tool| tool.effective_llm_name().to_owned())
+                        .collect(),
+                    resources: Some(installed.resources),
+                };
+            }
+            return Self::from(settings.tool_refs.clone());
+        }
+        let tools = control.port.request_snapshot().map_or_else(
+            |_| settings.tool_refs.clone(),
+            |snapshot| {
+                snapshot
+                    .prefix
+                    .tools
+                    .iter()
+                    .map(|tool| tool.effective_llm_name().to_owned())
+                    .collect()
+            },
+        );
+        Self::from(tools)
+    }
+
+    pub(super) fn wire_bytes(&self) -> usize {
+        let mut budget = JsonBudget::new(MAX_SNAPSHOT_BYTES);
+        match self.charge(&mut budget) {
+            Ok(()) => MAX_SNAPSHOT_BYTES - budget.remaining(),
+            Err(_) => MAX_SNAPSHOT_BYTES + 1,
+        }
+    }
+
+    fn charge(&self, budget: &mut JsonBudget) -> std::io::Result<()> {
+        budget.charge(&self.tools)?;
+        if let Some(resources) = &self.resources {
+            budget.charge(&(
+                resources.system_prompt.as_ref(),
+                resources.skills_info.as_ref(),
+                resources.skills.as_ref(),
+                resources.rules.as_ref(),
+            ))?;
+        }
+        Ok(())
+    }
+
+    fn skills(&self) -> &[String] {
+        self.resources
+            .as_ref()
+            .map_or(&[], |resources| resources.skills.as_ref())
+    }
+
+    fn rules(&self) -> &[String] {
+        self.resources
+            .as_ref()
+            .map_or(&[], |resources| resources.rules.as_ref())
+    }
+
+    fn skills_info(&self, settings: &AgentSettings) -> &str {
+        if let Some(resources) = &self.resources {
+            &resources.skills_info
+        } else if settings.skill_patterns.is_empty() && settings.rule_patterns.is_empty() {
+            "暂无已加载的 Skills"
+        } else {
+            ""
+        }
+    }
+}
+
+fn same_resource_scope(cut: &AgentSettings, installed: &AgentSettings) -> bool {
+    cut.model.model_id == installed.model.model_id
+        && cut.model.provider_name == installed.model.provider_name
+        && cut.model.model_name == installed.model.model_name
+        && cut.workspace == installed.workspace
+        && cut.system_prompt == installed.system_prompt
+        && cut.append_system_prompt == installed.append_system_prompt
+        && cut.skill_patterns == installed.skill_patterns
+        && cut.rule_patterns == installed.rule_patterns
+        && cut.tool_refs == installed.tool_refs
+}
+
+pub(super) fn tools(live: &Live, settings: &AgentSettings) -> AgentView {
+    let control = live.control.lock().unwrap().clone();
+    AgentView::capture(&control, settings)
 }
 
 pub(super) fn identity(live: &Live) -> SessionIdentity {
+    identity_using(live, |state| str_field(&state.meta, "template_name"))
+}
+
+pub(super) fn identity_using(
+    live: &Live,
+    effective_template: impl FnOnce(&State) -> Option<&str>,
+) -> SessionIdentity {
     let state = live.state.lock().unwrap();
     let field = |name| str_field(&state.meta, name).map(str::to_owned);
     SessionIdentity {
         session_id: live.id().into(),
-        template_name: field("template_name"),
+        template_name: effective_template(&state).map(str::to_owned),
         workspace: field("workspace"),
         backend: live.stored.backend.into(),
         parent_session_id: field("parent_session_id"),
@@ -123,6 +220,7 @@ pub(super) fn replayed_facts(sync: &Event) -> std::collections::HashSet<String> 
 
 pub(super) struct Snapshot {
     meta: Arc<Document>,
+    pub(super) template_name: Option<String>,
     pub(super) settings: AgentSettings,
     pub(super) history: Arc<History>,
     pub(super) tip: Option<String>,
@@ -141,27 +239,58 @@ pub(super) struct Snapshot {
 
 impl Snapshot {
     pub(super) fn capture(state: &State) -> Self {
-        Self {
+        Self::capture_fields(state, true)
+    }
+    pub(super) fn capture_read(state: &State) -> Self {
+        Self::capture_fields(state, false)
+    }
+    pub(super) fn capture_replay(state: &State, cancel: &CancellationToken) -> Result<Self> {
+        check_projection_cancel(cancel)?;
+        let pending = state
+            .pending
+            .values()
+            .fold(0usize, |total, (_, bytes)| total.saturating_add(*bytes));
+        let text = state.text.len().saturating_add(state.reasoning.len());
+        if state.snapshot_overflow || pending.saturating_add(text) > MAX_SNAPSHOT_BYTES {
+            return Err(projection_size());
+        }
+        Ok(Self::capture(state))
+    }
+
+    fn capture_fields(state: &State, replay: bool) -> Self {
+        let mut cut = Self {
             meta: state.meta.clone(),
+            template_name: str_field(&state.meta, "template_name").map(str::to_owned),
             settings: state.settings.clone(),
             history: state.history.clone(),
             tip: state.tip.clone(),
             status: state.status(),
-            started: state.active.as_ref().map(|active| active.started.clone()),
-            asks: state.asks.iter().cloned().collect(),
-            assistant: state.assistant.clone(),
-            reasoning: state.reasoning.clone(),
-            text: state.text.clone(),
-            uncommitted_tools: state.tools.values().cloned().collect(),
-            timings: state.timings.clone(),
-            pending: state
+            started: None,
+            asks: Vec::new(),
+            assistant: None,
+            reasoning: String::new(),
+            text: String::new(),
+            uncommitted_tools: Vec::new(),
+            timings: Document::new(),
+            pending: Vec::new(),
+            stats: state.stats.clone(),
+            usage: state.usage.clone(),
+        };
+        if replay {
+            cut.started = state.active.as_ref().map(|active| active.started.clone());
+            cut.asks = state.asks.iter().cloned().collect();
+            cut.assistant = state.assistant.clone();
+            cut.reasoning.clone_from(&state.reasoning);
+            cut.text.clone_from(&state.text);
+            cut.uncommitted_tools = state.tools.values().cloned().collect();
+            cut.timings.clone_from(&state.timings);
+            cut.pending = state
                 .pending
                 .values()
                 .map(|(value, _)| value.clone())
-                .collect(),
-            stats: state.stats.clone(),
-            usage: state.usage.clone(),
+                .collect();
         }
+        cut
     }
 
     fn stats(&self, chain: Option<&[Arc<Document>]>) -> Document {
@@ -183,81 +312,93 @@ impl Snapshot {
         )
     }
 
-    fn system_prompt(&self) -> String {
-        [
-            self.settings.system_prompt.as_str(),
-            self.settings
-                .append_system_prompt
-                .as_deref()
-                .unwrap_or_default(),
-        ]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
-    }
-
-    fn agent(&self, tools: &[String]) -> Document {
-        let model = &self.settings.model;
-        object(
-            json!({"model_name":model.model_name,"model_id":model.model_id,"provider_name":model.provider_name,
-            "model_display_name":model.display_name,"system_prompt":self.system_prompt(),"tools":tools,
-            "skills":[],"rules":[],"workspace":self.settings.workspace}),
+    fn system_prompt<'a>(&self, agent: &'a AgentView) -> Cow<'a, str> {
+        if let Some(resources) = &agent.resources {
+            return Cow::Borrowed(&resources.system_prompt);
+        }
+        Cow::Owned(
+            [
+                self.settings.system_prompt.as_str(),
+                self.settings
+                    .append_system_prompt
+                    .as_deref()
+                    .unwrap_or_default(),
+            ]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n"),
         )
     }
 
-    pub(super) fn get(&self, id: &str, tools: &[String]) -> Document {
-        let chain = self.history.chain(self.tip.clone(), false);
+    fn agent(&self, agent: &AgentView) -> Document {
+        let model = &self.settings.model;
         object(
-            json!({"session_id":id,"name":self.meta.get("session_name"),"template_name":self.meta.get("template_name"),
-            "workspace":self.settings.workspace,"status":status_name(self.status),"messages":history::messages(&chain),"agent":self.agent(tools)}),
+            json!({"model_name":model.model_name,"model_id":model.model_id,"provider_name":model.provider_name,
+            "model_display_name":model.display_name,"system_prompt":self.system_prompt(agent),"tools":agent.tools,
+            "skills":agent.skills(),"rules":agent.rules(),"workspace":self.settings.workspace}),
+        )
+    }
+
+    fn get_with_chain(&self, id: &str, agent: &AgentView, chain: &[Arc<Document>]) -> Document {
+        object(
+            json!({"session_id":id,"name":self.meta.get("session_name"),"template_name":self.template_name,
+            "workspace":self.settings.workspace,"status":status_name(self.status),"messages":history::messages(chain),"agent":self.agent(agent)}),
         )
     }
 
     pub(super) fn info(
         &self,
-        tools: &[String],
+        agent: &AgentView,
         url: &str,
         thinking: bool,
         effort: Option<&str>,
     ) -> Document {
-        let chain = self.history.chain(self.tip.clone(), false);
-        let stats = self.stats(Some(&chain));
+        let chain = self
+            .stats
+            .get("message_count")
+            .and_then(Value::as_u64)
+            .is_none()
+            .then(|| self.history.chain(self.tip.clone(), false));
+        let stats = self.stats(chain.as_deref());
         let model = &self.settings.model;
         let tags = tags(&self.meta);
         object(
             json!({"model":model.model_name,"model_id":model.model_id,"provider_name":model.provider_name,"model_display_name":model.display_name,
-            "thinking":thinking,"reasoning_effort":effort,"api_url":url,"yolo":self.settings.yolo,"tools":tools,
-            "context_window_tokens":model.context_window_tokens,"keep_recent_tokens":model.keep_recent_tokens,"system_prompt":self.system_prompt(),
-            "skills_info":if self.settings.skill_patterns.is_empty() && self.settings.rule_patterns.is_empty() { "暂无已加载的 Skills" } else { "" },"skills":[],"rules":[],"context_stats":{"message_count":stats.get("message_count"),"total_tokens":stats.get("total_tokens")},"total_tokens":stats.get("total_tokens"),
-            "template_name":self.meta.get("template_name"),"session_name":self.meta.get("session_name"),"workdir":self.settings.workspace,
+            "thinking":thinking,"reasoning_effort":effort,"api_url":url,"yolo":self.settings.yolo,"tools":agent.tools,
+            "context_window_tokens":model.context_window_tokens,"keep_recent_tokens":model.keep_recent_tokens,"system_prompt":self.system_prompt(agent),
+            "skills_info":agent.skills_info(&self.settings),"skills":agent.skills(),"rules":agent.rules(),"context_stats":{"message_count":stats.get("message_count"),"total_tokens":stats.get("total_tokens")},"total_tokens":stats.get("total_tokens"),
+            "template_name":self.template_name,"session_name":self.meta.get("session_name"),"workdir":self.settings.workspace,
             "parent_session_id":self.meta.get("parent_session_id"),"status":status_name(self.status),"last_turn_end":self.meta.get("last_turn_end"),
             "last_turn_subtype":self.meta.get("last_turn_subtype"),"tags":tags,"tag_meta":tag_meta(&self.meta,&tags),"usage":self.usage}),
         )
     }
 
-    pub(super) fn branches(&self) -> Document {
-        let mut targets: Vec<_> = self
-            .history
-            .chain(self.tip.clone(), true)
-            .iter()
-            .filter_map(|record| {
-                if str_field(record, "role") != Some("user") {
-                    return None;
-                }
-                let content = str_field(record, "content").filter(|s| !s.is_empty())?;
-                Some(json!({"uuid":record.get("uuid"),"role":"user","content":content.chars().take(100).collect::<String>()}))
-            })
-            .collect();
+    pub(super) fn checked_branches(&self, cancel: &CancellationToken) -> Result<Document> {
+        let mut budget = JsonBudget::new(MAX_SNAPSHOT_BYTES);
+        let mut targets = Vec::new();
+        for record in self.history.chain(self.tip.clone(), true) {
+            check_projection_cancel(cancel)?;
+            if str_field(&record, "role") == Some("user")
+                && let Some(content) = str_field(&record, "content").filter(|s| !s.is_empty())
+            {
+                let target = json!({"uuid":record.get("uuid"),"role":"user","content":content.chars().take(100).collect::<String>()});
+                budget
+                    .spend(1)
+                    .and_then(|()| budget.charge(&target))
+                    .map_err(|_| projection_size())?;
+                targets.push(target);
+            }
+        }
         targets.push(json!({"uuid":"current","content":"(current)","role":"user"}));
-        object(json!({"targets":targets}))
+        Ok(object(json!({"targets":targets})))
     }
 
     fn sync(
         &self,
         id: &str,
         request: &str,
-        tools: &[String],
+        view: &AgentView,
         chain: &[Arc<Document>],
         agent: bool,
         draft: Option<String>,
@@ -269,7 +410,7 @@ impl Snapshot {
             "status":status_name(self.status),"turn_started_at":self.started,"usage":self.usage,"draft":draft}),
         );
         if agent {
-            fields.insert("agent".into(), Value::Object(self.agent(tools)));
+            fields.insert("agent".into(), Value::Object(self.agent(view)));
             if let Some(name) = self.meta.get("session_name") {
                 fields.insert("name".into(), name.clone());
             }
@@ -337,30 +478,162 @@ impl Snapshot {
         (message, pending)
     }
 
-    pub(super) fn initial(&self, id: &str, tools: Vec<String>, replay: bool) -> Vec<Event> {
+    fn initial_with_chain(
+        &self,
+        id: &str,
+        view: &AgentView,
+        chain: Option<&[Arc<Document>]>,
+    ) -> Vec<Event> {
         let request = uuid::Uuid::new_v4().simple().to_string();
-        let chain = replay.then(|| self.history.chain(self.tip.clone(), false));
         let mut events = Vec::new();
-        if let Some(chain) = &chain {
-            events.push(self.sync(id, &request, &tools, chain, true, None));
+        if let Some(chain) = chain {
+            events.push(self.sync(id, &request, view, chain, true, None));
         }
         events.push(event(
             id,
             &request,
             "session_init",
-            object(json!({"tools":tools,"model":self.settings.model.model_name,
+            object(
+                json!({"tools":view.tools,"model":self.settings.model.model_name,
             "permission_mode":if self.settings.yolo { "bypassPermissions" } else { "default" },
-            "cwd":self.settings.workspace.as_deref().unwrap_or(std::path::Path::new(""))})),
+            "cwd":self.settings.workspace.as_deref().unwrap_or(std::path::Path::new(""))}),
+            ),
             true,
         ));
         events.push(event(
             id,
             &request,
             "context_stats",
-            self.stats(chain.as_deref()),
+            self.stats(chain),
             false,
         ));
         events
+    }
+
+    fn checked_chain(
+        &self,
+        cancel: &CancellationToken,
+        budget: &mut JsonBudget,
+    ) -> Result<Vec<Arc<Document>>> {
+        let mut seen = HashSet::new();
+        let mut chain = Vec::new();
+        let mut cursor = self.tip.clone();
+        while let Some(id) = cursor.take() {
+            check_projection_cancel(cancel)?;
+            if !seen.insert(id.clone()) {
+                break;
+            }
+            let Some(record) = self.history.get(&id) else {
+                break;
+            };
+            budget
+                .spend(128)
+                .and_then(|()| budget.charge(record.as_ref()))
+                .map_err(|_| projection_size())?;
+            cursor = str_field(&record, "parent_uuid").map(str::to_owned);
+            chain.push(record);
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+
+    fn capture_budget(&self, view: &AgentView) -> Result<JsonBudget> {
+        let mut budget = JsonBudget::new(MAX_SNAPSHOT_BYTES);
+        if view.resources.is_none() {
+            budget
+                .charge(&(
+                    &self.settings.system_prompt,
+                    &self.settings.append_system_prompt,
+                ))
+                .map_err(|_| projection_size())?;
+        }
+        view.charge(&mut budget)
+            .and_then(|()| {
+                budget.charge(&(
+                    &self.pending,
+                    self.assistant.as_deref(),
+                    &self.reasoning,
+                    &self.text,
+                    &self.uncommitted_tools,
+                    &self.timings,
+                    &self.usage,
+                    &self.stats,
+                ))
+            })
+            .map_err(|_| projection_size())?;
+        Ok(budget)
+    }
+    pub(super) fn checked_get(
+        &self,
+        id: &str,
+        view: &AgentView,
+        cancel: &CancellationToken,
+    ) -> Result<Document> {
+        check_projection_cancel(cancel)?;
+        let chain = self.checked_chain(cancel, &mut self.capture_budget(view)?)?;
+        let result = self.get_with_chain(id, view, &chain);
+        JsonBudget::new(MAX_SNAPSHOT_BYTES)
+            .charge(&result)
+            .map_err(|_| projection_size())?;
+        Ok(result)
+    }
+    pub(super) fn checked_initial(
+        &self,
+        id: &str,
+        view: &AgentView,
+        replay: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Event>> {
+        check_projection_cancel(cancel)?;
+        let chain = if replay {
+            Some(self.checked_chain(cancel, &mut self.capture_budget(view)?)?)
+        } else {
+            None
+        };
+        let initial = self.initial_with_chain(id, view, chain.as_deref());
+        let mut budget = JsonBudget::new(MAX_SNAPSHOT_BYTES);
+        initial
+            .iter()
+            .try_for_each(|event| budget.charge_event(event))
+            .map_err(|_| projection_size())?;
+        Ok(initial)
+    }
+    pub(super) fn materialize_refresh(
+        &self,
+        event: &Event,
+        view: &AgentView,
+        limits: &ProjectionLimits,
+        cancel: &CancellationToken,
+    ) -> Result<MaterializedRefresh> {
+        check_projection_cancel(cancel)?;
+        let mut permit = limits
+            .retained
+            .clone()
+            .try_acquire_many_owned(MAX_SNAPSHOT_BYTES as u32)
+            .map_err(|_| {
+                error(
+                    ErrorKind::Overloaded,
+                    "session refresh memory budget is busy",
+                )
+            })?;
+        let chain = self.checked_chain(cancel, &mut self.capture_budget(view)?)?;
+        let mut frame = self.sync(
+            event.session_id.as_deref().unwrap_or_default(),
+            &event.request_id,
+            view,
+            &chain,
+            true,
+            None,
+        );
+        frame.kind.clone_from(&event.kind);
+        frame.created_at = event.created_at;
+        let mut budget = JsonBudget::new(MAX_SNAPSHOT_BYTES);
+        budget.charge_event(&frame).map_err(|_| projection_size())?;
+        drop(permit.split(budget.remaining()));
+        Ok(MaterializedRefresh {
+            event: frame,
+            _permit: permit,
+        })
     }
 
     pub(super) fn recompute_stats(&mut self) -> Document {
@@ -368,9 +641,18 @@ impl Snapshot {
         self.stats.clone()
     }
 
-    pub(super) fn rewind(&self, id: &str, request: &str, draft: Option<String>) -> [Event; 3] {
-        let chain = self.history.chain(self.tip.clone(), false);
-        [
+    pub(super) fn rewind(
+        &self,
+        id: &str,
+        request: &str,
+        draft: Option<String>,
+        cancel: &CancellationToken,
+    ) -> Result<[Event; 3]> {
+        let agent = AgentView::default();
+        let mut budget = self.capture_budget(&agent)?;
+        budget.charge(&draft).map_err(|_| projection_size())?;
+        let chain = self.checked_chain(cancel, &mut budget)?;
+        let events = [
             event(
                 id,
                 request,
@@ -378,10 +660,86 @@ impl Snapshot {
                 self.stats(Some(&chain)),
                 false,
             ),
-            self.sync(id, request, &[], &chain, false, draft),
-            event(id, request, "branch_targets", self.branches(), false),
-        ]
+            self.sync(id, request, &agent, &chain, false, draft),
+            event(
+                id,
+                request,
+                "branch_targets",
+                self.checked_branches(cancel)?,
+                false,
+            ),
+        ];
+        let mut budget = JsonBudget::new(MAX_SNAPSHOT_BYTES);
+        events
+            .iter()
+            .try_for_each(|event| budget.charge_event(event))
+            .map_err(|_| projection_size())?;
+        Ok(events)
     }
+}
+
+fn projection_size() -> crate::boundary::GatewayError {
+    error(
+        ErrorKind::Overloaded,
+        "session snapshot exceeds its byte budget",
+    )
+}
+
+fn check_projection_cancel(cancel: &CancellationToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        return Err(error(ErrorKind::Cancelled, "projection cancelled"));
+    }
+    Ok(())
+}
+pub(super) struct ProjectionLimits {
+    workers: Arc<Semaphore>,
+    retained: Arc<Semaphore>,
+}
+
+impl Default for ProjectionLimits {
+    fn default() -> Self {
+        Self {
+            workers: Arc::new(Semaphore::new(2)),
+            retained: Arc::new(Semaphore::new(4 * MAX_SNAPSHOT_BYTES)),
+        }
+    }
+}
+
+impl ProjectionLimits {
+    pub(super) fn reserve(&self, cancel: &CancellationToken) -> Result<ProjectionPermit> {
+        check_projection_cancel(cancel)?;
+        self.workers
+            .clone()
+            .try_acquire_owned()
+            .map(ProjectionPermit)
+            .map_err(|_| error(ErrorKind::Overloaded, "session read projection is busy"))
+    }
+}
+pub(super) struct ProjectionPermit(OwnedSemaphorePermit);
+
+impl ProjectionPermit {
+    pub(super) async fn run<T: Send + 'static>(
+        self,
+        cancel: &CancellationToken,
+        work: impl FnOnce(&CancellationToken) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        check_projection_cancel(cancel)?;
+        let token = cancel.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _permit = self.0;
+            check_projection_cancel(&token)?;
+            work(&token)
+        });
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(error(ErrorKind::Cancelled, "projection cancelled")),
+            result = worker => result.map_err(|error| super::error(ErrorKind::Internal, format!("read projection failed: {error}")))?,
+        }
+    }
+}
+pub(super) struct MaterializedRefresh {
+    pub(super) event: Event,
+    _permit: OwnedSemaphorePermit,
 }
 
 fn represented_in_history(draft: &Document, chain: &[Arc<Document>]) -> bool {
@@ -510,5 +868,7 @@ fn estimate(record: &Document) -> u64 {
     weighted / 10 + images
 }
 
+#[cfg(test)]
+mod budget_tests;
 #[cfg(test)]
 mod tests;

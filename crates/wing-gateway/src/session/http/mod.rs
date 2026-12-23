@@ -1,6 +1,6 @@
 //! HTTP request validation, session route adaptation, and connection binding.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::{
     Router,
@@ -9,9 +9,10 @@ use axum::{
 };
 
 use super::api::SessionHttp;
-use crate::boundary::event::ConnectionRegistry;
+use crate::boundary::{CancellationToken, event::ConnectionRegistry};
 
 mod binding;
+pub(crate) mod budget;
 mod dto;
 mod list;
 mod replay;
@@ -26,15 +27,34 @@ struct HttpState {
     sessions: Arc<dyn SessionHttp>,
     connections: Arc<dyn ConnectionRegistry>,
     bindings: binding::Connections,
+    list_reset: Arc<Mutex<CancellationToken>>,
     encoder: wire::Encoder,
 }
 
 /// Registers the session business endpoints for a shared owner and connection registry.
 pub fn routes(sessions: Arc<dyn SessionHttp>, connections: Arc<dyn ConnectionRegistry>) -> Router {
+    routes_with_list_reset(sessions, connections, Arc::default())
+}
+
+/// Mounts routes with the owner’s reload fence for in-flight list snapshots.
+pub fn owner_routes(
+    sessions: Arc<super::Sessions>,
+    connections: Arc<dyn ConnectionRegistry>,
+) -> Router {
+    let list_reset = sessions.list_reset_epoch();
+    routes_with_list_reset(sessions, connections, list_reset)
+}
+
+fn routes_with_list_reset(
+    sessions: Arc<dyn SessionHttp>,
+    connections: Arc<dyn ConnectionRegistry>,
+    list_reset: Arc<Mutex<CancellationToken>>,
+) -> Router {
     router(HttpState {
         sessions,
         connections,
         bindings: binding::Connections::default(),
+        list_reset,
         encoder: wire::Encoder::default(),
     })
 }

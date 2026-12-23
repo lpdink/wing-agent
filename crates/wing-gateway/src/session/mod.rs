@@ -6,7 +6,8 @@ pub mod http;
 mod owner;
 
 pub use owner::{
-    FeedbackDelivery, IntegratedServices, SessionBridges, Sessions, new, new_integrated,
+    DreamBridge, DreamGuard, DreamSnapshot, DreamSnapshotSource, FeedbackDelivery,
+    IntegratedServices, SessionBridges, SessionDream, Sessions, WakeRejection, new, new_integrated,
     new_with_bridges,
 };
 
@@ -16,5 +17,5 @@ use crate::boundary::event::ConnectionRegistry;
 
 /// Mounts the session routes over the same owner used by the gateway's other ports.
 pub fn routes(sessions: Arc<Sessions>, connections: Arc<dyn ConnectionRegistry>) -> axum::Router {
-    http::routes(sessions, connections)
+    http::owner_routes(sessions, connections)
 }

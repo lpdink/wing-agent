@@ -47,6 +47,11 @@ pub type ProviderCommit = Box<dyn FnOnce() -> Result<usize> + Send>;
 /// Runs effects on the actual owners of the operational runtime.
 #[async_trait]
 pub trait OperationalReload: Send + Sync {
+    /// Publish the configuration at the runtime's read-invalidation boundary.
+    fn publish_configuration(&self, publish: Box<dyn FnOnce() -> Result<()> + '_>) -> Result<()> {
+        publish()
+    }
+
     /// Reconcile any other runtime-owned configuration before reporting success.
     async fn configuration_changed(
         &self,
@@ -166,6 +171,7 @@ enum RuntimeHandle {
 pub struct RuntimeScope {
     gate: RuntimeGate,
     handles: Vec<RuntimeHandle>,
+    drain_error: Option<GatewayError>,
 }
 
 impl RuntimeScope {
@@ -176,6 +182,7 @@ impl RuntimeScope {
                 published: CancellationToken::new(),
             },
             handles: Vec::new(),
+            drain_error: None,
         }
     }
 
@@ -209,7 +216,6 @@ impl RuntimeScope {
 
     async fn close(&mut self) -> Result<Option<GatewayError>> {
         self.stop().cancel();
-        let mut flush_error = None;
         while let Some(handle) = self.handles.last() {
             let drained = match handle {
                 RuntimeHandle::Shutdown(handle) => invoke(handle.shutdown()).await.map(|()| None),
@@ -219,21 +225,13 @@ impl RuntimeScope {
                 Ok(warning) => {
                     self.handles.pop();
                     if let Some(error) = warning {
-                        flush_error.get_or_insert(error);
+                        self.drain_error.get_or_insert(error);
                     }
                 }
-                Err(error) => {
-                    if let Some(prior) = flush_error {
-                        super::warn_in_background(format!(
-                            "runtime owner drained with a flush error: {}",
-                            prior.detail
-                        ));
-                    }
-                    return Err(error);
-                }
+                Err(error) => return Err(error),
             }
         }
-        Ok(flush_error)
+        Ok(self.drain_error.take())
     }
 }
 
@@ -318,6 +316,15 @@ pub struct RuntimeConfigSource {
 }
 
 impl RuntimeConfigSource {
+    #[cfg(test)]
+    pub(crate) fn published_for_test(config: &Arc<ConfigService>) -> Arc<Self> {
+        Arc::new(Self {
+            staged: RwLock::new(None),
+            config: Arc::downgrade(config),
+            stop: config.control.stop.child_token(),
+        })
+    }
+
     pub fn current(&self) -> Result<Arc<Snapshot>> {
         self.read(ConfigService::request_snapshot)
     }
@@ -821,7 +828,8 @@ impl ConfigService {
             report.reject_revision(error);
             return Ok(());
         }
-        let (old, old_providers, provider_result) = {
+        let mut publication = None;
+        let publish = || {
             let mut state = self.state.write().map_err(|_| state_error())?;
             check_stop(stop)?;
             let provider_result = provider.and_then(|commit| commit());
@@ -832,12 +840,19 @@ impl ConfigService {
             } else {
                 None
             };
-            (
+            publication = Some((
                 state.snapshot.replace(snapshot.clone()),
                 old_providers,
                 provider_result,
-            )
+            ));
+            Ok(())
         };
+        match &runtime {
+            Some(runtime) => runtime.reload.publish_configuration(Box::new(publish))?,
+            None => publish()?,
+        }
+        let (old, old_providers, provider_result) =
+            publication.expect("configuration publication must be synchronous");
         drop((old, old_providers));
         auth_warning(&snapshot);
         self.reconcile_fleet(Some(&snapshot), report).await?;

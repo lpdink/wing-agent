@@ -62,9 +62,28 @@ impl HttpError {
         Self::missing(error, "session not found")
     }
 
+    pub(super) fn session_read(error: GatewayError) -> Self {
+        if Self::symbolic_session(&error) {
+            return Self::new(StatusCode::NOT_FOUND, "session not found");
+        }
+        Self::missing_session(error)
+    }
+
+    fn symbolic_session(error: &GatewayError) -> bool {
+        error.kind == ErrorKind::Conflict
+            && error.detail == "storage directory is occupied by a symbolic link"
+    }
+
+    pub(super) fn snapshot_size() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "session snapshot exceeds its byte budget",
+        )
+    }
+
     pub(super) fn list_read(error: GatewayError) -> Self {
         match error.kind {
-            ErrorKind::Unavailable | ErrorKind::Overloaded => {
+            ErrorKind::Unavailable | ErrorKind::Overloaded | ErrorKind::Conflict => {
                 tracing::warn!(kind = ?error.kind, "Session list is temporarily unavailable");
                 Self::new(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -73,6 +92,23 @@ impl HttpError {
             }
             _ => error.into(),
         }
+    }
+
+    pub(super) fn create(error: GatewayError) -> Self {
+        let occupied_entry = Self::symbolic_session(&error)
+            || (error.kind == ErrorKind::Conflict
+                && error.detail == "storage directory is occupied by a non-directory entry");
+        let denied = error.kind == ErrorKind::Unavailable
+            && error
+                .source
+                .as_ref()
+                .and_then(|source| source.downcast_ref::<std::io::Error>())
+                .is_some_and(|cause| cause.kind() == std::io::ErrorKind::PermissionDenied);
+        if occupied_entry || denied {
+            tracing::warn!(kind = ?error.kind, "Session storage rejected creation");
+            return Self::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error");
+        }
+        error.into()
     }
 
     pub(super) fn connection(error: GatewayError) -> Self {
@@ -245,32 +281,44 @@ impl<T: super::dto::Input + Send + 'static> FromRequest<HttpState> for Body<T> {
 #[derive(Clone)]
 pub(super) struct Encoder {
     read: Arc<Semaphore>,
+    work: Arc<Semaphore>,
     mutation: Arc<Semaphore>,
 }
 
-pub(super) struct Encoding(OwnedSemaphorePermit);
+pub(super) struct Encoding {
+    permit: OwnedSemaphorePermit,
+    bounded: bool,
+}
 
 impl Default for Encoder {
     fn default() -> Self {
         Self {
             read: Arc::new(Semaphore::new(4)),
+            work: Arc::new(Semaphore::new(4)),
             mutation: Arc::new(Semaphore::new(4)),
         }
     }
 }
 
-fn acquire(pool: &Arc<Semaphore>) -> HttpResult<Encoding> {
-    pool.clone().try_acquire_owned().map(Encoding).map_err(|_| {
-        HttpError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "session response encoder is busy",
-        )
-    })
+fn acquire(pool: &Arc<Semaphore>, bounded: bool) -> HttpResult<Encoding> {
+    pool.clone()
+        .try_acquire_owned()
+        .map(|permit| Encoding { permit, bounded })
+        .map_err(|_| {
+            HttpError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "session response encoder is busy",
+            )
+        })
 }
 
 impl Encoder {
+    pub(super) fn reserve_read(&self) -> HttpResult<Encoding> {
+        acquire(&self.read, true)
+    }
+
     pub(super) fn reserve_mutation(&self) -> HttpResult<Encoding> {
-        acquire(&self.mutation)
+        acquire(&self.mutation, false)
     }
 
     pub(super) async fn work<T, F>(&self, task: F) -> HttpResult<T>
@@ -278,53 +326,72 @@ impl Encoder {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        acquire(&self.read)?.work(task).await
-    }
-
-    pub(super) async fn json<T: Serialize + Send + 'static>(&self, value: T) -> HttpResult {
-        self.encoded(move || value).await
-    }
-
-    pub(super) async fn encoded<T: Serialize, F: FnOnce() -> T + Send + 'static>(
-        &self,
-        value: F,
-    ) -> HttpResult {
-        acquire(&self.read)?.encoded(value).await
+        acquire(&self.work, false)?
+            .work(task)
+            .await
+            .map(|(_, value)| value)
     }
 }
 
 impl Encoding {
-    async fn work<T, F>(self, task: F) -> HttpResult<T>
+    pub(super) async fn work<T, F>(self, task: F) -> HttpResult<(Self, T)>
     where
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        tokio::task::spawn_blocking(move || {
-            let _permit = self.0;
-            task()
-        })
-        .await
-        .map_err(|_| {
-            tracing::error!("Session response encoder task failed");
-            HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
-        })
+        tokio::task::spawn_blocking(move || (self, task()))
+            .await
+            .map_err(|_| {
+                tracing::error!("Session response encoder task failed");
+                HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+            })
     }
 
     pub(super) async fn json<T: Serialize + Send + 'static>(self, value: T) -> HttpResult {
         self.encoded(move || value).await
     }
 
-    async fn encoded<T: Serialize, F: FnOnce() -> T + Send + 'static>(
+    pub(super) async fn encoded<T: Serialize, F: FnOnce() -> T + Send + 'static>(
         self,
         value: F,
     ) -> HttpResult {
-        let json = self
-            .work(move || serde_json::to_vec(&value()))
-            .await?
-            .map_err(|_| {
-                tracing::error!("Session response could not be encoded");
-                HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
-            })?;
-        Ok(([(header::CONTENT_TYPE, "application/json")], json).into_response())
+        let bounded = self.bounded;
+        let (encoding, json) = self
+            .work(move || {
+                let value = value();
+                if bounded {
+                    super::budget::encode(&value)
+                } else {
+                    serde_json::to_vec(&value).map_err(|error| {
+                        tracing::error!(%error, "Session response could not be encoded");
+                        HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+                    })
+                }
+            })
+            .await?;
+        Ok(encoding.respond(json?))
+    }
+
+    pub(super) fn respond(self, bytes: Vec<u8>) -> Response {
+        struct ReadBody {
+            bytes: Vec<u8>,
+            _permit: OwnedSemaphorePermit,
+        }
+
+        impl AsRef<[u8]> for ReadBody {
+            fn as_ref(&self) -> &[u8] {
+                &self.bytes
+            }
+        }
+
+        let bytes = if self.bounded {
+            Bytes::from_owner(ReadBody {
+                bytes,
+                _permit: self.permit,
+            })
+        } else {
+            Bytes::from(bytes)
+        };
+        ([(header::CONTENT_TYPE, "application/json")], bytes).into_response()
     }
 }

@@ -1,6 +1,7 @@
 //! Session coordination over the gateway's storage, agent, and service ports.
 
 mod bridges;
+mod dream;
 mod history;
 mod live;
 mod metadata;
@@ -19,7 +20,7 @@ use std::{
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, OwnedMutexGuard, Semaphore, mpsc};
+use tokio::sync::{Notify, OwnedMutexGuard, Semaphore, mpsc, watch};
 use tokio_util::task::TaskTracker;
 
 use crate::boundary::{
@@ -36,7 +37,7 @@ use crate::boundary::{
 use crate::session::api::CreateSession;
 
 use self::{
-    history::{History, ObservedLog, StorageHistory},
+    history::{HISTORY_WORKING_SET, History, ObservedLog, StorageHistory},
     live::{CONTROL_TIMEOUT, Delivery, Filter, InputClaim, ListHub, Live, State, event},
     metadata::{
         new_id, now, object, put, str_field, template_settings, title_line, valid_id,
@@ -44,7 +45,8 @@ use self::{
     },
 };
 
-pub use bridges::{FeedbackDelivery, SessionBridges};
+pub use bridges::{FeedbackDelivery, SessionBridges, WakeRejection};
+pub use dream::{DreamBridge, DreamGuard, DreamSnapshot, DreamSnapshotSource, SessionDream};
 pub use native::{IntegratedServices, new_integrated};
 
 pub struct Sessions {
@@ -55,6 +57,8 @@ struct Core {
     deps: SessionDependencies,
     bridges: SessionBridges,
     native: Option<native::Native>,
+    dream: std::sync::OnceLock<Arc<dyn DreamBridge>>,
+    wake_rejection: Arc<std::sync::OnceLock<Arc<dyn WakeRejection>>>,
     live: Mutex<HashMap<String, Arc<Live>>>,
     gates: Mutex<HashMap<String, Arc<Gate>>>,
     list: Arc<ListHub>,
@@ -66,6 +70,10 @@ struct Core {
     requests: Arc<Semaphore>,
     controls: Arc<Semaphore>,
     projection: Arc<Semaphore>,
+    projection_buffers: Arc<Semaphore>,
+    read_projection: projection::ProjectionLimits,
+    history_budget: Arc<Semaphore>,
+    history_open_slots: Semaphore,
     fork_slots: Arc<Semaphore>,
 }
 
@@ -182,6 +190,8 @@ fn build(
             deps,
             bridges,
             native,
+            dream: Default::default(),
+            wake_rejection: Arc::default(),
             live: Mutex::default(),
             gates: Mutex::default(),
             list: Arc::default(),
@@ -193,6 +203,10 @@ fn build(
             requests: Arc::new(Semaphore::new(256)),
             controls: Arc::new(Semaphore::new(64)),
             projection: Arc::new(Semaphore::new(2)),
+            projection_buffers: Arc::new(Semaphore::new(128 * 1024 * 1024)),
+            read_projection: projection::ProjectionLimits::default(),
+            history_budget: Arc::new(Semaphore::new(HISTORY_WORKING_SET)),
+            history_open_slots: Semaphore::new(4),
             fork_slots: Arc::new(Semaphore::new(16)),
         }),
     })
@@ -466,7 +480,7 @@ impl Core {
     }
 
     async fn load_locked(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         cancel: &CancellationToken,
     ) -> Result<(Arc<Live>, OwnedMutexGuard<()>)> {
@@ -491,7 +505,7 @@ impl Core {
     }
 
     async fn open(
-        &self,
+        self: &Arc<Self>,
         resolved: Resolved,
         mut meta: Document,
         gate: Arc<Gate>,
@@ -509,68 +523,14 @@ impl Core {
             }) => (Some((template, settings)), stage),
             None => (None, None),
         };
-        let (template, mut settings, aligned) = if let Some((template, settings)) = inherited {
-            (template, settings, None)
-        } else {
-            let config = self.deps.config.snapshot()?;
-            let (template, settings) = template_settings(
-                &*config,
-                str_field(&meta, "template_name"),
-                &meta,
-                !creating,
-            )?;
-            let aligned = if !creating
-                && settings.model.model_id.is_some()
-                && metadata::recorded_model(&*config, &meta)?
-                    .is_some_and(|model| model.model_id.is_some())
-            {
-                let mut aligned = meta.clone();
-                metadata::record_model(&mut aligned, &settings.model);
-                (aligned != meta).then_some(aligned)
+        let _history_open =
+            if !creating || stage.is_some() {
+                Some(self.history_open_slots.try_acquire().map_err(|_| {
+                    error(ErrorKind::Overloaded, "too many histories are being opened")
+                })?)
             } else {
                 None
             };
-            (template, settings, aligned)
-        };
-        if !creating
-            && meta.get("tools").is_some_and(Value::is_array)
-            && let Some(native) = &self.native
-        {
-            let mut resolved = Vec::with_capacity(settings.tool_refs.len());
-            let had_tools = !settings.tool_refs.is_empty();
-            for reference in std::mem::take(&mut settings.tool_refs) {
-                match native.tools.resolve(&reference) {
-                    Ok(_) => resolved.push(reference),
-                    Err(err)
-                        if matches!(err.kind, ErrorKind::NotFound | ErrorKind::InvalidInput) =>
-                    {
-                        tracing::warn!(
-                            session_id = id,
-                            tool = reference,
-                            "recorded tool is unavailable"
-                        );
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-            settings.tool_refs = if had_tools && resolved.is_empty() {
-                self.deps
-                    .config
-                    .snapshot()?
-                    .template(Some(&template))?
-                    .tool_refs
-            } else {
-                resolved
-            };
-        }
-        if creating && !meta.contains_key("creation") {
-            put(&mut meta, "template_name", template.clone().into());
-            let created_at = str_field(&meta, "last_interaction").map_or_else(now, str::to_owned);
-            let mut creation = object(json!({"created_at": created_at,"template_name":template,
-                "workspace":meta.get("workspace"),"model_id":settings.model.model_id}));
-            creation.retain(|_, value| !value.is_null());
-            meta.insert("creation".into(), Value::Object(creation));
-        }
         let tracked = self.native.as_ref().map(|native| {
             StorageHistory::new(
                 native.storage.clone(),
@@ -603,26 +563,83 @@ impl Core {
             Err(err) if err.kind == ErrorKind::WriteUncertain => true,
             Err(err) => return Err(err),
         };
+        if !creating && !metadata_fenced {
+            meta = operations::recover_tool_settings(
+                &*resolved.store,
+                &resolved.entry,
+                &*raw_log,
+                &*raw_log,
+                meta,
+                storage_fenced || cut.is_some(),
+                cancel,
+            )
+            .await?;
+        }
+        let (template, settings, aligned) = if let Some((template, settings)) = inherited {
+            (template, settings, None)
+        } else {
+            let config = self.deps.config.snapshot()?;
+            let (template, mut settings) = template_settings(
+                &*config,
+                str_field(&meta, "template_name"),
+                &meta,
+                !creating,
+            )?;
+            if !creating && let Some(native) = &self.native {
+                let selected = native.recover_tool_references(&id, &settings.tool_refs)?;
+                let recorded = meta.get("tools").is_some_and(Value::is_array);
+                let fallback = recorded
+                    && selected
+                        .as_ref()
+                        .is_none_or(|refs| refs.is_empty() && !settings.tool_refs.is_empty());
+                let selected = if fallback {
+                    let template = config.template(Some(&template))?;
+                    native.recover_tool_references(&id, &template.tool_refs)?
+                } else {
+                    selected
+                };
+                settings.tool_refs =
+                    selected.ok_or_else(|| invalid("conflicting template tool bindings"))?;
+            }
+            let aligned = if !creating
+                && settings.model.model_id.is_some()
+                && metadata::recorded_model(&*config, &meta)?
+                    .is_some_and(|model| model.model_id.is_some())
+            {
+                let mut aligned = meta.clone();
+                metadata::record_model(&mut aligned, &settings.model);
+                (aligned != meta).then_some(aligned)
+            } else {
+                None
+            };
+            (template, settings, aligned)
+        };
+        if creating {
+            put(&mut meta, "template_name", template.clone().into());
+        }
+        if creating && !meta.contains_key("creation") {
+            let created_at = str_field(&meta, "last_interaction").map_or_else(now, str::to_owned);
+            let mut creation = object(json!({"created_at": created_at,"template_name":template,
+                "workspace":meta.get("workspace"),"model_id":settings.model.model_id}));
+            creation.retain(|_, value| !value.is_null());
+            meta.insert("creation".into(), Value::Object(creation));
+        }
         let records =
             history::records_through(&*raw_log, cut.clone(), cancel.child_token()).await?;
-        let (history, tip) = History::load(records).await?;
+        let (history, tip) = History::load_bounded(records, self.history_budget.clone()).await?;
         if let Some(tracked) = &tracked
             && stage.is_none()
         {
             tracked.verify_physical(cancel).await?;
         }
-        let mut state = State::new(meta.clone(), settings.clone(), history, tip);
+        let mut effective_meta = aligned.clone().unwrap_or_else(|| meta.clone());
+        put(&mut effective_meta, "template_name", template.into());
+        let mut state = State::new(effective_meta, settings.clone(), history, tip);
         state.history_marker = cut.is_some() || storage_fenced;
         state.history_cut = cut;
         state.metadata_fenced = metadata_fenced;
         state.fenced = state.history_marker || metadata_fenced;
         state.dirty = metadata_fenced;
-        if state.tip.is_some() {
-            let (history, tip) = (state.history.clone(), state.tip.clone());
-            state.stats = self
-                .project(cancel, move || projection::cold_stats(&history, tip))
-                .await?;
-        }
         if creating {
             state.require_open()?;
         }
@@ -637,32 +654,85 @@ impl Core {
             tracked,
         });
         let (wake_tx, wake_rx) = mpsc::channel(32);
-        let bus = Live::bus(
-            state.clone(),
-            self.list.clone(),
-            id.clone(),
-            wake_tx,
-            self.deps.wake.clone(),
-            self.bridges.ops.clone(),
-            self.native
-                .as_ref()
-                .map(|native| native.storage.database_readiness()),
-        );
-        let opened = self
-            .open_agent(
-                AgentSession {
-                    session_id: id.clone(),
-                    settings,
-                    history: log.clone(),
-                    files: files.clone(),
-                    events: bus.clone(),
-                    memory: self.deps.memory.clone(),
-                },
-                resolved.backend == "file",
-                cancel,
-            )
+        let bus = Live::bus(self, state.clone(), id.clone(), wake_tx);
+        let session = || AgentSession {
+            session_id: id.clone(),
+            settings: settings.clone(),
+            history: operations::track_tool_reminders(log.clone()),
+            files: files.clone(),
+            events: bus.clone(),
+            memory: self.deps.memory.clone(),
+        };
+        let mut opened = self
+            .open_agent(session(), resolved.backend == "file", cancel)
             .await?;
-        opened.install_projection(&mut state.lock().unwrap());
+        let retry = {
+            let mut state = state.lock().unwrap();
+            opened.install_projection(&mut state);
+            if state
+                .tip
+                .as_deref()
+                .is_some_and(|tip| state.history.is_rejected(tip))
+            {
+                state.sanitize_history = true;
+                state.tip = state.history.latest_visible_tip();
+                true
+            } else {
+                false
+            }
+        };
+        if retry {
+            opened.agent.close().await?;
+            opened = self
+                .open_agent(session(), resolved.backend == "file", cancel)
+                .await?;
+            opened.install_projection(&mut state.lock().unwrap());
+        }
+        let (history, tip, needs_stats) = {
+            let state = state.lock().unwrap();
+            (
+                state.history.clone(),
+                state.tip.clone(),
+                state.stats.is_empty(),
+            )
+        };
+        if history.needs_payloads(tip.as_deref()) {
+            let records = log.physical_records(cancel.child_token()).await?;
+            history.restore_payloads(tip.as_deref(), records).await?;
+            if let Some(tracked) = &log.tracked
+                && stage.is_none()
+            {
+                tracked.verify_physical(cancel).await?;
+            }
+        }
+        let cold_stats = needs_stats && tip.is_some();
+        if !creating || cold_stats {
+            let sid = id.clone();
+            let (result, stats) = self
+                .project(cancel, move || {
+                    let result = (!creating).then(|| history.last_result(&sid)).flatten();
+                    let stats = cold_stats.then(|| projection::cold_stats(&history, tip));
+                    (result, stats)
+                })
+                .await?;
+            if let Some((subtype, at)) = result {
+                let mut state = state.lock().unwrap();
+                let previous = str_field(&state.meta, "last_turn_end")
+                    .and_then(|at| at.parse::<chrono::NaiveDateTime>().ok());
+                if previous.is_none_or(|previous| previous <= at) {
+                    let meta = Arc::make_mut(&mut state.meta);
+                    put(
+                        meta,
+                        "last_turn_end",
+                        at.format("%Y-%m-%dT%H:%M:%S%.6f").to_string().into(),
+                    );
+                    put(meta, "last_turn_subtype", subtype.into());
+                }
+            }
+            if let Some(stats) = stats {
+                state.lock().unwrap().stats = stats;
+            }
+        }
         let live = Arc::new(Live {
             stored: resolved,
             state,
@@ -678,7 +748,8 @@ impl Core {
             wake_worker: Mutex::default(),
             wake_stop: CancellationToken::new(),
             wake_abort: CancellationToken::new(),
-            pending_done: Arc::default(),
+            settings_changed: watch::channel(()).0,
+            dream: Default::default(),
             ops: self.bridges.ops.clone(),
         });
         if creating {
@@ -700,7 +771,7 @@ impl Core {
         } else {
             if let Some(aligned) = aligned
                 && live.state.lock().unwrap().require_open().is_ok()
-                && let Err(err) = live.save(aligned).await
+                && let Err(err) = live.write_metadata(&aligned).await
             {
                 tracing::warn!(session_id=id, %err, "could not align recorded model on recovery");
             }
@@ -709,6 +780,7 @@ impl Core {
             }
         }
         let mut writer = live.agent.lock().await;
+        live.attach_dream(self.dream.get());
         self.live.lock().unwrap().insert(id, live.clone());
         let control = live.control.lock().unwrap().native.clone();
         if let Some(control) = control {
@@ -734,8 +806,9 @@ impl Core {
         drop(writer);
         *live.worker.lock().unwrap() = Some(tokio::spawn({
             let live = live.clone();
+            let core = Arc::downgrade(self);
             async move {
-                tokio::join!(live.clone().run(), live.flush_during_turns());
+                tokio::join!(live.clone().run(core), live.flush_during_turns());
             }
         }));
         *live.wake_worker.lock().unwrap() = Some(tokio::spawn(
@@ -796,7 +869,7 @@ impl Core {
     }
 
     async fn create(
-        &self,
+        self: &Arc<Self>,
         request: CreateSession,
         cancel: &CancellationToken,
     ) -> Result<Arc<Live>> {
@@ -819,8 +892,8 @@ impl Core {
             if found.entry.area == StorageArea::Archived {
                 return Err(archived(&found.entry.id));
             }
-            let (live, _guard) = self.load_locked(&found.entry.id, cancel).await?;
-            self.adopt(&live, request, cancel).await?;
+            let (live, guard) = self.load_locked(&found.entry.id, cancel).await?;
+            self.adopt(&live, guard, request, cancel).await?;
             return Ok(live);
         }
         let config = self.deps.config.snapshot()?;
@@ -856,8 +929,8 @@ impl Core {
             if found.entry.area == StorageArea::Archived {
                 return Err(archived(&found.entry.id));
             }
-            let (live, _guard) = self.load_locked(&found.entry.id, cancel).await?;
-            self.adopt(&live, request, cancel).await?;
+            let (live, guard) = self.load_locked(&found.entry.id, cancel).await?;
+            self.adopt(&live, guard, request, cancel).await?;
             return Ok(live);
         }
         if let Err(err) = self.deps.cache.clear(&entry.id, cancel).await {
@@ -880,91 +953,26 @@ impl Core {
 
     async fn adopt(
         &self,
-        live: &Live,
+        live: &Arc<Live>,
+        gate: OwnedMutexGuard<()>,
         request: CreateSession,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        live.state.lock().unwrap().require_open()?;
-        let mut meta = (*live.state.lock().unwrap().meta).clone();
-        let (_, changed) = metadata::apply_tags(live.id(), &mut meta, request.tags, Vec::new())?;
-        if let Some(agent) = request.agent
-            && (agent.model_id.is_some() || agent.effort.is_some() || agent.tools.is_some())
-        {
-            let mut settings = live.state.lock().unwrap().settings.clone();
-            let config = self.deps.config.snapshot()?;
-            if let Some(id) = agent.model_id {
-                settings.model = config.model(&id)?;
-                metadata::record_model(&mut meta, &settings.model);
-            }
-            if let Some(effort) = agent.effort {
-                put(&mut meta, "reasoning_effort", json!(effort));
-                settings.reasoning_effort = Some(effort);
-            }
-            if let Some(tools) = agent.tools {
-                put(&mut meta, "tools", json!(tools));
-                settings.tool_refs = tools;
-            }
-            self.configure(live, meta, settings, cancel).await?;
-        } else if changed {
-            live.save(meta).await?;
+        if let Some(parent) = request.parent_session_id.as_deref() {
+            tracing::info!(
+                session_id = live.id(),
+                parent_session_id = parent,
+                "create_or_adopt ignores parent session id for existing session"
+            );
         }
-        Ok(())
-    }
-
-    async fn configure(
-        &self,
-        live: &Live,
-        meta: Document,
-        settings: AgentSettings,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        live.state.lock().unwrap().require_open()?;
-        let mut agent = live
-            .agent
-            .try_lock()
-            .map_err(|_| error(ErrorKind::Conflict, "session agent is in use"))?;
-        {
-            let state = live.state.lock().unwrap();
-            if state.active.is_some() || state.compact.is_some() || !state.asides.is_empty() {
-                return Err(error(ErrorKind::Conflict, "session agent is in use"));
-            }
-        }
-        let previous = live.state.lock().unwrap().settings.clone();
-        let mut resource_error = None;
-        if self.native.is_none() && settings.tool_refs != previous.tool_refs {
-            let replacement = self
-                .open_replacement(live, settings.clone(), live.log.clone(), cancel)
-                .await?;
-            if let Err(err) = live.write_metadata(&meta).await {
-                operations::close_replaced(live, replacement.agent).await;
-                return Err(err);
-            }
-            if let Some(retired) = operations::install_agent(live, &mut agent, replacement) {
-                operations::close_replaced(live, retired).await;
-            }
-        } else {
-            let agent = agent
-                .as_mut()
-                .ok_or_else(|| error(ErrorKind::Conflict, "session agent closed"))?;
-            resource_error = operations::configure_installed(
-                live,
-                agent.as_mut(),
-                &settings,
-                previous,
-                &meta,
-                cancel,
-            )
-            .await?;
-            live.control.lock().unwrap().port = agent.control();
-        }
-        {
-            let mut state = live.state.lock().unwrap();
-            state.meta = Arc::new(meta);
-            state.settings = settings;
-            state.apply_permission = false;
-        }
-        live.notify_list();
-        resource_error.map_or(Ok(()), Err)
+        self.adopt_settings(
+            live,
+            gate,
+            request.tags,
+            request.agent.unwrap_or_default(),
+            cancel,
+        )
+        .await
     }
 
     async fn normalize_message(&self, message: &mut InboundMessage) -> Result<()> {
@@ -1085,10 +1093,8 @@ impl Sessions {
                     let mut state = live.state.lock().unwrap();
                     state.require_open().map(|()| {
                         live.bus.send(&Audience::Session, event(live.id(), &request_id, "delivered", Document::new(), false));
+                        if let Some(dream) = live.dream_session_at(state.dream_generation) { dream.leave_idle(); }
                         let queued = state.enqueue(message);
-                        if let Some(dream) = live.dream() {
-                            dream.leave_idle();
-                        }
                         state.touched = std::time::Instant::now();
                         live.bus.send(
                             &Audience::Session,
@@ -1113,6 +1119,7 @@ impl Sessions {
         let id = session_id.to_owned();
         self.admit(cancel, true, move |core, cancel| async move {
             let live = core.require_live(&id, &cancel).await?;
+            let dream;
             let (idle, controls, turn, dream_interrupt) = {
                 let mut state = live.state.lock().unwrap();
                 if state.closing {
@@ -1133,17 +1140,21 @@ impl Sessions {
                     active.dropped.extend(dropped);
                     active.interrupted = true;
                     active.cancel.cancel();
-                    (None, Some(active.finished.clone()))
+                    (
+                        None,
+                        Some((active.request.clone(), active.finished.clone())),
+                    )
                 } else {
                     (Some(dropped), None)
                 };
-                let dream_interrupt = live.dream().map(|dream| dream.interrupting());
+                dream = live.dream_session_at(state.dream_generation);
+                let dream_interrupt = dream.as_ref().map(|dream| dream.interrupting());
                 (idle, controls, turn, dream_interrupt)
             };
             let settled = async {
                 futures_util::future::join_all(controls.iter().map(CancellationToken::cancelled))
                     .await;
-                if let Some(turn) = turn {
+                if let Some((_, turn)) = &turn {
                     turn.cancelled().await;
                 }
             };
@@ -1157,11 +1168,33 @@ impl Sessions {
                             live.id(),
                             "",
                             "notice",
-                            object(json!({"message":detail})),
+                            object(json!({"message":detail,"level":"error"})),
                             false,
                         ),
                     );
-                    Err(error(ErrorKind::TimedOut, detail))
+                    tracing::error!(session_id = live.id(), "{detail}");
+                    let report = if let Some((request, _)) = &turn {
+                        let mut state = live.state.lock().unwrap();
+                        state
+                            .active
+                            .as_mut()
+                            .filter(|active| {
+                                active.request == *request && !active.interrupt_reported
+                            })
+                            .map(|active| {
+                                active.interrupt_reported = true;
+                                live.interruption_event(request, active.dropped.clone(), false)
+                            })
+                    } else {
+                        idle.map(|ids| live.interruption_event("", ids, false))
+                    };
+                    if let Some(report) = report {
+                        live.bus.send(&Audience::Session, report);
+                        if let Some(ops) = &live.ops {
+                            ops.metrics.interrupted();
+                        }
+                    }
+                    Ok(())
                 }
                 Ok(()) => {
                     if let Some(dropped) = idle {
@@ -1197,17 +1230,17 @@ impl Sessions {
         projection::validate_kinds(request.kinds.as_ref())?;
         self.job(&cancel, move |core, cancel| async move {
             let (live, _gate) = core.load_locked(&request.session_id, &cancel).await?;
-            let (cut, stream) = {
+            let permit = core.read_projection.reserve(&cancel)?;
+            let (cut, agent, stream, buffer, history) = {
                 let state = live.state.lock().unwrap();
                 if state.closing {
                     return Err(error(ErrorKind::Conflict, "session is closing"));
                 }
-                if request.replay && state.snapshot_overflow {
-                    return Err(error(
-                        ErrorKind::Overloaded,
-                        "live session snapshot is too large",
-                    ));
-                }
+                let agent = projection::tools(&live, &state.settings);
+                let bytes = state
+                    .snapshot_bytes(request.replay)
+                    .saturating_add(agent.wire_bytes());
+                let buffer = live::reserve_snapshot(&core.projection_buffers, bytes)?;
                 let stream = live.bus.subscribers.subscribe(
                     Filter {
                         client_id: request.client_id,
@@ -1215,15 +1248,28 @@ impl Sessions {
                     },
                     cancel.clone(),
                 )?;
-                (projection::Snapshot::capture(&state), stream)
+                let history = if request.replay {
+                    state.history.pin(state.tip.as_deref())
+                } else {
+                    None
+                };
+                let cut = if request.replay {
+                    projection::Snapshot::capture_replay(&state, &cancel)?
+                } else {
+                    projection::Snapshot::capture_read(&state)
+                };
+                (cut, agent, stream, buffer, history)
             };
             drop(_gate);
             let session_id = live.id().to_owned();
-            let tools = projection::tools(&live, &cut.settings);
             let id = session_id.clone();
             let replay = request.replay;
-            let events = core
-                .project(&cancel, move || cut.initial(&id, tools, replay))
+            let events = permit
+                .run(&cancel, move |token| {
+                    let _buffer = buffer;
+                    let _history = history;
+                    cut.checked_initial(&id, &agent, replay, token)
+                })
                 .await?;
             if cancel.is_cancelled() {
                 return Err(error(ErrorKind::Cancelled, "subscription cancelled"));
@@ -1241,25 +1287,21 @@ impl Sessions {
                             let captured = refresh.clone();
                             refresh
                                 .frame
-                                .get_or_try_init(|| {
-                                    core.project(&cancel, move || {
-                                        let id = captured
-                                            .event
-                                            .session_id
-                                            .as_deref()
-                                            .unwrap_or_default();
-                                        let mut snapshot = captured
-                                            .snapshot
-                                            .initial(id, captured.tools.clone(), true)
-                                            .remove(0);
-                                        snapshot.kind.clone_from(&captured.event.kind);
-                                        snapshot.request_id.clone_from(&captured.event.request_id);
-                                        snapshot.created_at = captured.event.created_at;
-                                        snapshot
-                                    })
+                                .get_or_try_init(|| async {
+                                    let permit = core.read_projection.reserve(&cancel)?;
+                                    permit
+                                        .run(&cancel, move |token| {
+                                            captured.snapshot.materialize_refresh(
+                                                &captured.event,
+                                                &captured.agent,
+                                                &core.read_projection,
+                                                token,
+                                            )
+                                        })
+                                        .await
                                 })
                                 .await
-                                .cloned()
+                                .map(|frame| frame.event.clone())
                         }
                     }
                 }
@@ -1339,7 +1381,11 @@ async fn validate_media(
 }
 
 impl Core {
-    async fn answer(&self, message: InboundMessage, cancel: &CancellationToken) -> Result<()> {
+    async fn answer(
+        self: &Arc<Self>,
+        message: InboundMessage,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         let live = if let Some(live) = self.live(&message.context.session_id) {
             live
         } else {
@@ -1458,30 +1504,21 @@ impl Sessions {
         session_id: &str,
         cancel: &CancellationToken,
     ) -> Result<WakeSessionState> {
-        fn active(live: &Live) -> WakeSessionState {
-            let state = live.state.lock().unwrap();
-            WakeSessionState::Live {
-                will_run_again: !state.closing
-                    && !state.fenced
-                    && (state.active.is_some()
-                        || !state.queue.is_empty()
-                        || !state.asks.is_empty()
-                        || live.pending_done.load(std::sync::atomic::Ordering::Acquire) != 0),
-            }
-        }
         if let Some(live) = self.core.live(session_id) {
-            return Ok(active(&live));
+            return Ok(live.wake_state());
         }
-        Ok(match self.core.resolve(session_id, cancel).await? {
-            None => WakeSessionState::Missing,
-            Some(found) if found.entry.area == StorageArea::Archived => WakeSessionState::Archived,
-            Some(found) => self.core.live(&found.entry.id).map_or(
-                WakeSessionState::Live {
-                    will_run_again: false,
-                },
-                |live| active(&live),
-            ),
-        })
+        let Some(found) = self.core.resolve(session_id, cancel).await? else {
+            return Ok(WakeSessionState::Missing);
+        };
+        if found.entry.area == StorageArea::Archived {
+            return Ok(WakeSessionState::Archived);
+        }
+        match self.core.live(&found.entry.id) {
+            Some(live) => Ok(live.wake_state()),
+            None => Ok(WakeSessionState::Live {
+                will_run_again: false,
+            }),
+        }
     }
 
     async fn deliver_wake(&self, wake: WakeDelivery, cancel: &CancellationToken) -> Result<()> {

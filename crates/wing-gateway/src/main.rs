@@ -119,6 +119,10 @@ mod tests {
             ),
             ("invalid", "gateway: 42".into()),
             ("normal", MINIMAL.into()),
+            (
+                "long-archive-delay",
+                format!("{MINIMAL}\nsessions: {{archive: {{startup_delay_seconds: 1e30}}}}"),
+            ),
             ("sigint", MINIMAL.into()),
             ("sigterm", MINIMAL.into()),
             ("database-unavailable", MINIMAL.into()),
@@ -222,7 +226,7 @@ mod tests {
         }
         if matches!(
             case,
-            "normal" | "sigint" | "sigterm" | "database-unavailable"
+            "normal" | "sigint" | "sigterm" | "database-unavailable" | "long-archive-delay"
         ) {
             assert!(settings.contains("\"setup_mode\":false"), "{settings}");
             assert!(

@@ -55,13 +55,15 @@ pub(super) fn validate_title(title: &str) -> Result<()> {
     if title.trim().is_empty() {
         return Err(invalid("session title must not be blank"));
     }
-    if title.chars().count() > 100
-        || title
-            .chars()
-            .any(|c| c.is_ascii_control() || matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}'))
+    if title.chars().count() > 100 {
+        return Err(invalid("session title must be at most 100 characters"));
+    }
+    if title
+        .chars()
+        .any(|ch| ch.is_ascii_control() || matches!(ch, '\u{85}' | '\u{2028}' | '\u{2029}'))
     {
         return Err(invalid(
-            "session title must be a non-empty single line of at most 100 characters",
+            "session title must be a single line (no line breaks or control characters)",
         ));
     }
     Ok(())
@@ -177,6 +179,12 @@ pub(super) fn apply_tags(
     remove: Vec<String>,
 ) -> Result<(Document, bool)> {
     if let Some(tag) = add.iter().chain(&remove).find(|tag| !valid_tag(tag)) {
+        let len = tag.chars().count();
+        if len > 64 {
+            return Err(invalid(format!(
+                "invalid tag {tag:?}: too long ({len} > 64 chars)"
+            )));
+        }
         return Err(invalid(format!("invalid tag: {tag:?}")));
     }
     let previous = tags(meta);
@@ -299,18 +307,26 @@ pub(super) fn record_model(meta: &mut Document, binding: &ModelBinding) {
     put(meta, "provider_name", json!(binding.provider_name));
 }
 
+pub(super) fn resolve_template(
+    config: &dyn ConfigSnapshot,
+    template: Option<&str>,
+    fallback: bool,
+) -> Result<crate::boundary::config::AgentTemplate> {
+    match config.template(template) {
+        Err(e) if fallback && matches!(e.kind, ErrorKind::NotFound | ErrorKind::InvalidInput) => {
+            config.template(None)
+        }
+        result => result,
+    }
+}
+
 pub(super) fn template_settings(
     config: &dyn ConfigSnapshot,
     template: Option<&str>,
     meta: &Document,
     fallback: bool,
 ) -> Result<(String, AgentSettings)> {
-    let template = match config.template(template) {
-        Err(e) if fallback && matches!(e.kind, ErrorKind::NotFound | ErrorKind::InvalidInput) => {
-            config.template(None)?
-        }
-        result => result?,
-    };
+    let template = resolve_template(config, template, fallback)?;
     let model = match config.restore_recorded_model(
         str_field(meta, "model_id"),
         str_field(meta, "provider_name"),
@@ -353,6 +369,39 @@ pub(super) fn template_settings(
     Ok((template.name, settings))
 }
 
+pub(super) fn recovered_tool_refs(
+    tools: &dyn crate::boundary::tools::ToolExecutor,
+    recorded: Option<&[String]>,
+    template: &[String],
+) -> Result<Vec<String>> {
+    let canonical = |tools: Vec<crate::boundary::model::ToolDefinition>| {
+        tools
+            .into_iter()
+            .map(|tool| {
+                if tool.namespace == "default" {
+                    tool.name
+                } else {
+                    format!("{}.{}", tool.namespace, tool.name)
+                }
+            })
+            .collect()
+    };
+    if let Some(refs) = recorded {
+        if refs.is_empty() {
+            return Ok(Vec::new());
+        }
+        match crate::config::resolve_template_tools(tools, refs) {
+            Ok(resolved) if !resolved.is_empty() => return Ok(canonical(resolved)),
+            Ok(_) => tracing::warn!("no recorded tool resolves; keeping template tools"),
+            Err(err) if err.kind == ErrorKind::InvalidInput => {
+                tracing::warn!(%err, "recorded tool selection conflicts; keeping template tools");
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    crate::config::resolve_template_tools(tools, template).map(canonical)
+}
+
 pub(super) fn recorded_model(
     config: &dyn ConfigSnapshot,
     meta: &Document,
@@ -371,6 +420,15 @@ pub(super) fn recorded_model(
         (Some(provider), Some(name)) => find_binding(config, provider, name),
         _ => Ok(None),
     }
+}
+
+pub(super) fn refresh_display_name(
+    config: &dyn ConfigSnapshot,
+    binding: &mut ModelBinding,
+) -> Result<()> {
+    binding.display_name = find_binding(config, &binding.provider_name, &binding.model_name)?
+        .and_then(|current| current.display_name);
+    Ok(())
 }
 
 fn find_binding(

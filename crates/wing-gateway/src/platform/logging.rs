@@ -22,7 +22,7 @@ use tracing_subscriber::{
 
 use crate::{
     boundary::{ErrorKind, GatewayError, Result, Shutdown},
-    services::ops::{CorrelationFormat, CorrelationLayer, keep_correlation},
+    services::ops::{CorrelationFormat, CorrelationLayer, LogSink, keep_correlation},
 };
 
 use super::PlatformContext;
@@ -161,23 +161,19 @@ impl ConsoleLevel {
 
     pub(super) fn samples(&self, output: &mut String) {
         let console = console().as_ref().ok();
-        for (family, daily, terminal) in [
-            (
-                "wing_log_dropped_total",
-                self.daily.dropped.load(Ordering::Relaxed),
-                console.map_or(0, |sink| sink.total_dropped.load(Ordering::Relaxed)),
-            ),
-            (
-                "wing_log_write_errors_total",
-                self.daily.errors.load(Ordering::Relaxed),
-                console.map_or(1, |sink| sink.failures.load(Ordering::Relaxed)),
-            ),
-        ] {
-            let _ = writeln!(
-                output,
-                "# TYPE {family} counter\n{family}{{sink=\"daily\"}} {daily}\n{family}{{sink=\"stderr\"}} {terminal}"
-            );
-        }
+        let daily_dropped = self.daily.dropped.load(Ordering::Relaxed);
+        let stderr_dropped = console.map_or(0, |sink| sink.total_dropped.load(Ordering::Relaxed));
+        let daily_errors = self.daily.errors.load(Ordering::Relaxed);
+        let stderr_errors = console.map_or(1, |sink| sink.failures.load(Ordering::Relaxed));
+        // Ops declares the drop family in both operational and setup scrapes.
+        let _ = writeln!(
+            output,
+            "wing_log_dropped_total{{sink=\"daily\"}} {daily_dropped}\nwing_log_dropped_total{{sink=\"stderr\"}} {stderr_dropped}"
+        );
+        let _ = writeln!(
+            output,
+            "# TYPE wing_log_write_errors_total counter\nwing_log_write_errors_total{{sink=\"daily\"}} {daily_errors}\nwing_log_write_errors_total{{sink=\"stderr\"}} {stderr_errors}"
+        );
     }
 }
 
@@ -259,6 +255,7 @@ impl LogWriter {
                     daily.report_console_failures(&mut console_failures);
                     if let Err(error) = daily.append(&bytes) {
                         worker_counts.errors.fetch_add(1, Ordering::Relaxed);
+                        LogSink::DailyFile.record_drop();
                         if !failed {
                             report(format_args!("daily log write failed: {error}"));
                         }
@@ -283,12 +280,13 @@ impl Write for &LogWriter {
         let sender = self.sender.lock().unwrap();
         if let Some(sender) = sender.as_ref() {
             let bytes = &bytes[..bytes.len().min(LINE_LIMIT)];
-            if sender.try_send(bytes.to_vec()).is_err()
-                && self.counts.dropped.fetch_add(1, Ordering::Relaxed) == 0
-            {
-                report(format_args!(
-                    "daily log buffer full or unavailable; dropping log lines"
-                ));
+            if sender.try_send(bytes.to_vec()).is_err() {
+                LogSink::DailyFile.record_drop();
+                if self.counts.dropped.fetch_add(1, Ordering::Relaxed) == 0 {
+                    report(format_args!(
+                        "daily log buffer full or unavailable; dropping log lines"
+                    ));
+                }
             }
         }
         Ok(bytes.len())

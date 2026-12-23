@@ -70,6 +70,8 @@ pub(super) struct Owner {
     pub(super) subscribe_inputs: Mutex<Vec<(SessionSubscription, CancellationToken)>>,
     pub(super) subscribe_gate: Mutex<Option<Arc<Gate>>>,
     pub(super) resolve_gate: Mutex<Option<Arc<Gate>>>,
+    pub(super) get_gates: Mutex<VecDeque<Arc<Gate>>>,
+    pub(super) get_calls: AtomicUsize,
     pub(super) watch_gates: Mutex<VecDeque<Arc<Gate>>>,
     pub(super) held_post: Mutex<Option<CancellationToken>>,
     pub(super) post_entered: Notify,
@@ -103,6 +105,8 @@ impl Default for Owner {
             subscribe_inputs: Mutex::default(),
             subscribe_gate: Mutex::default(),
             resolve_gate: Mutex::default(),
+            get_gates: Mutex::default(),
+            get_calls: AtomicUsize::new(0),
             watch_gates: Mutex::default(),
             held_post: Mutex::default(),
             post_entered: Notify::new(),
@@ -323,6 +327,11 @@ impl SessionHttp for Owner {
         Ok(known(sid).is_ok().then(|| sid.to_owned()))
     }
     async fn get(&self, sid: &str, _: &CancellationToken) -> Result<Document> {
+        self.get_calls.fetch_add(1, Ordering::SeqCst);
+        let gate = self.get_gates.lock().unwrap().pop_front();
+        if let Some(gate) = gate {
+            gate.hold().await;
+        }
         known(sid)?;
         Ok(doc(
             json!({"session_id": sid, "name": null, "template_name": "default", "workspace": null, "status": "idle", "messages": [], "agent": null}),

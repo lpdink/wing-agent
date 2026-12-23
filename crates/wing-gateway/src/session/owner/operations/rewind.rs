@@ -20,25 +20,15 @@ struct Preparation {
     aux: Vec<(String, Option<Document>)>,
 }
 
-impl PreparedRewind {
-    pub(super) fn new(history: Arc<dyn HistoryLog>, node: Document) -> Self {
-        Self {
-            history,
-            pending: RwLock::new(Some(Preparation {
-                node,
-                aux: Vec::new(),
-            })),
-        }
-    }
+pub(super) struct RewindCleanup {
+    history: Arc<dyn HistoryLog>,
+    aux: Vec<(String, Option<Document>)>,
+}
 
-    pub(super) async fn commit(&self) -> Result<()> {
-        let mut pending = self.pending.write().await;
-        let preparation = pending.as_ref().expect("rewind committed once");
+impl RewindCleanup {
+    pub(super) async fn finish(self) -> Result<()> {
         let commit = CancellationToken::new();
-        self.history
-            .append(vec![preparation.node.clone()], &commit)
-            .await?;
-        for (key, data) in pending.take().unwrap().aux {
+        for (key, data) in self.aux {
             let result = match data {
                 Some(data) => self.history.write_aux(&key, data, &commit).await,
                 None => match self.history.delete_aux(&key, &commit).await {
@@ -50,11 +40,42 @@ impl PreparedRewind {
                 },
             };
             if let Err(error) = result {
-                tracing::warn!(key, %error, "could not clean compaction aux after a confirmed rewind");
-                break;
+                let discarded = super::object(serde_json::json!({"discarded":"rewind"}));
+                if let Err(guard) = self
+                    .history
+                    .write_aux("pending_compact_write", discarded, &commit)
+                    .await
+                {
+                    tracing::warn!(%guard, "could not persist compaction guard after rewind cleanup failure");
+                }
+                return Err(error);
             }
         }
         Ok(())
+    }
+}
+
+impl PreparedRewind {
+    pub(super) fn new(history: Arc<dyn HistoryLog>, node: Document) -> Self {
+        Self {
+            history,
+            pending: RwLock::new(Some(Preparation {
+                node,
+                aux: Vec::new(),
+            })),
+        }
+    }
+
+    pub(super) async fn commit(&self) -> Result<RewindCleanup> {
+        let mut pending = self.pending.write().await;
+        let preparation = pending.as_ref().expect("rewind committed once");
+        self.history
+            .append(vec![preparation.node.clone()], &CancellationToken::new())
+            .await?;
+        Ok(RewindCleanup {
+            history: self.history.clone(),
+            aux: pending.take().unwrap().aux,
+        })
     }
 
     async fn defer_aux(&self, key: &str, data: Option<&Document>) -> Result<bool> {
@@ -69,17 +90,7 @@ impl PreparedRewind {
         Ok(true)
     }
 
-    async fn require_committed(&self) -> Result<()> {
-        if self.pending.read().await.is_some() {
-            return Err(error(ErrorKind::Conflict, "rewind is not committed"));
-        }
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl HistoryLog for PreparedRewind {
-    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+    async fn records_with_tip(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
         let pending = self.pending.read().await;
         let records = self.history.records(cancel).await?;
         if let Some(preparation) = pending.as_ref() {
@@ -91,12 +102,11 @@ impl HistoryLog for PreparedRewind {
         }
     }
 
-    async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
-        self.require_committed().await?;
-        self.history.append(records, cancel).await
-    }
-
-    async fn read_aux(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Document>> {
+    async fn aux_with_pending_writes(
+        &self,
+        key: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Document>> {
         let pending = self.pending.read().await;
         if let Some(preparation) = pending.as_ref()
             && let Some((_, data)) = preparation.aux.iter().rev().find(|(entry, _)| entry == key)
@@ -106,23 +116,55 @@ impl HistoryLog for PreparedRewind {
         self.history.read_aux(key, cancel).await
     }
 
+    async fn update_aux(
+        &self,
+        key: &str,
+        value: Option<Document>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        if self.defer_aux(key, value.as_ref()).await? {
+            return Ok(());
+        }
+        match value {
+            Some(value) => self.history.write_aux(key, value, cancel).await,
+            None => self.history.delete_aux(key, cancel).await,
+        }
+    }
+
+    async fn require_committed(&self) -> Result<()> {
+        if self.pending.read().await.is_some() {
+            return Err(error(ErrorKind::Conflict, "rewind is not committed"));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl HistoryLog for PreparedRewind {
+    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+        self.records_with_tip(cancel).await
+    }
+
+    async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
+        self.require_committed().await?;
+        self.history.append(records, cancel).await
+    }
+
+    async fn read_aux(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Document>> {
+        self.aux_with_pending_writes(key, cancel).await
+    }
+
     async fn write_aux(
         &self,
         key: &str,
         value: Document,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        if !self.defer_aux(key, Some(&value)).await? {
-            self.history.write_aux(key, value, cancel).await?;
-        }
-        Ok(())
+        self.update_aux(key, Some(value), cancel).await
     }
 
     async fn delete_aux(&self, key: &str, cancel: &CancellationToken) -> Result<()> {
-        if !self.defer_aux(key, None).await? {
-            self.history.delete_aux(key, cancel).await?;
-        }
-        Ok(())
+        self.update_aux(key, None, cancel).await
     }
 
     async fn seal(&self) -> Result<()> {

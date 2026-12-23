@@ -24,8 +24,11 @@ use tower::ServiceExt;
 
 use crate::{
     boundary::{
-        BackgroundService, CancellationToken, ErrorKind, GatewayError, Result, Shutdown,
-        agent::AgentDependencies, services::ServiceDependencies,
+        BackgroundService, CancellationToken, ErrorKind, GatewayError, Result, ResultStream,
+        Shutdown,
+        agent::AgentDependencies,
+        services::ServiceDependencies,
+        storage::{StorageArea, StoredSummary},
     },
     config::{
         self, ActiveRuntime, Boot, OperationalReload, PendingRuntime, PreparedRuntime,
@@ -38,7 +41,7 @@ use crate::{
         ops::{self, ErrorSignal, Metrics, MetricsSource, Ops, RuntimeMetrics},
     },
     session,
-    storage::database::DatabaseReadiness,
+    storage::{SessionBackend, Storage, database::DatabaseReadiness},
     tools,
 };
 
@@ -264,6 +267,9 @@ impl RuntimeAssembler for Assembler {
             storage.usage_reads.clone(),
         )
         .map_err(|error| assembly_failure("operations", error))?;
+        ops.catalog
+            .bind_source(Arc::new(CatalogStorage(storage.clone())))
+            .map_err(|error| assembly_failure("operations", error))?;
         let database_readiness = storage.database_readiness();
         if !database_readiness.is_ready() {
             ops.metrics.error(ErrorSignal::DatabaseDegraded);
@@ -284,7 +290,7 @@ impl RuntimeAssembler for Assembler {
         let cache = provider::cache_ledger(storage.db.clone());
         let tools = tools::new(config.clone(), storage.spills.clone())
             .map_err(|error| assembly_failure("tools", error))?;
-        scope.register(tools.clone())?;
+        scope.register_drain(tools.clone())?;
         let metrics_source = Arc::new(LiveMetrics {
             websocket: self.registry.clone(),
             sessions: OnceLock::new(),
@@ -339,8 +345,18 @@ impl RuntimeAssembler for Assembler {
             },
         )
         .map_err(|error| assembly_failure("sessions", error))?;
+        sessions
+            .install_wake_rejection(wake.clone())
+            .map_err(|error| assembly_failure("wake", error))?;
         let _ = metrics_source.sessions.set(Arc::downgrade(&sessions));
-        scope.register_drain(Arc::new(SettledShutdown(sessions.clone())))?;
+        let wake_worker = Arc::new(WakeWorker::default());
+        scope.register_drain(wake_worker.clone())?;
+        scope.register_drain(Arc::new(SessionDrain {
+            sessions: sessions.clone(),
+            tools: tools.clone(),
+            wake: wake.clone(),
+            task: Mutex::new(None),
+        }))?;
         let services = prepared
             .attach_for_runtime(
                 ServiceDependencies {
@@ -387,6 +403,7 @@ impl RuntimeAssembler for Assembler {
             generation: Arc::new(AtomicU64::new(generation)),
             sessions,
             services,
+            wake_worker,
             ready,
             metrics: ops.metrics.clone(),
         });
@@ -418,13 +435,16 @@ impl RuntimeAssembler for Assembler {
         let failed = self.context.background_failed.clone();
         let wake_stop = CancellationToken::new();
         let work_stop = wake_stop.clone();
-        scope.register_drain(Worker::spawn(
+        let wake_run = wake.clone();
+        let worker = Worker::spawn(
             "wake",
             wake_stop,
             failed.clone(),
             Some(scope.gate()),
-            async move { wake.run_prepared(work_stop, startup).await },
-        ))?;
+            async move { wake_run.run_prepared(work_stop, startup).await },
+        );
+        let installed = runtime.wake_worker.0.set(worker);
+        debug_assert!(installed.is_ok());
         let memory_stop = CancellationToken::new();
         let work_stop = memory_stop.clone();
         let memory_services = services.clone();
@@ -440,7 +460,7 @@ impl RuntimeAssembler for Assembler {
                 workers.run(work_stop).await
             },
         ))?;
-        scope.register(Arc::new(ArchiveDrain(runtime.sessions.clone())))?;
+        scope.register(Arc::new(ArchiveDrain(runtime.sessions.clone(), wake)))?;
         let ready = runtime.ready.ready.clone();
         let gate = scope.gate();
         let stop = scope.stop().child_token();
@@ -492,12 +512,17 @@ struct Runtime {
     generation: Arc<AtomicU64>,
     sessions: Arc<session::Sessions>,
     services: Arc<Services>,
+    wake_worker: Arc<WakeWorker>,
     ready: Readiness,
     metrics: Arc<Metrics>,
 }
 
 #[async_trait]
 impl OperationalReload for Runtime {
+    fn publish_configuration(&self, publish: Box<dyn FnOnce() -> Result<()> + '_>) -> Result<()> {
+        self.sessions.publish_list_reload(publish)
+    }
+
     async fn configuration_changed(&self, _: &Snapshot, _: &CancellationToken) -> Result<()> {
         Ok(())
     }
@@ -733,7 +758,7 @@ impl RuntimeDrain for Worker {
     }
 }
 
-// Storage and Sessions join all owners before returning their final error.
+// Storage joins its owners before reporting a final error.
 struct SettledShutdown(Arc<dyn Shutdown>);
 
 #[async_trait]
@@ -743,13 +768,75 @@ impl RuntimeDrain for SettledShutdown {
     }
 }
 
-struct ArchiveDrain(Arc<session::Sessions>);
+#[derive(Default)]
+struct WakeWorker(OnceLock<Arc<Worker>>);
+
+#[async_trait]
+impl RuntimeDrain for WakeWorker {
+    async fn drain(&self) -> Result<Option<GatewayError>> {
+        match self.0.get() {
+            Some(worker) => worker.drain().await,
+            None => Ok(None),
+        }
+    }
+}
+
+struct SessionDrain {
+    sessions: Arc<session::Sessions>,
+    tools: Arc<tools::Tools>,
+    wake: Arc<services::WakeService>,
+    task: Mutex<Option<JoinHandle<Result<()>>>>,
+}
+
+#[async_trait]
+impl RuntimeDrain for SessionDrain {
+    async fn drain(&self) -> Result<Option<GatewayError>> {
+        let mut task = self.task.lock().await;
+        let running = task.get_or_insert_with(|| {
+            self.wake.stop_dispatch();
+            self.tools.begin_shutdown_reporting();
+            let sessions = self.sessions.clone();
+            tokio::spawn(async move { sessions.shutdown().await })
+        });
+        let joined = tokio::select! {
+            biased;
+            result = running => result,
+            pending = self.tools.wait_for_pending_cleanup() => return Err(pending),
+        };
+        task.take();
+        Ok(joined
+            .map_err(|error| {
+                GatewayError::new(
+                    ErrorKind::Internal,
+                    format!("session shutdown task failed: {error}"),
+                )
+            })
+            .and_then(|result| result)
+            .err())
+    }
+}
+
+struct ArchiveDrain(Arc<session::Sessions>, Arc<services::WakeService>);
 
 #[async_trait]
 impl Shutdown for ArchiveDrain {
     async fn shutdown(&self) -> Result<()> {
+        self.1.stop_dispatch();
         self.0.drain_archives().await;
         Ok(())
+    }
+}
+
+struct CatalogStorage(Arc<Storage>);
+
+#[async_trait]
+impl ops::CatalogSource for CatalogStorage {
+    async fn confirmed_sessions(
+        &self,
+        area: StorageArea,
+        cancel: CancellationToken,
+    ) -> Result<ResultStream<StoredSummary>> {
+        self.0.creations(SessionBackend::File, area, cancel).await
     }
 }
 

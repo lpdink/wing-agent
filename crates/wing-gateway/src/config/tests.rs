@@ -2293,6 +2293,37 @@ async fn drained_flush_failure_is_visible_and_does_not_retain_dependencies() {
 }
 
 #[tokio::test]
+async fn drained_flush_failure_survives_a_dependency_retry_and_cancelled_wait() {
+    let sandbox = Sandbox::new();
+    sandbox.config(MINIMAL);
+    let service = sandbox.boot().await.service;
+    let trace = Arc::new(ReloadTrace::default());
+    service
+        .install_runtime(Arc::new(FlushAfterJoin(trace.clone())))
+        .await
+        .unwrap();
+    trace.take_events();
+    trace.configure_failures(&["close runtime"]);
+    let pending = service.drain_runtime().await.unwrap_err();
+    assert!(pending.detail.contains("close runtime"));
+    assert_eq!(trace.take_events(), ["joined jobs", "close runtime"]);
+    trace.configure_failures(&[]);
+    let (entered, release) = trace.pause_at("close runtime");
+    let requested = tokio::spawn({
+        let service = service.clone();
+        async move { service.drain_runtime().await }
+    });
+    entered.await.unwrap();
+    requested.abort();
+    assert!(requested.await.unwrap_err().is_cancelled());
+    drop(release);
+    let warning = service.drain_runtime().await.unwrap().unwrap();
+    assert!(warning.detail.contains("late fsync failed"));
+    assert_eq!(trace.take_events(), ["close runtime", "close runtime"]);
+    assert!(service.drain_runtime().await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn cancellation_between_assembly_and_background_skips_preparation() {
     let sandbox = Sandbox::new();
     sandbox.config(MINIMAL);

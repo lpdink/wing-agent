@@ -684,7 +684,7 @@ fn warn_in_background(message: String) {
     use std::sync::{OnceLock, mpsc};
 
     static SENDER: OnceLock<Option<mpsc::SyncSender<String>>> = OnceLock::new();
-    if let Some(sender) = SENDER.get_or_init(|| {
+    let sender = SENDER.get_or_init(|| {
         let (sender, receiver) = mpsc::sync_channel::<String>(32);
         std::thread::Builder::new()
             .name("config warnings".into())
@@ -695,8 +695,12 @@ fn warn_in_background(message: String) {
             })
             .ok()
             .map(|_| sender)
-    }) {
-        let _ = sender.try_send(message);
+    });
+    if sender
+        .as_ref()
+        .is_none_or(|sender| sender.try_send(message).is_err())
+    {
+        crate::services::ops::LogSink::ConfigWarnings.record_drop();
     }
 }
 

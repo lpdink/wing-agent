@@ -1,9 +1,6 @@
 use std::{
     collections::{BTreeSet, VecDeque},
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -12,7 +9,7 @@ use chrono::{Local, Timelike};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Value, json};
 use tokio::{
-    sync::{Notify, OnceCell, mpsc},
+    sync::{Notify, OnceCell, OwnedSemaphorePermit, Semaphore, mpsc, watch},
     task::JoinHandle,
 };
 
@@ -23,16 +20,16 @@ use crate::boundary::{
     },
     event::{Audience, Event, EventSink},
     message::{InboundMessage, MessageSender},
-    services::WakeEvents,
+    services::{WakeEvents, WakeSessionState, WakeSignal},
     session::SessionStatus,
     storage::{HistoryLog, SessionFiles},
 };
 
 use super::{
     Gate, Resolved, error,
-    history::{History, ObservedLog},
-    metadata::{default_usage, now, object, str_field},
-    projection::Snapshot,
+    history::{History, HistoryPin, ObservedLog},
+    metadata::{default_usage, object, str_field},
+    projection::{AgentView, MaterializedRefresh, Snapshot},
     stream::Hub,
 };
 use crate::session::api::SessionListChange;
@@ -58,12 +55,19 @@ pub(super) struct State {
     pub(super) queue: VecDeque<InboundMessage>,
     pub(super) pending: IndexMap<String, (Document, usize)>,
     pending_bytes: usize,
+    pending_wire_bytes: usize,
     pub(super) preparing: Vec<String>,
+    pub(super) steering: bool,
+    pub(super) steer_rejection: Option<(ErrorKind, String)>,
     admitting: IndexSet<String>,
     pub(super) history_cut: Option<Option<String>>,
+    pub(super) sanitize_history: bool,
     pub(super) idle_interrupts: usize,
     pub(super) revision: u64,
     pub(super) recent: IndexSet<String>,
+    wake_pending: usize,
+    pub(super) dream_source: Option<super::dream::DreamSource>,
+    pub(super) dream_generation: u64,
     pub(super) asks: IndexSet<String>,
     pub(super) text: String,
     pub(super) reasoning: String,
@@ -81,6 +85,8 @@ pub(super) struct State {
     pub(super) compact: Option<ControlOperation>,
     pub(super) compact_invalidated: bool,
     pub(super) compact_tool_update: bool,
+    pub(super) replacing: bool,
+    pub(super) settings_change_tags: bool,
     pub(super) asides: IndexMap<String, ControlOperation>,
     pub(super) fenced: bool,
     pub(super) metadata_fenced: bool,
@@ -114,6 +120,9 @@ pub(super) struct Active {
     pub(super) request: String,
     pub(super) dropped: Vec<String>,
     pub(super) interrupted: bool,
+    pub(super) interrupt_reported: bool,
+    steer_terminal_error: Option<(ErrorKind, String)>,
+    pub(super) finishing: bool,
 }
 
 impl State {
@@ -135,12 +144,19 @@ impl State {
             queue: VecDeque::new(),
             pending: IndexMap::new(),
             pending_bytes: 0,
+            pending_wire_bytes: 0,
             preparing: Vec::new(),
+            steering: false,
+            steer_rejection: None,
             admitting: IndexSet::new(),
             history_cut: None,
+            sanitize_history: false,
             idle_interrupts: 0,
             revision: 0,
             recent: IndexSet::new(),
+            wake_pending: 0,
+            dream_source: None,
+            dream_generation: 0,
             asks: IndexSet::new(),
             text: String::new(),
             reasoning: String::new(),
@@ -158,6 +174,8 @@ impl State {
             compact: None,
             compact_invalidated: false,
             compact_tool_update: false,
+            replacing: false,
+            settings_change_tags: false,
             asides: IndexMap::new(),
             fenced: false,
             metadata_fenced: false,
@@ -201,6 +219,18 @@ impl State {
         }
     }
 
+    pub(super) fn snapshot_bytes(&self, replay: bool) -> usize {
+        let replay_bytes = if replay {
+            self.history.replay_bytes(self.tip.as_deref())
+        } else {
+            0
+        };
+        self.pending_wire_bytes
+            .saturating_add(self.live_bytes)
+            .saturating_add(replay_bytes)
+            .saturating_add(1024)
+    }
+
     pub(super) fn status(&self) -> SessionStatus {
         if !self.asks.is_empty() {
             SessionStatus::Waiting
@@ -209,6 +239,15 @@ impl State {
         } else {
             SessionStatus::Idle
         }
+    }
+
+    fn can_start_turn(&self) -> bool {
+        !self.fenced
+            && !self.closing
+            && self.idle_interrupts == 0
+            && !self.queue.is_empty()
+            && self.compact.is_none()
+            && !self.compact_tool_update
     }
 
     pub(super) fn require_open(&self) -> Result<()> {
@@ -239,6 +278,12 @@ impl State {
 
     pub(super) fn preflight(&self, message: &InboundMessage) -> Result<()> {
         self.require_open()?;
+        if self.replacing {
+            return Err(error(
+                ErrorKind::Conflict,
+                "session agent is being replaced",
+            ));
+        }
         self.check_request_id(&message.context.request_id)?;
         if self.pending.len() >= INBOX_ITEMS
             || self.pending_bytes.saturating_add(input_size(message)) > INBOX_BYTES
@@ -263,6 +308,7 @@ impl State {
         );
         let bytes = input_size(&message);
         self.pending_bytes += bytes;
+        self.pending_wire_bytes += document_size(&view);
         self.pending
             .insert(message.context.request_id.clone(), (view.clone(), bytes));
         self.queue.push_back(message);
@@ -270,13 +316,16 @@ impl State {
     }
 
     fn remove_pending(&mut self, id: &str) {
-        if let Some((_, bytes)) = self.pending.shift_remove(id) {
+        if let Some((view, bytes)) = self.pending.shift_remove(id) {
             self.pending_bytes -= bytes;
+            self.pending_wire_bytes -= document_size(&view);
         }
     }
 
     fn take_batch(&mut self) -> Vec<InboundMessage> {
         self.draft_reset = 0;
+        self.steering = false;
+        self.steer_rejection = None;
         let messages: Vec<_> = self.queue.drain(..).collect();
         self.preparing = messages
             .iter()
@@ -415,6 +464,7 @@ impl Inbox {
             ));
         }
         let messages = state.take_batch();
+        state.steering = !messages.is_empty();
         Ok((!messages.is_empty()).then(|| {
             Box::new(Batch {
                 state: self.0.clone(),
@@ -431,8 +481,11 @@ impl Batch {
         let committed = self
             .messages
             .iter()
-            .all(|message| state.recent.contains(&message.context.request_id));
-        if committed {
+            .filter(|message| state.recent.contains(&message.context.request_id))
+            .count();
+        state.steering = false;
+        let rejection = state.steer_rejection.take();
+        if committed == self.messages.len() {
             self.settled = true;
             return if disposition == SteerDisposition::Committed {
                 Ok(())
@@ -443,13 +496,28 @@ impl Batch {
                 ))
             };
         }
-        if disposition == SteerDisposition::Committed {
+        if disposition == SteerDisposition::Committed || committed != 0 {
             state.fenced = true;
             self.settled = true;
             return Err(error(
                 ErrorKind::WriteUncertain,
                 "steer input has no observed commit",
             ));
+        }
+        let proven_rejection = rejection.filter(|(kind, _)| {
+            !state.fenced
+                && (disposition == SteerDisposition::Uncertain
+                    || disposition == SteerDisposition::Retry
+                        && *kind == ErrorKind::HistoryTooLarge)
+        });
+        if let Some(rejection) = proven_rejection {
+            let dropped = state.drop_preparing();
+            if let Some(active) = &mut state.active {
+                active.dropped.extend(dropped);
+                active.steer_terminal_error = Some(rejection);
+            }
+            self.settled = true;
+            return Ok(());
         }
         match disposition {
             SteerDisposition::Committed => unreachable!("commit must be observed in history"),
@@ -521,7 +589,7 @@ pub(super) enum Delivery {
 impl Delivery {
     fn size(&self) -> usize {
         match self {
-            Self::Event(event) => document_size(&event.fields) + 128,
+            Self::Event(_) => 0,
             Self::Refresh(refresh) => refresh.bytes,
         }
     }
@@ -530,24 +598,18 @@ impl Delivery {
 pub(super) struct Refresh {
     pub(super) event: Event,
     pub(super) snapshot: Arc<Snapshot>,
-    pub(super) tools: Vec<String>,
-    pub(super) frame: OnceCell<Event>,
+    pub(super) agent: AgentView,
+    pub(super) frame: OnceCell<MaterializedRefresh>,
     bytes: usize,
+    _buffer: OwnedSemaphorePermit,
+    _history: Option<HistoryPin>,
 }
 
 type Control = Arc<Mutex<super::native::InstalledControl>>;
 
-pub(super) enum WakeHandoff {
-    Ask(Event, u64),
-    Done(Event, PendingDone),
-}
-
-pub(super) struct PendingDone(Arc<AtomicUsize>);
-
-impl Drop for PendingDone {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
-    }
+pub(super) struct WakeHandoff {
+    signal: WakeSignal,
+    ask_epoch: Option<CancellationToken>,
 }
 
 pub(super) struct Bus {
@@ -557,11 +619,12 @@ pub(super) struct Bus {
     id: String,
     wake: mpsc::Sender<WakeHandoff>,
     wake_events: Arc<dyn WakeEvents>,
-    ask_admission: Mutex<()>,
-    ask_generation: AtomicU64,
     ops: Option<Arc<crate::services::ops::Ops>>,
     database: Option<crate::storage::database::DatabaseReadiness>,
     control: OnceLock<Control>,
+    wake_rejection: Arc<OnceLock<Arc<dyn super::WakeRejection>>>,
+    projection_buffers: Arc<Semaphore>,
+    ask_epoch: Mutex<CancellationToken>,
 }
 
 pub(super) fn changed(hub: &ListHub, id: &str) {
@@ -587,30 +650,25 @@ impl Bus {
         if !self.subscribers.has_subscribers() {
             return;
         }
-        let tools = self
-            .control
-            .get()
-            .and_then(|control| control.lock().unwrap().port.request_snapshot().ok())
-            .map_or_else(
-                || state.settings.tool_refs.clone(),
-                |snapshot| {
-                    snapshot
-                        .prefix
-                        .tools
-                        .iter()
-                        .map(|tool| tool.effective_llm_name().to_owned())
-                        .collect()
-                },
-            );
+        let agent = self.control.get().map_or_else(
+            || AgentView::from(state.settings.tool_refs.clone()),
+            |control| AgentView::capture(&control.lock().unwrap(), &state.settings),
+        );
+        let bytes = state
+            .snapshot_bytes(true)
+            .saturating_add(agent.wire_bytes());
+        let Ok(buffer) = reserve_snapshot(&self.projection_buffers, bytes) else {
+            self.subscribers.retire_lagged();
+            return;
+        };
         let refresh = Arc::new(Refresh {
             event,
             snapshot: Arc::new(Snapshot::capture(state)),
-            tools,
+            agent,
             frame: OnceCell::new(),
-            bytes: state
-                .pending_bytes
-                .saturating_add(state.live_bytes)
-                .saturating_add(1024),
+            bytes,
+            _buffer: buffer,
+            _history: state.history.pin(state.tip.as_deref()),
         });
         self.send_delivery(
             audience,
@@ -640,17 +698,52 @@ impl Bus {
     }
 }
 
-fn document_size(doc: &Document) -> usize {
+pub(super) fn reserve_snapshot(
+    budget: &Arc<Semaphore>,
+    bytes: usize,
+) -> Result<OwnedSemaphorePermit> {
+    let unavailable = || {
+        error(
+            ErrorKind::Overloaded,
+            "session projection capacity is exhausted",
+        )
+    };
+    let bytes = u32::try_from(bytes).map_err(|_| unavailable())?;
+    budget
+        .clone()
+        .try_acquire_many_owned(bytes)
+        .map_err(|_| unavailable())
+}
+
+pub(super) fn json_string_bytes(text: &str) -> usize {
+    text.bytes().fold(2, |size, byte| {
+        size + match byte {
+            b'"' | b'\\' | 8 | 9 | 10 | 12 | 13 => 2,
+            0..=31 => 6,
+            _ => 1,
+        }
+    })
+}
+
+pub(super) fn document_size(doc: &Document) -> usize {
     fn estimate(value: &Value) -> usize {
         match value {
-            Value::String(text) => text.len().saturating_mul(6) + 2,
+            Value::String(text) => json_string_bytes(text),
             Value::Object(doc) => document_size(doc),
-            Value::Array(values) => values.iter().map(|v| estimate(v) + 1).sum::<usize>() + 2,
-            _ => 32,
+            Value::Array(values) => {
+                values
+                    .iter()
+                    .map(|value| estimate(value) + 1)
+                    .sum::<usize>()
+                    + 2
+            }
+            Value::Number(_) => 32,
+            Value::Bool(_) => 5,
+            Value::Null => 4,
         }
     }
     doc.iter()
-        .map(|(key, value)| key.len() * 6 + 4 + estimate(value))
+        .map(|(key, value)| json_string_bytes(key) + 2 + estimate(value))
         .sum::<usize>()
         + 2
 }
@@ -658,7 +751,7 @@ fn document_size(doc: &Document) -> usize {
 impl EventSink for Bus {
     fn publish(&self, audience: Audience, mut event: Event) -> Result<()> {
         event.session_id = Some(self.id.clone());
-        let _ask_admission = (event.kind == "ask").then(|| self.ask_admission.lock().unwrap());
+        let mut ask_epoch = (event.kind == "ask").then(|| self.ask_epoch.lock().unwrap());
         let mut state = self.state.lock().unwrap();
         state.touched = Instant::now();
         state.revision = state.revision.wrapping_add(1);
@@ -668,7 +761,7 @@ impl EventSink for Bus {
             return Ok(());
         }
         let status = state.status();
-        let ask = if event.kind == "ask" {
+        let ask = if let Some(epoch) = ask_epoch.as_mut() {
             let id = str_field(&event.fields, "tool_call_id")
                 .filter(|id| !id.is_empty())
                 .ok_or_else(|| error(ErrorKind::Internal, "Ask event missing tool_call_id"))?;
@@ -679,18 +772,28 @@ impl EventSink for Bus {
                         mpsc::error::TrySendError::Full(()) => ErrorKind::Overloaded,
                         mpsc::error::TrySendError::Closed(()) => ErrorKind::Unavailable,
                     };
-                    self.ask_generation.fetch_add(1, Ordering::Release);
-                    drop(state);
-                    if let Err(error) = self.wake_events.report_rejected_ask(&self.id) {
-                        tracing::error!(session_id = self.id, %error, "Wake could not take ownership of rejected Ask");
-                    }
                     tracing::error!(session_id = self.id, request_id = %event.request_id, tool_call_id = id, ?kind, "Ask rejected before publication: wake handoff unavailable");
+                    drop(state);
+                    epoch.cancel();
+                    **epoch = CancellationToken::new();
+                    let receipt = match self.wake_rejection.get() {
+                        Some(port) => port.rejected_ask(&event, kind),
+                        None => self.wake_events.report_rejected_ask(&self.id),
+                    };
+                    if let Err(err) = receipt {
+                        tracing::error!(session_id=self.id,%err,"could not settle rejected Ask with Wake");
+                    }
                     return Err(error(kind, "Ask wake handoff unavailable"));
                 }
             };
             state.asks.insert(id.into());
-            let generation = self.ask_generation.load(Ordering::Acquire);
-            Some((slot, WakeHandoff::Ask(event.clone(), generation)))
+            Some((
+                slot,
+                WakeHandoff {
+                    signal: WakeSignal::Ask(event.clone()),
+                    ask_epoch: Some((**epoch).clone()),
+                },
+            ))
         } else {
             None
         };
@@ -719,6 +822,11 @@ impl EventSink for Bus {
         }
         match event.kind.as_str() {
             "ask_settled" => {
+                if let Some(ops) = &self.ops
+                    && let Some(settlement) = str_field(&event.fields, "state")
+                {
+                    ops.metrics.ask_settled(settlement);
+                }
                 if let Some(id) = str_field(&event.fields, "tool_call_id") {
                     state.asks.shift_remove(id);
                 }
@@ -864,48 +972,39 @@ pub(super) struct Live {
     pub(super) wake_worker: Mutex<Option<JoinHandle<Result<()>>>>,
     pub(super) wake_stop: CancellationToken,
     pub(super) wake_abort: CancellationToken,
-    pub(super) pending_done: Arc<AtomicUsize>,
+    pub(super) settings_changed: watch::Sender<()>,
+    pub(super) dream: Mutex<Option<super::dream::DreamAttachment>>,
     pub(super) ops: Option<Arc<crate::services::ops::Ops>>,
 }
 
 impl Live {
     pub(super) fn bus(
+        core: &super::Core,
         state: Arc<Mutex<State>>,
-        list: Arc<ListHub>,
         id: String,
         wake: mpsc::Sender<WakeHandoff>,
-        wake_events: Arc<dyn WakeEvents>,
-        ops: Option<Arc<crate::services::ops::Ops>>,
-        database: Option<crate::storage::database::DatabaseReadiness>,
     ) -> Arc<Bus> {
         Arc::new(Bus {
             subscribers: Hub::default(),
             state,
-            list,
+            list: core.list.clone(),
             id,
             wake,
-            wake_events,
-            ask_admission: Mutex::default(),
-            ask_generation: AtomicU64::default(),
-            ops,
-            database,
+            wake_events: core.deps.wake.clone(),
+            ops: core.bridges.ops.clone(),
+            database: core
+                .native
+                .as_ref()
+                .map(|native| native.storage.database_readiness()),
             control: OnceLock::new(),
+            wake_rejection: core.wake_rejection.clone(),
+            projection_buffers: core.projection_buffers.clone(),
+            ask_epoch: Mutex::default(),
         })
     }
 
     pub(super) fn id(&self) -> &str {
         &self.stored.entry.id
-    }
-
-    pub(super) fn dream(&self) -> Option<Arc<crate::services::dream::DreamSession>> {
-        self.control
-            .lock()
-            .unwrap()
-            .native
-            .as_ref()?
-            .dream
-            .get()
-            .cloned()
     }
 
     pub(super) fn notify_list(&self) {
@@ -982,28 +1081,31 @@ impl Live {
         }
     }
 
-    pub(super) async fn run(self: Arc<Self>) {
+    pub(super) async fn run(self: Arc<Self>, core: std::sync::Weak<super::Core>) {
         loop {
             if self.stop.is_cancelled() {
                 break;
             }
             let notified = self.ready.notified();
-            let mut agent_guard = self.agent.lock().await;
-            if let Some(writer) = agent_guard.as_mut() {
-                self.install_prepared_resources(writer.as_mut()).await;
+            let ready = self.state.lock().unwrap().can_start_turn();
+            let mut agent_guard = None;
+            if ready {
+                let mut writer = self.agent.lock().await;
+                if let Some(agent) = writer.as_mut() {
+                    self.install_prepared_resources(agent.as_mut()).await;
+                }
+                agent_guard = Some(writer);
+            } else if let Ok(mut writer) = self.agent.try_lock()
+                && let Some(agent) = writer.as_mut()
+            {
+                self.install_prepared_resources(agent.as_mut()).await;
             }
             let batch = {
                 let mut state = self.state.lock().unwrap();
-                if state.fenced
-                    || state.closing
-                    || state.idle_interrupts != 0
-                    || state.queue.is_empty()
-                    || state.compact.is_some()
-                    || state.compact_tool_update
-                {
+                if agent_guard.is_none() || !state.can_start_turn() {
                     None
                 } else {
-                    if let Some(dream) = self.dream() {
+                    if let Some(dream) = self.dream_session_at(state.dream_generation) {
                         dream.start_turn();
                     }
                     let messages = state.take_batch();
@@ -1018,6 +1120,9 @@ impl Live {
                         request: context.request_id.clone(),
                         dropped: Vec::new(),
                         interrupted: false,
+                        interrupt_reported: false,
+                        steer_terminal_error: None,
+                        finishing: false,
                     });
                     Some((
                         TurnInput {
@@ -1040,7 +1145,7 @@ impl Live {
             };
             self.notify_list();
             let request_id = input.context.request_id.clone();
-            let Some(agent) = agent_guard.as_mut() else {
+            let Some(agent) = agent_guard.as_deref_mut().and_then(Option::as_mut) else {
                 break;
             };
             use futures_util::FutureExt;
@@ -1078,14 +1183,20 @@ impl Live {
                     }
                 };
             self.install_prepared_resources(agent.as_mut()).await;
+            if let Some(active) = &mut self.state.lock().unwrap().active {
+                active.finishing = true;
+            }
             drop(agent_guard);
-            let signal = self.finish_turn(&request_id, outcome).await;
+            let owner = core.upgrade();
+            let signal = self
+                .finish_turn(&request_id, outcome, owner.as_deref())
+                .await;
             finished.cancel();
-            if let Some(signal) = signal {
-                // Both the agent guard and the session gate have been released here.
-                if self.bus.wake.send(signal).await.is_err() {
-                    self.wake_failure("turn wake handoff closed before admission");
-                }
+            if let Some(handoff) = signal
+                && self.bus.wake.send(handoff).await.is_err()
+            {
+                self.state.lock().unwrap().wake_pending -= 1;
+                self.wake_failure("turn wake handoff closed before admission");
             }
         }
     }
@@ -1149,10 +1260,23 @@ impl Live {
         );
     }
 
-    async fn handoff(&self, wake: &dyn WakeEvents, signal: WakeHandoff) -> Result<()> {
-        let (event, ask_generation) = match &signal {
-            WakeHandoff::Ask(event, generation) => (event, Some(*generation)),
-            WakeHandoff::Done(event, _) => (event, None),
+    pub(super) fn wake_state(&self) -> WakeSessionState {
+        let state = self.state.lock().unwrap();
+        let running = !state.closing
+            && !state.fenced
+            && (state.replacing
+                || state.active.is_some()
+                || !state.queue.is_empty()
+                || !state.asks.is_empty());
+        WakeSessionState::Live {
+            will_run_again: running || state.wake_pending != 0,
+        }
+    }
+
+    async fn handoff(&self, wake: &dyn WakeEvents, handoff: WakeHandoff) -> Result<()> {
+        let WakeHandoff { signal, ask_epoch } = handoff;
+        let event = match &signal {
+            WakeSignal::Ask(event) | WakeSignal::TurnResult(event) => event,
         };
         let (request_id, kind, uuid) = (
             event.request_id.clone(),
@@ -1161,21 +1285,46 @@ impl Live {
         );
         let tool_call_id = str_field(&event.fields, "tool_call_id").map(str::to_owned);
         let handoff = async {
-            match signal {
-                WakeHandoff::Ask(event, generation) => {
-                    wake.accept_ask(event, &self.wake_abort, &|| {
-                        self.bus.ask_generation.load(Ordering::Acquire) == generation
-                    })
-                    .await
+            if let Some(epoch) = ask_epoch {
+                let current = || !epoch.is_cancelled();
+                let accept = match signal {
+                    WakeSignal::Ask(event) => wake.accept_ask(event, &self.wake_abort, &current),
+                    WakeSignal::TurnResult(_) => unreachable!(),
+                };
+                tokio::pin!(accept);
+                let can_revoke_inflight = self.bus.wake_rejection.get().is_some();
+                let mut started = false;
+                let admitted = std::future::poll_fn(|cx| {
+                    let _ordering = self.bus.ask_epoch.lock().unwrap();
+                    if epoch.is_cancelled() && (can_revoke_inflight || !started) {
+                        return std::task::Poll::Ready(Ok(()));
+                    }
+                    started = true;
+                    accept.as_mut().poll(cx)
+                });
+                if !can_revoke_inflight {
+                    return admitted.await;
                 }
-                WakeHandoff::Done(event, pending) => {
-                    let mut pending = Some(pending);
-                    wake.accept_done(event, &self.wake_abort, &mut || {
-                        pending.take();
-                    })
-                    .await
-                }
+                return tokio::select! {
+                    biased;
+                    () = epoch.cancelled() => Ok(()),
+                    result = admitted => result,
+                };
             }
+            let WakeSignal::TurnResult(event) = signal else {
+                unreachable!()
+            };
+            let mut pending = true;
+            let mut transferred = || {
+                if std::mem::take(&mut pending) {
+                    self.state.lock().unwrap().wake_pending -= 1;
+                }
+            };
+            let result = wake
+                .accept_done(event, &self.wake_abort, &mut transferred)
+                .await;
+            transferred();
+            result
         };
         tokio::pin!(handoff);
         let result = match tokio::time::timeout(Duration::from_secs(5), &mut handoff).await {
@@ -1189,13 +1338,6 @@ impl Live {
             }
         };
         if let Err(err) = &result {
-            if err.kind == ErrorKind::Cancelled
-                && ask_generation.is_some_and(|generation| {
-                    generation != self.bus.ask_generation.load(Ordering::Acquire)
-                })
-            {
-                return Ok(());
-            }
             tracing::error!(session_id=self.id(), %request_id, %kind, ?uuid, ?tool_call_id, %err, "wake signal rejected");
             self.wake_failure(&format!("{kind} for {request_id}: {err}"));
         }
@@ -1203,9 +1345,10 @@ impl Live {
     }
 
     async fn finish_turn(
-        &self,
+        self: &Arc<Self>,
         request: &str,
-        outcome: Result<TurnOutcome>,
+        mut outcome: Result<TurnOutcome>,
+        core: Option<&super::Core>,
     ) -> Option<WakeHandoff> {
         let mut gate = self.gate.serial.lock().await;
         let asides = {
@@ -1242,8 +1385,21 @@ impl Live {
             gate = self.gate.serial.lock().await;
         }
         let _gate = gate;
-        let (interrupted, mut dropped) = {
+        let (interrupted, mut dropped, renew) = {
             let mut state = self.state.lock().unwrap();
+            let rejected = state
+                .active
+                .as_mut()
+                .and_then(|active| active.steer_terminal_error.take());
+            let renew = !state.fenced && rejected.is_some() && self.log.tracked.is_some();
+            if !state.fenced
+                && outcome
+                    .as_ref()
+                    .is_err_and(|err| err.kind == ErrorKind::WriteUncertain)
+                && let Some((kind, detail)) = rejected
+            {
+                outcome = Err(error(kind, detail));
+            }
             if outcome
                 .as_ref()
                 .is_err_and(|e| e.kind == ErrorKind::WriteUncertain)
@@ -1254,40 +1410,36 @@ impl Live {
                 || outcome
                     .as_ref()
                     .is_err_and(|e| e.kind == ErrorKind::Cancelled);
-            // An uncertain append leaves the preparing IDs fenced until authoritative recovery.
+            // A truly uncertain append keeps the preparing IDs fenced until authoritative recovery.
             let mut dropped = if state.fenced {
-                Vec::new()
+                state.drop_queue()
             } else {
                 state.drop_preparing()
             };
-            if let Some(active) = &mut state.active {
-                dropped.append(&mut active.dropped);
+            if let Some(active) = &mut state.active
+                && (active.interrupted || interrupted)
+            {
+                active.dropped.append(&mut dropped);
             }
-            if state.fenced {
-                dropped.extend(state.drop_queue());
-            }
-            (interrupted, dropped)
+            (interrupted, dropped, renew)
         };
         self.log.fence_unproven().await;
+        if renew
+            && !self.stop.is_cancelled()
+            && let Some(core) = core
+            && let Err(err) = core.renew_after_rejected_steer(self).await
+        {
+            let mut state = self.state.lock().unwrap();
+            state.fenced = true;
+            dropped.extend(state.drop_queue());
+            tracing::warn!(session_id = self.id(), %err, "could not renew agent after a rejected steer");
+        }
         if interrupted {
-            let mut notice = event(
-                self.id(),
-                request,
-                "interrupted",
-                object(json!({"dropped_request_ids":dropped})),
-                true,
-            );
-            let persistence = self.persist_report(&mut notice).await;
-            let late = self.complete_state();
-            if let Err(err) = persistence {
-                self.publish_error(request, format!("could not commit interruption: {err}"));
-            }
-            self.bus.send(&Audience::Session, notice);
-            self.report_dropped(request, late);
+            let (late, interrupt) = self.complete_state(false);
+            dropped.extend(late);
+            self.confirm_interruption(request, dropped, interrupt.unwrap_or(false))
+                .await;
             self.refresh_fenced(request);
-            if let Some(ops) = &self.ops {
-                ops.metrics.interrupted();
-            }
             return None;
         }
         if !dropped.is_empty() {
@@ -1355,11 +1507,7 @@ impl Live {
         .await
     }
 
-    async fn settle_result(
-        &self,
-        mut result: Event,
-        mut report: Option<Event>,
-    ) -> Option<WakeHandoff> {
+    async fn settle_result(&self, result: Event, mut report: Option<Event>) -> Option<WakeHandoff> {
         if let Some(event) = &mut report {
             let _ = self.persist_report(event).await;
         }
@@ -1369,57 +1517,65 @@ impl Live {
             let detail = format!("could not commit session done: {err}");
             tracing::error!(session_id=self.id(), %err, "session terminal persistence failed");
             done.uuid = None;
-            result.uuid = None;
-            result.fields.shift_remove("result");
-            result
-                .fields
-                .insert("subtype".into(), "error_during_execution".into());
-            result.fields.insert("is_error".into(), true.into());
-            let errors = result.fields.entry("errors").or_insert_with(|| json!([]));
-            if let Some(errors) = errors.as_array_mut() {
-                errors.push(detail.clone().into());
-            } else {
-                *errors = json!([detail]);
-            }
             let mut diagnostic = terminals::error_event(self.id(), &result.request_id, detail);
             diagnostic.uuid = None;
             settlement_error = Some(diagnostic);
         }
-        let end = now();
         let subtype = str_field(&result.fields, "subtype").unwrap_or("success");
-        let (metadata, usage_revision) = {
-            let mut state = self.state.lock().unwrap();
-            state.count("turns", 1);
-            let mut metadata = (*state.meta).clone();
-            metadata.insert("last_turn_end".into(), end.into());
-            metadata.insert("last_turn_subtype".into(), subtype.into());
-            metadata.insert("usage".into(), Value::Object(state.usage.clone()));
-            state.meta = Arc::new(metadata.clone());
-            (metadata, state.usage_revision)
-        };
-        if let Err(err) = self.save(metadata).await {
-            tracing::error!(session_id = self.id(), %err, "turn metadata persistence failed");
-            self.bus.send(
-                &Audience::Session,
-                event(
-                    self.id(),
-                    &result.request_id,
-                    "notice",
-                    object(json!({"message":format!("could not commit turn metadata: {err}")})),
-                    false,
-                ),
-            );
-        } else {
-            let mut state = self.state.lock().unwrap();
-            if state.usage_revision == usage_revision {
-                state.dirty = false;
+        let confirmed = result.uuid.is_some();
+        if confirmed {
+            let (metadata, usage_revision) = {
+                let mut state = self.state.lock().unwrap();
+                state.count("turns", 1);
+                let mut metadata = (*state.meta).clone();
+                metadata.insert(
+                    "last_turn_end".into(),
+                    result
+                        .created_at
+                        .format("%Y-%m-%dT%H:%M:%S%.6f")
+                        .to_string()
+                        .into(),
+                );
+                metadata.insert("last_turn_subtype".into(), subtype.into());
+                metadata.insert("usage".into(), Value::Object(state.usage.clone()));
+                state.meta = Arc::new(metadata.clone());
+                (metadata, state.usage_revision)
+            };
+            if let Err(err) = self.save(metadata).await {
+                tracing::error!(session_id = self.id(), %err, "turn metadata persistence failed");
+                self.bus.send(
+                    &Audience::Session,
+                    event(
+                        self.id(),
+                        &result.request_id,
+                        "notice",
+                        object(json!({"message":format!("could not commit turn metadata: {err}")})),
+                        false,
+                    ),
+                );
+            } else {
+                let mut state = self.state.lock().unwrap();
+                if state.usage_revision == usage_revision {
+                    state.dirty = false;
+                }
             }
         }
-        self.pending_done.fetch_add(1, Ordering::Release);
-        let pending = PendingDone(self.pending_done.clone());
-        let late = self.complete_state();
-        self.report_dropped(&result.request_id, late);
-        if let Some(ops) = &self.ops {
+        let (late, interrupted) = self.complete_state(confirmed);
+        self.report_dropped(&result.request_id, late.clone());
+        self.bus.send(&Audience::Session, result.clone());
+        if let Some(report) = report {
+            self.bus.send(&Audience::Session, report);
+        }
+        if let Some(error) = settlement_error {
+            self.bus.send(&Audience::Session, error);
+        }
+        self.bus.send(&Audience::Session, done);
+        if let Some(reported) = interrupted {
+            self.confirm_interruption(&result.request_id, late, reported)
+                .await;
+        }
+        self.refresh_fenced(&result.request_id);
+        if confirmed && let Some(ops) = &self.ops {
             let elapsed = result
                 .fields
                 .get("duration_ms")
@@ -1434,33 +1590,63 @@ impl Live {
         }
         let span = crate::services::ops::session_span(self.id(), Some(&result.request_id));
         span.in_scope(|| tracing::info!(subtype, "Session turn settled"));
-        self.bus.send(&Audience::Session, result.clone());
-        if let Some(report) = report {
-            self.bus.send(&Audience::Session, report);
-        }
-        if let Some(error) = settlement_error {
-            self.bus.send(&Audience::Session, error);
-        }
-        self.bus.send(&Audience::Session, done);
-        self.refresh_fenced(&result.request_id);
-        let idle = {
-            let state = self.state.lock().unwrap();
-            !state.fenced
-                && !state.closing
-                && !self.stop.is_cancelled()
-                && state.queue.is_empty()
-                && state.preparing.is_empty()
-                && state.idle_interrupts == 0
-                && state.compact.is_none()
-                && !state.compact_tool_update
-        };
-        if subtype == "success"
-            && idle
-            && let Some(dream) = self.dream()
+        if confirmed
+            && subtype == "success"
+            && interrupted.is_none()
+            && let Some(dream) = self.dream_session()
         {
-            dream.enter_idle();
+            let idle = {
+                let state = self.state.lock().unwrap();
+                !state.closing
+                    && !state.fenced
+                    && state.queue.is_empty()
+                    && state.preparing.is_empty()
+                    && !state.compact_tool_update
+                    && state.compact.is_none()
+                    && state.idle_interrupts == 0
+                    && !self.stop.is_cancelled()
+            };
+            if idle {
+                dream.enter_idle();
+            }
         }
-        Some(WakeHandoff::Done(result, pending))
+        confirmed.then_some(WakeHandoff {
+            signal: WakeSignal::TurnResult(result),
+            ask_epoch: None,
+        })
+    }
+
+    pub(super) async fn confirm_interruption(
+        &self,
+        request: &str,
+        ids: Vec<String>,
+        already_reported: bool,
+    ) {
+        let mut notice = self.interruption_event(request, ids, true);
+        if let Err(err) = self.persist_report(&mut notice).await {
+            self.publish_error(request, format!("could not commit interruption: {err}"));
+        }
+        if !already_reported {
+            self.bus.send(&Audience::Session, notice);
+            if let Some(ops) = &self.ops {
+                ops.metrics.interrupted();
+            }
+        }
+    }
+
+    pub(super) fn interruption_event(
+        &self,
+        request: &str,
+        ids: Vec<String>,
+        persisted: bool,
+    ) -> Event {
+        event(
+            self.id(),
+            request,
+            "interrupted",
+            object(json!({"dropped_request_ids":ids})),
+            persisted,
+        )
     }
 
     pub(super) async fn persist_report(&self, event: &mut Event) -> Result<()> {
@@ -1499,12 +1685,18 @@ impl Live {
         }
     }
 
-    fn complete_state(&self) -> Vec<String> {
+    fn complete_state(&self, will_handoff: bool) -> (Vec<String>, Option<bool>) {
         let mut state = self.state.lock().unwrap();
-        let mut dropped = state
-            .active
-            .take()
-            .map_or_else(Vec::new, |active| active.dropped);
+        state.wake_pending += usize::from(will_handoff);
+        let (mut dropped, interrupted) = state.active.take().map_or_else(
+            || (Vec::new(), None),
+            |active| {
+                (
+                    active.dropped,
+                    active.interrupted.then_some(active.interrupt_reported),
+                )
+            },
+        );
         if state.fenced {
             dropped.extend(state.drop_queue());
             for id in state.preparing.clone() {
@@ -1516,7 +1708,7 @@ impl Live {
         state.touched = Instant::now();
         state.revision = state.revision.wrapping_add(1);
         self.notify_list();
-        dropped
+        (dropped, interrupted)
     }
 
     fn report_dropped(&self, request: &str, ids: Vec<String>) {
@@ -1559,6 +1751,7 @@ impl Live {
             );
         }
         let workers = async {
+            self.close_dream().await;
             let worker = self.worker.lock().unwrap().take();
             let joined = if let Some(worker) = worker {
                 worker
@@ -1601,7 +1794,11 @@ impl Live {
             Ok(())
         };
         let sealed = self.log.seal().await;
-        joined.and(close).and(flush).and(sealed)
+        joined
+            .and(close)
+            .and(flush)
+            .and(sealed)
+            .and(self.gate.check_generation(self.stored.generation()))
     }
 }
 

@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     future::Future,
     sync::{Arc, Mutex, OnceLock, Weak},
 };
@@ -50,6 +51,43 @@ pub struct IntegratedServices {
     pub tools: Arc<crate::tools::Tools>,
     pub dream: Arc<DreamService>,
     pub aside_metrics: Arc<agent::aside::Metrics>,
+}
+
+impl Native {
+    pub(super) fn recover_tool_references(
+        &self,
+        sid: &str,
+        references: &[String],
+    ) -> Result<Option<Vec<String>>> {
+        let mut names = HashSet::new();
+        let mut collision = false;
+        let mut usable = Vec::with_capacity(references.len());
+        for reference in references {
+            match self.tools.resolve(reference) {
+                Ok(tool) => {
+                    if !names.insert(tool.effective_llm_name().to_owned()) {
+                        tracing::warn!(
+                            session_id = sid,
+                            tool_reference = reference,
+                            llm_name = tool.effective_llm_name(),
+                            "recorded tools have conflicting LLM bindings"
+                        );
+                        collision = true;
+                    }
+                    usable.push(reference.clone());
+                }
+                Err(err) if matches!(err.kind, ErrorKind::NotFound | ErrorKind::InvalidInput) => {
+                    tracing::warn!(
+                        session_id = sid,
+                        tool_reference = reference,
+                        "recorded tool reference is unavailable during recovery"
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok((!collision).then_some(usable))
+    }
 }
 
 pub fn new_integrated(
@@ -219,17 +257,33 @@ pub(super) fn answer(
 #[derive(Default)]
 struct Hydration {
     tip: Option<Option<String>>,
+    rejected_roots: Vec<String>,
     stats: Option<Document>,
 }
 
 impl OpenedAgent {
     pub(super) fn install_projection(&self, state: &mut State) {
+        state.dream_generation = state.dream_generation.wrapping_add(1);
+        state.dream_source = None;
         self.hydration.apply(state);
+        if self.control.native.is_some()
+            && self.hydration.tip.is_none()
+            && let Ok(snapshot) = self.control.port.request_snapshot()
+        {
+            let model_tip = snapshot
+                .prefix
+                .messages
+                .iter()
+                .rev()
+                .find_map(|message| message.uuid.as_deref());
+            state.tip = state.history.resolve_tip(state.tip.as_deref(), model_tip);
+        }
     }
 }
 
 impl Hydration {
     fn apply(&self, state: &mut State) {
+        state.history.reject_roots(&self.rejected_roots);
         if let Some(tip) = &self.tip {
             state.tip.clone_from(tip);
         }
@@ -241,11 +295,29 @@ impl Hydration {
 
 tokio::task_local! {
     static OPENING: (String, Mutex<Hydration>);
-    static ACTIVE_OWNER: Arc<Bus>;
+    static ACTIVE_OWNER: (Arc<Bus>, u64);
+}
+
+pub(super) fn check_current_owner(live: &super::Live) -> Result<()> {
+    let generation = live.state.lock().unwrap().dream_generation;
+    if ACTIVE_OWNER
+        .try_with(|(owner, expected)| Arc::ptr_eq(owner, &live.bus) && generation == *expected)
+        .unwrap_or(false)
+    {
+        Ok(())
+    } else {
+        Err(error(
+            ErrorKind::HistoryChanged,
+            "session owner is no longer installed",
+        ))
+    }
 }
 
 pub(super) async fn with_owner<T>(live: &super::Live, future: impl Future<Output = T>) -> T {
-    ACTIVE_OWNER.scope(live.bus.clone(), future).await
+    let generation = live.state.lock().unwrap().dream_generation;
+    ACTIVE_OWNER
+        .scope((live.bus.clone(), generation), future)
+        .await
 }
 
 impl Core {
@@ -310,11 +382,7 @@ impl Owner {
             .get()
             .and_then(Weak::upgrade)
             .and_then(|core| core.live(id))
-            .filter(|live| {
-                ACTIVE_OWNER
-                    .try_with(|owner| Arc::ptr_eq(owner, &live.bus))
-                    .unwrap_or(false)
-            })
+            .filter(|live| check_current_owner(live).is_ok())
             .ok_or_else(|| {
                 error(
                     ErrorKind::HistoryChanged,
@@ -334,18 +402,8 @@ impl Owner {
             })
             .unwrap_or(false)
     }
-}
 
-fn stats(value: &ContextStats) -> Document {
-    object(json!({
-        "message_count": value.message_count, "total_tokens": value.total_tokens,
-        "context_window_tokens": value.context_window_tokens, "system_prompt_parts": [],
-    }))
-}
-
-#[async_trait]
-impl HistoryOwner for Owner {
-    async fn confirmed_tail(
+    async fn read_confirmed_tail(
         &self,
         id: &str,
         rows: usize,
@@ -367,23 +425,124 @@ impl HistoryOwner for Owner {
                 "session history requires recovery",
             ));
         }
+        if state.sanitize_history {
+            return Ok(TailUpdate::Reopen);
+        }
         Ok(state
             .history
             .confirmed_tail(rows, tip, state.tip.as_deref()))
+    }
+
+    async fn record_compaction_recovery(
+        &self,
+        id: &str,
+        tip: Option<&str>,
+        rejected_roots: &[String],
+    ) -> Result<()> {
+        if Self::during_open(id, |opening| {
+            opening.tip = Some(tip.map(str::to_owned));
+            opening.rejected_roots.extend_from_slice(rejected_roots);
+        }) {
+            return Ok(());
+        }
+        let live = self.live(id)?;
+        let history = live.state.lock().unwrap().history.clone();
+        if history.needs_payloads(tip) {
+            let records = live.log.physical_records(live.stop.child_token()).await?;
+            history.restore_payloads(tip, records).await?;
+        }
+        let mut state = live.state.lock().unwrap();
+        history.reject_roots(rejected_roots);
+        if tip.is_some_and(|tip| history.is_rejected(tip)) {
+            state.sanitize_history = true;
+            state.tip = history.latest_visible_tip();
+            return Err(error(
+                ErrorKind::HistoryChanged,
+                "agent history tip belongs to a rejected branch",
+            ));
+        }
+        state.tip = tip.map(str::to_owned);
+        Ok(())
+    }
+
+    fn refresh_history(&self, cut: RefreshCut) -> Result<()> {
+        let live = self.live(&cut.context.session_id)?;
+        let mut state = live.state.lock().unwrap();
+        if state.tip != cut.confirmed_tip
+            || state.fenced
+            || cut
+                .committed_input_ids
+                .iter()
+                .any(|id| state.pending.contains_key(id))
+        {
+            live.bus.subscribers.retire_lagged();
+            return Err(error(
+                ErrorKind::HistoryChanged,
+                "session refresh cut does not match confirmed history",
+            ));
+        }
+        if let RefreshCause::ProviderRetry { reset, .. } = cut.cause {
+            if state
+                .active
+                .as_ref()
+                .is_none_or(|active| active.request != cut.context.request_id)
+            {
+                live.bus.subscribers.retire_lagged();
+                return Err(error(
+                    ErrorKind::HistoryChanged,
+                    "session refresh does not match the active turn",
+                ));
+            }
+            if reset <= state.draft_reset {
+                return Ok(());
+            }
+            state.draft_reset = reset;
+        }
+        state.clear_stream();
+        state.stats = stats(&cut.stats);
+        state.revision = state.revision.wrapping_add(1);
+        live.bus.refresh(
+            &Audience::Session,
+            &state,
+            event(
+                live.id(),
+                &cut.context.request_id,
+                "session_history_refreshed",
+                Document::new(),
+                false,
+            ),
+        );
+        Ok(())
+    }
+}
+
+fn stats(value: &ContextStats) -> Document {
+    object(json!({
+        "message_count": value.message_count, "total_tokens": value.total_tokens,
+        "context_window_tokens": value.context_window_tokens, "system_prompt_parts": [],
+    }))
+}
+
+#[async_trait]
+impl HistoryOwner for Owner {
+    async fn confirmed_tail(
+        &self,
+        id: &str,
+        rows: usize,
+        tip: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<TailUpdate> {
+        self.read_confirmed_tail(id, rows, tip, cancel).await
     }
 
     async fn recovered_compaction(
         &self,
         id: &str,
         tip: Option<&str>,
-        _rejected_roots: &[String],
+        rejected_roots: &[String],
     ) -> Result<()> {
-        if Self::during_open(id, |opening| opening.tip = Some(tip.map(str::to_owned))) {
-            return Ok(());
-        }
-        let live = self.live(id)?;
-        live.state.lock().unwrap().tip = tip.map(str::to_owned);
-        Ok(())
+        self.record_compaction_recovery(id, tip, rejected_roots)
+            .await
     }
 
     fn context_opened(&self, id: &str, value: &ContextStats) {
@@ -435,52 +594,9 @@ impl HistoryOwner for Owner {
     }
 
     async fn refresh(&self, cut: RefreshCut) -> Result<()> {
-        let live = self.live(&cut.context.session_id)?;
-        let mut state = live.state.lock().unwrap();
-        if state.tip != cut.confirmed_tip
-            || state.fenced
-            || cut
-                .committed_input_ids
-                .iter()
-                .any(|id| state.pending.contains_key(id))
-        {
-            live.bus.subscribers.retire_lagged();
-            return Err(error(
-                ErrorKind::HistoryChanged,
-                "session refresh cut does not match confirmed history",
-            ));
-        }
-        if let RefreshCause::ProviderRetry { reset, .. } = cut.cause {
-            if state
-                .active
-                .as_ref()
-                .is_none_or(|active| active.request != cut.context.request_id)
-            {
-                live.bus.subscribers.retire_lagged();
-                return Err(error(
-                    ErrorKind::HistoryChanged,
-                    "session refresh does not match the active turn",
-                ));
-            }
-            if reset <= state.draft_reset {
-                return Ok(());
-            }
-            state.draft_reset = reset;
-        }
-        state.clear_stream();
-        state.stats = stats(&cut.stats);
-        state.revision = state.revision.wrapping_add(1);
-        live.bus.refresh(
-            &Audience::Session,
-            &state,
-            event(
-                live.id(),
-                &cut.context.request_id,
-                "session_history_refreshed",
-                Document::new(),
-                false,
-            ),
-        );
-        Ok(())
+        self.refresh_history(cut)
     }
 }
+
+#[cfg(test)]
+mod tests;
