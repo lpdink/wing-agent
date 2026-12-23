@@ -350,6 +350,7 @@ struct Queue {
     progress: Progress,
     pending: VecDeque<Pending>,
     flush_to: u64,
+    warned_dropped: bool,
 }
 
 pub struct Audit {
@@ -399,8 +400,15 @@ impl Audit {
             None
         };
         if let Some(error) = error {
+            let first = !std::mem::replace(&mut queue.warned_dropped, true);
             drop(queue);
             self.metrics.error(ErrorSignal::AuditDropped);
+            if first {
+                tracing::warn!(
+                    ?error,
+                    "audit queue unavailable, dropping rows (usage may be incomplete)"
+                );
+            }
             return Err(error);
         }
         let (send, receive) = oneshot::channel();
@@ -585,7 +593,11 @@ impl Audit {
             }
         };
         if let Some(error) = &error {
-            self.metrics.error(ErrorSignal::AuditWriteFailed);
+            self.metrics.error(if error.kind == ErrorKind::TimedOut {
+                ErrorSignal::DatabaseBusy
+            } else {
+                ErrorSignal::AuditWriteFailed
+            });
             tracing::error!(?error, count, "audit write failed");
         }
         {

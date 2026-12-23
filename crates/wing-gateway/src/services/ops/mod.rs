@@ -18,10 +18,11 @@ use crate::boundary::{
     storage::{Database, SqliteJob},
 };
 
+pub use crate::ops_log;
 pub use audit::{Audit, AuditFact, AuditReceipt};
 pub use catalog::{Catalog, CatalogEntry};
 pub use logging::{CorrelationFormat, CorrelationLayer, keep_correlation, session_span};
-pub use maintenance::Maintenance;
+pub use maintenance::{Maintenance, TerminalReaper};
 pub use metrics::{CollectorFailure, ErrorSignal, Metrics, MetricsSource, RuntimeMetrics};
 pub(super) use routes::gateway_routes;
 pub use routes::routes;
@@ -86,11 +87,7 @@ async fn query<T: Send + 'static>(
 }
 
 fn sql(error: rusqlite::Error) -> GatewayError {
-    GatewayError {
-        kind: ErrorKind::Unavailable,
-        detail: "operational database query or write failed".into(),
-        source: Some(error.into()),
-    }
+    crate::storage::database::sqlite_error(error)
 }
 
 fn uncertain(error: rusqlite::Error) -> GatewayError {

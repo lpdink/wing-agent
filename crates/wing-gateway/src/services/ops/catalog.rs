@@ -147,6 +147,9 @@ impl Catalog {
         if let Some(error) = failure {
             return Err(error);
         }
+        if added != 0 {
+            tracing::info!("session_catalog: backfilled {added} session row(s)");
+        }
         Ok(added)
     }
 
@@ -177,8 +180,8 @@ impl Catalog {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql)?;
-            let added = {
-                let mut stmt = tx.prepare_cached(INSERT).map_err(sql)?;
+            let write = || {
+                let mut stmt = tx.prepare_cached(INSERT)?;
                 let mut added = 0;
                 for CatalogRow {
                     entry,
@@ -187,21 +190,23 @@ impl Catalog {
                 } in entries
                 {
                     let (epoch, time) = time.stamp();
-                    added += stmt
-                        .execute(params![
-                            entry.session_id,
-                            epoch,
-                            time,
-                            source,
-                            entry.parent_session_id,
-                            entry.forked_from,
-                            entry.workspace,
-                            entry.template_name,
-                            entry.model_id
-                        ])
-                        .map_err(sql)?;
+                    added += stmt.execute(params![
+                        entry.session_id,
+                        epoch,
+                        time,
+                        source,
+                        entry.parent_session_id,
+                        entry.forked_from,
+                        entry.workspace,
+                        entry.template_name,
+                        entry.model_id
+                    ])?;
                 }
-                added
+                Ok(added)
+            };
+            let added = match write() {
+                Ok(added) => added,
+                Err(error) => return Err(super::abort_write(tx, error)?),
             };
             super::commit_write(tx)?;
             Ok(added)

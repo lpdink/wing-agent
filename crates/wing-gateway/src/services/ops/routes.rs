@@ -1,17 +1,22 @@
 use std::{
+    io::{self, BufWriter, Write},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use axum::{
     Json, Router,
+    body::Body,
     extract::{RawQuery, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
+use bytes::Bytes;
+use futures_util::StreamExt;
 use serde_json::{Value, json};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio_stream::wrappers::ReceiverStream;
 
 use crate::boundary::{CancellationToken, ErrorKind, GatewayError};
 
@@ -174,18 +179,26 @@ async fn usage(State(state): State<Routes>, RawQuery(raw): RawQuery) -> Response
             return gateway_error(err);
         }
         let rebuild = cancel.child_token();
-        let rebuild_guard = rebuild.clone().drop_guard();
-        match tokio::time::timeout(Duration::from_millis(500), ops.rollup.advance(8, &rebuild))
-            .await
-        {
-            Ok(Err(err)) => {
+        let _rebuild_guard = rebuild.clone().drop_guard();
+        let advance = ops.rollup.advance(8, &rebuild);
+        tokio::pin!(advance);
+        let result = tokio::select! {
+            result = &mut advance => result,
+            () = tokio::time::sleep(Duration::from_millis(500)) => {
+                rebuild.cancel();
+                advance.await
+            }
+        };
+        match result {
+            Err(err) if err.kind == ErrorKind::Cancelled && rebuild.is_cancelled() => {
+                tracing::debug!("usage rollup still pending, querying audit facts");
+            }
+            Err(err) => {
                 ops.metrics.error(ErrorSignal::UsageRollupFailed);
                 tracing::warn!(?err, "usage rollup could not advance, querying audit facts");
             }
-            Err(_) => tracing::debug!("usage rollup still pending, querying audit facts"),
-            Ok(Ok(_)) => {}
+            Ok(_) => {}
         }
-        drop(rebuild_guard);
         let deadline = Instant::now() + Duration::from_secs(5);
         let reader_cancel = cancel.clone();
         let read = query(ops.usage_reads.as_ref(), &cancel, move |conn| {
@@ -202,6 +215,9 @@ async fn usage(State(state): State<Routes>, RawQuery(raw): RawQuery) -> Response
             Err(err) => return gateway_error(err),
         }
     };
+    if report.needs_streaming() {
+        return stream_usage(report, slot);
+    }
     let encoded = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         encode(&report)
@@ -211,6 +227,45 @@ async fn usage(State(state): State<Routes>, RawQuery(raw): RawQuery) -> Response
     match encoded {
         Ok(body) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
         Err(err) => gateway_error(err),
+    }
+}
+
+fn stream_usage(report: usage::Report, slot: OwnedSemaphorePermit) -> Response {
+    let (send, chunks) = mpsc::channel(2);
+    let worker = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let mut buffer = BufWriter::with_capacity(32 * 1024, UsageChunks(send));
+        serde_json::to_writer(&mut buffer, &report).map_err(io::Error::other)?;
+        buffer.flush()
+    });
+    let settled = futures_util::stream::once(async move {
+        match worker.await {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(error),
+            Err(error) => Some(io::Error::other(encoding_task_error(error))),
+        }
+        .map(|error| {
+            tracing::warn!(%error, "streaming usage response failed");
+            Err(error)
+        })
+    })
+    .filter_map(std::future::ready);
+    let body = Body::from_stream(ReceiverStream::new(chunks).map(Ok).chain(settled));
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+struct UsageChunks(mpsc::Sender<Bytes>);
+
+impl Write for UsageChunks {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0
+            .blocking_send(Bytes::copy_from_slice(bytes))
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 

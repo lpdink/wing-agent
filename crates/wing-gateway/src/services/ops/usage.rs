@@ -1,11 +1,8 @@
-use std::{
-    collections::{BTreeMap, HashMap},
-    time::Instant,
-};
+use std::{collections::HashMap, time::Instant};
 
 use chrono::{Datelike, Days, Local, NaiveDate};
 use rusqlite::{OptionalExtension, Row, TransactionBehavior, params_from_iter, types::Value};
-use serde::Serialize;
+use serde::{Serialize, Serializer, ser::SerializeSeq};
 use serde_json::Value as JsonValue;
 
 use crate::boundary::{CancellationToken, Document, ErrorKind, GatewayError, Result};
@@ -13,7 +10,6 @@ use crate::boundary::{CancellationToken, Document, ErrorKind, GatewayError, Resu
 use super::{rollup, sql};
 
 const GROUPS: &str = "day, model, session, tool, workspace, agent, origin";
-const DENSE_LIMIT_DAYS: u64 = 36_600;
 const WINDOW_DAYS: u64 = 84;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,7 +115,7 @@ impl Request {
             ),
         };
         if let Some(start) = since {
-            check_window(start, until, group).map_err(Semantic)?;
+            check_window(start, until).map_err(Semantic)?;
         }
         Ok(Self {
             since,
@@ -222,14 +218,9 @@ fn parse_day(value: &str, field: &str) -> Result<NaiveDate> {
     )))
 }
 
-fn check_window(since: NaiveDate, until: NaiveDate, group: Group) -> Result<()> {
+fn check_window(since: NaiveDate, until: NaiveDate) -> Result<()> {
     if since > until {
         return Err(invalid(format!("since ({since}) is after until ({until})")));
-    }
-    if group == Group::Day && (until - since).num_days() as u64 >= DENSE_LIMIT_DAYS {
-        return Err(invalid(format!(
-            "day grouping supports up to {DENSE_LIMIT_DAYS} days"
-        )));
     }
     Ok(())
 }
@@ -249,10 +240,18 @@ struct Measures {
     tool_time_ms: i64,
 }
 
-const FULL: &str = "COUNT(DISTINCT NULLIF(f.session_id, '')), COALESCE(SUM(f.user_messages), 0),
-    COALESCE(SUM(f.human_messages), 0), COALESCE(SUM(f.llm_calls), 0), COALESCE(SUM(f.tool_calls), 0),
-    COALESCE(SUM(f.tool_errors), 0), COALESCE(SUM(f.prompt_tokens), 0), COALESCE(SUM(f.completion_tokens), 0),
-    COALESCE(SUM(f.cached_tokens), 0), COALESCE(SUM(f.llm_time_ms), 0), COALESCE(SUM(f.tool_time_ms), 0)";
+const FULL: &str = "COUNT(DISTINCT NULLIF(f.session_id, '')) AS sessions,
+    COALESCE(SUM(f.user_messages), 0) AS user_messages,
+    COALESCE(SUM(f.human_messages), 0) AS human_messages,
+    COALESCE(SUM(f.llm_calls), 0) AS llm_calls, COALESCE(SUM(f.tool_calls), 0) AS tool_calls,
+    COALESCE(SUM(f.tool_errors), 0) AS tool_errors, COALESCE(SUM(f.prompt_tokens), 0) AS prompt_tokens,
+    COALESCE(SUM(f.completion_tokens), 0) AS completion_tokens, COALESCE(SUM(f.cached_tokens), 0) AS cached_tokens,
+    COALESCE(SUM(f.llm_time_ms), 0) AS llm_time_ms, COALESCE(SUM(f.tool_time_ms), 0) AS tool_time_ms";
+const SESSION_SUMS: &str = "SUM(f.sessions), SUM(CAST(f.user_messages AS INTEGER)),
+    SUM(CAST(f.human_messages AS INTEGER)), SUM(CAST(f.llm_calls AS INTEGER)), SUM(CAST(f.tool_calls AS INTEGER)),
+    SUM(CAST(f.tool_errors AS INTEGER)), SUM(CAST(f.prompt_tokens AS INTEGER)),
+    SUM(CAST(f.completion_tokens AS INTEGER)), SUM(CAST(f.cached_tokens AS INTEGER)),
+    SUM(CAST(f.llm_time_ms AS INTEGER)), SUM(CAST(f.tool_time_ms AS INTEGER))";
 const LLM: &str = "COUNT(DISTINCT NULLIF(f.session_id, '')), 0, 0, SUM(f.llm_calls), 0, 0,
     SUM(f.prompt_tokens), SUM(f.completion_tokens), SUM(f.cached_tokens), SUM(f.llm_time_ms), 0";
 const TOOL: &str =
@@ -317,18 +316,56 @@ pub(super) struct Report {
     range: Range,
     group_by: &'static str,
     totals: Measures,
-    rows: Vec<Bucket>,
+    rows: Rows,
     truncated: bool,
+}
+
+struct Rows {
+    days: Option<(NaiveDate, NaiveDate)>,
+    observed: Vec<Bucket>,
+}
+
+impl Rows {
+    fn new(group: Group, since: NaiveDate, until: NaiveDate, observed: Vec<Bucket>) -> Self {
+        Self {
+            days: (group == Group::Day).then_some((since, until)),
+            observed,
+        }
+    }
+}
+
+impl Serialize for Rows {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let Some((since, until)) = self.days else {
+            return self.observed.serialize(serializer);
+        };
+        let len = ((until - since).num_days() + 1) as usize;
+        let mut sequence = serializer.serialize_seq(Some(len))?;
+        let mut observed = self.observed.iter().peekable();
+        for day in since.iter_days().take(len) {
+            let key = day.to_string();
+            while observed.next_if(|row| row.key < key).is_some() {}
+            if let Some(row) = observed.next_if(|row| row.key == key) {
+                sequence.serialize_element(row)?;
+            } else {
+                sequence.serialize_element(&Bucket::empty(key))?;
+            }
+        }
+        sequence.end()
+    }
+}
+
+impl Report {
+    pub(super) fn needs_streaming(&self) -> bool {
+        self.rows
+            .days
+            .is_some_and(|(since, until)| (until - since).num_days() >= 1024)
+    }
 }
 
 pub(super) fn empty(request: Request) -> Report {
     let since = request.since.unwrap_or(request.until);
     let rows = match request.group {
-        Group::Day => since
-            .iter_days()
-            .take_while(|day| *day <= request.until)
-            .map(|day| Bucket::empty(day.to_string()))
-            .collect(),
         Group::Session => request.session_id.into_iter().map(Bucket::empty).collect(),
         Group::Origin => ["me", "agents"].map(|key| Bucket::empty(key.into())).into(),
         _ => Vec::new(),
@@ -341,7 +378,7 @@ pub(super) fn empty(request: Request) -> Report {
         },
         group_by: request.group.name(),
         totals: Measures::default(),
-        rows,
+        rows: Rows::new(request.group, since, request.until, rows),
         truncated: false,
     }
 }
@@ -421,7 +458,7 @@ pub(super) fn report(
     } else {
         request.since.unwrap_or(request.until)
     };
-    check_window(since, request.until, request.group)?;
+    check_window(since, request.until)?;
     if let Some(id) = &request.session_id
         && tx
             .query_row(SCOPE_EXISTS, [id], |_| Ok(()))
@@ -468,18 +505,7 @@ pub(super) fn report(
     drop(statement);
     let (mut rows, truncated) = buckets(&tx, &source, &params, &request, config)?;
     tx.commit().map_err(sql)?;
-    if request.group == Group::Day {
-        let mut by_day: BTreeMap<_, _> =
-            rows.into_iter().map(|row| (row.key.clone(), row)).collect();
-        rows = since
-            .iter_days()
-            .take_while(|day| *day <= request.until)
-            .map(|day| {
-                let key = day.to_string();
-                by_day.remove(&key).unwrap_or_else(|| Bucket::empty(key))
-            })
-            .collect();
-    } else if request.group == Group::Origin {
+    if request.group == Group::Origin {
         let mut by_origin: HashMap<_, _> =
             rows.into_iter().map(|row| (row.key.clone(), row)).collect();
         rows = ["me", "agents"]
@@ -499,7 +525,7 @@ pub(super) fn report(
         },
         group_by: request.group.name(),
         totals,
-        rows,
+        rows: Rows::new(request.group, since, request.until, rows),
         truncated,
     })
 }
@@ -532,27 +558,27 @@ fn buckets(
         ),
         Group::Session => (
             "f.session_id",
-            "c.parent_session_id",
+            "CASE WHEN typeof(c.parent_session_id) = 'text' THEN c.parent_session_id END",
             catalog,
             "WHERE f.session_id <> ''",
             "key",
             FULL,
         ),
         Group::Workspace => (
-            "COALESCE(c.workspace, '')",
+            "CASE WHEN typeof(c.workspace) = 'text' THEN c.workspace ELSE '' END",
             "NULL",
             catalog,
             "WHERE f.session_id <> ''",
             "key",
-            FULL,
+            SESSION_SUMS,
         ),
         Group::Agent => (
-            "COALESCE(c.template_name, '')",
+            "CASE WHEN typeof(c.template_name) = 'text' THEN c.template_name ELSE '' END",
             "NULL",
             catalog,
             "WHERE f.session_id <> ''",
             "key",
-            FULL,
+            SESSION_SUMS,
         ),
         Group::Origin => (
             "CASE WHEN typeof(c.parent_session_id) = 'text' THEN 'agents' ELSE 'me' END",
@@ -560,19 +586,35 @@ fn buckets(
             catalog,
             "WHERE f.session_id <> ''",
             "key",
-            FULL,
+            SESSION_SUMS,
         ),
     };
+    let per_session = matches!(
+        request.group,
+        Group::Workspace | Group::Agent | Group::Origin
+    );
+    let aggregate = if per_session {
+        format!("SELECT f.session_id, {FULL} FROM facts f GROUP BY f.session_id")
+    } else {
+        "SELECT * FROM facts".to_owned()
+    };
     let projected = format!(
-        "WITH facts AS ({source}) SELECT {key} AS key, {extra}, {measures} FROM facts f {join}"
+        "WITH facts AS ({source}), input AS ({aggregate})
+        SELECT {key} AS key, {extra}, {measures} FROM input f {join}"
     );
     let order = match request.group {
-        Group::Day | Group::Origin => "",
+        Group::Day => "ORDER BY key",
+        Group::Origin => "",
         Group::Tool => "ORDER BY SUM(f.tool_calls) DESC, key LIMIT ?6",
         Group::Model => {
-            "ORDER BY SUM(f.prompt_tokens) + SUM(f.completion_tokens) DESC, (f.provider || '/' || f.model) LIMIT ?6"
+            "ORDER BY CAST(SUM(f.prompt_tokens) AS INTEGER) + CAST(SUM(f.completion_tokens) AS INTEGER) DESC, (f.provider || '/' || f.model) LIMIT ?6"
         }
-        _ => "ORDER BY SUM(f.prompt_tokens) + SUM(f.completion_tokens) DESC, key LIMIT ?6",
+        Group::Workspace | Group::Agent => {
+            "ORDER BY SUM(CAST(f.prompt_tokens AS INTEGER)) + SUM(CAST(f.completion_tokens AS INTEGER)) DESC, key LIMIT ?6"
+        }
+        Group::Session => {
+            "ORDER BY CAST(SUM(f.prompt_tokens) AS INTEGER) + CAST(SUM(f.completion_tokens) AS INTEGER) DESC, key LIMIT ?6"
+        }
     };
     let row = |row: &Row<'_>| {
         let key: String = row.get(0)?;
@@ -618,7 +660,8 @@ fn buckets(
         .map_err(sql)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(sql)?;
-    let truncated = !order.is_empty() && result.len() > request.limit;
+    let truncated =
+        !matches!(request.group, Group::Day | Group::Origin) && result.len() > request.limit;
     if truncated {
         result.truncate(request.limit);
     }
