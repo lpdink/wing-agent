@@ -79,6 +79,15 @@ pub(super) async fn run(
             .await;
             return;
         }
+        let receives_events = if client.list_token.is_some() {
+            "True"
+        } else {
+            "False"
+        };
+        tracing::info!(
+            "attached tool host '{}' (receives_events={receives_events})",
+            client.key.client_id.escape_debug()
+        );
         lease.hosts = Some(hosts.clone());
     }
     client.activate();

@@ -358,7 +358,18 @@ impl SessionHttp for Sessions {
         cancel: &CancellationToken,
     ) -> Result<Document> {
         let id = id.to_owned();
+        let accepted = {
+            let _admission = self.core.admission.lock().unwrap();
+            if self.core.archives.is_closed() {
+                return Err(error(
+                    ErrorKind::Unavailable,
+                    "session archive service is shutting down",
+                ));
+            }
+            self.core.archives.token()
+        };
         self.job(cancel, move |core, cancel| async move {
+            let _accepted = accepted;
             let found = core.resolve(&id, &cancel).await?.ok_or_else(missing)?;
             let gate = core.gate(&found.entry.id);
             let _guard = gate.lock(&cancel).await?;

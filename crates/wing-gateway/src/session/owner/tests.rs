@@ -58,6 +58,7 @@ struct Faults {
     commit_then_uncertain: AtomicBool,
     slow_append: Mutex<Option<String>>,
     slow_save: Mutex<Option<String>>,
+    slow_archive: AtomicBool,
     entered: Notify,
     release: Notify,
 }
@@ -366,6 +367,10 @@ impl SessionStore for Store {
         Ok(Arc::new(Files(self.path(&session.id, session.area))))
     }
     async fn archive(&self, id: &str, _: &CancellationToken) -> Result<()> {
+        if self.faults.slow_archive.swap(false, Ordering::Relaxed) {
+            self.faults.entered.notify_one();
+            self.faults.release.notified().await;
+        }
         tokio::fs::rename(
             self.path(id, StorageArea::Live),
             self.path(id, StorageArea::Archived),

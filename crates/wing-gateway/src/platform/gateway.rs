@@ -3,7 +3,6 @@ use std::{panic::AssertUnwindSafe, path::PathBuf, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use futures_util::FutureExt;
 use tokio::{sync::Mutex, task::JoinHandle};
-use tracing_subscriber::{Registry, filter::filter_fn, prelude::*};
 
 use crate::{
     agent,
@@ -16,17 +15,14 @@ use crate::{
     provider,
     services::{
         self, Services,
-        ops::{
-            CorrelationFormat, CorrelationLayer, MetricsSource, Ops, RuntimeMetrics,
-            keep_correlation,
-        },
+        ops::{self, MetricsSource, Ops, RuntimeMetrics},
     },
     session, storage, tools,
 };
 
 use super::{
     BindAddress, PlatformBoot, PlatformContext, PlatformRoutes, StartupError, WebSocketServices,
-    run_gateway, ws,
+    logging, run_gateway, ws,
 };
 
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -34,27 +30,6 @@ const READY_TIMEOUT: Duration = Duration::from_secs(5);
 pub async fn run(address: BindAddress) -> std::result::Result<(), StartupError> {
     let boot = config::boot().await.map_err(StartupError::Configuration)?;
     let platform = PlatformBoot::from_config(&boot, address)?;
-    let level = boot
-        .source
-        .snapshot()
-        .ok()
-        .and_then(|snapshot| {
-            let level = snapshot.effective().get("log")?.get("level")?.as_str()?;
-            if level.eq_ignore_ascii_case("warning") {
-                Some(tracing::Level::WARN)
-            } else {
-                level.parse().ok()
-            }
-        })
-        .unwrap_or(tracing::Level::INFO);
-    let subscriber = Registry::default().with(CorrelationLayer).with(
-        tracing_subscriber::fmt::layer()
-            .event_format(CorrelationFormat)
-            .with_ansi(false)
-            .with_writer(std::io::stderr)
-            .with_filter(filter_fn(move |meta| keep_correlation(meta, level))),
-    );
-    let _ = tracing::subscriber::set_global_default(subscriber);
     run_gateway(BindAddress::default(), platform, |context| {
         assemble(boot, context)
     })
@@ -62,10 +37,15 @@ pub async fn run(address: BindAddress) -> std::result::Result<(), StartupError> 
 }
 
 async fn assemble(boot: Boot, context: PlatformContext) -> Result<PlatformRoutes> {
+    logging::install(boot.source.as_ref(), &context)?;
     let config = boot.service.clone();
+    let source = boot.source.clone();
     if matches!(boot.mode, BootMode::Setup { .. }) {
         return Ok(PlatformRoutes {
-            routers: vec![config::settings_routes(config, None)],
+            routers: vec![
+                config::settings_routes(config, None),
+                ops::setup_routes(source, context.paths.core.clone()),
+            ],
             ..PlatformRoutes::default()
         });
     }
@@ -84,6 +64,9 @@ async fn assemble(boot: Boot, context: PlatformContext) -> Result<PlatformRoutes
                     hint: None,
                 }),
             ));
+            routes
+                .routers
+                .push(ops::setup_routes(source, context.paths.core.clone()));
             Ok(routes)
         }
     }
@@ -199,6 +182,7 @@ async fn operational(
         CancellationToken::new(),
         context.background_failed.clone(),
     ))?;
+    register(Arc::new(ArchiveDrain(sessions.clone())))?;
     wait_ready(&services, context)
         .await
         .map_err(|error| ("worker readiness", error))?;
@@ -256,6 +240,7 @@ async fn wait_ready(services: &Services, context: &PlatformContext) -> Result<()
 }
 
 struct Worker {
+    name: &'static str,
     stop: CancellationToken,
     task: Mutex<Option<JoinHandle<Result<()>>>>,
 }
@@ -294,6 +279,7 @@ impl Worker {
             result
         });
         Arc::new(Self {
+            name,
             stop,
             task: Mutex::new(Some(task)),
         })
@@ -302,6 +288,10 @@ impl Worker {
 
 #[async_trait]
 impl Shutdown for Worker {
+    fn shutdown_name(&self) -> &'static str {
+        self.name
+    }
+
     async fn shutdown(&self) -> Result<()> {
         self.stop.cancel();
         if let Some(task) = self.task.lock().await.take() {
@@ -313,6 +303,16 @@ impl Shutdown for Worker {
     }
 }
 
+struct ArchiveDrain(Arc<session::Sessions>);
+
+#[async_trait]
+impl Shutdown for ArchiveDrain {
+    async fn shutdown(&self) -> Result<()> {
+        self.0.drain_archives().await;
+        Ok(())
+    }
+}
+
 struct AuditWorker {
     worker: Arc<Worker>,
     audit: Arc<services::ops::Audit>,
@@ -320,6 +320,10 @@ struct AuditWorker {
 
 #[async_trait]
 impl Shutdown for AuditWorker {
+    fn shutdown_name(&self) -> &'static str {
+        self.worker.name
+    }
+
     async fn shutdown(&self) -> Result<()> {
         let result = self.worker.shutdown().await;
         result.and(self.audit.shutdown().await)

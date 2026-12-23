@@ -707,8 +707,20 @@ async fn close_services(
     mut result: Result<(), StartupError>,
 ) -> Result<(), StartupError> {
     for service in handles.into_iter().rev() {
-        if let Err(error) = service.shutdown().await {
-            tracing::error!("gateway service shutdown failed");
+        let name = service.shutdown_name();
+        let shutdown = service.shutdown();
+        tokio::pin!(shutdown);
+        let outcome = match tokio::time::timeout(Duration::from_secs(5), &mut shutdown).await {
+            Ok(result) => result,
+            Err(_) => {
+                eprintln!(
+                    "wing-gateway: {name} shutdown exceeded five seconds; waiting for cleanup"
+                );
+                shutdown.await
+            }
+        };
+        if let Err(error) = outcome {
+            tracing::error!(service = name, kind = ?error.kind, "gateway service shutdown failed");
             if result.is_ok() {
                 result = Err(error.into());
             }

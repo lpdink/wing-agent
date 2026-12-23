@@ -53,6 +53,7 @@ struct Core {
     list: Arc<ListHub>,
     stop: CancellationToken,
     jobs: TaskTracker,
+    archives: TaskTracker,
     admission: Mutex<()>,
     shutdown: tokio::sync::Mutex<()>,
     requests: Arc<Semaphore>,
@@ -94,6 +95,7 @@ pub fn new(deps: SessionDependencies) -> Result<Arc<Sessions>> {
             list: Arc::default(),
             stop: CancellationToken::new(),
             jobs: TaskTracker::new(),
+            archives: TaskTracker::new(),
             admission: Mutex::new(()),
             shutdown: Default::default(),
             requests: Arc::new(Semaphore::new(256)),
@@ -120,6 +122,14 @@ fn archived(id: &str) -> GatewayError {
 }
 
 impl Sessions {
+    pub(crate) async fn drain_archives(&self) {
+        {
+            let _admission = self.core.admission.lock().unwrap();
+            self.core.archives.close();
+        }
+        self.core.archives.wait().await;
+    }
+
     async fn job<T: Send + 'static, F: Future<Output = Result<T>> + Send + 'static>(
         &self,
         cancel: &CancellationToken,
@@ -556,8 +566,13 @@ impl Core {
 impl SessionPort for Sessions {
     async fn post(&self, mut message: InboundMessage, cancel: &CancellationToken) -> Result<()> {
         validate_request_id(&message.context.request_id)?;
+        static MULTILINE_ORIGIN: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]").expect("valid Unicode categories")
+            });
         if let Some(origin) = &message.origin_session_id
-            && (!valid_id(origin) || origin.contains(['\u{85}', '\u{2028}', '\u{2029}']))
+            && (!valid_id(origin)
+                || message.sender != Some(MessageSender::Wake) && MULTILINE_ORIGIN.is_match(origin))
         {
             return Err(invalid("invalid origin_session_id"));
         }

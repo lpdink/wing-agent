@@ -11,7 +11,7 @@ use futures_util::{StreamExt, TryStreamExt};
 use serde_json::json;
 
 use crate::boundary::storage::{
-    ArchiveBudget, HistoryCheckpoint, HistoryLog, SessionStore, StorageArea,
+    ArchiveBudget, HistoryCheckpoint, HistoryLog, INBOX_CHECKPOINT, SessionStore, StorageArea,
 };
 use crate::boundary::{CancellationToken, Document, ErrorKind, config::Paths};
 
@@ -808,6 +808,36 @@ async fn storage_rejects_path_aliases_to_external_entries() {
         fs::read(outside.join("history.jsonl")).unwrap(),
         b"unrelated"
     );
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn corrupt_input_checkpoint_survives_recovery_and_blocks_writes() {
+    let (_root, paths, storage, cancel) = fixture().await;
+    let session = storage.file.claim("pending-input", &cancel).await.unwrap();
+    let log = storage.file.open_log(&session, &cancel).await.unwrap();
+    log.write_aux(INBOX_CHECKPOINT, row("candidate"), &cancel)
+        .await
+        .unwrap();
+    let marker = paths.sessions.join("pending-input/owner_inbox.json");
+    assert!(marker.is_file());
+    assert!(
+        log.read_aux(INBOX_CHECKPOINT, &cancel)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    fs::write(&marker, b"corrupted").unwrap();
+    assert_eq!(
+        log.read_aux(INBOX_CHECKPOINT, &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(fs::read(&marker).unwrap(), b"corrupted");
+    log.delete_aux(INBOX_CHECKPOINT, &cancel).await.unwrap();
+    assert!(!marker.exists());
     storage.shutdown.shutdown().await.unwrap();
 }
 

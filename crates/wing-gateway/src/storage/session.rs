@@ -791,13 +791,16 @@ impl HistoryLog for Log {
 
     async fn read_aux(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Document>> {
         let name = disk::aux_name(key)?;
+        let strict = key == crate::boundary::storage::INBOX_CHECKPOINT;
         let sealed = self.sealed.clone();
         let live = self.cap.area == StorageArea::Live;
         self.cap
             .run(cancel, false, move |state, path| match path {
-                Some(path) => {
-                    disk::read_aux(&path.join(name), live && !sealed.load(Ordering::Acquire))
-                }
+                Some(path) => disk::read_aux(
+                    &path.join(name),
+                    live && !sealed.load(Ordering::Acquire),
+                    strict,
+                ),
                 None => Ok(state.memory.aux.get(&name).cloned()),
             })
             .await
@@ -805,8 +808,15 @@ impl HistoryLog for Log {
 
     async fn write_aux(&self, key: &str, data: Document, cancel: &CancellationToken) -> Result<()> {
         let name = disk::aux_name(key)?;
+        let durable = key == crate::boundary::storage::INBOX_CHECKPOINT;
         self.write(cancel, move |state, path| match path {
-            Some(path) => disk::write_object(&path.join(name), &data),
+            Some(path) => {
+                disk::write_object(&path.join(name), &data)?;
+                if durable {
+                    disk::sync_directory(path)?;
+                }
+                Ok(())
+            }
             None => {
                 state.memory.aux.insert(name, data);
                 Ok(())
@@ -817,9 +827,13 @@ impl HistoryLog for Log {
 
     async fn delete_aux(&self, key: &str, cancel: &CancellationToken) -> Result<()> {
         let name = disk::aux_name(key)?;
+        let durable = key == crate::boundary::storage::INBOX_CHECKPOINT;
         self.write(cancel, move |state, path| {
             if let Some(path) = path {
-                disk::optional(fs::remove_file(path.join(name)))?;
+                let removed = disk::optional(fs::remove_file(path.join(name)))?;
+                if durable && removed.is_some() {
+                    disk::sync_directory(path)?;
+                }
             } else {
                 state.memory.aux.remove(&name);
             }

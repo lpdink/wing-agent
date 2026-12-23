@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::boundary::{
-    CancellationToken, Document, ErrorKind, Result, ResultStream, event::Event, storage::HistoryLog,
+    CancellationToken, Document, ErrorKind, Result, ResultStream,
+    event::Event,
+    storage::{HistoryLog, INBOX_CHECKPOINT},
 };
 
 use super::{
@@ -83,13 +85,12 @@ pub(super) struct ObservedLog {
     pub(super) cpu: Arc<tokio::sync::Semaphore>,
 }
 
-const INBOX_CHECKPOINT: &str = "owner_inbox";
-
 #[derive(Deserialize, Serialize)]
 struct InboxCheckpoint {
     uncertain: Vec<String>,
     candidate_ids: Vec<String>,
     candidate_records: Vec<String>,
+    preceding_uuid: Option<String>,
 }
 
 impl ObservedLog {
@@ -109,13 +110,33 @@ impl ObservedLog {
                 )
             })?;
         state.uncertain.extend(checkpoint.uncertain);
-        if checkpoint
-            .candidate_records
-            .iter()
-            .all(|uuid| state.history.get(uuid).is_some())
-        {
+        if checkpoint.candidate_records.is_empty() {
+            if !checkpoint.candidate_ids.is_empty() {
+                state.fenced = true;
+            }
+            return Ok(());
+        }
+        let mut previous = checkpoint.preceding_uuid.as_deref();
+        let matches_chain = checkpoint.candidate_records.iter().all(|uuid| {
+            let belongs = state
+                .history
+                .get(uuid)
+                .is_some_and(|record| str_field(&record, "parent_uuid") == previous);
+            previous = Some(uuid);
+            belongs
+        });
+        if matches_chain {
             state.remember(checkpoint.candidate_ids);
         } else {
+            state.fenced = checkpoint.candidate_ids.is_empty()
+                || checkpoint
+                    .candidate_records
+                    .iter()
+                    .any(|uuid| state.history.get(uuid).is_some())
+                || state.tip != checkpoint.preceding_uuid;
+            if state.fenced {
+                tracing::error!("session history contains an incomplete input checkpoint batch");
+            }
             state.uncertain.extend(checkpoint.candidate_ids);
         }
         Ok(())
@@ -181,31 +202,53 @@ impl ObservedLog {
                 format!("history batch preparation failed: {err}"),
             )
         })?;
-        let checkpoint = {
+        let mut checkpoint = {
             let state = state.lock().unwrap();
-            (!state.preparing.is_empty() && mirror.iter().any(is_input)).then(|| InboxCheckpoint {
+            InboxCheckpoint {
                 uncertain: state.uncertain.iter().cloned().collect(),
-                candidate_ids: state.preparing.clone(),
+                preceding_uuid: mirror
+                    .first()
+                    .and_then(|row| str_field(row, "parent_uuid"))
+                    .map(str::to_owned),
+                candidate_ids: if mirror.iter().any(is_input) && !state.preparing.is_empty() {
+                    state.preparing.clone()
+                } else {
+                    mirror
+                        .iter()
+                        .filter_map(|row| str_field(row, "request_id").map(str::to_owned))
+                        .collect::<HashSet<_>>()
+                        .into_iter()
+                        .collect()
+                },
                 candidate_records: mirror
                     .iter()
-                    .filter_map(|record| str_field(record, "uuid").map(str::to_owned))
+                    .filter_map(|row| str_field(row, "uuid").map(str::to_owned))
                     .collect(),
-            })
-        };
-        // Storage owns already started writes until the append outcome is known.
-        if let Err(err) = self.storage.append(storage, cancel).await {
-            if err.kind == ErrorKind::WriteUncertain {
-                state.lock().unwrap().fenced = true;
-                if let Some(candidate) = &checkpoint
-                    && let Err(checkpoint_error) = self
-                        .write_checkpoint(candidate, &CancellationToken::new())
-                        .await
-                {
-                    tracing::error!(kind = ?checkpoint_error.kind, "failed to save an uncertain input checkpoint");
-                }
             }
-            return Err(err);
+        };
+        self.write_checkpoint(&checkpoint, cancel).await?;
+        // Keep the write-ahead checkpoint until storage confirms the append or rollback.
+        let outcome = self.storage.append(storage, cancel).await;
+        if outcome
+            .as_ref()
+            .is_err_and(|err| err.kind == ErrorKind::WriteUncertain)
+        {
+            state.lock().unwrap().fenced = true;
+            return outcome;
         }
+        let finish = CancellationToken::new();
+        let settled = if checkpoint.uncertain.is_empty() {
+            self.storage.delete_aux(INBOX_CHECKPOINT, &finish).await
+        } else {
+            checkpoint.candidate_ids.clear();
+            checkpoint.candidate_records.clear();
+            checkpoint.preceding_uuid = None;
+            self.write_checkpoint(&checkpoint, &finish).await
+        };
+        if let Err(err) = settled {
+            tracing::error!(kind = ?err.kind, "could not clear settled inbox checkpoint");
+        }
+        outcome?;
         let mut state = state.lock().unwrap();
         let mut tip = None;
         let mut stream_committed = false;

@@ -9,6 +9,53 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
 }
 
 #[tokio::test]
+async fn admitted_archive_keeps_its_wake_cleanup_after_the_request_is_dropped() {
+    let f = Fixture::new();
+    let sessions = f.sessions();
+    f.create(&sessions, "draining-archive").await;
+    let mut watch = f.sub(&sessions, "draining-archive", false).await;
+    f.send(&sessions, "draining-archive", "accepted", "archive title")
+        .await
+        .unwrap();
+    take(&mut watch, "done").await;
+    drop(watch);
+    f.store.faults.slow_archive.store(true, Ordering::Relaxed);
+    let archive = {
+        let sessions = sessions.clone();
+        tokio::spawn(async move {
+            sessions
+                .set_archived("draining-archive", true, &CancellationToken::new())
+                .await
+        })
+    };
+    bounded(f.store.faults.entered.notified()).await;
+    archive.abort();
+    assert!(archive.await.unwrap_err().is_cancelled());
+    let drain = sessions.drain_archives();
+    tokio::pin!(drain);
+    assert!(futures_util::poll!(&mut drain).is_pending());
+    assert_eq!(
+        sessions
+            .set_archived("draining-archive", false, &f.cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unavailable
+    );
+    f.store.faults.release.notify_one();
+    bounded(drain).await;
+    assert!(
+        f.wake
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(kind, value)| kind == "archive" && value == "draining-archive")
+    );
+    sessions.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn stale_eviction_candidate_keeps_replacement_owner() {
     let f = Fixture::new();
     let sessions = f.sessions_with_config(

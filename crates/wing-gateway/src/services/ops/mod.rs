@@ -25,6 +25,7 @@ pub use maintenance::Maintenance;
 pub use metrics::{CollectorFailure, ErrorSignal, Metrics, MetricsSource, RuntimeMetrics};
 pub(super) use routes::gateway_routes;
 pub use routes::routes;
+pub(crate) use routes::setup_routes;
 pub use session_usage::{SessionUsage, UsageTracker};
 
 pub struct Ops {

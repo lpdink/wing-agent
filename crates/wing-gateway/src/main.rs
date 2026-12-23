@@ -55,7 +55,15 @@ mod tests {
                 }
                 _ => {
                     drop(endpoint);
-                    let request = std::thread::spawn(move || verify_routes_and_stop(port, &case));
+                    let request = std::thread::spawn(move || {
+                        let checked = std::panic::catch_unwind(|| verify_routes(port, &case));
+                        let response = http_request(port, "POST", "/api/shutdown");
+                        if let Err(panic) = checked {
+                            std::panic::resume_unwind(panic);
+                        }
+                        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                        assert!(response.contains("shutting_down"), "{response}");
+                    });
                     assert_eq!(
                         start(BindAddress {
                             host: None,
@@ -119,20 +127,20 @@ mod tests {
         }
     }
 
-    fn verify_routes_and_stop(port: u16, case: &str) {
-        let settings = request(port, "GET", "/api/settings/get");
+    fn verify_routes(port: u16, case: &str) {
+        let settings = http_request(port, "GET", "/api/settings/get");
         assert!(settings.starts_with("HTTP/1.1 200"), "{settings}");
-        let status = request(port, "GET", "/api/settings/status");
-        let tools = request(port, "GET", "/api/tools");
+        let status = http_request(port, "GET", "/api/settings/status");
+        let tools = http_request(port, "GET", "/api/tools");
         if matches!(case, "normal" | "database-unavailable") {
             assert!(settings.contains("\"setup_mode\":false"), "{settings}");
             assert!(
                 tools.starts_with("HTTP/1.1 200") && tools.contains("Bash"),
                 "{tools}"
             );
-            let usage = request(port, "GET", "/api/usage");
+            let usage = http_request(port, "GET", "/api/usage");
             assert!(usage.starts_with("HTTP/1.1 200"), "{usage}");
-            let metrics = request(port, "GET", "/metrics");
+            let metrics = http_request(port, "GET", "/metrics");
             let db_ready = if case == "normal" { 1 } else { 0 };
             assert!(
                 metrics.contains(&format!("wing_db_ready {db_ready}")),
@@ -145,17 +153,26 @@ mod tests {
                 tools.starts_with("HTTP/1.1 503") && tools.contains("setup_mode"),
                 "{tools}"
             );
+            let metrics = http_request(port, "GET", "/metrics");
+            assert!(
+                metrics.starts_with("HTTP/1.1 200")
+                    && metrics.contains("wing_gateway_setup_mode 1"),
+                "{metrics}"
+            );
+            assert!(
+                !metrics
+                    .lines()
+                    .any(|line| line.starts_with("wing_db_ready ")),
+                "{metrics}"
+            );
             if case == "runtime-failure" {
                 assert!(settings.contains("runtime: operations"), "{settings}");
                 assert!(status.contains("runtime: operations"), "{status}");
             }
         }
-        let response = request(port, "POST", "/api/shutdown");
-        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        assert!(response.contains("shutting_down"), "{response}");
     }
 
-    fn request(port: u16, method: &str, path: &str) -> String {
+    fn http_request(port: u16, method: &str, path: &str) -> String {
         use std::io::{Read, Write};
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut socket = loop {

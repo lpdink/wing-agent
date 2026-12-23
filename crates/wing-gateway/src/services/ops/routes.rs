@@ -1,4 +1,5 @@
 use std::{
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -13,11 +14,11 @@ use axum::{
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
-use crate::boundary::{CancellationToken, ErrorKind, GatewayError};
+use crate::boundary::{CancellationToken, ErrorKind, GatewayError, config::ConfigSource};
 
 use crate::services::Services;
 
-use super::{ErrorSignal, MetricsSource, Ops, query, usage};
+use super::{ErrorSignal, Metrics, MetricsSource, Ops, RuntimeMetrics, query, usage};
 
 #[derive(Clone)]
 struct Routes {
@@ -51,6 +52,38 @@ pub fn routes(ops: Arc<Ops>, source: Arc<dyn MetricsSource>) -> Router<()> {
 
 pub(in crate::services) fn gateway_routes(services: Arc<Services>) -> Router<()> {
     register_routes(Binding::Gateway(services))
+}
+
+struct SetupMetrics(PathBuf);
+
+impl MetricsSource for SetupMetrics {
+    fn snapshot(&self) -> RuntimeMetrics {
+        RuntimeMetrics {
+            setup_mode: true,
+            core_path: Some(self.0.clone()),
+            ..RuntimeMetrics::default()
+        }
+    }
+
+    fn in_setup_mode(&self) -> bool {
+        true
+    }
+
+    fn database_ready(&self) -> Option<bool> {
+        None
+    }
+}
+
+pub(crate) fn setup_routes(config: Arc<dyn ConfigSource>, core: PathBuf) -> Router {
+    let metrics = Arc::new(Metrics::new(config));
+    let source = Arc::new(SetupMetrics(core));
+    let slots = Arc::new(Semaphore::new(2));
+    Router::new().route(
+        "/metrics",
+        get(move || async move { scrape(slots, move || metrics.render(source.as_ref())).await })
+            .head(method_not_allowed)
+            .fallback(method_not_allowed),
+    )
 }
 
 fn register_routes(binding: Binding) -> Router<()> {
@@ -96,18 +129,28 @@ async fn metrics(State(state): State<Routes>) -> Response {
             _ => {}
         }
     }
-    let Ok(slot) = state.scrape_slots.try_acquire_owned() else {
-        return overloaded();
-    };
     let metrics = ops.metrics.clone();
     let source = source.clone();
-    let body = tokio::task::spawn_blocking(move || {
-        let _slot = slot;
+    scrape(state.scrape_slots, move || {
         let mut output = metrics.render(source.as_ref());
         if let Binding::Gateway(services) = state.binding {
             services.wake().write_metrics(&mut output);
         }
         output
+    })
+    .await
+}
+
+async fn scrape(
+    slots: Arc<Semaphore>,
+    render: impl FnOnce() -> String + Send + 'static,
+) -> Response {
+    let Ok(slot) = slots.try_acquire_owned() else {
+        return overloaded();
+    };
+    let body = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        render()
     })
     .await;
     match body {

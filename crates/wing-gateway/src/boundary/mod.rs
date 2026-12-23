@@ -89,6 +89,10 @@ pub trait BackgroundService: Send + Sync {
 
 #[async_trait::async_trait]
 pub trait Shutdown: Send + Sync {
+    fn shutdown_name(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
+
     /// Stops admission and joins owned work before returning.
     async fn shutdown(&self) -> Result<()>;
 }

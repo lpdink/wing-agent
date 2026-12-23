@@ -212,11 +212,17 @@ pub fn json_object(path: &Path) -> Result<Option<Document>> {
     }
 }
 
-pub fn read_aux(path: &Path, heal: bool) -> Result<Option<Document>> {
+pub fn read_aux(path: &Path, heal: bool, strict: bool) -> Result<Option<Document>> {
     let Some(bytes) = read_bytes(path)? else {
         return Ok(None);
     };
-    match super::json::decode(&bytes)? {
+    let decoded = super::json::decode(&bytes);
+    if strict && !matches!(&decoded, Ok(Some(_))) {
+        return Err(uncertain(io::Error::other(
+            "invalid durable inbox checkpoint",
+        )));
+    }
+    match decoded? {
         Some(data) => Ok(Some(data)),
         None => {
             tracing::warn!(path = %path.display(), "corrupted history auxiliary data");
@@ -252,6 +258,17 @@ pub fn write_object(path: &Path, data: &Document) -> Result<()> {
     let bytes =
         serde_json::to_vec(data).map_err(|_| invalid("cannot encode storage JSON object"))?;
     atomic(path, &bytes)
+}
+
+/// Persists a checkpoint directory entry before an append is allowed to modify history.
+pub fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(io)?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 pub fn first_title(row: &Document) -> Option<&str> {

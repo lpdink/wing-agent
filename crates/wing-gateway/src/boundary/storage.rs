@@ -61,6 +61,9 @@ pub trait SpillStore: Send + Sync {
     async fn open(&self, cancel: &CancellationToken) -> Result<Box<dyn SpillWriter>>;
 }
 
+/// Write-ahead input checkpoint retained only while a batch or earlier input is unresolved.
+pub(crate) const INBOX_CHECKPOINT: &str = "owner_inbox";
+
 #[async_trait]
 pub trait HistoryLog: Send + Sync {
     /// Streams object records in disk order, with bounded read-ahead.

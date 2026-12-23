@@ -40,6 +40,7 @@ mod error;
 mod gateway;
 mod gzip;
 mod instance;
+mod logging;
 mod policy;
 mod startup;
 
