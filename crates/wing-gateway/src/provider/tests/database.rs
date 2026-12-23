@@ -27,7 +27,7 @@ impl Database for TestDb {
     }
 }
 
-fn init(path: &std::path::Path) -> Arc<TestDb> {
+pub(super) fn init(path: &std::path::Path) -> Arc<TestDb> {
     let conn = Connection::open(path).unwrap();
     let source = include_str!("../../../../../libs/core/wing/db/migrations.py");
     for (index, sql) in source.split("\"\"\"").skip(3).step_by(2).enumerate() {
