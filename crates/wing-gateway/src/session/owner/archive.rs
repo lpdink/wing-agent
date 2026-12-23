@@ -212,7 +212,7 @@ impl Core {
                 store.save_metadata(&settled.session, meta, cancel).await?;
             }
         }
-        storage.acknowledge_move(receipt, cancel).await?;
+        storage.acknowledge_session_move(receipt, cancel).await?;
         wake.release_archive_quarantine(id);
         if archive
             && !receipt.is_legacy()

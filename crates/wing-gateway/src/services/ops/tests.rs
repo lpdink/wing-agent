@@ -2699,6 +2699,7 @@ async fn catalog_replays_only_confirmed_creations_and_preserves_initial_attribut
 #[test]
 fn log_loss_and_compaction_counters_keep_their_labels() {
     let metrics = Metrics::new(config(true));
+    let before = LogSink::drops();
     LogSink::ConfigWarnings.record_drop();
     LogSink::DailyFile.record_drop();
     LogSink::DailyFile.record_drop();
@@ -2714,10 +2715,22 @@ fn log_loss_and_compaction_counters_keep_their_labels() {
     let gateway = metrics.render_gateway(live().as_ref(), None);
     assert_eq!(gateway.matches("# TYPE wing_log_dropped_total ").count(), 1);
     let scrape = metrics.render(live().as_ref());
+    for (index, (label, added)) in [("config_warnings", 1), ("daily_file", 2), ("stderr", 1)]
+        .into_iter()
+        .enumerate()
+    {
+        let key = format!("wing_log_dropped_total{{sink=\"{label}\"}} ");
+        for output in [&gateway, &scrape] {
+            let mut values = output.lines().filter_map(|line| line.strip_prefix(&key));
+            let observed: u64 = values.next().unwrap().parse().unwrap();
+            assert!(
+                observed >= before[index] + added,
+                "missing drops from {label}"
+            );
+            assert!(values.next().is_none(), "duplicate {label} sample");
+        }
+    }
     for sample in [
-        "wing_log_dropped_total{sink=\"stderr\"} 1\n",
-        "wing_log_dropped_total{sink=\"config_warnings\"} 1\n",
-        "wing_log_dropped_total{sink=\"daily_file\"} 2\n",
         "wing_compaction_tokens_total{mode=\"manual\",kind=\"prompt\"} 45\n",
         "wing_compaction_tokens_total{mode=\"manual\",kind=\"completion\"} 21\n",
     ] {

@@ -284,6 +284,16 @@ impl Storage {
         self.file_backend.acknowledge_move(receipt, cancel).await
     }
 
+    pub(crate) async fn acknowledge_session_move(
+        &self,
+        receipt: &MoveReceipt,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
+        self.file_backend
+            .acknowledge_move_with_index_policy(receipt, false, cancel)
+            .await
+    }
+
     pub async fn archive_entries(&self, cancel: &CancellationToken) -> Result<Vec<ArchiveEntry>> {
         self.file_backend.archive_entries(cancel).await
     }

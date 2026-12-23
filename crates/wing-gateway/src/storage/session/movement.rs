@@ -938,6 +938,16 @@ impl Store {
         receipt: &MoveReceipt,
         cancel: &CancellationToken,
     ) -> Result<bool> {
+        self.acknowledge_move_with_index_policy(receipt, true, cancel)
+            .await
+    }
+
+    pub async fn acknowledge_move_with_index_policy(
+        &self,
+        receipt: &MoveReceipt,
+        recover_archive_time: bool,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
         if !disk::valid_id(&receipt.id) {
             return Err(disk::invalid("invalid move session id"));
         }
@@ -976,7 +986,7 @@ impl Store {
                     .area(StorageArea::Archived)
                     .expect("file archive")
                     .join(&ticket.id);
-                archive_index::put_stamp(&path, time)?;
+                archive_index::put_stamp(&path, time, recover_archive_time)?;
             }
             if !owner.current_move_path(&ticket)?.2 {
                 return Err(append::fenced(
