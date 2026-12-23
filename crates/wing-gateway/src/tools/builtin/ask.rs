@@ -149,7 +149,8 @@ fn str_field(object: &Document, field: &str) -> String {
 
 fn normalize_options(options: Option<&Value>, id: &str) -> ToolResult<Vec<Value>> {
     let raw = match options {
-        None | Some(Value::Null) => return Ok(Vec::new()),
+        None => return Ok(Vec::new()),
+        Some(value) if !python_truthy(value) => return Ok(Vec::new()),
         Some(Value::Array(raw)) => raw,
         Some(_) => {
             return Err(rejected(format!(

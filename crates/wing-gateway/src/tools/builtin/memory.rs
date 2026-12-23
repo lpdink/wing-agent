@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -9,6 +11,7 @@ use super::{
 const WRITE_UNCERTAIN: &str =
     "The memory write may have committed. Check by ID or search before retrying.";
 const UNAVAILABLE: &str = "Memory storage is unavailable.";
+const NOTICE_BUDGET: Duration = Duration::from_secs(1);
 
 pub(super) async fn execute(
     tool: Tool,
@@ -18,18 +21,16 @@ pub(super) async fn execute(
     check_cancel(cancel)?;
     let mut arguments = request.call.arguments.clone();
     let action = if tool == Tool::MemoryWrite {
-        match arguments.remove("action") {
-            Some(Value::String(action)) => Some(action),
-            _ => return Err(rejected(r#"Use action="create", "update" or "delete"."#)),
-        }
+        Some(arguments.remove("action").ok_or_else(invalid_action)?)
     } else {
         None
     };
     let Some(memory) = request.memory.as_deref() else {
-        warning(request, UNAVAILABLE).await?;
+        warn(request, UNAVAILABLE).await;
         return Err(rejected(UNAVAILABLE));
     };
     if let Some(action) = action {
+        let action = action.as_str().ok_or_else(invalid_action)?;
         if action == "create" {
             let mut origin = Document::from_iter([
                 ("session_id".into(), json!(request.context.session_id)),
@@ -51,12 +52,12 @@ pub(super) async fn execute(
         request
             .feedback
             .interruption_hint(&request.call.id, WRITE_UNCERTAIN.into());
-        let receipt = memory.write(&action, arguments, cancel).await;
+        let receipt = memory.write(action, arguments, cancel).await;
         let receipt = match receipt {
             Ok(receipt) => receipt,
             Err(error) => return Err(classify(request, error).await),
         };
-        return Ok(output(write_text(&action, &receipt)?, true));
+        return Ok(output(write_text(action, &receipt)?, true));
     }
 
     let detail = arguments.contains_key("id");
@@ -73,7 +74,7 @@ pub(super) async fn execute(
         page.render()?
     };
     for text in view.warnings {
-        warning(request, &text).await?;
+        warn(request, &text).await;
     }
     Ok(output(view.text, true))
 }
@@ -85,18 +86,25 @@ async fn classify(request: &ToolRequest, error: GatewayError) -> Failure {
         | ErrorKind::Unavailable
         | ErrorKind::Overloaded
         | ErrorKind::TimedOut
-        | ErrorKind::WriteUncertain => match warning(request, &error.detail).await {
-            Ok(()) => rejected(error.detail),
-            Err(mut publication) => {
-                publication.detail = format!(
-                    "{}; memory operation reported: {}",
-                    publication.detail, error.detail
-                );
-                publication.into()
-            }
-        },
+        | ErrorKind::WriteUncertain => {
+            warn(request, &error.detail).await;
+            rejected(error.detail)
+        }
         _ => error.into(),
     }
+}
+
+async fn warn(request: &ToolRequest, message: &str) {
+    let detail = match tokio::time::timeout(NOTICE_BUDGET, warning(request, message)).await {
+        Ok(Ok(())) => return,
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => "notice timed out".into(),
+    };
+    tracing::warn!(tool_call_id = %request.call.id, %detail, "Memory notice publication failed");
+}
+
+fn invalid_action() -> Failure {
+    rejected(r#"Use action="create", "update" or "delete"."#)
 }
 
 fn write_text(action: &str, receipt: &Value) -> ToolResult<String> {

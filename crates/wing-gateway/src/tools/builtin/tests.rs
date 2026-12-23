@@ -79,6 +79,8 @@ struct Ports {
     pending: AtomicUsize,
     reject_fact: usize,
     reject_notice: bool,
+    timing_lag_start: Option<Duration>,
+    reject_timing_end: bool,
     gate: Option<Semaphore>,
 }
 
@@ -137,7 +139,18 @@ impl ToolEvents for Ports {
                 }
             }
             ToolEvent::Notice { kind, fields } => {
+                let timing_ends =
+                    kind == "tool_execution_timing" && fields["timing"]["running"] == false;
+                if kind == "tool_execution_timing"
+                    && !timing_ends
+                    && let Some(delay) = self.timing_lag_start
+                {
+                    time::sleep(delay).await;
+                }
                 self.notices.lock().unwrap().push((kind, fields));
+                if timing_ends && self.reject_timing_end {
+                    return Err(failure(ErrorKind::Lagged, "injected final timing failure"));
+                }
                 if self.reject_notice {
                     return Err(failure(ErrorKind::Unavailable, "injected notice failure"));
                 }
@@ -997,7 +1010,7 @@ async fn bash_confirmation_options_reprompt_and_never_run_rejected_calls() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn bash_missing_cwd_invalid_budget_and_timing_event_failure() {
+async fn bash_missing_cwd_invalid_budget_and_closed_timing_channel() {
     let rig = Rig::new(json!({}), Ports::default());
     let mut request = rig.request("Bash", json!({"command":"printf unexpected > late"}), true);
     request.workspace = Some(rig.file("missing"));
@@ -1027,16 +1040,14 @@ async fn bash_missing_cwd_invalid_budget_and_timing_event_failure() {
             ..Ports::default()
         },
     );
-    let request = deny.request(
-        "Bash",
-        json!({"command":"sleep 2; printf unexpected > late"}),
-        true,
-    );
-    expect_error(
-        deny.tools.execute(request, CancellationToken::new()).await,
-        ErrorKind::Unavailable,
-    );
-    assert!(!rig.file("late").exists() && !deny.file("late").exists());
+    let request = deny.request("Bash", json!({"command":"printf known-output"}), true);
+    let out = deny
+        .tools
+        .execute(request, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(out.success && out.content.ends_with("known-output"));
+    assert!(!rig.file("late").exists());
     let busy = rig
         .tools
         .state
@@ -2471,19 +2482,26 @@ async fn write_preserves_special_inodes_and_reports_actual_partial_fifo_bytes() 
         .custom_flags(libc::O_NONBLOCK)
         .open(&fifo)
         .unwrap();
-    let text = "x".repeat(1 << 20);
+    let text = "€".repeat(400_000);
     let result = rig.call("Write", json!({"path":fifo,"content":text})).await;
-    let mut accepted = String::new();
-    reader.read_to_string(&mut accepted).unwrap();
+    let mut accepted = Vec::new();
+    reader.read_to_end(&mut accepted).unwrap();
+    let valid = std::str::from_utf8(&accepted).unwrap_err().valid_up_to();
     assert!(
         !result.success
             && result
                 .content
-                .contains(&format!("{}/1048576 bytes", accepted.len()))
+                .contains(&format!("{}/{} bytes", accepted.len(), text.len()))
+            && result.content.contains("incomplete UTF-8 character")
     );
     assert!(!accepted.is_empty() && accepted.len() < text.len());
+    assert_eq!(accepted.as_slice(), &text.as_bytes()[..accepted.len()]);
     assert!(fifo.metadata().unwrap().file_type().is_fifo());
-    assert_eq!(rig.ports.facts.lock().unwrap()[1].1["new_text"], accepted);
+    {
+        let facts = rig.ports.facts.lock().unwrap();
+        assert_eq!(facts[0].1["old_text"], "");
+        assert_eq!(facts[1].1["new_text"], &text[..valid]);
+    }
     drop(reader);
     let denied = rig
         .call("Write", json!({"path":fifo,"content":"no reader"}))
@@ -2498,6 +2516,9 @@ async fn bash_uses_verified_python_regex_flags_and_unicode_literals() {
         ("(?aim)^printf[ ]YES", "printf yes > proof"),
         ("真实内容", "printf 真实内容 > proof"),
         ("(?s)^printf .+$", "printf yes > proof\ntrue"),
+        ("(?i:^printf hello$)", "printf HELLO"),
+        (r"^printf \w+\Z", "printf hello"),
+        ("^printf café$", "printf café"),
     ];
     for (pattern, command) in cases {
         let rig = Rig::new(json!({"safe_command_patterns":[pattern]}), Ports::default());
@@ -2507,11 +2528,10 @@ async fn bash_uses_verified_python_regex_flags_and_unicode_literals() {
             .execute(request, CancellationToken::new())
             .await
             .unwrap();
-        assert!(
-            result.success && rig.file("proof").exists(),
-            "{}",
-            result.content
-        );
+        assert!(result.success, "{}", result.content);
+        if command.contains('>') {
+            assert!(rig.file("proof").exists());
+        }
         assert!(rig.ports.asks.lock().unwrap().is_empty());
     }
 }
@@ -2605,14 +2625,14 @@ async fn ask_handles_base_scalar_labels_and_non_ascii_line_delimiters() {
             "AskUserQuestion",
             json!({"questions":[
                 {"id":1,"header":"First","question":"Choose","options":[{"label":123}]},
-                {"id":2,"question":true,"multiSelect":1,"options":[{"label":true}]}
+                {"id":2,"question":true,"multiSelect":1,"options":false}
             ]}),
         )
         .await;
     assert!(result.success && result.content == "123\nTrue");
     let asks = rig.ports.asks.lock().unwrap();
     assert_eq!(asks[0].questions[1]["question"], "True");
-    assert_eq!(asks[0].questions[1]["options"][0]["label"], "True");
+    assert_eq!(asks[0].questions[1]["options"], json!([]));
     assert_eq!(asks[0].questions[1]["multiSelect"], true);
 }
 
@@ -2654,4 +2674,171 @@ async fn memory_unavailable_and_malformed_replies_are_distinct() {
         );
     }
     assert_eq!(rig.ports.notices.lock().unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_slow_and_failed_timing_notices_preserve_output_spill_and_side_effect() {
+    for ports in [
+        Ports {
+            timing_lag_start: Some(Duration::from_millis(1300)),
+            ..Ports::default()
+        },
+        Ports {
+            reject_timing_end: true,
+            ..Ports::default()
+        },
+    ] {
+        let rig = Rig::new(
+            json!({"tool_result_truncate":{"max_length":128,"keep_chars":8}}),
+            ports,
+        );
+        let out = rig.call("Bash", json!({"command":"head -c 200000 /dev/zero | tr '\\000' x; printf known-output; printf committed > marker"})).await;
+        assert!(
+            out.success
+                && out.content.starts_with("[exit code: 0 | ")
+                && out.content.ends_with("n-output")
+        );
+        assert_eq!(std::fs::read(rig.file("marker")).unwrap(), b"committed");
+        let path = out
+            .content
+            .split_once("full result saved to: ")
+            .unwrap()
+            .1
+            .split_once(". Use Read tool")
+            .unwrap()
+            .0;
+        assert!(std::fs::read(path).unwrap().ends_with(b"known-output"));
+        assert!(
+            rig.ports
+                .notices
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(kind, fields)| kind == "notice"
+                    && fields["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Bash timing could not be published"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn memory_uncertain_still_returns_recovery_hint_if_notice_is_lost() {
+    let rig = Rig::new(
+        json!({}),
+        Ports {
+            reject_notice: true,
+            ..Ports::default()
+        },
+    );
+    let storage = memory_storage(&rig.file("storage")).await;
+    let port = Arc::new(CommitGate {
+        actual: storage.memory_db.clone(),
+        fault: AtomicUsize::new(0),
+        stall: Stall::default(),
+    });
+    let memory = memory_handle(port.clone(), false).await;
+    assert!(
+        use_memory(&rig, &memory, "MemoryQuery", json!({}))
+            .await
+            .success
+    );
+    port.fault.store(1, Ordering::SeqCst);
+    let result = use_memory(
+        &rig,
+        &memory,
+        "MemoryWrite",
+        json!({"action":"create","summary":"committed reality","content":"actual stored note"}),
+    )
+    .await;
+    assert!(
+        !result.success
+            && result
+                .content
+                .contains("Check by ID or search before retrying.")
+    );
+    assert_eq!(
+        rig.ports.notices.lock().unwrap()[0].1["message"],
+        result.content
+    );
+    assert!(
+        use_memory(&rig, &memory, "MemoryQuery", json!({"id":1}))
+            .await
+            .content
+            .contains("actual stored note")
+    );
+    memory.shutdown.shutdown().await.unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+    let no_port = rig.call("MemoryWrite", json!({"action":null})).await;
+    assert!(!no_port.success && no_port.content == "Memory storage is unavailable.");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grep_and_todo_preserve_narrow_base_value_coercions() {
+    let rig = Rig::new(json!({}), Ports::default());
+    std::fs::write(rig.file("alpha"), "needle").unwrap();
+    std::fs::write(rig.file("beta"), "needle").unwrap();
+    let grep = rig
+        .call("Grep", json!({"pattern":"needle","head_limit":true}))
+        .await;
+    assert!(grep.success && grep.content.ends_with("[... truncated at 1 results]"));
+    let todo = rig
+        .call(
+            "TodoWrite",
+            json!({"todos":[{"content":"fallback","activeForm":42,"status":"in_progress"}]}),
+        )
+        .await;
+    assert!(todo.success && todo.content.contains("Currently 42"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn whitelist_avoids_unproven_unicode_character_classes_and_case_folding() {
+    for (pattern, command) in [
+        (r"^printf \w+\Z", "printf café"),
+        ("(?i:^printf Café$)", "printf café"),
+        ("^printf café$", "printf cafe"),
+    ] {
+        let rig = Rig::new(
+            json!({"safe_command_patterns":[pattern]}),
+            Ports {
+                replies: Mutex::new(VecDeque::from([Reply::Value("Dangerous command: n")])),
+                ..Ports::default()
+            },
+        );
+        let result = rig
+            .tools
+            .execute(
+                rig.request("Bash", json!({"command": command}), false),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(!result.success && rig.ports.asks.lock().unwrap().len() == 1);
+    }
+}
+
+#[tokio::test]
+async fn memory_warning_wait_has_a_bound_without_losing_model_result() {
+    struct Stalled;
+    #[async_trait]
+    impl ToolEvents for Stalled {
+        async fn emit(&self, _: ToolEvent) -> Result<()> {
+            std::future::pending().await
+        }
+    }
+    let rig = Rig::new(json!({}), Ports::default());
+    let mut request = rig.request("MemoryQuery", json!({}), false);
+    request.events = Arc::new(Stalled);
+    let result = time::timeout(
+        Duration::from_secs(3),
+        rig.tools.execute(request, CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!result.success && result.content == "Memory storage is unavailable.");
 }

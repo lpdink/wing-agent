@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use super::{
     Arguments, CancellationToken, State, ToolOutput, ToolRequest, ToolResult, check_cancel, output,
-    python_space, python_string, python_text, rejected,
+    python_space, python_string, python_text, python_truthy, rejected,
 };
 
 pub(super) type Sessions = IndexMap<String, Vec<Item>>;
@@ -60,9 +60,12 @@ pub(super) fn execute(
         };
         let active = item
             .get("activeForm")
-            .and_then(Value::as_str)
+            .filter(|value| python_truthy(value))
+            .map(python_text);
+        let active = active
+            .as_deref()
             .map(|text| text.trim_matches(python_space))
-            .filter(|active| !active.is_empty())
+            .filter(|text| !text.is_empty())
             .unwrap_or(content);
         if content.len() > MAX_TEXT || active.len() > MAX_TEXT {
             return Err(rejected("TodoWrite item text exceeds 1024 bytes"));

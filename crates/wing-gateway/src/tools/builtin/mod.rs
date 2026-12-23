@@ -688,6 +688,13 @@ impl Arguments {
                 continue;
             }
             let value = arguments.get(name).unwrap_or(&parameter["default"]);
+            if definition.name == "Grep"
+                && name == "head_limit"
+                && let Some(flag) = value.as_bool()
+            {
+                normal.insert(name.into(), i64::from(flag).into());
+                continue;
+            }
             let kind = parameter["type"].as_str().unwrap();
             let valid = match kind {
                 "string" => value.is_string(),

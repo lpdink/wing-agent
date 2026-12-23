@@ -620,9 +620,13 @@ fn special_write(
             }
         }
     }
-    let accepted = String::from_utf8_lossy(&bytes[..written]);
+    let complete =
+        std::str::from_utf8(&bytes[..written]).map_or_else(|error| error.valid_up_to(), str::len);
+    let accepted = &text[..complete];
+    let fragment = written - complete;
+    let old = (bounded_device && libc::minor(actual.rdev()) == 3).then_some("");
     let success = interrupted.is_none();
-    let content = match interrupted {
+    let mut content = match interrupted {
         Some(reason) => format!(
             "write: stopped after writing {written}/{} bytes to '{}': {reason}",
             bytes.len(),
@@ -633,10 +637,13 @@ fn special_write(
             python_lines(text).count()
         ),
     };
+    if fragment != 0 {
+        content.push_str(&format!(". The final {fragment} byte(s) are an incomplete UTF-8 character and are omitted from the diff."));
+    }
     Ok(Mutation {
         success,
         content,
-        facts: vec![diff(&path.to_string_lossy(), id, None, &accepted, 1, 1)],
+        facts: vec![diff(&path.to_string_lossy(), id, old, accepted, 1, 1)],
     })
 }
 
