@@ -110,7 +110,8 @@ impl<B: Backend> Backend for CursorGate<B> {
     }
 
     fn show_cursor(&mut self) -> Result<(), Self::Error> {
-        if self.leaving || self.state().visible == Some(true) {
+        // The panic hook already attempted the leave sequence before unwinding.
+        if self.leaving || std::thread::panicking() || self.state().visible == Some(true) {
             return Ok(());
         }
         self.inner.show_cursor()?;
@@ -446,6 +447,19 @@ mod tests {
         fixture.terminal.backend_mut().begin_leave();
         drop(fixture.terminal);
         assert!(fixture.wire.take().is_empty());
+    }
+
+    #[test]
+    fn unwinding_with_a_hidden_cursor_does_not_retry_the_panic_hook_write() {
+        let mut fixture = Fixture::new(20, 4);
+        fixture.settle("settings", None);
+        let wire = fixture.wire.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _terminal = fixture.terminal;
+            panic!("test unwind");
+        }));
+        assert!(result.is_err());
+        assert!(wire.take().is_empty());
     }
 
     #[test]

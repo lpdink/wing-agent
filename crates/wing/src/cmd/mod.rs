@@ -1118,7 +1118,10 @@ async fn run_tui(host: &str, port: u16) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))?;
 
     // ── 预检：配置可用吗？（最便宜的一次调用；不要把它与"网关不可达"混为一谈）──
-    match setup::preflight_config(&http).await {
+    match watch
+        .run(async { Ok(setup::preflight_config(&http).await) })
+        .await?
+    {
         setup::Preflight::Ready => {}
         setup::Preflight::Unusable { .. } => {
             let endpoint = crate::app::transport::GatewayEndpoint {
@@ -1150,16 +1153,20 @@ async fn run_tui(host: &str, port: u16) -> Result<()> {
                 }
                 Ok(setup::SetupOutcome::Quit) => {
                     // 终端恢复后打印：配置仍不可用时的出路。路径取后端权威值，
-                    // 拿不到就省略那半句。会话必须先收尾，否则 raw mode 下的 eprintln 会
+                    // 拿不到就省略那半句。会话必须先收尾，否则 raw mode 下的输出会
                     // 变成阶梯状输出。
                     let session = tui::end_tui_session();
                     screen?;
                     session?;
-                    let config_path = http
-                        .settings_get()
-                        .await
-                        .ok()
-                        .map(|state| state.config_path);
+                    let config_path = watch
+                        .run(async {
+                            Ok(http
+                                .settings_get()
+                                .await
+                                .ok()
+                                .map(|state| state.config_path))
+                        })
+                        .await?;
                     use std::io::Write;
                     writeln!(
                         std::io::stderr(),
@@ -1178,14 +1185,17 @@ async fn run_tui(host: &str, port: u16) -> Result<()> {
 
     // 1. WS connect (get client_id).
     let gateway = watch
-        .run(GatewayClient::connect(&ws_url, api_key_ref))
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to connect to gateway at {ws_url}: {e}\n\
+        .run(async {
+            GatewayClient::connect(&ws_url, api_key_ref)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Failed to connect to gateway at {ws_url}: {e}\n\
                  Make sure the gateway is running: wing start"
-            )
-        })?;
+                    )
+                })
+        })
+        .await?;
 
     tracing::info!(client_id = %gateway.client_id(), "WS connected");
 

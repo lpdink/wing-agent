@@ -1,7 +1,7 @@
 //! Toast — transient notification overlay.
 //!
 //! Lightweight, self-contained toast component. No external deps, no channels.
-//! `App` holds `Option<Toast>`; `draw()` checks expiry (lazy cleanup).
+//! `App` waits for a timed notification’s deadline and checks expiry before drawing.
 
 use std::time::{Duration, Instant};
 

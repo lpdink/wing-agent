@@ -563,8 +563,8 @@ trait SetupEvents {
     async fn next_event(&mut self) -> Option<TermEvent>;
 }
 
-/// Read only on demand so setup never competes with the main TUI for the next key.
-/// A blocked crossterm read on hangup must not hold the Tokio blocking pool open.
+/// Every read completes before setup can hand off to the main TUI. Only a hangup
+/// can cancel an outstanding request. A stuck EOF read then dies with the process.
 struct TerminalEvents(std::sync::mpsc::Sender<tokio::sync::oneshot::Sender<TermEvent>>);
 
 impl TerminalEvents {
@@ -573,7 +573,12 @@ impl TerminalEvents {
         std::thread::spawn(move || {
             for reply in requests {
                 while !reply.is_closed() {
-                    let event = match crossterm::event::read() {
+                    let event = match crossterm::event::poll(Duration::from_millis(100)) {
+                        Ok(false) => continue,
+                        Ok(true) => crossterm::event::read(),
+                        Err(e) => Err(e),
+                    };
+                    let event = match event {
                         Ok(crossterm::event::Event::Key(key))
                             if key.kind == KeyEventKind::Press =>
                         {

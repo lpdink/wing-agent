@@ -204,7 +204,7 @@ pub struct App {
     program_status: Reporter,
     /// Last tick instant for measuring real dt between TermEvent::Tick.
     last_tick: std::time::Instant,
-    /// Active toast notification (lazy-expired in draw).
+    /// Active notification, cleared on expiry or before the next draw.
     toast: Option<Toast>,
     /// 手动压缩在飞（`/compact` 的 HTTP 回执还没到）。
     ///

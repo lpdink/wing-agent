@@ -15,6 +15,7 @@ use common::e2e::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scenario {
     RejectResolve,
+    StallPreflight,
     Connected,
     StallReconnect,
     Setup,
@@ -60,6 +61,11 @@ async fn handle_connection(mut stream: TcpStream, gateway: DraftGateway) {
             }
             "/api/health" => {
                 r#"{"service":"wing-gateway","status":"ok","version":"test","uptime":1}"#
+            }
+            "/api/settings/status" if gateway.scenario == Scenario::StallPreflight => {
+                // Hold the response until the client closes the connection.
+                let _ = read_request(&mut stream, &mut buffer).await;
+                return;
             }
             "/api/settings/status" if gateway.scenario == Scenario::Setup => {
                 r#"{"valid":false,"setup_mode":true,"problems":[]}"#
@@ -142,6 +148,7 @@ enum Exit {
 #[cfg(unix)]
 #[tokio::test]
 async fn closing_the_pty_exits_the_tui_even_without_sighup() {
+    check_pty_exit(Scenario::StallPreflight, Exit::Hangup).await;
     check_pty_exit(Scenario::Connected, Exit::Hangup).await;
     check_pty_exit(Scenario::StallReconnect, Exit::Hangup).await;
     check_pty_exit(Scenario::StallReconnect, Exit::InputHangup).await;
@@ -218,11 +225,23 @@ async fn check_pty_exit(scenario: Scenario, exit: Exit) {
             Ok(())
         });
     }
-    if scenario != Scenario::StallReconnect && exit != Exit::Quit {
+    let capture_error = matches!(
+        scenario,
+        Scenario::StallReconnect | Scenario::StallPreflight
+    );
+    if !capture_error && exit != Exit::Quit {
         command.stderr(slave.try_clone().unwrap());
     }
     let child = command.stdin(stdin).stdout(slave).spawn().unwrap();
     let _live_output = tokio::task::spawn_blocking(move || {
+        if scenario == Scenario::StallPreflight {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while gateway.requests.lock().unwrap().is_empty() {
+                assert!(std::time::Instant::now() < deadline, "no preflight request");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            return None;
+        }
         let marker = if scenario == Scenario::Setup {
             b"setup mode".as_slice()
         } else {
@@ -289,7 +308,7 @@ async fn check_pty_exit(scenario: Scenario, exit: Exit) {
             "{output:?}"
         );
     }
-    if scenario == Scenario::StallReconnect {
+    if capture_error {
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("terminal disconnected"),
             "{output:?}"
@@ -308,6 +327,11 @@ async fn check_pty_exit(scenario: Scenario, exit: Exit) {
         )),
         "{requests:?}"
     );
+    if scenario == Scenario::Setup || scenario == Scenario::StallPreflight {
+        assert!(!requests.iter().any(|p| p == "/ws"));
+        std::fs::remove_dir_all(home).unwrap();
+        return;
+    }
     let draw_errors: usize = std::fs::read_dir(home.join("tui/logs"))
         .unwrap()
         .map(|entry| {

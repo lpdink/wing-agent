@@ -58,6 +58,16 @@ fn test_should_draw_now_full_redraw_immediate() {
     assert!(app.should_draw_now());
 }
 
+#[test]
+fn a_draw_before_the_timer_runs_removes_an_expired_toast() {
+    let mut app = test_app();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    app.show_toast(Toast::info("expired-notice", std::time::Duration::ZERO));
+    app.draw(&mut terminal).unwrap();
+    assert!(app.toast.is_none());
+    assert!(!terminal.backend().to_string().contains("expired-notice"));
+}
+
 #[tokio::test]
 async fn only_timed_toasts_wake_the_loop_and_expire() {
     use std::time::Duration;
