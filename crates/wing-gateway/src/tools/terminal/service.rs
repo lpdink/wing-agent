@@ -3,7 +3,7 @@ use std::{
     io,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -61,7 +61,8 @@ pub struct Terminals {
     slots: Arc<Semaphore>,
     stop: CancellationToken,
     tasks: TaskTracker,
-    reaper: Semaphore,
+    reaper: Arc<Semaphore>,
+    weak: Weak<Self>,
     replay_slots: Arc<Semaphore>,
     filesystem_slots: Arc<Semaphore>,
     reaped_exited: AtomicU64,
@@ -175,12 +176,13 @@ struct Input {
 
 impl Terminals {
     pub(in crate::tools) fn new() -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|weak| Self {
             registry: Mutex::default(),
             slots: Arc::new(Semaphore::new(MAX_TERMINALS)),
             stop: CancellationToken::new(),
             tasks: TaskTracker::new(),
-            reaper: Semaphore::new(1),
+            reaper: Arc::new(Semaphore::new(1)),
+            weak: weak.clone(),
             replay_slots: Arc::new(Semaphore::new(4)),
             filesystem_slots: Arc::new(Semaphore::new(8)),
             reaped_exited: AtomicU64::new(0),
@@ -307,6 +309,7 @@ impl Terminals {
                 let permit = self.slots.clone().try_acquire_owned().map_err(|_| {
                     GatewayError::new(ErrorKind::Conflict, "terminal limit reached")
                 })?;
+                self.start_reaper();
                 let service = self.clone();
                 self.tasks.spawn(async move {
                     service.start(create, reply, permit).await;
@@ -453,6 +456,19 @@ impl Terminals {
         Ok(true)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn start_reaper(&self) {
+        let Ok(permit) = self.reaper.clone().try_acquire_owned() else {
+            return;
+        };
+        let weak = self.weak.clone();
+        let stop = self.stop.clone();
+        self.tasks.spawn(async move {
+            let _permit = permit;
+            reap_periodically(weak, &stop, &stop).await;
+        });
+    }
+
     pub async fn reap(&self) -> Vec<String> {
         self.reap_at(Instant::now()).await
     }
@@ -525,14 +541,26 @@ impl BackgroundService for Terminals {
         let _periodic = self.reaper.try_acquire().map_err(|_| {
             GatewayError::new(ErrorKind::Conflict, "terminal reaper already running")
         })?;
-        let mut ticks = interval_at(Instant::now() + REAP_INTERVAL, REAP_INTERVAL);
-        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                biased;
-                () = stop.cancelled() => return Ok(()),
-                () = self.stop.cancelled() => return Ok(()),
-                _ = ticks.tick() => { self.reap().await; }
+        reap_periodically(self.weak.clone(), &self.stop, &stop).await;
+        Ok(())
+    }
+}
+
+async fn reap_periodically(
+    owner: Weak<Terminals>,
+    stopped: &CancellationToken,
+    stop: &CancellationToken,
+) {
+    let mut ticks = interval_at(Instant::now() + REAP_INTERVAL, REAP_INTERVAL);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            () = stopped.cancelled() => return,
+            _ = ticks.tick() => {
+                let Some(terminals) = owner.upgrade() else { return };
+                terminals.reap().await;
             }
         }
     }

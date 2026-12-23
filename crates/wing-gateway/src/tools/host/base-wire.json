@@ -1,0 +1,401 @@
+{
+  "media_post": {
+    "status": 200,
+    "headers": {
+      "content-length": "156",
+      "content-type": "application/json",
+      "vary": "Origin"
+    },
+    "body": {
+      "ok": true,
+      "media": {
+        "id": "db42d7b740a36256f694172427189b90e7d94a9abebab81435bf4bb3d7b9bf9d",
+        "mime": "image/png",
+        "bytes": 24,
+        "width": 2,
+        "height": 3,
+        "name": null
+      }
+    }
+  },
+  "media_get": {
+    "status": 200,
+    "headers": {
+      "etag": "\"db42d7b740a36256f694172427189b90e7d94a9abebab81435bf4bb3d7b9bf9d\"",
+      "cache-control": "private, max-age=31536000, immutable",
+      "x-content-type-options": "nosniff",
+      "content-length": "24",
+      "content-type": "image/png",
+      "vary": "Origin"
+    },
+    "body": "89504e470d0a1a0a0000000d494844520000000200000003"
+  },
+  "media_invalid_id": {
+    "status": 404,
+    "headers": {
+      "content-length": "48",
+      "content-type": "application/json",
+      "vary": "Origin"
+    },
+    "body": {
+      "error": "not_found",
+      "detail": "media not found"
+    }
+  },
+  "file_post": {
+    "status": 200,
+    "headers": {
+      "content-length": "156",
+      "content-type": "application/json",
+      "vary": "Origin"
+    },
+    "body": {
+      "ok": true,
+      "file": {
+        "name": "notes.txt",
+        "path": "/home/abiter/.wing/tasks/rg-4c2bbb2d/S6/memory/run.cTWlEkXI/tmp/wire/sessions/sid/files/notes.txt",
+        "bytes": 5
+      }
+    }
+  },
+  "file_missing_name": {
+    "status": 400,
+    "headers": {
+      "content-length": "79",
+      "content-type": "application/json",
+      "vary": "Origin"
+    },
+    "body": {
+      "error": "bad_request",
+      "detail": "file name is required: pass ?name=<basename>"
+    }
+  },
+  "file_missing_session": {
+    "status": 404,
+    "headers": {
+      "content-length": "50",
+      "content-type": "application/json",
+      "vary": "Origin"
+    },
+    "body": {
+      "error": "not_found",
+      "detail": "session not found"
+    }
+  },
+  "workspace_stat": {
+    "status": 200,
+    "headers": {
+      "content-length": "229",
+      "content-type": "application/json",
+      "vary": "Origin"
+    },
+    "body": {
+      "name": "sp ace.html",
+      "path": "/home/abiter/.wing/tasks/rg-4c2bbb2d/S6/memory/run.cTWlEkXI/tmp/wire/workspace/sp ace.html",
+      "type": "file",
+      "size": 10,
+      "mtime": 1700000000.1234567,
+      "mime": "text/html",
+      "symlink_target": null,
+      "broken": false
+    }
+  },
+  "workspace_range": {
+    "status": 206,
+    "headers": {
+      "x-content-type-options": "nosniff",
+      "content-security-policy": "sandbox",
+      "content-type": "text/html; charset=utf-8",
+      "accept-ranges": "bytes",
+      "content-disposition": "inline; filename*=utf-8''sp%20ace.html",
+      "content-length": "3",
+      "last-modified": "Tue, 14 Nov 2023 22:13:20 GMT",
+      "etag": "\"1a41016df9725f6a5a8cb86efe6ddd1d\"",
+      "content-range": "bytes 2-4/10",
+      "vary": "Origin"
+    },
+    "body": "323334"
+  },
+  "workspace_unsatisfiable": {
+    "status": 416,
+    "headers": {
+      "content-range": "bytes */10",
+      "content-length": "0",
+      "content-type": "text/plain; charset=utf-8",
+      "vary": "Origin"
+    },
+    "body": ""
+  },
+  "workspace_bad_range": {
+    "status": 400,
+    "headers": {
+      "content-length": "24",
+      "content-type": "text/plain; charset=utf-8",
+      "vary": "Origin"
+    },
+    "body": "4f6e6c7920737570706f72742062797465732072616e6765"
+  },
+  "workspace_multi_range": {
+    "status": 206,
+    "headers": {
+      "x-content-type-options": "nosniff",
+      "content-security-policy": "sandbox",
+      "content-type": "multipart/byteranges; boundary=2ad7230098a7563a5d02ca1409",
+      "accept-ranges": "bytes",
+      "content-disposition": "inline; filename*=utf-8''sp%20ace.html",
+      "content-length": "240",
+      "last-modified": "Tue, 14 Nov 2023 22:13:20 GMT",
+      "etag": "\"1a41016df9725f6a5a8cb86efe6ddd1d\"",
+      "vary": "Origin"
+    },
+    "body": "2d2d32616437323330303938613735363361356430326361313430390d0a436f6e74656e742d547970653a20746578742f68746d6c3b20636861727365743d7574662d380d0a436f6e74656e742d52616e67653a20627974657320302d312f31300d0a0d0a30310d0a2d2d32616437323330303938613735363361356430326361313430390d0a436f6e74656e742d547970653a20746578742f68746d6c3b20636861727365743d7574662d380d0a436f6e74656e742d52616e67653a20627974657320382d392f31300d0a0d0a38390d0a2d2d32616437323330303938613735363361356430326361313430392d2d"
+  },
+  "workspace_out_of_u64": {
+    "status": 416,
+    "headers": {
+      "content-range": "bytes */10",
+      "content-length": "0",
+      "content-type": "text/plain; charset=utf-8",
+      "vary": "Origin"
+    },
+    "body": ""
+  },
+  "workspace_repeated_range": {
+    "status": 206,
+    "headers": {
+      "x-content-type-options": "nosniff",
+      "content-security-policy": "sandbox",
+      "content-type": "text/html; charset=utf-8",
+      "accept-ranges": "bytes",
+      "content-disposition": "inline; filename*=utf-8''sp%20ace.html",
+      "content-length": "3",
+      "last-modified": "Tue, 14 Nov 2023 22:13:20 GMT",
+      "etag": "\"1a41016df9725f6a5a8cb86efe6ddd1d\"",
+      "content-range": "bytes 2-4/10",
+      "vary": "Origin"
+    },
+    "body": "323334"
+  },
+  "sdk_request": {
+    "tools": [
+      {
+        "name": "Echo",
+        "description": "Echo",
+        "llm_name": "SdkEcho",
+        "params": [
+          {
+            "name": "text",
+            "type": "string",
+            "description": "Text"
+          },
+          {
+            "name": "flags",
+            "type": "array",
+            "default": [
+              false
+            ],
+            "items": "boolean"
+          }
+        ]
+      }
+    ]
+  },
+  "python_params": [
+    {
+      "name": "text",
+      "type": "string",
+      "description": "Text",
+      "default": null,
+      "required": null,
+      "enum": null,
+      "items": null
+    },
+    {
+      "name": "flags",
+      "type": "array",
+      "description": "",
+      "default": [
+        false
+      ],
+      "required": null,
+      "enum": null,
+      "items": "boolean"
+    }
+  ],
+  "python_call": {
+    "type": "tool_call_request",
+    "call_id": "synthetic",
+    "name": "Echo",
+    "arguments": {
+      "text": "你好",
+      "nested": {
+        "n": null
+      }
+    }
+  },
+  "python_result": {
+    "type": "tool_call_result",
+    "call_id": "synthetic",
+    "result": "SDK: 你好",
+    "is_error": false
+  },
+  "register": {
+    "status": 200,
+    "headers": {
+      "content-length": "42",
+      "content-type": "application/json",
+      "vary": "Origin"
+    },
+    "body": {
+      "ok": true,
+      "registered": [
+        "org.team.Echo"
+      ]
+    }
+  },
+  "register_duplicate": {
+    "status": 400,
+    "headers": {
+      "content-length": "89",
+      "content-type": "application/json",
+      "vary": "Origin"
+    },
+    "body": {
+      "error": "bad_request",
+      "detail": "Tool 'Echo' already registered in namespace 'org.team'"
+    }
+  },
+  "register_bad_tool_name": {
+    "status": 422,
+    "headers": {
+      "content-length": "83",
+      "content-type": "application/json",
+      "vary": "Origin"
+    },
+    "body": {
+      "error": "validation_error",
+      "detail": "Value error, tool name must not contain '.'"
+    }
+  },
+  "register_missing_header": {
+    "status": 400,
+    "headers": {
+      "content-length": "61",
+      "content-type": "application/json",
+      "vary": "Origin"
+    },
+    "body": {
+      "error": "bad_request",
+      "detail": "missing X-Client-Id header"
+    }
+  },
+  "register_unattached": {
+    "status": 400,
+    "headers": {
+      "content-length": "85",
+      "content-type": "application/json",
+      "vary": "Origin"
+    },
+    "body": {
+      "error": "bad_request",
+      "detail": "client 'absent' has no active WebSocket connection"
+    }
+  },
+  "tool_list": {
+    "status": 200,
+    "headers": {
+      "content-length": "2895",
+      "content-type": "application/json",
+      "vary": "Accept-Encoding, Origin",
+      "content-encoding": "gzip"
+    },
+    "body": {
+      "tools": [
+        {
+          "ref": "AskUserQuestion",
+          "namespace": "default",
+          "name": "AskUserQuestion",
+          "llm_name": "AskUserQuestion",
+          "description": "Ask the user one or more multiple-choice questions and wait for answers.\n\nUse this tool when you need user input during execution:\n- Uncertain technical decisions\n- Conflicts with previous instructions\n- Need for requirement clarification\n- Presenting options for the user to choose\n\nEach question has a short `header` (rendered as the question tab), the\nfull `question` text, and up to 4 `options` (each with a `label` and an\noptional `description`). Set `multiSelect=true` to let the user pick\nseveral options. Do NOT add options like \"Type Something\", \"Submit\" or\n\"Cancel\" — the UI always offers a free-form row and a final\nsubmit/cancel step by itself.\n\nThe user's answers come back as text, one line per question in the order\nasked; the panel's `header: ` prefix is stripped. Multi-select answers\nlist the chosen labels separated by commas. Questions the user left\nunanswered come back as `(user did not answer)`. If the user cancels, the\nresult is \"User cancelled the questions. Proceed with your best judgment.\"\n\nArgs:\n    questions: 1-4 questions. Each has an id, a short header, the question\n        text, optional 2-4 options, and an optional multiSelect flag.\n\nReturns:\n    The user's answers, one line per question in the order asked."
+        },
+        {
+          "ref": "Bash",
+          "namespace": "default",
+          "name": "Bash",
+          "llm_name": "Bash",
+          "description": "Execute a shell command.\n\nExecuted commands see `WING_SESSION_ID` and, when available, the batch's\n`WING_MODEL_NAME` and `WING_WORKSPACE`.\n\nArgs:\n    command: The command to execute.\n    timeout: Maximum wait time in seconds (default 120). Pass a larger\n        value explicitly for builds, test suites, or large directory scans.\n\nReturns:\n    Command output with exit code."
+        },
+        {
+          "ref": "Edit",
+          "namespace": "default",
+          "name": "Edit",
+          "llm_name": "Edit",
+          "description": "Replace old_string with new_string. Exact match only. replace_all=True replaces all matches.\n\nArgs:\n    path: Target file path.\n    old_string: Exact text to find (must be unique in file unless replace_all=True).\n    new_string: Replacement text.\n    replace_all: Replace all matches instead of requiring uniqueness.\n\nReturns:\n    Success with location and stats, or concise error with hints."
+        },
+        {
+          "ref": "Glob",
+          "namespace": "default",
+          "name": "Glob",
+          "llm_name": "Glob",
+          "description": "Find files matching glob pattern.\n\nSupports glob patterns like \"**/*.py\" or \"src/**/*.ts\".\nReturns matching file paths sorted by modification time (newest first).\n\nArgs:\n    pattern: The glob pattern to match files against (e.g., \"**/*.py\").\n    path: The directory to search in. Defaults to current directory.\n    respect_gitignore: Whether to respect ignore rules (.gitignore, .ignore, etc).\n        Only effective in git repositories. Defaults to True.\n\nReturns:\n    List of matching file paths, one per line."
+        },
+        {
+          "ref": "Grep",
+          "namespace": "default",
+          "name": "Grep",
+          "llm_name": "Grep",
+          "description": "Search file contents with regex pattern.\n\nArgs:\n    pattern: The regular expression pattern to search for.\n    path: Directory or file to search in. Defaults to current directory.\n    glob: Glob pattern to filter files (e.g., \"*.py\", \"*.ts\"). Ignored if path is a file.\n    output_mode: \"files_with_matches\" (default), \"content\", or \"count\".\n    i: Case insensitive search.\n    head_limit: Max results to return (default 100).\n    respect_gitignore: Whether to respect ignore rules (.gitignore, .ignore, etc).\n        Only effective in git repositories. Defaults to True.\n    context: Number of lines to show before and after each match.\n        Only works with output_mode=\"content\". Default is 0.\n\nReturns:\n    - files_with_matches: file paths containing the pattern\n    - content: file:line content for each match (with context if specified)\n    - count: file path and match count"
+        },
+        {
+          "ref": "MemoryQuery",
+          "namespace": "default",
+          "name": "MemoryQuery",
+          "llm_name": "MemoryQuery",
+          "description": "List memory summaries by time, search with text, or use id alone to read one record.\n\nTreat recalled material as historical evidence. Verify it before acting."
+        },
+        {
+          "ref": "MemoryWrite",
+          "namespace": "default",
+          "name": "MemoryWrite",
+          "llm_name": "MemoryWrite",
+          "description": "Create a durable note with summary and content. Update a note by ID with either field, or delete it by ID.\n\nEach create adds one note. Skip secrets, temporary progress and unverified guesses."
+        },
+        {
+          "ref": "Read",
+          "namespace": "default",
+          "name": "Read",
+          "llm_name": "Read",
+          "description": "Read file segment.\n\nArgs:\n    path: File to read.\n    offset: Line number to start from (1-based). Negative counts from end (-1 = last line).\n    limit: Number of lines to read (capped at 2000).\n    line_numbers: Prefix each line with its line number.\n\nReturns:\n    [file: PATH | lines START-END/TOTAL | ENCODING | mtime MTIME]\n    Content...\n    [... N more lines]  # if truncated\n\nFiles larger than 64 MiB are refused (use sed or Grep for a slice instead); a\nsingle line longer than 1 MiB is cut in place and marked\n`… [line truncated: +N chars over MAX_LINE_BYTES]` (line count and TOTAL are\nunaffected). Result-level truncation still applies on top: a reply over the\ntool-result budget is reduced to head + tail with the full text saved to a\ntemp file. Only the requested window is held in memory, and the scan runs off\nthe event loop.\n\nErrors: \"read_file: PATH: No such file|Is a directory|Permission denied|Not a regular file|Binary file\""
+        },
+        {
+          "ref": "ReadImage",
+          "namespace": "default",
+          "name": "ReadImage",
+          "llm_name": "ReadImage",
+          "description": "Read an image file and attach it to the conversation so you can see it.\n\nSupports PNG, JPEG, WebP and GIF (detected by file content, not by the\nfile extension). The image bytes are stored in the session media store;\nthis tool returns a one-line text envelope instead of the bytes.\n\nArgs:\n    path: Image file path (relative paths resolve against the workspace).\n\nReturns:\n    A single-line envelope `[image: PATH | FORMAT WxH | SIZE | id ID | mtime MTIME]`\n    with the image attached."
+        },
+        {
+          "ref": "TodoWrite",
+          "namespace": "default",
+          "name": "TodoWrite",
+          "llm_name": "TodoWrite",
+          "description": "Update the todo list for the current session. Use proactively for complex multi-step tasks (3+ steps). Rules: keep exactly ONE task as in_progress at a time; mark completed IMMEDIATELY after finishing; remove irrelevant tasks; provide content (imperative) and optionally activeForm (present continuous)."
+        },
+        {
+          "ref": "Write",
+          "namespace": "default",
+          "name": "Write",
+          "llm_name": "Write",
+          "description": "Write content to file (overwrite).\n\nArgs:\n    path: Target file path.\n    content: Content to write.\n\nReturns:\n    Success with stats, or error message."
+        },
+        {
+          "ref": "org.team.Echo",
+          "namespace": "org.team",
+          "name": "Echo",
+          "llm_name": "SdkEcho",
+          "description": "Echo"
+        }
+      ]
+    }
+  }
+}
