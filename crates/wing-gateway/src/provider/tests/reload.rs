@@ -552,7 +552,13 @@ async fn anthropic_usage_through_message_stop_and_session_only_logs_are_authorit
     let mut server = Server::start([
         reply,
         Reply::json(json!({"error":{"message":"model not found"}}), 400),
-        Reply::json(json!({"error":{"message":"model not found"}}), 400),
+        Reply::json(
+            json!({
+                "error":{"type":"overloaded_error","message":SECRET},
+                "content":[{"type":"text","text":"sync body"}], "usage":{"input_tokens":19},
+            }),
+            200,
+        ),
     ])
     .await;
     struct Sample(Mutex<Option<(Duration, Duration)>>);
@@ -624,12 +630,13 @@ async fn anthropic_usage_through_message_stop_and_session_only_logs_are_authorit
         }
         let mut plain = request("without request", vec![]);
         plain.session_id = Some("plain-only".into());
+        plain.stream = false;
         let mut call = provider
             .generate_observed(plain, None, CancellationToken::new())
             .instrument(tracing::info_span!("ordinary_parent"))
             .await
             .unwrap();
-        while next_observed(&mut call).await.is_some() {}
+        text_result(&mut call, "sync body").await;
     }
     .await;
     let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
@@ -649,6 +656,16 @@ async fn anthropic_usage_through_message_stop_and_session_only_logs_are_authorit
         "{text}"
     );
     assert!(begin[2].contains("[plain-only]"), "{text}");
+    let warnings: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("error in a successful model response"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{text}");
+    assert!(
+        warnings[0].contains("[plain-only]") && warnings[0].contains("overloaded"),
+        "{text}"
+    );
+    assert!(!text.contains(SECRET));
 }
 
 #[tokio::test]
