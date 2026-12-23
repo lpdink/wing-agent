@@ -1,4 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    fs::{File, OpenOptions},
+    io::{self, Read, Seek},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
@@ -29,9 +35,18 @@ use super::{
 const MAX_REGISTRATION_BYTES: usize = 256 * 1024;
 const UPLOAD_SLOTS: usize = 4;
 const MEDIA_READ_SLOTS: usize = 8;
-const WORK_SLOTS: usize = 8;
+const SDK_SLOTS: usize = 4;
+const WORKSPACE_LIST_SLOTS: usize = 4;
+const WORKSPACE_OPEN_SLOTS: usize = 8;
 const BODY_DEADLINE: Duration = Duration::from_secs(90);
-const MAX_UPLOAD_BYTES: u64 = 256 * 1024 * 1024;
+const UPLOAD_CHUNK: usize = 64 * 1024;
+
+mod payload {
+    include!("../builtin/image/payload.rs");
+}
+#[cfg(test)]
+#[path = "routes/repair_tests.rs"]
+mod repair_tests;
 
 /// Mount behind S0's authentication and role middleware, including the raw-media query-key policy.
 pub fn routes(
@@ -40,17 +55,34 @@ pub fn routes(
     sessions: Arc<dyn SessionAccess>,
     config: Arc<dyn ConfigSource>,
 ) -> Router {
-    let state = RouteState {
+    router(route_state(host, builtins, sessions, config))
+}
+
+fn route_state(
+    host: Arc<Host>,
+    builtins: Arc<[ToolDefinition]>,
+    sessions: Arc<dyn SessionAccess>,
+    config: Arc<dyn ConfigSource>,
+) -> RouteState {
+    RouteState {
         host,
         builtins,
         sessions,
         config,
         uploads: Arc::new(Semaphore::new(UPLOAD_SLOTS)),
         media_reads: Arc::new(Semaphore::new(MEDIA_READ_SLOTS)),
-        blocking: Arc::new(Semaphore::new(WORK_SLOTS)),
+        registrations: Arc::new(Semaphore::new(SDK_SLOTS)),
+        sdk_work: Arc::new(Semaphore::new(SDK_SLOTS)),
+        workspace_lists: Arc::new(Semaphore::new(WORKSPACE_LIST_SLOTS)),
+        workspace_open: Arc::new(Semaphore::new(WORKSPACE_OPEN_SLOTS)),
+        media_open: Arc::new(Semaphore::new(MEDIA_READ_SLOTS)),
+        media_read_io: Arc::new(Semaphore::new(MEDIA_READ_SLOTS)),
         workspace_reads: Arc::new(Semaphore::new(64)),
         workspace_read_io: Arc::new(Semaphore::new(8)),
-    };
+    }
+}
+
+fn router(state: RouteState) -> Router {
     Router::new()
         .route("/api/tools/register", post(register))
         .route("/api/tools", get(list_tools).head(method_not_allowed))
@@ -88,7 +120,12 @@ pub(super) struct RouteState {
     config: Arc<dyn ConfigSource>,
     uploads: Arc<Semaphore>,
     media_reads: Arc<Semaphore>,
-    blocking: Arc<Semaphore>,
+    registrations: Arc<Semaphore>,
+    sdk_work: Arc<Semaphore>,
+    pub workspace_lists: Arc<Semaphore>,
+    pub workspace_open: Arc<Semaphore>,
+    media_open: Arc<Semaphore>,
+    media_read_io: Arc<Semaphore>,
     pub workspace_reads: Arc<Semaphore>,
     pub workspace_read_io: Arc<Semaphore>,
 }
@@ -188,14 +225,24 @@ pub(super) fn permit(slots: &Arc<Semaphore>, area: &str) -> HttpResult<OwnedSema
 impl RouteState {
     pub async fn blocking<T: Send + 'static>(
         &self,
+        slots: &Arc<Semaphore>,
+        area: &str,
         job: impl FnOnce() -> HttpResult<T> + Send + 'static,
     ) -> HttpResult<T> {
-        let permit = permit(&self.blocking, "tool I/O")?;
+        let permit = permit(slots, area)?;
+        self.run_io(move || {
+            let _permit = permit;
+            job()
+        })
+        .await
+    }
+
+    async fn run_io<T: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> HttpResult<T> + Send + 'static,
+    ) -> HttpResult<T> {
         self.host
-            .spawn_io(move || {
-                let _permit = permit;
-                job()
-            })
+            .spawn_io(job)
             .map_err(|error| RouteError::new(StatusCode::SERVICE_UNAVAILABLE, error.detail))?
             .await
             .map_err(|err| {
@@ -254,7 +301,7 @@ async fn register(State(state): State<RouteState>, request: Request) -> HttpResu
     let generation = client_id
         .as_deref()
         .and_then(|id| state.host.registration_generation(id));
-    let _permit = permit(&state.uploads, "tool registration")?;
+    let _permit = permit(&state.registrations, "tool registration")?;
     let json_content = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -280,7 +327,9 @@ async fn register(State(state): State<RouteState>, request: Request) -> HttpResu
     .await?;
     let payload_bytes = body.len();
     let (client_id, definitions) = state
-        .blocking(move || parse_definitions(client_id, body, json_content))
+        .blocking(&state.sdk_work, "tool registry", move || {
+            parse_definitions(client_id, body, json_content)
+        })
         .await?;
     let generation = generation.ok_or_else(|| {
         RouteError::bad(format!(
@@ -528,7 +577,7 @@ fn parse_required(value: &Value) -> HttpResult<Value> {
 async fn list_tools(State(state): State<RouteState>) -> HttpResult<Response> {
     let work = state.clone();
     state
-        .blocking(move || {
+        .blocking(&state.sdk_work, "tool registry", move || {
             let remote = work.host.definition_handles();
             let mut tools: Vec<_> = work
                 .builtins
@@ -550,21 +599,28 @@ async fn list_tools(State(state): State<RouteState>) -> HttpResult<Response> {
         .await
 }
 
+fn declared_size(request: &Request) -> Option<u64> {
+    request
+        .headers()
+        .get(header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+fn body_timeout() -> RouteError {
+    RouteError::new(StatusCode::GATEWAY_TIMEOUT, "request body timed out")
+}
+
 async fn read_body(
     request: Request,
     max: u64,
     too_large: impl Fn(u64) -> RouteError,
 ) -> HttpResult<Bytes> {
-    let declared = request
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok());
-    if let Some(declared) = declared.filter(|&size| size > max) {
+    if let Some(declared) = declared_size(&request).filter(|&size| size > max) {
         return Err(too_large(declared));
-    }
-    if declared.is_some_and(|size| size > MAX_UPLOAD_BYTES) {
-        return Err(upload_capacity());
     }
     let mut body = request.into_body();
     tokio::time::timeout(BODY_DEADLINE, async {
@@ -576,22 +632,87 @@ async fn read_body(
                 if len > max {
                     return Err(too_large(len));
                 }
-                if len > MAX_UPLOAD_BYTES {
-                    return Err(upload_capacity());
-                }
                 content.extend_from_slice(&bytes);
             }
         }
         Ok(content.freeze())
     })
     .await
-    .map_err(|_| RouteError::new(StatusCode::GATEWAY_TIMEOUT, "request body timed out"))?
+    .map_err(|_| body_timeout())?
 }
 
-fn upload_capacity() -> RouteError {
+async fn stage_upload(
+    state: &RouteState,
+    request: Request,
+    max: u64,
+    slot: &Arc<OwnedSemaphorePermit>,
+    too_large: impl Fn(u64) -> RouteError,
+) -> HttpResult<Bytes> {
+    let declared = declared_size(&request);
+    if let Some(declared) = declared.filter(|&size| size > max) {
+        return Err(too_large(declared));
+    }
+    let mut body = request.into_body();
+    tokio::time::timeout(BODY_DEADLINE, async {
+        let mut content = payload::Payload::default();
+        let mut pending = BytesMut::with_capacity(UPLOAD_CHUNK);
+        let mut size = 0u64;
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|_| RouteError::bad("cannot read request body"))?;
+            let Ok(bytes) = frame.into_data() else {
+                continue;
+            };
+            size = size.saturating_add(bytes.len() as u64);
+            if size > max {
+                return Err(too_large(size));
+            }
+            for chunk in bytes.chunks(UPLOAD_CHUNK) {
+                pending.extend_from_slice(chunk);
+                if pending.len() >= UPLOAD_CHUNK {
+                    let piece = pending.split().freeze();
+                    content = append_upload(state, slot, content, piece).await?;
+                }
+            }
+        }
+        if declared.is_some_and(|declared| declared != size) {
+            return Err(RouteError::bad(
+                "request body length does not match Content-Length",
+            ));
+        }
+        let slot = slot.clone();
+        state
+            .run_io(move || {
+                let _slot = slot;
+                content.push(&pending).map_err(staging_error)?;
+                content.finish().map_err(staging_error)
+            })
+            .await
+    })
+    .await
+    .map_err(|_| body_timeout())?
+}
+
+async fn append_upload(
+    state: &RouteState,
+    slot: &Arc<OwnedSemaphorePermit>,
+    mut content: payload::Payload,
+    bytes: Bytes,
+) -> HttpResult<payload::Payload> {
+    let slot = slot.clone();
+    state
+        .run_io(move || {
+            let _slot = slot;
+            content.push(&bytes).map_err(staging_error)?;
+            Ok(content)
+        })
+        .await
+}
+
+fn staging_error(error: io::Error) -> RouteError {
+    tracing::warn!(%error, "could not stage session upload");
     RouteError::new(
         StatusCode::SERVICE_UNAVAILABLE,
-        "upload exceeds gateway buffer capacity",
+        "could not stage session upload",
     )
 }
 
@@ -700,9 +821,9 @@ async fn upload_file(
     let _cancel_on_drop = cancel.clone().drop_guard();
     let initial = resources(&state, &session_id, &cancel).await?;
     let name = file_name(query_value(&query, "name"))?;
-    let _permit = permit(&state.uploads, "session upload")?;
+    let slot = Arc::new(permit(&state.uploads, "session upload")?);
     let limit = upload_config(&*state.config, "files", "max_bytes", 67_108_864)?;
-    let data = read_body(request, limit, |size| {
+    let data = stage_upload(&state, request, limit, &slot, |size| {
         size_error(size, limit, "file", "files")
     })
     .await?;
@@ -734,9 +855,9 @@ async fn upload_media(
     let cancel = CancellationToken::new();
     let _cancel_on_drop = cancel.clone().drop_guard();
     let initial = resources(&state, &session_id, &cancel).await?;
-    let permit = permit(&state.uploads, "session upload")?;
+    let slot = Arc::new(permit(&state.uploads, "session upload")?);
     let limit = upload_config(&*state.config, "images", "max_bytes", 4_718_592)?;
-    let data = read_body(request, limit, |size| {
+    let data = stage_upload(&state, request, limit, &slot, |size| {
         size_error(size, limit, "image", "images")
     })
     .await?;
@@ -747,10 +868,10 @@ async fn upload_media(
     if data.len() as u64 > limit {
         return Err(size_error(data.len() as u64, limit, "image", "images"));
     }
-    let (media, data, _permit) = state
-        .blocking(move || {
+    let (media, data, _slot) = state
+        .run_io(move || {
             let media = media::upload_ref(&data, name, edge)?;
-            Ok((media, data, permit))
+            Ok((media, data, slot))
         })
         .await?;
     let bytes = data.len();
@@ -773,24 +894,70 @@ async fn read_media(State(state): State<RouteState>, query: RawQuery) -> HttpRes
         return Err(RouteError::missing("media not found"));
     }
     let permit = permit(&state.media_reads, "media read")?;
-    let data = session
+    let path = session
         .files
-        .read(&id, &cancel)
+        .path(&id, &cancel)
         .await
-        .map_err(upload_write_error)?
-        .ok_or_else(|| RouteError::missing("media not found"))?;
-    let mime = media::mime(&data).unwrap_or("application/octet-stream");
-    let len = data.len();
-    let task = state
-        .host
-        .admit()
-        .map_err(|error| RouteError::new(StatusCode::SERVICE_UNAVAILABLE, error.detail))?;
-    let body = Body::from_stream(async_stream::stream! {
-        let (_permit, _task) = (permit, task);
-        for start in (0..len).step_by(64 * 1024) {
-            yield Ok::<_, std::io::Error>(data.slice(start..(start + 64 * 1024).min(len)));
+        .map_err(upload_write_error)?;
+    let path = match path {
+        Some(path) => Some(path),
+        None => {
+            if !session
+                .files
+                .media_exists(&id, &cancel)
+                .await
+                .map_err(upload_write_error)?
+            {
+                return Err(RouteError::missing("media not found"));
+            }
+            session
+                .files
+                .path(&id, &cancel)
+                .await
+                .map_err(upload_write_error)?
         }
-    });
+    };
+    let task = state.host.admit()?;
+    let (mime, len, body) = if let Some(path) = path {
+        let opened = path.clone();
+        let (file, len, mime, permit, task) = state
+            .blocking(&state.media_open, "media open", move || {
+                let (file, len, mime) = open_media(&opened)?;
+                Ok((file, len, mime, permit, task))
+            })
+            .await?;
+        if session
+            .files
+            .path(&id, &cancel)
+            .await
+            .map_err(upload_write_error)?
+            .as_deref()
+            != Some(path.as_path())
+        {
+            return Err(RouteError::missing("media not found"));
+        }
+        (
+            mime,
+            len,
+            workspace::asset_body(file, len, permit, task, state.media_read_io),
+        )
+    } else {
+        let data = session
+            .files
+            .read(&id, &cancel)
+            .await
+            .map_err(upload_write_error)?
+            .ok_or_else(|| RouteError::missing("media not found"))?;
+        let mime = media::mime(&data).unwrap_or("application/octet-stream");
+        let len = data.len();
+        let body = Body::from_stream(async_stream::stream! {
+            let (_permit, _task) = (permit, task);
+            for start in (0..len).step_by(UPLOAD_CHUNK) {
+                yield Ok::<_, io::Error>(data.slice(start..(start + UPLOAD_CHUNK).min(len)));
+            }
+        });
+        (mime, len as u64, body)
+    };
     Ok(Response::builder()
         .header(header::CONTENT_TYPE, mime)
         .header(header::CONTENT_LENGTH, len)
@@ -802,4 +969,41 @@ async fn read_media(State(state): State<RouteState>, query: RawQuery) -> HttpRes
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(body)
         .expect("valid media headers"))
+}
+
+fn open_media(path: &Path) -> HttpResult<(File, u64, &'static str)> {
+    let error = |error: io::Error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            RouteError::missing("media not found")
+        } else {
+            RouteError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("storage I/O: {error}"),
+            )
+        }
+    };
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path).map_err(error)?;
+    let meta = file.metadata().map_err(error)?;
+    if !meta.is_file() {
+        return Err(RouteError::new(
+            StatusCode::CONFLICT,
+            "storage entry is not a regular file",
+        ));
+    }
+    let mut head = [0; 12];
+    let head_len = meta.len().min(head.len() as u64) as usize;
+    file.read_exact(&mut head[..head_len]).map_err(error)?;
+    file.rewind().map_err(error)?;
+    Ok((
+        file,
+        meta.len(),
+        media::mime(&head[..head_len]).unwrap_or("application/octet-stream"),
+    ))
 }

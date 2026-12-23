@@ -19,7 +19,8 @@ const READ_MAX: usize = 64 << 20;
 const LINE_MAX: usize = 1 << 20;
 const MUTATION_MAX: usize = 16 << 20;
 const EDIT_DIFF_MAX: usize = 16 << 20;
-const MAX_REPLACEMENTS: usize = 4096;
+const MAX_EDIT_FACTS: usize = 8192;
+const WRITE_PREVIEW: usize = 64 * 1024;
 
 pub(super) async fn execute(
     state: Arc<State>,
@@ -472,12 +473,10 @@ fn mutate(
         Err(error) if error.kind() == io::ErrorKind::NotFound && tool == Tool::Write => None,
         Err(error) => return Err(io_error(error)),
     };
-    let old = if metadata.is_some() {
-        read_limited(target, tool, cancel)?
-            .map(|text| text.replace("\r\n", "\n").replace('\r', "\n"))
-    } else {
-        None
-    };
+    let mut snapshot = metadata
+        .as_ref()
+        .map(|expected| Snapshot::open(path, target, expected, tool))
+        .transpose()?;
     let shown = path.to_string_lossy();
     let (mutation, text) = if tool == Tool::Write {
         let new = args.text("content");
@@ -486,28 +485,40 @@ fn mutate(
         }
         let bytes = new.len();
         let lines = python_lines(new).count();
-        let content = if metadata.is_some() {
-            let old_count = old
-                .as_deref()
-                .map(|text| python_lines(text).count())
-                .unwrap_or(0);
-            format!("write: ok (overwritten)\n  {old_count} → {lines} lines, {bytes} bytes")
+        let old = snapshot
+            .as_mut()
+            .map(|file| file.write_preview(path, cancel))
+            .transpose()?
+            .flatten();
+        let mut content = if snapshot.is_some() {
+            let count = old.as_ref().map_or(0, |old| old.lines);
+            format!("write: ok (overwritten)\n  {count} → {lines} lines, {bytes} bytes")
         } else {
             format!("write: ok (created)\n  {lines} lines, {bytes} bytes")
         };
+        if old.as_ref().is_some_and(|old| old.partial) {
+            content.push_str(
+                "\n  Diff shows only the first 64 KiB of the previous file (at a UTF-8 boundary).",
+            );
+        }
+        let before = old.as_ref().map(|old| old.text.as_str());
         (
             Mutation {
                 success: true,
                 content,
-                facts: vec![diff(&shown, id, old.as_deref(), new, 1, 1)],
+                facts: vec![diff(&shown, id, before, new, 1, 1)],
             },
             new.to_owned(),
         )
     } else {
-        let old = old.expect("Edit read an existing file");
+        let old = snapshot
+            .as_mut()
+            .expect("Edit opened its target")
+            .edit_text(path, cancel)?;
         edit(&shown, id, &old, args, cancel)?
     };
-    atomic_write(path, target, metadata.as_ref(), &text, cancel)?;
+    let staged = StagedWrite::prepare(path, target, snapshot.as_ref(), &text, cancel)?;
+    staged.commit(path, target, snapshot.as_ref(), cancel)?;
     Ok(mutation)
 }
 
@@ -685,40 +696,198 @@ fn canonical_missing(path: &Path) -> io::Result<PathBuf> {
     Err(io::ErrorKind::NotFound.into())
 }
 
-fn read_limited(path: &Path, tool: Tool, cancel: &CancellationToken) -> ToolResult<Option<String>> {
-    let too_large = || {
-        rejected(format!(
-            "{}: previous file exceeds 16 MiB",
-            if tool == Tool::Write { "write" } else { "edit" }
-        ))
-    };
-    let (file, meta) = match regular_file(path) {
-        Ok(file) => file,
-        Err(_) if tool == Tool::Write => return Ok(None),
-        Err(error) => return Err(mutation_error(tool, path, &error)),
-    };
-    if meta.len() > MUTATION_MAX as u64 {
-        return Err(too_large());
-    }
-    let mut bytes = Vec::new();
-    let mut file = file.take(MUTATION_MAX as u64 + 1);
-    let mut chunk = vec![0; 65_536];
-    loop {
-        check_cancel(cancel)?;
-        match file.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(count) => bytes.extend_from_slice(&chunk[..count]),
-            Err(_) if tool == Tool::Write => return Ok(None),
-            Err(error) => return Err(mutation_error(tool, path, &error)),
+struct Snapshot {
+    file: File,
+    revision: Metadata,
+    readable: bool,
+}
+
+impl Snapshot {
+    fn open(path: &Path, target: &Path, expected: &Metadata, tool: Tool) -> ToolResult<Self> {
+        let error = |error: io::Error| mutation_error(tool, path, &error);
+        let (file, readable) = match mutation_file(target, false) {
+            Ok(file) => (file, true),
+            Err(e) if tool == Tool::Write && e.kind() == io::ErrorKind::PermissionDenied => {
+                (mutation_file(target, true).map_err(error)?, false)
+            }
+            Err(e) => return Err(error(e)),
+        };
+        let revision = file.metadata().map_err(error)?;
+        require_regular(&revision).map_err(error)?;
+        if !same_revision(expected, &revision) {
+            return Err(changed_target(path));
         }
+        Ok(Self {
+            file,
+            revision,
+            readable,
+        })
     }
-    if bytes.len() > MUTATION_MAX {
-        return Err(too_large());
+
+    fn edit_text(&mut self, path: &Path, cancel: &CancellationToken) -> ToolResult<String> {
+        if self.revision.len() > MUTATION_MAX as u64 {
+            return Err(rejected("edit: previous file exceeds 16 MiB"));
+        }
+        let mut bytes = Vec::new();
+        let mut input = (&mut self.file).take(self.revision.len());
+        let mut chunk = [0; 65_536];
+        loop {
+            check_cancel(cancel)?;
+            let size = input
+                .read(&mut chunk)
+                .map_err(|e| mutation_error(Tool::Edit, path, &e))?;
+            if size == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..size]);
+        }
+        if bytes.len() as u64 != self.revision.len() {
+            return Err(changed_target(path));
+        }
+        let text = String::from_utf8(bytes)
+            .map_err(|error| rejected(format!("edit: {}: {error}", path.display())))?;
+        Ok(normalize_newlines(text))
     }
-    match String::from_utf8(bytes) {
-        Ok(text) => Ok(Some(text)),
-        Err(_) if tool == Tool::Write => Ok(None),
-        Err(error) => Err(rejected(format!("edit: {}: {error}", path.display()))),
+
+    fn write_preview(
+        &mut self,
+        path: &Path,
+        cancel: &CancellationToken,
+    ) -> ToolResult<Option<Preview>> {
+        if !self.readable {
+            return Ok(None);
+        }
+        let partial = self.revision.len() > MUTATION_MAX as u64;
+        let cap = if partial {
+            WRITE_PREVIEW
+        } else {
+            self.revision.len() as usize
+        };
+        let mut input = (&mut self.file).take(self.revision.len());
+        let mut bytes = [0; 65_536 + 3];
+        let mut trailing = 0;
+        let mut scanned = 0;
+        let mut prefix = String::new();
+        let mut prefix_complete = false;
+        let mut lines = 0;
+        let mut last = None;
+        loop {
+            check_cancel(cancel)?;
+            let size = match input.read(&mut bytes[trailing..]) {
+                Ok(0) => break,
+                Ok(size) => size,
+                Err(_) => return Ok(None),
+            };
+            scanned += size as u64;
+            let available = &bytes[..trailing + size];
+            let text = match std::str::from_utf8(available) {
+                Ok(text) => text,
+                Err(error) if error.error_len().is_none() => {
+                    std::str::from_utf8(&available[..error.valid_up_to()])
+                        .expect("validated UTF-8 prefix")
+                }
+                Err(_) => return Ok(None),
+            };
+            if !prefix_complete {
+                let end =
+                    text.floor_char_boundary(cap.saturating_sub(prefix.len()).min(text.len()));
+                prefix.push_str(&text[..end]);
+                prefix_complete = end < text.len() || prefix.len() == cap;
+            }
+            for ch in text.chars() {
+                if line_end(ch) && !(ch == '\n' && last == Some('\r')) {
+                    lines += 1;
+                }
+                last = Some(ch);
+            }
+            let complete = text.len();
+            trailing = available.len() - complete;
+            bytes.copy_within(complete..complete + trailing, 0);
+        }
+        if scanned != self.revision.len() {
+            return Err(changed_target(path));
+        }
+        if trailing != 0 {
+            return Ok(None);
+        }
+        if last.is_some_and(|ch| !line_end(ch)) {
+            lines += 1;
+        }
+        Ok(Some(Preview {
+            text: normalize_newlines(prefix),
+            lines,
+            partial,
+        }))
+    }
+}
+
+struct Preview {
+    text: String,
+    lines: usize,
+    partial: bool,
+}
+
+fn normalize_newlines(text: String) -> String {
+    if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        text
+    }
+}
+
+fn changed_target(path: &Path) -> super::Failure {
+    GatewayError::new(
+        ErrorKind::Conflict,
+        format!(
+            "write target changed for '{}'; reread it before retrying",
+            path.display()
+        ),
+    )
+    .into()
+}
+
+fn mutation_file(target: &Path, write: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(!write).write(write);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    options.open(target)
+}
+
+fn same_revision(a: &Metadata, b: &Metadata) -> bool {
+    if !a.is_file() || !b.is_file() || a.len() != b.len() || a.modified().ok() != b.modified().ok()
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (
+            a.dev(),
+            a.ino(),
+            a.mode(),
+            a.uid(),
+            a.gid(),
+            a.nlink(),
+            a.ctime(),
+            a.ctime_nsec(),
+        ) == (
+            b.dev(),
+            b.ino(),
+            b.mode(),
+            b.uid(),
+            b.gid(),
+            b.nlink(),
+            b.ctime(),
+            b.ctime_nsec(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        a.created().ok() == b.created().ok() && a.permissions() == b.permissions()
     }
 }
 
@@ -761,12 +930,7 @@ fn edit(
             check_cancel(cancel)?;
         }
         count += 1;
-        if all && count > MAX_REPLACEMENTS {
-            return Err(rejected(
-                "edit: too many replacements (maximum 4096 per call)",
-            ));
-        }
-        if all || count <= 5 {
+        if count <= 5 {
             positions.push(at);
         }
     }
@@ -798,33 +962,42 @@ fn edit(
     }
     let mut text = String::with_capacity(size);
     let mut previous = 0;
-    let mut new_positions = Vec::with_capacity(positions.len());
-    for &at in &positions {
+    for (at, _) in old.match_indices(needle) {
+        check_cancel(cancel)?;
         text.push_str(&old[previous..at]);
-        new_positions.push(text.len());
         text.push_str(replacement);
         previous = at + needle.len();
     }
     text.push_str(&old[previous..]);
-    let new_lines = LineIndex::new(&text);
-    let mut bytes = 0usize;
-    let mut facts = Vec::with_capacity(positions.len());
-    for (&at, new_at) in positions.iter().zip(new_positions) {
-        check_cancel(cancel)?;
-        let (before, old_line) = old_lines.window(at, needle.len());
-        let (after, new_line) = new_lines.window(new_at, replacement.len());
-        bytes = bytes.saturating_add(before.len() + after.len());
-        if bytes > EDIT_DIFF_MAX {
-            return Err(rejected("edit: total diff windows exceed 16 MiB"));
+    let mut facts = Vec::new();
+    if count <= MAX_EDIT_FACTS {
+        let new_lines = LineIndex::new(&text);
+        let mut bytes = 0usize;
+        let mut delta = 0isize;
+        for (at, _) in old.match_indices(needle) {
+            check_cancel(cancel)?;
+            let new_at = at.saturating_add_signed(delta);
+            delta += replacement.len() as isize - needle.len() as isize;
+            let (before, old_line) = old_lines.window(at, needle.len());
+            let (after, new_line) = new_lines.window(new_at, replacement.len());
+            bytes += before.len() + after.len();
+            if bytes > EDIT_DIFF_MAX {
+                return Err(rejected(
+                    "edit: too many replacements for the diff budget (total diff windows exceed 16 MiB)",
+                ));
+            }
+            facts.push(diff(
+                path,
+                id,
+                Some(&diff_text(before)),
+                &diff_text(after),
+                old_line,
+                new_line,
+            ));
         }
-        facts.push(diff(
-            path,
-            id,
-            Some(&diff_text(before)),
-            &diff_text(after),
-            old_line,
-            new_line,
-        ));
+    }
+    if facts.is_empty() {
+        facts.push(diff(path, id, Some(old), &text, 1, 1));
     }
     let old_total = python_lines(old).count();
     let new_total = python_lines(&text).count();
@@ -897,64 +1070,94 @@ fn write_error(path: &Path, error: &io::Error) -> super::Failure {
     ))
 }
 
-fn atomic_write(
-    path: &Path,
-    target: &Path,
-    old: Option<&Metadata>,
-    text: &str,
-    cancel: &CancellationToken,
-) -> ToolResult<()> {
-    let write_error = |error: io::Error| write_error(path, &error);
-    let parent = target
-        .parent()
-        .ok_or_else(|| rejected("cannot write filesystem root"))?;
-    check_cancel(cancel)?;
-    let mut directories = CreatedDirectories::default();
-    directories.create(parent, cancel)?;
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".wing-write-");
-    if old.is_some() {
-        let mut options = OpenOptions::new();
-        options.write(true);
+struct StagedWrite {
+    temporary: tempfile::NamedTempFile,
+    directories: CreatedDirectories,
+}
+
+impl StagedWrite {
+    fn prepare(
+        path: &Path,
+        target: &Path,
+        old: Option<&Snapshot>,
+        text: &str,
+        cancel: &CancellationToken,
+    ) -> ToolResult<Self> {
+        let error = |error: io::Error| write_error(path, &error);
+        let parent = target
+            .parent()
+            .ok_or_else(|| rejected("cannot write filesystem root"))?;
+        check_cancel(cancel)?;
+        let mut directories = CreatedDirectories::default();
+        directories.create(parent, cancel)?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".wing-write-");
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-        }
-        let existing = options.open(target).map_err(write_error)?;
-        require_regular(&existing.metadata().map_err(write_error)?).map_err(write_error)?;
-    } else {
-        #[cfg(unix)]
-        {
+        if old.is_none() {
             use std::os::unix::fs::PermissionsExt;
             builder.permissions(fs::Permissions::from_mode(0o666));
         }
+        let mut temporary = builder.tempfile_in(parent).map_err(error)?;
+        for chunk in text.as_bytes().chunks(65_536) {
+            check_cancel(cancel)?;
+            temporary.write_all(chunk).map_err(error)?;
+        }
+        if let Some(old) = old {
+            temporary
+                .as_file()
+                .set_permissions(old.revision.permissions())
+                .map_err(error)?;
+        }
+        temporary.as_file().sync_all().map_err(error)?;
+        Ok(Self {
+            temporary,
+            directories,
+        })
     }
-    let mut temporary = builder.tempfile_in(parent).map_err(write_error)?;
-    for chunk in text.as_bytes().chunks(65_536) {
+
+    fn commit(
+        mut self,
+        path: &Path,
+        target: &Path,
+        old: Option<&Snapshot>,
+        cancel: &CancellationToken,
+    ) -> ToolResult<()> {
+        let error = |error: io::Error| write_error(path, &error);
         check_cancel(cancel)?;
-        temporary.write_all(chunk).map_err(write_error)?;
+        if target_path(path).ok().as_deref() != Some(target) {
+            return Err(changed_target(path));
+        }
+        if let Some(old) = old {
+            let named = fs::symlink_metadata(target).map_err(|_| changed_target(path))?;
+            if !same_revision(&old.revision, &named) {
+                return Err(changed_target(path));
+            }
+            let writable = mutation_file(target, true).map_err(error)?;
+            let pinned = old.file.metadata().map_err(error)?;
+            let current = writable.metadata().map_err(error)?;
+            if !same_revision(&old.revision, &pinned) || !same_revision(&old.revision, &current) {
+                return Err(changed_target(path));
+            }
+            check_cancel(cancel)?;
+            self.temporary.persist(target).map_err(|e| error(e.error))?;
+        } else {
+            check_cancel(cancel)?;
+            self.temporary.persist_noclobber(target).map_err(|e| {
+                if e.error.kind() == io::ErrorKind::AlreadyExists {
+                    changed_target(path)
+                } else {
+                    error(e.error)
+                }
+            })?;
+        }
+        self.directories.committed = true;
+        Ok(())
     }
-    if let Some(old) = old {
-        temporary
-            .as_file()
-            .set_permissions(old.permissions())
-            .map_err(write_error)?;
-    }
-    temporary.as_file().sync_all().map_err(write_error)?;
-    check_cancel(cancel)?;
-    if old.is_some() {
-        temporary
-            .persist(target)
-            .map_err(|error| write_error(error.error))?;
-    } else {
-        temporary
-            .persist_noclobber(target)
-            .map_err(|error| write_error(error.error))?;
-    }
-    directories.committed = true;
-    Ok(())
 }
+
+#[cfg(test)]
+#[path = "files/repair_tests.rs"]
+mod repair_tests;
 
 #[derive(Default)]
 struct CreatedDirectories {
