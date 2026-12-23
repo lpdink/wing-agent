@@ -13,7 +13,7 @@ use crate::boundary::{
 
 use super::super::{
     Factory, check_cancel, document_bytes,
-    history::{self, Journal, compute, object},
+    history::{self, Journal, object},
     stream::transport_retry_fields,
 };
 use super::{
@@ -93,7 +93,7 @@ impl Compactor {
         } = plan;
         let count = records.len();
         let original = snapshot.prefix.messages.clone();
-        snapshot.prefix.messages = compute(&self.factory.workers, cancel, move || {
+        snapshot.prefix.messages = history::compute_bulk(cancel, move || {
             Ok(original[..count + 1]
                 .iter()
                 .cloned()
@@ -168,8 +168,7 @@ impl Compactor {
             )
         })?;
         *final_usage = Some(usage.clone());
-        let messages = self.factory.workers.clone();
-        let (compact_content, format) = compute(&messages, cancel, move || {
+        let (compact_content, format) = history::compute_bulk(cancel, move || {
             let mut text = String::new();
             let mut attempted = tools;
             for block in blocks {
@@ -231,14 +230,19 @@ impl Compactor {
             }))));
         }
         check_cancel(cancel)?;
-        Ok(Candidate {
+        let mut candidate = Candidate {
             compact_content,
             start_uuid: start,
             end_uuid: end,
             usage: Some(history::usage_document(&usage)),
             timestamp: history::now().format("%Y-%m-%dT%H:%M:%S%.6f").to_string(),
             cut: Some(count),
-        })
+            memory: None,
+        };
+        if self.mode == "auto" {
+            candidate.reserve_memory()?;
+        }
+        Ok(candidate)
     }
 
     pub(super) async fn prepare_pending(
@@ -248,7 +252,7 @@ impl Compactor {
     ) -> Result<Candidate> {
         let candidate = self.generate(plan, cancel).await?;
         check_cancel(cancel)?;
-        let (candidate, data) = compute(&self.factory.workers, cancel, move || {
+        let (candidate, data) = history::compute_bulk(cancel, move || {
             let data = serde_json::to_value(&candidate).map_err(|error| {
                 GatewayError::new(
                     ErrorKind::Internal,
@@ -265,34 +269,48 @@ impl Compactor {
             Ok((candidate, data))
         })
         .await?;
-        let log = self.journal.log();
-        let candidate_id = candidate.id().to_string();
-        log.write_aux(
-            AUX_WRITE_GUARD,
-            object(json!({"discarded": candidate_id})),
-            cancel,
-        )
-        .await?;
-        let result = async {
-            log.write_aux(AUX_KEY, data, cancel).await?;
-            check_cancel(cancel)?;
-            log.delete_aux(AUX_WRITE_GUARD, &CancellationToken::new())
-                .await
-        }
-        .await;
-        if let Err(error) = result {
-            discard_guarded(log, &candidate_id)
-                .await
-                .map_err(|cleanup| {
-                    GatewayError::new(
-                        ErrorKind::WriteUncertain,
-                        format!(
-                            "pending compact write {candidate_id} could not be retired: {cleanup}"
-                        ),
-                    )
-                })?;
-            return Err(error);
-        }
+        store_pending(&self.journal, candidate.id(), data, cancel).await?;
         Ok(candidate)
     }
+}
+
+pub(super) async fn store_pending(
+    journal: &Journal,
+    candidate: uuid::Uuid,
+    data: Document,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let _writes = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(super::super::cancelled()),
+        writes = journal.aux_owner.writes.lock() => writes,
+    };
+    check_cancel(cancel)?;
+    let log = journal.log();
+    let candidate_id = candidate.to_string();
+    log.write_aux(
+        AUX_WRITE_GUARD,
+        object(json!({"discarded": candidate_id})),
+        cancel,
+    )
+    .await?;
+    let result = async {
+        log.write_aux(AUX_KEY, data, cancel).await?;
+        check_cancel(cancel)?;
+        log.delete_aux(AUX_WRITE_GUARD, &CancellationToken::new())
+            .await
+    }
+    .await;
+    if let Err(error) = result {
+        discard_guarded(log, &candidate_id)
+            .await
+            .map_err(|cleanup| {
+                GatewayError::new(
+                    ErrorKind::WriteUncertain,
+                    format!("pending compact write {candidate_id} could not be retired: {cleanup}"),
+                )
+            })?;
+        return Err(error);
+    }
+    Ok(())
 }

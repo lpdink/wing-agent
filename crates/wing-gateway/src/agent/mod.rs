@@ -856,7 +856,7 @@ impl Runtime {
         precommit: impl FnOnce() -> Result<()> + Send,
     ) -> Result<Arc<[ModelMessage]>> {
         let (records, raw, messages, estimate) =
-            compute(&self.factory.workers, cancel, move || {
+            history::compute_projection(&self.factory.workers, kind, cancel, move || {
                 let raw = records
                     .iter()
                     .filter(|row| row["role"] != "event")
