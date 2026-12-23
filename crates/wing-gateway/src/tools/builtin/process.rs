@@ -63,7 +63,8 @@ struct Process {
 impl Process {
     #[cfg(unix)]
     fn spawn(command: &mut Command) -> io::Result<Self> {
-        verify_membership(Members::Group(0))?;
+        verify_membership(Members::Group(0))
+            .map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error))?;
         // The child owns the session and its group before exec can run.
         unsafe {
             command.pre_exec(|| {
