@@ -263,7 +263,7 @@ pub(in crate::services) fn uri(params: &Value) -> String {
 async fn routes_match_base_python_wire_using_both_usage_sources() {
     let db = FileDb::fixture();
     let ops = new_ops(db.clone());
-    let (_, worker) = start(&ops.audit).await;
+    let (cancel, worker) = start(&ops.audit).await;
     let router = routes(ops.clone(), live());
     let base = fixture();
     let cases = base["usage"].as_object().unwrap();
@@ -302,7 +302,11 @@ async fn routes_match_base_python_wire_using_both_usage_sources() {
     }
     let response = get(&router, "/api/usage?since=all&group_by=day").await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(rollup::built(&db.open()).unwrap());
+    assert!(!rollup::built(&db.open()).unwrap());
+    let (_, rebuilt) = tokio::join!(ops.rollup.requested.notified(), async {
+        ops.rollup.advance(16, &cancel).await
+    });
+    assert!(rebuilt.unwrap());
     ops.audit.shutdown().await.unwrap();
     worker.await.unwrap().unwrap();
 }
@@ -361,6 +365,11 @@ async fn usage_query_errors_and_confirmed_degraded_database() {
         let actual: Value = serde_json::from_slice(&body(response).await).unwrap();
         assert_eq!(actual["totals"]["llm_calls"], 0);
     }
+    assert!(
+        !ops.metrics
+            .render(live().as_ref())
+            .contains("wing_errors_total{component=\"db\",kind=\"degraded\"}")
+    );
     ops.audit.shutdown().await.unwrap();
     worker.await.unwrap().unwrap();
 }
@@ -515,11 +524,8 @@ async fn audit_rollback_and_lost_acknowledgement_are_visible() {
     );
     assert_eq!(db.count("audit_user_message"), 5);
     db.fail_after_job.store(true, Ordering::SeqCst);
-    let uncertain = ops.audit.submit(message("root", None), &cancel).unwrap();
-    assert_eq!(
-        uncertain.committed().await.unwrap_err().kind,
-        ErrorKind::WriteUncertain
-    );
+    let recovered = ops.audit.submit(message("root", None), &cancel).unwrap();
+    recovered.committed().await.unwrap();
     assert_eq!(db.count("audit_user_message"), 6);
     assert!(ops.audit.shutdown().await.is_err());
     worker.await.unwrap().unwrap();
@@ -1399,6 +1405,12 @@ async fn usage_rejects_parallel_overflow_and_reports_unconfirmed_writes() {
     });
     let db = FileDb::new(Some(gate.clone()));
     db.open().execute_batch(BASE_DB).unwrap();
+    db.open()
+        .execute_batch(
+            "CREATE TRIGGER refuse_unknown BEFORE INSERT ON audit_user_message
+        BEGIN SELECT RAISE(ABORT, 'refused audit write'); END;",
+        )
+        .unwrap();
     let ops = new_ops(db.clone());
     let (cancel, worker) = start(&ops.audit).await;
     let router = routes(ops.clone(), live());
@@ -1827,7 +1839,7 @@ async fn real_wal_write_lock_times_out_without_commit_or_deadlock() {
 }
 
 #[tokio::test]
-async fn long_day_window_matches_base_and_dropped_bodies_release_admission() {
+async fn long_day_window_matches_base_and_idle_bodies_release_admission() {
     let db = FileDb::fixture();
     db.open()
         .pragma_update(None, "journal_mode", "WAL")
@@ -1840,7 +1852,7 @@ async fn long_day_window_matches_base_and_dropped_bodies_release_admission() {
     let url = uri(&expected["params"]);
 
     let mut parked = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..2 {
         let response = get(&router, &url).await;
         assert_eq!(response.status(), StatusCode::OK);
         parked.push(response);
@@ -1849,19 +1861,25 @@ async fn long_day_window_matches_base_and_dropped_bodies_release_admission() {
         get(&router, &url).await.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    drop(parked);
-    let response = tokio::time::timeout(Duration::from_secs(2), async {
+    assert_eq!(
+        get(&router, "/api/usage?since=all").await.status(),
+        StatusCode::OK
+    );
+    let response = tokio::time::timeout(Duration::from_secs(7), async {
         loop {
             let response = get(&router, &url).await;
             if response.status() != StatusCode::SERVICE_UNAVAILABLE {
                 break response;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
     .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    let idle = parked.pop().unwrap();
+    assert!(idle.into_body().collect().await.is_err());
+    drop(parked);
     let mut current: Value = serde_json::from_slice(&body(response).await).unwrap();
     let rows = current.as_object_mut().unwrap().remove("rows").unwrap();
     let rows = rows.as_array().unwrap();
@@ -2133,4 +2151,151 @@ async fn failed_maintenance_is_visible_while_other_storage_work_continues() {
     stop.cancel();
     owner.await.unwrap().unwrap();
     storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn usage_reads_warm_and_cold_wal_while_main_owner_is_blocked() {
+    use crate::boundary::config::Paths;
+    let db = FileDb::fixture();
+    let core = db.directory.path().to_owned();
+    let storage = Arc::new(
+        crate::storage::open(
+            Paths {
+                sessions: core.join("sessions"),
+                core,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap(),
+    );
+    let deps = real_dependencies(&storage, config(true));
+    let ops = Ops::new(deps.config.clone(), storage.db.clone(), db.read_lane(None)).unwrap();
+    let maintenance = Maintenance::new(ops.clone(), &deps, vec![storage.file.clone()]).unwrap();
+    maintenance.bind_storage(storage.clone()).unwrap();
+    let (audit_stop, audit) = start(&ops.audit).await;
+    ops.audit
+        .submit(message("root", None), &audit_stop)
+        .unwrap()
+        .committed()
+        .await
+        .unwrap();
+    let (started, holding) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let database = storage.db.clone();
+    let disk = tokio::spawn(async move {
+        database
+            .execute(
+                Box::new(move |_| {
+                    started.send(()).unwrap();
+                    blocked.recv_timeout(Duration::from_secs(4)).unwrap();
+                    Ok(())
+                }),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+    });
+    holding.await.unwrap();
+    let router = routes(ops.clone(), live());
+    let stop = CancellationToken::new();
+    let maintenance_task = tokio::spawn({
+        let stop = stop.clone();
+        async move { maintenance.run(stop).await }
+    });
+    let url = "/api/usage?since=all&until=2026-02-03&group_by=origin";
+    let compare = async {
+        let warm = body(get(&router, url).await).await;
+        db.open()
+            .execute("DELETE FROM usage_rollup_meta", [])
+            .unwrap();
+        let cold = body(get(&router, url).await).await;
+        (warm, cold)
+    };
+    let pair = tokio::time::timeout(Duration::from_millis(350), compare).await;
+    release.send(()).unwrap();
+    disk.await.unwrap();
+    let (warm, cold) = pair.expect("usage read waited for the main writer");
+    assert_eq!(warm, cold);
+    let value: Value = serde_json::from_slice(&cold).unwrap();
+    assert_eq!(value["totals"]["user_messages"], 4);
+    wait_for_metric(
+        &ops,
+        "wing_background_job_last_success_timestamp_seconds{job=\"usage-rollup\"}",
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(rollup::built(&db.open()).unwrap());
+    stop.cancel();
+    maintenance_task.await.unwrap().unwrap();
+    ops.audit.shutdown().await.unwrap();
+    audit.await.unwrap().unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_usage_skips_unattributable_buckets_without_losing_totals() {
+    let db = FileDb::fixture();
+    db.open()
+        .execute_batch(
+            "DELETE FROM usage_rollup_meta;
+        UPDATE audit_llm_call SET provider=X'0112' WHERE id=1;
+        UPDATE audit_llm_call SET model=X'0203', session_id=X'0405' WHERE id=2;
+        UPDATE audit_tool_call SET tool_name=X'0607' WHERE id=1;",
+        )
+        .unwrap();
+    let expected: Value =
+        serde_json::from_str(include_str!("fixtures/base-legacy-usage.json")).unwrap();
+    for build in [false, true] {
+        let ops = new_ops(db.clone());
+        let (cancel, audit) = start(&ops.audit).await;
+        let router = routes(ops.clone(), live());
+        if build {
+            assert!(ops.rollup.advance(16, &cancel).await.unwrap());
+        }
+        for (group, expected) in expected.as_object().unwrap() {
+            let response = get(
+                &router,
+                &format!("/api/usage?since=all&until=2026-02-03&group_by={group}"),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{group}");
+            let value: Value = serde_json::from_slice(&body(response).await).unwrap();
+            assert_eq!(&value, expected, "{group} built={build}");
+        }
+        ops.audit.shutdown().await.unwrap();
+        audit.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn database_queue_timeout_does_not_increment_sqlite_busy() {
+    struct ExpiredQueue;
+    #[async_trait]
+    impl Database for ExpiredQueue {
+        async fn execute(&self, _: SqliteJob, _: &CancellationToken) -> Result<()> {
+            Err(GatewayError::new(
+                ErrorKind::TimedOut,
+                "SQLite job expired in the main queue before it started",
+            ))
+        }
+    }
+    let db = FileDb::empty();
+    let ops = Ops::new(config(true), Arc::new(ExpiredQueue), db.read_lane(None)).unwrap();
+    let (cancel, audit) = start(&ops.audit).await;
+    assert_eq!(
+        ops.audit
+            .submit(message("root", None), &cancel)
+            .unwrap()
+            .committed()
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::TimedOut
+    );
+    let scrape = ops.metrics.render(live().as_ref());
+    assert!(scrape.contains("wing_errors_total{component=\"db\",kind=\"write_failed\"} 1"));
+    assert!(!scrape.contains("wing_errors_total{component=\"db\",kind=\"busy\"}"));
+    assert!(ops.audit.shutdown().await.is_err());
+    audit.await.unwrap().unwrap();
 }

@@ -318,6 +318,8 @@ pub(super) struct Report {
     totals: Measures,
     rows: Rows,
     truncated: bool,
+    #[serde(skip)]
+    pub(super) cold: bool,
 }
 
 struct Rows {
@@ -380,6 +382,7 @@ pub(super) fn empty(request: Request) -> Report {
         totals: Measures::default(),
         rows: Rows::new(request.group, since, request.until, rows),
         truncated: false,
+        cold: false,
     }
 }
 
@@ -443,7 +446,7 @@ pub(super) fn report(
         .map_err(sql)?;
     let built = rollup::built(&tx).map_err(sql)?;
     let earliest = if built {
-        "SELECT MIN(day) FROM usage_rollup"
+        "SELECT CASE WHEN typeof(day) = 'text' THEN day END FROM (SELECT MIN(day) AS day FROM usage_rollup)"
     } else {
         AUDIT_EARLIEST
     };
@@ -527,6 +530,7 @@ pub(super) fn report(
         totals,
         rows: Rows::new(request.group, since, request.until, rows),
         truncated,
+        cold: !built,
     })
 }
 
@@ -541,10 +545,10 @@ fn buckets(
     let (key, extra, join, filter, group, measures) = match request.group {
         Group::Day => ("f.day", "NULL", "", "", "key", FULL),
         Group::Model => (
-            "f.provider",
+            "CASE WHEN typeof(f.provider) = 'text' THEN f.provider ELSE '' END",
             "f.model",
             "",
-            "WHERE f.llm_calls > 0",
+            "WHERE f.llm_calls > 0 AND typeof(f.model) = 'text'",
             "f.provider, f.model",
             LLM,
         ),
@@ -552,7 +556,7 @@ fn buckets(
             "f.tool_name",
             "NULL",
             "",
-            "WHERE f.tool_calls > 0",
+            "WHERE f.tool_calls > 0 AND typeof(f.tool_name) = 'text'",
             "key",
             TOOL,
         ),
@@ -560,7 +564,7 @@ fn buckets(
             "f.session_id",
             "CASE WHEN typeof(c.parent_session_id) = 'text' THEN c.parent_session_id END",
             catalog,
-            "WHERE f.session_id <> ''",
+            "WHERE typeof(f.session_id) = 'text' AND f.session_id <> ''",
             "key",
             FULL,
         ),
@@ -568,7 +572,7 @@ fn buckets(
             "CASE WHEN typeof(c.workspace) = 'text' THEN c.workspace ELSE '' END",
             "NULL",
             catalog,
-            "WHERE f.session_id <> ''",
+            "WHERE typeof(f.session_id) = 'text' AND f.session_id <> ''",
             "key",
             SESSION_SUMS,
         ),
@@ -576,7 +580,7 @@ fn buckets(
             "CASE WHEN typeof(c.template_name) = 'text' THEN c.template_name ELSE '' END",
             "NULL",
             catalog,
-            "WHERE f.session_id <> ''",
+            "WHERE typeof(f.session_id) = 'text' AND f.session_id <> ''",
             "key",
             SESSION_SUMS,
         ),
@@ -584,7 +588,7 @@ fn buckets(
             "CASE WHEN typeof(c.parent_session_id) = 'text' THEN 'agents' ELSE 'me' END",
             "NULL",
             catalog,
-            "WHERE f.session_id <> ''",
+            "WHERE typeof(f.session_id) = 'text' AND f.session_id <> ''",
             "key",
             SESSION_SUMS,
         ),
@@ -607,7 +611,7 @@ fn buckets(
         Group::Origin => "",
         Group::Tool => "ORDER BY SUM(f.tool_calls) DESC, key LIMIT ?6",
         Group::Model => {
-            "ORDER BY CAST(SUM(f.prompt_tokens) AS INTEGER) + CAST(SUM(f.completion_tokens) AS INTEGER) DESC, (f.provider || '/' || f.model) LIMIT ?6"
+            "ORDER BY CAST(SUM(f.prompt_tokens) AS INTEGER) + CAST(SUM(f.completion_tokens) AS INTEGER) DESC, (key || '/' || f.model) LIMIT ?6"
         }
         Group::Workspace | Group::Agent => {
             "ORDER BY SUM(CAST(f.prompt_tokens AS INTEGER)) + SUM(CAST(f.completion_tokens AS INTEGER)) DESC, key LIMIT ?6"

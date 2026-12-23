@@ -8,7 +8,10 @@ use std::{
 };
 
 use async_trait::async_trait;
-use tokio::time::{Instant, sleep_until};
+use tokio::{
+    sync::Notify,
+    time::{Instant, sleep_until},
+};
 
 use crate::boundary::{
     BackgroundService, CancellationToken, ErrorKind, GatewayError, Result,
@@ -141,9 +144,12 @@ impl Maintenance {
             .await
             .inspect_err(|error| {
                 if !(stop.is_cancelled() && error.kind == ErrorKind::Cancelled) {
-                    let signal = match error.kind {
-                        ErrorKind::TimedOut => ErrorSignal::DatabaseBusy,
-                        _ => ErrorSignal::DatabaseReclaimFailed,
+                    let signal = if super::sqlite_busy(error)
+                        || error.detail == "wing.db truncate deferred: WAL checkpoint busy"
+                    {
+                        ErrorSignal::DatabaseBusy
+                    } else {
+                        ErrorSignal::DatabaseReclaimFailed
                     };
                     self.ops.metrics.error(signal);
                 }
@@ -244,13 +250,14 @@ impl BackgroundService for Maintenance {
                     .catalog
                     .backfill(&self.stores, self.history.as_ref(), &stop)
             ),
-            periodic(
+            periodic_with_request(
                 metrics,
                 &stop,
                 "usage-rollup",
                 Duration::from_secs(15),
                 DAY,
-                || self.advance_rollup(&stop)
+                || self.advance_rollup(&stop),
+                Some(&self.ops.rollup.requested),
             ),
             periodic(metrics, &stop, "db-reclaim", RECLAIM_START, DAY, || {
                 self.reclaim(&stop)
@@ -278,12 +285,33 @@ pub(super) async fn periodic<T, F: Future<Output = Result<T>>>(
     interval: Duration,
     run: impl Fn() -> F,
 ) {
+    periodic_with_request(metrics, stop, name, initial, interval, run, None).await;
+}
+
+async fn periodic_with_request<T, F: Future<Output = Result<T>>>(
+    metrics: &Metrics,
+    stop: &CancellationToken,
+    name: &'static str,
+    initial: Duration,
+    interval: Duration,
+    run: impl Fn() -> F,
+    request: Option<&Notify>,
+) {
     let mut next = Instant::now() + initial.max(MIN_TICK);
+    let mut request_after = Instant::now();
     loop {
         tokio::select! {
             biased;
             _ = stop.cancelled() => return,
             _ = sleep_until(next) => {},
+            _ = async {
+                if let Some(request) = request {
+                    sleep_until(request_after).await;
+                    request.notified().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {},
         }
         let began = Instant::now();
         let outcome = run().await;
@@ -296,6 +324,7 @@ pub(super) async fn periodic<T, F: Future<Output = Result<T>>>(
                 tracing::warn!(job = name, ?error, "background job failed");
             }
         }
+        request_after = Instant::now() + SECOND;
         next = began
             .checked_add(interval)
             .unwrap_or_else(Instant::now)

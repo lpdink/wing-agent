@@ -52,7 +52,11 @@ impl Ops {
         }
         let metrics = Arc::new(Metrics::new(config.clone()));
         Ok(Arc::new(Self {
-            audit: Arc::new(Audit::new(writes.clone(), metrics.clone())),
+            audit: Arc::new(Audit::new(
+                writes.clone(),
+                usage_reads.clone(),
+                metrics.clone(),
+            )),
             catalog: Arc::new(Catalog::new(writes.clone())),
             rollup: Arc::new(rollup::Rollup::new(writes)),
             metrics,
@@ -88,6 +92,23 @@ async fn query<T: Send + 'static>(
 
 fn sql(error: rusqlite::Error) -> GatewayError {
     crate::storage::database::sqlite_error(error)
+}
+
+fn sqlite_busy(error: &GatewayError) -> bool {
+    error.source.as_ref().is_some_and(|source| {
+        source.chain().any(|cause| {
+            cause
+                .downcast_ref::<rusqlite::Error>()
+                .is_some_and(|sqlite| {
+                    matches!(
+                        sqlite.sqlite_error_code(),
+                        Some(
+                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                        )
+                    )
+                })
+        })
+    })
 }
 
 fn uncertain(error: rusqlite::Error) -> GatewayError {

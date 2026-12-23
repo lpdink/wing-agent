@@ -22,13 +22,14 @@ use crate::boundary::{CancellationToken, ErrorKind, GatewayError};
 
 use crate::services::Services;
 
-use super::{ErrorSignal, MetricsSource, Ops, query, usage};
+use super::{MetricsSource, Ops, query, usage};
 
 #[derive(Clone)]
 struct Routes {
     binding: Binding,
     usage_slots: Arc<Semaphore>,
     scrape_slots: Arc<Semaphore>,
+    stream_slots: Arc<Semaphore>,
 }
 
 #[derive(Clone)]
@@ -76,6 +77,7 @@ fn register_routes(binding: Binding) -> Router<()> {
             binding,
             usage_slots: Arc::new(Semaphore::new(4)),
             scrape_slots: Arc::new(Semaphore::new(2)),
+            stream_slots: Arc::new(Semaphore::new(2)),
         })
 }
 
@@ -168,7 +170,6 @@ async fn usage(State(state): State<Routes>, RawQuery(raw): RawQuery) -> Response
         Err(err) => return gateway_error(err),
     };
     let (report, slot) = if source.database_ready() == Some(false) {
-        ops.metrics.error(ErrorSignal::DatabaseDegraded);
         let empty = tokio::task::spawn_blocking(move || (usage::empty(request), slot)).await;
         match empty {
             Ok(report) => report,
@@ -177,27 +178,6 @@ async fn usage(State(state): State<Routes>, RawQuery(raw): RawQuery) -> Response
     } else {
         if let Err(err) = ops.audit.flush(&cancel).await {
             return gateway_error(err);
-        }
-        let rebuild = cancel.child_token();
-        let _rebuild_guard = rebuild.clone().drop_guard();
-        let advance = ops.rollup.advance(8, &rebuild);
-        tokio::pin!(advance);
-        let result = tokio::select! {
-            result = &mut advance => result,
-            () = tokio::time::sleep(Duration::from_millis(500)) => {
-                rebuild.cancel();
-                advance.await
-            }
-        };
-        match result {
-            Err(err) if err.kind == ErrorKind::Cancelled && rebuild.is_cancelled() => {
-                tracing::debug!("usage rollup still pending, querying audit facts");
-            }
-            Err(err) => {
-                ops.metrics.error(ErrorSignal::UsageRollupFailed);
-                tracing::warn!(?err, "usage rollup could not advance, querying audit facts");
-            }
-            Ok(_) => {}
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         let reader_cancel = cancel.clone();
@@ -215,8 +195,15 @@ async fn usage(State(state): State<Routes>, RawQuery(raw): RawQuery) -> Response
             Err(err) => return gateway_error(err),
         }
     };
+    if report.cold {
+        ops.rollup.requested.notify_one();
+    }
     if report.needs_streaming() {
-        return stream_usage(report, slot);
+        let Ok(stream_slot) = state.stream_slots.try_acquire_owned() else {
+            return overloaded();
+        };
+        drop(slot);
+        return stream_usage(report, stream_slot);
     }
     let encoded = tokio::task::spawn_blocking(move || {
         let _slot = slot;
@@ -235,8 +222,11 @@ fn stream_usage(report: usage::Report, slot: OwnedSemaphorePermit) -> Response {
     let worker = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let mut buffer = BufWriter::with_capacity(32 * 1024, UsageChunks(send));
-        serde_json::to_writer(&mut buffer, &report).map_err(io::Error::other)?;
-        buffer.flush()
+        let result = serde_json::to_writer(&mut buffer, &report)
+            .map_err(io::Error::other)
+            .and_then(|()| buffer.flush());
+        let _ = buffer.into_parts();
+        result
     });
     let settled = futures_util::stream::once(async move {
         match worker.await {
@@ -258,8 +248,12 @@ struct UsageChunks(mpsc::Sender<Bytes>);
 
 impl Write for UsageChunks {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0
-            .blocking_send(Bytes::copy_from_slice(bytes))
+        let chunk = Bytes::copy_from_slice(bytes);
+        tokio::runtime::Handle::current()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), self.0.send(chunk)).await
+            })
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
         Ok(bytes.len())
     }

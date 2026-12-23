@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use chrono::NaiveDate;
 use rusqlite::{OptionalExtension, TransactionBehavior, named_params, params};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use crate::boundary::{CancellationToken, Result, storage::Database};
 
@@ -110,6 +110,7 @@ enum Cursor {
 pub(super) struct Rollup {
     database: Arc<dyn Database>,
     cursor: Mutex<Cursor>,
+    pub(super) requested: Notify,
 }
 
 impl Rollup {
@@ -117,6 +118,7 @@ impl Rollup {
         Self {
             database,
             cursor: Mutex::default(),
+            requested: Notify::new(),
         }
     }
 
