@@ -63,6 +63,19 @@ fn sweep(
     stop: &CancellationToken,
     cancel: &CancellationToken,
 ) -> Result<SpillSweep> {
+    sweep_with(directory, now, limit, stop, cancel, |path| {
+        fs::remove_file(path)
+    })
+}
+
+fn sweep_with(
+    directory: &Path,
+    now: SystemTime,
+    limit: u64,
+    stop: &CancellationToken,
+    cancel: &CancellationToken,
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<SpillSweep> {
     let Some(entries) = disk::directory_entries(directory)? else {
         return Ok(SpillSweep::default());
     };
@@ -74,7 +87,13 @@ fn sweep(
         if stop.is_cancelled() || cancel.is_cancelled() {
             return Err(cancelled());
         }
-        let entry = entry.map_err(disk::io)?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                failure.get_or_insert(disk::io(error));
+                continue;
+            }
+        };
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
@@ -83,23 +102,36 @@ fn sweep(
         {
             continue;
         }
-        let Some(info) = disk::optional(fs::symlink_metadata(&path))? else {
-            continue;
+        let info = match disk::optional(fs::symlink_metadata(&path)) {
+            Ok(Some(info)) => info,
+            Ok(None) => continue,
+            Err(error) => {
+                failure.get_or_insert(error);
+                continue;
+            }
         };
         if !info.is_file() {
             continue;
         }
-        let modified = info.modified().map_err(disk::io)?;
+        let modified = match info.modified() {
+            Ok(modified) => modified,
+            Err(error) => {
+                failure.get_or_insert(disk::io(error));
+                sweep.kept_bytes = sweep.kept_bytes.saturating_add(info.len());
+                continue;
+            }
+        };
         if modified < cutoff {
-            match disk::optional(fs::remove_file(&path)) {
+            match disk::optional(remove(&path)) {
                 Ok(Some(())) => sweep.expired += 1,
                 Ok(None) => {}
                 Err(error) => {
                     failure.get_or_insert(error);
+                    sweep.kept_bytes = sweep.kept_bytes.saturating_add(info.len());
                 }
             }
         } else if name.ends_with(".txt") {
-            sweep.kept_bytes += info.len();
+            sweep.kept_bytes = sweep.kept_bytes.saturating_add(info.len());
             retained.push((modified, path, info.len()));
         }
     }
@@ -112,7 +144,7 @@ fn sweep(
             if sweep.kept_bytes <= limit {
                 break;
             }
-            match disk::optional(fs::remove_file(path)) {
+            match disk::optional(remove(&path)) {
                 Ok(removed) => {
                     sweep.evicted += usize::from(removed.is_some());
                     sweep.kept_bytes -= size;
@@ -122,6 +154,9 @@ fn sweep(
                 }
             }
         }
+    }
+    if stop.is_cancelled() || cancel.is_cancelled() {
+        return Err(cancelled());
     }
     if let Some(error) = failure {
         return Err(error);

@@ -7,6 +7,7 @@ use std::{
 
 use async_trait::async_trait;
 use flate2::read::MultiGzDecoder;
+use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
@@ -317,6 +318,23 @@ pub(super) async fn directories(
     path: PathBuf,
     cancel: CancellationToken,
 ) -> Result<ResultStream<String>> {
+    entry_names(jobs, path, cancel, true).await
+}
+
+pub(super) async fn valid_names(
+    jobs: Arc<Jobs>,
+    path: PathBuf,
+    cancel: CancellationToken,
+) -> Result<ResultStream<String>> {
+    entry_names(jobs, path, cancel, false).await
+}
+
+async fn entry_names(
+    jobs: Arc<Jobs>,
+    path: PathBuf,
+    cancel: CancellationToken,
+    only_dirs: bool,
+) -> Result<ResultStream<String>> {
     let entries = jobs
         .background(&cancel, move || disk::directory_entries(&path))
         .await?;
@@ -330,7 +348,7 @@ pub(super) async fn directories(
                     for _ in 0..128 {
                         let Some(entry) = iter.next().transpose().map_err(disk::io)? else { return Ok((names, true)) };
                         if let Ok(id) = entry.file_name().into_string()
-                            && disk::valid_id(&id) && entry.file_type().map_err(disk::io)?.is_dir()
+                            && disk::valid_id(&id) && (!only_dirs || entry.file_type().map_err(disk::io)?.is_dir())
                         { names.push(id); }
                     }
                     return Ok((names, false));
@@ -672,7 +690,19 @@ impl HistorySource for Store {
         let Some(path) = self.area(area) else {
             return Ok(Box::pin(futures_util::stream::empty()));
         };
-        directories(self.jobs.clone(), path, cancel).await
+        let store = self.clone();
+        let mut names = directories(self.jobs.clone(), path.clone(), cancel.clone()).await?;
+        Ok(Box::pin(async_stream::try_stream! {
+            while let Some(id) = names.next().await {
+                let id = id?;
+                let name = id.clone();
+                let directory = path.join(&id);
+                let visible = store.at(&id, &cancel, move |state| {
+                    Ok(!super::session::publication_pending(state, &directory, &name)?)
+                }).await?;
+                if visible { yield id; }
+            }
+        }))
     }
 
     async fn open_reader(

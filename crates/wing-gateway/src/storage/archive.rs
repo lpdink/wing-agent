@@ -329,7 +329,14 @@ pub(super) async fn compress(
             let Some(prepared) = prepared else {
                 return Ok((0, 0));
             };
-            store.at(&name, cancel, move |_| install(prepared)).await
+            let owner = store.clone();
+            let id = name.clone();
+            store
+                .at(&name, cancel, move |state| {
+                    owner.check_move_write(state, &id)?;
+                    install(prepared)
+                })
+                .await
         }
         .await;
         match round {

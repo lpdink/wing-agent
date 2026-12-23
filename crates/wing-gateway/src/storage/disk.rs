@@ -118,6 +118,11 @@ pub fn entry_id(metadata: &Metadata) -> String {
     format!("{:?}", metadata.created())
 }
 
+pub(super) fn physical_id(metadata: &Metadata) -> String {
+    let birth = metadata.created().ok();
+    format!("{}:{birth:?}", entry_id(metadata))
+}
+
 pub fn file_key(metadata: &Metadata) -> String {
     #[cfg(unix)]
     {
@@ -174,8 +179,20 @@ pub fn actual_name(path: &Path, identity: &Metadata) -> Result<String> {
 }
 
 pub fn regular(path: &Path, append: bool) -> Result<Option<File>> {
+    open_regular(path, append, append, false)
+}
+
+pub(super) fn append_at(path: &Path, new: bool) -> Result<Option<File>> {
+    open_regular(path, true, false, new)
+}
+
+fn open_regular(path: &Path, append: bool, create: bool, exclusive: bool) -> Result<Option<File>> {
     let mut options = OpenOptions::new();
-    options.read(true).append(append).create(append);
+    options
+        .read(true)
+        .append(append)
+        .create(create)
+        .create_new(exclusive);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

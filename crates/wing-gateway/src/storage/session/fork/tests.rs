@@ -81,9 +81,16 @@ async fn unobserved_publish_stops_before_rename_and_sync_failure_remains_settlea
         .unwrap();
     assert_eq!(error.kind, ErrorKind::WriteUncertain);
     assert!(paths.sessions.join("installed/metadata.json").is_file());
-    let entry = storage
-        .file
-        .resolve("installed", &token)
+    assert!(
+        storage
+            .file
+            .resolve("installed", &token)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let pending = storage
+        .pending_publication("installed", &token)
         .await
         .unwrap()
         .unwrap();
@@ -98,12 +105,122 @@ async fn unobserved_publish_stops_before_rename_and_sync_failure_remains_settlea
     );
     assert_eq!(
         ticket.settle(&token).await.unwrap().unwrap().generation,
-        entry.generation
+        pending.generation()
     );
     assert_eq!(
         ticket.settle(&token).await.unwrap().unwrap().generation,
-        entry.generation
+        pending.generation()
     );
     history.append(vec![Document::new()], &token).await.unwrap();
     storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn installed_fork_stays_hidden_from_storage_consumers_until_cold_settlement() {
+    use futures_util::TryStreamExt;
+    let (_tmp, paths, storage, cancel) = fixture().await;
+    let stage = storage
+        .begin_fork(SessionBackend::File, "cold-fork", &cancel)
+        .await
+        .unwrap();
+    let generation = stage.generation();
+    stage.save_metadata(serde_json::from_value(serde_json::json!({"forked_from":"parent", "creation":{"created_at":"2020-01-01T00:00:00","workspace":"initial"}})).unwrap(), &cancel).await.unwrap();
+    let error = stage
+        .publish_with(
+            &cancel,
+            || Ok(()),
+            |_, _| {
+                Err(super::super::write_uncertain(disk::io(io::Error::other(
+                    "injected parent sync fault",
+                ))))
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, ErrorKind::WriteUncertain);
+    let check = async |store: &crate::storage::Storage| {
+        assert!(
+            store
+                .file
+                .resolve("cold-fork", &cancel)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .creations(SessionBackend::File, StorageArea::Live, cancel.clone())
+                .await
+                .unwrap()
+                .try_next()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .history
+                .sessions(StorageArea::Live, cancel.clone())
+                .await
+                .unwrap()
+                .try_next()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .history
+                .open_reader("cold-fork", &cancel)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    };
+    check(&storage).await;
+    storage.shutdown.shutdown().await.unwrap();
+    let cold = crate::storage::open(paths, CancellationToken::new())
+        .await
+        .unwrap();
+    check(&cold).await;
+    let receipt = cold
+        .pending_publication("cold-fork", &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.generation(), generation);
+    assert_eq!(receipt.kind(), publication::PublicationKind::Fork);
+    let committed = cold
+        .settle_publication(&receipt, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(committed.generation, generation);
+    assert!(
+        cold.pending_publication("cold-fork", &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let row = cold
+        .creations(SessionBackend::File, StorageArea::Live, cancel.clone())
+        .await
+        .unwrap()
+        .try_next()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.metadata["creation"]["workspace"], "initial");
+    assert!(
+        cold.file
+            .summaries(StorageArea::Live, cancel.clone())
+            .await
+            .unwrap()
+            .try_next()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    cold.shutdown.shutdown().await.unwrap();
 }

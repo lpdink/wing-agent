@@ -9,10 +9,12 @@ use tokio::sync::oneshot;
 use crate::boundary::storage::{HistoryLog, SessionFiles, StorageArea, StoredSession};
 use crate::boundary::{CancellationToken, Document, ErrorKind, GatewayError, Result};
 
-use super::{Capability, Generation, Log, Memory, State, Store, archived, disk, lock, missing};
+use super::{
+    Capability, Generation, Log, Memory, State, Store, archived, disk, lock, missing, publication,
+};
 use crate::storage::executor::{cancelled, overloaded};
 
-const STAGING: &str = ".fork-staging";
+pub(super) const STAGING: &str = ".fork-staging";
 
 pub(super) struct Stage {
     pub generation: u64,
@@ -197,6 +199,7 @@ fn check_free(
     id: &str,
     memory: &std::collections::HashSet<String>,
 ) -> Result<()> {
+    store.check_move_write(state, id)?;
     if store.namespace.archive_exists(id)? {
         return Err(archived());
     }
@@ -229,10 +232,9 @@ fn release_reservation(store: &Store, id: &str) -> Result<()> {
 }
 
 fn sync_publication(store: &Store, state: &mut State) -> Result<()> {
-    if let Some(root) = &store.root {
-        for directory in [root.to_owned(), root.join(STAGING)] {
-            disk::sync_directory(&directory).map_err(super::write_uncertain)?;
-        }
+    if let Some(receipt) = state.publication.clone() {
+        let root = store.root.as_ref().expect("file fork");
+        publication::finish(store, state, &root.join(&receipt.id), &receipt)?;
     }
     state.fork_sync = None;
     Ok(())
@@ -336,11 +338,15 @@ impl ForkStage {
                     return Err(archived());
                 }
                 before_install()?;
+                let mut pending = None;
                 let identity = if let Some(staged) = &stage.directory {
                     let path = staged.path();
-                    if disk::regular(&path.join(disk::METADATA), false)?.is_none() {
+                    let Some(metadata) = disk::read_bytes(&path.join(disk::METADATA))? else {
                         return Err(disk::invalid("fork metadata is required before publish"));
-                    }
+                    };
+                    let receipt = publication::PublicationReceipt::new(&id, generation, publication::PublicationKind::Fork, path, &metadata)?;
+                    receipt.install(path)?;
+                    pending = Some(receipt);
                     let root = owner.root.as_ref().expect("file stage with file store");
                     let identity = disk::entry_id(&fs::symlink_metadata(path).map_err(disk::io)?);
                     if disk::directory(&path.join("media"))?.is_some() {
@@ -386,6 +392,7 @@ impl ForkStage {
                 state.lineage = None;
                 if owner.root.is_some() {
                     state.fork_sync = Some(generation);
+                    state.publication = pending;
                     finish(&owner, state)?;
                 }
                 Ok(StoredSession {

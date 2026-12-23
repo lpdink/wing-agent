@@ -1,6 +1,13 @@
 mod append;
 mod archive_index;
 mod fork;
+mod movement;
+mod publication;
+pub use movement::{MoveDirection, MoveReceipt, MoveSettlement};
+pub(super) use publication::incomplete as publication_pending;
+pub use publication::{PublicationKind, PublicationReceipt};
+mod version;
+pub use version::HistoryBoundary;
 
 pub use append::{
     AppendAttempt, AppendOutcome, AppendRecovery, AppendTicket, PendingAppend, TrackedHistory,
@@ -49,6 +56,7 @@ pub(super) struct Store {
     lanes: Arc<Mutex<HashMap<String, LaneEntry>>>,
     sequence: Arc<AtomicU64>,
     moves: Arc<NamespaceMoves>,
+    move_journal_ready: Arc<AtomicBool>,
     forks: Arc<Semaphore>,
     archive_index: Arc<AsyncMutex<()>>,
     index_slots: Arc<Semaphore>,
@@ -158,13 +166,18 @@ pub(super) struct State {
     memory: Memory,
     stage: Option<fork::Stage>,
     fork_sync: Option<u64>,
+    publication: Option<PublicationReceipt>,
     move_sync: bool,
+    prepared_move: Option<uuid::Uuid>,
     intent: Option<append::Proof>,
 }
 
 impl State {
     fn retained(&self) -> bool {
-        self.stage.is_some() || self.entries.iter().any(Option::is_some)
+        self.move_sync
+            || self.publication.is_some()
+            || self.stage.is_some()
+            || self.entries.iter().any(Option::is_some)
     }
 }
 
@@ -239,6 +252,7 @@ impl Store {
             lanes: Arc::default(),
             sequence: Arc::new(AtomicU64::new(uuid::Uuid::new_v4().as_u128() as u64)),
             moves: Arc::default(),
+            move_journal_ready: Arc::default(),
             forks: Arc::new(Semaphore::new(16)),
             archive_index: Arc::default(),
             index_slots: Arc::new(Semaphore::new(8)),
@@ -408,6 +422,9 @@ impl Store {
                     || disk::regular(&path.join(HISTORY), false)?.is_some()
                     || disk::regular(&path.join(GZIP), false)?.is_some())
             {
+                if publication::incomplete(state, &path, id)? {
+                    return Ok(None);
+                }
                 return Ok(Some(self.stamp(state, id, area, disk::entry_id(&metadata))));
             }
         }
@@ -427,129 +444,6 @@ impl Store {
         })
     }
 
-    fn move_session(
-        &self,
-        state: &mut State,
-        id: &str,
-        from: StorageArea,
-        cancel: &CancellationToken,
-    ) -> Result<Option<Option<ArchiveEntry>>> {
-        let to = if from == StorageArea::Live {
-            StorageArea::Archived
-        } else {
-            StorageArea::Live
-        };
-        let Some(root) = &self.root else {
-            return Err(disk::changed("memory sessions cannot be archived"));
-        };
-        let existing = self
-            .owned_dir(id, from)
-            .map_err(|error| archive_move_error(id, from, error))?;
-        let target_parent = self.area(to).expect("file store");
-        let destination = (|| {
-            if disk::directory(&target_parent)?.is_none() {
-                return Ok(None);
-            }
-            disk::optional(fs::symlink_metadata(target_parent.join(id)))
-        })()
-        .map_err(|error| archive_move_error(id, from, error))?;
-        if existing.is_some() && destination.is_some() {
-            return Err(disk::changed(&format!(
-                "session '{id}' exists in both live and archive dirs"
-            )));
-        }
-        let destination = destination.filter(Metadata::is_dir);
-        match (&existing, &destination) {
-            (None, Some(_)) => {
-                if state.move_sync {
-                    self.sync_move(root)?;
-                    state.move_sync = false;
-                }
-                return Ok(None);
-            }
-            (None, None) => return Err(missing()),
-            _ => {}
-        }
-        if state.move_sync {
-            return Err(append::fenced(
-                "previous archive move requires directory sync",
-            ));
-        }
-        let (path, _) = existing.expect("matched an existing session");
-        let archive = disk::archive_root(root);
-        let info = if from == StorageArea::Live {
-            append::check_writable(state, Some(&path))?;
-            if state.confirmed.is_some() || state.fork_sync.is_some() {
-                return Err(append::fenced("pending tail repair before archive"));
-            }
-            let metadata = disk::json_object(&path.join(METADATA))?.unwrap_or_default();
-            if !content_on_disk(&path, Some(&metadata))? {
-                return Ok(None);
-            }
-            disk::mkdir(&archive).map_err(|error| archive_move_error(id, from, error))?;
-            let title = if metadata
-                .get("session_name")
-                .and_then(Value::as_str)
-                .is_none_or(str::is_empty)
-            {
-                let snapshot = archive_title(
-                    scan::Snapshot::open(&path, None, from),
-                    StorageArea::Archived,
-                    id,
-                )?;
-                match snapshot {
-                    Some(snapshot) => archive_title(
-                        scan::snapshot_title(snapshot, cancel, &self.jobs.stop),
-                        StorageArea::Archived,
-                        id,
-                    )?,
-                    None => None,
-                }
-            } else {
-                None
-            };
-            Some((metadata, title))
-        } else {
-            archive::unpack(&path, &self.jobs.stop, cancel)
-                .map_err(|error| archive_move_error(id, from, error))?;
-            None
-        };
-        self.jobs.check(cancel)?;
-        let target = target_parent.join(id);
-        let entry = if let Some((metadata, title)) = info {
-            let timestamp = chrono::Local::now()
-                .format("%Y-%m-%dT%H:%M:%S%.6f")
-                .to_string();
-            archive_index::put_stamp(&path, &timestamp)?;
-            Some(archive_index::entry(&metadata, id, title, Some(timestamp)))
-        } else {
-            None
-        };
-        {
-            let memory = lock(&self.namespace.gate)?;
-            if to == StorageArea::Live && (memory.contains(id) || self.namespace.reserved(id)?) {
-                return Err(disk::changed("live destination has a different owner"));
-            }
-            self.jobs.check(cancel)?;
-            self.moves
-                .rename_locked(&path, &target)
-                .map_err(|error| archive_move_error(id, from, error))?;
-        }
-        state.entries = [None, None];
-        state.lineage = None;
-        state.move_sync = true;
-        self.sync_move(root)?;
-        state.move_sync = false;
-        Ok(Some(entry))
-    }
-
-    fn sync_move(&self, root: &Path) -> Result<()> {
-        for directory in [root.to_owned(), disk::archive_root(root)] {
-            disk::sync_directory(&directory).map_err(write_uncertain)?;
-        }
-        Ok(())
-    }
-
     pub(super) fn history_snapshot(
         &self,
         state: &mut State,
@@ -559,6 +453,9 @@ impl Store {
         let Some((path, metadata)) = self.owned_dir(id, area)? else {
             return Ok(None);
         };
+        if publication::incomplete(state, &path, id)? {
+            return Ok(None);
+        }
         self.stamp(state, id, area, disk::entry_id(&metadata));
         let boundary = if area == StorageArea::Live {
             append::confirmed_limit(state, &path)?.or(state.confirmed)
@@ -600,11 +497,8 @@ impl Capability {
                     let path = stage.directory.as_ref().map(|dir| dir.path().to_owned());
                     return operation(state, path.as_deref());
                 }
-                if write && state.move_sync {
-                    return Err(append::fenced("archive move requires directory sync"));
-                }
-                if write && state.fork_sync == Some(cap.generation) {
-                    return Err(append::fenced("fork publication requires directory sync"));
+                if write {
+                    cap.store.check_move_write(state, &cap.id)?;
                 }
                 if cap.area == StorageArea::Archived && write {
                     return Err(archived());
@@ -619,6 +513,10 @@ impl Capability {
                         return Err(archived());
                     }
                     return Err(disk::changed("stale session generation"));
+                }
+                if let Some((path, _)) = &disk {
+                    cap.store
+                        .check_incomplete_publication(state, &cap.id, path)?;
                 }
                 let identity = disk
                     .as_ref()
@@ -641,15 +539,31 @@ async fn save_metadata(
     mut data: Document,
     cancel: &CancellationToken,
 ) -> Result<()> {
+    let scope = cap.clone();
     cap.run(cancel, true, move |state, path| {
         data.retain(|_, value| !value.is_null());
         if let Some(path) = path {
             let target = path.join(METADATA);
-            if data.is_empty() && disk::regular(&target, false)?.is_none() {
-                return Ok(());
+            let previous = disk::json_object(&target)?;
+            publication::preserve_creation(previous.as_ref(), &mut data);
+            if previous.is_none() {
+                if data.is_empty() {
+                    return Ok(());
+                }
+                if !scope.staging || state.stage.is_none() {
+                    return publication::save_first(
+                        &scope.store,
+                        state,
+                        path,
+                        &scope.id,
+                        scope.generation,
+                        &data,
+                    );
+                }
             }
             disk::write_object(&target, &data)
         } else {
+            publication::preserve_creation(state.memory.metadata.as_ref(), &mut data);
             if !data.is_empty() || state.memory.metadata.is_some() {
                 state.memory.metadata = Some(data);
             }
@@ -763,7 +677,8 @@ impl SessionStore for Store {
                     if state.stage.is_some() {
                         return Err(disk::changed("session is reserved by a fork"));
                     }
-                    if state.fork_sync.is_some() || state.move_sync {
+                    store.check_move_write(state, &name)?;
+                    if state.fork_sync.is_some() {
                         return Err(append::fenced("session directory requires sync"));
                     }
                     let mut memory = lock(&store.namespace.gate)?;
@@ -791,6 +706,7 @@ impl SessionStore for Store {
                         return Err(disk::changed("session is owned by memory storage"));
                     }
                     let path = root.join(&name);
+                    store.check_incomplete_publication(state, &name, &path)?;
                     let mut created = false;
                     if disk::directory(&path)?.is_none() {
                         disk::mkdir(&path)?;
@@ -895,11 +811,11 @@ impl SessionStore for Store {
     }
 
     async fn archive(&self, id: &str, cancel: &CancellationToken) -> Result<()> {
-        self.move_by_id(id, StorageArea::Live, cancel).await
+        self.move_by_id(id, MoveDirection::Archive, cancel).await
     }
 
     async fn restore(&self, id: &str, cancel: &CancellationToken) -> Result<()> {
-        self.move_by_id(id, StorageArea::Archived, cancel).await
+        self.move_by_id(id, MoveDirection::Restore, cancel).await
     }
 
     async fn compress_archived(
@@ -908,29 +824,6 @@ impl SessionStore for Store {
         cancel: &CancellationToken,
     ) -> Result<usize> {
         archive::compress(self, budget, cancel).await
-    }
-}
-
-impl Store {
-    async fn move_by_id(
-        &self,
-        id: &str,
-        area: StorageArea,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        let id = self.canonical(id, cancel).await?.ok_or_else(missing)?;
-        let store = self.clone();
-        let name = id.clone();
-        let request = cancel.clone();
-        let moved = self
-            .at(&id, cancel, move |state| {
-                store.move_session(state, &name, area, &request)
-            })
-            .await?;
-        if let Some(entry) = moved {
-            self.update_archive_index(&id, entry, cancel).await;
-        }
-        Ok(())
     }
 }
 

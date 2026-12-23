@@ -242,10 +242,17 @@ async fn archive_index_keeps_known_time_heals_stale_rows_without_fabrication_and
             .await
             .unwrap();
         assert!(storage.presence(kind, id, &token).await.unwrap().archivable);
-        storage.file.archive(id, &token).await.unwrap();
+        if id == "native" {
+            storage.file.archive(id, &token).await.unwrap();
+        } else {
+            fs::rename(
+                paths.sessions.join(id),
+                paths.sessions.join(".archive").join(id),
+            )
+            .unwrap();
+        }
     }
     let archive = paths.sessions.join(".archive");
-    fs::remove_file(archive.join("untracked/.archive-index-time")).unwrap();
     let index = archive.join("index.json");
     let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
     let rows = saved["sessions"].as_array_mut().unwrap();

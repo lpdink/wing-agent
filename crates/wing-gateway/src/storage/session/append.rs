@@ -16,7 +16,9 @@ use uuid::Uuid;
 use crate::boundary::storage::{HistoryLog, StorageArea, StoredSession};
 use crate::boundary::{CancellationToken, Document, ErrorKind, GatewayError, Result};
 
-use super::{Capability, Log, State, Store, check_sealed, disk, lock, scan};
+use super::{
+    Capability, HistoryBoundary, Log, State, Store, check_sealed, disk, lock, scan, version,
+};
 
 const INTENT: &str = ".append-pending.json";
 const MAX_PROOF: u64 = 1024 * 1024;
@@ -167,11 +169,31 @@ impl AppendAttempt {
     }
 
     pub async fn commit(self, cancel: &CancellationToken) -> Result<()> {
-        self.commit_with(cancel, write_marked).await
+        self.commit_checked(None, cancel, write_marked).await
     }
 
+    pub async fn commit_if(
+        self,
+        expected: &HistoryBoundary,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        expected.check_scope(&self.log.cap)?;
+        self.commit_checked(Some(expected.clone()), cancel, write_marked)
+            .await
+    }
+
+    #[cfg(test)]
     async fn commit_with(
         self,
+        cancel: &CancellationToken,
+        write: impl FnOnce(&mut State, &Path, &mut File, Proof, &[u8]) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        self.commit_checked(None, cancel, write).await
+    }
+
+    async fn commit_checked(
+        self,
+        expected: Option<HistoryBoundary>,
         cancel: &CancellationToken,
         write: impl FnOnce(&mut State, &Path, &mut File, Proof, &[u8]) -> Result<()> + Send + 'static,
     ) -> Result<()> {
@@ -182,17 +204,17 @@ impl AppendAttempt {
             mut guard,
         } = self;
         log.write(cancel, move |state, path| {
-            check_writable(state, path)?;
-            if state.confirmed.is_some() {
-                return Err(fenced("earlier history write requires recovery"));
-            }
+            version::check_available(state, path)?;
             for record in &records {
                 crate::storage::json::check_depth(record)?;
             }
             if let Some(path) = path {
                 let payload = disk::history_payload(&records)?;
-                let mut file =
-                    disk::regular(&path.join(disk::HISTORY), true)?.expect("history file created");
+                let mut file = match &expected {
+                    Some(boundary) => boundary.open_checked(path)?,
+                    None => disk::regular(&path.join(disk::HISTORY), true)?
+                        .expect("history file created"),
+                };
                 let mut proof = Proof::new(ticket.candidate, &mut file, &payload)?;
                 proof.ticket = Some(ticket.outcome);
                 guard.io_started = true;
@@ -208,6 +230,9 @@ impl AppendAttempt {
                 guard.outcome.store(outcome as u8, Ordering::Release);
                 attempted
             } else {
+                if let Some(boundary) = expected {
+                    boundary.check_memory(state)?;
+                }
                 state.memory.log.extend(records.into_iter().map(Arc::new));
                 guard.io_started = true;
                 guard
