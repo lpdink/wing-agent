@@ -199,7 +199,21 @@ impl crate::boundary::config::ConfigSource for SessionConfig {
     }
 
     fn runtime_provider(&self, name: &str) -> Result<Arc<crate::boundary::config::ProviderConfig>> {
-        self.provider.runtime_config(name)
+        use crate::boundary::config::ProviderConfig;
+
+        let provider = self.provider.runtime_config(name)?;
+        let public_url = config::public_url(&provider.base_url);
+        if public_url == provider.base_url {
+            return Ok(provider);
+        }
+        // Session and Agent read resident metadata here. The ModelProvider owns the actual URL.
+        Ok(Arc::new(ProviderConfig {
+            name: provider.name.clone(),
+            protocol: provider.protocol,
+            base_url: public_url,
+            api_key: provider.api_key.clone(),
+            options: provider.options.clone(),
+        }))
     }
 }
 
