@@ -69,3 +69,22 @@ pub trait ConfigSource: Send + Sync {
     /// Returns one immutable generation. New reads after reload obtain the new generation.
     fn snapshot(&self) -> Result<Arc<dyn ConfigSnapshot>>;
 }
+
+/// Send admission reads the latest command file and distinguishes a missing command from an error.
+#[async_trait::async_trait]
+pub trait PromptSource: Send + Sync {
+    async fn expand_prompt(&self, name: String, arguments: String) -> Result<Option<String>>;
+}
+
+/// Loads the rules and skills for one workspace on the configuration I/O boundary.
+#[async_trait::async_trait]
+pub trait ResourceSource: Send + Sync {
+    type Resources: Send;
+
+    async fn load_resources(
+        self: Arc<Self>,
+        workspace: Option<PathBuf>,
+        skill_patterns: Vec<String>,
+        rule_patterns: Vec<String>,
+    ) -> Result<Self::Resources>;
+}

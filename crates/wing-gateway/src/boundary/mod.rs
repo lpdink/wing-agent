@@ -50,6 +50,11 @@ pub struct GatewayError {
     pub source: Option<anyhow::Error>,
 }
 
+/// A public machine code that can be attached without changing the error classification.
+#[derive(Debug, Error)]
+#[error("request error code: {0}")]
+pub struct RequestErrorCode(pub &'static str);
+
 impl GatewayError {
     pub fn new(kind: ErrorKind, detail: impl Into<String>) -> Self {
         Self {
@@ -57,6 +62,22 @@ impl GatewayError {
             detail: detail.into(),
             source: None,
         }
+    }
+
+    pub fn with_code(mut self, code: &'static str) -> Self {
+        let code = RequestErrorCode(code);
+        self.source = Some(match self.source.take() {
+            Some(source) => source.context(code),
+            None => code.into(),
+        });
+        self
+    }
+
+    pub fn code(&self) -> Option<&'static str> {
+        self.source
+            .as_ref()?
+            .downcast_ref::<RequestErrorCode>()
+            .map(|code| code.0)
     }
 }
 

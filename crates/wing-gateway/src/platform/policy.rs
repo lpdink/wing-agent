@@ -99,13 +99,17 @@ impl AuthPolicy {
 #[derive(Clone)]
 pub struct RequestPolicy {
     installed: Arc<OnceLock<InstalledPolicy>>,
-    pub(super) host: Arc<str>,
+    host: Arc<str>,
+    listener: Option<SocketAddr>,
 }
 
 struct InstalledPolicy {
     source: PolicySource,
     origins: Vec<String>,
 }
+
+#[derive(Clone, Copy)]
+pub(super) struct AuthorizedUpgrade(pub bool);
 
 #[derive(Clone, Copy)]
 enum WsDenied {
@@ -145,15 +149,20 @@ impl WsDenied {
 
 impl RequestPolicy {
     pub fn new(host: String, origins: Vec<String>, source: PolicySource) -> Self {
-        let policy = Self::pending(host);
+        let policy = Self::pending(host, None);
         policy.activate(origins, source);
         policy
     }
 
-    pub(super) fn pending(host: String) -> Self {
+    pub(super) fn bound(host: String, listener: SocketAddr) -> Self {
+        Self::pending(host, Some(listener))
+    }
+
+    fn pending(host: String, listener: Option<SocketAddr>) -> Self {
         Self {
             installed: Arc::new(OnceLock::new()),
             host: host.into(),
+            listener,
         }
     }
 
@@ -177,15 +186,11 @@ impl RequestPolicy {
         self.installed.get().map_or(&[], |policy| &policy.origins)
     }
 
-    pub(super) fn warn_lockout(&self) {
-        if let Ok(AccessMode::Operational(auth)) = self.access()
-            && auth.enabled
-            && auth.keys.is_empty()
-        {
-            eprintln!(
-                "wing-gateway: gateway.auth.enabled=true but keys list is empty; authenticated requests will be rejected. Edit config.yaml and restart to fix."
-            );
-        }
+    pub(super) fn bound_loopback(&self) -> bool {
+        is_loopback(&self.host)
+            && self
+                .listener
+                .is_none_or(|listener| listener.ip().is_loopback())
     }
 
     pub fn ws_authorizer(&self) -> WsAuthorizer {
@@ -290,13 +295,17 @@ pub(super) fn is_ws_upgrade(request: &Request) -> bool {
 
 pub(super) async fn guard(
     State(policy): State<RequestPolicy>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     if is_ws_upgrade(&request) {
-        if let Err(denial) = policy.check_ws(request.headers(), request.uri()) {
-            return denial.response(fleet_suffix(request.uri().path()).is_some());
-        }
+        let tool_only = match policy.check_ws(request.headers(), request.uri()) {
+            Ok(tool_only) => tool_only,
+            Err(denial) => return denial.response(fleet_suffix(request.uri().path()).is_some()),
+        };
+        request
+            .extensions_mut()
+            .insert(AuthorizedUpgrade(tool_only));
         return next.run(request).await;
     }
     let mode = match policy.access() {
@@ -328,12 +337,11 @@ pub(super) async fn guard(
                     ),
                 );
             }
-            if !is_loopback(&policy.host) {
-                let detail = format!(
-                    "gateway is in setup mode: it is bound to a non-loopback address ({}) — keyless repair access is not offered; set gateway.host back to 127.0.0.1 and restart, or edit config.yaml directly",
-                    policy.host
-                );
-                return error_response(StatusCode::FORBIDDEN, None, Some(&detail));
+            if !policy.bound_loopback() {
+                let detail = "gateway is in setup mode: it is bound to a non-loopback address \
+                    — keyless repair access is not offered; set gateway.host back to 127.0.0.1 \
+                    and restart, or edit config.yaml directly";
+                return error_response(StatusCode::FORBIDDEN, None, Some(detail));
             }
             if !SETUP_PATHS.contains(&path) {
                 return error_response(
@@ -372,7 +380,7 @@ pub(super) async fn guard(
     next.run(request).await
 }
 
-fn setup_detail(problems: &[SetupProblem]) -> String {
+pub(super) fn setup_detail(problems: &[SetupProblem]) -> String {
     use std::fmt::Write;
     const LIMIT: usize = 10;
     let mut text = format!(

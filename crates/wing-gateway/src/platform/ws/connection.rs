@@ -26,7 +26,7 @@ use crate::boundary::{
 };
 
 use super::{
-    RequestErrorCode, Transport,
+    Transport,
     io::{GuardedIo, WriteGate},
     queue::{Budget, Charge, Pending, Receipt},
     registry::{
@@ -505,16 +505,20 @@ fn domain_error(context: Option<&RequestContext>, error: GatewayError) -> Payloa
         ErrorKind::Overloaded | ErrorKind::Unavailable => 503,
         _ => 500,
     };
-    let code = error
-        .source
-        .as_ref()
-        .and_then(|source| source.downcast_ref::<RequestErrorCode>());
-    coded_error_frame(
-        context,
-        status,
-        error.detail,
-        code.filter(|_| status == 400).map(|code| code.0),
-    )
+    let code = error.code().filter(|_| status == 400);
+    let detail = if matches!(
+        error.kind,
+        ErrorKind::Internal
+            | ErrorKind::WriteUncertain
+            | ErrorKind::HistoryChanged
+            | ErrorKind::HistoryShrank
+            | ErrorKind::HistoryTooLarge
+    ) {
+        "Internal Server Error".into()
+    } else {
+        error.detail
+    };
+    coded_error_frame(context, status, detail, code)
 }
 
 async fn subscriptions(client: &Client, mut jobs: mpsc::Receiver<Subscription>) {

@@ -87,11 +87,12 @@ impl Harness {
                 tool_hosts,
             },
             limits,
+            false,
         );
         let router = router.route("/peer", get(|axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>| async move {
             peer.to_string()
         }));
-        let bindings = registry.clone();
+        let bindings: Arc<dyn ConnectionRegistry> = registry.clone();
         let router = router.route(
             "/test-bind/{client}/{replay}",
             get(
@@ -258,15 +259,17 @@ impl SessionPort for Sessions {
             gate.notified().await;
         }
         if session == "inactive-ask" {
-            let mut error = GatewayError::new(ErrorKind::InvalidInput, "feedback waiter inactive");
-            error.source = Some(RequestErrorCode("feedback_waiter_inactive").into());
-            return Err(error);
+            return Err(
+                GatewayError::new(ErrorKind::InvalidInput, "feedback waiter inactive")
+                    .with_code("feedback_waiter_inactive"),
+            );
         }
         let kind = match session.as_str() {
             "missing" => ErrorKind::NotFound,
             "busy" => ErrorKind::Conflict,
             "invalid" => ErrorKind::InvalidInput,
             "overloaded" => ErrorKind::Overloaded,
+            "internal" => ErrorKind::Internal,
             _ => return Ok(()),
         };
         Err(GatewayError::new(kind, "post rejected"))
@@ -350,6 +353,7 @@ async fn real_requests_keep_correlation_and_recover_after_invalid_frames() {
         ("busy", 409),
         ("invalid", 400),
         ("overloaded", 503),
+        ("internal", 500),
     ] {
         send(
             &mut peer,
@@ -358,6 +362,14 @@ async fn real_requests_keep_correlation_and_recover_after_invalid_frames() {
         .await;
         let rejection = value(&mut peer).await;
         assert_eq!(rejection["status_code"], status);
+        assert_eq!(
+            rejection["message"],
+            if sid == "internal" {
+                "Internal Server Error"
+            } else {
+                "post rejected"
+            }
+        );
         assert_eq!(rejection["session_id"], sid);
         assert_eq!(rejection["request_id"], sid);
         assert_eq!(
@@ -1301,7 +1313,8 @@ async fn a_full_connection_replaces_existing_subscriptions_and_fences_future_lis
 
     let (list, frames) = items();
     table.bind_list(&key, 1, frames).unwrap();
-    table.unbind_list_through(&key, 3).unwrap();
+    let shared: &dyn ConnectionRegistry = table.as_ref();
+    shared.unbind_list_through(&key, 3).unwrap();
     timeout(WAIT, list.closed()).await.unwrap();
     assert_eq!(
         table.bind_list(&key, 2, items().1).unwrap_err().kind,
@@ -1423,4 +1436,82 @@ async fn a_ping_during_a_cancelled_tcp_tool_write_cannot_deliver_the_call() {
         .unwrap();
     assert_eq!(value(&mut healthy).await["content"], "unaffected");
     gateway.end().await;
+}
+
+#[tokio::test]
+async fn initial_batch_and_list_watermark_never_acknowledge_invalid_admission() {
+    let registry = Arc::new(Registry::new(Limits {
+        outbound_slots: 2,
+        outbound_bytes: 2048,
+        ..Limits::default()
+    }));
+    let (lease, mut channels) = registry.reserve(Some("client".into()), false).unwrap();
+    lease.client.activate();
+    let port: &dyn ConnectionRegistry = registry.as_ref();
+    let key = port.lookup("client").unwrap().key;
+    assert_eq!(
+        port.authorize_list("unknown", "x").err().unwrap().kind,
+        ErrorKind::InvalidInput
+    );
+    let (tool, _tool_channels) = registry.reserve(Some("tool".into()), true).unwrap();
+    tool.client.activate();
+    assert_eq!(
+        port.authorize_list("tool", "x").err().unwrap().kind,
+        ErrorKind::InvalidInput
+    );
+    let subscription = || EventSubscription {
+        session_id: "session".into(),
+        events: items().1,
+    };
+    assert_eq!(
+        port.bind_session_with_initial(
+            &key,
+            subscription(),
+            vec![record("session_init", Some("other"), "test")]
+        )
+        .unwrap_err()
+        .kind,
+        ErrorKind::InvalidInput
+    );
+    assert!(channels.writes.try_recv().is_err());
+    assert!(channels.streams.try_recv().is_err());
+    assert_eq!(
+        port.publish(Audience::Session, record("session_init", None, "misrouted"))
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidInput
+    );
+    let initial = vec![
+        record("session_init", None, "test"),
+        record("context_stats", None, "test"),
+        record("sync_session", None, "test"),
+    ];
+    assert_eq!(
+        port.bind_session_with_initial(&key, subscription(), initial)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Overloaded
+    );
+    assert!(channels.writes.try_recv().is_err());
+    assert!(channels.streams.try_recv().unwrap().cancel.is_cancelled());
+    assert!(port.lookup("client").is_err());
+    assert_eq!(
+        port.unbind_list_through(&key, 4).unwrap_err().kind,
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(registry.metrics().backlog_exceeded, 1);
+    drop((lease, tool));
+    let (lease, _channels) = registry.reserve(Some("client".into()), false).unwrap();
+    lease.client.activate();
+    assert_eq!(
+        port.publish(
+            Audience::Client("client".into()),
+            record("text", None, "x".repeat(4096))
+        )
+        .unwrap_err()
+        .kind,
+        ErrorKind::Overloaded
+    );
+    assert!(port.lookup("client").is_err());
+    assert_eq!(registry.metrics().backlog_exceeded, 2);
 }

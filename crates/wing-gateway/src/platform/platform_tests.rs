@@ -5,7 +5,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, Bytes},
     extract::ConnectInfo,
     http::{Method, Request, StatusCode, header},
     response::{IntoResponse, Response},
@@ -810,7 +810,7 @@ async fn fleet_upgrade_keeps_base_status_and_error_shape() {
 
 #[tokio::test]
 async fn final_setup_mode_discards_configured_origins_and_wildcard_keeps_vary() {
-    let setup_policy = RequestPolicy::pending(DEFAULT_HOST.into());
+    let setup_policy = RequestPolicy::bound(DEFAULT_HOST.into(), "127.0.0.1:3000".parse().unwrap());
     let state = Arc::new(RwLock::new(setup()));
     let source = state.clone();
     let callback = setup_policy.ws_authorizer();
@@ -921,4 +921,212 @@ async fn assembly_can_select_a_repair_source_before_cors_is_frozen() {
     );
     stop.cancel();
     running.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn named_loopback_still_requires_loopback_socket() {
+    let mode = RequestPolicy::bound("localhost".into(), "0.0.0.0:3000".parse().unwrap());
+    mode.activate(vec![], Arc::new(|| Ok(setup())));
+    let router = app_router(mode, CancellationToken::new(), vec![]);
+    let response = call(
+        &router,
+        Method::GET,
+        "/api/health",
+        &[
+            ("Origin", "http://localhost:123"),
+            ("X-Forwarded-For", "127.0.0.1"),
+        ],
+        Some("127.0.0.1:9000"),
+    )
+    .await;
+    assert_eq!(response.status(), 403);
+    assert!(
+        !response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+    assert!(
+        as_json(response).await["detail"]
+            .as_str()
+            .unwrap()
+            .contains("non-loopback address")
+    );
+}
+
+#[tokio::test]
+async fn upgrade_uses_one_authorization_read_and_joins_external_driver() {
+    use axum::{Extension, extract::Request};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::{
+        net::TcpListener,
+        sync::oneshot,
+        time::{Duration, timeout},
+    };
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{client::IntoClientRequest, handshake::server::create_response_with_body},
+    };
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let source = calls.clone();
+    let first = auth(true, "first");
+    let second = auth(true, "second");
+    let policy = RequestPolicy::new(
+        DEFAULT_HOST.into(),
+        vec![],
+        Arc::new(move || {
+            if source.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(first.clone())
+            } else {
+                Ok(second.clone())
+            }
+        }),
+    );
+    calls.store(0, Ordering::SeqCst);
+    let (router, registry) = ws::with_request_policy(ws::Dependencies {
+        authenticate: Arc::new(|_, _| panic!("vetted handshake was re-authorized")),
+        sessions: None,
+        tool_hosts: None,
+    });
+    let (exited, done) = oneshot::channel();
+    let exited = Arc::new(std::sync::Mutex::new(Some(exited)));
+    let terminal = Router::new().route(
+        "/ws/term",
+        get(
+            move |Extension(owner): Extension<UpgradeOwner>, mut request: Request| {
+                let exited = exited.clone();
+                async move {
+                    let response = create_response_with_body(&request, Body::empty).unwrap();
+                    owner
+                        .register(&mut request, move |io, stop| async move {
+                            stop.cancelled().await;
+                            drop(io);
+                            exited.lock().unwrap().take().unwrap().send(()).unwrap();
+                        })
+                        .unwrap();
+                    assert_eq!(
+                        owner.register(&mut request, |_, _| async {}),
+                        Err(StatusCode::CONFLICT)
+                    );
+                    response
+                }
+            },
+        ),
+    );
+    let stop = CancellationToken::new();
+    let router = app_router(policy, stop.clone(), vec![router, terminal]);
+    let listener = TcpListener::bind((DEFAULT_HOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve(listener, router, stop.clone()));
+    let connect = |path: &str, key: &'static str| {
+        let mut request = format!("ws://{address}{path}")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("x-api-key", key.parse().unwrap());
+        connect_async(request)
+    };
+    let wait = Duration::from_secs(5);
+    let (regular, _) = timeout(wait, connect("/ws", "first"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let (term, _) = timeout(wait, connect("/ws/term", "second"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    stop.cancel();
+    timeout(wait, server).await.unwrap().unwrap().unwrap();
+    done.await.unwrap();
+    drop((regular, term));
+    crate::boundary::Shutdown::shutdown(registry.as_ref())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn wire_gzip_stream_is_preserved_when_upstream_has_already_compressed() {
+    use std::io::Write;
+    use tokio::{
+        net::TcpListener,
+        time::{Duration, timeout},
+    };
+
+    let raw = "gzip transport fixture\n".repeat(4096);
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gzip.write_all(raw.as_bytes()).unwrap();
+    let encoded = Bytes::from(gzip.finish().unwrap());
+    let upstream = encoded.clone();
+    let first = raw[..32768].to_owned();
+    let rest = raw[32768..].to_owned();
+    let routes = Router::new()
+        .route(
+            "/stream",
+            get(move || {
+                let chunks = [Ok::<_, std::io::Error>(first.clone()), Ok(rest.clone())];
+                async move { Body::from_stream(futures_util::stream::iter(chunks)) }
+            }),
+        )
+        .route(
+            "/precompressed",
+            get(move || {
+                let compressed = upstream.clone();
+                async move { ([(header::CONTENT_ENCODING, "gzip")], compressed) }
+            }),
+        );
+    let stop = CancellationToken::new();
+    let router = app_router(
+        policy(auth(false, "unused"), DEFAULT_HOST, &[]),
+        stop.clone(),
+        vec![routes],
+    );
+    let listener = TcpListener::bind((DEFAULT_HOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve(listener, router, stop.clone()));
+    let wait = Duration::from_secs(5);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .gzip(false)
+        .timeout(wait)
+        .build()
+        .unwrap();
+    let url = format!("http://{address}");
+    for (route, accept, coding) in [
+        ("stream", "identity", None),
+        ("stream", "gzip", Some("gzip")),
+        ("precompressed", "gzip", Some("gzip")),
+    ] {
+        let response = client
+            .get(format!("{url}/{route}"))
+            .header(header::ACCEPT_ENCODING, accept)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .map(|value| value.to_str().unwrap()),
+            coding
+        );
+        let bytes = response.bytes().await.unwrap();
+        if route == "precompressed" {
+            assert_eq!(bytes, encoded);
+        }
+        if coding.is_some() {
+            let mut decoded = String::new();
+            flate2::read::GzDecoder::new(bytes.as_ref())
+                .read_to_string(&mut decoded)
+                .unwrap();
+            assert_eq!(decoded, raw);
+        } else {
+            assert_eq!(bytes, raw.as_bytes());
+        }
+    }
+    stop.cancel();
+    timeout(wait, server).await.unwrap().unwrap().unwrap();
 }

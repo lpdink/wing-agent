@@ -1,4 +1,4 @@
-use super::{CancellationToken, Document, Result, ResultStream};
+use super::{CancellationToken, Document, ErrorKind, GatewayError, Result, ResultStream};
 
 #[derive(Clone, Debug)]
 pub struct Event {
@@ -43,6 +43,22 @@ pub trait ConnectionRegistry: EventSink {
     fn authorize_list(&self, client_id: &str, token: &str) -> Result<Connection>;
     /// Atomically binds against this live instance and replaces its previous session stream.
     fn bind_session(&self, key: &ConnectionKey, subscription: EventSubscription) -> Result<()>;
+    /// Acknowledges the whole initial prefix before the live stream can publish.
+    fn bind_session_with_initial(
+        &self,
+        key: &ConnectionKey,
+        subscription: EventSubscription,
+        initial: Vec<Event>,
+    ) -> Result<()> {
+        if initial.is_empty() {
+            return self.bind_session(key, subscription);
+        }
+        Err(GatewayError::new(
+            ErrorKind::Unavailable,
+            "initial session frame admission is unavailable",
+        ))
+    }
+
     fn unbind_session(&self, key: &ConnectionKey, session_id: &str);
     fn bind_list(
         &self,
@@ -51,4 +67,82 @@ pub trait ConnectionRegistry: EventSink {
         frames: ResultStream<Document>,
     ) -> Result<()>;
     fn unbind_list(&self, key: &ConnectionKey, generation: u64);
+
+    /// Fences this generation and any earlier list stream, including scans still in flight.
+    fn unbind_list_through(&self, _key: &ConnectionKey, _generation: u64) -> Result<()> {
+        Err(GatewayError::new(
+            ErrorKind::Unavailable,
+            "session list unsubscribe watermark is unavailable",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct LegacyRegistry;
+
+    impl EventSink for LegacyRegistry {
+        fn publish(&self, _: Audience, _: Event) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    impl ConnectionRegistry for LegacyRegistry {
+        fn lookup(&self, _: &str) -> Result<Connection> {
+            unreachable!()
+        }
+        fn authorize_list(&self, _: &str, _: &str) -> Result<Connection> {
+            unreachable!()
+        }
+        fn bind_session(&self, _: &ConnectionKey, subscription: EventSubscription) -> Result<()> {
+            assert_eq!(subscription.session_id, "session");
+            Ok(())
+        }
+        fn unbind_session(&self, _: &ConnectionKey, _: &str) {
+            unreachable!()
+        }
+        fn bind_list(&self, _: &ConnectionKey, _: u64, _: ResultStream<Document>) -> Result<()> {
+            unreachable!()
+        }
+        fn unbind_list(&self, _: &ConnectionKey, _: u64) {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn original_registries_explicitly_reject_unsupported_admission_guarantees() {
+        let registry: &dyn ConnectionRegistry = &LegacyRegistry;
+        let key = ConnectionKey {
+            client_id: "client".into(),
+            instance: uuid::Uuid::nil(),
+        };
+        let stream = || EventSubscription {
+            session_id: "session".into(),
+            events: Box::pin(futures_util::stream::pending()),
+        };
+        registry
+            .bind_session_with_initial(&key, stream(), vec![])
+            .unwrap();
+        let prefix = Event {
+            kind: "session_init".into(),
+            session_id: None,
+            request_id: String::new(),
+            created_at: chrono::NaiveDateTime::default(),
+            uuid: None,
+            fields: Document::new(),
+        };
+        assert_eq!(
+            registry
+                .bind_session_with_initial(&key, stream(), vec![prefix])
+                .unwrap_err()
+                .kind,
+            ErrorKind::Unavailable
+        );
+        assert_eq!(
+            registry.unbind_list_through(&key, 1).unwrap_err().kind,
+            ErrorKind::Unavailable
+        );
+    }
 }
