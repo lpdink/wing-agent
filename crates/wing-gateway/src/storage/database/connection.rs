@@ -24,7 +24,8 @@ const MIGRATIONS: [&str; 8] = [
 const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 const MAIN_OPEN_BUDGET: Duration = Duration::from_secs(2);
 const OPEN_BUSY: Duration = Duration::from_millis(200);
-pub(super) const STEADY_BUSY: Duration = Duration::from_secs(5);
+const MAIN_BUSY: Duration = Duration::from_millis(250);
+const MEMORY_BUSY: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -33,6 +34,13 @@ pub(super) enum Kind {
 }
 
 impl Kind {
+    pub(super) fn busy_timeout(self) -> Duration {
+        match self {
+            Self::Main => MAIN_BUSY,
+            Self::Memory => MEMORY_BUSY,
+        }
+    }
+
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Main => "wing.db",
@@ -44,7 +52,7 @@ impl Kind {
 pub(super) fn connect(path: &Path, kind: Kind, cancel: &CancellationToken) -> Result<Connection> {
     let budget = match kind {
         Kind::Main => MAIN_OPEN_BUDGET,
-        Kind::Memory => STEADY_BUSY,
+        Kind::Memory => MEMORY_BUSY,
     };
     let deadline = Instant::now() + budget;
     let mut backoff = Duration::from_millis(50);
@@ -135,7 +143,8 @@ fn connect_once(
     if kind == Kind::Main {
         migrate(&mut conn, version, cancel)?;
     }
-    conn.busy_timeout(STEADY_BUSY).map_err(sqlite_error)?;
+    conn.busy_timeout(kind.busy_timeout())
+        .map_err(sqlite_error)?;
     Ok(conn)
 }
 

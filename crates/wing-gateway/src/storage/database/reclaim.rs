@@ -1,11 +1,12 @@
 use std::{
     fs,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
 use rusqlite::Connection;
 
-use super::{sqlite_error, unavailable};
+use super::sqlite_error;
 use crate::boundary::{CancellationToken, ErrorKind, GatewayError, Result, storage::Database};
 
 const MIN_FREE_BYTES: u64 = 64 << 20;
@@ -18,15 +19,14 @@ pub async fn reclaim_main(db: &dyn Database, cancel: &CancellationToken) -> Resu
 }
 
 fn reclaim(conn: &mut Connection) -> Result<()> {
-    let path = conn
-        .path()
-        .ok_or_else(|| GatewayError::new(ErrorKind::Unavailable, "wing.db has no file path"))?;
-    let bytes = || {
-        fs::metadata(path)
-            .map(|meta| meta.len())
-            .map_err(|error| unavailable("Cannot stat wing.db", error))
+    let path = database_path(conn)?;
+    let file_bytes = || match fs::metadata(&path) {
+        Ok(metadata) => Some(metadata.len()),
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "wing.db file size unavailable");
+            None
+        }
     };
-    let bytes_before = bytes()?;
     let pragma = |name| {
         conn.pragma_query_value(None, name, |row| row.get::<_, u32>(0).map(u64::from))
             .map_err(sqlite_error)
@@ -34,8 +34,10 @@ fn reclaim(conn: &mut Connection) -> Result<()> {
     let pages = pragma("page_count")?;
     let page_size = pragma("page_size")?;
     let free = pragma("freelist_count")?;
+    let bytes_before = file_bytes();
     let vacuum = free * 4 >= pages && free * page_size >= MIN_FREE_BYTES;
-    if !vacuum && bytes_before.saturating_sub(pages * page_size) < MIN_FREE_BYTES {
+    let tail = bytes_before.map_or(0, |size| size.saturating_sub(pages * page_size));
+    if !vacuum && tail < MIN_FREE_BYTES {
         return Ok(());
     }
     let started = Instant::now();
@@ -52,9 +54,36 @@ fn reclaim(conn: &mut Connection) -> Result<()> {
             "wing.db truncate deferred: WAL checkpoint busy",
         ));
     }
-    let bytes_after = bytes()?;
-    if bytes_after < bytes_before {
+    if let (Some(bytes_before), Some(bytes_after)) = (bytes_before, file_bytes())
+        && bytes_after < bytes_before
+    {
         tracing::info!(bytes_before, bytes_after, elapsed = ?started.elapsed(), "wing.db reclaimed");
     }
     Ok(())
+}
+
+fn database_path(conn: &Connection) -> Result<PathBuf> {
+    if let Some(path) = conn.path().filter(|path| !path.is_empty()) {
+        return Ok(PathBuf::from(path));
+    }
+    #[cfg(unix)]
+    {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+        // SQLite text paths on Unix can contain bytes that are not UTF-8.
+        let bytes: Vec<u8> = conn
+            .query_row(
+                "SELECT CAST(file AS BLOB) FROM pragma_database_list WHERE name = 'main'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_error)?;
+        if !bytes.is_empty() {
+            return Ok(PathBuf::from(OsString::from_vec(bytes)));
+        }
+    }
+    Err(GatewayError::new(
+        ErrorKind::Unavailable,
+        "wing.db has no file path",
+    ))
 }

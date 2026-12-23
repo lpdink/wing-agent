@@ -1,8 +1,9 @@
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -15,7 +16,7 @@ use tokio::{
 
 use super::{
     check_cancelled,
-    connection::{self, Kind, STEADY_BUSY},
+    connection::{self, Kind},
     rollback, sqlite_error, unavailable,
 };
 use crate::boundary::{
@@ -24,12 +25,14 @@ use crate::boundary::{
 };
 
 pub(super) const QUEUE_CAPACITY: usize = 64;
+const MAIN_QUEUE_WAIT: Duration = Duration::from_secs(1);
 
 type Thread = JoinHandle<Result<()>>;
 
 struct Work {
     job: SqliteJob,
     reply: oneshot::Sender<Result<()>>,
+    submitted: Instant,
 }
 
 pub(super) struct Port {
@@ -46,7 +49,11 @@ impl Database for Port {
         }
         let (reply, result) = oneshot::channel();
         self.tx
-            .try_send(Work { job, reply })
+            .try_send(Work {
+                job,
+                reply,
+                submitted: Instant::now(),
+            })
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => {
                     GatewayError::new(ErrorKind::Overloaded, "SQLite queue is full")
@@ -91,7 +98,7 @@ enum State {
 }
 
 impl State {
-    fn execute(&mut self, path: &Path, job: SqliteJob) -> Result<()> {
+    fn execute(&mut self, path: &Path, kind: Kind, job: SqliteJob) -> Result<()> {
         let slot = match self {
             Self::Active(slot) => slot,
             Self::Disabled(error) => return Err(unavailable(error.detail.clone(), error.clone())),
@@ -125,7 +132,7 @@ impl State {
                 ));
             }
         }
-        if let Err(error) = conn.busy_timeout(STEADY_BUSY) {
+        if let Err(error) = conn.busy_timeout(kind.busy_timeout()) {
             self.disable(path, sqlite_error(error));
         }
         result
@@ -165,7 +172,19 @@ fn run(
             rx.recv().await
         });
         let Some(work) = work else { break };
-        let result = state.execute(&path, work.job);
+        let result = if stop.is_cancelled() {
+            Err(GatewayError::new(
+                ErrorKind::Cancelled,
+                "SQLite owner stopped before the job started",
+            ))
+        } else if kind == Kind::Main && work.submitted.elapsed() >= MAIN_QUEUE_WAIT {
+            Err(GatewayError::new(
+                ErrorKind::TimedOut,
+                "SQLite job expired in the main queue before it started",
+            ))
+        } else {
+            state.execute(&path, kind, work.job)
+        };
         if let Err(Err(error)) = work.reply.send(result) {
             tracing::warn!(database = kind.name(), cause = %error, "SQLite job failed after the waiter dropped");
         }
@@ -179,17 +198,58 @@ fn run(
 
 type Joined = Shared<BoxFuture<'static, std::result::Result<(), Arc<GatewayError>>>>;
 
+pub(super) struct Memory {
+    path: PathBuf,
+    stop: CancellationToken,
+    worker: Mutex<Option<(Arc<Port>, Thread)>>,
+}
+
+impl Memory {
+    pub(super) fn new(path: PathBuf, stop: CancellationToken) -> Self {
+        Self {
+            path,
+            stop,
+            worker: Mutex::new(None),
+        }
+    }
+
+    fn port(&self) -> Result<Arc<Port>> {
+        let mut worker = self.worker.lock().unwrap();
+        if self.stop.is_cancelled() {
+            return Err(closed());
+        }
+        if let Some((port, _)) = worker.as_ref() {
+            return Ok(port.clone());
+        }
+        let (port, thread, _) = start(self.path.clone(), Kind::Memory, self.stop.clone())?;
+        *worker = Some((port.clone(), thread));
+        Ok(port)
+    }
+
+    fn take_thread(&self) -> Option<Thread> {
+        self.worker.lock().unwrap().take().map(|(_, thread)| thread)
+    }
+}
+
+#[async_trait]
+impl Database for Memory {
+    async fn execute(&self, job: SqliteJob, cancel: &CancellationToken) -> Result<()> {
+        check_cancelled(cancel)?;
+        self.port()?.execute(job, cancel).await
+    }
+}
+
 pub(super) struct Owners {
     stop: CancellationToken,
     joined: Joined,
 }
 
 impl Owners {
-    pub(super) fn new(stop: CancellationToken, main: Thread, memory: Thread) -> Self {
+    pub(super) fn new(stop: CancellationToken, main: Thread, memory: Arc<Memory>) -> Self {
         let joined = async move {
             tokio::task::spawn_blocking(move || {
                 let main = join(main);
-                let memory = join(memory);
+                let memory = memory.take_thread().map_or(Ok(()), join);
                 main.and(memory)
             })
             .await

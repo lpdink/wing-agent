@@ -10,12 +10,14 @@ use crate::boundary::{
 
 mod connection;
 mod reclaim;
+mod transaction;
 mod worker;
 
 #[cfg(test)]
 mod tests;
 
 pub use reclaim::reclaim_main;
+pub use transaction::{Transaction, transaction};
 
 pub struct Databases {
     pub main: Arc<dyn Database>,
@@ -31,15 +33,14 @@ pub async fn open(core: PathBuf, stop: CancellationToken) -> Result<Databases> {
     let startup = stop.clone().drop_guard();
     let (main, main_thread, ready) =
         worker::start(core.join("wing.db"), connection::Kind::Main, stop.clone())?;
-    let (memory, memory_thread, _) = worker::start(
+    let memory = Arc::new(worker::Memory::new(
         core.join("memory").join("memory.db"),
-        connection::Kind::Memory,
         stop.clone(),
-    )?;
+    ));
     let shutdown = Arc::new(worker::Owners::new(
         stop.clone(),
         main_thread,
-        memory_thread,
+        memory.clone(),
     ));
     if ready.await.is_err() || stop.is_cancelled() {
         shutdown.shutdown().await?;
@@ -88,41 +89,6 @@ pub fn sqlite_error(error: rusqlite::Error) -> GatewayError {
         };
     }
     unavailable("SQLite operation failed", error)
-}
-
-/// Runs an atomic read/modify/write as part of a job. Propagate statement errors immediately.
-/// The operation owns neither transaction control nor publication of the result before commit.
-pub fn transaction<T>(
-    conn: &Connection,
-    operation: impl FnOnce(&Connection) -> Result<T>,
-) -> Result<T> {
-    conn.execute_batch("BEGIN IMMEDIATE")
-        .map_err(sqlite_error)?;
-    let result = operation(conn);
-    let value = match result {
-        Ok(value) => value,
-        Err(error) => {
-            rollback(conn)?;
-            return Err(error);
-        }
-    };
-    if conn.is_autocommit() {
-        return Err(GatewayError::new(
-            ErrorKind::WriteUncertain,
-            "SQLite transaction ended inside the job",
-        ));
-    }
-    if let Err(error) = conn.execute_batch("COMMIT") {
-        if conn.is_autocommit() {
-            return Err(write_uncertain(
-                "SQLite commit could not be confirmed",
-                error,
-            ));
-        }
-        rollback(conn)?;
-        return Err(sqlite_error(error));
-    }
-    Ok(value)
 }
 
 fn rollback(conn: &Connection) -> Result<()> {
