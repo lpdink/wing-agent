@@ -91,6 +91,7 @@ pub(super) struct State {
     pub(super) fenced: bool,
     pub(super) metadata_fenced: bool,
     pub(super) apply_permission: bool,
+    pub(super) tool_restriction: Option<ToolRestriction>,
     pub(super) history_marker: bool,
     pub(super) closing: bool,
     pub(super) touched: Instant,
@@ -113,8 +114,14 @@ impl ControlOperation {
     }
 }
 
+pub(super) struct ToolRestriction {
+    pub(super) refs: Vec<String>,
+    pub(super) yolo: bool,
+}
+
 pub(super) struct Active {
     pub(super) cancel: CancellationToken,
+    pub(super) tool_epoch: CancellationToken,
     pub(super) finished: CancellationToken,
     pub(super) started: String,
     pub(super) request: String,
@@ -123,6 +130,13 @@ pub(super) struct Active {
     pub(super) interrupt_reported: bool,
     steer_terminal_error: Option<(ErrorKind, String)>,
     pub(super) finishing: bool,
+}
+
+impl Active {
+    fn prepend_preparing(&mut self, mut preparing: Vec<String>) {
+        preparing.append(&mut self.dropped);
+        self.dropped = preparing;
+    }
 }
 
 impl State {
@@ -180,6 +194,7 @@ impl State {
             fenced: false,
             metadata_fenced: false,
             apply_permission: false,
+            tool_restriction: None,
             history_marker: false,
             closing: false,
             touched: Instant::now(),
@@ -457,6 +472,17 @@ impl Inbox {
             return Err(error(ErrorKind::Cancelled, "steer cancelled"));
         }
         state.require_open()?;
+        if state.replacing
+            || state
+                .active
+                .as_ref()
+                .is_some_and(|active| active.interrupted || active.cancel.is_cancelled())
+        {
+            return Err(error(
+                ErrorKind::Cancelled,
+                "steer turn is no longer active",
+            ));
+        }
         if !state.preparing.is_empty() {
             return Err(error(
                 ErrorKind::Conflict,
@@ -513,7 +539,7 @@ impl Batch {
         if let Some(rejection) = proven_rejection {
             let dropped = state.drop_preparing();
             if let Some(active) = &mut state.active {
-                active.dropped.extend(dropped);
+                active.prepend_preparing(dropped);
                 active.steer_terminal_error = Some(rejection);
             }
             self.settled = true;
@@ -535,7 +561,7 @@ impl Batch {
             SteerDisposition::Retry => {
                 let dropped = state.drop_preparing();
                 if let Some(active) = &mut state.active {
-                    active.dropped.extend(dropped);
+                    active.prepend_preparing(dropped);
                 }
             }
             SteerDisposition::Uncertain => state.fenced = true,
@@ -623,6 +649,7 @@ pub(super) struct Bus {
     database: Option<crate::storage::database::DatabaseReadiness>,
     control: OnceLock<Control>,
     wake_rejection: Arc<OnceLock<Arc<dyn super::WakeRejection>>>,
+    done_loss: Option<Arc<OnceLock<super::native::DoneLossReporter>>>,
     projection_buffers: Arc<Semaphore>,
     ask_epoch: Mutex<CancellationToken>,
 }
@@ -998,6 +1025,7 @@ impl Live {
                 .map(|native| native.storage.database_readiness()),
             control: OnceLock::new(),
             wake_rejection: core.wake_rejection.clone(),
+            done_loss: core.native.as_ref().map(|native| native.done_loss.clone()),
             projection_buffers: core.projection_buffers.clone(),
             ask_epoch: Mutex::default(),
         })
@@ -1102,7 +1130,7 @@ impl Live {
             }
             let batch = {
                 let mut state = self.state.lock().unwrap();
-                if agent_guard.is_none() || !state.can_start_turn() {
+                if agent_guard.is_none() || self.stop.is_cancelled() || !state.can_start_turn() {
                     None
                 } else {
                     if let Some(dream) = self.dream_session_at(state.dream_generation) {
@@ -1115,6 +1143,7 @@ impl Live {
                     state.revision = state.revision.wrapping_add(1);
                     state.active = Some(Active {
                         cancel: cancel.clone(),
+                        tool_epoch: cancel.child_token(),
                         finished: finished.clone(),
                         started: chrono::Utc::now().to_rfc3339(),
                         request: context.request_id.clone(),
@@ -1193,8 +1222,15 @@ impl Live {
                 .await;
             finished.cancel();
             if let Some(handoff) = signal
-                && self.bus.wake.send(handoff).await.is_err()
+                && let Err(rejected) = self.bus.wake.send(handoff).await
             {
+                if let WakeSignal::TurnResult(result) = rejected.0.signal
+                    && let Some(report) = self.bus.done_loss.as_ref().and_then(|slot| slot.get())
+                    && let Err(err) = report(&result)
+                {
+                    tracing::error!(session_id = self.id(), request_id = result.request_id, %err,
+                        "confirmed turn Wake loss could not be settled");
+                }
                 self.state.lock().unwrap().wake_pending -= 1;
                 self.wake_failure("turn wake handoff closed before admission");
             }
@@ -1216,7 +1252,11 @@ impl Live {
                 signal = signals.recv() => {
                     let Some(signal) = signal else { return closing_result; };
                     let result = self.handoff(&*wake, signal).await;
-                    if self.wake_abort.is_cancelled() { closing_result = closing_result.and(result); }
+                    if self.wake_abort.is_cancelled() || (self.stop.is_cancelled() && result.as_ref().is_err_and(|err| {
+                        matches!(err.kind, ErrorKind::Unavailable | ErrorKind::WriteUncertain)
+                    })) {
+                        closing_result = closing_result.and(result);
+                    }
                 }
             }
         }
@@ -1411,7 +1451,8 @@ impl Live {
                     .as_ref()
                     .is_err_and(|e| e.kind == ErrorKind::Cancelled);
             // A truly uncertain append keeps the preparing IDs fenced until authoritative recovery.
-            let mut dropped = if state.fenced {
+            let fenced = state.fenced;
+            let mut dropped = if fenced {
                 state.drop_queue()
             } else {
                 state.drop_preparing()
@@ -1419,7 +1460,11 @@ impl Live {
             if let Some(active) = &mut state.active
                 && (active.interrupted || interrupted)
             {
-                active.dropped.append(&mut dropped);
+                if fenced {
+                    active.dropped.append(&mut dropped);
+                } else {
+                    active.prepend_preparing(std::mem::take(&mut dropped));
+                }
             }
             (interrupted, dropped, renew)
         };
@@ -1523,6 +1568,7 @@ impl Live {
         }
         let subtype = str_field(&result.fields, "subtype").unwrap_or("success");
         let confirmed = result.uuid.is_some();
+        let wake_eligible = confirmed && done.uuid.is_some();
         if confirmed {
             let (metadata, usage_revision) = {
                 let mut state = self.state.lock().unwrap();
@@ -1560,7 +1606,7 @@ impl Live {
                 }
             }
         }
-        let (late, interrupted) = self.complete_state(confirmed);
+        let (late, interrupted) = self.complete_state(wake_eligible);
         self.report_dropped(&result.request_id, late.clone());
         self.bus.send(&Audience::Session, result.clone());
         if let Some(report) = report {
@@ -1610,7 +1656,7 @@ impl Live {
                 dream.enter_idle();
             }
         }
-        confirmed.then_some(WakeHandoff {
+        wake_eligible.then_some(WakeHandoff {
             signal: WakeSignal::TurnResult(result),
             ask_epoch: None,
         })
@@ -1640,6 +1686,18 @@ impl Live {
         ids: Vec<String>,
         persisted: bool,
     ) -> Event {
+        // A transient interruption with a RID is an exhausted active-worker wait.
+        if !persisted && !request.is_empty() {
+            if let Some(ops) = &self.ops {
+                ops.metrics
+                    .error(crate::services::ops::ErrorSignal::Worker("undead"));
+            }
+            tracing::warn!(
+                session_id = self.id(),
+                request_id = request,
+                "interrupted session worker still owns its turn"
+            );
+        }
         event(
             self.id(),
             request,
@@ -1691,6 +1749,13 @@ impl Live {
         let (mut dropped, interrupted) = state.active.take().map_or_else(
             || (Vec::new(), None),
             |active| {
+                if active.interrupt_reported {
+                    tracing::info!(
+                        session_id = self.id(),
+                        request_id = active.request,
+                        "interrupted session worker retired its turn"
+                    );
+                }
                 (
                     active.dropped,
                     active.interrupted.then_some(active.interrupt_reported),

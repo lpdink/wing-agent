@@ -9,7 +9,7 @@ use serde_json::json;
 
 use super::{
     Core, Sessions, State, error, inactive_feedback,
-    live::{Bus, event},
+    live::{Bus, Live, ToolRestriction, event},
     metadata::object,
 };
 use crate::{
@@ -42,6 +42,7 @@ pub(super) struct Native {
     pub(super) storage: Arc<Storage>,
     pub(super) tools: Arc<dyn crate::boundary::tools::ToolExecutor>,
     dream: Arc<DreamService>,
+    pub(super) done_loss: Arc<OnceLock<DoneLossReporter>>,
 }
 
 pub struct IntegratedServices {
@@ -137,11 +138,34 @@ pub fn new_integrated(
             storage,
             tools: tool_bridge.clone(),
             dream,
+            done_loss: Arc::new(OnceLock::new()),
         }),
     );
     let _ = owner.core.set(Arc::downgrade(&sessions.core));
     let _ = tool_bridge.sessions.set(Arc::downgrade(&sessions));
     Ok(sessions)
+}
+
+pub(super) type DoneLossReporter = Arc<dyn Fn(&Event) -> Result<()> + Send + Sync>;
+
+impl Sessions {
+    /// Connects the Wake loss owner for already durable Done facts rejected before handoff.
+    pub fn install_done_loss_reporter(
+        &self,
+        report: impl Fn(&Event) -> Result<()> + Send + Sync + 'static,
+    ) -> Result<()> {
+        let native = self
+            .core
+            .native
+            .as_ref()
+            .ok_or_else(|| error(ErrorKind::Conflict, "native session owner is required"))?;
+        native.done_loss.set(Arc::new(report)).map_err(|_| {
+            error(
+                ErrorKind::Conflict,
+                "Wake Done loss reporter is already installed",
+            )
+        })
+    }
 }
 
 struct SessionTools {
@@ -169,18 +193,151 @@ impl ToolExecutor for SessionTools {
             .core
             .live(&context.session_id)
             .ok_or_else(|| error(ErrorKind::Unavailable, "tool session is no longer live"))?;
-        {
+        check_current_owner(&live)?;
+        let tool_cancel = {
             let state = live.state.lock().unwrap();
-            if !state.active.as_ref().is_some_and(|active| {
-                active.request == context.request_id && !active.cancel.is_cancelled()
+            state.require_open()?;
+            let active = state
+                .active
+                .as_ref()
+                .filter(|active| {
+                    active.request == context.request_id
+                        && !active.cancel.is_cancelled()
+                        && !state.replacing
+                })
+                .ok_or_else(|| error(ErrorKind::Cancelled, "tool turn is no longer active"))?;
+            let (refs, yolo) = state.tool_restriction.as_ref().map_or(
+                (&state.settings.tool_refs, state.settings.yolo),
+                |restriction| (&restriction.refs, restriction.yolo),
+            );
+            let definition = &request.definition;
+            if !refs.iter().any(|reference| {
+                tool_key(reference) == (definition.namespace.as_str(), definition.name.as_str())
             }) {
-                return Err(error(ErrorKind::Cancelled, "tool turn is no longer active"));
+                return Ok(ToolOutput {
+                    content: "Tool permission was revoked before execution.".into(),
+                    media: Vec::new(),
+                    success: false,
+                });
             }
-            request.yolo = state.settings.yolo;
+            request.yolo = yolo;
+            active.tool_epoch.child_token()
+        };
+        let permission = sessions.turn_permission(context)?;
+        let execution =
+            self.tools
+                .execute_with_session_yolo(request, tool_cancel.clone(), permission);
+        tokio::pin!(execution);
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                tool_cancel.cancel();
+                execution.await
+            }
+            result = &mut execution => result,
         }
-        self.tools
-            .execute_with_session_yolo(request, cancel, sessions)
-            .await
+    }
+}
+
+fn tool_key(reference: &str) -> (&str, &str) {
+    reference.rsplit_once('.').unwrap_or(("default", reference))
+}
+
+impl Live {
+    /// Applies only a tool/YOLO restriction. Call with the same SID gate used by settings updates.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the settings owner connects this fast path during merge"
+        )
+    )]
+    pub(super) async fn commit_active_restriction(
+        &self,
+        context: &crate::boundary::message::RequestContext,
+        refs: Vec<String>,
+        yolo: bool,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        if cancel.is_cancelled() {
+            return Err(error(ErrorKind::Cancelled, "tool restriction cancelled"));
+        }
+        let native = self.control.lock().unwrap().native.clone().ok_or_else(|| {
+            error(
+                ErrorKind::Conflict,
+                "an active tool restriction requires a native session",
+            )
+        })?;
+        let (meta, settings) = {
+            let mut state = self.state.lock().unwrap();
+            state.require_open()?;
+            let mut settings = state.settings.clone();
+            if context.session_id != self.id()
+                || context.request_id.is_empty()
+                || yolo && !settings.yolo
+                || refs.iter().any(|wanted| {
+                    !settings
+                        .tool_refs
+                        .iter()
+                        .any(|old| tool_key(wanted) == tool_key(old))
+                })
+            {
+                return Err(error(
+                    ErrorKind::InvalidInput,
+                    "tool change is not a restriction of this session",
+                ));
+            }
+            if state.replacing || state.tool_restriction.is_some() || state.compact_tool_update {
+                return Err(error(
+                    ErrorKind::Conflict,
+                    "session configuration cannot be restricted",
+                ));
+            }
+            let active = state
+                .active
+                .as_mut()
+                .filter(|active| !active.cancel.is_cancelled() && !active.finishing)
+                .ok_or_else(|| {
+                    error(
+                        ErrorKind::Conflict,
+                        "session has no active tool policy to restrict",
+                    )
+                })?;
+            active.tool_epoch.cancel();
+            active.tool_epoch = active.cancel.child_token();
+            let mut meta = (*state.meta).clone();
+            meta.insert("tools".into(), json!(refs));
+            meta.insert("yolo".into(), json!(yolo));
+            settings.tool_refs.clone_from(&refs);
+            settings.yolo = yolo;
+            state.tool_restriction = Some(ToolRestriction { refs, yolo });
+            (meta, settings)
+        };
+        let written = self.write_metadata(&meta).await;
+        {
+            let mut state = self.state.lock().unwrap();
+            if written.is_ok() {
+                state.meta = Arc::new(meta);
+                state.settings = settings.clone();
+                state.apply_permission = true;
+                state.dream_source = None;
+                state.revision = state.revision.wrapping_add(1);
+            }
+            state.tool_restriction = None;
+        }
+        written?;
+        let update = crate::agent::ConfigurationUpdate::Settings {
+            settings: Box::new(settings),
+            rebind_tools: false,
+        };
+        // The authorization and disk cut are already effective. The Agent updates its advertised tools at its next safe point.
+        if let Err(err) =
+            native.queue_configuration(context.clone(), update, self.stop.child_token())
+        {
+            tracing::warn!(session_id = self.id(), %err, "revoked tool advertisement will be reconciled on the next turn");
+        }
+        self.notify_list();
+        Ok(())
     }
 }
 
