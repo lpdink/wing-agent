@@ -30,7 +30,7 @@ use crate::boundary::{
     storage::Database,
 };
 
-use self::store::{Created, Kind, Registration, Store, Trigger};
+use self::store::{ArchiveCancellation, Created, Kind, Registration, Store, Trigger};
 
 const EVENT_LIMIT: usize = 256;
 const EVENT_BYTES: usize = 512 * 1024;
@@ -624,39 +624,45 @@ impl WakeService {
 
     async fn commit_archive(&self, sid: String, generation: Uuid) -> Result<usize> {
         let _serial = self.mutation.lock().await;
-        let (result, witnessed) = self.store.archive(sid.clone()).await;
-        let result = match result {
-            Err(error) if error.kind == ErrorKind::WriteUncertain => {
+        if self.local().archives.get(&sid) != Some(&generation) {
+            return Ok(0);
+        }
+        let archive = ArchiveCancellation::new(&sid, generation);
+        let result = async {
+            if let Err(error) = self.store.remember_archive(&archive).await {
                 self.metrics.write_lost();
-                match self.store.has_active_for_session(sid.clone()).await {
-                    Ok(false) => {
-                        self.finish_archive(&sid, generation);
-                        return witnessed.ok_or(error);
-                    }
-                    Ok(true) => self.store.archive(sid.clone()).await.0,
-                    Err(check) => {
-                        tracing::warn!(
-                            session_id = sid,
-                            ?check,
-                            "wake: cannot confirm archive cancellation"
-                        );
-                        return Err(error);
-                    }
+                if error.kind != ErrorKind::WriteUncertain
+                    || !self.store.archive_is_pending(&archive).await?
+                {
+                    return Err(error);
                 }
             }
-            result => result,
-        };
+            self.settle_archive(&archive).await
+        }
+        .await;
         match result {
             Ok(count) => {
                 self.finish_archive(&sid, generation);
                 Ok(count)
             }
             Err(error) => {
-                self.metrics.write_lost();
                 tracing::warn!(session_id = sid, error = ?error, "wake: archive cancellation could not be confirmed");
                 Err(error)
             }
         }
+    }
+
+    async fn settle_archive(&self, archive: &ArchiveCancellation) -> Result<usize> {
+        let (result, witnessed) = self.store.settle_archive(archive).await;
+        let Err(error) = result else { return result };
+        self.metrics.write_lost();
+        if error.kind == ErrorKind::WriteUncertain
+            && let Some(count) = witnessed
+            && !self.store.archive_is_pending(archive).await?
+        {
+            return Ok(count);
+        }
+        Err(error)
     }
 
     fn finish_archive(&self, sid: &str, generation: Uuid) {
@@ -956,8 +962,7 @@ impl WakeService {
     }
 
     async fn cancel_session_wakes(&self, sid: &str) -> Result<usize> {
-        let generation = Uuid::new_v4();
-        {
+        let generation = {
             let mut local = self.local();
             for (scope, flag) in &local.queued {
                 if scope.source == sid
@@ -983,10 +988,16 @@ impl WakeService {
                     "wake disabled: archive cancellation ledger exceeds capacity"
                 );
                 local.disable();
-            } else {
-                local.archives.insert(sid.to_owned(), generation);
+                return Err(GatewayError::new(
+                    ErrorKind::Overloaded,
+                    "archive cancellation ledger exceeds capacity",
+                ));
             }
-        }
+            *local
+                .archives
+                .entry(sid.to_owned())
+                .or_insert_with(Uuid::new_v4)
+        };
         self.activity.advance();
         if !self.running.load(Ordering::Acquire) {
             tracing::error!(
@@ -1054,6 +1065,11 @@ impl WakeService {
     pub(crate) async fn prepare_start(&self, stop: &CancellationToken) -> Result<WakeStartup> {
         self.sessions()?;
         let readiness = self.store.ready(stop).await;
+        let disabled = if readiness.is_ok() {
+            self.replay_archives(stop).await.is_err()
+        } else {
+            true
+        };
         if stop.is_cancelled() {
             return Err(GatewayError::new(
                 ErrorKind::Cancelled,
@@ -1063,9 +1079,45 @@ impl WakeService {
         if let Err(error) = &readiness {
             tracing::error!(error = ?error, "wake disabled: wing.db unavailable at startup");
         }
-        Ok(WakeStartup {
-            disabled: readiness.is_err(),
-        })
+        Ok(WakeStartup { disabled })
+    }
+
+    async fn replay_archives(&self, stop: &CancellationToken) -> Result<()> {
+        while let Some(archive) = self
+            .store
+            .pending_archive(stop)
+            .await
+            .inspect_err(|error| {
+                self.metrics.dispatch_failed();
+                tracing::error!(
+                    ?error,
+                    "wake disabled: archive cancellation receipts could not be read"
+                );
+            })?
+        {
+            if stop.is_cancelled() {
+                break;
+            }
+            let result = async {
+                let state = self.session_state(&archive.sid, stop).await?;
+                if state != WakeSessionState::Archived {
+                    return Err(unavailable(
+                        "archive cancellation receipt has no current archived session",
+                    ));
+                }
+                self.settle_archive(&archive).await
+            }
+            .await;
+            result.inspect_err(|error| {
+                self.metrics.dispatch_failed();
+                tracing::error!(
+                    session_id = archive.sid,
+                    ?error,
+                    "wake disabled: archive cancellation replay failed"
+                );
+            })?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn run_prepared(

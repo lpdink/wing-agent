@@ -9,6 +9,7 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
+use uuid::Uuid;
 
 use crate::boundary::{CancellationToken, ErrorKind, GatewayError, Result, storage::Database};
 
@@ -19,6 +20,8 @@ const MAX_REVERSE_NODES: usize = 4096;
 const MAX_REACH_EDGES: i64 = 32_768;
 const LIST_PAGE_BYTES: usize = 1024 * 1024;
 const MAX_ERROR_CHARS: usize = 500;
+const ARCHIVE_TABLE_EXISTS: &str = "SELECT 1 FROM sqlite_schema
+    WHERE type='table' AND name='wake_archive_cancellation'";
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -94,6 +97,20 @@ pub(super) struct Registration {
 pub(super) enum Created {
     Saved(Box<Trigger>, bool),
     Cycle { already_armed: bool },
+}
+
+pub(super) struct ArchiveCancellation {
+    pub(super) sid: String,
+    generation: String,
+}
+
+impl ArchiveCancellation {
+    pub(super) fn new(sid: &str, generation: Uuid) -> Self {
+        Self {
+            sid: sid.to_owned(),
+            generation: generation.to_string(),
+        }
+    }
 }
 
 pub(super) struct Store(pub(super) Arc<dyn Database>);
@@ -238,35 +255,105 @@ impl Store {
         .await
     }
 
-    pub(super) async fn archive(&self, sid: String) -> (Result<usize>, Option<usize>) {
-        let (count, mut witnessed) = oneshot::channel();
-        let result = self
-            .write(move |tx| {
-                let changed = tx.execute(
-                "UPDATE wake_trigger SET state='canceled', next_fire_at_ms=NULL WHERE state='active'
-                 AND (source_session_id=?1 OR target_session_id=?1)",
-                [sid],
+    pub(super) async fn remember_archive(&self, archive: &ArchiveCancellation) -> Result<()> {
+        let sid = archive.sid.clone();
+        let generation = archive.generation.clone();
+        self.write(move |tx| {
+            // This receipt records only the Wake work requested after a confirmed move.
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS wake_archive_cancellation (
+                    session_id TEXT NOT NULL, generation TEXT NOT NULL, through_id INTEGER NOT NULL,
+                    PRIMARY KEY (session_id, generation)
+                ) WITHOUT ROWID",
             )?;
-                let _ = count.send(changed);
-                Ok(changed)
-            })
-            .await;
-        (result, witnessed.try_recv().ok())
+            tx.execute(
+                "INSERT INTO wake_archive_cancellation (session_id, generation, through_id)
+                 VALUES (?1, ?2, coalesce((SELECT max(id) FROM wake_trigger), 0))
+                 ON CONFLICT(session_id, generation) DO NOTHING",
+                params![sid, generation],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
-    pub(super) async fn has_active_for_session(&self, sid: String) -> Result<bool> {
+    pub(super) async fn pending_archive(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<ArchiveCancellation>> {
+        self.execute(
+            |conn| {
+                if !conn.prepare(ARCHIVE_TABLE_EXISTS)?.exists([])? {
+                    return Ok(None);
+                }
+                conn.query_row(
+                    "SELECT session_id, generation FROM wake_archive_cancellation ORDER BY session_id, generation LIMIT 1",
+                    [],
+                    |row| {
+                        let generation: String = row.get(1)?;
+                        Uuid::parse_str(&generation).map_err(|error| rusqlite::Error::FromSqlConversionFailure(
+                            1, rusqlite::types::Type::Text, Box::new(error),
+                        ))?;
+                        Ok(ArchiveCancellation { sid: row.get(0)?, generation })
+                    },
+                ).optional()
+            },
+            cancel,
+        ).await
+    }
+
+    pub(super) async fn archive_is_pending(&self, archive: &ArchiveCancellation) -> Result<bool> {
+        let sid = archive.sid.clone();
+        let generation = archive.generation.clone();
         self.execute(
             move |conn| {
-                conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM wake_trigger WHERE state='active'
-                 AND (source_session_id=?1 OR target_session_id=?1))",
-                    [sid],
-                    |row| row.get(0),
-                )
+                if !conn.prepare(ARCHIVE_TABLE_EXISTS)?.exists([])? {
+                    return Ok(false);
+                }
+                conn.prepare(
+                    "SELECT 1 FROM wake_archive_cancellation WHERE session_id=?1 AND generation=?2",
+                )?
+                .exists(params![sid, generation])
             },
             &CancellationToken::new(),
         )
         .await
+    }
+
+    pub(super) async fn settle_archive(
+        &self,
+        archive: &ArchiveCancellation,
+    ) -> (Result<usize>, Option<usize>) {
+        let (count, mut witnessed) = oneshot::channel();
+        let sid = archive.sid.clone();
+        let generation = archive.generation.clone();
+        let result = self.write(move |tx| {
+            let through = tx.query_row(
+                "DELETE FROM wake_archive_cancellation WHERE session_id=?1 AND generation=?2 RETURNING through_id",
+                params![sid, generation],
+                |row| row.get::<_, i64>(0),
+            ).optional()?;
+            let changed = match through {
+                Some(through) => {
+                    let changed = tx.execute(
+                        "UPDATE wake_trigger SET state='canceled', next_fire_at_ms=NULL
+                         WHERE state='active' AND id<=?2 AND (source_session_id=?1 OR target_session_id=?1)",
+                        params![sid, through],
+                    )?;
+                    if tx.prepare(
+                        "SELECT 1 FROM wake_trigger WHERE state='active' AND id<=?2
+                         AND (source_session_id=?1 OR target_session_id=?1)",
+                    )?.exists(params![sid, through])? {
+                        return Err(rusqlite::Error::StatementChangedRows(changed));
+                    }
+                    changed
+                }
+                None => 0,
+            };
+            let _ = count.send(changed);
+            Ok(changed)
+        }).await;
+        (result, witnessed.try_recv().ok())
     }
 
     pub(super) async fn fence(
