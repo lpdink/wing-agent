@@ -22,9 +22,7 @@ use tokio::{
 use tower::ServiceExt;
 
 use super::{routes, wire::Encoder};
-use crate::boundary::{
-    CancellationToken, ErrorKind, message::MessageSender, session::SessionStatus,
-};
+use crate::boundary::{CancellationToken, ErrorKind, session::SessionStatus};
 
 mod ports;
 use ports::{Gate, Notice, Owner, Registry, TOKEN};
@@ -421,10 +419,10 @@ async fn session_http_send_identity_ask_and_rollback_projection() {
     assert_eq!(response.0, 422);
     let posts = harness.owner.posts.lock().unwrap();
     assert_eq!(posts.len(), 2);
-    assert_eq!(posts[0].sender, Some(MessageSender::User));
+    assert_eq!(posts[0].sender, None);
     assert_eq!(posts[0].context.request_id, generated);
     assert_eq!(posts[0].context.client_id, None);
-    assert_eq!(posts[1].sender, Some(MessageSender::Agent));
+    assert_eq!(posts[1].sender, None);
     assert_eq!(posts[1].tool_call_id.as_deref(), Some("ask-tool"));
     assert_eq!(posts[1].origin_session_id.as_deref(), Some("parent"));
     assert_eq!(posts[1].content, "");
@@ -1436,4 +1434,55 @@ async fn session_http_send_accepts_long_base_body_and_applies_explicit_bound() {
         assert_eq!(posts[0].content.len(), content.len());
     }
     live.close().await;
+}
+
+#[tokio::test]
+async fn session_http_uses_last_duplicate_and_aggregates_validation_in_field_order() {
+    let harness = Harness::new();
+    let raw = |path: &str, input: &str| {
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/session/{path}"))
+            .header("content-type", "application/json")
+            .header("x-client-id", "client")
+            .body(AxumBody::from(input.to_owned()))
+            .unwrap()
+    };
+    let (code, _) = send_request(
+        harness.router.clone(),
+        raw(
+            "send",
+            r#"{"session_id":"sid","content":false,"content":"take last"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(harness.owner.posts.lock().unwrap()[0].content, "take last");
+    for (path, body, detail) in [
+        ("send", "{}", "Field required; Field required"),
+        (
+            "create",
+            r#"{"agent":[],"thinking":"maybe"}"#,
+            "Input should be a valid dictionary or object to extract fields from; Input should be a valid boolean, unable to interpret input",
+        ),
+        (
+            "list/subscribe",
+            r#"{"token":42,"generation":-4}"#,
+            "Input should be greater than or equal to 1; Input should be a valid string",
+        ),
+    ] {
+        assert_eq!(
+            send_request(harness.router.clone(), raw(path, body)).await,
+            (422, json!({"error":"validation_error","detail":detail}))
+        );
+    }
+    let body = json!({"add":vec![false; 65],"session_id":"sid"});
+    let error = harness.post("tag", body).await;
+    assert_eq!(error.0, 422);
+    assert!(
+        error.1["detail"]
+            .as_str()
+            .unwrap()
+            .ends_with("additional validation errors omitted")
+    );
 }

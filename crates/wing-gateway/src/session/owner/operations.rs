@@ -1,20 +1,25 @@
+mod rewind;
+
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::Arc,
 };
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::boundary::{
-    CancellationToken, Document, ErrorKind, Result,
-    agent::AsideRequest,
+    CancellationToken, Document, ErrorKind, GatewayError, Result,
+    agent::{Agent, AgentSession, AgentSettings, AsideRequest},
+    config::{ConfigSnapshot, ProviderConfig},
     event::Audience,
     message::RequestContext,
     services::SessionMaintenance,
     session::SessionStatus,
-    storage::{ArchiveBudget, HistoryLog, StorageArea},
+    storage::{ArchiveBudget, HistoryLog, MediaRef, StorageArea},
 };
 use crate::session::api::{
     CreateSession, SessionHttp, SessionIdentity, SessionListChange, SessionListFilter,
@@ -22,8 +27,10 @@ use crate::session::api::{
 };
 
 use super::{
-    Core, Live, Resolved, Sessions, error, history, invalid,
-    live::{changed, event},
+    Core, ForkOpening, Gate, Live, PendingMove, Resolved, Sessions, error,
+    history::{self, ObservedLog},
+    invalid,
+    live::{ControlOperation, changed, event},
     metadata::{self, new_id, now, object, put, str_field},
     missing,
     projection::{self, Snapshot},
@@ -99,8 +106,12 @@ impl SessionHttp for Sessions {
 
     async fn get(&self, id: &str, cancel: &CancellationToken) -> Result<Document> {
         let live = self.core.require_live(id, cancel).await?;
-        let snapshot = Snapshot::capture(&live.state.lock().unwrap());
-        let tools = projection::tools(&live, &snapshot.settings);
+        let (snapshot, tools) = {
+            let _gate = live.gate.lock(cancel).await?;
+            let snapshot = Snapshot::capture(&live.state.lock().unwrap());
+            let tools = projection::tools(&live, &snapshot.settings);
+            (snapshot, tools)
+        };
         self.core
             .project(cancel, move || snapshot.get(live.id(), &tools))
             .await
@@ -108,24 +119,19 @@ impl SessionHttp for Sessions {
 
     async fn info(&self, id: &str, cancel: &CancellationToken) -> Result<Document> {
         let live = self.core.require_live(id, cancel).await?;
-        let snapshot = Snapshot::capture(&live.state.lock().unwrap());
-        let tools = projection::tools(&live, &snapshot.settings);
+        let (snapshot, tools) = {
+            let _gate = live.gate.lock(cancel).await?;
+            let snapshot = Snapshot::capture(&live.state.lock().unwrap());
+            let tools = projection::tools(&live, &snapshot.settings);
+            (snapshot, tools)
+        };
         let provider = self
             .core
             .deps
             .config
             .snapshot()?
             .provider(&snapshot.settings.model.provider_name)?;
-        let thinking = snapshot
-            .settings
-            .thinking
-            .or_else(|| provider.options.get("thinking").and_then(Value::as_bool))
-            .unwrap_or(false);
-        let effort = snapshot
-            .settings
-            .reasoning_effort
-            .clone()
-            .or_else(|| str_field(&provider.options, "reasoning_effort").map(str::to_owned));
+        let (thinking, effort) = effective_options(&snapshot.settings, &provider);
         self.core
             .project(cancel, move || {
                 snapshot.info(&tools, &provider.base_url, thinking, effort.as_deref())
@@ -204,10 +210,10 @@ impl SessionHttp for Sessions {
         id: &str,
         cancel: &CancellationToken,
     ) -> Result<Option<SessionListRow>> {
-        let config = self.core.deps.config.snapshot()?;
         if let Some(live) = self.core.live(id) {
-            return self.core.live_row(live, cancel).await;
+            return LiveRow::capture(live).read(cancel).await;
         }
+        let config = self.core.deps.config.snapshot()?;
         let Some(stored) = self
             .core
             .resolve(id, cancel)
@@ -216,6 +222,9 @@ impl SessionHttp for Sessions {
         else {
             return Ok(None);
         };
+        if let Some(live) = self.core.live(&stored.entry.id) {
+            return LiveRow::capture(live).read(cancel).await;
+        }
         let meta = stored
             .store
             .metadata(&stored.entry, cancel)
@@ -236,32 +245,61 @@ impl SessionHttp for Sessions {
     async fn list_archived(&self, cancel: &CancellationToken) -> Result<Vec<Document>> {
         let config = self.core.deps.config.snapshot()?;
         let mut rows = Vec::new();
-        let mut summaries = self
-            .core
-            .deps
-            .file_store
-            .summaries(StorageArea::Archived, cancel.child_token())
-            .await?;
-        while let Some(summary) = summaries.next().await {
-            let summary = summary?;
-            let meta = &summary.metadata;
-            let tags = metadata::tags(meta);
-            let (_, settings) = metadata::template_settings(
-                &*config,
-                str_field(meta, "template_name"),
-                meta,
-                true,
-            )?;
-            let id = summary.session.id;
-            rows.push((metadata::sort_time(&id,meta), object(json!({"id":id,"name":str_field(meta,"session_name").or(summary.first_user_message.as_deref()),
-                "workspace":meta.get("workspace"),"template_name":meta.get("template_name"),"last_interaction":meta.get("last_interaction"),"archived_at":meta.get("archived_at"),"tags":tags,
-                "model_id":settings.model.model_id,"model_name":settings.model.model_name,"provider_name":settings.model.provider_name,"model_display_name":settings.model.display_name}))));
+        let mut entries = Vec::new();
+        if let Some(native) = &self.core.native {
+            entries = native.storage.archive_entries(cancel).await?;
+        } else {
+            let mut summaries = self
+                .core
+                .deps
+                .file_store
+                .summaries(StorageArea::Archived, cancel.child_token())
+                .await?;
+            while let Some(summary) = summaries.next().await {
+                let summary = summary?;
+                let meta = &summary.metadata;
+                let text = |key| str_field(meta, key).map(str::to_owned);
+                entries.push(crate::storage::ArchiveEntry {
+                    id: summary.session.id,
+                    name: text("session_name")
+                        .filter(|name| !name.is_empty())
+                        .or(summary.first_user_message),
+                    workspace: text("workspace"),
+                    template_name: text("template_name"),
+                    last_interaction: text("last_interaction"),
+                    archived_at: text("archived_at"),
+                    tags: metadata::tags(meta),
+                    model_id: text("model_id"),
+                    model_name: text("model_name"),
+                    provider_name: text("provider_name"),
+                });
+            }
         }
-        rows.sort_by(|a, b| {
-            b.0.total_cmp(&a.0)
-                .then_with(|| str_field(&a.1, "id").cmp(&str_field(&b.1, "id")))
-        });
-        Ok(rows.into_iter().map(|(_, row)| row).collect())
+        for entry in entries {
+            let meta = object(
+                json!({"model_id":entry.model_id,"model_name":entry.model_name,"provider_name":entry.provider_name}),
+            );
+            let (_, settings) =
+                metadata::template_settings(&*config, entry.template_name.as_deref(), &meta, true)?;
+            let archived_time = object(
+                json!({"last_interaction": entry.archived_at.as_ref().or(entry.last_interaction.as_ref())}),
+            );
+            rows.push((metadata::sort_time(&entry.id, &archived_time), object(json!({
+                "id":entry.id, "name":entry.name, "workspace":entry.workspace, "template_name":entry.template_name,
+                "last_interaction":entry.last_interaction, "archived_at":entry.archived_at, "tags":entry.tags,
+                "model_id":settings.model.model_id, "model_name":settings.model.model_name,
+                "provider_name":settings.model.provider_name, "model_display_name":settings.model.display_name,
+            }))));
+        }
+        self.core
+            .project(cancel, move || {
+                rows.sort_by(|a, b| {
+                    b.0.total_cmp(&a.0)
+                        .then_with(|| str_field(&a.1, "id").cmp(&str_field(&b.1, "id")))
+                });
+                rows.into_iter().map(|(_, row)| row).collect()
+            })
+            .await
     }
 
     async fn update(
@@ -272,8 +310,30 @@ impl SessionHttp for Sessions {
     ) -> Result<()> {
         self.job(cancel, move |core, cancel| async move {
             let live = core.require_live(&context.session_id, &cancel).await?;
-            let _gate = live.gate.lock(&cancel).await?;
-            core.update(&live, context, update, &cancel).await
+            let gate = live.gate.lock(&cancel).await?;
+            if let Some(native) = &core.native
+                && let Some(refs) = &update.tools
+            {
+                let compact = {
+                    let state = live.state.lock().unwrap();
+                    state.compact.as_ref().filter(|_| &state.settings.tool_refs != refs).cloned()
+                };
+                if let Some(compact) = compact {
+                    crate::config::resolve_tools(native.tools.as_ref(), refs)?;
+                    let _reservation = CompactToolUpdate::reserve(&live)?;
+                    drop(gate);
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Err(error(ErrorKind::Cancelled, "configuration update cancelled")),
+                        result = tokio::time::timeout(super::CONTROL_TIMEOUT, compact.finished.cancelled()) => {
+                            result.map_err(|_| error(ErrorKind::TimedOut, "compaction did not settle for tool update"))?;
+                        }
+                    }
+                    let _gate = live.gate.lock(&cancel).await?;
+                    return core.update(&live, context, update, true, &cancel).await;
+                }
+            }
+            core.update(&live, context, update, false, &cancel).await
         })
         .await
     }
@@ -296,6 +356,7 @@ impl SessionHttp for Sessions {
                 let (result, changed) = metadata::apply_tags(live.id(), &mut meta, add, remove)?;
                 if changed {
                     live.state.lock().unwrap().require_open()?;
+                    check_cancel(&cancel)?;
                     live.save(meta).await?;
                 }
                 Ok(result)
@@ -308,10 +369,8 @@ impl SessionHttp for Sessions {
                 let (result, mutated) =
                     metadata::apply_tags(&found.entry.id, &mut meta, add, remove)?;
                 if mutated {
-                    found
-                        .store
-                        .save_metadata(&found.entry, meta, &CancellationToken::new())
-                        .await?;
+                    check_cancel(&cancel)?;
+                    found.save_cold(&gate, meta, &cancel).await?;
                     changed(&core.list, &found.entry.id);
                 }
                 Ok(result)
@@ -327,7 +386,13 @@ impl SessionHttp for Sessions {
             let gate = core.gate(&found.entry.id);
             let _guard = gate.lock(&cancel).await?;
             if let Some(live) = core.live(&found.entry.id) {
+                check_cancel(&cancel)?;
                 core.evict(live).await?;
+                tracing::info!(
+                    session_id = found.entry.id,
+                    "Session released: {}",
+                    found.entry.id
+                );
                 return Ok((true, "released".into()));
             }
             core.resolved_live(&found.entry.id, &cancel).await?;
@@ -403,52 +468,103 @@ impl SessionHttp for Sessions {
     }
 }
 
-impl Core {
-    async fn live_row(
-        &self,
-        live: Arc<Live>,
-        cancel: &CancellationToken,
-    ) -> Result<Option<SessionListRow>> {
-        let (meta, settings, status) = {
-            let state = live.state.lock().unwrap();
-            (state.meta.clone(), state.settings.clone(), state.status())
-        };
-        let first = first_title(&live.stored, &meta, cancel).await?;
+struct CompactToolUpdate<'a>(&'a Live);
+
+impl<'a> CompactToolUpdate<'a> {
+    fn reserve(live: &'a Live) -> Result<Self> {
+        let mut state = live.state.lock().unwrap();
+        if state.compact_tool_update {
+            return Err(error(
+                ErrorKind::Conflict,
+                "session already has a tool update waiting for compaction",
+            ));
+        }
+        state.compact_tool_update = true;
+        state.compact_invalidated = true;
+        Ok(Self(live))
+    }
+}
+
+impl Drop for CompactToolUpdate<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap();
+        state.compact_tool_update = false;
+        state.compact_invalidated = false;
+        self.0.ready.notify_one();
+    }
+}
+
+struct LiveRow {
+    live: Arc<Live>,
+    meta: Arc<Document>,
+    settings: AgentSettings,
+    status: SessionStatus,
+}
+
+impl LiveRow {
+    fn capture(live: Arc<Live>) -> Self {
+        let state = live.state.lock().unwrap();
+        Self {
+            live: live.clone(),
+            meta: state.meta.clone(),
+            settings: state.settings.clone(),
+            status: state.status(),
+        }
+    }
+
+    async fn read(self, cancel: &CancellationToken) -> Result<Option<SessionListRow>> {
+        let first = first_title(&self.live.stored, &self.meta, cancel).await?;
         Ok(projection::row(
-            live.id().into(),
-            &meta,
-            &settings,
-            status,
+            self.live.id().into(),
+            &self.meta,
+            &self.settings,
+            self.status,
             first.as_deref(),
         ))
     }
+}
 
+impl Core {
     async fn list(
         &self,
         filter: SessionListFilter,
         cancel: &CancellationToken,
     ) -> Result<Vec<SessionListRow>> {
-        let config = self.deps.config.snapshot()?;
+        check_cancel(cancel)?;
+        if filter.statuses.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(Vec::new());
+        }
+        let include_cold = filter
+            .statuses
+            .as_ref()
+            .is_none_or(|statuses| statuses.contains(&SessionStatus::Inactive));
+        let config = include_cold
+            .then(|| self.deps.config.snapshot())
+            .transpose()?;
         let mut rows = Vec::new();
         let live: Vec<_> = self.live.lock().unwrap().values().cloned().collect();
-        let mut seen: HashSet<String> = live.iter().map(|live| live.id().to_owned()).collect();
+        let live: Vec<_> = live.into_iter().map(LiveRow::capture).collect();
+        let mut seen: HashSet<String> = live.iter().map(|row| row.live.id().to_owned()).collect();
         for live in live {
-            if let Some(row) = self.live_row(live, cancel).await? {
+            if filter
+                .statuses
+                .as_ref()
+                .is_none_or(|states| states.contains(&live.status))
+                && let Some(row) = live.read(cancel).await?
+            {
                 rows.push(row);
             }
         }
-        if filter
-            .statuses
-            .as_ref()
-            .is_none_or(|statuses| statuses.contains(&SessionStatus::Inactive))
-        {
+        if let Some(config) = config {
             for (_, store) in self.stores() {
                 let mut summaries = store
                     .summaries(StorageArea::Live, cancel.child_token())
                     .await?;
                 while let Some(summary) = summaries.next().await {
                     let summary = summary?;
-                    if !seen.insert(summary.session.id.clone()) {
+                    if !self.fork_visible(&summary.session, cancel).await?
+                        || !seen.insert(summary.session.id.clone())
+                    {
                         continue;
                     }
                     let (_, settings) = metadata::template_settings(
@@ -505,77 +621,65 @@ impl Core {
         live: &Live,
         context: RequestContext,
         update: SessionUpdate,
+        compact_update: bool,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let config = self.deps.config.snapshot()?;
-        let mut meta = (*live.state.lock().unwrap().meta).clone();
-        let template_switch = update.agent.is_some();
-        let has_settings = template_switch
-            || update.model_id.is_some()
-            || update.thinking.is_some()
-            || update.reasoning_effort.is_some()
-            || update.yolo.is_some()
-            || update.workspace.is_some()
-            || update.tools.is_some();
-        if let Some(title) = &update.title {
-            metadata::validate_title(title)?;
-        }
-        if let Some(agent) = &update.agent {
-            let template = config.template(Some(agent))?;
-            for key in [
-                "system_prompt",
-                "tools",
-                "thinking",
-                "reasoning_effort",
-                "yolo",
-                "max_turns",
-            ] {
-                meta.shift_remove(key);
-            }
-            put(&mut meta, "template_name", template.name.into());
-            metadata::record_model(&mut meta, &template.model);
-        }
-        if let Some(id) = &update.model_id {
-            metadata::record_model(&mut meta, &config.model(id)?);
-        }
-        let workspace = match update.workspace.as_deref() {
-            Some(workspace) => Some(metadata::canonical_workspace(workspace).await?),
-            None => None,
+        let (meta, previous) = {
+            let state = live.state.lock().unwrap();
+            state.require_open()?;
+            ((*state.meta).clone(), state.settings.clone())
         };
-        for (key, value) in [
-            ("session_name", json!(update.title)),
-            ("thinking", json!(update.thinking)),
-            ("reasoning_effort", json!(update.reasoning_effort)),
-            ("yolo", json!(update.yolo)),
-            ("workspace", json!(workspace)),
-            ("tools", json!(update.tools)),
-        ] {
-            if !value.is_null() {
-                put(&mut meta, key, value);
+        let config = self.deps.config.snapshot()?;
+        let (meta, settings, fields, settings_changed) =
+            prepare_update(&*config, meta, previous.clone(), &update).await?;
+        check_cancel(cancel)?;
+        if settings_changed {
+            let mut owner = if compact_update {
+                live.agent.lock().await
+            } else {
+                live.agent
+                    .try_lock()
+                    .map_err(|_| error(ErrorKind::Conflict, "session agent is in use"))?
+            };
+            {
+                let state = live.state.lock().unwrap();
+                state.require_open()?;
+                if state.active.is_some()
+                    || state.compact.is_some()
+                    || state.idle_interrupts != 0
+                    || (state.compact_tool_update && !compact_update)
+                {
+                    return Err(error(ErrorKind::Conflict, "session agent is in use"));
+                }
             }
-        }
-        if has_settings {
-            self.configure(live, meta, template_switch, cancel).await?;
+            let retired = if update.agent.is_some() {
+                let replacement = self
+                    .open_replacement(live, settings.clone(), live.log.clone(), cancel)
+                    .await?;
+                if let Err(err) = commit_settings(live, &meta, cancel).await {
+                    close_replaced(live, replacement.agent).await;
+                    return Err(err);
+                }
+                install_agent(live, &mut owner, replacement)
+            } else {
+                let agent = owner.as_mut().ok_or_else(missing)?;
+                configure_installed(live, agent.as_mut(), &settings, previous, &meta, cancel)
+                    .await?;
+                live.control.lock().unwrap().port = agent.control();
+                None
+            };
+            {
+                let mut state = live.state.lock().unwrap();
+                state.meta = Arc::new(meta);
+                state.settings = settings;
+                state.apply_permission = false;
+            }
+            if let Some(retired) = retired {
+                close_replaced(live, retired).await;
+            }
+            live.notify_list();
         } else {
-            live.state.lock().unwrap().require_open()?;
             live.save(meta).await?;
-        }
-        let state = live.state.lock().unwrap();
-        let mut fields = Document::new();
-        if update.model_id.is_some() || template_switch {
-            let model = &state.settings.model;
-            fields.extend(object(json!({"model":model.model_name,"model_id":model.model_id,"provider_name":model.provider_name,"model_display_name":model.display_name})));
-        }
-        for (key, value) in [
-            ("agent", json!(update.agent)),
-            ("title", json!(update.title)),
-            ("thinking", json!(update.thinking)),
-            ("reasoning_effort", json!(update.reasoning_effort)),
-            ("yolo", json!(update.yolo)),
-        ] {
-            if !value.is_null() {
-                fields.insert(key.into(), value);
-            }
         }
         live.bus.send(
             &Audience::Session,
@@ -590,6 +694,77 @@ impl Core {
         Ok(())
     }
 
+    pub(super) async fn recover_history(
+        &self,
+        live: &Live,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let Some(tracked) = &live.log.tracked else {
+            return Ok(());
+        };
+        let settings = {
+            let state = live.state.lock().unwrap();
+            if !state.history_marker
+                || state.history_cut.is_some()
+                || state.metadata_fenced
+                || state.closing
+                || state.active.is_some()
+                || state.compact.is_some()
+            {
+                return Ok(());
+            }
+            state.settings.clone()
+        };
+        let mut owner = live
+            .agent
+            .try_lock()
+            .map_err(|_| error(ErrorKind::Conflict, "session agent is in use"))?;
+        if tracked.recover(cancel).await? {
+            return Err(error(
+                ErrorKind::WriteUncertain,
+                "session history requires recovery",
+            ));
+        }
+        live.state.lock().unwrap().fenced = false;
+        match self
+            .open_replacement(live, settings, live.log.clone(), cancel)
+            .await
+        {
+            Ok(replacement) => {
+                live.state.lock().unwrap().history_marker = false;
+                if let Some(previous) = install_agent(live, &mut owner, replacement) {
+                    close_replaced(live, previous).await;
+                }
+                Ok(())
+            }
+            Err(err) => {
+                live.state.lock().unwrap().fenced = true;
+                Err(err)
+            }
+        }
+    }
+
+    pub(super) async fn open_replacement(
+        &self,
+        live: &Live,
+        settings: AgentSettings,
+        history: Arc<dyn HistoryLog>,
+        cancel: &CancellationToken,
+    ) -> Result<super::native::OpenedAgent> {
+        self.open_agent(
+            AgentSession {
+                session_id: live.id().into(),
+                settings,
+                history,
+                files: live.files.clone(),
+                events: live.bus.clone(),
+                memory: self.deps.memory.clone(),
+            },
+            cancel,
+        )
+        .await
+    }
+
     async fn evict(&self, live: Arc<Live>) -> Result<()> {
         if self
             .live(live.id())
@@ -600,15 +775,37 @@ impl Core {
                 "session owner changed before release",
             ));
         }
+        live.gate.check_generation(live.stored.generation())?;
         {
             let mut state = live.state.lock().unwrap();
+            if state.metadata_fenced {
+                return Err(error(
+                    ErrorKind::WriteUncertain,
+                    "session metadata requires recovery",
+                ));
+            }
+            if state.compact.is_some() || state.compact_tool_update {
+                return Err(error(
+                    ErrorKind::Conflict,
+                    "session cannot be released: compacting",
+                ));
+            }
+            if !state.asides.is_empty() {
+                return Err(error(
+                    ErrorKind::Conflict,
+                    "session cannot be released while an aside is running",
+                ));
+            }
+            if live.bus.subscribers.has_subscribers() {
+                return Err(error(
+                    ErrorKind::Conflict,
+                    "session cannot be released while subscribed",
+                ));
+            }
             if live.stored.backend != "file"
                 || state.active.is_some()
-                || state.compact.is_some()
-                || state.aside.is_some()
                 || !state.queue.is_empty()
                 || state.idle_interrupts != 0
-                || live.bus.subscribers.has_subscribers()
             {
                 return Err(error(
                     ErrorKind::Conflict,
@@ -617,12 +814,19 @@ impl Core {
             }
             state.closing = true;
         }
-        if let Err(err) = flush(&live).await {
+        let fenced = live.state.lock().unwrap().fenced;
+        if !fenced && let Err(err) = flush(&live).await {
             live.state.lock().unwrap().closing = false;
             live.ready.notify_one();
             return Err(err);
         }
-        let closed = live.close().await;
+        if fenced && live.state.lock().unwrap().dirty {
+            tracing::warn!(
+                session_id = live.id(),
+                "usage flush skipped while releasing a fenced session"
+            );
+        }
+        let closed = live.close(!fenced).await;
         self.live.lock().unwrap().remove(live.id());
         live.notify_list();
         closed
@@ -637,16 +841,59 @@ impl Core {
     ) -> Result<Document> {
         let found = self.resolve(id, cancel).await?.ok_or_else(missing)?;
         let id = &found.entry.id;
+        let gate = self.gate(id);
         let already = found.entry.area == StorageArea::Archived;
         let outcome = |archived, changed, detail| {
             Ok(object(
                 json!({"session_id":id,"archived":archived,"changed":changed,"detail":detail}),
             ))
         };
+        let pending = *gate.move_uncertain.lock().unwrap();
+        if let Some(pending) = pending {
+            let native = self.native.as_ref().ok_or_else(|| {
+                error(
+                    ErrorKind::WriteUncertain,
+                    "session archive move requires recovery",
+                )
+            })?;
+            let presence = native.storage.presence(found.backend(), id, cancel).await?;
+            let generation = move_destination(&presence, pending.archive);
+            if pending.archive != desired
+                || generation.is_none()
+                || generation != pending.destination
+            {
+                return Err(error(
+                    ErrorKind::WriteUncertain,
+                    "session archive move requires recovery",
+                ));
+            }
+            let commit = CancellationToken::new();
+            self.move_archive(&found, &gate, desired, &commit).await?;
+            return Err(error(
+                ErrorKind::WriteUncertain,
+                "session archive move requires a confirmed storage receipt",
+            ));
+        }
         if auto_cutoff.is_some() && self.live(id).is_some() {
             return outcome(false, false, "session is loaded");
         }
-        if !already && found.backend == "file" && auto_cutoff.is_none() {
+        let presence = if let Some(native) = &self.native
+            && found.backend == "file"
+        {
+            Some(native.storage.presence(found.backend(), id, cancel).await?)
+        } else {
+            None
+        };
+        if presence
+            .as_ref()
+            .is_some_and(|presence| presence.live.is_some() && presence.archived.is_some())
+        {
+            return Err(error(
+                ErrorKind::Conflict,
+                "session exists in both live and archive",
+            ));
+        }
+        if presence.is_none() && !already && found.backend == "file" && auto_cutoff.is_none() {
             let mut summaries = found
                 .store
                 .summaries(StorageArea::Archived, cancel.child_token())
@@ -674,9 +921,10 @@ impl Core {
         if found.backend != "file" {
             return Err(error(
                 ErrorKind::Conflict,
-                "memory sessions cannot be archived",
+                "memory session backend does not support archiving",
             ));
         }
+        found.writable_log(&gate, cancel).await?;
         let commit = CancellationToken::new();
         if desired {
             let meta = found
@@ -684,16 +932,22 @@ impl Core {
                 .metadata(&found.entry, cancel)
                 .await?
                 .unwrap_or_default();
-            if let Some(cutoff) = auto_cutoff {
-                let activity = metadata::sort_time(id, &meta);
-                if activity == 0.0
-                    || activity >= cutoff
-                    || metadata::tags(&meta).iter().any(|tag| tag == "pin")
-                {
-                    return outcome(false, false, "not stale");
-                }
+            if let Some(cutoff) = auto_cutoff
+                && (metadata::activity_time(id, &meta).is_none_or(|activity| activity >= cutoff)
+                    || metadata::tags(&meta).iter().any(|tag| tag == "pin"))
+            {
+                return outcome(false, false, "not stale");
             }
-            if str_field(&meta, "session_name").is_none() && metadata::tags(&meta).is_empty() {
+            if presence
+                .as_ref()
+                .is_some_and(|presence| !presence.archivable)
+            {
+                return outcome(false, false, "nothing to archive");
+            }
+            if presence.is_none()
+                && str_field(&meta, "session_name").is_none_or(str::is_empty)
+                && metadata::tags(&meta).is_empty()
+            {
                 let log = found.store.open_log(&found.entry, cancel).await?;
                 if log
                     .records(cancel.child_token())
@@ -706,36 +960,99 @@ impl Core {
                     return outcome(false, false, "nothing to archive");
                 }
             }
+            check_cancel(cancel)?;
             if let Some(live) = self.live(id) {
                 self.evict(live).await?;
             }
-            found.store.archive(id, &commit).await?;
-            if let Err(err) = self.deps.wake.cancel_for_session(id, &commit).await {
+        } else {
+            check_cancel(cancel)?;
+        }
+        self.move_archive(&found, &gate, desired, &commit).await?;
+        self.finish_archive(id, &gate, desired, &commit).await;
+        outcome(desired, true, if desired { "archived" } else { "restored" })
+    }
+
+    async fn finish_archive(
+        &self,
+        id: &str,
+        gate: &Gate,
+        archived: bool,
+        commit: &CancellationToken,
+    ) {
+        if archived {
+            self.notify_archive(id);
+            if let Err(err) = self.deps.wake.cancel_for_session(id, commit).await {
                 tracing::error!(session_id=id,%err,"archive committed but wake cleanup failed");
             }
-            if let Err(err) = self.deps.cache.clear(id, &commit).await {
+            if let Err(err) = self.deps.cache.clear(id, commit).await {
                 tracing::warn!(session_id=id,%err,"archive cache cleanup failed");
             }
         } else {
-            found.store.restore(id, &commit).await?;
             let refresh = async {
-                let found = self.resolved_live(id, &commit).await?;
+                let found = self.resolved_live(id, commit).await?;
                 let mut meta = found
                     .store
-                    .metadata(&found.entry, &commit)
+                    .metadata(&found.entry, commit)
                     .await?
                     .unwrap_or_default();
                 meta.insert("last_interaction".into(), now().into());
-                found.store.save_metadata(&found.entry, meta, &commit).await
+                found.save_cold(gate, meta, commit).await
             };
             if let Err(err) = refresh.await {
                 tracing::warn!(session_id=id,%err,"restored session activity save failed");
             }
+            self.notify_archive(id);
         }
+    }
+
+    async fn move_archive(
+        &self,
+        found: &Resolved,
+        gate: &Gate,
+        archive: bool,
+        commit: &CancellationToken,
+    ) -> Result<()> {
+        let id = &found.entry.id;
+        let call = || async {
+            if archive {
+                found.store.archive(id, commit).await
+            } else {
+                found.store.restore(id, commit).await
+            }
+        };
+        let Err(failure) = call().await else {
+            return Ok(());
+        };
+        if failure.kind == ErrorKind::WriteUncertain {
+            let mut destination = None;
+            if let Some(native) = &self.native {
+                match native.storage.presence(found.backend(), id, commit).await {
+                    Ok(presence) => {
+                        destination = move_destination(&presence, archive);
+                        if destination.is_some() {
+                            let _ = call().await;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(session_id = %id, %err, "could not check archive move after uncertain result")
+                    }
+                }
+            }
+            let mut pending = gate.move_uncertain.lock().unwrap();
+            if pending.is_none() {
+                *pending = Some(PendingMove {
+                    archive,
+                    destination,
+                });
+            }
+        }
+        Err(archive_move_error(failure))
+    }
+
+    fn notify_archive(&self, id: &str) {
         changed(&self.list, id);
         self.list
             .publish(SessionListChange::ArchiveChanged, |_| 16, |_| true);
-        outcome(desired, true, if desired { "archived" } else { "restored" })
     }
 
     async fn fork(
@@ -752,12 +1069,17 @@ impl Core {
         let mut draft = (target == "current").then(String::new);
         while let Some(record) = source.next().await {
             let record = record?;
-            if str_field(&record, "uuid") == Some(target) {
+            if target != "current" && str_field(&record, "uuid") == Some(target) {
                 if str_field(&record, "role") == Some("event") {
                     return Err(missing());
                 }
-                let message = history::message(&record);
-                draft = Some(str_field(&message, "content").unwrap_or_default().into());
+                draft = Some(if fork_readable(&record) {
+                    str_field(&history::message(&record), "content")
+                        .unwrap_or_default()
+                        .into()
+                } else {
+                    String::new()
+                });
                 break;
             }
             records.push(record);
@@ -765,17 +1087,122 @@ impl Core {
         if draft.is_none() {
             return Err(missing());
         }
-        let (parent, settings) = {
+        let (parent, mut settings) = {
             let state = live.state.lock().unwrap();
             (state.meta.clone(), state.settings.clone())
         };
+        let (records, media) = self.project(cancel, move || remap(records)).await?;
+        let mut meta = object(
+            json!({"forked_from":live.id(),"last_interaction":now(),"workspace":settings.workspace,"template_name":parent.get("template_name"),
+            "system_prompt":settings.system_prompt,"append_system_prompt":settings.append_system_prompt,"tools":settings.tool_refs,"max_turns":settings.max_turns,
+            "yolo":settings.yolo,"thinking":settings.thinking,"reasoning_effort":settings.reasoning_effort}),
+        );
+        meta.retain(|_, value| !value.is_null());
+        metadata::record_model(&mut meta, &settings.model);
+        let config = self.deps.config.snapshot()?;
+        if let Some(model) = metadata::recorded_model(&*config, &meta)? {
+            settings.model = model;
+            metadata::record_model(&mut meta, &settings.model);
+        }
+        let template = str_field(&parent, "template_name").map_or_else(
+            || config.template(None).map(|template| template.name),
+            |name| Ok(name.to_owned()),
+        )?;
         let child = new_id();
         let gate = self.gate(&child);
         let _child = gate.lock(cancel).await?;
+        if self.resolve(&child, cancel).await?.is_some() {
+            return Err(error(
+                ErrorKind::Conflict,
+                "fork session id is already in use",
+            ));
+        }
+        if let Some(native) = &self.native {
+            let slot =
+                self.fork_slots.clone().try_acquire_owned().map_err(|_| {
+                    error(ErrorKind::Overloaded, "too many forks awaiting publication")
+                })?;
+            let stage = native
+                .storage
+                .begin_fork(live.stored.backend(), &child, cancel)
+                .await?;
+            let staged = async {
+                for id in media {
+                    check_cancel(cancel)?;
+                    let copied = async {
+                        let bytes =
+                            live.files.read(&id, cancel).await?.ok_or_else(|| {
+                                error(ErrorKind::NotFound, "fork media is missing")
+                            })?;
+                        stage.files.write_media(&id, bytes, cancel).await
+                    }
+                    .await;
+                    if let Err(err) = copied {
+                        check_cancel(cancel)?;
+                        if matches!(
+                            err.kind,
+                            ErrorKind::Cancelled
+                                | ErrorKind::Conflict
+                                | ErrorKind::SessionArchived
+                                | ErrorKind::WriteUncertain
+                        ) {
+                            return Err(err);
+                        }
+                        tracing::warn!(media_id = id, %err, "fork could not copy media object");
+                    }
+                }
+                live.state.lock().unwrap().require_open()?;
+                stage.history.append(records, cancel).await
+            }
+            .await;
+            if let Err(err) = staged {
+                if let Err(cleanup) = stage.discard().await {
+                    tracing::warn!(session_id = %child, %cleanup, "fork staging cleanup failed");
+                }
+                return Err(err);
+            }
+            let entry = crate::boundary::storage::StoredSession {
+                id: child,
+                area: StorageArea::Live,
+                generation: stage.generation(),
+            };
+            let resolved = Resolved {
+                store: live.stored.store.clone(),
+                backend: live.stored.backend,
+                entry,
+            };
+            let live = self
+                .open(
+                    resolved,
+                    meta,
+                    gate,
+                    true,
+                    Some(ForkOpening {
+                        template,
+                        settings,
+                        stage: Some((stage, slot)),
+                    }),
+                    cancel,
+                )
+                .await?;
+            return Ok((live.id().into(), draft));
+        }
         let entry = live.stored.store.claim(&child, cancel).await?;
-        let (records, media) = self.project(cancel, move || remap(records)).await?;
+        if entry.id != child || self.resolve(&child, cancel).await?.is_some() {
+            return Err(error(
+                ErrorKind::Conflict,
+                "fork session id is already in use",
+            ));
+        }
+        check_cancel(cancel)?;
         let commit = CancellationToken::new();
-        let files = live.stored.store.files(&entry, &commit).await?;
+        let child = Resolved {
+            store: live.stored.store.clone(),
+            backend: live.stored.backend,
+            entry,
+        };
+        let child_log = child.writable_log(&gate, &commit).await?;
+        let files = child.store.files(&child.entry, &commit).await?;
         for media in media {
             match live.files.read(&media, &commit).await {
                 Ok(Some(bytes)) => {
@@ -787,25 +1214,36 @@ impl Core {
                 Err(err) => tracing::warn!(%err,"fork media read failed"),
             }
         }
-        let child_log = live.stored.store.open_log(&entry, &commit).await?;
-        child_log.append(records, &commit).await?;
-        let mut meta = object(
-            json!({"forked_from":live.id(),"last_interaction":now(),"workspace":settings.workspace,"template_name":parent.get("template_name"),
-            "system_prompt":settings.system_prompt,"append_system_prompt":settings.append_system_prompt,"tools":settings.tool_refs,"max_turns":settings.max_turns,
-            "yolo":settings.yolo,"thinking":settings.thinking,"reasoning_effort":settings.reasoning_effort}),
-        );
-        meta.retain(|_, value| !value.is_null());
-        metadata::record_model(&mut meta, &settings.model);
+        live.state.lock().unwrap().require_open()?;
+        let ids = records
+            .iter()
+            .filter_map(|row| str_field(row, "uuid").map(str::to_owned))
+            .collect();
+        if let Err(err) = child_log.append(records, &commit).await {
+            if err.kind == ErrorKind::WriteUncertain {
+                ObservedLog::write_fence(
+                    &*child_log,
+                    &gate,
+                    child.generation(),
+                    history::HISTORY_FENCE,
+                    ids,
+                    None,
+                )
+                .await;
+            }
+            return Err(err);
+        }
         let live = self
             .open(
-                Resolved {
-                    store: live.stored.store.clone(),
-                    backend: live.stored.backend,
-                    entry,
-                },
+                child,
                 meta,
                 gate,
                 true,
+                Some(ForkOpening {
+                    template,
+                    settings,
+                    stage: None,
+                }),
                 &commit,
             )
             .await?;
@@ -823,13 +1261,16 @@ impl Core {
             let state = live.state.lock().unwrap();
             state.require_open()?;
             if state.compact.is_some()
-                || (target != "current" && (state.active.is_some() || !state.queue.is_empty()))
+                || (target != "current"
+                    && (state.active.is_some()
+                        || !state.queue.is_empty()
+                        || !state.preparing.is_empty()
+                        || state.idle_interrupts != 0))
             {
                 return Err(error(ErrorKind::Conflict, "session must be idle to rewind"));
             }
             Snapshot::capture(&state)
         };
-        let mut configure_error = None;
         let draft = if target == "current" {
             None
         } else {
@@ -844,24 +1285,28 @@ impl Core {
                 .agent
                 .try_lock()
                 .map_err(|_| error(ErrorKind::Conflict, "session agent is in use"))?;
-            if cancel.is_cancelled() {
-                return Err(error(
-                    ErrorKind::Cancelled,
-                    "rewind cancelled before commit",
-                ));
+            if agent.is_none() {
+                return Err(missing());
             }
-            live.log
-                .append(vec![node], &CancellationToken::new())
-                .await?;
+            check_cancel(cancel)?;
+            let prepared = Arc::new(rewind::PreparedRewind::new(live.log.clone(), node));
             let settings = live.state.lock().unwrap().settings.clone();
-            let result = agent
-                .as_mut()
-                .ok_or_else(missing)?
-                .configure(settings, &CancellationToken::new())
-                .await;
-            if let Err(err) = result {
-                live.state.lock().unwrap().fenced = true;
-                configure_error = Some(err);
+            // Validate the prospective chain with the actual agent before writing its new tip.
+            let replacement = self
+                .open_replacement(live, settings, prepared.clone(), cancel)
+                .await?;
+            let committed = match check_cancel(cancel) {
+                Ok(()) => prepared.commit().await,
+                Err(err) => Err(err),
+            };
+            if let Err(err) = committed {
+                if let Err(close) = replacement.agent.close().await {
+                    tracing::error!(session_id=live.id(), %close, "uncommitted rewind agent did not close cleanly");
+                }
+                return Err(err);
+            }
+            if let Some(previous) = install_agent(live, &mut agent, replacement) {
+                close_replaced(live, previous).await;
             }
             Some(draft)
         };
@@ -898,7 +1343,7 @@ impl Core {
             for event in events {
                 live.bus.send(&Audience::Session, event);
             }
-            return configure_error.map_or(Ok(draft), Err);
+            return Ok(draft);
         }
         Err(error(
             ErrorKind::Conflict,
@@ -918,24 +1363,33 @@ impl Core {
             .agent
             .try_lock()
             .map_err(|_| error(ErrorKind::Conflict, "session agent is in use"))?;
-        let token = live.stop.child_token();
+        let agent = agent.as_mut().ok_or_else(missing)?;
+        let operation = ControlOperation::new(&live.stop);
+        let token = operation.cancel.clone();
+        check_cancel(cancel)?;
         {
             let mut state = live.state.lock().unwrap();
             state.require_open()?;
-            if state.active.is_some() || !state.queue.is_empty() {
+            if state.compact.is_some()
+                || state.compact_tool_update
+                || state.active.is_some()
+                || !state.preparing.is_empty()
+                || !state.queue.is_empty()
+                || state.idle_interrupts != 0
+            {
                 return Err(error(ErrorKind::Conflict, "session is busy"));
             }
-            state.compact = Some(token.clone());
+            state.compact = Some(operation.clone());
+            state.compact_invalidated = false;
         }
         drop(gate);
         context.session_id = live.id().into();
         let outcome = forward_cancel(
             cancel,
             &token,
-            agent.as_mut().ok_or_else(missing)?.compact(
-                context.clone(),
-                instruction,
-                token.clone(),
+            super::native::with_owner(
+                &live,
+                agent.compact(context.clone(), instruction, token.clone()),
             ),
         )
         .await;
@@ -948,10 +1402,9 @@ impl Core {
             Ok((count("original_tokens")?, count("compressed_tokens")?))
         });
         let _gate = live.gate.serial.lock().await;
-        live.state.lock().unwrap().compact = None;
         if let Ok((original, compressed)) = response.as_ref() {
             let model = live.state.lock().unwrap().settings.model.model_name.clone();
-            let notice = event(
+            let mut notice = event(
                 live.id(),
                 &context.request_id,
                 "compact_done",
@@ -960,11 +1413,55 @@ impl Core {
                 ),
                 true,
             );
-            if let Err(err) = live.persist_event(&notice).await {
-                tracing::error!(%err,"compact report persistence failed");
+            if let Err(err) = live.persist_report(&mut notice).await {
+                let message =
+                    format!("compaction completed but its report could not be saved: {err}");
+                live.bus.send(
+                    &Audience::Session,
+                    event(
+                        live.id(),
+                        &context.request_id,
+                        "notice",
+                        object(json!({"message":message})),
+                        false,
+                    ),
+                );
             }
+            let stats = {
+                let state = live.state.lock().unwrap();
+                (state.history.clone(), state.tip.clone())
+            };
+            let stats = self
+                .project(&CancellationToken::new(), move || {
+                    projection::cold_stats(&stats.0, stats.1)
+                })
+                .await;
             live.bus.send(&Audience::Session, notice);
+            if let Ok(mut stats) = stats {
+                let mut state = live.state.lock().unwrap();
+                stats.insert(
+                    "context_window_tokens".into(),
+                    state.settings.model.context_window_tokens.into(),
+                );
+                state.stats = stats.clone();
+                live.bus.send(
+                    &Audience::Session,
+                    event(
+                        live.id(),
+                        &context.request_id,
+                        "context_stats",
+                        stats,
+                        false,
+                    ),
+                );
+            }
         }
+        {
+            let mut state = live.state.lock().unwrap();
+            state.compact = None;
+            state.compact_invalidated = false;
+        }
+        operation.finished.cancel();
         live.ready.notify_one();
         response
     }
@@ -979,19 +1476,45 @@ impl Core {
             return Err(invalid("empty aside question"));
         }
         super::metadata::validate_request_id(&context.request_id)?;
-        let (live, gate) = self.load_locked(&context.session_id, cancel).await?;
-        let snapshot = live.control.lock().unwrap().request_snapshot()?;
-        let token = live.stop.child_token();
+        let (live, gate) = if self.native.is_some() {
+            self.load_locked(&context.session_id, cancel).await?
+        } else {
+            let live = self.require_live(&context.session_id, cancel).await?;
+            let gate = live.gate.lock(cancel).await?;
+            (live, gate)
+        };
+        let operation = ControlOperation::new(&live.stop);
+        let token = operation.cancel.clone();
+        check_cancel(cancel)?;
+        {
+            let state = live.state.lock().unwrap();
+            state.require_open()?;
+            if state.asides.contains_key(&context.request_id) {
+                return Err(invalid("aside request_id already in use"));
+            }
+            if state.asides.len() >= 8 {
+                return Err(error(ErrorKind::Overloaded, "too many concurrent asides"));
+            }
+            if state.idle_interrupts != 0 {
+                return Err(error(
+                    ErrorKind::Conflict,
+                    "session interruption is settling",
+                ));
+            }
+        }
+        let snapshot = live.control.lock().unwrap().port.request_snapshot()?;
         {
             let mut state = live.state.lock().unwrap();
             state.require_open()?;
-            if state.aside.is_some() {
+            if state.idle_interrupts != 0 {
                 return Err(error(
                     ErrorKind::Conflict,
-                    "session already has an aside in progress",
+                    "session interruption is settling",
                 ));
             }
-            state.aside = Some(token.clone());
+            state
+                .asides
+                .insert(context.request_id.clone(), operation.clone());
         }
         drop(gate);
         context.session_id = live.id().into();
@@ -999,22 +1522,301 @@ impl Core {
         let request = AsideRequest {
             context,
             question: content,
-            purpose: Some("aside".into()),
+            purpose: Some("btw".into()),
             snapshot,
             files: live.files.clone(),
             events: live.bus.clone(),
         };
+        if let Some(ops) = &self.bridges.ops {
+            ops.metrics.aside_started("btw");
+        }
         let result = forward_cancel(
             cancel,
             &token,
             self.deps.agents.aside(request, token.clone()),
         )
         .await;
-        live.state.lock().unwrap().aside = None;
+        if let Some(ops) = &self.bridges.ops {
+            let outcome = match &result {
+                Ok(_) => "success",
+                Err(err) if err.kind == ErrorKind::Cancelled => "cancelled",
+                Err(_) => "error",
+            };
+            ops.metrics.aside_finished("btw", outcome);
+        }
+        let mut state = live.state.lock().unwrap();
+        state.asides.shift_remove(&request_id);
+        operation.finished.cancel();
         result.map(|mut fields| {
             fields.insert("request_id".into(), request_id.into());
             fields
         })
+    }
+}
+
+impl Resolved {
+    async fn writable_log(
+        &self,
+        gate: &Gate,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<dyn HistoryLog>> {
+        gate.check_generation(self.generation())?;
+        let log = self.store.open_log(&self.entry, cancel).await?;
+        ObservedLog::check_write(&*log, cancel).await?;
+        Ok(log)
+    }
+
+    async fn save_cold(
+        &self,
+        gate: &Gate,
+        meta: Document,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let log = self.writable_log(gate, cancel).await?;
+        check_cancel(cancel)?;
+        let outcome = self
+            .store
+            .save_metadata(&self.entry, meta, &CancellationToken::new())
+            .await;
+        if outcome
+            .as_ref()
+            .is_err_and(|err| err.kind == ErrorKind::WriteUncertain)
+        {
+            ObservedLog::write_fence(
+                &*log,
+                gate,
+                self.generation(),
+                history::METADATA_FENCE,
+                Vec::new(),
+                None,
+            )
+            .await;
+        }
+        outcome
+    }
+}
+
+fn check_cancel(cancel: &CancellationToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        Err(error(
+            ErrorKind::Cancelled,
+            "session operation cancelled before commit",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn move_destination(presence: &crate::storage::SessionPresence, archive: bool) -> Option<u64> {
+    match (&presence.live, &presence.archived, archive) {
+        (None, Some(entry), true) | (Some(entry), None, false) => Some(entry.generation),
+        _ => None,
+    }
+}
+
+fn archive_move_error(mut err: GatewayError) -> GatewayError {
+    if err.kind == ErrorKind::Unavailable
+        && err
+            .source
+            .as_ref()
+            .is_some_and(|source| source.is::<std::io::Error>())
+    {
+        err.kind = ErrorKind::Conflict;
+    }
+    err
+}
+
+fn effective_options(
+    settings: &AgentSettings,
+    provider: &ProviderConfig,
+) -> (bool, Option<String>) {
+    (
+        settings
+            .thinking
+            .unwrap_or_else(|| crate::config::configured_thinking(provider)),
+        settings
+            .reasoning_effort
+            .clone()
+            .or_else(|| str_field(&provider.options, "reasoning_effort").map(str::to_owned)),
+    )
+}
+
+async fn prepare_update(
+    config: &dyn ConfigSnapshot,
+    mut meta: Document,
+    mut settings: AgentSettings,
+    update: &SessionUpdate,
+) -> Result<(Document, AgentSettings, Document, bool)> {
+    let switching = update.agent.is_some();
+    let mut fields = Document::new();
+    if let Some(title) = &update.title {
+        meta.insert("session_name".into(), title.as_str().into());
+        fields.insert("title".into(), title.as_str().into());
+    }
+    if let Some(template) = &update.agent {
+        let template = config.template(Some(template))?;
+        for key in [
+            "system_prompt",
+            "tools",
+            "thinking",
+            "reasoning_effort",
+            "yolo",
+            "max_turns",
+        ] {
+            meta.shift_remove(key);
+        }
+        meta.insert("template_name".into(), template.name.as_str().into());
+        fields.insert("agent".into(), template.name.into());
+        settings.model = template.model;
+        settings.system_prompt = template.system_prompt;
+        settings.tool_refs = template.tool_refs;
+        settings.skill_patterns = template.skill_patterns;
+        settings.rule_patterns = template.rule_patterns;
+        settings.max_turns = template.max_turns;
+        settings.yolo = template.yolo.unwrap_or_default();
+        settings.thinking = None;
+        settings.reasoning_effort = None;
+    }
+    if let Some(id) = &update.model_id {
+        settings.model = config.model(id)?;
+    }
+    if switching || update.model_id.is_some() {
+        let model = &settings.model;
+        metadata::record_model(&mut meta, model);
+        fields.extend(object(
+            json!({"model":model.model_name,"model_id":model.model_id,
+            "provider_name":model.provider_name,"model_display_name":model.display_name}),
+        ));
+    }
+    if let Some(workspace) = &update.workspace {
+        let workspace = metadata::canonical_workspace(workspace).await?;
+        settings.workspace = Some(PathBuf::from(&workspace));
+        meta.insert("workspace".into(), workspace.into());
+    }
+    if let Some(tools) = &update.tools {
+        settings.tool_refs = tools.clone();
+        meta.insert("tools".into(), json!(tools));
+    }
+    if let Some(thinking) = update.thinking {
+        settings.thinking = Some(thinking);
+        meta.insert("thinking".into(), thinking.into());
+        fields.insert("thinking".into(), thinking.into());
+    }
+    if let Some(effort) = &update.reasoning_effort {
+        settings.reasoning_effort = Some(effort.clone());
+        meta.insert("reasoning_effort".into(), effort.as_str().into());
+        fields.insert("reasoning_effort".into(), effort.as_str().into());
+    }
+    if switching {
+        let provider = config.provider(&settings.model.provider_name)?;
+        let (thinking, effort) = effective_options(&settings, &provider);
+        fields.insert("thinking".into(), thinking.into());
+        if let Some(effort) = effort {
+            fields.insert("reasoning_effort".into(), effort.into());
+        }
+    }
+    if let Some(yolo) = update.yolo {
+        settings.yolo = yolo;
+        meta.insert("yolo".into(), yolo.into());
+    }
+    if switching || update.yolo.is_some() {
+        fields.insert("yolo".into(), settings.yolo.into());
+    }
+    let settings_changed = switching
+        || update.model_id.is_some()
+        || update.workspace.is_some()
+        || update.tools.is_some()
+        || update.thinking.is_some()
+        || update.reasoning_effort.is_some()
+        || update.yolo.is_some();
+    if !settings_changed && update.title.is_none() {
+        return Err(invalid("at least one update field is required"));
+    }
+    Ok((meta, settings, fields, settings_changed))
+}
+
+pub(super) async fn configure_installed(
+    live: &Live,
+    agent: &mut dyn Agent,
+    settings: &AgentSettings,
+    previous: AgentSettings,
+    meta: &Document,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let tip = live.state.lock().unwrap().tip.clone();
+    let applied = super::native::with_owner(live, agent.configure(settings.clone(), cancel)).await;
+    let reminder_confirmed = live.state.lock().unwrap().tip != tip;
+    if let Err(error) = applied
+        && !error
+            .source
+            .as_ref()
+            .is_some_and(|source| source.is::<crate::agent::ConfigurationCommitted>())
+    {
+        return Err(error);
+    }
+    let mut committed = if reminder_confirmed {
+        live.write_metadata(meta).await
+    } else {
+        commit_settings(live, meta, cancel).await
+    };
+    if reminder_confirmed
+        && committed
+            .as_ref()
+            .is_err_and(|err| err.kind != ErrorKind::WriteUncertain)
+    {
+        committed = live.write_metadata(meta).await;
+    }
+    if let Err(error) = committed {
+        if reminder_confirmed {
+            {
+                let mut state = live.state.lock().unwrap();
+                state.fenced = true;
+                state.metadata_fenced = true;
+            }
+            live.log.fence_metadata().await;
+            tracing::error!(session_id = live.id(), %error, "tool reminder committed but its settings need recovery");
+        } else if let Err(rollback) =
+            super::native::with_owner(live, agent.configure(previous, &CancellationToken::new()))
+                .await
+        {
+            live.state.lock().unwrap().fenced = true;
+            tracing::error!(session_id = live.id(), %rollback, "session configuration rollback failed");
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+async fn commit_settings(live: &Live, meta: &Document, cancel: &CancellationToken) -> Result<()> {
+    check_cancel(cancel)?;
+    live.write_metadata(meta).await
+}
+
+pub(super) fn install_agent(
+    live: &Live,
+    owner: &mut Option<Box<dyn Agent>>,
+    replacement: super::native::OpenedAgent,
+) -> Option<Box<dyn Agent>> {
+    replacement.install_projection(&mut live.state.lock().unwrap());
+    *live.control.lock().unwrap() = replacement.control;
+    owner.replace(replacement.agent)
+}
+
+pub(super) async fn close_replaced(live: &Live, agent: Box<dyn Agent>) {
+    if let Err(err) = agent.close().await {
+        live.state.lock().unwrap().fenced = true;
+        tracing::error!(session_id=live.id(), %err, "replaced agent did not close cleanly");
+        let message = "Session writes are suspended because the former agent could not close cleanly. Release and resume the session to recover.";
+        live.bus.send(
+            &Audience::Session,
+            event(
+                live.id(),
+                "",
+                "notice",
+                object(json!({"message":message})),
+                false,
+            ),
+        );
     }
 }
 
@@ -1025,6 +1827,7 @@ async fn forward_cancel<T>(
 ) -> Result<T> {
     tokio::pin!(work);
     tokio::select! {
+        biased;
         result = &mut work => result,
         () = cancel.cancelled() => { operation.cancel(); work.await }
     }
@@ -1035,35 +1838,136 @@ async fn first_title(
     meta: &Document,
     cancel: &CancellationToken,
 ) -> Result<Option<String>> {
-    if str_field(meta, "session_name").is_some() {
+    if str_field(meta, "session_name").is_some_and(|name| !name.is_empty()) {
         return Ok(None);
     }
     let log = stored.store.open_log(&stored.entry, cancel).await?;
     let mut records = log.records(cancel.child_token()).await?;
+    let mut image_only = false;
     while let Some(record) = records.next().await {
         let record = record?;
         if str_field(&record, "role") == Some("user")
             && !matches!(
                 str_field(&record, "sender"),
-                Some("wake" | "system" | "compaction")
+                Some("wake" | "system" | "compaction" | "mixed")
             )
         {
             if let Some(title) = str_field(&record, "content").and_then(metadata::title_line) {
                 return Ok(Some(title));
             }
-            if record
+            image_only |= record
                 .get("media")
                 .and_then(Value::as_array)
-                .is_some_and(|media| !media.is_empty())
-            {
-                return Ok(Some("[image message]".into()));
-            }
+                .is_some_and(|media| !media.is_empty());
         }
     }
-    Ok(None)
+    Ok(image_only.then(|| "[image message]".into()))
+}
+
+fn canonical_record(record: &mut Document) {
+    record.retain(|_, value| !value.is_null());
+    if str_field(record, "role") == Some("assistant") {
+        for key in ["content", "reasoning_content", "tool_calls"] {
+            record.shift_remove(key);
+        }
+    }
+}
+
+fn fork_readable(record: &Document) -> bool {
+    let optional = |key, predicate: fn(&Value) -> bool| {
+        record
+            .get(key)
+            .is_none_or(|value| value.is_null() || predicate(value))
+    };
+    if ![
+        "uuid",
+        "parent_uuid",
+        "unzip_last_uuid",
+        "usage_boundary_uuid",
+    ]
+    .iter()
+    .all(|key| optional(*key, Value::is_string))
+    {
+        return false;
+    }
+    match str_field(record, "role") {
+        Some("assistant") => {
+            !["content", "reasoning_content", "tool_calls"]
+                .iter()
+                .any(|key| record.contains_key(*key))
+                && optional("content_blocks", |blocks| {
+                    blocks.as_array().is_some_and(|blocks| {
+                        blocks
+                            .iter()
+                            .all(|block| match block.get("type").and_then(Value::as_str) {
+                                Some("text") => block.get("text").is_some_and(Value::is_string),
+                                Some("thinking") => {
+                                    block.get("thinking").is_none_or(Value::is_string)
+                                        && block.get("signature").is_none_or(|value| {
+                                            value.is_null() || value.is_string()
+                                        })
+                                        && block.get("redacted").is_none_or(Value::is_boolean)
+                                }
+                                Some("tool_use") => {
+                                    block.get("id").is_some_and(Value::is_string)
+                                        && block.get("name").is_some_and(Value::is_string)
+                                        && block.get("input").is_none_or(Value::is_object)
+                                }
+                                _ => false,
+                            })
+                    })
+                })
+        }
+        Some("user" | "tool" | "system") => {
+            record.get("content_blocks").is_none_or(Value::is_null)
+                && optional("media", |value| Vec::<MediaRef>::deserialize(value).is_ok())
+        }
+        Some("event") => {
+            let kind = match str_field(record, "type") {
+                Some(kind) => kind,
+                None => return false,
+            };
+            if !optional("session_id", Value::is_string)
+                || !optional("request_id", Value::is_string)
+            {
+                return false;
+            }
+            match kind {
+                "compact_done" => ["original_tokens", "compressed_tokens"]
+                    .iter()
+                    .all(|key| record.get(*key).and_then(Value::as_i64).is_some()),
+                "interrupted" => record
+                    .get("dropped_request_ids")
+                    .and_then(Value::as_array)
+                    .is_some_and(|ids| ids.iter().all(Value::is_string)),
+                "ask" | "ask_settled" => record
+                    .get("questions")
+                    .and_then(Value::as_array)
+                    .is_some_and(|questions| questions.iter().all(Value::is_object)),
+                _ => projection::validate_kinds(Some(&[kind.to_owned()].into())).is_ok(),
+            }
+        }
+        _ => false,
+    }
 }
 
 fn remap(mut records: Vec<Document>) -> (Vec<Document>, HashSet<String>) {
+    let mut bad_calls = HashSet::new();
+    records.retain_mut(|record| {
+        let role = str_field(record, "role");
+        let readable = fork_readable(record) && (role != Some("tool")
+            || str_field(record, "tool_call_id").is_none_or(|id| !bad_calls.contains(id)));
+        if !readable && role == Some("assistant") {
+            bad_calls.extend(record.get("tool_calls").and_then(Value::as_array)
+                .into_iter().flatten().filter_map(|call| call.get("id")?.as_str().map(str::to_owned)));
+        }
+        if readable {
+            canonical_record(record);
+        } else {
+            tracing::warn!(role=?str_field(record, "role"), uuid=?str_field(record, "uuid"), "unreadable history record skipped during fork");
+        }
+        readable
+    });
     let ids: HashMap<_, _> = records
         .iter()
         .filter_map(|record| {
@@ -1115,29 +2019,53 @@ fn rewind_node(history: &history::History, target: &str) -> Result<(Document, St
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let parent = history
-        .chain(str_field(&target, "parent_uuid").map(str::to_owned), false)
-        .pop();
-    let mut parent = if let Some(node) = parent {
-        if str_field(&node, "role") == Some("event") {
-            let chain = history.chain(str_field(&node, "uuid").map(str::to_owned), false);
-            chain
-                .into_iter()
-                .rev()
-                .find(|doc| str_field(doc, "role") != Some("event"))
-        } else {
-            Some(node)
+    let mut parent_id = str_field(&target, "parent_uuid").map(str::to_owned);
+    let mut seen = HashSet::new();
+    let parent = loop {
+        let Some(id) = parent_id.take() else {
+            break object(json!({"role":"system","content":"[rewind_to_root]"}));
+        };
+        if !seen.insert(id.clone()) {
+            return Err(invalid("rewind target has a parent cycle"));
         }
-    } else {
-        None
-    }
-    .map_or_else(
-        || object(json!({"role":"system","content":"[rewind_to_root]"})),
-        |node| (*node).clone(),
-    );
-    for key in ["usage", "stop_reason", "ts"] {
-        parent.shift_remove(key);
-    }
+        let parent = history
+            .get(&id)
+            .ok_or_else(|| invalid(format!("parent uuid {id} not found")))?;
+        if str_field(&parent, "role") != Some("event") {
+            let mut copied = Document::new();
+            for key in [
+                "role",
+                "content",
+                "reasoning_content",
+                "content_blocks",
+                "tool_calls",
+                "tool_call_id",
+                "tool_success",
+                "media",
+                "origin_session_id",
+                "sender",
+                "workspace",
+                "model_name",
+                "parent_uuid",
+                "unzip_last_uuid",
+            ] {
+                if let Some(value) = parent.get(key) {
+                    copied.insert(key.into(), value.clone());
+                }
+            }
+            if let Some(model) = parent
+                .get("usage")
+                .and_then(|usage| usage.get("model"))
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+            {
+                copied.insert("model_name".into(), model.into());
+            }
+            canonical_record(&mut copied);
+            break copied;
+        }
+        parent_id = str_field(&parent, "parent_uuid").map(str::to_owned);
+    };
     Ok((parent, draft))
 }
 
@@ -1146,6 +2074,12 @@ pub(super) async fn flush(live: &Live) -> Result<()> {
         let state = live.state.lock().unwrap();
         if !state.dirty {
             return Ok(());
+        }
+        if state.fenced {
+            return Err(error(
+                ErrorKind::WriteUncertain,
+                "session usage requires authoritative metadata recovery",
+            ));
         }
         let mut meta = (*state.meta).clone();
         meta.insert("usage".into(), Value::Object(state.usage.clone()));
@@ -1226,8 +2160,13 @@ impl SessionMaintenance for Sessions {
             while let Some(summary) = source.next().await {
                 let summary = summary?;
                 let id = summary.session.id;
-                let activity = metadata::sort_time(&id, &summary.metadata);
-                if activity == 0.0 || activity >= cutoff {
+                check_cancel(&cancel)?;
+                if metadata::activity_time(&id, &summary.metadata)
+                    .is_none_or(|activity| activity >= cutoff)
+                    || metadata::tags(&summary.metadata)
+                        .iter()
+                        .any(|tag| tag == "pin")
+                {
                     continue;
                 }
                 let gate = core.gate(&id);
@@ -1239,7 +2178,10 @@ impl SessionMaintenance for Sessions {
                         result.push(id)
                     }
                     Ok(_) => {}
-                    Err(err) if matches!(err.kind, ErrorKind::Conflict | ErrorKind::NotFound) => {}
+                    Err(err) if err.kind == ErrorKind::Cancelled => return Err(err),
+                    Err(err) if matches!(err.kind, ErrorKind::Conflict | ErrorKind::NotFound) => {
+                        tracing::warn!(session_id=id,%err,"stale session archival skipped");
+                    }
                     Err(err) => tracing::error!(session_id=id,%err,"session archival failed"),
                 }
             }
@@ -1276,3 +2218,6 @@ impl SessionMaintenance for Sessions {
         .await
     }
 }
+
+#[cfg(test)]
+mod tests;

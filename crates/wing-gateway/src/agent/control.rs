@@ -12,13 +12,27 @@ use crate::boundary::{
     provider::{ModelProgress, StreamSnapshot},
 };
 
-use super::check_cancel;
+use super::{InstalledConfiguration, check_cancel, configuration::Updates};
 
 pub(super) struct Waiter {
     pub(super) deadline: Option<Instant>,
     pub(super) token: CancellationToken,
     pub(super) lifetime: CancellationToken,
     pub(super) answer: Option<oneshot::Sender<FeedbackAnswer>>,
+    pub(super) claim: Option<Arc<()>>,
+    pub(super) publishing: Option<oneshot::Receiver<()>>,
+}
+
+impl Waiter {
+    fn active(&self) -> bool {
+        !self.token.is_cancelled()
+            && !self.lifetime.is_cancelled()
+            && self.deadline.is_some_and(|end| Instant::now() < end)
+            && self
+                .answer
+                .as_ref()
+                .is_some_and(|answer| !answer.is_closed())
+    }
 }
 
 pub(super) struct FrozenProgress(pub(super) StreamSnapshot);
@@ -35,45 +49,163 @@ impl ModelProgress for FrozenProgress {
 }
 
 #[derive(Default)]
-pub(super) struct Control {
+pub struct SessionControl {
     pub(super) session_id: String,
     pub(super) waiters: Mutex<HashMap<String, Waiter>>,
     pub(super) progress: RwLock<Option<Arc<dyn ModelProgress>>>,
-    pub(super) request: RwLock<Option<AgentRequestSnapshot>>,
+    pub(super) request: RwLock<Option<PublishedRequest>>,
+    pub(super) updates: Updates,
 }
 
-impl Control {
+pub(super) struct PublishedRequest {
+    request: AgentRequestSnapshot,
+    configuration: InstalledConfiguration,
+    blocked: bool,
+}
+
+impl SessionControl {
     pub(super) fn set_progress(&self, progress: Option<Arc<dyn ModelProgress>>) {
         *self.progress.write().unwrap() = progress;
     }
 
-    pub(super) fn set_request(&self, snapshot: Option<AgentRequestSnapshot>) {
-        let previous = std::mem::replace(&mut *self.request.write().unwrap(), snapshot);
+    pub(super) fn set_request(
+        &self,
+        request: AgentRequestSnapshot,
+        configuration: InstalledConfiguration,
+        blocked: bool,
+    ) {
+        let previous = self.request.write().unwrap().replace(PublishedRequest {
+            request,
+            configuration,
+            blocked,
+        });
         drop(previous);
     }
-}
 
-#[async_trait]
-impl AgentControl for Control {
-    async fn answer(&self, answer: FeedbackAnswer, cancel: &CancellationToken) -> Result<()> {
+    pub(super) fn clear_request(&self) {
+        let previous = self.request.write().unwrap().take();
+        drop(previous);
+    }
+
+    pub fn installed_configuration(&self) -> Result<InstalledConfiguration> {
+        self.request
+            .read()
+            .unwrap()
+            .as_ref()
+            .filter(|request| !request.blocked)
+            .map(|request| request.configuration.clone())
+            .ok_or_else(no_request)
+    }
+
+    pub(super) fn stored_prefix(&self) -> Result<crate::boundary::model::RequestSnapshot> {
+        self.request
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|state| state.request.prefix.clone())
+            .ok_or_else(no_request)
+    }
+
+    /// Claims one waiter without waking it. Dropping the claim releases it.
+    pub fn prepare_answer<'a>(
+        &'a self,
+        answer: FeedbackAnswer,
+        cancel: &CancellationToken,
+    ) -> Result<AnswerClaim<'a>> {
         check_cancel(cancel)?;
         if answer.context.session_id != self.session_id {
             return Err(inactive());
         }
         let mut waiters = self.waiters.lock().unwrap();
         let waiter = waiters.get_mut(&answer.tool_call_id).ok_or_else(inactive)?;
-        if waiter.token.is_cancelled()
-            || waiter.lifetime.is_cancelled()
-            || waiter.deadline.is_none_or(|end| Instant::now() >= end)
-        {
+        if !waiter.active() || waiter.claim.is_some() {
             return Err(inactive());
         }
+        let identity = Arc::new(());
+        waiter.claim = Some(identity.clone());
+        Ok(AnswerClaim {
+            control: self,
+            tool_call_id: answer.tool_call_id.clone(),
+            answer: Some(answer),
+            identity,
+            cancel: cancel.clone(),
+        })
+    }
+}
+
+#[must_use = "an uncommitted claim releases the waiter"]
+pub struct AnswerClaim<'a> {
+    control: &'a SessionControl,
+    tool_call_id: String,
+    answer: Option<FeedbackAnswer>,
+    identity: Arc<()>,
+    cancel: CancellationToken,
+}
+
+impl AnswerClaim<'_> {
+    /// Runs the owner's synchronous delivered admission before waking the waiter.
+    /// The answer wins a later timeout or interrupt once delivered admission starts.
+    pub fn commit_after(
+        mut self,
+        delivered: impl FnOnce(&FeedbackAnswer) -> Result<()>,
+    ) -> Result<()> {
+        let answer = self.answer.take().unwrap();
+        let (publishing, published) = oneshot::channel();
+        let tx = {
+            let mut waiters = self.control.waiters.lock().unwrap();
+            check_cancel(&self.cancel)?;
+            let waiter = waiters.get_mut(&self.tool_call_id).ok_or_else(inactive)?;
+            if !waiter.active() || !self.matches(waiter) {
+                return Err(inactive());
+            }
+            waiter.publishing = Some(published);
+            waiter.answer.take().unwrap()
+        };
+        let result = delivered(&answer);
+        let mut waiters = self.control.waiters.lock().unwrap();
+        let waiter = waiters.get_mut(&self.tool_call_id).ok_or_else(inactive)?;
+        waiter.publishing = None;
+        match result {
+            Ok(()) => tx.send(answer).map_err(|_| inactive()),
+            Err(error) => {
+                waiter.answer = Some(tx);
+                Err(error)
+            }
+        }?;
+        drop(publishing);
+        Ok(())
+    }
+
+    pub fn cancel(self) {}
+
+    fn matches(&self, waiter: &Waiter) -> bool {
         waiter
-            .answer
-            .take()
-            .ok_or_else(inactive)?
-            .send(answer)
-            .map_err(|_| inactive())
+            .claim
+            .as_ref()
+            .is_some_and(|claim| Arc::ptr_eq(claim, &self.identity))
+    }
+}
+
+impl Drop for AnswerClaim<'_> {
+    fn drop(&mut self) {
+        if let Some(waiter) = self
+            .control
+            .waiters
+            .lock()
+            .unwrap()
+            .get_mut(&self.tool_call_id)
+            && self.matches(waiter)
+        {
+            waiter.claim = None;
+        }
+    }
+}
+
+#[async_trait]
+impl AgentControl for SessionControl {
+    async fn answer(&self, answer: FeedbackAnswer, cancel: &CancellationToken) -> Result<()> {
+        self.prepare_answer(answer, cancel)?
+            .commit_after(|_| Ok(()))
     }
 
     fn live_snapshot(&self) -> StreamSnapshot {
@@ -83,12 +215,11 @@ impl AgentControl for Control {
 
     fn request_snapshot(&self) -> Result<AgentRequestSnapshot> {
         let request = self.request.read().unwrap();
-        let request = request.as_ref().ok_or_else(|| {
-            GatewayError::new(
-                ErrorKind::Unavailable,
-                "agent request snapshot is unavailable",
-            )
-        })?;
+        let request = &request
+            .as_ref()
+            .filter(|request| !request.blocked)
+            .ok_or_else(no_request)?
+            .request;
         Ok(AgentRequestSnapshot {
             prefix: request.prefix.clone(),
             model: request.model.clone(),
@@ -96,6 +227,13 @@ impl AgentControl for Control {
             reasoning_effort: request.reasoning_effort.clone(),
         })
     }
+}
+
+fn no_request() -> GatewayError {
+    GatewayError::new(
+        ErrorKind::Unavailable,
+        "agent request snapshot is unavailable",
+    )
 }
 
 pub(super) fn inactive() -> GatewayError {

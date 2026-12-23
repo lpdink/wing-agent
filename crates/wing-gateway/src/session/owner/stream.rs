@@ -98,25 +98,21 @@ impl<T: Clone + Send + Sync + 'static, F: Send + 'static> Hub<T, F> {
             },
         );
         Ok(Box::pin(async_stream::stream! {
-            let _registration = registration;
-            loop {
-                if budget.lagged.load(Ordering::Acquire) {
-                    yield Err(error(ErrorKind::Lagged, "session subscription backlog exceeded"));
-                    break;
-                }
+            let lagged = loop {
+                if budget.lagged.load(Ordering::Acquire) { break true; }
                 let item = tokio::select! {
                     biased;
-                    () = cancel.cancelled() => break,
+                    () = cancel.cancelled() => break false,
                     item = receiver.recv() => item,
                 };
-                match item {
-                    Some(item) if !budget.lagged.load(Ordering::Acquire) => yield Ok((*item.value).clone()),
-                    _ if budget.lagged.load(Ordering::Acquire) => {
-                        yield Err(error(ErrorKind::Lagged, "session subscription backlog exceeded"));
-                        break;
-                    }
-                    _ => break,
-                }
+                if budget.lagged.load(Ordering::Acquire) { break true; }
+                let Some(item) = item else { break false; };
+                yield Ok((*item.value).clone());
+            };
+            drop(registration);
+            drop(receiver);
+            if lagged {
+                yield Err(error(ErrorKind::Lagged, "session subscription backlog exceeded"));
             }
         }))
     }
@@ -164,6 +160,12 @@ impl<T: Clone + Send + Sync + 'static, F: Send + 'static> Hub<T, F> {
             }
             true
         });
+    }
+
+    pub(super) fn retire_lagged(&self) {
+        for (_, member) in self.members.lock().unwrap().drain() {
+            member.budget.lagged.store(true, Ordering::Release);
+        }
     }
 
     pub(super) fn close(&self) {

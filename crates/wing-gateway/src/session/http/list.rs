@@ -100,9 +100,14 @@ impl Reservation {
         state
             .connections
             .bind_list(&self.key, self.scan.generation, frames)
-            .map_err(|error| match error.kind {
-                ErrorKind::NotFound | ErrorKind::Cancelled => HttpError::invalidated(),
-                _ => error.into(),
+            .map_err(|error| {
+                if self.scan.cancel.is_cancelled()
+                    || matches!(error.kind, ErrorKind::NotFound | ErrorKind::Cancelled)
+                {
+                    HttpError::invalidated()
+                } else {
+                    error.into()
+                }
             })?;
         list.pending = None;
         list.generation = self.scan.generation;
@@ -161,10 +166,9 @@ pub(super) async fn list(
 }
 
 fn authorize(state: &HttpState, client_id: &str, body: &dto::ListWatch) -> HttpResult<Connection> {
-    body.validate()?;
     state
         .connections
-        .authorize_list(client_id, &body.token)
+        .authorize_list(client_id, &body.token.0)
         .map_err(|error| match error.kind {
             ErrorKind::NotFound => HttpError::bad(error.detail),
             _ => HttpError::connection(error),
@@ -248,6 +252,10 @@ pub(super) async fn unsubscribe(
         .list
         .lock()
         .expect("session list bindings lock poisoned");
+    state
+        .connections
+        .unbind_list_through(&connection.key, body.generation)
+        .map_err(HttpError::connection)?;
     if list
         .pending
         .as_ref()
@@ -256,8 +264,7 @@ pub(super) async fn unsubscribe(
         let scan = list.pending.take().expect("matching scan present");
         scan.cancel.cancel();
     }
-    if let Some(active) = list.active.filter(|active| *active <= body.generation) {
-        state.connections.unbind_list(&connection.key, active);
+    if list.active.is_some_and(|active| active <= body.generation) {
         list.active = None;
     }
     list.generation = list.generation.max(body.generation);
