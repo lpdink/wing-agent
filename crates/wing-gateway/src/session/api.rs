@@ -1,0 +1,180 @@
+//! In-process contract between session ownership and its HTTP adapters.
+
+use async_trait::async_trait;
+
+use crate::boundary::{
+    CancellationToken, Document, Result, ResultStream,
+    config::AgentOverrides,
+    message::RequestContext,
+    session::{SessionPort, SessionStatus},
+};
+
+#[derive(Default)]
+pub struct CreateSession {
+    pub template_name: Option<String>,
+    pub workspace: Option<String>,
+    pub agent: Option<AgentOverrides>,
+    pub thinking: Option<bool>,
+    pub backend: Option<String>,
+    pub tags: Vec<String>,
+    pub title: Option<String>,
+    pub session_id: Option<String>,
+    pub parent_session_id: Option<String>,
+}
+
+/// Persisted identity read back after creation, adoption, or hydration.
+pub struct SessionIdentity {
+    pub session_id: String,
+    pub template_name: Option<String>,
+    pub workspace: Option<String>,
+    pub backend: String,
+    pub parent_session_id: Option<String>,
+    pub title: Option<String>,
+}
+
+#[derive(Default)]
+pub struct SessionUpdate {
+    pub model_id: Option<String>,
+    pub agent: Option<String>,
+    pub title: Option<String>,
+    pub thinking: Option<bool>,
+    pub reasoning_effort: Option<String>,
+    pub yolo: Option<bool>,
+    pub workspace: Option<String>,
+    pub tools: Option<Vec<String>>,
+}
+
+pub struct SessionStatusView {
+    pub session_id: String,
+    pub status: SessionStatus,
+    pub last_turn_end: Option<String>,
+    pub last_turn_subtype: Option<String>,
+}
+
+#[derive(Default)]
+pub struct SessionListFilter {
+    /// None matches all states, while Some(empty) matches none.
+    pub statuses: Option<Vec<SessionStatus>>,
+    pub tags: Vec<String>,
+    pub parent: Option<String>,
+}
+
+pub struct SessionListRow {
+    pub id: String,
+    /// BASE sorting timestamp in epoch seconds.
+    pub sort_time: f64,
+    /// BASE SessionInfo fields other than id. The HTTP adapter adds sort_time for watches.
+    pub fields: Document,
+}
+
+pub enum SessionListChange {
+    Changed(String),
+    ArchiveChanged,
+    Reset,
+}
+
+pub struct SessionListWatch {
+    /// Unfiltered, sorted live-area list, including cold sessions.
+    pub rows: Vec<SessionListRow>,
+    /// Bounded invalidations starting at the snapshot cut. Drop unregisters the watch.
+    pub changes: ResultStream<SessionListChange>,
+}
+
+#[async_trait]
+pub trait SessionHttp: SessionPort {
+    async fn create(
+        &self,
+        request: CreateSession,
+        cancel: &CancellationToken,
+    ) -> Result<SessionIdentity>;
+    async fn resume(
+        &self,
+        session_id: &str,
+        agent: Option<AgentOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SessionIdentity>;
+    /// Returns the child's canonical ID and the draft from the fork point.
+    async fn fork(
+        &self,
+        source_session_id: &str,
+        target_uuid: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(String, Option<String>)>;
+    /// Resolves a live-area ID for unbinding without hydrating an agent.
+    async fn canonical_session_id(
+        &self,
+        session_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<String>>;
+
+    async fn get(&self, session_id: &str, cancel: &CancellationToken) -> Result<Document>;
+    async fn info(&self, session_id: &str, cancel: &CancellationToken) -> Result<Document>;
+    async fn status(
+        &self,
+        session_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<SessionStatusView>;
+    async fn branches(&self, session_id: &str, cancel: &CancellationToken) -> Result<Document>;
+    async fn cache(
+        &self,
+        session_id: &str,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Document>;
+
+    async fn list(
+        &self,
+        filter: SessionListFilter,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<SessionListRow>>;
+    async fn watch_list(&self, cancel: CancellationToken) -> Result<SessionListWatch>;
+    /// None means absent or invisible. Read failures remain errors.
+    async fn list_row(
+        &self,
+        canonical_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<SessionListRow>>;
+    async fn list_archived(&self, cancel: &CancellationToken) -> Result<Vec<Document>>;
+
+    async fn update(
+        &self,
+        context: RequestContext,
+        update: SessionUpdate,
+        cancel: &CancellationToken,
+    ) -> Result<()>;
+    async fn tag(
+        &self,
+        session_id: &str,
+        add: Vec<String>,
+        remove: Vec<String>,
+        cancel: &CancellationToken,
+    ) -> Result<Document>;
+    /// Returns whether a live owner was released, with the BASE detail.
+    async fn release(&self, session_id: &str, cancel: &CancellationToken)
+    -> Result<(bool, String)>;
+    async fn rewind(
+        &self,
+        context: RequestContext,
+        target_uuid: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<String>>;
+    async fn set_archived(
+        &self,
+        session_id: &str,
+        archived: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Document>;
+    /// Returns the original and compressed token counts.
+    async fn compact(
+        &self,
+        context: RequestContext,
+        instruction: Option<String>,
+        cancel: &CancellationToken,
+    ) -> Result<(i64, i64)>;
+    async fn aside(
+        &self,
+        context: RequestContext,
+        content: String,
+        cancel: CancellationToken,
+    ) -> Result<Document>;
+}
