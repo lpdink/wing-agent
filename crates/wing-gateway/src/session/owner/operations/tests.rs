@@ -106,7 +106,12 @@ impl ConfigSnapshot for Config {
 }
 
 #[derive(Default)]
-struct Capture(Mutex<Vec<ModelRequest>>, AtomicBool, tokio::sync::Notify);
+struct Capture(
+    Mutex<Vec<ModelRequest>>,
+    AtomicBool,
+    tokio::sync::Notify,
+    Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+);
 
 impl ModelProgress for Capture {
     fn snapshot(&self) -> StreamSnapshot {
@@ -123,20 +128,35 @@ impl ModelProvider for Capture {
     ) -> Result<ModelCall> {
         let model = request.model.model_name.clone();
         self.0.lock().unwrap().push(request);
-        if self.1.load(Ordering::Acquire) {
+        let text = if self.1.load(Ordering::Acquire) {
+            let released = self.3.lock().unwrap().take();
             self.2.notify_one();
-            cancel.cancelled().await;
-            return Err(error(
-                ErrorKind::Cancelled,
-                "blocked provider was cancelled",
-            ));
-        }
+            let resumed = match released {
+                Some(released) => tokio::select! {
+                    result = released => result.is_ok(),
+                    _ = cancel.cancelled() => false,
+                },
+                None => {
+                    cancel.cancelled().await;
+                    false
+                }
+            };
+            if !resumed {
+                return Err(error(
+                    ErrorKind::Cancelled,
+                    "blocked provider was cancelled",
+                ));
+            }
+            "<summary>prepared summary</summary>"
+        } else {
+            "response"
+        };
         Ok(ModelCall {
             frames: Box::pin(futures_util::stream::iter([
                 Ok(ModelFrame::AttemptStarted(1)),
-                Ok(ModelFrame::Text("response".into())),
+                Ok(ModelFrame::Text(text.into())),
                 Ok(ModelFrame::Completed {
-                    blocks: vec![ContentBlock::Text("response".into())],
+                    blocks: vec![ContentBlock::Text(text.into())],
                     usage: Usage {
                         prompt_tokens: 33,
                         completion_tokens: 2,
@@ -699,18 +719,20 @@ async fn template_replacement_keeps_explicit_append_prompt_and_updates_effective
 
 #[tokio::test]
 async fn base_python_session_loads_and_round_trips_with_real_file_store() {
-    let Some(sample) = std::env::var_os("WING_S3_TEST_BASE_SAMPLE") else {
-        return;
-    };
-    let sample = Path::new(&sample);
     let f = Fixture::open(json!({})).await;
     let sessions = f.sessions();
     let id = "python-import";
     f.storage.file.claim(id, &f.stop).await.unwrap();
-    for file in ["metadata.json", "history.jsonl"] {
-        let data = std::fs::read(sample.join(file)).unwrap();
-        std::fs::write(f.dir(id).join(file), data).unwrap();
-    }
+    std::fs::write(
+        f.dir(id).join("metadata.json"),
+        include_bytes!("tests/fixtures/python-metadata.json"),
+    )
+    .unwrap();
+    std::fs::write(
+        f.dir(id).join("history.jsonl"),
+        include_bytes!("tests/fixtures/python-history.jsonl"),
+    )
+    .unwrap();
     let original = std::fs::read(f.dir(id).join("history.jsonl")).unwrap();
     assert_eq!(
         sessions
@@ -961,7 +983,7 @@ async fn uncertain_or_failed_writes_do_not_publish_uncommitted_lifecycle_changes
         state.dirty = true;
     }
     let gate = live.gate.lock(&f.stop).await.unwrap();
-    assert!(sessions.core.evict(live.clone()).await.is_err());
+    assert!(sessions.core.evict(live.clone(), "released").await.is_err());
     assert!(!live.state.lock().unwrap().closing);
     drop(gate);
     std::fs::remove_dir(&meta).unwrap();
@@ -2420,4 +2442,607 @@ async fn restore_notifies_list_with_final_activity_and_keeps_confirmed_move_on_w
         ));
     }
     f.finish(sessions).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn active_and_full_lists_keep_the_memory_owner_when_disk_is_unavailable() {
+    let f = Fixture::open(json!({})).await;
+    let sessions = f.sessions();
+    f.create(&sessions, "memory-owner", Some("In memory"), Some("memory"))
+        .await;
+    f.create(&sessions, "file-owner", Some("On disk"), None)
+        .await;
+    std::fs::create_dir(f.dir("memory-owner")).unwrap();
+    std::fs::write(
+        f.dir("memory-owner").join("metadata.json"),
+        br#"{"session_name":"Shadow"}"#,
+    )
+    .unwrap();
+    let tagged = sessions
+        .tag("memory-owner", vec!["memory".into()], vec![], &f.stop)
+        .await
+        .unwrap();
+    assert_eq!(tagged["tags"], json!(["memory"]));
+    assert!(
+        !std::fs::read_to_string(f.dir("memory-owner").join("metadata.json"))
+            .unwrap()
+            .contains("tags")
+    );
+
+    let root = f.root.path().join("sessions");
+    let moved = f.root.path().join("moved");
+    std::fs::rename(&root, &moved).unwrap();
+    std::os::unix::fs::symlink("sessions", &root).unwrap();
+    for statuses in [None, Some(vec![SessionStatus::Idle])] {
+        let rows = sessions
+            .list(
+                SessionListFilter {
+                    statuses,
+                    ..Default::default()
+                },
+                &f.stop,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "memory-owner");
+        assert_eq!(rows[0].fields["name"], "In memory");
+    }
+    assert_eq!(
+        sessions
+            .set_archived("memory-owner", true, &f.stop)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    std::fs::remove_file(&root).unwrap();
+    std::fs::rename(&moved, &root).unwrap();
+    f.finish(sessions).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn links_are_not_sessions_and_unreadable_metadata_is_a_retryable_list_error() {
+    let f = Fixture::open(json!({})).await;
+    let sessions = f.sessions();
+    let link = f.dir("loop");
+    std::os::unix::fs::symlink("loop", &link).unwrap();
+    let refused = sessions
+        .create(
+            CreateSession {
+                session_id: Some("loop".into()),
+                ..Default::default()
+            },
+            &f.stop,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refused.kind, ErrorKind::Internal);
+    assert_eq!(
+        sessions.info("loop", &f.stop).await.unwrap_err().kind,
+        ErrorKind::NotFound
+    );
+    assert!(link.is_symlink());
+    f.create(&sessions, "healthy", Some("Healthy"), None).await;
+    let metadata = f.dir("healthy").join("metadata.json");
+    let saved = f.dir("healthy").join("saved");
+    std::fs::rename(&metadata, &saved).unwrap();
+    std::fs::create_dir(&metadata).unwrap();
+    assert!(
+        matches!(sessions.list(SessionListFilter::default(), &f.stop).await, Err(err) if err.kind == ErrorKind::Unavailable)
+    );
+    assert!(
+        matches!(sessions.list_row("healthy", &f.stop).await, Err(err) if err.kind == ErrorKind::Unavailable)
+    );
+    std::fs::remove_dir(&metadata).unwrap();
+    std::fs::rename(&saved, &metadata).unwrap();
+    let mut watch = sessions.watch_list(f.stop.child_token()).await.unwrap();
+    assert_eq!(watch.rows[0].id, "healthy");
+    sessions.invalidate_session_list();
+    assert!(matches!(
+        watch.changes.next().await.unwrap().unwrap(),
+        SessionListChange::Reset
+    ));
+    f.finish(sessions).await;
+}
+
+#[tokio::test]
+async fn recovered_tools_skip_removed_refs_and_keep_explicit_empty_distinct() {
+    let f = Fixture::open(json!({})).await;
+    let tools = tools::new(f.config.clone(), f.storage.spills.clone()).unwrap();
+    let template = ["Read".to_owned(), "Bash".to_owned()];
+    let partial = ["Missing".to_owned(), "default.Read".to_owned()];
+    assert_eq!(
+        metadata::recovered_tool_refs(tools.as_ref(), Some(&partial), &template).unwrap(),
+        ["Read"]
+    );
+    assert_eq!(
+        metadata::recovered_tool_refs(tools.as_ref(), Some(&partial[..1]), &template).unwrap(),
+        template
+    );
+    assert!(
+        metadata::recovered_tool_refs(tools.as_ref(), Some(&[]), &template)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(crate::config::resolve_tools(tools.as_ref(), &partial).is_err());
+    tools.shutdown().await.unwrap();
+    f.storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_session_lifecycle_uses_storage_presence_summary_and_fork_stage() {
+    const CHILD: &str = "WING_S3_LIFECYCLE_NATIVE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let core = root.path().join("wing/core");
+        std::fs::create_dir_all(&core).unwrap();
+        std::fs::create_dir(root.path().join("home")).unwrap();
+        std::fs::write(
+            core.join("config.yaml"),
+            r#"
+providers:
+- name: probe
+  protocol: openai
+  base_url: http://127.0.0.1:1/v1
+  api_key: synthetic
+  models:
+  - id: one
+    name: model-one
+    display_name: First
+agents:
+- name: default
+  model: one
+  tools: []
+- name: alternate
+  model: one
+  system_prompt: alternate
+  tools: [Read]
+sessions:
+  eviction:
+    enabled: true
+    idle_ttl_seconds: 1
+  archive:
+    idle_days: 1
+"#,
+        )
+        .unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .env_clear()
+            .env(CHILD, "1")
+            .env("HOME", root.path().join("home"))
+            .env("WING_HOME", root.path().join("wing"))
+            .env("WING_SESSIONS_PATH", root.path().join("sessions"))
+            .env("TMPDIR", root.path());
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            child.env("LLVM_PROFILE_FILE", profile);
+        }
+        let module = module_path!().split_once("::").unwrap().1;
+        let result = child
+            .arg("--exact")
+            .arg(format!(
+                "{module}::native_session_lifecycle_uses_storage_presence_summary_and_fork_stage"
+            ))
+            .arg("--nocapture")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains("native lifecycle confirmed"));
+        return;
+    }
+
+    let cancel = CancellationToken::new();
+    let boot = crate::config::boot().await.unwrap();
+    assert_eq!(boot.mode, crate::config::BootMode::Normal);
+    let storage = Arc::new(
+        storage::open(boot.paths.clone(), cancel.child_token())
+            .await
+            .unwrap(),
+    );
+    let tools = tools::new(boot.source.clone(), storage.spills.clone()).unwrap();
+    let wake = Arc::new(Wake::default());
+    let ops = crate::services::ops::Ops::new(
+        boot.source.clone(),
+        storage.db.clone(),
+        storage.usage_reads.clone(),
+    )
+    .unwrap();
+    let provider = Arc::new(Capture::default());
+    let sessions = crate::session::new_integrated(
+        storage.clone(),
+        boot.service.clone(),
+        AgentDependencies {
+            config: boot.source.clone(),
+            provider: provider.clone(),
+            tools: tools.clone(),
+            cache: provider::cache_ledger(storage.db.clone()),
+            spills: storage.spills.clone(),
+        },
+        None,
+        wake.clone(),
+        ops,
+    )
+    .unwrap();
+    let file = "source";
+    for (id, backend) in [(file, "file"), ("memory", "memory")] {
+        sessions
+            .create(
+                CreateSession {
+                    session_id: Some(id.into()),
+                    backend: Some(backend.into()),
+                    title: Some(id.into()),
+                    ..Default::default()
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+    }
+    let active = sessions
+        .list(
+            SessionListFilter {
+                statuses: Some(vec![SessionStatus::Idle]),
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(active.len(), 2);
+    assert_eq!(
+        sessions
+            .list_row(file, &cancel)
+            .await
+            .unwrap()
+            .unwrap()
+            .fields["model_display_name"],
+        "First"
+    );
+    sessions
+        .update(
+            context(file, "template"),
+            SessionUpdate {
+                agent: Some("alternate".into()),
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        sessions.info(file, &cancel).await.unwrap()["tools"],
+        json!(["Read"])
+    );
+    let live = sessions.core.live(file).unwrap();
+    let declared = Bytes::from_static(b"fixture image bytes");
+    let digest = "75b08260bd2aefc193805b0b7c484632ae04aa29cc61d75802b21ea2ac1df2e0";
+    live.files
+        .write_media(digest, declared.clone(), &cancel)
+        .await
+        .unwrap();
+    let media =
+        |id: &str| json!({"id":id,"mime":"image/png","bytes":declared.len(),"width":1,"height":1});
+    live.log.append(vec![object(json!({"uuid":"branch-root","role":"user","content":"fork this","media":[media(digest),media(&"0".repeat(64))]}))], &cancel).await.unwrap();
+    {
+        let _gate = live.gate.lock(&cancel).await.unwrap();
+        {
+            let mut state = live.state.lock().unwrap();
+            state.history_marker = true;
+            state.fenced = true;
+        }
+        sessions.core.recover_history(&live, &cancel).await.unwrap();
+        assert!(!live.state.lock().unwrap().history_marker);
+    }
+    let reply = sessions
+        .aside(
+            context(file, "question"),
+            "A side question".into(),
+            cancel.child_token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["content"], "response");
+    let (child, draft) = sessions.fork(file, "current", &cancel).await.unwrap();
+    assert_eq!(draft.as_deref(), Some(""));
+    let entry = storage
+        .file
+        .resolve(&child, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        storage
+            .file
+            .metadata(&entry, &cancel)
+            .await
+            .unwrap()
+            .unwrap()["forked_from"],
+        file
+    );
+    let files = storage.file.files(&entry, &cancel).await.unwrap();
+    assert_eq!(files.read(digest, &cancel).await.unwrap(), Some(declared));
+    assert_eq!(
+        sessions
+            .rewind(context(file, "rewind"), "branch-root", &cancel)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("fork this")
+    );
+    sessions.set_archived(file, true, &cancel).await.unwrap();
+    assert!(
+        matches!(storage.file.resolve(file, &cancel).await.unwrap(), Some(entry) if entry.area == StorageArea::Archived)
+    );
+    let archives = sessions.list_archived(&cancel).await.unwrap();
+    assert_eq!(archives[0]["id"], file);
+    assert!(archives[0]["archived_at"].is_string());
+    assert_eq!(wake.0.lock().unwrap().as_slice(), [file]);
+    assert!(
+        !sessions.set_archived(file, true, &cancel).await.unwrap()["changed"]
+            .as_bool()
+            .unwrap()
+    );
+    assert!(
+        sessions.set_archived(file, false, &cancel).await.unwrap()["changed"]
+            .as_bool()
+            .unwrap()
+    );
+    assert_eq!(
+        sessions
+            .list_row(file, &cancel)
+            .await
+            .unwrap()
+            .unwrap()
+            .fields["status"],
+        "inactive"
+    );
+    std::fs::create_dir(boot.paths.sessions.join(".archive").join(file)).unwrap();
+    for desired in [true, false] {
+        let issue = sessions
+            .set_archived(file, desired, &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(issue.kind, ErrorKind::Conflict);
+    }
+    assert_eq!(
+        storage
+            .file
+            .resolve(file, &cancel)
+            .await
+            .unwrap()
+            .unwrap()
+            .area,
+        StorageArea::Live
+    );
+    assert_eq!(
+        sessions
+            .set_archived("memory", true, &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    let id = "compaction-race";
+    sessions
+        .create(
+            CreateSession {
+                session_id: Some(id.into()),
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let mut sub = sessions
+        .subscribe(
+            SessionSubscription {
+                session_id: id.into(),
+                client_id: "native".into(),
+                replay: false,
+                kinds: None,
+            },
+            cancel.child_token(),
+        )
+        .await
+        .unwrap();
+    sessions
+        .post(
+            InboundMessage {
+                context: context(id, "seed"),
+                content: "compact this".into(),
+                media: vec![],
+                tool_call_id: None,
+                origin_session_id: None,
+                sender: None,
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    event_of(&mut sub, "done").await;
+    let (send, released) = tokio::sync::oneshot::channel();
+    *provider.3.lock().unwrap() = Some(released);
+    provider.1.store(true, Ordering::Release);
+    let compaction = tokio::spawn({
+        let sessions = sessions.clone();
+        let stop = cancel.child_token();
+        async move { sessions.compact(context(id, "compact"), None, &stop).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), provider.2.notified())
+        .await
+        .unwrap();
+    let update = tokio::spawn({
+        let sessions = sessions.clone();
+        let stop = cancel.child_token();
+        async move {
+            sessions
+                .update(
+                    context(id, "replace-tools"),
+                    SessionUpdate {
+                        tools: Some(vec!["Read".into()]),
+                        ..Default::default()
+                    },
+                    &stop,
+                )
+                .await
+        }
+    });
+    let compacting = sessions.core.live(id).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !compacting.state.lock().unwrap().compact_tool_update {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!update.is_finished());
+    assert_eq!(
+        sessions.release(id, &cancel).await.unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+    provider.1.store(false, Ordering::Release);
+    send.send(()).unwrap();
+    let rejected = compaction.await.unwrap().unwrap_err();
+    assert_eq!(rejected.kind, ErrorKind::Conflict);
+    update.await.unwrap().unwrap();
+    assert!(!compacting.state.lock().unwrap().compact_tool_update);
+    assert_eq!(
+        sessions.info(id, &cancel).await.unwrap()["tools"],
+        json!(["Read"])
+    );
+    drop(sub);
+
+    sessions.shutdown().await.unwrap();
+    tools.shutdown().await.unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+    println!("native lifecycle confirmed");
+}
+
+#[tokio::test]
+async fn rewind_aux_changes_follow_only_the_confirmed_history_commit() {
+    let f = Fixture::open(json!({})).await;
+    let entry = f.claim("rewind-aux", json!({"session_name":"Aux"})).await;
+    let base = f.storage.file.open_log(&entry, &f.stop).await.unwrap();
+    let previous = object(json!({"pending":"previous"}));
+    base.write_aux("pending_compact", previous.clone(), &f.stop)
+        .await
+        .unwrap();
+    let stage =
+        rewind::PreparedRewind::new(base.clone(), object(json!({"uuid":"root","role":"system"})));
+    stage.delete_aux("pending_compact", &f.stop).await.unwrap();
+    let observed = object(json!({"checked":true}));
+    stage
+        .write_aux("pending_compact_write", observed.clone(), &f.stop)
+        .await
+        .unwrap();
+    assert_eq!(
+        stage.read_aux("pending_compact", &f.stop).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        stage
+            .read_aux("pending_compact_write", &f.stop)
+            .await
+            .unwrap(),
+        Some(observed.clone())
+    );
+    assert_eq!(
+        base.read_aux("pending_compact", &f.stop).await.unwrap(),
+        Some(previous)
+    );
+    assert_eq!(
+        base.read_aux("pending_compact_write", &f.stop)
+            .await
+            .unwrap(),
+        None
+    );
+    stage.commit().await.unwrap();
+    assert_eq!(
+        base.read_aux("pending_compact", &f.stop).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        base.read_aux("pending_compact_write", &f.stop)
+            .await
+            .unwrap(),
+        Some(observed)
+    );
+    assert_eq!(
+        base.records(f.stop.child_token())
+            .await
+            .unwrap()
+            .count()
+            .await,
+        1
+    );
+    let blocked = f.dir("rewind-aux").join("pending_compact.json");
+    std::fs::create_dir(&blocked).unwrap();
+    let next = rewind::PreparedRewind::new(
+        base.clone(),
+        object(json!({"uuid":"new-tip","role":"system"})),
+    );
+    next.delete_aux("pending_compact", &f.stop).await.unwrap();
+    next.commit().await.unwrap();
+    assert_eq!(
+        base.records(f.stop.child_token())
+            .await
+            .unwrap()
+            .count()
+            .await,
+        2
+    );
+    assert!(blocked.is_dir());
+    std::fs::remove_dir(blocked).unwrap();
+    f.storage.shutdown.shutdown().await.unwrap();
+}
+
+#[test]
+fn lifecycle_validates_base_fork_and_title_shapes_without_rewriting_payloads() {
+    let assistant = object(json!({
+        "role":"assistant","uuid":"assistant","content_blocks":[
+            {"type":"thinking","thinking":"opaque","signature":"signed","redacted":true},
+            {"type":"text","text":"response"},
+            {"type":"tool_use","id":"tool","name":"Read","input":{"path":"/workspace/a","nullable":null}}
+        ]
+    }));
+    let interrupt = object(
+        json!({"role":"event","uuid":"interrupted","type":"interrupted","dropped_request_ids":["a","b"]}),
+    );
+    for node in [
+        assistant.clone(),
+        interrupt,
+        object(json!({"role":"event","type":"ask","questions":[{"header":"Topic"}]})),
+    ] {
+        assert!(fork_readable(&node));
+    }
+    for node in [
+        object(json!({"role":"event","uuid":"unknown"})),
+        object(json!({"role":"event","type":"done","session_id":42})),
+        object(json!({"role":"user","parent_uuid":42,"content":"broken topology"})),
+    ] {
+        assert!(!fork_readable(&node));
+    }
+    let kept = remap(vec![assistant]).0;
+    assert!(kept[0]["content_blocks"][2]["input"]["nullable"].is_null());
+    for (title, expected) in [
+        (String::new(), "must not be blank"),
+        ("a".repeat(101), "at most"),
+        ("line\nline".into(), "single line"),
+    ] {
+        assert!(
+            metadata::validate_title(&title)
+                .unwrap_err()
+                .detail
+                .contains(expected)
+        );
+    }
 }
