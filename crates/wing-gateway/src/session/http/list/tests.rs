@@ -45,3 +45,23 @@ fn session_http_ascii_frame_bound_and_ordered_split() {
     serde_json::to_writer(&mut size, "\u{7f}\\\n🌱界").unwrap();
     assert_eq!(size.0, 2 + 6 + 2 + 2 + 12 + 6);
 }
+
+#[tokio::test]
+async fn session_http_list_distinguishes_terminal_loss_and_no_visible_changes() {
+    let mut ended: ResultStream<SessionListChange> = Box::pin(futures_util::stream::empty());
+    assert!(next_batch(&mut ended).await.is_none());
+    let mut after_notice: ResultStream<SessionListChange> = Box::pin(futures_util::stream::iter([
+        Ok(SessionListChange::ArchiveChanged),
+        Err(crate::boundary::GatewayError::new(
+            ErrorKind::Lagged,
+            "invalidation loss",
+        )),
+    ]));
+    assert!(next_batch(&mut after_notice).await.is_none());
+    let changes =
+        (0..ROWS_PER_BATCH).map(|index| Ok(SessionListChange::Changed(format!("sid-{index}"))));
+    let mut batch: ResultStream<SessionListChange> = Box::pin(futures_util::stream::iter(changes));
+    let dirty = next_batch(&mut batch).await.unwrap();
+    assert_eq!(dirty.ids.len(), ROWS_PER_BATCH);
+    assert!(!dirty.archive);
+}

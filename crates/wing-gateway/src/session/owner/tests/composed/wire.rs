@@ -1,0 +1,580 @@
+use std::net::SocketAddr;
+
+use tokio::{
+    net::{TcpListener, TcpStream},
+    task::JoinHandle,
+    time::timeout,
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+
+use crate::platform::{self, AccessMode, AuthPolicy, RequestPolicy, ws};
+
+use super::*;
+
+const WAIT: Duration = Duration::from_secs(8);
+const ADMIN: &str = "batch3-test-admin";
+const TOOL: &str = "batch3-test-tool";
+type Peer = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+struct Gateway {
+    address: SocketAddr,
+    http: reqwest::Client,
+    stop: CancellationToken,
+    serving: Option<JoinHandle<std::io::Result<()>>>,
+    registry: Arc<ws::Registry>,
+}
+
+impl Gateway {
+    async fn start(owner: &Arc<Sessions>) -> Self {
+        let auth = Arc::new(AuthPolicy::from_effective(&object(json!({"gateway":{"auth":{"enabled":true,"keys":[{"key":ADMIN},{"key":TOOL,"role":"tool_runtime"}]}}}))).unwrap());
+        let policy = RequestPolicy::new(
+            "127.0.0.1".into(),
+            Vec::new(),
+            Arc::new(move || Ok(AccessMode::Operational(auth.clone()))),
+        );
+        let (socket, registry) = ws::new(ws::Dependencies {
+            authenticate: policy.ws_authorizer(),
+            sessions: Some(owner.clone()),
+            tool_hosts: None,
+        });
+        let stop = CancellationToken::new();
+        let app = platform::app_router(
+            policy,
+            stop.clone(),
+            vec![routes(owner.clone(), registry.clone()), socket],
+        );
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(platform::serve(listener, app, stop.clone()));
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(WAIT)
+            .build()
+            .unwrap();
+        Self {
+            address,
+            http,
+            stop,
+            serving: Some(serving),
+            registry,
+        }
+    }
+
+    async fn connect(
+        &self,
+        id: &str,
+        auth: &str,
+    ) -> std::result::Result<Peer, tokio_tungstenite::tungstenite::Error> {
+        let mut request = format!("ws://{}/ws?client_id={id}", self.address)
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("authorization", format!("Bearer {auth}").parse().unwrap());
+        timeout(WAIT, connect_async(request))
+            .await
+            .unwrap()
+            .map(|(peer, _)| peer)
+    }
+
+    async fn call(
+        &self,
+        method: Method,
+        route: &str,
+        raw: Option<&str>,
+        client: &str,
+    ) -> (StatusCode, Value) {
+        let mut request = self
+            .http
+            .request(
+                method,
+                format!("http://{}/api/session/{route}", self.address),
+            )
+            .bearer_auth(ADMIN)
+            .header("x-client-id", client);
+        if let Some(body) = raw {
+            request = request
+                .header("content-type", "application/json")
+                .body(body.to_owned());
+        }
+        let response = request.send().await.unwrap();
+        (response.status(), response.json().await.unwrap())
+    }
+
+    async fn post(&self, route: &str, body: Value, client: &str) -> (StatusCode, Value) {
+        self.call(Method::POST, route, Some(&body.to_string()), client)
+            .await
+    }
+
+    async fn bind(&self, client: &str, sid: &str, replay: bool, kinds: Value) {
+        let (status, body) = self
+            .post(
+                "subscribe",
+                json!({"session_id":sid,"replay":replay,"kinds":kinds}),
+                client,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    async fn end(mut self) {
+        self.stop.cancel();
+        timeout(WAIT, self.serving.as_mut().unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        self.serving.take();
+        timeout(WAIT, self.registry.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        if let Some(serving) = self.serving.as_ref() {
+            serving.abort();
+        }
+    }
+}
+
+async fn frame(peer: &mut Peer, expected: &str) -> Value {
+    let message = timeout(WAIT, peer.next()).await.unwrap().unwrap().unwrap();
+    let Message::Text(text) = message else {
+        panic!("unexpected WebSocket message {message:?}");
+    };
+    let frame: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(frame["type"], expected, "{frame}");
+    frame
+}
+
+#[tokio::test]
+async fn composed_real_registry_list_auth_generation_and_reconnect() {
+    let fixture = Fixture::new();
+    let owner = fixture.sessions();
+    let gateway = Gateway::start(&owner).await;
+    assert!(gateway.connect("observer", "invalid").await.is_err());
+    let mut watcher = gateway.connect("observer", ADMIN).await.unwrap();
+    let hello = frame(&mut watcher, "connected").await;
+    assert_eq!(hello["client_id"], "observer");
+    let token = hello["session_list_token"].as_str().unwrap();
+    let mut tool = gateway.connect("tool-runtime", TOOL).await.unwrap();
+    assert!(
+        frame(&mut tool, "connected")
+            .await
+            .get("session_list_token")
+            .is_none()
+    );
+    for (id, token, status) in [
+        (
+            "observer",
+            "00000000000000000000000000000000",
+            StatusCode::FORBIDDEN,
+        ),
+        ("tool-runtime", token, StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(
+            gateway
+                .post("list/subscribe", json!({"generation":1,"token":token}), id)
+                .await
+                .0,
+            status
+        );
+    }
+    assert_eq!(
+        gateway
+            .post("unsubscribe", json!({"session_id":"ghost"}), "ghost")
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        gateway
+            .post(
+                "list/subscribe",
+                json!({"generation":1,"token":token}),
+                "observer"
+            )
+            .await
+            .1,
+        json!({"generation":1,"seq":0,"sessions":[]})
+    );
+    assert_eq!(
+        gateway
+            .post(
+                "create",
+                json!({"session_id":"wire-list","title":"First"}),
+                "observer"
+            )
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let first = frame(&mut watcher, "session_list_changed").await;
+    assert_eq!(first["seq"], 1);
+    assert_eq!(first["upsert"][0]["id"], "wire-list");
+    assert_eq!(first["upsert"][0]["name"], "First");
+    assert_eq!(
+        gateway
+            .post(
+                "list/unsubscribe",
+                json!({"generation":2,"token":token}),
+                "observer"
+            )
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        gateway
+            .post(
+                "list/subscribe",
+                json!({"generation":2,"token":token}),
+                "observer"
+            )
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    let snap = gateway
+        .post(
+            "list/subscribe",
+            json!({"generation":3,"token":token}),
+            "observer",
+        )
+        .await
+        .1;
+    assert_eq!(snap["seq"], 0);
+    assert_eq!(snap["sessions"][0]["name"], "First");
+    assert_eq!(
+        gateway
+            .post(
+                "list/unsubscribe",
+                json!({"generation":2,"token":token}),
+                "observer"
+            )
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        gateway
+            .post(
+                "update",
+                json!({"session_id":"wire-list","title":"Second"}),
+                "observer"
+            )
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let changed = frame(&mut watcher, "session_list_changed").await;
+    assert_eq!(changed["generation"], 3);
+    assert_eq!(changed["seq"], 1);
+    assert_eq!(changed["upsert"].as_array().unwrap().len(), 1);
+    assert_eq!(changed["upsert"][0]["name"], "Second");
+    let old = gateway.registry.lookup("observer").unwrap();
+    watcher.close(None).await.unwrap();
+    timeout(WAIT, old.closed.cancelled()).await.unwrap();
+    let mut replacement = timeout(WAIT, async {
+        loop {
+            match gateway.connect("observer", ADMIN).await {
+                Ok(peer) => break peer,
+                Err(tokio_tungstenite::tungstenite::Error::Http(response))
+                    if response.status() == StatusCode::FORBIDDEN =>
+                {
+                    tokio::task::yield_now().await
+                }
+                Err(error) => panic!("reconnect failed: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let next_hello = frame(&mut replacement, "connected").await;
+    assert_ne!(next_hello["session_list_token"], token);
+    let next = gateway.registry.lookup("observer").unwrap();
+    assert_ne!(next.key.instance, old.key.instance);
+    assert!(
+        gateway
+            .registry
+            .bind_list(&old.key, 4, Box::pin(futures_util::stream::pending()))
+            .is_err()
+    );
+    let view = gateway
+        .post(
+            "list/subscribe",
+            json!({"generation":1,"token":next_hello["session_list_token"]}),
+            "observer",
+        )
+        .await;
+    assert_eq!(view.0, StatusCode::OK);
+    assert_eq!(view.1["sessions"][0]["name"], "Second");
+    gateway.end().await;
+    owner.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn composed_real_registry_replay_pending_cut_and_slow_feed() {
+    let fixture = Fixture::new();
+    let owner = fixture.sessions();
+    let gateway = Gateway::start(&owner).await;
+    assert_eq!(
+        gateway
+            .post(
+                "create",
+                json!({"session_id":"wire-turn","agent":{"append_system_prompt":"S3 appended"}}),
+                "writer"
+            )
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (_, info) = gateway
+        .call(Method::GET, "info?session_id=wire-turn", None, "writer")
+        .await;
+    assert_eq!(info["system_prompt"], "test system\n\nS3 appended");
+    assert_eq!(info["skills_info"], "暂无已加载的 Skills");
+    let mut writer = gateway.connect("writer", ADMIN).await.unwrap();
+    frame(&mut writer, "connected").await;
+    gateway
+        .bind("writer", "wire-turn", false, json!(["ask", "done"]))
+        .await;
+    frame(&mut writer, "session_init").await;
+    frame(&mut writer, "context_stats").await;
+    assert_eq!(
+        gateway
+            .post(
+                "send",
+                json!({"session_id":"wire-turn","content":"ask","request_id":"first"}),
+                "writer"
+            )
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(frame(&mut writer, "ask").await["request_id"], "first");
+    assert_eq!(
+        gateway
+            .post(
+                "send",
+                json!({"session_id":"wire-turn","content":"queued","request_id":"queued"}),
+                "writer"
+            )
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let live = owner.core.live("wire-turn").unwrap();
+    for (kind, fields) in [
+        ("reasoning", json!({"content":"thinking"})),
+        (
+            "tool_call_stream",
+            json!({"tool_call_id":"completed","tool_name":"Read","args_fragment":"{\"path\":\"note.txt\"}"}),
+        ),
+        (
+            "tool_call_stream",
+            json!({"tool_call_id":"partial","tool_name":"Read","args_fragment":"{\"path\":"}),
+        ),
+        (
+            "tool_execution_timing",
+            json!({"tool_call_id":"completed","timing":{"elapsed_ms":10,"running":true}}),
+        ),
+    ] {
+        live.bus
+            .publish(
+                Audience::Session,
+                event("wire-turn", "first", kind, object(fields), false),
+            )
+            .unwrap();
+    }
+    let mut observer = gateway.connect("read", ADMIN).await.unwrap();
+    frame(&mut observer, "connected").await;
+    gateway
+        .bind(
+            "read",
+            "wire-turn",
+            true,
+            json!(["ask_settled", "turn_result", "done"]),
+        )
+        .await;
+    let snap = frame(&mut observer, "sync_session").await;
+    assert_eq!(snap["status"], "waiting");
+    assert_eq!(
+        snap["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["type"] == "ask")
+            .count(),
+        1
+    );
+    assert_eq!(snap["messages"][0]["content"], "ask");
+    assert_eq!(
+        snap["pending_user_messages"][0]["origin_request_id"],
+        "queued"
+    );
+    assert_eq!(snap["uncommitted"]["reasoning_content"], "thinking");
+    assert_eq!(
+        snap["uncommitted"]["tool_calls"],
+        json!([{"id":"completed","name":"Read","arguments":{"path":"note.txt"}}])
+    );
+    assert_eq!(
+        snap["uncommitted_tools"],
+        json!([{"tool_call_id":"partial","tool_name":"Read","args_fragment":"{\"path\":"}])
+    );
+    assert_eq!(snap["usage"]["user_messages"], 1);
+    frame(&mut observer, "session_init").await;
+    frame(&mut observer, "context_stats").await;
+    let tip = live.state.lock().unwrap().tip.clone().unwrap();
+    let blocks = json!([{"type":"text","text":"already persisted"}]);
+    live.log.append(vec![object(json!({"role":"assistant","uuid":"history-assistant","parent_uuid":tip,"content_blocks":blocks,"ts":17.25}))], &fixture.cancel).await.unwrap();
+    live.bus
+        .publish(
+            Audience::Session,
+            event(
+                "wire-turn",
+                "first",
+                "assistant_turn",
+                object(json!({"content_blocks":blocks,"ts":17.25})),
+                true,
+            ),
+        )
+        .unwrap();
+    let mut after_commit = gateway.connect("committed", ADMIN).await.unwrap();
+    frame(&mut after_commit, "connected").await;
+    gateway
+        .bind("committed", "wire-turn", true, json!([]))
+        .await;
+    let committed = frame(&mut after_commit, "sync_session").await;
+    assert!(committed.get("uncommitted").is_none());
+    assert_eq!(committed["messages"][1]["uuid"], "history-assistant");
+    assert_eq!(committed["messages"][1]["content"], "already persisted");
+    assert_eq!(committed["uncommitted_tools"], json!([]));
+    assert_eq!(
+        gateway
+            .post(
+                "send",
+                json!({"session_id":"wire-turn","content":"answer","tool_call_id":"ask-1"}),
+                "writer"
+            )
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let settled = frame(&mut observer, "ask_settled").await;
+    assert_eq!(settled["answer"], "answer");
+    for request in ["first", "queued"] {
+        assert_eq!(
+            frame(&mut observer, "turn_result").await["request_id"],
+            request
+        );
+        assert_eq!(frame(&mut observer, "done").await["request_id"], request);
+    }
+    let mut slow = gateway.connect("slow", ADMIN).await.unwrap();
+    frame(&mut slow, "connected").await;
+    gateway
+        .bind("slow", "wire-turn", false, json!(["text"]))
+        .await;
+    frame(&mut slow, "session_init").await;
+    frame(&mut slow, "context_stats").await;
+    for _ in 0..150 {
+        live.bus
+            .publish(
+                Audience::Session,
+                event(
+                    "wire-turn",
+                    "burst",
+                    "text",
+                    object(json!({"content":"burst"})),
+                    false,
+                ),
+            )
+            .unwrap();
+    }
+    let close = timeout(WAIT, slow.next()).await.unwrap().unwrap().unwrap();
+    assert!(matches!(close, Message::Close(Some(frame)) if u16::from(frame.code) == 1011));
+    assert_eq!(
+        gateway
+            .post(
+                "send",
+                json!({"session_id":"wire-turn","content":"healthy","request_id":"after-lag"}),
+                "writer"
+            )
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        frame(&mut observer, "turn_result").await["request_id"],
+        "after-lag"
+    );
+    assert_eq!(
+        frame(&mut observer, "done").await["request_id"],
+        "after-lag"
+    );
+    assert_eq!(
+        gateway
+            .post("unsubscribe", json!({"session_id":"wire-turn"}), "read")
+            .await
+            .0,
+        StatusCode::OK
+    );
+    gateway.end().await;
+    owner.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn composed_real_registry_matches_base_validation_responses() {
+    let fixture = Fixture::new();
+    let owner = fixture.sessions();
+    let gateway = Gateway::start(&owner).await;
+    let mut peer = gateway.connect("observer", ADMIN).await.unwrap();
+    frame(&mut peer, "connected").await;
+    if let Some(path) = std::env::var_os("S3_BATCH3_WIRE") {
+        let cases: Vec<Value> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        for case in &cases {
+            let (status, response) = gateway
+                .call(
+                    case["method"].as_str().unwrap().parse().unwrap(),
+                    case["path"].as_str().unwrap(),
+                    case["request"].as_str(),
+                    "observer",
+                )
+                .await;
+            assert_eq!(
+                u64::from(status.as_u16()),
+                case["status"].as_u64().unwrap(),
+                "{case}"
+            );
+            assert_eq!(response, case["response"], "{}", case["case"]);
+            if case["case"] == "duplicate-nested" {
+                gateway
+                    .bind("observer", "wire-review", false, json!(["done"]))
+                    .await;
+                frame(&mut peer, "session_init").await;
+                frame(&mut peer, "context_stats").await;
+            }
+        }
+        println!(
+            "Compared {} additional real BASE HTTP responses",
+            cases.len()
+        );
+        assert_eq!(frame(&mut peer, "done").await["request_id"], "dup-case");
+        let (_, session) = gateway
+            .call(Method::GET, "get?session_id=wire-review", None, "observer")
+            .await;
+        assert_eq!(session["messages"][0]["content"], "keep");
+    } else {
+        let (_, response) = gateway.post("send", json!({}), "observer").await;
+        assert_eq!(response["detail"], "Field required; Field required");
+    }
+    gateway.end().await;
+    owner.shutdown().await.unwrap();
+}

@@ -1,8 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use axum::http::Uri;
-use serde::{Deserialize, Deserializer, de::DeserializeOwned};
-use serde_json::{Value, value::RawValue};
 use uuid::Uuid;
 
 use super::wire::{HttpError, HttpResult};
@@ -13,180 +11,45 @@ use crate::{
     session::api::{CreateSession, SessionListFilter, SessionUpdate},
 };
 
+mod validation;
+use validation::{Field, Issues};
+
 const MAX_GENERATION: u64 = (1 << 53) - 1;
-const MAX_MEDIA_NAME: usize = 255;
 
-pub(super) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> HttpResult<T> {
-    let raw: &RawValue =
-        serde_json::from_slice(bytes).map_err(|_| HttpError::validation("JSON decode error"))?;
-    if raw.get() == "null" {
-        return Err(HttpError::validation("Field required"));
-    }
-    if !raw.get().starts_with('{') {
-        return Err(HttpError::validation(
-            "Input should be a valid dictionary or object to extract fields from",
-        ));
-    }
-    serde_json::from_str(raw.get()).map_err(|error| {
-        let message = error.to_string();
-        let detail = message.rsplit_once(" at line ").map_or(message.as_str(), |(detail, _)| detail);
-        if detail.contains("surrogate") || detail == "unexpected end of hex escape" || detail == "invalid unicode code point" {
-            let mut fields = Vec::new();
-            collect_unencodable(raw, "", 0, &mut fields);
-            if fields.iter().any(|(field, _)| field.starts_with("agent.")) {
-                let offending = fields.iter().filter_map(|(field, _)| field.strip_prefix("agent.")).collect::<Vec<_>>();
-                return HttpError::bad(format!(
-                    "agent override must be UTF-8 encodable: {} (lone surrogates are not valid UTF-8)",
-                    offending.join(", ")
-                ));
-            }
-            if let Some((field, value)) = fields.first() {
-                if field.starts_with("add[") || field.starts_with("remove[") || field.starts_with("tags[") {
-                    let value = &value[1..value.len() - 1];
-                    return HttpError::bad(format!("invalid tag '{value}': must be UTF-8 encodable (lone surrogates are not valid UTF-8)"));
-                }
-                return HttpError::bad(format!("{field} must be UTF-8 encodable (lone surrogates are not valid UTF-8)"));
+pub(super) use validation::{Input, decode};
+
+// Every field is visited in protocol order, including after a sibling fails validation.
+macro_rules! dto {
+    ($name:ident { $($field:ident: $kind:ty $(= $default:expr)?),* $(,)? }) => {
+        pub(super) struct $name { $(pub(super) $field: $kind,)* }
+
+        impl Input for $name {
+            fn read(field: Field<'_>, issues: &mut Issues) -> Option<Self> {
+                let shape = field.object(issues)?;
+                $(let $field = shape.field(stringify!($field));
+                  let $field = dto!(@parse $field, issues $(, $default)?);)*
+                Some(Self { $($field: $field?,)* })
             }
         }
-        match detail {
-            detail if detail.starts_with("missing field ") => HttpError::validation("Field required"),
-            detail if detail.ends_with("expected a string") => HttpError::validation("Input should be a valid string"),
-            detail if detail.ends_with("expected a sequence") => HttpError::validation("Input should be a valid list"),
-            detail if detail.ends_with("expected u64") => HttpError::validation("Input should be a valid integer"),
-            detail if detail.starts_with("Input should ") => HttpError::validation(detail),
-            _ => HttpError::validation("Input should be a valid request object"),
-        }
-    })
-}
-
-fn collect_unencodable<'a>(
-    raw: &'a RawValue,
-    path: &str,
-    depth: usize,
-    fields: &mut Vec<(String, &'a str)>,
-) {
-    if depth > 4 || fields.len() >= 16 {
-        return;
-    }
-    match raw.get().as_bytes().first() {
-        Some(b'{') => {
-            if let Ok(children) = serde_json::from_str::<BTreeMap<String, &RawValue>>(raw.get()) {
-                for (key, child) in children {
-                    let child_path = if path.is_empty() {
-                        key
-                    } else {
-                        format!("{path}.{key}")
-                    };
-                    collect_unencodable(child, &child_path, depth + 1, fields);
-                }
-            }
-        }
-        Some(b'[') => {
-            if let Ok(children) = serde_json::from_str::<Vec<&RawValue>>(raw.get()) {
-                for (index, child) in children.into_iter().enumerate() {
-                    collect_unencodable(child, &format!("{path}[{index}]"), depth + 1, fields);
-                }
-            }
-        }
-        Some(b'"') if serde_json::from_str::<String>(raw.get()).is_err() => {
-            fields.push((path.to_owned(), raw.get()))
-        }
-        _ => {}
-    }
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn parse_bool(value: Value) -> Option<bool> {
-    match value {
-        Value::Bool(value) => Some(value),
-        Value::Number(value) => match value.as_f64() {
-            Some(0.0) => Some(false),
-            Some(1.0) => Some(true),
-            _ => None,
-        },
-        Value::String(value) => match value.to_ascii_lowercase().as_str() {
-            "0" | "off" | "f" | "false" | "n" | "no" => Some(false),
-            "1" | "on" | "t" | "true" | "y" | "yes" => Some(true),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn required_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
-    parse_bool(Value::deserialize(deserializer)?)
-        .ok_or_else(|| serde::de::Error::custom("Input should be a valid boolean"))
-}
-
-fn optional_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
-    Option::<Value>::deserialize(deserializer)?
-        .map(|value| {
-            parse_bool(value)
-                .ok_or_else(|| serde::de::Error::custom("Input should be a valid boolean"))
-        })
-        .transpose()
-}
-
-fn parse_int_text(value: &str) -> Option<i64> {
-    let value = value.trim();
-    let value = match value.split_once('.') {
-        Some((integral, fraction))
-            if !fraction.is_empty() && fraction.bytes().all(|digit| digit == b'0') =>
-        {
-            integral
-        }
-        _ => value,
     };
-    value.parse().ok()
+    (@parse $field:ident, $issues:ident, $default:expr) => {
+        if $field.raw.is_none() { Some($default) } else { Input::read($field, $issues) }
+    };
+    (@parse $field:ident, $issues:ident) => { Input::read($field, $issues) };
 }
 
-fn parse_int(value: Value) -> Option<i64> {
-    match value {
-        Value::Number(value) => parse_int_text(&value.to_string()),
-        Value::String(value) => parse_int_text(&value),
-        Value::Bool(value) => Some(i64::from(value)),
-        _ => None,
-    }
-}
-
-fn required_int<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
-    parse_int(Value::deserialize(deserializer)?)
-        .ok_or_else(|| serde::de::Error::custom("Input should be a valid integer"))
-}
-
-fn optional_int<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
-    Option::<Value>::deserialize(deserializer)?
-        .map(|value| {
-            parse_int(value)
-                .ok_or_else(|| serde::de::Error::custom("Input should be a valid integer"))
-        })
-        .transpose()
-}
-
-#[derive(Deserialize)]
-#[serde(from = "CreateFields")]
 pub(super) struct Create(pub(super) CreateSession);
 
-#[derive(Deserialize)]
-struct CreateFields {
-    template_name: Option<String>,
-    workspace: Option<String>,
-    agent: Option<Agent>,
-    #[serde(default, deserialize_with = "optional_bool")]
-    thinking: Option<bool>,
-    backend: Option<String>,
-    tags: Option<Vec<String>>,
-    title: Option<String>,
-    session_id: Option<String>,
-    parent_session_id: Option<String>,
-}
+dto!(CreateFields {
+    template_name: Option<String>, workspace: Option<String>, agent: Option<Agent>,
+    thinking: Option<bool>, backend: Option<String>, tags: Option<Vec<String>>,
+    title: Option<String>, session_id: Option<String>, parent_session_id: Option<String>,
+});
 
-impl From<CreateFields> for Create {
-    fn from(dto: CreateFields) -> Self {
-        Self(CreateSession {
+impl Input for Create {
+    fn read(field: Field<'_>, issues: &mut Issues) -> Option<Self> {
+        let dto = CreateFields::read(field, issues)?;
+        Some(Self(CreateSession {
             template_name: dto.template_name,
             workspace: dto.workspace,
             agent: dto.agent.map(Into::into),
@@ -196,22 +59,14 @@ impl From<CreateFields> for Create {
             title: dto.title,
             session_id: dto.session_id,
             parent_session_id: dto.parent_session_id,
-        })
+        }))
     }
 }
 
-#[derive(Deserialize)]
-pub(super) struct Agent {
-    model_id: Option<String>,
-    system_prompt: Option<String>,
-    append_system_prompt: Option<String>,
-    tools: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "optional_int")]
-    max_turns: Option<i64>,
-    effort: Option<String>,
-    #[serde(default, deserialize_with = "optional_bool")]
-    yolo: Option<bool>,
-}
+dto!(Agent {
+    model_id: Option<String>, system_prompt: Option<String>, append_system_prompt: Option<String>,
+    tools: Option<Vec<String>>, max_turns: Option<i64>, effort: Option<String>, yolo: Option<bool>,
+});
 
 impl From<Agent> for AgentOverrides {
     fn from(dto: Agent) -> Self {
@@ -227,92 +82,50 @@ impl From<Agent> for AgentOverrides {
     }
 }
 
-#[derive(Deserialize)]
-pub(super) struct Resume {
-    pub(super) session_id: String,
-    pub(super) agent: Option<Agent>,
-}
+dto!(Resume { session_id: String, agent: Option<Agent> });
+dto!(Fork {
+    source_session_id: String,
+    target_uuid: String
+});
+dto!(Subscribe { session_id: String, replay: bool = true, kinds: Option<BTreeSet<String>> });
+dto!(Sid { session_id: String });
+dto!(Send {
+    session_id: String, content: String, request_id: Option<String>, media: Option<Vec<Media>>,
+    tool_call_id: Option<String>, origin_session_id: Option<String>,
+});
 
-#[derive(Deserialize)]
-pub(super) struct Fork {
-    pub(super) source_session_id: String,
-    pub(super) target_uuid: String,
-}
+dto!(Media { id: String, mime: String, bytes: i64, width: i64, height: i64, name: Option<MediaName> });
 
-#[derive(Deserialize)]
-pub(super) struct Subscribe {
-    pub(super) session_id: String,
-    #[serde(default = "default_true", deserialize_with = "required_bool")]
-    pub(super) replay: bool,
-    pub(super) kinds: Option<BTreeSet<String>>,
-}
+pub(super) struct MediaName(String);
 
-#[derive(Deserialize)]
-pub(super) struct Sid {
-    pub(super) session_id: String,
-}
-
-#[derive(Deserialize)]
-pub(super) struct Send {
-    pub(super) session_id: String,
-    pub(super) content: String,
-    pub(super) request_id: Option<String>,
-    pub(super) tool_call_id: Option<String>,
-    pub(super) origin_session_id: Option<String>,
-    pub(super) media: Option<Vec<Media>>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct Media {
-    id: String,
-    mime: String,
-    #[serde(deserialize_with = "required_int")]
-    bytes: i64,
-    #[serde(deserialize_with = "required_int")]
-    width: i64,
-    #[serde(deserialize_with = "required_int")]
-    height: i64,
-    name: Option<String>,
-}
-
-impl TryFrom<Media> for MediaRef {
-    type Error = HttpError;
-
-    fn try_from(dto: Media) -> HttpResult<Self> {
-        if dto
-            .name
-            .as_ref()
-            .is_some_and(|name| name.chars().count() > MAX_MEDIA_NAME)
-        {
-            return Err(HttpError::validation(
-                "String should have at most 255 characters",
-            ));
+impl Input for MediaName {
+    fn read(field: Field<'_>, issues: &mut Issues) -> Option<Self> {
+        let name = String::read(field, issues)?;
+        if name.chars().count() > 255 {
+            return issues.invalid("String should have at most 255 characters");
         }
-        Ok(Self {
+        Some(Self(name))
+    }
+}
+
+impl From<Media> for MediaRef {
+    fn from(dto: Media) -> Self {
+        Self {
             id: dto.id,
             mime: dto.mime,
             bytes: dto.bytes,
             width: dto.width,
             height: dto.height,
-            name: dto.name,
-        })
+            name: dto.name.map(|name| name.0),
+        }
     }
 }
 
-#[derive(Deserialize)]
-pub(super) struct Update {
-    pub(super) session_id: String,
-    pub(super) model_id: Option<String>,
-    pub(super) agent: Option<String>,
-    pub(super) title: Option<String>,
-    #[serde(default, deserialize_with = "optional_bool")]
-    pub(super) thinking: Option<bool>,
-    pub(super) reasoning_effort: Option<String>,
-    #[serde(default, deserialize_with = "optional_bool")]
-    pub(super) yolo: Option<bool>,
-    pub(super) workspace: Option<String>,
-    pub(super) tools: Option<Vec<String>>,
-}
+dto!(Update {
+    session_id: String, model_id: Option<String>, agent: Option<String>, title: Option<String>,
+    thinking: Option<bool>, reasoning_effort: Option<String>, yolo: Option<bool>,
+    workspace: Option<String>, tools: Option<Vec<String>>,
+});
 
 impl Update {
     pub(super) fn split(self) -> HttpResult<(String, SessionUpdate)> {
@@ -354,68 +167,52 @@ impl Update {
     }
 }
 
-#[derive(Deserialize)]
-pub(super) struct Tag {
-    pub(super) session_id: String,
-    pub(super) add: Option<Vec<String>>,
-    pub(super) remove: Option<Vec<String>>,
-}
+dto!(Tag { session_id: String, add: Option<Vec<String>>, remove: Option<Vec<String>> });
+dto!(Rewind {
+    session_id: String,
+    target_uuid: String
+});
+dto!(Archive {
+    session_id: String,
+    archived: bool = true
+});
+dto!(Compact { session_id: String, instruction: Option<String> });
+dto!(Aside { session_id: String, content: String, request_id: Option<String> });
+dto!(ListWatch {
+    generation: u64,
+    token: ListToken
+});
 
-#[derive(Deserialize)]
-pub(super) struct Rewind {
-    pub(super) session_id: String,
-    pub(super) target_uuid: String,
-}
+pub(super) struct ListToken(pub(super) String);
 
-#[derive(Deserialize)]
-pub(super) struct Archive {
-    pub(super) session_id: String,
-    #[serde(default = "default_true", deserialize_with = "required_bool")]
-    pub(super) archived: bool,
-}
-
-#[derive(Deserialize)]
-pub(super) struct Compact {
-    pub(super) session_id: String,
-    pub(super) instruction: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct Aside {
-    pub(super) session_id: String,
-    pub(super) content: String,
-    pub(super) request_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct ListWatch {
-    pub(super) generation: u64,
-    pub(super) token: String,
-}
-
-impl ListWatch {
-    pub(super) fn validate(&self) -> HttpResult<()> {
-        if self.generation == 0 {
-            return Err(HttpError::validation(
-                "Input should be greater than or equal to 1",
-            ));
-        }
-        if self.generation > MAX_GENERATION {
-            return Err(HttpError::validation(
-                "Input should be less than or equal to 9007199254740991",
-            ));
-        }
-        if self.token.len() != 32
-            || !self
-                .token
+impl Input for ListToken {
+    fn read(field: Field<'_>, issues: &mut Issues) -> Option<Self> {
+        let token = String::read(field, issues)?;
+        if token.len() != 32
+            || !token
                 .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         {
-            return Err(HttpError::validation(
-                "String should match pattern '^[a-f0-9]{32}$'",
-            ));
+            return issues.invalid("String should match pattern '^[a-f0-9]{32}$'");
         }
-        Ok(())
+        Some(Self(token))
+    }
+}
+
+impl Input for u64 {
+    fn read(field: Field<'_>, issues: &mut Issues) -> Option<Self> {
+        let raw = field.required(issues)?.get();
+        let digits = raw.strip_prefix('-').unwrap_or(raw);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return issues.invalid("Input should be a valid integer");
+        }
+        if raw.starts_with('-') || digits == "0" {
+            return issues.invalid("Input should be greater than or equal to 1");
+        }
+        match digits.parse::<u64>() {
+            Ok(value) if value <= MAX_GENERATION => Some(value),
+            _ => issues.invalid("Input should be less than or equal to 9007199254740991"),
+        }
     }
 }
 
@@ -441,7 +238,18 @@ pub(super) fn query_sid(uri: &Uri) -> HttpResult<String> {
         .ok_or_else(|| HttpError::validation("Field required"))
 }
 
-pub(super) fn cache_limit(uri: &Uri) -> HttpResult<usize> {
+pub(super) fn cache_query(uri: &Uri) -> HttpResult<(String, usize)> {
+    let sid = query_sid(uri);
+    let limit = cache_limit(uri);
+    match (sid, limit) {
+        (Ok(sid), Ok(limit)) => Ok((sid, limit)),
+        (Err(_), Err(limit)) => Err(HttpError::validation(format!("Field required; {limit}"))),
+        (Err(error), _) => Err(error),
+        (_, Err(detail)) => Err(HttpError::validation(detail)),
+    }
+}
+
+fn cache_limit(uri: &Uri) -> Result<usize, &'static str> {
     let raw = query(uri)
         .filter(|(name, _)| name == "limit")
         .map(|(_, value)| value)
@@ -449,19 +257,12 @@ pub(super) fn cache_limit(uri: &Uri) -> HttpResult<usize> {
     let Some(raw) = raw else {
         return Ok(20);
     };
-    let limit = parse_int_text(&raw).ok_or_else(|| {
-        HttpError::validation(
-            "Input should be a valid integer, unable to parse string as an integer",
-        )
-    })?;
+    let limit = validation::parse_int_text(&raw)
+        .ok_or("Input should be a valid integer, unable to parse string as an integer")?;
     match limit {
         1..=200 => Ok(limit as usize),
-        ..=0 => Err(HttpError::validation(
-            "Input should be greater than or equal to 1",
-        )),
-        _ => Err(HttpError::validation(
-            "Input should be less than or equal to 200",
-        )),
+        ..=0 => Err("Input should be greater than or equal to 1"),
+        _ => Err("Input should be less than or equal to 200"),
     }
 }
 

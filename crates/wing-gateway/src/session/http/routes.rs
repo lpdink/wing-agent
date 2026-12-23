@@ -16,7 +16,7 @@ use super::{
 use crate::boundary::{
     Document, ErrorKind, GatewayError,
     event::EventSubscription,
-    message::{InboundMessage, MessageSender},
+    message::InboundMessage,
     session::{SessionStatus, SessionSubscription},
 };
 
@@ -76,21 +76,12 @@ pub(super) async fn send(
 ) -> HttpResult {
     let context = dto::context(body.session_id, body.request_id);
     let request_id = context.request_id.clone();
-    let sender = if body
-        .origin_session_id
-        .as_ref()
-        .is_some_and(|sid| !sid.is_empty())
-    {
-        MessageSender::Agent
-    } else {
-        MessageSender::User
-    };
     let media = body
         .media
         .unwrap_or_default()
         .into_iter()
-        .map(TryInto::try_into)
-        .collect::<HttpResult<_>>()?;
+        .map(Into::into)
+        .collect();
     state
         .sessions
         .post(
@@ -100,7 +91,7 @@ pub(super) async fn send(
                 media,
                 tool_call_id: body.tool_call_id,
                 origin_session_id: body.origin_session_id,
-                sender: Some(sender),
+                sender: None,
             },
             &request.token,
         )
@@ -191,7 +182,12 @@ pub(super) async fn unsubscribe(
 ) -> HttpResult {
     let connection = match state.connections.lookup(&client_id) {
         Ok(connection) => connection,
-        Err(error) if matches!(error.kind, ErrorKind::NotFound | ErrorKind::Cancelled) => {
+        Err(error)
+            if matches!(
+                error.kind,
+                ErrorKind::InvalidInput | ErrorKind::NotFound | ErrorKind::Cancelled
+            ) =>
+        {
             return Ok(ok());
         }
         Err(error) => return Err(error.into()),
@@ -282,14 +278,8 @@ pub(super) async fn cache(
     request: RequestCancel,
     OriginalUri(uri): OriginalUri,
 ) -> HttpResult {
-    let result = state
-        .sessions
-        .cache(
-            &dto::query_sid(&uri)?,
-            dto::cache_limit(&uri)?,
-            &request.token,
-        )
-        .await?;
+    let (sid, limit) = dto::cache_query(&uri)?;
+    let result = state.sessions.cache(&sid, limit, &request.token).await?;
     state.encoder.json(result).await
 }
 
