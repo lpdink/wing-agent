@@ -132,16 +132,31 @@ async fn interactive_tui_resolves_after_connecting_and_before_any_session_reques
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn closing_the_pty_exits_the_tui_even_without_sighup() {
-    check_pty_hangup(Scenario::Connected, false).await;
-    check_pty_hangup(Scenario::StallReconnect, false).await;
-    check_pty_hangup(Scenario::StallReconnect, true).await;
-    check_pty_hangup(Scenario::Setup, false).await;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Exit {
+    Hangup,
+    InputHangup,
+    Quit,
 }
 
 #[cfg(unix)]
-async fn check_pty_hangup(scenario: Scenario, input_only: bool) {
+#[tokio::test]
+async fn closing_the_pty_exits_the_tui_even_without_sighup() {
+    check_pty_exit(Scenario::Connected, Exit::Hangup).await;
+    check_pty_exit(Scenario::StallReconnect, Exit::Hangup).await;
+    check_pty_exit(Scenario::StallReconnect, Exit::InputHangup).await;
+    check_pty_exit(Scenario::Setup, Exit::Hangup).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn quitting_with_a_live_pty_restores_the_screen_and_succeeds() {
+    check_pty_exit(Scenario::Setup, Exit::Quit).await;
+    check_pty_exit(Scenario::Connected, Exit::Quit).await;
+}
+
+#[cfg(unix)]
+async fn check_pty_exit(scenario: Scenario, exit: Exit) {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::time::Duration;
 
@@ -155,11 +170,16 @@ async fn check_pty_hangup(scenario: Scenario, input_only: bool) {
     let requests = gateway.requests.clone();
     let (home, _) = start_fake_gateway(
         "wing-tui-draft",
-        "hangup",
+        &format!("{scenario:?}-{exit:?}"),
         gateway.clone(),
         handle_connection,
     )
     .await;
+    if exit == Exit::Quit {
+        // The test terminal does not respond to image queries. Keep its first keystroke for the TUI.
+        std::fs::create_dir_all(home.join("tui")).unwrap();
+        std::fs::write(home.join("tui/config.yaml"), "rendering:\n  images: off\n").unwrap();
+    }
     fn pair() -> (OwnedFd, OwnedFd) {
         let (master, slave) = openpty_pair();
         // Keep the only master in the parent so dropping it really hangs up the slave.
@@ -176,7 +196,7 @@ async fn check_pty_hangup(scenario: Scenario, input_only: bool) {
         }
     }
     let (master, slave) = pair();
-    let (input_master, stdin) = if input_only {
+    let (input_master, stdin) = if exit == Exit::InputHangup {
         let (master, slave) = pair();
         (Some(master), slave)
     } else {
@@ -198,7 +218,7 @@ async fn check_pty_hangup(scenario: Scenario, input_only: bool) {
             Ok(())
         });
     }
-    if scenario != Scenario::StallReconnect {
+    if scenario != Scenario::StallReconnect && exit != Exit::Quit {
         command.stderr(slave.try_clone().unwrap());
     }
     let child = command.stdin(stdin).stdout(slave).spawn().unwrap();
@@ -215,6 +235,21 @@ async fn check_pty_hangup(scenario: Scenario, input_only: bool) {
             "no first frame: {}",
             String::from_utf8_lossy(&output)
         );
+        if exit == Exit::Quit {
+            let keys = if scenario == Scenario::Setup {
+                b"q".as_slice()
+            } else {
+                b"\x03\x03"
+            };
+            common::pty::write_all(master.as_raw_fd(), keys);
+            let left = |bytes: &[u8]| bytes.windows(8).any(|w| w == b"\x1b[?1049l");
+            let output = read_written(master.as_raw_fd(), Duration::from_secs(5), left);
+            assert!(
+                left(&output),
+                "{scenario:?} did not leave the alternate screen"
+            );
+            return Some(master);
+        }
         if scenario == Scenario::Setup {
             // Prove the wizard has reached its input loop before hanging up.
             common::pty::write_all(master.as_raw_fd(), b"\x03");
@@ -234,15 +269,26 @@ async fn check_pty_hangup(scenario: Scenario, input_only: bool) {
             }
         }
         drop(input_master);
-        input_only.then_some(master)
+        (exit == Exit::InputHangup).then_some(master)
     })
     .await
     .unwrap();
     let output = tokio::time::timeout(Duration::from_secs(4), child.wait_with_output())
         .await
-        .expect("orphan TUI after PTY hangup")
+        .expect("TUI did not exit")
         .unwrap();
-    assert_eq!(output.status.code(), Some(1), "{scenario:?}, {output:?}");
+    let expected = if exit == Exit::Quit { 0 } else { 1 };
+    assert_eq!(
+        output.status.code(),
+        Some(expected),
+        "{scenario:?} {exit:?}, {output:?}"
+    );
+    if exit == Exit::Quit && scenario == Scenario::Setup {
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("wing config doctor"),
+            "{output:?}"
+        );
+    }
     if scenario == Scenario::StallReconnect {
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("terminal disconnected"),
@@ -271,6 +317,10 @@ async fn check_pty_hangup(scenario: Scenario, input_only: bool) {
                 .count()
         })
         .sum();
-    assert!(draw_errors <= 1, "{scenario:?}, {draw_errors} draw errors");
+    if exit == Exit::Quit {
+        assert_eq!(draw_errors, 0);
+    } else {
+        assert!(draw_errors <= 1, "{scenario:?}, {draw_errors} draw errors");
+    }
     std::fs::remove_dir_all(home).unwrap();
 }
