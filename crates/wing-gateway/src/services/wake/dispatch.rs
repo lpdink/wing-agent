@@ -37,6 +37,18 @@ enum Quiescence {
     WaitingForWake,
 }
 
+pub(super) struct SignalDelivery {
+    through: i64,
+    after: Option<i64>,
+    parked: Vec<(i64, String)>,
+    content: Arc<str>,
+}
+
+enum ClaimUnavailable {
+    Frozen,
+    Skipped,
+}
+
 struct Claim<'a> {
     service: &'a WakeService,
     trigger: Trigger,
@@ -76,7 +88,17 @@ impl WakeService {
             let revision = self.activity.revision.load(Ordering::Acquire);
             while !closing && processing.len() < EVENT_WORKERS {
                 let Some(position) = pending.iter().position(|(signal, deferred)| {
-                    !active.contains(&signal.scope.source) && *deferred != Some(revision)
+                    !active.contains(&signal.scope.source)
+                        && *deferred != Some(revision)
+                        && self.can_resume_signal(signal)
+                        && !pending.iter().any(|(older, _)| {
+                            older.scope.source == signal.scope.source
+                                && older.sequence.number < signal.sequence.number
+                                && older
+                                    .delivery
+                                    .as_ref()
+                                    .is_some_and(|page| !page.parked.is_empty())
+                        })
                 }) else {
                     break;
                 };
@@ -114,6 +136,21 @@ impl WakeService {
         }
     }
 
+    fn can_resume_signal(&self, signal: &Signal) -> bool {
+        let local = self.local();
+        if signal.revoked.load(Ordering::Acquire) || local.disabled {
+            return true;
+        }
+        !local.archive_preparing(&signal.scope.source)
+            && signal.delivery.as_ref().is_none_or(|page| {
+                page.parked.is_empty()
+                    || page
+                        .parked
+                        .iter()
+                        .any(|(_, target)| !local.archive_preparing(target))
+            })
+    }
+
     async fn dispatch_signal(
         &self,
         mut signal: Signal,
@@ -129,165 +166,222 @@ impl WakeService {
             self.mark_loss_through(scope.clone(), STOPPED_SIGNAL, number);
             return None;
         }
-        let superseded = self.local().superseded_done(scope, number);
-        let through = match self
-            .store
-            .fence(scope.source.clone(), scope.kind, superseded, stop)
-            .await
-        {
-            Ok(Some(through)) => through,
-            Ok(None) => return None,
-            Err(error) => {
-                tracing::error!(session_id = scope.source, error = ?error, "wake: failed to load trigger IDs");
-                self.mark_loss_through(
-                    scope.clone(),
-                    if stop.is_cancelled() {
-                        STOPPED_SIGNAL
-                    } else {
-                        "wake could not load subscribers from wing.db"
-                    },
-                    number,
-                );
-                return None;
-            }
-        };
-        if scope.kind == SignalKind::Done {
-            match self.quiescence(scope, signal.sequence.number, stop).await {
-                Ok(quiescence @ (Quiescence::Running | Quiescence::WaitingForWake)) => {
-                    let pending = matches!(quiescence, Quiescence::WaitingForWake);
-                    if !signal.held {
-                        self.metrics.held.fetch_add(1, Ordering::Relaxed);
-                        signal.held = true;
-                    }
-                    tracing::info!(
-                        session_id = scope.source,
-                        pending,
-                        "wake: held done while its wake graph can still run"
-                    );
-                    return pending.then_some(signal);
-                }
-                Ok(Quiescence::Quiet) => {}
-                Err(error) if stop.is_cancelled() => {
-                    self.mark_loss_through(scope.clone(), STOPPED_SIGNAL, number);
-                    tracing::debug!(?error, "wake: quiescence canceled");
-                    return None;
-                }
-                Err(error) if matches!(error.kind, ErrorKind::Overloaded | ErrorKind::TimedOut) => {
-                    tracing::warn!(session_id = scope.source, error = ?error, "wake: quiescence capacity exceeded");
-                    self.mark_loss_through(
-                        scope.clone(),
-                        "wake quiescence could not finish within capacity",
-                        number,
-                    );
-                    return None;
-                }
-                Err(error) => tracing::warn!(session_id = scope.source, error = ?error,
-                    "wake: failed to judge quiescence; delivering anyway"),
-            }
+        if !self.can_resume_signal(&signal) {
+            return Some(signal);
         }
-        let Signal {
-            scope,
-            event,
-            revoked,
-            sequence: _sequence,
-            held,
-            _count,
-            _bytes,
-        } = signal;
-        let rendered = match tokio::task::spawn_blocking(move || envelope::session(event)).await {
-            Ok(Ok(rendered)) => Arc::<str>::from(rendered),
-            Ok(Err(error)) => {
-                tracing::error!(session_id = scope.source, error = ?error, "wake: incomplete event");
-                self.mark_loss_through(scope, "wake signal has incomplete envelope fields", number);
-                return None;
-            }
-            Err(error) => {
-                tracing::error!(session_id = scope.source, error = ?error, "wake: envelope renderer failed");
-                self.mark_loss_through(scope, "wake envelope renderer failed", number);
-                return None;
-            }
-        };
-        let mut after = None;
-        loop {
-            if revoked.load(Ordering::Acquire) || self.scope_blocked(&scope, number, held) {
-                return None;
-            }
-            if stop.is_cancelled() {
-                self.mark_loss_through(scope.clone(), STOPPED_SIGNAL, number);
-                return None;
-            }
-            let subscribers = match self
+        if signal.delivery.is_none() {
+            let superseded = self.local().superseded_done(scope, number);
+            let through = match self
                 .store
-                .subscribers(scope.source.clone(), scope.kind, after, through, stop)
+                .fence(scope.source.clone(), scope.kind, superseded, stop)
                 .await
             {
-                Ok(subscribers) => subscribers,
+                Ok(Some(through)) => through,
+                Ok(None) => return None,
                 Err(error) => {
-                    tracing::error!(session_id = scope.source, error = ?error, "wake: failed to read subscribers");
+                    tracing::error!(session_id = scope.source, error = ?error, "wake: failed to load trigger IDs");
                     self.mark_loss_through(
-                        scope,
+                        scope.clone(),
                         if stop.is_cancelled() {
                             STOPPED_SIGNAL
                         } else {
-                            "wake could not read subscribers from wing.db"
+                            "wake could not load subscribers from wing.db"
                         },
                         number,
                     );
                     return None;
                 }
             };
-            let (last, _) = subscribers.last()?;
-            after = Some(*last);
+            if scope.kind == SignalKind::Done {
+                match self.quiescence(scope, signal.sequence.number, stop).await {
+                    Ok(quiescence @ (Quiescence::Running | Quiescence::WaitingForWake)) => {
+                        let pending = matches!(quiescence, Quiescence::WaitingForWake);
+                        if !signal.held {
+                            self.metrics.held.fetch_add(1, Ordering::Relaxed);
+                            signal.held = true;
+                        }
+                        tracing::info!(
+                            session_id = scope.source,
+                            pending,
+                            "wake: held done while its wake graph can still run"
+                        );
+                        return pending.then_some(signal);
+                    }
+                    Ok(Quiescence::Quiet) => {}
+                    Err(error) if stop.is_cancelled() => {
+                        self.mark_loss_through(scope.clone(), STOPPED_SIGNAL, number);
+                        tracing::debug!(?error, "wake: quiescence canceled");
+                        return None;
+                    }
+                    Err(error)
+                        if matches!(error.kind, ErrorKind::Overloaded | ErrorKind::TimedOut) =>
+                    {
+                        tracing::warn!(session_id = scope.source, error = ?error, "wake: quiescence capacity exceeded");
+                        self.mark_loss_through(
+                            scope.clone(),
+                            "wake quiescence could not finish within capacity",
+                            number,
+                        );
+                        return None;
+                    }
+                    Err(error) => tracing::warn!(session_id = scope.source, error = ?error,
+                        "wake: failed to judge quiescence; delivering anyway"),
+                }
+            }
+            let event = signal
+                .event
+                .take()
+                .expect("new Wake signal contains its event");
+            let content = match tokio::task::spawn_blocking(move || envelope::session(event)).await
+            {
+                Ok(Ok(rendered)) => Arc::<str>::from(rendered),
+                Ok(Err(error)) => {
+                    tracing::error!(session_id = scope.source, ?error, "wake: incomplete event");
+                    self.mark_loss_through(
+                        scope.clone(),
+                        "wake signal has incomplete envelope fields",
+                        number,
+                    );
+                    return None;
+                }
+                Err(error) => {
+                    tracing::error!(
+                        session_id = scope.source,
+                        ?error,
+                        "wake: envelope renderer failed"
+                    );
+                    self.mark_loss_through(scope.clone(), "wake envelope renderer failed", number);
+                    return None;
+                }
+            };
+            signal.delivery = Some(SignalDelivery {
+                through,
+                after: None,
+                parked: Vec::new(),
+                content,
+            });
+        }
+        loop {
+            if signal.revoked.load(Ordering::Acquire)
+                || self.scope_blocked(scope, number, signal.held)
+            {
+                return None;
+            }
+            if stop.is_cancelled() {
+                self.mark_loss_through(scope.clone(), STOPPED_SIGNAL, number);
+                return None;
+            }
+            if !self.can_resume_signal(&signal) {
+                return Some(signal);
+            }
+            let progress = signal
+                .delivery
+                .as_mut()
+                .expect("delivery progress is initialized");
+            let subscribers = if progress.parked.is_empty() {
+                let subscribers = match self
+                    .store
+                    .subscribers(
+                        scope.source.clone(),
+                        scope.kind,
+                        progress.after,
+                        progress.through,
+                        stop,
+                    )
+                    .await
+                {
+                    Ok(subscribers) => subscribers,
+                    Err(error) => {
+                        tracing::error!(
+                            session_id = scope.source,
+                            ?error,
+                            "wake: failed to read subscribers"
+                        );
+                        let reason = if stop.is_cancelled() {
+                            STOPPED_SIGNAL
+                        } else {
+                            "wake could not read subscribers from wing.db"
+                        };
+                        self.mark_loss_through(scope.clone(), reason, number);
+                        return None;
+                    }
+                };
+                progress.after = Some(subscribers.last()?.0);
+                subscribers
+            } else {
+                std::mem::take(&mut progress.parked)
+            };
             let mut targets = HashMap::<String, Vec<i64>>::new();
             for (id, target) in subscribers {
                 targets.entry(target).or_default().push(id);
             }
-            let work = targets.into_values().map(|ids| -> BoxFuture<'_, bool> {
-                let (scope, rendered, revoked) = (&scope, &rendered, &revoked);
-                Box::pin(async move {
-                    for id in ids {
-                        if stop.is_cancelled() {
-                            return false;
-                        }
-                        if revoked.load(Ordering::Acquire) {
-                            return true;
-                        }
-                        if let Some(claim) = self.claim(id, Some((scope, number, held)), stop).await
-                        {
-                            let content = claim
+            let content = &progress.content;
+            let held = signal.held;
+            let revoked = &signal.revoked;
+            let work = targets.into_iter().map(|(target, ids)| async move {
+                let mut ids = ids.into_iter();
+                while let Some(id) = ids.next() {
+                    if stop.is_cancelled() {
+                        return (false, Vec::new());
+                    }
+                    if revoked.load(Ordering::Acquire) {
+                        return (true, Vec::new());
+                    }
+                    match self.claim(id, Some((scope, number, held)), stop).await {
+                        Ok(claim) => {
+                            let message = claim
                                 .trigger
                                 .prompt
                                 .clone()
-                                .unwrap_or_else(|| rendered.to_string());
+                                .unwrap_or_else(|| content.to_string());
                             if !self
                                 .deliver(
                                     &claim,
-                                    content,
+                                    message,
                                     i64::from(scope.kind == SignalKind::Done),
                                     None,
                                 )
                                 .await
                                 && stop.is_cancelled()
                             {
-                                return false;
+                                return (false, Vec::new());
                             }
-                        } else if stop.is_cancelled() {
-                            return false;
                         }
+                        Err(ClaimUnavailable::Frozen) => {
+                            // Keep only the undelivered suffix of this target's current page.
+                            let parked = std::iter::once(id)
+                                .chain(ids)
+                                .map(|id| (id, target.clone()))
+                                .collect();
+                            return (true, parked);
+                        }
+                        Err(ClaimUnavailable::Skipped) if stop.is_cancelled() => {
+                            return (false, Vec::new());
+                        }
+                        Err(ClaimUnavailable::Skipped) => {}
                     }
-                    true
-                })
+                }
+                (true, Vec::new())
             });
-            let mut work = stream::iter(work).buffer_unordered(FANOUT_WORKERS);
-            let mut complete = true;
-            while let Some(settled) = work.next().await {
-                complete &= settled;
-            }
-            if !complete {
+            let (settled, parked) = {
+                let mut work = stream::iter(work).buffer_unordered(FANOUT_WORKERS);
+                let mut parked = Vec::new();
+                let mut settled = true;
+                while let Some((complete, waiting)) = work.next().await {
+                    settled &= complete;
+                    parked.extend(waiting);
+                }
+                (settled, parked)
+            };
+            if !settled {
                 self.mark_loss_through(scope.clone(), STOPPED_SIGNAL, number);
                 return None;
             }
-            if after == Some(through) {
+            if !parked.is_empty() {
+                progress.parked = parked;
+                return Some(signal);
+            }
+            if progress.after == Some(progress.through) {
                 return None;
             }
         }
@@ -310,7 +404,11 @@ impl WakeService {
         sequence: u64,
         stop: &CancellationToken,
     ) -> Result<Quiescence> {
-        if self.can_run(&scope.source, stop).await? {
+        let source_running = self.can_run(&scope.source, stop).await;
+        if self.local().archive_preparing(&scope.source) {
+            return Ok(Quiescence::WaitingForWake);
+        }
+        if source_running? {
             return Ok(Quiescence::Running);
         }
         let (stalled, blocked, archives) = {
@@ -331,7 +429,9 @@ impl WakeService {
             .store
             .reverse(scope.source.clone(), stalled, blocked, archives, stop)
             .await?;
-        if self.pending_done(&upstream, sequence) {
+        if self.frozen_wake_graph(&scope.source, &upstream)
+            || self.pending_done(&upstream, sequence)
+        {
             return Ok(Quiescence::WaitingForWake);
         }
         let candidates = upstream.clone();
@@ -354,14 +454,23 @@ impl WakeService {
             .await
             .map_err(|_| {
                 GatewayError::new(ErrorKind::TimedOut, "wake quiescence inspection timed out")
-            })??;
-        if running {
+            })?;
+        if self.frozen_wake_graph(&scope.source, &upstream) {
+            return Ok(Quiescence::WaitingForWake);
+        }
+        if running? {
             Ok(Quiescence::Running)
         } else if self.pending_done(&upstream, sequence) {
             Ok(Quiescence::WaitingForWake)
         } else {
             Ok(Quiescence::Quiet)
         }
+    }
+
+    fn frozen_wake_graph(&self, source: &str, upstream: &[(String, bool)]) -> bool {
+        let local = self.local();
+        local.archive_preparing(source)
+            || upstream.iter().any(|(sid, _)| local.archive_preparing(sid))
     }
 
     fn pending_done(&self, upstream: &[(String, bool)], sequence: u64) -> bool {
@@ -400,27 +509,37 @@ impl WakeService {
         id: i64,
         signal: Option<(&Scope, u64, bool)>,
         stop: &CancellationToken,
-    ) -> Option<Claim<'a>> {
+    ) -> std::result::Result<Claim<'a>, ClaimUnavailable> {
         let _serial = self.mutation.lock().await;
         if stop.is_cancelled()
             || self.local().disabled
             || signal.is_some_and(|(scope, number, held)| self.scope_blocked(scope, number, held))
         {
-            return None;
+            return Err(ClaimUnavailable::Skipped);
         }
         let trigger = match self.store.active(id, stop).await {
             Ok(Some(trigger)) => trigger,
-            Ok(None) => return None,
-            Err(error) if error.kind == ErrorKind::Cancelled && stop.is_cancelled() => return None,
+            Ok(None) => return Err(ClaimUnavailable::Skipped),
+            Err(error) if error.kind == ErrorKind::Cancelled && stop.is_cancelled() => {
+                return Err(ClaimUnavailable::Skipped);
+            }
             Err(error) => {
                 self.metrics.dispatch_failed();
                 self.stall(id, "load before delivery", &error);
-                return None;
+                return Err(ClaimUnavailable::Skipped);
             }
         };
         let mut local = self.local();
         if stop.is_cancelled() || local.blocks(&trigger, signal) {
-            return None;
+            return Err(ClaimUnavailable::Skipped);
+        }
+        if local.archive_preparing(&trigger.target)
+            || trigger
+                .source
+                .as_ref()
+                .is_some_and(|source| local.archive_preparing(source))
+        {
+            return Err(ClaimUnavailable::Frozen);
         }
         let cancel = stop.child_token();
         local.in_flight.insert(
@@ -432,7 +551,7 @@ impl WakeService {
                 cancel: cancel.clone(),
             },
         );
-        Some(Claim {
+        Ok(Claim {
             service: self,
             trigger,
             cancel,
@@ -537,6 +656,8 @@ impl WakeService {
             let (stalled, blocked) = {
                 let local = self.local();
                 let mut blocked: HashSet<_> = local.archives.keys().cloned().collect();
+                blocked.extend(local.archive_registrations.keys().cloned());
+                blocked.extend(local.archive_freezing.keys().cloned());
                 blocked.extend(busy.iter().cloned());
                 (local.stalled.clone(), blocked)
             };
@@ -567,7 +688,7 @@ impl WakeService {
                 }
                 if busy.insert(target.clone()) {
                     work.push(Box::pin(async move {
-                        if let Some(claim) = self.claim(id, None, stop).await {
+                        if let Ok(claim) = self.claim(id, None, stop).await {
                             self.dispatch_timer(&claim, startup).await;
                         }
                         target
