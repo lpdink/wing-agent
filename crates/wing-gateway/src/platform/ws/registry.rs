@@ -23,7 +23,7 @@ use crate::boundary::{
 
 use super::{
     Limits,
-    queue::{Outbox, Pending, Receipt},
+    queue::{Budget, Outbox, Pending, Receipt},
     wire::{Payload, opaque_id},
 };
 
@@ -100,6 +100,8 @@ pub struct Registry {
     jobs: TaskTracker,
     recycled: Arc<Recycled>,
     limits: Limits,
+    output: Arc<Budget>,
+    pub(super) input: Arc<Budget>,
 }
 
 impl Registry {
@@ -112,6 +114,8 @@ impl Registry {
             jobs: TaskTracker::new(),
             recycled: Arc::default(),
             limits,
+            output: Budget::new(0, limits.global_outbound_bytes),
+            input: Budget::new(0, limits.global_inbound_bytes),
         }
     }
 
@@ -132,7 +136,11 @@ impl Registry {
         if entries.clients.contains_key(&client_id) {
             return Err(StatusCode::FORBIDDEN);
         }
-        let (outbox, writes) = Outbox::new(self.limits.outbound_slots, self.limits.outbound_bytes);
+        let (outbox, writes) = Outbox::new(
+            self.limits.outbound_slots,
+            self.limits.outbound_bytes,
+            self.output.clone(),
+        );
         let (subscriptions, streams) = mpsc::channel(self.limits.subscriptions * 2);
         let client = Arc::new(Client {
             key: ConnectionKey {
@@ -217,7 +225,7 @@ impl Registry {
             let payload = Arc::new(Payload::Event(event));
             let bytes = payload
                 .queued_bytes(self.limits.outbound_bytes)
-                .inspect_err(|_| client.stop(SLOW))?;
+                .map_err(|_| client.recycle_subscription())?;
             batch.push((payload, bytes));
         }
         let mut bindings = client.subscription_state.lock().unwrap();
@@ -233,10 +241,13 @@ impl Registry {
             && let Err(error) = client.outbox.push_initial(batch)
         {
             cancel.cancel();
-            if error.kind == ErrorKind::Overloaded {
-                client.stop(SLOW);
-            }
-            return Err(error);
+            return Err(
+                if error.kind == ErrorKind::Overloaded || client.closed.is_cancelled() {
+                    client.recycle_subscription()
+                } else {
+                    error
+                },
+            );
         }
         if let Some(old) = bindings.sessions.insert(session_id, cancel) {
             old.cancel();
@@ -536,6 +547,11 @@ impl Client {
             counter.fetch_add(1, Ordering::Relaxed);
         }
         self.closed.cancel();
+    }
+
+    fn recycle_subscription(&self) -> GatewayError {
+        self.stop(SLOW);
+        GatewayError::new(ErrorKind::Conflict, "client not connected")
     }
 
     pub(super) fn close_reason(&self) -> Close {

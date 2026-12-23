@@ -3,7 +3,7 @@ use std::{
     io,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -29,7 +29,6 @@ use crate::{
     config::{
         ActiveRuntime, Boot, BootFailure, BootMode, ConfigService, Resources, RuntimeConfigSource,
     },
-    services::ops::Metrics,
 };
 
 use super::{
@@ -202,11 +201,30 @@ pub struct PlatformContext {
     pub stop: CancellationToken,
     attempt_stop: CancellationToken,
     pub(super) background_failed: CancellationToken,
+    data_lock: Weak<Mutex<InstanceLock>>,
+    pub(super) log_cleanup: Arc<StartupCleanup>,
     attempt_cleanup: Arc<StartupCleanup>,
     process_cleanup: Arc<StartupCleanup>,
 }
 
 impl PlatformContext {
+    pub(super) async fn storage_paths(&self) -> boundary::Result<Paths> {
+        use boundary::{ErrorKind, GatewayError};
+        let lock = self
+            .data_lock
+            .upgrade()
+            .ok_or_else(|| GatewayError::new(ErrorKind::Unavailable, "instance lock is closed"))?;
+        let paths = self.paths.clone();
+        tokio::task::spawn_blocking(move || lock.lock().unwrap().storage_paths(&paths))
+            .await
+            .map_err(|error| GatewayError::new(ErrorKind::Internal, error.to_string()))?
+            .map_err(|error| GatewayError {
+                kind: ErrorKind::Unavailable,
+                detail: "locked storage directory unavailable".into(),
+                source: Some(error.into()),
+            })
+    }
+
     /// Cancels on gateway shutdown or before a failed operational attempt is drained for repair.
     pub fn assembly_stop(&self) -> CancellationToken {
         self.attempt_stop.clone()
@@ -223,7 +241,7 @@ impl PlatformContext {
     }
 }
 
-struct StartupCleanup {
+pub(super) struct StartupCleanup {
     handles: Mutex<Option<Vec<Arc<dyn Shutdown>>>>,
 }
 
@@ -234,7 +252,7 @@ impl StartupCleanup {
         }
     }
 
-    fn register(&self, handle: Arc<dyn Shutdown>) -> boundary::Result<()> {
+    pub(super) fn register(&self, handle: Arc<dyn Shutdown>) -> boundary::Result<()> {
         let mut handles = self.handles.lock().expect("startup cleanup poisoned");
         let handles = handles.as_mut().ok_or_else(|| {
             boundary::GatewayError::new(
@@ -480,9 +498,10 @@ fn app_router_at(
     routers: Vec<Router>,
     started: Instant,
 ) -> Router {
-    let mut router = routers
-        .into_iter()
-        .fold(health_router_since(started), Router::merge);
+    let mut router = routers.into_iter().fold(
+        health_router_since(started).merge(super::diagnostics::routes()),
+        Router::merge,
+    );
     if intent.config.is_some() {
         router = router.fallback(dispatch_runtime);
     }
@@ -504,29 +523,36 @@ pub(super) async fn dispatch_runtime(request: Request) -> Response {
     let Some(runtime) = request.extensions().get::<ActiveRuntime>() else {
         return error::not_found().await;
     };
-    runtime
+    let path = request.uri().path();
+    let fleet = path
+        .strip_prefix("/m/")
+        .filter(|tail| !tail.is_empty())
+        .map(|tail| match tail.split_once('/') {
+            None => "/m/{alias}",
+            Some((_, "")) => "/m/{alias}/",
+            Some(_) => "/m/{alias}/{*path}",
+        });
+    let mut response = runtime
         .router
         .clone()
         .oneshot(request)
         .await
-        .unwrap_or_else(|never| match never {})
+        .unwrap_or_else(|never| match never {});
+    if let Some(fleet) = fleet {
+        response.extensions_mut().insert(FleetRoute(fleet));
+    }
+    response
 }
 
-pub(super) async fn observe_http(
-    State(metrics): State<Arc<Metrics>>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let began = Instant::now();
-    let method = request.method().clone();
+#[derive(Clone, Copy)]
+struct FleetRoute(&'static str);
+
+pub(super) async fn identify_http_route(request: Request, next: Next) -> Response {
     let route = request.extensions().get::<MatchedPath>().cloned();
-    let response = next.run(request).await;
-    metrics.http_completed(
-        method.as_str(),
-        route.as_ref().map(MatchedPath::as_str),
-        response.status().as_u16(),
-        began.elapsed(),
-    );
+    let mut response = next.run(request).await;
+    if let Some(route) = route {
+        response.extensions_mut().insert(route);
+    }
     response
 }
 
@@ -641,10 +667,11 @@ where
     let port = address.port.unwrap_or(endpoint.port);
     let lock_paths = boot.paths.clone();
     let lock_host = host.clone();
-    let lock =
-        tokio::task::spawn_blocking(move || InstanceLock::acquire(&lock_paths, &lock_host, port))
-            .await
-            .map_err(io::Error::other)??;
+    let lock = tokio::task::spawn_blocking(move || {
+        InstanceLock::acquire_startup(&lock_paths, &lock_host, port)
+    })
+    .await
+    .map_err(io::Error::other)??;
     let bind = BindAddress {
         host: Some(host.clone()),
         port: Some(port),
@@ -656,7 +683,7 @@ where
         bound = bind => bound?,
     };
     let listen_addr = listener.local_addr()?;
-    let _lock = if port == 0 {
+    let lock = if port == 0 {
         let host = host.clone();
         tokio::task::spawn_blocking(move || {
             let mut lock = lock;
@@ -672,11 +699,13 @@ where
         return Ok(());
     }
 
+    let lock = Arc::new(Mutex::new(lock));
     let policy = RequestPolicy::pending(host);
     let attempt_stop = stop.child_token();
     let attempt_cleanup = Arc::new(StartupCleanup::new());
     let process_cleanup = Arc::new(StartupCleanup::new());
     let background_failed = CancellationToken::new();
+    let log_cleanup = Arc::new(StartupCleanup::new());
     let context = PlatformContext {
         paths: boot.paths,
         listen_addr,
@@ -685,6 +714,8 @@ where
         stop: stop.clone(),
         attempt_stop: attempt_stop.clone(),
         background_failed: background_failed.clone(),
+        data_lock: Arc::downgrade(&lock),
+        log_cleanup: log_cleanup.clone(),
         attempt_cleanup: attempt_cleanup.clone(),
         process_cleanup: process_cleanup.clone(),
     };
@@ -779,7 +810,9 @@ where
     } else {
         result
     };
-    close_services(shutdown, result).await
+    let result = close_services(shutdown, result).await;
+    drop(lock);
+    close_services(log_cleanup.take(), result).await
 }
 
 async fn drain_config(config: &ConfigService) -> Result<(), StartupError> {
@@ -799,15 +832,35 @@ async fn observe_process_http(
     request: Request,
     next: Next,
 ) -> Response {
-    if request.extensions().get::<ActiveRuntime>().is_some()
-        && let Some(metrics) = policy.metrics()
-        && request.extensions().get::<MatchedPath>().is_some()
-        && request.uri().path() != "/metrics"
-    {
-        observe_http(State(metrics), request, next).await
-    } else {
-        next.run(request).await
+    if request.uri().path() == "/metrics" {
+        return next.run(request).await;
     }
+    let started = Instant::now();
+    let method = request.method().clone();
+    let outer = request.extensions().get::<MatchedPath>().cloned();
+    let response = next.run(request).await;
+    let Some(metrics) = policy.metrics() else {
+        return response;
+    };
+    let route = response
+        .extensions()
+        .get::<MatchedPath>()
+        .cloned()
+        .or(outer);
+    let fleet = response.extensions().get::<FleetRoute>().copied();
+    let status = response.status().as_u16();
+    let completed = move || {
+        metrics.http_completed(
+            method.as_str(),
+            route
+                .as_ref()
+                .map(MatchedPath::as_str)
+                .or(fleet.map(|route| route.0)),
+            status,
+            started.elapsed(),
+        )
+    };
+    response.map(|body| super::http::on_body_complete(body, completed))
 }
 
 async fn close_services(

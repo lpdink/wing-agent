@@ -119,7 +119,16 @@ impl Harness {
                                 },
                                 initial,
                             )
-                            .map_or(StatusCode::SERVICE_UNAVAILABLE, |_| StatusCode::OK)
+                            .map_or_else(
+                                |error| {
+                                    if error.kind == ErrorKind::Conflict {
+                                        StatusCode::BAD_REQUEST
+                                    } else {
+                                        StatusCode::SERVICE_UNAVAILABLE
+                                    }
+                                },
+                                |_| StatusCode::OK,
+                            )
                     }
                 },
             ),
@@ -796,6 +805,60 @@ async fn no_recipient_does_not_project_and_queue_counters_include_inflight() {
     inflight.resize(1, 1024).unwrap();
     drop(inflight);
     assert!(budget.reserve(1024).is_ok());
+    gateway.end().await;
+}
+
+#[test]
+fn shared_budget_counts_pending_and_resized_frames_and_releases_each_lease() {
+    let global = Budget::new(0, 100);
+    let first = Budget::with_shared(2, 100, Some(global.clone()));
+    let second = Budget::with_shared(2, 100, Some(global));
+    let mut frame = first.reserve(20).unwrap();
+    let other = second.reserve(70).unwrap();
+    assert!(frame.resize(2, 31).is_err());
+    assert!(second.reserve(11).is_err());
+    frame.resize(1, 10).unwrap();
+    let last = second.reserve(20).unwrap();
+    drop((other, last));
+    frame.resize(2, 100).unwrap();
+    assert!(second.reserve(1).is_err());
+    drop(frame);
+    assert!(second.reserve(100).is_ok());
+}
+
+#[tokio::test]
+async fn recycling_initial_replay_returns_bad_request_in_the_same_http_exchange() {
+    let gateway = Harness::start(
+        Limits {
+            global_outbound_bytes: 2048,
+            ..Limits::default()
+        },
+        None,
+        None,
+    )
+    .await;
+    let (mut peer, _) = gateway.peer("?client_id=replay", "user").await;
+    let (mut healthy, _) = gateway.peer("?client_id=healthy", "user").await;
+    let http = reqwest::Client::new();
+    let response = http
+        .get(format!("http://{}/test-bind/replay/true", gateway.address))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let Message::Close(Some(close)) = next(&mut peer).await else {
+        panic!("expected slow-consumer close");
+    };
+    assert_eq!(u16::from(close.code), 1013);
+    assert_eq!(gateway.registry.metrics().backlog_exceeded, 1);
+    gateway
+        .registry
+        .publish(
+            Audience::Client("healthy".into()),
+            record("text", None, "kept"),
+        )
+        .unwrap();
+    assert_eq!(value(&mut healthy).await["content"], "kept");
     gateway.end().await;
 }
 
@@ -1567,7 +1630,7 @@ async fn initial_batch_and_list_watermark_never_acknowledge_invalid_admission() 
         port.bind_session_with_initial(&key, subscription(), initial)
             .unwrap_err()
             .kind,
-        ErrorKind::Overloaded
+        ErrorKind::Conflict
     );
     assert!(channels.writes.try_recv().is_err());
     assert!(channels.streams.try_recv().unwrap().cancel.is_cancelled());

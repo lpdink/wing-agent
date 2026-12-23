@@ -1,5 +1,5 @@
 use std::{
-    fmt,
+    fmt::{self, Write as _},
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -37,6 +37,7 @@ struct Console {
     pending: mpsc::SyncSender<ConsoleMessage>,
     dropped: Arc<AtomicU64>,
     failures: Arc<AtomicU64>,
+    total_dropped: AtomicU64,
 }
 
 enum ConsoleMessage {
@@ -87,6 +88,7 @@ impl Console {
             pending,
             dropped,
             failures,
+            total_dropped: AtomicU64::new(0),
         })
     }
 
@@ -110,6 +112,7 @@ impl Write for ConsoleWriter<'_> {
                 .is_err()
             {
                 console.dropped.fetch_add(1, Ordering::Relaxed);
+                console.total_dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
         Ok(bytes.len())
@@ -139,11 +142,42 @@ pub(super) async fn flush_console() {
     }
 }
 
-pub(super) struct ConsoleLevel(Arc<RwLock<Option<Level>>>);
+#[derive(Clone)]
+pub(super) struct ConsoleLevel {
+    level: Arc<RwLock<Option<Level>>>,
+    daily: Arc<DailyCounts>,
+}
+
+#[derive(Default)]
+struct DailyCounts {
+    dropped: AtomicU64,
+    errors: AtomicU64,
+}
 
 impl ConsoleLevel {
     pub(super) fn set(&self, level: &str) {
-        *self.0.write().unwrap() = console_level(Some(level));
+        *self.level.write().unwrap() = console_level(Some(level));
+    }
+
+    pub(super) fn samples(&self, output: &mut String) {
+        let console = console().as_ref().ok();
+        for (family, daily, terminal) in [
+            (
+                "wing_log_dropped_total",
+                self.daily.dropped.load(Ordering::Relaxed),
+                console.map_or(0, |sink| sink.total_dropped.load(Ordering::Relaxed)),
+            ),
+            (
+                "wing_log_write_errors_total",
+                self.daily.errors.load(Ordering::Relaxed),
+                console.map_or(1, |sink| sink.failures.load(Ordering::Relaxed)),
+            ),
+        ] {
+            let _ = writeln!(
+                output,
+                "# TYPE {family} counter\n{family}{{sink=\"daily\"}} {daily}\n{family}{{sink=\"stderr\"}} {terminal}"
+            );
+        }
     }
 }
 
@@ -161,22 +195,24 @@ pub(super) fn install(context: &PlatformContext) -> Result<ConsoleLevel> {
             }
         }));
     let subscriber = Registry::default().with(CorrelationLayer).with(console);
-    match LogWriter::start(context.paths.core.join("logs")) {
+    let daily = Arc::new(DailyCounts::default());
+    match LogWriter::start_with_counts(context.paths.core.join("logs"), daily.clone()) {
         Ok(file) => {
             let file_output = tracing_subscriber::fmt::layer()
                 .event_format(CorrelationFormat)
                 .with_ansi(false)
                 .with_writer(file.clone())
                 .with_filter(filter_fn(|meta| keep_correlation(meta, Level::DEBUG)));
-            context.register_process_shutdown(file)?;
+            context.log_cleanup.register(file)?;
             let _ = tracing::subscriber::set_global_default(subscriber.with(file_output));
         }
         Err(error) => {
+            daily.errors.fetch_add(1, Ordering::Relaxed);
             report(format_args!("cannot start daily log writer: {error}"));
             let _ = tracing::subscriber::set_global_default(subscriber);
         }
     }
-    Ok(ConsoleLevel(level))
+    Ok(ConsoleLevel { level, daily })
 }
 
 fn console_level(level: Option<&str>) -> Option<Level> {
@@ -190,14 +226,21 @@ fn console_level(level: Option<&str>) -> Option<Level> {
 
 struct LogWriter {
     sender: Mutex<Option<mpsc::SyncSender<Vec<u8>>>>,
-    thread: Mutex<Option<thread::JoinHandle<()>>>,
-    dropped: AtomicU64,
+    done: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    counts: Arc<DailyCounts>,
 }
 
 impl LogWriter {
+    #[cfg(test)]
     fn start(path: PathBuf) -> io::Result<Arc<Self>> {
+        Self::start_with_counts(path, Arc::default())
+    }
+
+    fn start_with_counts(path: PathBuf, counts: Arc<DailyCounts>) -> io::Result<Arc<Self>> {
         let (sender, incoming) = mpsc::sync_channel::<Vec<u8>>(LOG_QUEUE);
-        let thread = thread::Builder::new()
+        let (finished, done) = tokio::sync::oneshot::channel();
+        let worker_counts = counts.clone();
+        thread::Builder::new()
             .name("gateway logs".into())
             .spawn(move || {
                 let mut daily = DailyLog {
@@ -215,6 +258,7 @@ impl LogWriter {
                 while let Ok(bytes) = incoming.recv() {
                     daily.report_console_failures(&mut console_failures);
                     if let Err(error) = daily.append(&bytes) {
+                        worker_counts.errors.fetch_add(1, Ordering::Relaxed);
                         if !failed {
                             report(format_args!("daily log write failed: {error}"));
                         }
@@ -224,11 +268,12 @@ impl LogWriter {
                     }
                 }
                 daily.report_console_failures(&mut console_failures);
+                let _ = finished.send(());
             })?;
         Ok(Arc::new(Self {
             sender: Mutex::new(Some(sender)),
-            thread: Mutex::new(Some(thread)),
-            dropped: AtomicU64::new(0),
+            done: Mutex::new(Some(done)),
+            counts,
         }))
     }
 }
@@ -239,7 +284,7 @@ impl Write for &LogWriter {
         if let Some(sender) = sender.as_ref() {
             let bytes = &bytes[..bytes.len().min(LINE_LIMIT)];
             if sender.try_send(bytes.to_vec()).is_err()
-                && self.dropped.fetch_add(1, Ordering::Relaxed) == 0
+                && self.counts.dropped.fetch_add(1, Ordering::Relaxed) == 0
             {
                 report(format_args!(
                     "daily log buffer full or unavailable; dropping log lines"
@@ -259,15 +304,14 @@ impl Shutdown for LogWriter {
     async fn shutdown(&self) -> Result<()> {
         flush_console().await;
         self.sender.lock().unwrap().take();
-        let thread = self.thread.lock().unwrap().take();
-        if let Some(thread) = thread {
-            tokio::task::spawn_blocking(move || thread.join().is_ok())
+        let done = self.done.lock().unwrap().take();
+        if let Some(done) = done {
+            tokio::time::timeout(Duration::from_secs(2), done)
                 .await
-                .ok()
-                .filter(|joined| *joined)
-                .ok_or_else(|| {
-                    GatewayError::new(ErrorKind::Internal, "daily log writer failed to join")
-                })?;
+                .map_err(|_| {
+                    GatewayError::new(ErrorKind::TimedOut, "daily log writer did not drain")
+                })?
+                .map_err(|_| GatewayError::new(ErrorKind::Internal, "daily log writer failed"))?;
         }
         Ok(())
     }

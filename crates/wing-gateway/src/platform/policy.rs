@@ -1,6 +1,10 @@
 use std::{
+    fmt::Write as _,
     net::SocketAddr,
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use axum::{
@@ -18,6 +22,14 @@ use crate::{
 };
 
 use super::{cors, error::error_response, http::ListenerAddress};
+
+const AUTH_REASONS: [&str; 5] = [
+    "setup_non_loopback",
+    "setup_non_loopback_bind",
+    "missing_key",
+    "invalid_key",
+    "role_forbidden",
+];
 
 const HEALTH: &str = "/api/health";
 const TOOL_REGISTER: &str = "/api/tools/register";
@@ -104,6 +116,7 @@ pub struct RequestPolicy {
     installed: Arc<OnceLock<InstalledPolicy>>,
     host: Arc<str>,
     http_metrics: Arc<Mutex<Weak<Metrics>>>,
+    rejects: Arc<[AtomicU64; AUTH_REASONS.len()]>,
 }
 
 struct InstalledPolicy {
@@ -162,6 +175,7 @@ impl RequestPolicy {
             installed: Arc::new(OnceLock::new()),
             host: host.into(),
             http_metrics: Arc::default(),
+            rejects: Arc::default(),
         }
     }
 
@@ -200,10 +214,29 @@ impl RequestPolicy {
     }
 
     fn reject_http(&self, reason: &str, status: StatusCode, detail: &str) -> Response {
-        if let Some(metrics) = self.metrics() {
-            metrics.auth_rejected(reason);
-        }
+        let index = AUTH_REASONS
+            .iter()
+            .position(|known| *known == reason)
+            .expect("fixed HTTP rejection reason");
+        self.rejects[index].fetch_add(1, Ordering::Relaxed);
         error_response(status, None, Some(detail))
+    }
+
+    pub(super) fn auth_samples(&self, body: &mut String) {
+        const FAMILY: &str = "# TYPE wing_auth_rejections_total counter\n";
+        let mut samples = String::new();
+        for (reason, value) in AUTH_REASONS.into_iter().zip(self.rejects.iter()) {
+            let count = value.load(Ordering::Relaxed);
+            if count > 0 {
+                let _ = writeln!(
+                    samples,
+                    "wing_auth_rejections_total{{reason=\"{reason}\"}} {count}"
+                );
+            }
+        }
+        if let Some(index) = body.find(FAMILY) {
+            body.insert_str(index + FAMILY.len(), &samples);
+        }
     }
 
     pub(super) fn origins(&self) -> &[String] {
@@ -359,12 +392,9 @@ pub(super) async fn guard(
                         | std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
                 )
             }) {
-                return error_response(
-                    StatusCode::FORBIDDEN,
-                    None,
-                    Some(
-                        "gateway is in setup mode: only loopback clients may read or repair the configuration",
-                    ),
+                return policy.reject_http(
+                    "setup_non_loopback", StatusCode::FORBIDDEN,
+                    "gateway is in setup mode: only loopback clients may read or repair the configuration",
                 );
             }
             if !policy.bound_loopback(&request) {

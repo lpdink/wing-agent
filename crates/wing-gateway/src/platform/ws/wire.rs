@@ -33,6 +33,10 @@ impl Payload {
         }
     }
 
+    pub(super) fn is_counted_event(&self) -> bool {
+        !matches!(self.kind(), "connected" | "error" | "tool_call_request")
+    }
+
     // Account for queued JSON before copying or serializing any strings.
     pub(super) fn queued_bytes(&self, limit: usize) -> Result<usize> {
         let (fields, mut bytes) = match self {

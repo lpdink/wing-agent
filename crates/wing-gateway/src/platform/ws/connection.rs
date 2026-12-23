@@ -96,7 +96,11 @@ pub(super) async fn run(
     client.activate();
 
     let (incoming, requests) = mpsc::channel(state.limits.inbound_slots);
-    let input_budget = Budget::new(state.limits.inbound_slots, state.limits.inbound_bytes);
+    let input_budget = Budget::with_shared(
+        state.limits.inbound_slots,
+        state.limits.inbound_bytes,
+        Some(state.registry.input.clone()),
+    );
     let control = Notify::new();
     let attached = lease.hosts.is_some();
     let shutdown = async {
@@ -223,11 +227,13 @@ async fn writer(
             payload,
             mut charge,
             mut receipt,
+            queued,
         }) = entry
         else {
             client.stop(WRITE_FAILED);
             break;
         };
+        let measure = payload.is_counted_event();
         let frames = prepare(client, state, payload, receipt.as_ref(), cpu).await;
         let (frames, encoder) = match frames {
             Ok(frames) => frames,
@@ -265,14 +271,29 @@ async fn writer(
         if let Some(receipt) = &receipt {
             gate.begin(deadline, receipt.cancel.clone(), client.closed.clone());
         }
+        let metrics = state.metrics.as_deref().filter(|_| measure);
+        if let Some(metrics) = metrics
+            && frames.len() > 1
+        {
+            metrics.ws_event_chunked();
+        }
         let result = during_write(client, receipt.as_ref(), deadline, async {
             for frame in frames {
+                let length = frame.len();
                 sink.send(Message::Text(frame)).await?;
+                if let Some(metrics) = metrics {
+                    metrics.ws_frame_sent(length as u64);
+                }
             }
             Ok(())
         })
         .await;
         let failed = result.is_err();
+        if let Some(metrics) = metrics
+            && !failed
+        {
+            metrics.ws_event_delivered(queued.elapsed());
+        }
         if receipt.is_some() {
             gate.finish(!failed);
         }
@@ -491,6 +512,9 @@ async fn post(
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
     {
+        if let Some(metrics) = &state.metrics {
+            metrics.error(ErrorSignal::InvalidWsFrame);
+        }
         return Some(error_frame(
             None,
             400,

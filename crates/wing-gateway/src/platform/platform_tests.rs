@@ -229,11 +229,8 @@ async fn setup_requires_trusted_peer_and_loopback_bind_before_whitelist() {
         ("::1", Some("[::1]:90"), 200),
         ("127.0.0.1", Some("127.0.0.2:90"), 403),
     ] {
-        let router = app_router(
-            policy(setup(), bound, &[]),
-            CancellationToken::new(),
-            vec![],
-        );
+        let policy = policy(setup(), bound, &[]);
+        let router = app_router(policy.clone(), CancellationToken::new(), vec![]);
         let health = call(
             &router,
             Method::GET,
@@ -256,6 +253,13 @@ async fn setup_requires_trusted_peer_and_loopback_bind_before_whitelist() {
             );
         } else {
             assert_eq!(business.status(), 403);
+        }
+        let mut body = "# TYPE wing_auth_rejections_total counter\n".to_owned();
+        policy.auth_samples(&mut body);
+        match (bound, expected) {
+            ("0.0.0.0", 403) => assert!(body.contains("{reason=\"setup_non_loopback_bind\"} 2")),
+            (_, 403) => assert!(body.contains("{reason=\"setup_non_loopback\"} 2")),
+            _ => assert_eq!(body.lines().count(), 1),
         }
     }
 }

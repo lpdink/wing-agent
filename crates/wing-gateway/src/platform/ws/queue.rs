@@ -1,6 +1,9 @@
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::Instant,
+};
 
 use crate::boundary::{CancellationToken, ErrorKind, GatewayError, Result};
 
@@ -16,14 +19,24 @@ pub(super) struct Budget {
     used: Mutex<Usage>,
     max_slots: usize,
     max_bytes: usize,
+    shared: Option<Arc<Budget>>,
 }
 
 impl Budget {
     pub(super) fn new(max_slots: usize, max_bytes: usize) -> Arc<Self> {
+        Self::with_shared(max_slots, max_bytes, None)
+    }
+
+    pub(super) fn with_shared(
+        max_slots: usize,
+        max_bytes: usize,
+        shared: Option<Arc<Budget>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             used: Mutex::default(),
             max_slots,
             max_bytes,
+            shared,
         })
     }
 
@@ -47,13 +60,24 @@ pub(super) struct Charge {
 impl Charge {
     pub(super) fn resize(&mut self, slots: usize, bytes: usize) -> Result<()> {
         let mut used = self.budget.used.lock().unwrap();
-        let next_slots = used.slots - self.slots + slots;
-        let next_bytes = used.bytes - self.bytes + bytes;
+        let next_slots = (used.slots - self.slots).saturating_add(slots);
+        let next_bytes = (used.bytes - self.bytes).saturating_add(bytes);
         if next_slots > self.budget.max_slots || next_bytes > self.budget.max_bytes {
             return Err(GatewayError::new(
                 ErrorKind::Overloaded,
                 "WebSocket queue exceeds frame or byte limit",
             ));
+        }
+        if let Some(shared) = &self.budget.shared {
+            let mut global = shared.used.lock().unwrap();
+            let next = (global.bytes - self.bytes).saturating_add(bytes);
+            if next > shared.max_bytes {
+                return Err(GatewayError::new(
+                    ErrorKind::Overloaded,
+                    "WebSocket process queue byte limit exceeded",
+                ));
+            }
+            global.bytes = next;
         }
         *used = Usage {
             slots: next_slots,
@@ -69,6 +93,9 @@ impl Drop for Charge {
         let mut used = self.budget.used.lock().unwrap();
         used.slots -= self.slots;
         used.bytes -= self.bytes;
+        if let Some(shared) = &self.budget.shared {
+            shared.used.lock().unwrap().bytes -= self.bytes;
+        }
     }
 }
 
@@ -114,6 +141,7 @@ pub(super) struct Pending {
     pub(super) payload: Arc<Payload>,
     pub(super) charge: Charge,
     pub(super) receipt: Option<Receipt>,
+    pub(super) queued: Instant,
 }
 
 pub(super) struct Outbox {
@@ -123,11 +151,15 @@ pub(super) struct Outbox {
 }
 
 impl Outbox {
-    pub(super) fn new(slots: usize, bytes: usize) -> (Self, mpsc::Receiver<Pending>) {
+    pub(super) fn new(
+        slots: usize,
+        bytes: usize,
+        shared: Arc<Budget>,
+    ) -> (Self, mpsc::Receiver<Pending>) {
         let (sender, receiver) = mpsc::channel(slots);
         (
             Self {
-                budget: Budget::new(slots, bytes),
+                budget: Budget::with_shared(slots, bytes, Some(shared)),
                 sender,
                 order: Mutex::default(),
             },
@@ -152,6 +184,7 @@ impl Outbox {
                 payload,
                 charge,
                 receipt,
+                queued: Instant::now(),
             })
             .map_err(queue_error)
     }
@@ -166,6 +199,7 @@ impl Outbox {
                     payload,
                     charge,
                     receipt: None,
+                    queued: Instant::now(),
                 })
             })
             .collect::<Result<Vec<_>>>()?;

@@ -46,26 +46,155 @@ struct Holder<'a> {
     started_at: &'a str,
 }
 
+#[cfg(unix)]
+struct Directory {
+    path: PathBuf,
+    handle: std::fs::File,
+}
+
+#[cfg(unix)]
+impl Directory {
+    fn open(path: &Path) -> Result<Self, LockError> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let canonical = std::fs::canonicalize(path).map_err(|error| LockError::at(path, error))?;
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&canonical)
+            .map_err(|error| LockError::at(path, error))?;
+        let directory = Self {
+            path: canonical,
+            handle,
+        };
+        directory.verify(path)?;
+        Ok(directory)
+    }
+
+    fn verify(&self, path: &Path) -> Result<(), LockError> {
+        use std::os::unix::fs::MetadataExt;
+        let pinned = self
+            .handle
+            .metadata()
+            .map_err(|error| LockError::at(path, error))?;
+        let current = std::fs::metadata(path).map_err(|error| LockError::at(path, error))?;
+        if (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) {
+            return Err(LockError::at(
+                path,
+                io::Error::other("locked directory identity changed"),
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub struct InstanceLock {
     #[cfg(unix)]
     files: Vec<(PathBuf, nix::fcntl::Flock<std::fs::File>)>,
     #[cfg(unix)]
     started_at: String,
+    #[cfg(unix)]
+    core: Directory,
+    #[cfg(unix)]
+    sessions: Option<Directory>,
+    #[cfg(unix)]
+    endpoint: (String, u16),
 }
 
 impl InstanceLock {
     #[cfg(unix)]
     pub fn acquire(paths: &Paths, host: &str, port: u16) -> Result<Self, LockError> {
+        Self::acquire_inner(paths, host, port, false)
+    }
+
+    pub(super) fn acquire_startup(paths: &Paths, host: &str, port: u16) -> Result<Self, LockError> {
+        #[cfg(unix)]
+        return Self::acquire_inner(paths, host, port, true);
+        #[cfg(not(unix))]
+        Self::acquire(paths, host, port)
+    }
+
+    #[cfg(unix)]
+    fn acquire_inner(
+        paths: &Paths,
+        host: &str,
+        port: u16,
+        repair_default: bool,
+    ) -> Result<Self, LockError> {
+        std::fs::create_dir_all(&paths.core).map_err(|error| LockError::at(&paths.core, error))?;
+        let core = Directory::open(&paths.core)?;
         let mut lock = Self {
-            files: Vec::new(),
+            files: vec![(
+                core.path.join(CORE_LOCK),
+                acquire_file(&core.path.join(CORE_LOCK), &core)?,
+            )],
             started_at: Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false),
+            core,
+            sessions: None,
+            endpoint: (host.into(), port),
         };
-        for path in lock_plan(paths)? {
-            let file = acquire_file(&path)?;
-            lock.files.push((path, file));
+        match lock.lock_sessions(&paths.sessions) {
+            Ok(()) => {}
+            Err(LockError::Io { .. })
+                if repair_default
+                    && paths.sessions == paths.core.join("sessions")
+                    && std::fs::symlink_metadata(&paths.sessions)
+                        .is_ok_and(|metadata| metadata.is_file()) => {}
+            Err(error) => return Err(error),
         }
+        lock.core.verify(&paths.core)?;
         lock.publish(host, port)?;
         Ok(lock)
+    }
+
+    #[cfg(unix)]
+    fn lock_sessions(&mut self, requested: &Path) -> Result<(), LockError> {
+        std::fs::create_dir_all(requested).map_err(|error| LockError::at(requested, error))?;
+        let sessions = Directory::open(requested)?;
+        let mut locks = session_locks(requested, &sessions.path)?;
+        locks.retain(|path| !self.files.iter().any(|(held, _)| path == held));
+        let opened = locks
+            .into_iter()
+            .map(|path| {
+                let parent = path.parent().expect("lock parent");
+                let file = if parent == sessions.path {
+                    acquire_file(&path, &sessions)?
+                } else {
+                    acquire_file(&path, &Directory::open(parent)?)?
+                };
+                Ok((path, file))
+            })
+            .collect::<Result<Vec<_>, LockError>>()?;
+        sessions.verify(requested)?;
+        sessions.verify(&sessions.path)?;
+        self.files.extend(opened);
+        self.sessions = Some(sessions);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(super) fn storage_paths(&mut self, requested: &Paths) -> Result<Paths, LockError> {
+        self.core.verify(&requested.core)?;
+        self.core.verify(&self.core.path)?;
+        if self.sessions.is_none() {
+            self.lock_sessions(&requested.sessions)?;
+            let (host, port) = self.endpoint.clone();
+            self.publish(&host, port)?;
+        }
+        let sessions = self.sessions.as_ref().expect("sessions lock acquired");
+        sessions.verify(&requested.sessions)?;
+        sessions.verify(&sessions.path)?;
+        Ok(Paths {
+            core: self.core.path.clone(),
+            sessions: sessions.path.clone(),
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn storage_paths(&mut self, requested: &Paths) -> Result<Paths, LockError> {
+        Err(LockError::at(
+            &requested.sessions,
+            io::ErrorKind::Unsupported.into(),
+        ))
     }
 
     #[cfg(not(unix))]
@@ -81,6 +210,7 @@ impl InstanceLock {
 
     #[cfg(unix)]
     pub fn publish(&mut self, host: &str, port: u16) -> Result<(), LockError> {
+        self.endpoint = (host.into(), port);
         let started_at = &self.started_at;
         let holder = Holder {
             pid: std::process::id(),
@@ -103,17 +233,10 @@ impl InstanceLock {
 }
 
 #[cfg(unix)]
-fn lock_plan(paths: &Paths) -> Result<Vec<PathBuf>, LockError> {
-    fn canonical_dir(path: &Path) -> Result<PathBuf, LockError> {
-        std::fs::create_dir_all(path).map_err(|error| LockError::at(path, error))?;
-        std::fs::canonicalize(path).map_err(|error| LockError::at(path, error))
-    }
-
-    let core = canonical_dir(&paths.core)?;
-    let sessions = canonical_dir(&paths.sessions)?;
-    let mut locks = vec![core.join(CORE_LOCK)];
-    // BASE owns a default core/sessions root through its parent gateway.lock alone.
-    for candidate in [&paths.sessions, &sessions] {
+fn session_locks(requested: &Path, sessions: &Path) -> Result<Vec<PathBuf>, LockError> {
+    let mut locks = Vec::new();
+    // BASE may own a default core/sessions root through its parent gateway.lock alone.
+    for candidate in [requested, sessions] {
         if candidate.file_name().is_some_and(|name| name == "sessions")
             && let Some(parent) = candidate.parent()
             && (parent.file_name().is_some_and(|name| name == "core")
@@ -126,30 +249,31 @@ fn lock_plan(paths: &Paths) -> Result<Vec<PathBuf>, LockError> {
     }
     locks.sort_unstable();
     locks.dedup();
-    // A BASE process using this directory as an external root takes this lock even for our default.
     locks.push(sessions.join(SESSIONS_LOCK));
     Ok(locks)
 }
 
 #[cfg(unix)]
-fn acquire_file(path: &Path) -> Result<nix::fcntl::Flock<std::fs::File>, LockError> {
+fn acquire_file(
+    path: &Path,
+    directory: &Directory,
+) -> Result<nix::fcntl::Flock<std::fs::File>, LockError> {
     use nix::{
         errno::Errno,
-        fcntl::{Flock, FlockArg},
+        fcntl::{Flock, FlockArg, OFlag, openat},
+        sys::stat::Mode,
     };
-    use std::{fs, io::Read, os::unix::fs::OpenOptionsExt};
+    use std::{fs::File, io::Read};
 
-    fs::create_dir_all(path.parent().expect("lock has a parent"))
-        .map_err(|err| LockError::at(path, err))?;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|err| LockError::at(path, err))?;
+    let name = path.file_name().expect("lock filename");
+    let fd = openat(
+        &directory.handle,
+        name,
+        OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::S_IRUSR | Mode::S_IWUSR,
+    )
+    .map_err(|error| LockError::at(path, error.into()))?;
+    let file = File::from(fd);
     if !file
         .metadata()
         .map_err(|err| LockError::at(path, err))?
@@ -227,4 +351,45 @@ fn clean_text(text: &str) -> String {
         .take(200)
         .map(|c| if c.is_control() { '?' } else { c })
         .collect()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{fs, os::unix::fs::symlink};
+
+    use super::*;
+
+    #[test]
+    fn locks_follow_initial_alias_and_refuse_a_different_directory_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        let alias = root.path().join("alias");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        symlink(&first, &alias).unwrap();
+        let paths = Paths {
+            core: root.path().join("parent"),
+            sessions: alias.clone(),
+        };
+        let mut owner = InstanceLock::acquire(&paths, "127.0.0.1", 42).unwrap();
+        let second_paths = Paths {
+            core: root.path().join("other"),
+            sessions: second.clone(),
+        };
+        let _competitor = InstanceLock::acquire(&second_paths, "127.0.0.1", 43).unwrap();
+        assert_eq!(owner.storage_paths(&paths).unwrap().sessions, first);
+        fs::remove_file(&alias).unwrap();
+        symlink(&second, &alias).unwrap();
+        assert!(
+            owner
+                .storage_paths(&paths)
+                .unwrap_err()
+                .to_string()
+                .contains("identity changed")
+        );
+        fs::remove_file(&alias).unwrap();
+        symlink(first, &alias).unwrap();
+        assert!(owner.storage_paths(&paths).is_ok());
+    }
 }

@@ -123,6 +123,7 @@ mod tests {
             ("sigterm", MINIMAL.into()),
             ("database-unavailable", MINIMAL.into()),
             ("runtime-failure", "providers: [".into()),
+            ("cold-default-obstacle", MINIMAL.into()),
             ("repair", "providers: [".into()),
             ("missing", String::new()),
         ] {
@@ -131,6 +132,9 @@ mod tests {
             std::fs::create_dir_all(wing.join("core")).unwrap();
             if case == "database-unavailable" {
                 std::fs::create_dir(wing.join("core/wing.db")).unwrap();
+            }
+            if case == "cold-default-obstacle" {
+                std::fs::write(wing.join("core/sessions"), "cold default obstacle").unwrap();
             }
             if case != "missing" {
                 std::fs::write(wing.join("core/config.yaml"), yaml).unwrap();
@@ -144,11 +148,15 @@ mod tests {
                     "--nocapture",
                 ]);
             }
+            if case == "cold-default-obstacle" {
+                child.env_remove("WING_SESSIONS_PATH");
+            } else {
+                child.env("WING_SESSIONS_PATH", root.path().join("sessions"));
+            }
             let output = child
                 .env(CHILD, case)
                 .env("HOME", root.path())
                 .env("WING_HOME", wing)
-                .env("WING_SESSIONS_PATH", root.path().join("sessions"))
                 .env_remove("WING_SESSION_ID")
                 .env_remove("WING_MODEL_NAME")
                 .env_remove("WING_WORKSPACE")
@@ -176,6 +184,42 @@ mod tests {
         assert!(settings.starts_with("HTTP/1.1 200"), "{settings}");
         let status = http_request(port, "GET", "/api/settings/status");
         let tools = http_request(port, "GET", "/api/tools");
+        for (path, marker) in [
+            ("/openapi.json", "Wing Gateway API"),
+            ("/docs", "Swagger UI"),
+            ("/redoc", "ReDoc"),
+        ] {
+            let response = http_request(port, "GET", path);
+            assert!(
+                response.starts_with("HTTP/1.1 200") && response.contains(marker),
+                "{path}"
+            );
+        }
+        if case == "cold-default-obstacle" {
+            let paths = wing_gateway::platform::resolve_paths().unwrap();
+            assert!(paths.sessions.is_file());
+            assert!(status.contains("runtime: storage: Unavailable"), "{status}");
+            assert!(tools.starts_with("HTTP/1.1 503"), "{tools}");
+            std::fs::remove_file(&paths.sessions).unwrap();
+            let status: serde_json::Value =
+                serde_json::from_str(status.split_once("\r\n\r\n").unwrap().1).unwrap();
+            let document: serde_json::Value = serde_yaml_ng::from_str(MINIMAL).unwrap();
+            let repaired = send_http(
+                port,
+                "POST",
+                "/api/settings/set",
+                &serde_json::json!({"base": status["fingerprint"], "document": document})
+                    .to_string(),
+            );
+            assert!(
+                repaired.starts_with("HTTP/1.1 200")
+                    && repaired.contains("\"setup_mode_exited\":true"),
+                "{repaired}"
+            );
+            assert!(http_request(port, "GET", "/api/tools").starts_with("HTTP/1.1 200"));
+            assert!(paths.sessions.join(".gateway.lock").is_file());
+            return;
+        }
         if matches!(
             case,
             "normal" | "sigint" | "sigterm" | "database-unavailable"

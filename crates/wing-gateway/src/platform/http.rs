@@ -13,8 +13,10 @@ use std::{
 use axum::{
     Extension, Router,
     body::Body,
-    extract::{ConnectInfo, Request},
-    middleware,
+    extract::{ConnectInfo, Request, State},
+    http::{Method, StatusCode, header},
+    middleware::{self, Next},
+    response::Response,
 };
 use hyper::{
     body::{Body as HttpBody, Frame, SizeHint},
@@ -27,10 +29,14 @@ use hyper_util::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
+    sync::{OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
     time::{Instant, Sleep, sleep, timeout_at},
 };
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::{
+    sync::{CancellationToken, WaitForCancellationFutureOwned},
+    task::TaskTracker,
+};
 
 use super::ws::UpgradeOwner;
 
@@ -39,6 +45,7 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone, Copy)]
 struct ConnectionLimits {
     http: usize,
+    data: usize,
     head: Duration,
     body_idle: Duration,
     write_idle: Duration,
@@ -48,6 +55,7 @@ impl Default for ConnectionLimits {
     fn default() -> Self {
         Self {
             http: 512,
+            data: 480,
             head: Duration::from_secs(30),
             body_idle: Duration::from_secs(30),
             write_idle: Duration::from_secs(30),
@@ -111,15 +119,14 @@ async fn serve_owned(
 ) -> io::Result<()> {
     let router = router
         .layer(Extension(ListenerAddress(listener.local_addr()?)))
-        .layer(middleware::map_request(
-            move |request: Request| async move {
-                request.map(|body| {
-                    Body::new(ReadingBody {
-                        body,
-                        idle: IdleDeadline::new(limits.body_idle),
-                    })
-                })
+        .layer(middleware::from_fn_with_state(
+            Ingress {
+                data: Arc::new(Semaphore::new(limits.data.min(limits.http))),
+                feedback: Arc::new(Semaphore::new(8)),
+                stop: stop.clone(),
+                body_idle: limits.body_idle,
             },
+            admit,
         ));
     let mut connections = JoinSet::new();
     let upgrades = TaskTracker::new();
@@ -222,6 +229,162 @@ async fn serve_connection(
     }
 }
 
+#[derive(Clone)]
+struct Ingress {
+    data: Arc<Semaphore>,
+    feedback: Arc<Semaphore>,
+    stop: CancellationToken,
+    body_idle: Duration,
+}
+
+fn control_path(path: &str) -> bool {
+    let path = path
+        .strip_prefix("/m/")
+        .and_then(|path| path.split_once('/'))
+        .map_or(path, |(_, tail)| tail);
+    matches!(
+        path.trim_start_matches('/'),
+        "api/health" | "api/shutdown" | "api/session/interrupt"
+    )
+}
+
+async fn admit(State(ingress): State<Ingress>, mut request: Request, next: Next) -> Response {
+    let unavailable = |detail| {
+        let mut response =
+            super::error_response(StatusCode::SERVICE_UNAVAILABLE, None, Some(detail));
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, "close".parse().unwrap());
+        response
+    };
+    if ingress.stop.is_cancelled() {
+        return unavailable("gateway is shutting down");
+    }
+    let is_send = request.method() == Method::POST && request.uri().path() == "/api/session/send";
+    if is_send {
+        request.extensions_mut().insert(ingress.stop.clone());
+    }
+    let controls = control_path(request.uri().path());
+    let mut request = request.map(|body| {
+        Body::new(ReadingBody {
+            body,
+            idle: IdleDeadline::new(ingress.body_idle),
+            stopped: Box::pin(ingress.stop.cancelled_owned()),
+        })
+    });
+    let permit = if controls {
+        None
+    } else if let Ok(permit) = ingress.data.try_acquire_owned() {
+        Some(permit)
+    } else if is_send && let Ok(permit) = ingress.feedback.try_acquire_owned() {
+        let (parts, body) = request.into_parts();
+        let feedback = tokio::time::timeout(
+            Duration::from_secs(2),
+            axum::body::to_bytes(body, 64 * 1024),
+        )
+        .await;
+        let Ok(Ok(bytes)) = feedback else {
+            return unavailable("HTTP data requests at capacity");
+        };
+        let tool_result = serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|input| {
+            input
+                .get("tool_call_id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|id| !id.is_empty())
+        });
+        if !tool_result {
+            return unavailable("HTTP data requests at capacity");
+        }
+        request = Request::from_parts(parts, Body::from(bytes));
+        Some(permit)
+    } else {
+        return unavailable("HTTP data requests at capacity");
+    };
+    let response = next.run(request).await;
+    if let Some(permit) = permit {
+        response.map(|body| {
+            Body::new(AdmittedBody {
+                body,
+                _permit: permit,
+            })
+        })
+    } else {
+        response
+    }
+}
+
+struct AdmittedBody {
+    body: Body,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl HttpBody for AdmittedBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+}
+
+pub(super) fn on_body_complete(body: Body, done: impl FnOnce() + Send + Unpin + 'static) -> Body {
+    if body.is_end_stream() {
+        done();
+        body
+    } else {
+        Body::new(ObservedBody {
+            body,
+            done: Some(done),
+        })
+    }
+}
+
+struct ObservedBody<F: FnOnce()> {
+    body: Body,
+    done: Option<F>,
+}
+
+impl<F: FnOnce() + Unpin> HttpBody for ObservedBody<F> {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        if matches!(frame, Poll::Ready(None | Some(Err(_))))
+            && let Some(done) = self.done.take()
+        {
+            done();
+        }
+        frame
+    }
+}
+
+impl<F: FnOnce()> Drop for ObservedBody<F> {
+    fn drop(&mut self) {
+        if let Some(done) = self.done.take() {
+            done();
+        }
+    }
+}
+
 struct IdleDeadline {
     limit: Duration,
     waiting: Option<Pin<Box<Sleep>>>,
@@ -251,6 +414,7 @@ impl IdleDeadline {
 struct ReadingBody {
     body: Body,
     idle: IdleDeadline,
+    stopped: Pin<Box<WaitForCancellationFutureOwned>>,
 }
 
 impl HttpBody for ReadingBody {
@@ -269,6 +433,13 @@ impl HttpBody for ReadingBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if !self.body.is_end_stream() && self.stopped.as_mut().poll(cx).is_ready() {
+            self.body = Body::empty();
+            return Poll::Ready(Some(Err(axum::Error::new(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "gateway is shutting down",
+            )))));
+        }
         match Pin::new(&mut self.body).poll_frame(cx) {
             frame @ Poll::Ready(_) => {
                 self.idle.reset();
@@ -667,6 +838,126 @@ mod tests {
             .unwrap();
         assert!(response.starts_with("HTTP/1.1 200") && response.ends_with("ready"));
         stop.cancel();
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn data_capacity_preserves_health_and_feedback_until_shutdown() {
+        let (entered, active) = oneshot::channel();
+        let (release, continue_work) = oneshot::channel();
+        let controls = std::sync::Arc::new(std::sync::Mutex::new(Some((entered, continue_work))));
+        let ordinary = Router::new().route(
+            "/work",
+            get(move || async move {
+                let (entered, continue_work) = controls.lock().unwrap().take().unwrap();
+                entered.send(()).unwrap();
+                continue_work.await.unwrap();
+                "done"
+            }),
+        );
+        let router = ordinary
+            .route("/api/health", get(|| async { "healthy" }))
+            .route("/api/session/send", post(|body: Bytes| async move { body }));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let server = tokio::spawn(serve_owned(
+            listener,
+            router,
+            stop.clone(),
+            SHUTDOWN_TIMEOUT,
+            ConnectionLimits {
+                http: 3,
+                data: 1,
+                ..Default::default()
+            },
+            || {},
+        ));
+        let mut work = TcpStream::connect(address).await.unwrap();
+        work.write_all(b"GET /work HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), active)
+            .await
+            .unwrap()
+            .unwrap();
+        for (method, path, data, expected) in [
+            ("GET", "/api/health", "", 200),
+            (
+                "POST",
+                "/api/session/send",
+                r#"{"content":"ordinary"}"#,
+                503,
+            ),
+            (
+                "POST",
+                "/api/session/send",
+                r#"{"tool_call_id":"ask","content":"yes"}"#,
+                200,
+            ),
+        ] {
+            let mut socket = TcpStream::connect(address).await.unwrap();
+            let request = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{data}",
+                data.len()
+            );
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).await.unwrap();
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {expected}")),
+                "{response}"
+            );
+        }
+        release.send(()).unwrap();
+        stop.cancel();
+        let mut response = String::new();
+        work.read_to_string(&mut response).await.unwrap();
+        assert!(response.ends_with("done"));
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_cuts_an_incomplete_body_before_its_handler_can_commit() {
+        use http_body_util::BodyExt;
+        let (entered, reading) = oneshot::channel();
+        let entered = std::sync::Arc::new(std::sync::Mutex::new(Some(entered)));
+        let router = Router::new().route(
+            "/work",
+            post(move |request: Request| async move {
+                let mut body = request.into_body();
+                assert_eq!(
+                    body.frame()
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .into_data()
+                        .unwrap()
+                        .as_ref(),
+                    b"x"
+                );
+                entered.lock().unwrap().take().unwrap().send(()).unwrap();
+                assert!(body.collect().await.is_err());
+                StatusCode::SERVICE_UNAVAILABLE
+            }),
+        );
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let server = tokio::spawn(serve(listener, router, stop.clone()));
+        let mut upload = TcpStream::connect(address).await.unwrap();
+        upload
+            .write_all(b"POST /work HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nx")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), reading)
+            .await
+            .unwrap()
+            .unwrap();
+        stop.cancel();
+        let mut response = String::new();
+        upload.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
         server.await.unwrap().unwrap();
     }
 

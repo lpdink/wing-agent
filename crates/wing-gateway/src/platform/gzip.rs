@@ -69,6 +69,7 @@ pub(super) async fn apply(
         .headers()
         .get(header::ACCEPT_ENCODING)
         .is_some_and(|value| value.as_bytes().windows(4).any(|token| token == b"gzip"));
+    let identity = identity_allowed(request.headers());
     let head = request.method() == Method::HEAD;
     let response = next.run(request).await;
     if head
@@ -99,27 +100,35 @@ pub(super) async fn apply(
                 .or_insert_with(|| HeaderValue::from(bytes.len()));
             return Response::from_parts(parts, Body::from(bytes));
         }
-        prepare_gzip(&mut parts.headers);
         let packed = if bytes.len() < INLINE_MAX {
             compress(&bytes).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
         } else {
-            workers.compress(bytes).await
+            workers.compress(bytes.clone()).await
         };
+        append_vary(&mut parts.headers, "Accept-Encoding");
         return match packed {
             Ok(bytes) => {
+                prepare_gzip(&mut parts.headers);
                 parts
                     .headers
                     .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
                 Response::from_parts(parts, Body::from(bytes))
             }
-            Err(status) => {
-                let detail = if status == StatusCode::SERVICE_UNAVAILABLE {
-                    "HTTP compression capacity exceeded"
-                } else {
-                    tracing::error!("failed to compress HTTP response");
-                    "Internal Server Error"
-                };
-                super::error::error_response(status, None, Some(detail))
+            Err(_) if identity => {
+                parts
+                    .headers
+                    .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+                Response::from_parts(parts, Body::from(bytes))
+            }
+            Err(_) => {
+                prepare_gzip(&mut parts.headers);
+                Response::from_parts(
+                    parts,
+                    Body::new(StreamBody::new(gzip_stream(
+                        Ok(Frame::data(bytes)),
+                        Body::empty(),
+                    ))),
+                )
             }
         };
     }
@@ -131,6 +140,33 @@ pub(super) async fn apply(
     }
     prepare_gzip(&mut parts.headers);
     Response::from_parts(parts, Body::new(StreamBody::new(gzip_stream(first, body))))
+}
+
+fn identity_allowed(headers: &HeaderMap) -> bool {
+    let mut wildcard = true;
+    for coding in headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|header| header.to_str().ok())
+        .flat_map(|value| value.split(','))
+    {
+        let mut parts = coding.split(';');
+        let name = parts.next().unwrap_or_default().trim();
+        let allowed = parts
+            .find_map(|param| {
+                let (key, value) = param.trim().split_once('=')?;
+                key.eq_ignore_ascii_case("q")
+                    .then(|| value.trim().parse::<f32>().unwrap_or(1.0) > 0.0)
+            })
+            .unwrap_or(true);
+        if name.eq_ignore_ascii_case("identity") {
+            return allowed;
+        }
+        if name == "*" {
+            wildcard = allowed;
+        }
+    }
+    wildcard
 }
 
 fn prepare_gzip(headers: &mut HeaderMap) {
@@ -243,10 +279,36 @@ mod tests {
         let mut waiting = Box::pin(router.clone().oneshot(request()));
         assert!(matches!(futures_util::poll!(&mut waiting), Poll::Pending));
         assert_eq!(workers.admitting.available_permits(), 0);
+        let identity = router.clone().oneshot(request()).await.unwrap();
+        assert_eq!(identity.status(), StatusCode::OK);
+        assert!(!identity.headers().contains_key(header::CONTENT_ENCODING));
+        assert_eq!(identity.headers()[header::VARY], "Accept-Encoding");
         assert_eq!(
-            router.clone().oneshot(request()).await.unwrap().status(),
-            StatusCode::SERVICE_UNAVAILABLE
+            identity
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .len(),
+            INLINE_MAX
         );
+        let mut exclusive = request();
+        exclusive.headers_mut().insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip, identity;q=0"),
+        );
+        let streamed = router.clone().oneshot(exclusive).await.unwrap();
+        assert_eq!(streamed.status(), StatusCode::OK);
+        assert_eq!(streamed.headers()[header::CONTENT_ENCODING], "gzip");
+        let payload = streamed.into_body().collect().await.unwrap().to_bytes();
+        let mut decoded = Vec::new();
+        std::io::Read::read_to_end(
+            &mut flate2::read::GzDecoder::new(payload.as_ref()),
+            &mut decoded,
+        )
+        .unwrap();
+        assert_eq!(decoded, vec![b'a'; INLINE_MAX]);
         drop(waiting);
         assert_eq!(workers.admitting.available_permits(), 1);
         let mut waiting = Box::pin(router.oneshot(request()));

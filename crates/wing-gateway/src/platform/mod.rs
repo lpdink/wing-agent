@@ -41,6 +41,7 @@ impl BindAddress {
 }
 
 mod cors;
+mod diagnostics;
 mod error;
 mod gateway;
 mod gzip;

@@ -18,6 +18,7 @@ use axum::{
     routing::any,
 };
 use futures_util::FutureExt;
+use http_body_util::BodyExt;
 use tokio::{sync::Mutex, task::JoinHandle};
 use tower::ServiceExt;
 
@@ -45,7 +46,7 @@ use super::{
     BindAddress, PlatformBoot, PlatformContext, PlatformRoutes, StartupError, gateway_error,
     health::{build_commit, build_version},
     logging,
-    startup::{dispatch_runtime, observe_http, report_nofile, run_gateway_with_config},
+    startup::{dispatch_runtime, identify_http_route, report_nofile, run_gateway_with_config},
     ws,
 };
 
@@ -78,6 +79,8 @@ async fn assemble(boot: Boot, context: PlatformContext) -> Result<PlatformRoutes
     let registry = ws::process_registry();
     context.register_process_shutdown(registry.clone())?;
     let started = context.started;
+    let policy = context.policy.clone();
+    let log_metrics = log.clone();
     let setup = ops::setup_routes(boot.source, context.paths.core.clone());
     let assembler = Arc::new(Assembler {
         context,
@@ -106,19 +109,55 @@ async fn assemble(boot: Boot, context: PlatformContext) -> Result<PlatformRoutes
     let metrics = Router::new().route(
         "/metrics",
         any(move |request: Request| async move {
-            if request.extensions().get::<ActiveRuntime>().is_some() {
-                return dispatch_runtime(request).await;
-            }
-            setup
-                .oneshot(request)
-                .await
-                .unwrap_or_else(|never| match never {})
+            let response = if request.extensions().get::<ActiveRuntime>().is_some() {
+                dispatch_runtime(request).await
+            } else {
+                setup
+                    .oneshot(request)
+                    .await
+                    .unwrap_or_else(|never| match never {})
+            };
+            add_platform_metrics(response, &policy, &log_metrics).await
         }),
     );
     Ok(PlatformRoutes {
         routers: vec![config::settings_routes(config), metrics],
         ..PlatformRoutes::default()
     })
+}
+
+async fn add_platform_metrics(
+    response: Response,
+    policy: &super::RequestPolicy,
+    logs: &logging::ConsoleLevel,
+) -> Response {
+    use axum::{
+        body::Body,
+        http::{StatusCode, header},
+    };
+    if response.status() != StatusCode::OK
+        || !response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|value| value.as_bytes().starts_with(b"text/plain"))
+    {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    let bytes = match body.collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(error) => {
+            return Response::from_parts(
+                parts,
+                Body::from_stream(futures_util::stream::iter([Err::<bytes::Bytes, _>(error)])),
+            );
+        }
+    };
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    policy.auth_samples(&mut text);
+    logs.samples(&mut text);
+    Response::from_parts(parts, Body::from(text))
 }
 
 struct Assembler {
@@ -167,12 +206,13 @@ impl RuntimeAssembler for Assembler {
         scope: &mut RuntimeScope,
     ) -> Result<PreparedRuntime> {
         let config = candidate.source.clone();
+        let paths = self
+            .context
+            .storage_paths()
+            .await
+            .map_err(|error| assembly_failure("storage", error))?;
         let storage_stop = CancellationToken::new();
-        let opening = services::open_service_storage(
-            config.clone(),
-            self.context.paths.clone(),
-            storage_stop.clone(),
-        );
+        let opening = services::open_service_storage(config.clone(), paths, storage_stop.clone());
         tokio::pin!(opening);
         let opened = tokio::select! {
             result = &mut opening => result,
@@ -186,6 +226,10 @@ impl RuntimeAssembler for Assembler {
         let memory = opened.memory();
         scope.register_drain(Arc::new(SettledShutdown(storage.shutdown.clone())))?;
         scope.register_drain(Arc::new(SettledShutdown(memory.shutdown.clone())))?;
+        self.context
+            .storage_paths()
+            .await
+            .map_err(|error| assembly_failure("storage", error))?;
 
         let ops = Ops::new(
             config.clone(),
@@ -284,12 +328,7 @@ impl RuntimeAssembler for Assembler {
                 wake,
             )
             .map_err(|(step, error)| assembly_failure(step, error))?;
-        scope.register_drain(Worker::gated(
-            "terminal-reap",
-            tools.terminals(),
-            scope.gate(),
-            self.context.background_failed.clone(),
-        ))?;
+        // The terminal owner starts its reaper with the first admitted PTY and joins it at shutdown.
 
         let ready = Readiness {
             ready: CancellationToken::new(),
@@ -311,10 +350,7 @@ impl RuntimeAssembler for Assembler {
             ))
             .fallback(super::error::not_found)
             .method_not_allowed_fallback(super::error::method_not_allowed)
-            .layer(middleware::from_fn_with_state(
-                ops.metrics.clone(),
-                observe_http,
-            ))
+            .layer(middleware::from_fn(identify_http_route))
             .layer(middleware::from_fn_with_state(
                 ready.clone(),
                 wait_for_workers,
