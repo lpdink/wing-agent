@@ -21,13 +21,16 @@ use crate::{
     boundary::{
         CancellationToken, Document, ErrorKind, Result,
         agent::{Agent, AgentControl, AgentDependencies, AgentSession, FeedbackAnswer},
-        event::Audience,
+        event::{Audience, Event, EventSink},
         services::WakeEvents,
         session::SessionDependencies,
         tools::{ToolExecutor, ToolOutput, ToolRequest},
     },
     config::RuntimeConfigSource,
-    services::{dream::DreamService, ops::Ops},
+    services::{
+        dream::DreamService,
+        ops::{AuditFact, Ops},
+    },
     storage::Storage,
 };
 
@@ -143,6 +146,41 @@ impl ToolExecutor for SessionTools {
     }
 }
 
+struct DreamEvents(Weak<dyn EventSink>);
+
+impl EventSink for DreamEvents {
+    fn publish(&self, audience: Audience, event: Event) -> Result<()> {
+        self.0
+            .upgrade()
+            .ok_or_else(|| error(ErrorKind::Cancelled, "Dream session event owner closed"))?
+            .publish(audience, event)
+    }
+}
+
+pub(super) fn attach_dream(
+    service: &Arc<DreamService>,
+    control: &Arc<SessionControl>,
+    session_id: String,
+    file_backed: bool,
+    files: Arc<dyn crate::boundary::storage::SessionFiles>,
+    events: Weak<dyn EventSink>,
+) {
+    let snapshot = Arc::downgrade(control);
+    if let Some(dream) = service.session(
+        session_id,
+        file_backed,
+        Arc::new(DreamEvents(events)),
+        move || {
+            snapshot
+                .upgrade()
+                .ok_or_else(|| error(ErrorKind::Unavailable, "Dream agent generation is closed"))?
+                .dream_snapshot(files.clone())
+        },
+    ) {
+        let _ = control.dream.set(Arc::new(dream));
+    }
+}
+
 pub(super) struct OpenedAgent {
     pub(super) agent: Box<dyn Agent>,
     pub(super) control: InstalledControl,
@@ -221,28 +259,18 @@ impl Core {
             OPENING
                 .scope((session.session_id.clone(), Mutex::default()), async {
                     let files = session.files.clone();
-                    let events = session.events.clone();
+                    let events = Arc::downgrade(&session.events);
                     let session_id = session.session_id.clone();
                     let runtime = native.agents.open_controlled(session, cancel).await?;
                     let control = runtime.session_control();
-                    let snapshot = Arc::downgrade(&control);
-                    if let Some(dream) =
-                        native
-                            .dream
-                            .session(session_id, file_backed, events, move || {
-                                snapshot
-                                    .upgrade()
-                                    .ok_or_else(|| {
-                                        error(
-                                            ErrorKind::Unavailable,
-                                            "Dream agent generation is closed",
-                                        )
-                                    })?
-                                    .dream_snapshot(files.clone())
-                            })
-                    {
-                        let _ = control.dream.set(Arc::new(dream));
-                    }
+                    attach_dream(
+                        &native.dream,
+                        &control,
+                        session_id,
+                        file_backed,
+                        files,
+                        events,
+                    );
                     let hydration =
                         OPENING.with(|(_, value)| std::mem::take(&mut *value.lock().unwrap()));
                     Ok::<_, crate::boundary::GatewayError>((
@@ -366,7 +394,7 @@ impl HistoryOwner for Owner {
         }
     }
 
-    fn compaction_observed(&self, _id: &str, mode: &'static str, signal: CompactionSignal<'_>) {
+    fn compaction_observed(&self, id: &str, mode: &'static str, signal: CompactionSignal<'_>) {
         let automatic = mode != "manual";
         let metrics = &self.ops.metrics;
         match signal {
@@ -378,6 +406,22 @@ impl HistoryOwner for Owner {
             } => metrics.compaction_generation(automatic, outcome, elapsed, usage),
             CompactionSignal::Output(format) => metrics.compaction_output(automatic, format),
             CompactionSignal::Finished(outcome) => metrics.compaction_finished(automatic, outcome),
+            CompactionSignal::Applied {
+                model,
+                original_tokens: Some(original_tokens),
+                compressed_tokens: Some(compressed_tokens),
+            } => {
+                let fact = AuditFact::Compaction {
+                    at: chrono::Local::now().naive_local(),
+                    session_id: id.into(),
+                    model: Some(model.into()),
+                    original_tokens,
+                    compressed_tokens,
+                };
+                if let Err(error) = self.ops.audit.submit(fact, &CancellationToken::new()) {
+                    tracing::warn!(session_id = id, %error, "committed compaction audit was not accepted");
+                }
+            }
             CompactionSignal::Applied { .. } => {}
         }
     }

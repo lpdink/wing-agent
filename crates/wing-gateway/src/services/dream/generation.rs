@@ -182,7 +182,7 @@ impl Batch<'_> {
         let mut call = self
             .execution
             .provider
-            .generate_for_request(request, &self.request, cancel.clone())
+            .generate_for_request(request, Some(&self.request), cancel.clone())
             .await
             .map_err(safe_provider_error)?;
         let mut completed = None;

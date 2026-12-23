@@ -149,7 +149,7 @@ impl DreamSession {
 
     fn transition(&self, kind: Transition) -> Result<DreamTransition<'_>> {
         self.inner.with_state(|state| {
-            if state.closed
+            if (state.closed && kind == Transition::Rewind)
                 || state.transitioning
                 || (kind == Transition::Release && state.active.is_some())
             {

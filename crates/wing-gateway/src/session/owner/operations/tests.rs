@@ -153,7 +153,7 @@ impl ModelProvider for Capture {
 }
 
 #[derive(Default)]
-struct Wake(Mutex<Vec<String>>);
+struct Wake(Mutex<Vec<String>>, AtomicBool);
 
 #[async_trait]
 impl WakeEvents for Wake {
@@ -163,6 +163,12 @@ impl WakeEvents for Wake {
 
     async fn cancel_for_session(&self, id: &str, cancel: &CancellationToken) -> Result<usize> {
         assert!(!cancel.is_cancelled());
+        if self.1.swap(false, Ordering::AcqRel) {
+            return Err(error(
+                ErrorKind::Unavailable,
+                "controlled Wake settlement failure",
+            ));
+        }
         self.0.lock().unwrap().push(id.into());
         Ok(1)
     }
@@ -1596,6 +1602,37 @@ async fn committed_archive_notifies_and_revokes_wake_despite_later_read_overload
         false
     );
     assert_eq!(f.wake.0.lock().unwrap().as_slice(), [id]);
+    f.finish(sessions).await;
+}
+
+#[tokio::test]
+async fn committed_archive_retries_wake_settlement_before_reporting_success() {
+    let f = Fixture::open(json!({})).await;
+    let sessions = f.sessions();
+    let sid = "wake-needs-settlement";
+    f.claim(sid, json!({"session_name":"archive me"})).await;
+    f.wake.1.store(true, Ordering::Release);
+    let failure = sessions.set_archived(sid, true, &f.stop).await.unwrap_err();
+    assert_eq!(failure.kind, ErrorKind::Unavailable);
+    assert!(failure.detail.contains("archive committed"));
+    assert!(f.wake.0.lock().unwrap().is_empty());
+    assert_eq!(
+        f.storage
+            .file
+            .resolve(sid, &f.stop)
+            .await
+            .unwrap()
+            .unwrap()
+            .area,
+        StorageArea::Archived
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            sessions.set_archived(sid, true, &f.stop).await.unwrap()["changed"],
+            false
+        );
+    }
+    assert_eq!(f.wake.0.lock().unwrap().as_slice(), [sid]);
     f.finish(sessions).await;
 }
 

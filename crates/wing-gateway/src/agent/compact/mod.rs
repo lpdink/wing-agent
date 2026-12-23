@@ -79,6 +79,7 @@ pub enum CompactionSignal<'a> {
     Output(&'static str),
     Finished(&'static str),
     Applied {
+        model: &'a str,
         original_tokens: Option<u64>,
         compressed_tokens: Option<u64>,
     },
@@ -762,7 +763,9 @@ impl Runtime {
     ) -> Result<()> {
         let manual = mode == "manual";
         let compactor = self.compactor(context, mode);
+        let model = self.settings.model.model_name.clone();
         let applied = CompactionSignal::Applied {
+            model: &model,
             original_tokens: candidate.usage("prompt_tokens"),
             compressed_tokens: candidate.usage("completion_tokens"),
         };

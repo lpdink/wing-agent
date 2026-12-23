@@ -104,16 +104,9 @@ where
             chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
             meta.level()
         )?;
-        if let Some(scope) = ctx.event_scope() {
-            let mut identities =
-                scope.filter_map(|span| span.extensions().get::<Correlation>().cloned());
-            if let Some(mut identity) = identities.next() {
-                if identity.request.is_empty()
-                    && let Some(parent) = identities.next()
-                    && parent.session == identity.session
-                {
-                    identity.request = parent.request;
-                }
+        if let Some(mut scope) = ctx.event_scope() {
+            let identity = scope.find_map(|span| span.extensions().get::<Correlation>().cloned());
+            if let Some(identity) = identity {
                 write!(writer, "[{}", identity.session)?;
                 if !identity.request.is_empty() {
                     write!(writer, " {}", identity.request)?;

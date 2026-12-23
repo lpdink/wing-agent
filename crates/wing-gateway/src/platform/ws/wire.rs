@@ -446,6 +446,12 @@ fn decode_escaped_content(text: &str, tool_only: bool) -> Inbound {
 }
 
 fn client_request(payload: Value, valid_content: bool) -> Inbound {
+    if payload
+        .get("content")
+        .is_some_and(|content| !content.is_string())
+    {
+        return Inbound::Invalid("invalid client request frame: content must be a string".into());
+    }
     match serde_json::from_value::<ClientRequest>(payload) {
         Ok(request)
             if request.media.iter().flatten().all(|media| {

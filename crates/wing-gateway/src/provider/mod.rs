@@ -277,10 +277,10 @@ impl ModelProvider for Provider {
     async fn generate_for_request(
         &self,
         request: ModelRequest,
-        request_id: &str,
+        request_id: Option<&str>,
         cancel: CancellationToken,
     ) -> Result<ModelCall> {
-        self.generate_model_frames(request, Some(request_id.to_owned()), cancel)
+        self.generate_model_frames(request, request_id.map(str::to_owned), cancel)
             .await
     }
 }

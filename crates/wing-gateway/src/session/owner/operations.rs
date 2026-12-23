@@ -407,11 +407,11 @@ impl SessionHttp for Sessions {
             if let Some(live) = core.live(&found.entry.id) {
                 check_cancel(&cancel)?;
                 core.evict(live).await?;
-                tracing::info!(
-                    session_id = found.entry.id,
-                    "Session released: {}",
-                    found.entry.id
-                );
+                let span = crate::services::ops::session_span(&found.entry.id, None);
+                span.in_scope(|| crate::ops_log!(session_evicted, found.entry.id, "released"));
+                if let Some(ops) = &core.bridges.ops {
+                    ops.metrics.session_evicted("released");
+                }
                 return Ok((true, "released".into()));
             }
             core.resolved_live(&found.entry.id, &cancel).await?;
@@ -954,6 +954,17 @@ impl Core {
                 }
             }
         }
+        let wake_pending = *gate.archive_wake_pending.lock().unwrap();
+        if wake_pending {
+            if !already {
+                return Err(error(
+                    ErrorKind::Conflict,
+                    "archive identity changed before Wake cleanup",
+                ));
+            }
+            self.finish_archive_wakes(id, &gate, &CancellationToken::new())
+                .await?;
+        }
         if already == desired {
             return outcome(
                 already,
@@ -1015,7 +1026,7 @@ impl Core {
             check_cancel(cancel)?;
         }
         self.move_archive(&found, &gate, desired, &commit).await?;
-        self.finish_archive(id, &gate, desired, &commit).await;
+        self.finish_archive(id, &gate, desired, &commit).await?;
         outcome(desired, true, if desired { "archived" } else { "restored" })
     }
 
@@ -1025,15 +1036,11 @@ impl Core {
         gate: &Gate,
         archived: bool,
         commit: &CancellationToken,
-    ) {
+    ) -> Result<()> {
         if archived {
+            *gate.archive_wake_pending.lock().unwrap() = true;
             self.notify_archive(id);
-            if let Err(err) = self.deps.wake.cancel_for_session(id, commit).await {
-                tracing::error!(session_id=id,%err,"archive committed but wake cleanup failed");
-            }
-            if let Err(err) = self.deps.cache.clear(id, commit).await {
-                tracing::warn!(session_id=id,%err,"archive cache cleanup failed");
-            }
+            self.finish_archive_wakes(id, gate, commit).await?;
         } else {
             let refresh = async {
                 let found = self.resolved_live(id, commit).await?;
@@ -1050,6 +1057,27 @@ impl Core {
             }
             self.notify_archive(id);
         }
+        Ok(())
+    }
+
+    async fn finish_archive_wakes(
+        &self,
+        id: &str,
+        gate: &Gate,
+        commit: &CancellationToken,
+    ) -> Result<()> {
+        if let Err(err) = self.deps.wake.cancel_for_session(id, commit).await {
+            tracing::error!(session_id=id,%err,"archive committed but wake cleanup failed");
+            return Err(error(
+                err.kind,
+                "archive committed but Wake cleanup failed; retry archive",
+            ));
+        }
+        *gate.archive_wake_pending.lock().unwrap() = false;
+        if let Err(err) = self.deps.cache.clear(id, commit).await {
+            tracing::warn!(session_id=id,%err,"archive cache cleanup failed");
+        }
+        Ok(())
     }
 
     async fn move_archive(
@@ -1462,10 +1490,7 @@ impl Core {
                 &live,
                 agent.compact(context.clone(), instruction, token.clone()),
             )
-            .instrument(crate::services::ops::session_span(
-                live.id(),
-                Some(&context.request_id),
-            )),
+            .instrument(crate::services::ops::session_span(live.id(), None)),
         )
         .await;
         let response = outcome.and_then(|fields| {
@@ -2264,7 +2289,7 @@ impl SessionMaintenance for Sessions {
                     Ok(_) => {}
                     Err(err) if err.kind == ErrorKind::Cancelled => return Err(err),
                     Err(err) if matches!(err.kind, ErrorKind::Conflict | ErrorKind::NotFound) => {
-                        tracing::warn!(session_id=id,%err,"stale session archival skipped");
+                        tracing::warn!(session_id=id,%err,"Archive sweep: skipping candidate");
                     }
                     Err(err) => tracing::error!(session_id=id,%err,"session archival failed"),
                 }

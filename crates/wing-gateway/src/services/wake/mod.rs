@@ -836,6 +836,7 @@ impl WakeService {
         signal: WakeSignal,
         cancel: &CancellationToken,
         transferred: impl FnOnce(),
+        current: impl Fn() -> bool,
     ) -> Result<()> {
         let (kind, event) = SignalKind::split(&signal);
         let source = event
@@ -849,6 +850,12 @@ impl WakeService {
         };
         {
             let local = self.local();
+            if !current() {
+                return Err(GatewayError::new(
+                    ErrorKind::Cancelled,
+                    "Ask wake handoff was revoked",
+                ));
+            }
             if local.startup_disabled {
                 return Ok(());
             }
@@ -879,6 +886,12 @@ impl WakeService {
         }) {
             Some((_count, _bytes)) => {
                 let mut local = self.local();
+                if !current() {
+                    return Err(GatewayError::new(
+                        ErrorKind::Cancelled,
+                        "Ask wake handoff was revoked",
+                    ));
+                }
                 if local.disabled
                     || local.losses.contains_key(&scope)
                     || local.archives.contains_key(source)
@@ -1003,7 +1016,7 @@ impl WakeService {
 #[async_trait]
 impl WakeEvents for WakeService {
     async fn accept(&self, signal: WakeSignal, cancel: &CancellationToken) -> Result<()> {
-        self.enqueue_signal(signal, cancel, || {})
+        self.enqueue_signal(signal, cancel, || {}, || true)
     }
 
     async fn accept_done(
@@ -1012,7 +1025,16 @@ impl WakeEvents for WakeService {
         cancel: &CancellationToken,
         transferred: &mut (dyn FnMut() + Send),
     ) -> Result<()> {
-        self.enqueue_signal(WakeSignal::TurnResult(signal), cancel, transferred)
+        self.enqueue_signal(WakeSignal::TurnResult(signal), cancel, transferred, || true)
+    }
+
+    async fn accept_ask(
+        &self,
+        signal: crate::boundary::event::Event,
+        cancel: &CancellationToken,
+        current: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<()> {
+        self.enqueue_signal(WakeSignal::Ask(signal), cancel, || {}, current)
     }
 
     fn report_rejected_ask(&self, session_id: &str) -> Result<()> {

@@ -81,7 +81,7 @@ pub trait ModelProvider: Send + Sync {
     async fn generate_for_request(
         &self,
         request: ModelRequest,
-        _request_id: &str,
+        _request_id: Option<&str>,
         cancel: CancellationToken,
     ) -> Result<ModelCall> {
         self.generate(request, cancel).await

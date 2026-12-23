@@ -357,7 +357,7 @@ async fn generate(
     let mut call = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(interrupted()),
-        call = factory.deps.provider.generate_for_request(request, &events.context.request_id, cancel.clone()) => call?,
+        call = factory.deps.provider.generate_for_request(request, Some(&events.context.request_id), cancel.clone()) => call?,
     };
     let mut latest = Usage::default();
     let mut stop_reason = None;

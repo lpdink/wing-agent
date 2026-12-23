@@ -75,6 +75,7 @@ struct Gate {
     volatile_fence: Mutex<Option<StorageGeneration>>,
     fork_pending: Mutex<Option<PendingFork>>,
     move_uncertain: Mutex<Option<PendingMove>>,
+    archive_wake_pending: Mutex<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -220,14 +221,12 @@ fn archived(id: &str) -> GatewayError {
 }
 
 impl Sessions {
-    pub(crate) fn operational_counts(&self) -> ([u64; 3], u64, u64) {
+    pub(crate) fn live_counts(&self) -> ([u64; 3], u64) {
         use crate::boundary::session::SessionStatus;
         let live: Vec<_> = self.core.live.lock().unwrap().values().cloned().collect();
         let mut counts = [0; 3];
         let mut asks = 0;
-        let mut subscribers = self.core.list.subscriber_count();
         for live in live {
-            subscribers += live.bus.subscribers.subscriber_count();
             let state = live.state.lock().unwrap();
             let index = match state.status() {
                 SessionStatus::Idle => 0,
@@ -238,7 +237,7 @@ impl Sessions {
             counts[index] += 1;
             asks += state.asks.len() as u64;
         }
-        (counts, asks, subscribers)
+        (counts, asks)
     }
 
     pub(crate) async fn drain_archives(&self) {
@@ -361,6 +360,7 @@ impl Core {
                 Arc::strong_count(gate) > 1
                     || gate.volatile_fence.lock().unwrap().is_some()
                     || gate.fork_pending.lock().unwrap().is_some()
+                    || *gate.archive_wake_pending.lock().unwrap()
                     || gate.check_move().is_err()
             });
         }
@@ -370,6 +370,7 @@ impl Core {
             volatile_fence: Mutex::default(),
             fork_pending: Mutex::default(),
             move_uncertain: Default::default(),
+            archive_wake_pending: Mutex::default(),
         });
         gates.insert(id.into(), gate.clone());
         gate

@@ -463,6 +463,7 @@ struct SlowWake {
     started: Notify,
     release: Notify,
     first: AtomicBool,
+    rejected: AtomicUsize,
     completed: Mutex<Vec<WakeSignal>>,
 }
 
@@ -477,6 +478,10 @@ impl WakeEvents for SlowWake {
             }
         }
         self.completed.lock().unwrap().push(signal);
+        Ok(())
+    }
+    fn report_rejected_ask(&self, _: &str) -> Result<()> {
+        self.rejected.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
     async fn cancel_for_session(&self, _: &str, _: &CancellationToken) -> Result<usize> {
@@ -521,6 +526,7 @@ async fn composed_wake_retains_terminal_under_pressure_and_past_five_seconds() {
         ErrorKind::Overloaded
     );
     assert!(!live.state.lock().unwrap().asks.contains("ask-33"));
+    assert_eq!(wake.rejected.load(Ordering::Relaxed), 1);
     assert_eq!(
         post(
             &app,
@@ -554,19 +560,28 @@ async fn composed_wake_retains_terminal_under_pressure_and_past_five_seconds() {
             .is_err()
     );
     assert!(wake.completed.lock().unwrap().is_empty());
+    assert_eq!(
+        owner
+            .wake_state(sid, &CancellationToken::new())
+            .await
+            .unwrap(),
+        crate::boundary::services::WakeSessionState::Live {
+            will_run_again: true
+        }
+    );
     wake.release.notify_one();
     tokio::time::timeout(Duration::from_secs(5), owner.shutdown())
         .await
         .unwrap()
         .unwrap();
     let signals = wake.completed.lock().unwrap();
-    assert_eq!(signals.len(), 34);
+    assert_eq!(signals.len(), 2);
     let WakeSignal::Ask(first) = &signals[0] else {
         panic!("first wake was not the original Ask");
     };
     assert_eq!(first.fields["tool_call_id"], "ask-0");
     assert_eq!(first.fields["questions"][0]["text"], "original");
-    let WakeSignal::TurnResult(last) = &signals[33] else {
+    let WakeSignal::TurnResult(last) = &signals[1] else {
         panic!("terminal wake was not handed off");
     };
     assert_eq!(last.request_id, "retained");

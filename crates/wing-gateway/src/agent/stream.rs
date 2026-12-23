@@ -35,6 +35,7 @@ pub(super) struct Generated {
     pub(super) usage: Option<Usage>,
     pub(super) stop_reason: Option<String>,
     attempted_tools: bool,
+    unfinished_tools: usize,
     attempt: Option<u32>,
     pub(super) encoded_bytes: usize,
 }
@@ -124,7 +125,9 @@ impl Generated {
             Some("stop" | "end_turn" | "stop_sequence") => {
                 !self.attempted_tools && calls.is_empty()
             }
-            Some("tool_calls" | "tool_use") => !calls.is_empty() && self.valid_calls(),
+            Some("tool_calls" | "tool_use") => {
+                self.unfinished_tools == 0 && !calls.is_empty() && self.valid_calls()
+            }
             _ => false,
         }
     }
@@ -137,6 +140,34 @@ impl Generated {
             }
             _ => true,
         })
+    }
+}
+
+#[cfg(test)]
+mod dream_tests {
+    use super::*;
+
+    #[test]
+    fn only_authoritative_complete_main_batches_count_for_dream() {
+        let mut generated = Generated {
+            stop_reason: Some("tool_use".into()),
+            blocks: vec![ContentBlock::ToolUse(ToolCall {
+                id: "finished".into(),
+                name: "Bash".into(),
+                arguments: Document::new(),
+                arguments_error: None,
+            })],
+            attempted_tools: true,
+            unfinished_tools: 1,
+            ..Generated::default()
+        };
+        assert!(!generated.dream_call_confirmed(&generated.calls()));
+        generated.unfinished_tools = 0;
+        assert!(generated.dream_call_confirmed(&generated.calls()));
+        generated.stop_reason = Some("end_turn".into());
+        assert!(!generated.dream_call_confirmed(&[]));
+        generated.attempted_tools = false;
+        assert!(generated.dream_call_confirmed(&[]));
     }
 }
 
@@ -276,7 +307,7 @@ impl Runtime {
                     stream: true,
                     cache_probe: true,
                 },
-                &context.request_id,
+                Some(&context.request_id),
                 child.clone(),
             )
             .await;
@@ -479,6 +510,7 @@ impl Runtime {
                         usage: latest_usage,
                         stop_reason: stop,
                         attempted_tools: tool_attempted || unfinished_tools > 0,
+                        unfinished_tools,
                         attempt: seen_attempt,
                         encoded_bytes,
                     }));

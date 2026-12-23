@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeSet, VecDeque},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -23,7 +23,7 @@ use crate::boundary::{
     },
     event::{Audience, Event, EventSink},
     message::{InboundMessage, MessageSender},
-    services::{WakeEvents, WakeSignal},
+    services::WakeEvents,
     session::SessionStatus,
     storage::{HistoryLog, SessionFiles},
 };
@@ -538,7 +538,7 @@ pub(super) struct Refresh {
 type Control = Arc<Mutex<super::native::InstalledControl>>;
 
 pub(super) enum WakeHandoff {
-    Ask(Event),
+    Ask(Event, u64),
     Done(Event, PendingDone),
 }
 
@@ -557,6 +557,8 @@ pub(super) struct Bus {
     id: String,
     wake: mpsc::Sender<WakeHandoff>,
     wake_events: Arc<dyn WakeEvents>,
+    ask_admission: Mutex<()>,
+    ask_generation: AtomicU64,
     ops: Option<Arc<crate::services::ops::Ops>>,
     database: Option<crate::storage::database::DatabaseReadiness>,
     control: OnceLock<Control>,
@@ -656,6 +658,7 @@ fn document_size(doc: &Document) -> usize {
 impl EventSink for Bus {
     fn publish(&self, audience: Audience, mut event: Event) -> Result<()> {
         event.session_id = Some(self.id.clone());
+        let _ask_admission = (event.kind == "ask").then(|| self.ask_admission.lock().unwrap());
         let mut state = self.state.lock().unwrap();
         state.touched = Instant::now();
         state.revision = state.revision.wrapping_add(1);
@@ -676,6 +679,7 @@ impl EventSink for Bus {
                         mpsc::error::TrySendError::Full(()) => ErrorKind::Overloaded,
                         mpsc::error::TrySendError::Closed(()) => ErrorKind::Unavailable,
                     };
+                    self.ask_generation.fetch_add(1, Ordering::Release);
                     drop(state);
                     if let Err(error) = self.wake_events.report_rejected_ask(&self.id) {
                         tracing::error!(session_id = self.id, %error, "Wake could not take ownership of rejected Ask");
@@ -685,7 +689,8 @@ impl EventSink for Bus {
                 }
             };
             state.asks.insert(id.into());
-            Some((slot, WakeHandoff::Ask(event.clone())))
+            let generation = self.ask_generation.load(Ordering::Acquire);
+            Some((slot, WakeHandoff::Ask(event.clone(), generation)))
         } else {
             None
         };
@@ -880,6 +885,8 @@ impl Live {
             id,
             wake,
             wake_events,
+            ask_admission: Mutex::default(),
+            ask_generation: AtomicU64::default(),
             ops,
             database,
             control: OnceLock::new(),
@@ -1143,8 +1150,9 @@ impl Live {
     }
 
     async fn handoff(&self, wake: &dyn WakeEvents, signal: WakeHandoff) -> Result<()> {
-        let event = match &signal {
-            WakeHandoff::Ask(event) | WakeHandoff::Done(event, _) => event,
+        let (event, ask_generation) = match &signal {
+            WakeHandoff::Ask(event, generation) => (event, Some(*generation)),
+            WakeHandoff::Done(event, _) => (event, None),
         };
         let (request_id, kind, uuid) = (
             event.request_id.clone(),
@@ -1154,8 +1162,11 @@ impl Live {
         let tool_call_id = str_field(&event.fields, "tool_call_id").map(str::to_owned);
         let handoff = async {
             match signal {
-                WakeHandoff::Ask(event) => {
-                    wake.accept(WakeSignal::Ask(event), &self.wake_abort).await
+                WakeHandoff::Ask(event, generation) => {
+                    wake.accept_ask(event, &self.wake_abort, &|| {
+                        self.bus.ask_generation.load(Ordering::Acquire) == generation
+                    })
+                    .await
                 }
                 WakeHandoff::Done(event, pending) => {
                     let mut pending = Some(pending);
@@ -1178,6 +1189,13 @@ impl Live {
             }
         };
         if let Err(err) = &result {
+            if err.kind == ErrorKind::Cancelled
+                && ask_generation.is_some_and(|generation| {
+                    generation != self.bus.ask_generation.load(Ordering::Acquire)
+                })
+            {
+                return Ok(());
+            }
             tracing::error!(session_id=self.id(), %request_id, %kind, ?uuid, ?tool_call_id, %err, "wake signal rejected");
             self.wake_failure(&format!("{kind} for {request_id}: {err}"));
         }
@@ -1414,6 +1432,8 @@ impl Live {
                 .unwrap_or_default();
             ops.metrics.turn_completed(subtype, elapsed, rounds);
         }
+        let span = crate::services::ops::session_span(self.id(), Some(&result.request_id));
+        span.in_scope(|| tracing::info!(subtype, "Session turn settled"));
         self.bus.send(&Audience::Session, result.clone());
         if let Some(report) = report {
             self.bus.send(&Audience::Session, report);

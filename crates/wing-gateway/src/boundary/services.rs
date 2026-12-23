@@ -64,6 +64,22 @@ pub trait WakeEvents: Send + Sync {
         result
     }
 
+    /// Admits an Ask only while its source queue generation remains valid.
+    async fn accept_ask(
+        &self,
+        signal: Event,
+        cancel: &CancellationToken,
+        current: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<()> {
+        if !current() {
+            return Err(super::GatewayError::new(
+                super::ErrorKind::Cancelled,
+                "Ask wake handoff was revoked",
+            ));
+        }
+        self.accept(WakeSignal::Ask(signal), cancel).await
+    }
+
     /// Records local Ask rejection without publishing a successful Ask signal.
     fn report_rejected_ask(&self, _session_id: &str) -> Result<()> {
         Err(super::GatewayError::new(

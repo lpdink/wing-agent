@@ -1822,6 +1822,20 @@ async fn rejected_ask_revokes_pending_delivery_and_settles_before_shutdown() {
         row(&reopened.service, id(&done_only)).await["state"],
         "active"
     );
+    let late = create(&reopened.service, session("source", "other")).await;
+    let WakeSignal::Ask(stale) = signal("ask", "source") else {
+        unreachable!()
+    };
+    assert_eq!(
+        reopened
+            .service
+            .accept_ask(stale, &CancellationToken::new(), &|| false)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Cancelled
+    );
+    assert_eq!(row(&reopened.service, id(&late)).await["state"], "active");
     assert!(sessions.contents().is_empty());
     reopened.stop().await;
 }

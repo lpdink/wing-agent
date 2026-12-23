@@ -139,7 +139,7 @@ impl Compactor {
                     stream: false,
                     cache_probe: true,
                 },
-                &self.context.request_id,
+                (self.mode != "manual").then_some(self.context.request_id.as_str()),
                 token,
             )
             .await?;

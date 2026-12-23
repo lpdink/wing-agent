@@ -45,7 +45,7 @@ use super::{
     BindAddress, PlatformBoot, PlatformContext, PlatformRoutes, StartupError, gateway_error,
     health::{build_commit, build_version},
     logging,
-    startup::{dispatch_runtime, observe_http, run_gateway_with_config},
+    startup::{dispatch_runtime, observe_http, report_nofile, run_gateway_with_config},
     ws,
 };
 
@@ -65,6 +65,7 @@ pub async fn run(address: BindAddress) -> std::result::Result<(), StartupError> 
 
 async fn assemble(boot: Boot, context: PlatformContext) -> Result<PlatformRoutes> {
     let log = logging::install(&context)?;
+    report_nofile();
     let registry = ws::process_registry();
     context.register_process_shutdown(registry.clone())?;
     let started = context.started;
@@ -504,9 +505,7 @@ impl MetricsSource for LiveMetrics {
     fn snapshot(&self) -> RuntimeMetrics {
         let ws = self.websocket.metrics();
         let sessions = self.sessions.get().and_then(Weak::upgrade);
-        let session_metrics = sessions
-            .as_deref()
-            .map(session::Sessions::operational_counts);
+        let session_metrics = sessions.as_deref().map(session::Sessions::live_counts);
         let terminals = self.tools.terminals();
         let reaped = terminals.reaped();
         let media = self.tools.media_upload_counts();
@@ -520,9 +519,9 @@ impl MetricsSource for LiveMetrics {
             media_uploads: Some((media.uploads, media.bytes)),
             core_path: Some(self.core.clone()),
             provider_inflight: self.provider.inflight().into_iter().collect(),
-            live_sessions: session_metrics.map(|(live, _, _)| live),
-            open_asks: session_metrics.map(|(_, asks, _)| asks),
-            event_subscribers: session_metrics.map(|(_, _, subscribers)| subscribers),
+            live_sessions: session_metrics.map(|(live, _)| live),
+            open_asks: session_metrics.map(|(_, asks)| asks),
+            event_subscribers: Some(ws.global_subscribers),
             ..RuntimeMetrics::default()
         }
     }

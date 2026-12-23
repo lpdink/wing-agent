@@ -880,8 +880,26 @@ fn raise_nofile() {
     }
 }
 
+#[cfg(unix)]
+pub(super) fn report_nofile() {
+    let mut limits = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) } == 0 {
+        tracing::info!(
+            "fd soft limit: {} (hard={}, floor={NOFILE_FLOOR})",
+            limits.rlim_cur,
+            limits.rlim_max
+        );
+    }
+}
+
 #[cfg(not(unix))]
 fn raise_nofile() {}
+
+#[cfg(not(unix))]
+pub(super) fn report_nofile() {}
 
 #[cfg(test)]
 mod tests {

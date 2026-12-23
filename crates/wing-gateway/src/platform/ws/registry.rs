@@ -82,6 +82,7 @@ struct Recycled {
 #[derive(Default, Debug)]
 pub struct MetricsSnapshot {
     pub visible_clients: u64,
+    pub global_subscribers: u64,
     pub pending_bytes: usize,
     pub largest_pending_bytes: usize,
     pub backlog_exceeded: u64,
@@ -179,6 +180,9 @@ impl Registry {
         };
         for client in clients.into_iter().filter(|client| client.visible()) {
             snapshot.visible_clients += 1;
+            if client.list_token.is_some() {
+                snapshot.global_subscribers += 1;
+            }
             let bytes = client.outbox.pending_bytes();
             snapshot.pending_bytes += bytes;
             snapshot.largest_pending_bytes = snapshot.largest_pending_bytes.max(bytes);

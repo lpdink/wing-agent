@@ -726,3 +726,55 @@ async fn shutdown_discards_unstarted_native_inputs_and_persists_last_usage() {
     assert!(f.provider.0.lock().unwrap().is_empty());
     f.close().await;
 }
+
+#[tokio::test]
+async fn dream_event_sink_releases_each_file_session_generation() {
+    let f = Real::open().await;
+    let config = Arc::new(Config(object(json!({"memory":{"dream_idle_seconds": 1}}))));
+    let (memory, dream) =
+        crate::services::open_memory_with_dream(config.clone(), f.storage.memory_db.clone())
+            .await
+            .unwrap();
+    let dream = crate::services::dream::DreamService::new(
+        config.as_ref(),
+        dream,
+        f.provider.clone(),
+        Arc::new(Cache),
+    )
+    .unwrap();
+    let owner = f.owner(f.agents.clone());
+    let sid = "released-dream-file";
+    owner.create(create(sid), &f.cancel).await.unwrap();
+    for _ in 0..2 {
+        let live = owner.core.live(sid).unwrap();
+        let bus = Arc::downgrade(&live.bus);
+        let state = Arc::downgrade(&live.state);
+        let control = Arc::new(agent::SessionControl::default());
+        let events: Arc<dyn EventSink> = live.bus.clone();
+        super::super::native::attach_dream(
+            &dream,
+            &control,
+            sid.into(),
+            true,
+            live.files.clone(),
+            Arc::downgrade(&events),
+        );
+        drop(events);
+        assert!(control.dream.get().is_some());
+        control.dream.get().unwrap().begin_rewind().unwrap().fence();
+        live.control.lock().unwrap().native = Some(control.clone());
+        let weak_control = Arc::downgrade(&control);
+        drop(control);
+        drop(live);
+        assert!(owner.release(sid, &f.cancel).await.unwrap().0);
+        assert!(
+            bus.upgrade().is_none()
+                && state.upgrade().is_none()
+                && weak_control.upgrade().is_none()
+        );
+        owner.resume(sid, None, &f.cancel).await.unwrap();
+    }
+    owner.shutdown().await.unwrap();
+    memory.shutdown.shutdown().await.unwrap();
+    f.close().await;
+}
