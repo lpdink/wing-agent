@@ -18,7 +18,7 @@ use crate::{
     config, provider,
 };
 
-use super::super::new_with_config_service;
+use super::super::new_with_config_service_and_aside_metrics;
 use super::*;
 
 #[derive(Clone)]
@@ -258,6 +258,13 @@ fn config_text(port: u16, path: &str) -> String {
   - id: second
     name: test/second
     capabilities: {{vision: true}}
+- name: invalid-route
+  protocol: openai
+  base_url: 'http://['
+  api_key: probe-key
+  models:
+  - id: invalid-route-model
+    name: test/invalid
 agents:
 - name: default
   model: test
@@ -279,25 +286,56 @@ fn request(fixture: &Fixture, snapshot: AgentRequestSnapshot, id: &str) -> Aside
     }
 }
 
+fn session(fixture: &Fixture, settings: AgentSettings) -> AgentSession {
+    AgentSession {
+        session_id: SID.into(),
+        settings,
+        history: fixture.log.clone(),
+        memory: None,
+        files: Arc::new(Files(fixture.temp.path().into())),
+        events: fixture.bus.clone(),
+    }
+}
+
 async fn open(
     factory: &dyn AgentFactory,
     fixture: &Fixture,
     settings: AgentSettings,
 ) -> Box<dyn Agent> {
     factory
-        .open(
-            AgentSession {
-                session_id: SID.into(),
-                settings,
-                history: fixture.log.clone(),
-                memory: None,
-                files: Arc::new(Files(fixture.temp.path().into())),
-                events: fixture.bus.clone(),
-            },
-            &CancellationToken::new(),
-        )
+        .open(session(fixture, settings), &CancellationToken::new())
         .await
         .unwrap()
+}
+
+struct HydrationGate {
+    history: Arc<Disk>,
+    entered: Notify,
+    release: Semaphore,
+}
+
+#[async_trait]
+impl HistoryLog for HydrationGate {
+    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+        self.entered.notify_one();
+        self.release.acquire().await.unwrap().forget();
+        self.history.records(cancel).await
+    }
+    async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
+        self.history.append(records, cancel).await
+    }
+    async fn read_aux(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Document>> {
+        self.history.read_aux(key, cancel).await
+    }
+    async fn write_aux(&self, key: &str, data: Document, cancel: &CancellationToken) -> Result<()> {
+        self.history.write_aux(key, data, cancel).await
+    }
+    async fn delete_aux(&self, key: &str, cancel: &CancellationToken) -> Result<()> {
+        self.history.delete_aux(key, cancel).await
+    }
+    async fn seal(&self) -> Result<()> {
+        self.history.seal().await
+    }
 }
 
 fn without_cache_control(mut value: Value) -> Value {
@@ -397,8 +435,11 @@ async fn real_loopback() {
             fail_spill: false,
         }),
     };
-    let factory = new_with_config_service(make_deps(), service.clone()).unwrap();
-    let refresh_factory = Factory::new(make_deps(), Some(service.clone()));
+    let metrics = Arc::new(aside::Metrics::default());
+    let factory =
+        new_with_config_service_and_aside_metrics(make_deps(), service.clone(), metrics.clone())
+            .unwrap();
+    let refresh_factory = Factory::new(make_deps(), Some(service.clone()), Arc::default());
     tokio::fs::write(path.join("rules.md"), "prior rule 红\r\n")
         .await
         .unwrap();
@@ -420,6 +461,18 @@ async fn real_loopback() {
     let mut retry_runtime =
         runtime_for_refresh(refresh_factory, &refresh_fixture, settings.clone(), &token).await;
     let retry_frozen = retry_runtime.control.request_snapshot().unwrap();
+    let before_invalid = agent.control().request_snapshot().unwrap();
+    let mut invalid = settings.clone();
+    invalid.model = previous.model("invalid-route-model").unwrap();
+    let error = agent.configure(invalid, &token).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidInput);
+    assert!(error.detail.contains("base_url"));
+    let after_invalid = agent.control().request_snapshot().unwrap();
+    assert!(Arc::ptr_eq(
+        &before_invalid.prefix.messages,
+        &after_invalid.prefix.messages
+    ));
+    assert_eq!(after_invalid.model.provider_name, "test-provider");
     let mut input = fixture.input("initial");
     let mut png = std::io::Cursor::new(Vec::new());
     image::DynamicImage::new_rgb8(1, 1)
@@ -521,10 +574,27 @@ async fn real_loopback() {
         &retry_frozen.prefix.messages
     ));
     assert!(Arc::ptr_eq(&previous, &boot.source.snapshot().unwrap()));
+    let paused_log = Arc::new(HydrationGate {
+        history: refresh_fixture.log.clone(),
+        entered: Notify::new(),
+        release: Semaphore::new(0),
+    });
+    let mut opening = session(&refresh_fixture, settings.clone());
+    opening.history = paused_log.clone();
+    let opening_factory = factory.clone();
+    let open_task = tokio::spawn(async move {
+        opening_factory
+            .open(opening, &CancellationToken::new())
+            .await
+    });
+    paused_log.entered.notified().await;
     tokio::fs::write(&config_path, config_text(server.port, "/hot"))
         .await
         .unwrap();
     assert!(service.reload().await.unwrap().ok);
+    paused_log.release.add_permits(1);
+    let open_result = open_task.await.unwrap();
+    assert!(matches!(open_result, Err(error) if error.kind == ErrorKind::Conflict));
     let hot = boot.source.snapshot().unwrap();
     assert!(!Arc::ptr_eq(&hot, &previous));
     assert!(Arc::ptr_eq(&hot, &boot.source.snapshot().unwrap()));
@@ -544,6 +614,7 @@ async fn real_loopback() {
         &refreshed.prefix.tools,
         &retry_frozen.prefix.tools
     ));
+    cancel_preparing_configuration(&mut retry_runtime, settings.clone()).await;
     force_failed_switches(agent.as_mut(), &settings, &old_parts, &token).await;
     settings.model = hot.model("second").unwrap();
     settings.reasoning_effort = None;
@@ -602,6 +673,17 @@ async fn real_loopback() {
     );
     reopened.close().await.unwrap();
     live_turn_and_sides(&mut server, &factory, &fixture, db.as_ref()).await;
+    assert_eq!(
+        metrics.snapshot("btw"),
+        aside::Counts {
+            started: 11,
+            success: 7,
+            error: 2,
+            cancelled: 2
+        }
+    );
+    assert_eq!(metrics.snapshot("dream").started, 0);
+    assert_eq!(metrics.snapshot("other").started, 0);
     actual_provider.shutdown.shutdown().await.unwrap();
     server.stop().await;
 }
@@ -786,6 +868,9 @@ async fn failures(
         .unwrap();
     assert_eq!(retry["content"], "after retry");
     assert_eq!(server.next().await, server.next().await);
+    assert!(event_rows(fixture, "retry").iter().any(|event| {
+        event["type"] == "notice" && event["message"].as_str().unwrap().contains("attempt 2")
+    }));
     assert_eq!(db.head(SID), head);
     assert_eq!(
         event_rows(fixture, "retry")
@@ -832,6 +917,21 @@ async fn failures(
         event_rows(fixture, "cancel-ledger").last().unwrap()["type"],
         "aside_done"
     );
+
+    let cache_entered = Arc::new(Notify::new());
+    *db.pause.lock().unwrap() = Some(cache_entered.clone());
+    server.replies([Reply::text("answer after receiver drops", 170, 151)]);
+    let caller = factory.clone();
+    let input = request(fixture, snapshot(), "drop-ledger");
+    let task = tokio::spawn(async move { caller.aside(input, CancellationToken::new()).await });
+    server.next().await;
+    cache_entered.notified().await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    wait_event(fixture, "drop-ledger", "aside_done").await;
+    let done = event_rows(fixture, "drop-ledger").pop().unwrap();
+    assert_eq!(done["content"], "answer after receiver drops");
+    assert!(!done.contains_key("cache_expected_tokens"));
 
     db.reject.store(true, Ordering::Release);
     server.replies([Reply::text("ledger unavailable", 170, 151)]);
@@ -1008,4 +1108,29 @@ fn assert_last_cache_marker(body: &Value) {
         })
         .collect();
     assert_eq!(marked, [messages.len() - 1]);
+}
+
+async fn cancel_preparing_configuration(runtime: &mut Runtime, mut settings: AgentSettings) {
+    settings.append_system_prompt = Some("uninstalled".into());
+    let workers = runtime.factory.workers.clone();
+    let busy = workers.acquire_many_owned(2).await.unwrap();
+    let control = runtime.control.clone();
+    let previous = control.request_snapshot().unwrap();
+    let cancel = CancellationToken::new();
+    {
+        let mut preparation =
+            Box::pin(runtime.refresh_request_configuration(Some(settings), &cancel));
+        assert!(futures_util::poll!(&mut preparation).is_pending());
+        cancel.cancel();
+        assert_eq!(preparation.await.unwrap_err().kind, ErrorKind::Cancelled);
+    }
+    assert!(Arc::ptr_eq(
+        &control.request_snapshot().unwrap().prefix.messages,
+        &previous.prefix.messages
+    ));
+    drop(busy);
+    runtime
+        .refresh_request_configuration(None, &CancellationToken::new())
+        .await
+        .unwrap();
 }

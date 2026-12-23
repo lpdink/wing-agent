@@ -1,4 +1,11 @@
-use std::{collections::HashMap, sync::Mutex, time::Instant};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -21,16 +28,60 @@ const MAX_ASIDES: usize = 64;
 const MAX_QUESTION_BYTES: usize = 16 * 1024 * 1024;
 const BTW: &str = "btw";
 
+/// Process-local counters for the BASE `btw`, `dream` and `other` metric labels.
+#[derive(Default)]
+pub struct Metrics {
+    btw: Counters,
+    dream: Counters,
+    other: Counters,
+}
+
+#[derive(Default)]
+struct Counters {
+    started: AtomicU64,
+    success: AtomicU64,
+    error: AtomicU64,
+    cancelled: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Counts {
+    pub started: u64,
+    pub success: u64,
+    pub error: u64,
+    pub cancelled: u64,
+}
+
+impl Metrics {
+    pub fn snapshot(&self, purpose: &str) -> Counts {
+        let counters = self.counters(purpose);
+        Counts {
+            started: counters.started.load(Ordering::Relaxed),
+            success: counters.success.load(Ordering::Relaxed),
+            error: counters.error.load(Ordering::Relaxed),
+            cancelled: counters.cancelled.load(Ordering::Relaxed),
+        }
+    }
+
+    fn counters(&self, purpose: &str) -> &Counters {
+        match purpose {
+            BTW => &self.btw,
+            "dream" => &self.dream,
+            _ => &self.other,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Admission(Mutex<HashMap<String, Vec<String>>>);
 
-struct Reservation<'a> {
-    admission: &'a Admission,
-    context: &'a RequestContext,
+struct Reservation {
+    admission: Arc<Admission>,
+    context: Arc<RequestContext>,
 }
 
 impl Admission {
-    fn reserve<'a>(&'a self, context: &'a RequestContext) -> Result<Reservation<'a>> {
+    fn reserve(self: &Arc<Self>, context: Arc<RequestContext>) -> Result<Reservation> {
         let mut active = self.0.lock().expect("aside admission lock");
         if active
             .get(&context.session_id)
@@ -49,13 +100,13 @@ impl Admission {
             .or_default()
             .push(context.request_id.clone());
         Ok(Reservation {
-            admission: self,
+            admission: self.clone(),
             context,
         })
     }
 }
 
-impl Drop for Reservation<'_> {
+impl Drop for Reservation {
     fn drop(&mut self) {
         let mut active = self.admission.0.lock().expect("aside admission lock");
         let ids = active
@@ -68,22 +119,23 @@ impl Drop for Reservation<'_> {
     }
 }
 
-struct Events<'a> {
-    context: &'a RequestContext,
-    sink: &'a dyn EventSink,
-    purpose: &'a str,
+struct Events {
+    context: Arc<RequestContext>,
+    sink: Arc<dyn EventSink>,
+    purpose: String,
+    metrics: Arc<Metrics>,
     terminal: bool,
     publication_failed: bool,
 }
 
-impl Events<'_> {
+impl Events {
     fn emit(&mut self, kind: &str, mut fields: Document) {
         if kind.starts_with("aside_") {
             fields.insert("purpose".into(), json!(self.purpose));
         }
         let result = self
             .sink
-            .publish(Audience::Session, event(self.context, kind, fields));
+            .publish(Audience::Session, event(&self.context, kind, fields));
         if let Err(error) = result
             && (!self.publication_failed || self.terminal)
         {
@@ -92,16 +144,41 @@ impl Events<'_> {
         }
     }
 
-    fn failed(&mut self, message: &str) {
+    fn done(&mut self, fields: Document) {
         self.terminal = true;
-        self.emit("aside_failed", object(json!({"message": message})));
+        self.metrics
+            .counters(&self.purpose)
+            .success
+            .fetch_add(1, Ordering::Relaxed);
+        self.emit("aside_done", fields);
+    }
+
+    fn failed(&mut self, error: GatewayError) -> GatewayError {
+        self.terminal = true;
+        let counters = self.metrics.counters(&self.purpose);
+        let error = if error.kind == ErrorKind::Cancelled {
+            counters.cancelled.fetch_add(1, Ordering::Relaxed);
+            interrupted()
+        } else {
+            counters.error.fetch_add(1, Ordering::Relaxed);
+            error
+        };
+        self.emit("aside_failed", object(json!({"message": error.detail})));
+        if error.kind == ErrorKind::Cancelled {
+            error
+        } else {
+            GatewayError::new(
+                ErrorKind::Internal,
+                format!("aside failed: {}", error.detail),
+            )
+        }
     }
 }
 
-impl Drop for Events<'_> {
+impl Drop for Events {
     fn drop(&mut self) {
         if !self.terminal {
-            self.failed("interrupted");
+            self.failed(interrupted());
         }
     }
 }
@@ -119,7 +196,7 @@ pub(super) async fn run(
         files,
         events,
     } = input;
-    let purpose = purpose.as_deref().unwrap_or(BTW);
+    let purpose = purpose.unwrap_or_else(|| BTW.into());
     let question = question.trim_matches(python_space);
     if question.is_empty() {
         return Err(invalid("aside question must not be empty"));
@@ -135,14 +212,21 @@ pub(super) async fn run(
             "request_id must be 1–64 ASCII letters, digits, underscores or hyphens",
         ));
     }
-    let _reservation = factory.asides.reserve(&context)?;
+    let context = Arc::new(context);
+    let reservation = factory.asides.reserve(context.clone())?;
     let mut events = Events {
-        context: &context,
+        context: context.clone(),
+        sink: events,
         purpose,
-        sink: events.as_ref(),
+        metrics: factory.aside_metrics.clone(),
         terminal: false,
         publication_failed: false,
     };
+    events
+        .metrics
+        .counters(&events.purpose)
+        .started
+        .fetch_add(1, Ordering::Relaxed);
     let token = cancel.child_token();
     let _stop_on_drop = token.clone().drop_guard();
     events.emit("aside_started", Document::new());
@@ -154,7 +238,7 @@ pub(super) async fn run(
         tail: Some(ModelMessage {
             uuid: None,
             content: ModelContent::User {
-                text: tail(purpose, question),
+                text: tail(&events.purpose, question),
                 media: Vec::new(),
                 origin_session_id: None,
             },
@@ -167,23 +251,45 @@ pub(super) async fn run(
         stream: true,
         cache_probe: true,
     };
-    let generation = match generate(factory, request, &token, &mut events).await {
-        Ok(generation) => generation,
-        Err(error) => {
-            if error.kind == ErrorKind::Cancelled {
-                events.failed("interrupted");
-                return Err(interrupted());
-            }
-            events.failed(&error.detail);
-            return Err(GatewayError::new(
-                ErrorKind::Internal,
-                format!("aside failed: {}", error.detail),
-            ));
-        }
-    };
+    let generation = generate(factory, request, &token, &mut events)
+        .await
+        .map_err(|error| events.failed(error))?;
     let duration = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let factory = factory.clone();
+    let attribution = Attribution {
+        model,
+        provider,
+        duration,
+    };
+    // Once the provider has settled, dropping the response receiver cannot discard the answer.
+    tokio::spawn(async move {
+        let _reservation = reservation;
+        finish(&factory, events, generation, attribution, &token).await
+    })
+    .await
+    .map_err(|_| GatewayError::new(ErrorKind::Internal, "aside finalizer failed"))?
+}
+
+struct Attribution {
+    model: String,
+    provider: String,
+    duration: u64,
+}
+
+async fn finish(
+    factory: &Factory,
+    mut events: Events,
+    generation: Generation,
+    attribution: Attribution,
+    cancel: &CancellationToken,
+) -> Result<Document> {
+    let Attribution {
+        model,
+        provider,
+        duration,
+    } = attribution;
     let usage = generation.usage;
-    let request_id = context.request_id.clone();
+    let request_id = events.context.request_id.clone();
     let event_model = model.clone();
     let display_usage = usage.clone();
     let output = compute(&factory.workers, &CancellationToken::new(), move || {
@@ -196,31 +302,22 @@ pub(super) async fn run(
         )
     })
     .await;
-    let (mut response, mut done) = match output {
-        Ok(output) => output,
-        Err(error) => {
-            events.failed(&error.detail);
-            return Err(GatewayError::new(
-                ErrorKind::Internal,
-                format!("aside failed: {}", error.detail),
-            ));
-        }
-    };
+    let (mut response, mut done) = output.map_err(|error| events.failed(error))?;
     if !generation.parts.is_empty()
         && (usage.prompt_tokens != 0 || usage.completion_tokens != 0)
         && !cancel.is_cancelled()
     {
         let observation = CacheObservation {
-            session_id: context.session_id.clone(),
+            session_id: events.context.session_id.clone(),
             parts: generation.parts,
-            purpose: format!("aside:{purpose}"),
+            purpose: format!("aside:{}", events.purpose),
             model,
             provider,
             prompt_tokens: usage.prompt_tokens,
             cached_tokens: usage.cached_tokens,
             advance_head: false,
         };
-        match factory.deps.cache.record(observation, &cancel).await {
+        match factory.deps.cache.record(observation, cancel).await {
             Ok(Some(mut record)) => {
                 if let Some(expected) = record.shift_remove("expected") {
                     done.insert("cache_expected_tokens".into(), expected.clone());
@@ -241,8 +338,7 @@ pub(super) async fn run(
             }
         }
     }
-    events.terminal = true;
-    events.emit("aside_done", done);
+    events.done(done);
     Ok(response)
 }
 
@@ -256,7 +352,7 @@ async fn generate(
     factory: &Factory,
     request: ModelRequest,
     cancel: &CancellationToken,
-    events: &mut Events<'_>,
+    events: &mut Events,
 ) -> Result<Generation> {
     let mut call = tokio::select! {
         biased;
@@ -272,7 +368,12 @@ async fn generate(
             frame => frame?,
         };
         match frame {
-            ModelFrame::AttemptStarted(_) => {
+            ModelFrame::AttemptStarted(attempt) => {
+                if attempt > 1 && !cancel.is_cancelled() {
+                    events.emit("notice", object(json!({
+                        "level": "warning", "message": format!("Aside provider request is retrying (attempt {attempt}).")
+                    })));
+                }
                 latest = Usage::default();
                 stop_reason = None;
                 completed = None;

@@ -1,6 +1,6 @@
 //! Session-owned agent turn execution and model request projection.
 
-mod aside;
+pub mod aside;
 mod control;
 mod history;
 mod prompt;
@@ -43,16 +43,25 @@ const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INPUTS: usize = 1024;
 
 pub fn new(deps: AgentDependencies) -> Result<Arc<dyn AgentFactory>> {
-    Ok(Arc::new(Factory::new(deps, None)))
+    Ok(Arc::new(Factory::new(deps, None, Arc::default())))
 }
 
 /// Uses the same configuration service already booted by the composition root.
 pub fn new_with_config_service(
-    mut deps: AgentDependencies,
+    deps: AgentDependencies,
     config: Arc<crate::config::ConfigService>,
 ) -> Result<Arc<dyn AgentFactory>> {
+    new_with_config_service_and_aside_metrics(deps, config, Arc::default())
+}
+
+/// Installs process-local aside counters that the metrics owner can read without blocking.
+pub fn new_with_config_service_and_aside_metrics(
+    mut deps: AgentDependencies,
+    config: Arc<crate::config::ConfigService>,
+    aside_metrics: Arc<aside::Metrics>,
+) -> Result<Arc<dyn AgentFactory>> {
     deps.config = config.clone();
-    Ok(Arc::new(Factory::new(deps, Some(config))))
+    Ok(Arc::new(Factory::new(deps, Some(config), aside_metrics)))
 }
 
 #[derive(Clone)]
@@ -61,18 +70,21 @@ struct Factory {
     workers: Arc<Semaphore>,
     config_service: Option<Arc<crate::config::ConfigService>>,
     asides: Arc<aside::Admission>,
+    aside_metrics: Arc<aside::Metrics>,
 }
 
 impl Factory {
     fn new(
         deps: AgentDependencies,
         config_service: Option<Arc<crate::config::ConfigService>>,
+        aside_metrics: Arc<aside::Metrics>,
     ) -> Self {
         Self {
             deps: Arc::new(deps),
             workers: Arc::new(Semaphore::new(2)),
             config_service,
             asides: Arc::default(),
+            aside_metrics,
         }
     }
 }
@@ -102,7 +114,7 @@ impl AgentFactory for Factory {
     ) -> Result<Box<dyn Agent>> {
         check_cancel(cancel)?;
         let (config, generation) = self.configuration()?;
-        config.provider(&session.settings.model.provider_name)?;
+        self.check_provider(config.as_ref(), &session.settings.model.provider_name)?;
         let steer = prompt::steer(config.as_ref());
         let tools = self.resolve_tools(&session.settings)?;
         let prompt = self
@@ -135,6 +147,8 @@ impl AgentFactory for Factory {
             fenced: false,
         };
         runtime.install_history(history, cancel).await?;
+        self.check_generation(generation)?;
+        check_cancel(cancel)?;
         Ok(Box::new(runtime))
     }
 

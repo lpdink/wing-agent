@@ -1,19 +1,23 @@
 use std::{
     collections::HashSet,
     fs::OpenOptions,
+    future::Future,
     io::Read,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use chrono::{DateTime, Local};
+use reqwest::{Url, header::HeaderValue};
 use serde::Deserialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::boundary::{
     CancellationToken, ErrorKind, GatewayError, Result,
     agent::{AgentControl, AgentSettings},
-    config::ConfigSnapshot,
+    config::{ConfigSnapshot, ProviderProtocol},
     model::{CachePart, CacheSource, ModelContent, ModelMessage},
 };
 
@@ -73,6 +77,71 @@ impl Factory {
         Ok(())
     }
 
+    pub(super) fn check_provider(&self, config: &dyn ConfigSnapshot, name: &str) -> Result<()> {
+        let provider = config.provider(name)?;
+        if self.config_service.is_none() {
+            return Ok(());
+        }
+
+        // Keep data-only rejection aligned with S5 Transport::new until it exposes preflight.
+        let invalid = |field| {
+            GatewayError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid upstream provider configuration ({field})"),
+            )
+        };
+        let url = Url::parse(&provider.base_url).map_err(|_| invalid("base_url"))?;
+        if !matches!(url.scheme(), "http" | "https")
+            || url.host().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.cannot_be_a_base()
+        {
+            return Err(invalid("base_url"));
+        }
+        HeaderValue::from_str(&provider.api_key).map_err(|_| invalid("api_key"))?;
+        let options = &provider.options;
+        if provider.protocol == ProviderProtocol::Anthropic {
+            if let Some(version) = options.get("anthropic_version").and_then(Value::as_str) {
+                HeaderValue::from_str(version).map_err(|_| invalid("anthropic_version"))?;
+            }
+        } else if config
+            .effective()
+            .get("user_agent")
+            .and_then(|value| value["preset"].as_str())
+            .is_some_and(|preset| !matches!(preset, "opencode" | "qwen-code"))
+        {
+            return Err(invalid("user_agent.preset"));
+        }
+        if let Some(connections) = options
+            .get("max_connections")
+            .filter(|value| !value.is_null())
+            && connections
+                .as_u64()
+                .and_then(|value| usize::try_from(value).ok())
+                .is_none_or(|value| !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&value))
+        {
+            return Err(invalid("max_connections"));
+        }
+        if options
+            .get("max_retries")
+            .and_then(Value::as_i64)
+            .is_some_and(|value| value >= i64::from(u32::MAX))
+        {
+            return Err(invalid("max_retries"));
+        }
+        for field in ["timeout_first_chunk", "timeout_total", "max_retry_delay"] {
+            if let Some(seconds) = options.get(field).and_then(Value::as_f64)
+                && Duration::try_from_secs_f64(seconds.max(0.0))
+                    .ok()
+                    .is_none_or(|duration| duration.as_secs() > i32::MAX as u64)
+            {
+                return Err(invalid(field));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn load_prompt(
         &self,
         settings: &AgentSettings,
@@ -80,21 +149,24 @@ impl Factory {
         cancel: &CancellationToken,
     ) -> Result<Prompt> {
         let settings = settings.clone();
-        if let Some(service) = &self.config_service {
-            let resources = service
-                .load_resources(
-                    settings.workspace.clone(),
-                    settings.skill_patterns.clone(),
-                    settings.rule_patterns.clone(),
-                )
-                .await?;
-            check_cancel(cancel)?;
-            return compute(&self.workers, cancel, move || {
-                from_resources(&settings, resources, generation)
-            })
-            .await;
-        }
-        compute(&self.workers, cancel, move || load_from_paths(&settings)).await
+        wait_for_preparation(cancel, async {
+            if let Some(service) = &self.config_service {
+                let resources = service
+                    .load_resources(
+                        settings.workspace.clone(),
+                        settings.skill_patterns.clone(),
+                        settings.rule_patterns.clone(),
+                    )
+                    .await?;
+                compute(&self.workers, cancel, move || {
+                    from_resources(&settings, resources, generation)
+                })
+                .await
+            } else {
+                compute(&self.workers, cancel, move || load_from_paths(&settings)).await
+            }
+        })
+        .await
     }
 }
 
@@ -113,20 +185,27 @@ impl Runtime {
             return Ok(());
         }
         let steer = steer(config.as_ref());
-        let (mut settings, tools) = if let Some(settings) = incoming {
-            validate_model(config.as_ref(), &self.settings, &settings)?;
-            let tools = self.factory.resolve_tools(&settings)?;
-            (settings, tools)
+        let mut settings = incoming.unwrap_or_else(|| self.settings.clone());
+        let changed_model = validate_model(config.as_ref(), &self.settings, &settings)?;
+        if new_generation || changed_model {
+            self.factory
+                .check_provider(config.as_ref(), &settings.model.provider_name)?;
+        }
+        let tools = if settings.tool_refs == self.settings.tool_refs {
+            self.tools.clone()
         } else {
-            (self.settings.clone(), self.tools.clone())
+            self.factory.resolve_tools(&settings)?
         };
         if self.settings.workspace != settings.workspace
             && let Some(workspace) = settings.workspace.take()
         {
             settings.workspace = Some(
-                compute(&self.factory.workers, cancel, move || {
-                    validate_workspace(workspace)
-                })
+                wait_for_preparation(
+                    cancel,
+                    compute(&self.factory.workers, cancel, move || {
+                        validate_workspace(workspace)
+                    }),
+                )
                 .await?,
             );
         }
@@ -141,12 +220,15 @@ impl Runtime {
                 .factory
                 .load_prompt(&settings, generation, cancel)
                 .await?;
-            let system = prompt.message();
-            let messages = compute(&self.factory.workers, cancel, move || {
-                Ok(std::iter::once(system)
-                    .chain(current.iter().skip(1).cloned())
-                    .collect())
-            })
+            let (prompt, messages) = wait_for_preparation(
+                cancel,
+                compute(&self.factory.workers, cancel, move || {
+                    let messages = std::iter::once(prompt.message())
+                        .chain(current.iter().skip(1).cloned())
+                        .collect();
+                    Ok((prompt, messages))
+                }),
+            )
             .await?;
             (Some(prompt), messages)
         } else {
@@ -173,18 +255,29 @@ pub(super) fn steer(config: &dyn ConfigSnapshot) -> bool {
         .unwrap_or(true)
 }
 
+async fn wait_for_preparation<T>(
+    cancel: &CancellationToken,
+    prepare: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(super::cancelled()),
+        result = prepare => result,
+    }
+}
+
 fn validate_model(
     config: &dyn ConfigSnapshot,
     old: &AgentSettings,
     settings: &AgentSettings,
-) -> Result<()> {
+) -> Result<bool> {
     let model = &settings.model;
     let old = &old.model;
     if model.model_id == old.model_id
         && model.provider_name == old.provider_name
         && model.model_name == old.model_name
     {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(id) = &model.model_id {
         let configured = config.model(id)?;
@@ -197,8 +290,7 @@ fn validate_model(
             ));
         }
     }
-    config.provider(&model.provider_name)?;
-    Ok(())
+    Ok(true)
 }
 
 fn validate_workspace(workspace: PathBuf) -> Result<PathBuf> {
