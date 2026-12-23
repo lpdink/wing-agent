@@ -1,0 +1,92 @@
+[
+  {
+    "path": "/api/memory/list",
+    "request": "{\"offset\":18446744073709551616}",
+    "status": 400,
+    "response": {
+      "error": "bad_request",
+      "detail": "offset must be an integer from 0 to 9223372036854775807."
+    }
+  },
+  {
+    "path": "/api/memory/list",
+    "request": "{\"offset\":-36893488147419103232}",
+    "status": 400,
+    "response": {
+      "error": "bad_request",
+      "detail": "offset must be an integer from 0 to 9223372036854775807."
+    }
+  },
+  {
+    "path": "/api/memory/list",
+    "request": "{\"limit\":100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000}",
+    "status": 400,
+    "response": {
+      "error": "bad_request",
+      "detail": "limit must be an integer from 1 to 100."
+    }
+  },
+  {
+    "path": "/api/memory/search",
+    "request": "{\"text\":\"quartz\",\"offset\":10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000}",
+    "status": 400,
+    "response": {
+      "error": "bad_request",
+      "detail": "offset must be an integer from 0 to 9223372036854775807."
+    }
+  },
+  {
+    "path": "/api/memory/search",
+    "request": "{\"text\":\"quartz\",\"limit\":-100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000}",
+    "status": 400,
+    "response": {
+      "error": "bad_request",
+      "detail": "limit must be an integer from 1 to 100."
+    }
+  },
+  {
+    "path": "/api/memory/list",
+    "request": "{\"limit\":3.0}",
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Input should be a valid integer"
+    }
+  },
+  {
+    "path": "/api/memory/search",
+    "request": "{\"text\":\"quartz\",\"offset\":\"99999999999999999999999999999\"}",
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Input should be a valid integer"
+    }
+  },
+  {
+    "path": "/api/memory/search",
+    "request": "{\"limit\":100000000000000000000000000000000000000000000000000000000000000000000000000000000}",
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Field required"
+    }
+  },
+  {
+    "path": "/api/memory/search",
+    "request": "{\"text\":\"quartz\",\"offset\":100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000,\"unexpected\":true}",
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Extra inputs are not permitted"
+    }
+  },
+  {
+    "path": "/api/memory/list",
+    "request": "{\"offset\":true,\"limit\":18446744073709551616}",
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Input should be a valid integer"
+    }
+  }
+]

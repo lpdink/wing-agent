@@ -6,7 +6,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -1776,4 +1776,82 @@ async fn queued_downstream_done_holds_its_parent_before_any_claim() {
         .collect();
     assert_eq!(root.len(), 1);
     assert!(root[0].content.contains("latest result"));
+}
+
+#[tokio::test]
+async fn rejected_ask_revokes_pending_delivery_and_settles_before_shutdown() {
+    let (_dir, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    let gate = Gate::new("target", false);
+    *sessions.gate.lock().unwrap() = Some(gate.clone());
+    let run = Running::launch(db.clone(), &sessions).await;
+    let combined = create(&run.service, session("source", "target")).await;
+    let done_only = create(
+        &run.service,
+        json!({
+            "kind":"session", "target_session_id":"other", "source_session_id":"source", "on_events":"done"
+        }),
+    )
+    .await;
+    emit(&run.service, "ask", "source").await;
+    tokio::time::timeout(TIMEOUT, gate.entered.notified())
+        .await
+        .unwrap();
+    let rejected = run.service.clone();
+    rejected.report_rejected_ask("source").unwrap();
+    run.stop().await;
+    assert_eq!(
+        rejected.report_rejected_ask("source").unwrap_err().kind,
+        ErrorKind::Unavailable
+    );
+    let reopened = Running::launch(db, &sessions).await;
+    let failed = row(&reopened.service, id(&combined)).await;
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["last_error"], "Ask rejected before Wake handoff");
+    assert_eq!(failed["fire_count"], 0);
+    assert_eq!(
+        row(&reopened.service, id(&done_only)).await["state"],
+        "active"
+    );
+    assert!(sessions.contents().is_empty());
+    reopened.stop().await;
+}
+
+#[tokio::test]
+async fn stalled_wake_admission_allows_another_source_and_reports_loss_write_on_stop() {
+    let (_dir, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    let gate = Gate::new("target", false);
+    *sessions.gate.lock().unwrap() = Some(gate.clone());
+    let run = Running::launch(db.clone(), &sessions).await;
+    let slow = create(&run.service, session("source", "target")).await;
+    let peer = create(&run.service, session("leaf", "other")).await;
+    emit(&run.service, "ask", "source").await;
+    tokio::time::timeout(TIMEOUT, gate.entered.notified())
+        .await
+        .unwrap();
+    let start = Instant::now();
+    emit(&run.service, "done", "leaf").await;
+    let peer = until_row(&run.service, id(&peer), |row| row["state"] == "done").await;
+    assert_eq!(peer["fire_count"], 1);
+    assert_eq!(row(&run.service, id(&slow)).await["fire_count"], 0);
+    eprintln!(
+        "Wake peer settled in {:?} with first admission held",
+        start.elapsed()
+    );
+    db.sql("CREATE TRIGGER denied BEFORE UPDATE OF state ON wake_trigger WHEN NEW.state='failed' BEGIN SELECT RAISE(ABORT,'denied'); END").await;
+    assert_eq!(
+        run.service.report_rejected_ask("").unwrap_err().kind,
+        ErrorKind::InvalidInput
+    );
+    run.service.report_rejected_ask("source").unwrap();
+    run.stop.cancel();
+    let failure = tokio::time::timeout(TIMEOUT, run.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(failure.kind, ErrorKind::Unavailable);
+    assert!(run.service.error_counts()[0].1 > 0);
+    assert_eq!(sessions.contents().len(), 1);
 }

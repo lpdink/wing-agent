@@ -245,6 +245,9 @@ impl Query {
             None => None,
             Some(_) => return Err(invalid("Invalid session_id filter.")),
         };
+        let workspace = take_text(&mut fields, "workspace", None)?;
+        let model_name = take_text(&mut fields, "model_name", None)?;
+        let message_uuid = take_text(&mut fields, "message_uuid", None)?;
         let since = time_field(fields.remove("since"), "since")?;
         let until = time_field(fields.remove("until"), "until")?;
         if let (Some(since), Some(until)) = (since, until)
@@ -270,9 +273,9 @@ impl Query {
             until,
             limit,
             offset,
-            workspace: take_text(&mut fields, "workspace", None)?,
-            model_name: take_text(&mut fields, "model_name", None)?,
-            message_uuid: take_text(&mut fields, "message_uuid", None)?,
+            workspace,
+            model_name,
+            message_uuid,
         }))
     }
 }

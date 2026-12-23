@@ -129,6 +129,10 @@ impl DreamService {
         }))
     }
 
+    pub(in crate::services) fn enabled(&self) -> bool {
+        self.idle.is_some()
+    }
+
     /// Binds one loaded file-agent generation. The snapshot reader must be synchronous and cheap.
     pub fn session(
         self: &Arc<Self>,

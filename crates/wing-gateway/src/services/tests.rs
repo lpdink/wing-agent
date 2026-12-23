@@ -123,20 +123,20 @@ fn fixture_store() -> Arc<dyn SessionStore> {
     })
 }
 
-struct Worker {
+pub(super) struct Worker {
     stop: CancellationToken,
     task: JoinHandle<Result<()>>,
 }
 
 impl Worker {
-    fn start(worker: Arc<dyn BackgroundService>) -> Self {
+    pub(super) fn start(worker: Arc<dyn BackgroundService>) -> Self {
         let stop = CancellationToken::new();
         let run_stop = stop.clone();
         let task = tokio::spawn(async move { worker.run(run_stop).await });
         Self { stop, task }
     }
 
-    async fn join(self) {
+    pub(super) async fn join(self) {
         timeout(DEADLINE, self.task)
             .await
             .unwrap()
@@ -144,13 +144,13 @@ impl Worker {
             .unwrap();
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         self.stop.cancel();
         self.join().await;
     }
 }
 
-async fn request(
+pub(super) async fn request(
     router: &Router,
     method: &str,
     path: &str,
@@ -175,7 +175,7 @@ async fn request(
     (status, String::from_utf8(body.to_vec()).unwrap())
 }
 
-async fn wire(
+pub(super) async fn wire(
     router: &Router,
     method: &str,
     path: &str,
@@ -187,7 +187,7 @@ async fn wire(
     serde_json::from_str(&body).unwrap()
 }
 
-async fn subscribe(router: &Router) -> i64 {
+pub(super) async fn subscribe(router: &Router) -> i64 {
     let result = wire(
         router,
         "POST",
@@ -200,7 +200,7 @@ async fn subscribe(router: &Router) -> i64 {
     result["wake"]["id"].as_i64().unwrap()
 }
 
-async fn settled(router: &Router, id: i64) -> Value {
+pub(super) async fn settled(router: &Router, id: i64) -> Value {
     timeout(DEADLINE, async {
         loop {
             let result = wire(
@@ -782,4 +782,107 @@ async fn archive_finishing_during_maintenance_drain_cancels_both_wake_directions
         .unwrap();
     audit.join().await;
     assembly.memory.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn disabled_memory_workers_need_no_history_root_and_cannot_be_assembled_twice() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = crate::boundary::config::Paths {
+        core: temp.path().join("core"),
+        sessions: temp.path().join("sessions"),
+    };
+    let stop = CancellationToken::new();
+    let storage = Arc::new(
+        crate::storage::open(paths.clone(), stop.clone())
+            .await
+            .unwrap(),
+    );
+    let config = ops_fixtures::config_from(
+        json!({"memory":{"index_history":false,"dream_idle_seconds":null}})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    let (memory, handle) = open_memory_with_handle(config.clone(), storage.memory_db.clone())
+        .await
+        .unwrap();
+    let reads = wake_fixtures::FileDb::read_only(&paths.core.join("wing.db"));
+    let ops = Ops::new(config.clone(), storage.db.clone(), reads).unwrap();
+    let sessions = wake_fixtures::Sessions::standard();
+    let dependencies = || ServiceDependencies {
+        config: config.clone(),
+        database: storage.db.clone(),
+        history: storage.history.clone(),
+        provider: Arc::new(ops_fixtures::UnusedPorts),
+        wake_sessions: sessions.clone(),
+        maintenance: Arc::new(ops_fixtures::MaintenanceSessions {
+            evicted: Semaphore::new(0),
+            archived: Semaphore::new(0),
+            flushed: false.into(),
+        }),
+        memory: memory.port.clone(),
+    };
+    let terminal = Arc::new(UnusedTerminal);
+    let assembly = || ServiceAssembly {
+        storage: storage.clone(),
+        sessions_root: temp.path().join("missing"),
+        memory: handle.clone(),
+        cache: crate::provider::cache_ledger(storage.db.clone()),
+        ops: ops.clone(),
+        metrics_source: ops_fixtures::live(),
+        terminals: Some(terminal.clone()),
+    };
+    let wake = new_wake(config.clone(), storage.db.clone()).unwrap();
+    let taken = new_wake(config.clone(), storage.db.clone()).unwrap();
+    taken.attach_sessions(sessions.clone()).unwrap();
+    let result = assemble(dependencies(), taken, assembly()).await;
+    assert_eq!(result.err().unwrap().kind, ErrorKind::Conflict);
+    let services = assemble(dependencies(), wake, assembly()).await.unwrap();
+    let bound = services.operational().unwrap();
+    assert_eq!(
+        bound
+            .maintenance
+            .bind_terminals(terminal.clone())
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    let other_wake = new_wake(config.clone(), storage.db.clone()).unwrap();
+    let result = assemble(dependencies(), other_wake, assembly()).await;
+    assert_eq!(result.err().unwrap().kind, ErrorKind::Conflict);
+    let workers = services.memory_workers().unwrap();
+    assert!(workers.trace().is_none());
+    let sample = request(&routes(services.clone()), "GET", "/metrics", None).await;
+    assert_eq!(sample.0, StatusCode::OK);
+    assert!(
+        !sample
+            .1
+            .lines()
+            .any(|line| line.starts_with("wing_memory_trace_attribution_ratio{"))
+    );
+    assert!(
+        sample
+            .1
+            .lines()
+            .any(|line| line == "wing_dream_started_total 0")
+    );
+    let stop_workers = CancellationToken::new();
+    let task = tokio::spawn({
+        let stop = stop_workers.clone();
+        async move { services.memory_workers().unwrap().run(stop).await }
+    });
+    assert!(!task.is_finished());
+    stop_workers.cancel();
+    timeout(DEADLINE, task).await.unwrap().unwrap().unwrap();
+    memory.shutdown.shutdown().await.unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+struct UnusedTerminal;
+
+#[async_trait]
+impl TerminalReaper for UnusedTerminal {
+    async fn reap(&self, _: Duration, _: &CancellationToken) -> Result<()> {
+        panic!("construction must leave terminal maintenance stopped")
+    }
 }

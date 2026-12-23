@@ -19,7 +19,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -154,10 +154,14 @@ fn report_failure(operation: &'static str, phase: &'static str, error: &GatewayE
 }
 
 struct Memory {
+    config: Arc<dyn ConfigSource>,
     db: Arc<dyn Database>,
+    reads: [AtomicU64; request::SOURCES.len()],
+    hits: [AtomicU64; request::SOURCES.len()],
     index_history: bool,
     trace_status: trace::Status,
     trace_running: Mutex<()>,
+    assembled: AtomicBool,
     ready: Mutex<bool>,
     admission: Mutex<()>,
     slots: Arc<Semaphore>,
@@ -186,11 +190,49 @@ pub async fn open_memory_with_dream(
 
 /// A domain handle for background work using the same durable Memory object as the tools.
 #[derive(Clone)]
-pub struct MemoryHandle(Arc<Memory>);
+pub struct MemoryHandle(Arc<Memory>, Arc<dyn MemoryAccess>);
 
 impl MemoryHandle {
     pub(super) fn dream(&self) -> DreamMemory {
         DreamMemory(self.0.clone())
+    }
+
+    pub(super) fn matches(
+        &self,
+        config: &Arc<dyn ConfigSource>,
+        db: &Arc<dyn Database>,
+        port: &Arc<dyn MemoryAccess>,
+    ) -> bool {
+        Arc::ptr_eq(&self.1, port)
+            && Arc::ptr_eq(&self.0.config, config)
+            && Arc::ptr_eq(&self.0.db, db)
+    }
+
+    pub(super) fn reserve_assembly(&self) -> Result<()> {
+        if self.0.stopping.is_cancelled() {
+            return Err(unavailable());
+        }
+        if self.0.assembled.swap(true, Ordering::AcqRel) {
+            return Err(GatewayError::new(
+                ErrorKind::Conflict,
+                "Memory already assembled",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn undo_assembly(&self) {
+        self.0.assembled.store(false, Ordering::Release);
+    }
+
+    pub(super) fn read_metrics(&self) -> [(&'static str, u64, u64); request::SOURCES.len()] {
+        std::array::from_fn(|i| {
+            (
+                request::SOURCES[i],
+                self.0.reads[i].load(Ordering::Relaxed),
+                self.0.hits[i].load(Ordering::Relaxed),
+            )
+        })
     }
 
     /// Use the file session root corresponding to the injected S2 history source.
@@ -236,10 +278,14 @@ pub async fn open_memory_with_handle(
         Some(_) => return Err(request::invalid("memory configuration must be an object.")),
     };
     let handle = Arc::new(Memory {
+        config,
         db,
+        reads: Default::default(),
+        hits: Default::default(),
         index_history,
         trace_status: trace::Status::new(index_history),
         trace_running: Mutex::new(()),
+        assembled: AtomicBool::new(false),
         ready: Mutex::new(false),
         admission: Mutex::new(()),
         slots: Arc::new(Semaphore::new(CAPACITY)),
@@ -250,7 +296,8 @@ pub async fn open_memory_with_handle(
         port: Arc::new(Port(handle.clone())),
         shutdown: handle.clone(),
     };
-    Ok((managed, MemoryHandle(handle)))
+    let port = managed.port.clone();
+    Ok((managed, MemoryHandle(handle, port)))
 }
 
 impl Memory {
@@ -400,13 +447,33 @@ impl MemoryAccess for Port {
 
     async fn query(&self, options: Document, cancel: &CancellationToken) -> Result<Document> {
         let request = request::Query::parse(options)?;
+        let detail = matches!(request, request::Query::Get(_));
         let owner = self.0.clone();
-        self.0
+        let result = self
+            .0
             .run(cancel, "query", false, move |conn, cancel| {
                 let warnings = owner.trace_status.warnings();
                 sql::query(conn, request, owner.index_history, &warnings, cancel)
             })
-            .await
+            .await?;
+        // Only the validated page or detail returned to the caller contributes samples.
+        if detail {
+            count_read(result.get("source"), &self.0.reads);
+        } else if let Some(Value::Array(items)) = result.get("items") {
+            for item in items {
+                count_read(item.get("source"), &self.0.hits);
+            }
+        }
+        Ok(result)
+    }
+}
+
+fn count_read(source: Option<&Value>, counters: &[AtomicU64; request::SOURCES.len()]) {
+    if let Some(index) = request::SOURCES
+        .iter()
+        .position(|&kind| source.and_then(Value::as_str) == Some(kind))
+    {
+        counters[index].fetch_add(1, Ordering::Relaxed);
     }
 }
 

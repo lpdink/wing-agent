@@ -6,7 +6,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::boundary::{Document, config::ConfigSource, provider::Usage};
+use crate::{
+    boundary::{Document, config::ConfigSource, provider::Usage},
+    services::{MemoryMetrics, Services},
+};
 
 use super::usage::{model_spec, provider_spec};
 
@@ -130,6 +133,9 @@ families! {
     CompactTokens: "wing_compaction_tokens_total", "Tokens used by compaction calls", ["mode", "kind"], Counter;
     AsideStarted: "wing_aside_started_total", "Aside generations started", ["purpose"], Counter;
     AsideFinished: "wing_aside_finished_total", "Aside generation outcomes", ["purpose", "outcome"], Counter;
+    MemoryHits: "wing_memory_hits_total", "Memory summaries returned by lists and searches", ["source"], Counter;
+    MemoryReads: "wing_memory_reads_total", "Memory details returned by ID", ["source"], Counter;
+    TraceAttribution: "wing_memory_trace_attribution_ratio", "Fraction of trace actions with recorded attribution", ["field"], Gauge;
     Recycled: "wing_ws_clients_recycled_total", "Event WS connections recycled", ["reason"], Counter;
     WsBytes: "wing_ws_outbound_bytes_total", "UTF-8 bytes sent by the event WS sender", [], Counter;
     WsFrames: "wing_ws_outbound_frames_total", "Frames sent by the event WS sender", [], Counter;
@@ -715,7 +721,7 @@ impl Metrics {
         *lag = Some((delay, lag.map_or(delay, |(_, max)| max.max(delay))));
     }
 
-    pub(super) fn render(&self, source: &dyn MetricsSource) -> String {
+    pub(super) fn render(&self, source: &dyn MetricsSource, services: Option<&Services>) -> String {
         let began = Instant::now();
         let now = source.snapshot();
         let mut live = BTreeMap::<usize, Series>::new();
@@ -786,6 +792,10 @@ impl Metrics {
             live.remove(&(family as usize));
             self.increment(Family::CollectorErrors, &[SPECS[family as usize].name], 1);
         }
+        let memory = services
+            .and_then(Services::memory_workers)
+            .map(|memory| memory.snapshot());
+        let wake_errors = services.map(|services| services.wake().error_counts());
         let mut output = String::new();
         for (index, spec) in SPECS.iter().enumerate() {
             let _ = writeln!(
@@ -796,12 +806,34 @@ impl Metrics {
                 spec.name,
                 spec.kind.name()
             );
-            let dynamic = live
+            let mut dynamic = live
                 .remove(&index)
                 .unwrap_or_else(|| self.series[index].lock().unwrap().clone());
+            if let Some(memory) = &memory {
+                add_memory_samples(index, memory, &mut dynamic);
+            }
+            if index == Family::Errors as usize
+                && let Some(counts) = wake_errors
+            {
+                for (kind, count) in counts {
+                    if count != 0 {
+                        let labels = vec!["wake".into(), kind.into()];
+                        let sample = dynamic.entry(labels).or_insert(Sample::Integer(0));
+                        if let Sample::Integer(total) = sample {
+                            *total += u128::from(count);
+                        }
+                    }
+                }
+            }
             for (labels, sample) in dynamic {
                 render_sample(&mut output, spec, &labels, sample);
             }
+        }
+        if let Some(services) = services {
+            services.wake().write_metrics(&mut output);
+        }
+        if let Some(memory) = memory {
+            let _ = memory.dream.write_prometheus(&mut output);
         }
         self.set(Family::Scrape, &[], began.elapsed().as_secs_f64());
         output
@@ -814,6 +846,36 @@ impl Metrics {
             *max = 0.;
         }
         lag
+    }
+}
+
+fn add_memory_samples(index: usize, memory: &MemoryMetrics, series: &mut Series) {
+    let mut counter = |labels: Vec<String>, count: u64| {
+        series.insert(labels, Sample::Integer(count.into()));
+    };
+    if index == Family::AsideStarted as usize {
+        counter(vec!["dream".into()], memory.dream.aside_started());
+    } else if index == Family::AsideFinished as usize {
+        for (outcome, count) in memory.dream.aside_finished() {
+            counter(vec!["dream".into(), outcome.into()], count);
+        }
+    } else if index == Family::MemoryReads as usize || index == Family::MemoryHits as usize {
+        for (source, reads, hits) in memory.reads {
+            let count = if index == Family::MemoryReads as usize {
+                reads
+            } else {
+                hits
+            };
+            counter(vec![source.into()], count);
+        }
+    } else if index == Family::TraceAttribution as usize
+        && let Some(trace) = memory.trace
+    {
+        for (field, ratio) in trace.attribution_ratios() {
+            if let Some(ratio) = ratio {
+                series.insert(vec![field.into()], Sample::Gauge(ratio));
+            }
+        }
     }
 }
 

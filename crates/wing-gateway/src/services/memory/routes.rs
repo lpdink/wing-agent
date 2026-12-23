@@ -8,7 +8,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use serde_json::{Value, json};
+use indexmap::IndexMap;
+use serde_json::{Value, json, value::RawValue};
 
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, services::MemoryAccess,
@@ -197,18 +198,44 @@ async fn body(request: Request, shape: Body) -> Result<Document, HttpError> {
     if bytes.is_empty() {
         return Err(HttpError::validation("Field required"));
     }
-    let document = match serde_json::from_slice::<Value>(&bytes) {
-        Ok(Value::Object(body)) => body,
-        Ok(Value::Null) => return Err(HttpError::validation("Field required")),
-        Ok(_) => {
+    let raw: &RawValue =
+        serde_json::from_slice(&bytes).map_err(|_| HttpError::validation("JSON decode error"))?;
+    let document = match raw.get().as_bytes()[0] {
+        b'{' => parse_object(raw, shape)?,
+        b'n' => return Err(HttpError::validation("Field required")),
+        _ => {
             return Err(HttpError::validation(
                 "Input should be a valid dictionary or object to extract fields from",
             ));
         }
-        Err(_) => return Err(HttpError::validation("JSON decode error")),
     };
     validate_body(&document, shape)?;
     Ok(document)
+}
+
+fn parse_object(raw: &RawValue, shape: Body) -> Result<Document, HttpError> {
+    let fields: IndexMap<String, &RawValue> =
+        serde_json::from_str(raw.get()).map_err(|_| HttpError::validation("JSON decode error"))?;
+    fields
+        .into_iter()
+        .map(|(key, raw)| {
+            let token = raw.get();
+            let digits = token.strip_prefix('-').unwrap_or(token);
+            let value = if matches!(shape, Body::List | Body::Search)
+                && matches!(key.as_str(), "limit" | "offset")
+                && digits.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                // Keep the integer type through request validation. An out-of-range value fails the domain check.
+                token
+                    .parse::<i64>()
+                    .map_or_else(|_| Value::from(u64::MAX), Value::from)
+            } else {
+                serde_json::from_str(token)
+                    .map_err(|_| HttpError::validation("JSON decode error"))?
+            };
+            Ok((key, value))
+        })
+        .collect()
 }
 
 async fn create(

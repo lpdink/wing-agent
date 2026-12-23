@@ -151,6 +151,7 @@ struct Loss {
 #[derive(Default)]
 struct Local {
     disabled: bool,
+    losses_closed: bool,
     checking: HashMap<Uuid, PendingCreate>,
     archives: HashMap<String, Uuid>,
     in_flight: HashMap<i64, InFlight>,
@@ -215,9 +216,19 @@ struct Metrics {
     session_failed: AtomicU64,
     timer_delivered: AtomicU64,
     timer_failed: AtomicU64,
+    write_lost: AtomicU64,
+    dispatch_failed: AtomicU64,
 }
 
 impl Metrics {
+    fn dispatch_failed(&self) {
+        self.dispatch_failed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn write_lost(&self) {
+        self.write_lost.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn count(&self, kind: Kind, delivered: bool) {
         let counter = match (kind, delivered) {
             (Kind::Session, true) => &self.session_delivered,
@@ -377,6 +388,44 @@ impl WakeService {
                 );
             }
         }
+    }
+
+    pub(super) fn error_counts(&self) -> [(&'static str, u64); 2] {
+        [
+            (
+                "write_lost",
+                self.metrics.write_lost.load(Ordering::Relaxed),
+            ),
+            (
+                "dispatch_failed",
+                self.metrics.dispatch_failed.load(Ordering::Relaxed),
+            ),
+        ]
+    }
+
+    /// Records an Ask publication rejected in S3 before the normal Wake handoff.
+    /// `Ok` confirms that the loss owner took responsibility for settlement, including revocation.
+    /// The caller still returns the original publication failure to the Ask owner.
+    pub fn report_rejected_ask(&self, session_id: &str) -> Result<()> {
+        if session_id.is_empty() || session_id.len() > MAX_SESSION_ID_BYTES {
+            return Err(invalid("wake signal requires a valid source session ID"));
+        }
+        let mut local = self.local();
+        if !self.running.load(Ordering::Acquire) || local.losses_closed || local.disabled {
+            return Err(unavailable("dispatcher cannot settle a rejected Ask"));
+        }
+        local.last_sequence += 1;
+        let through = local.last_sequence;
+        let scope = Scope {
+            source: session_id.to_owned(),
+            kind: SignalKind::Ask,
+        };
+        self.record_loss(
+            &mut local,
+            scope,
+            "Ask rejected before Wake handoff",
+            through,
+        )
     }
 
     fn local(&self) -> MutexGuard<'_, Local> {
@@ -553,6 +602,10 @@ impl WakeService {
         }
         if matches!(&result, Err(error) if error.kind == ErrorKind::WriteUncertain) {
             let state = self.store.state(id, &CancellationToken::new()).await;
+            if state.is_err() {
+                self.stall(id, "verify cancellation", result.as_ref().unwrap_err());
+            }
+            self.metrics.write_lost();
             tracing::warn!(
                 trigger_id = id,
                 ?state,
@@ -575,6 +628,7 @@ impl WakeService {
                 Ok(count)
             }
             Err(error) => {
+                self.metrics.write_lost();
                 tracing::warn!(session_id = sid, error = ?error, "wake: archive cancellation did not commit");
                 Err(error)
             }
@@ -623,11 +677,24 @@ impl WakeService {
     }
 
     fn mark_loss_through(&self, scope: Scope, reason: &'static str, through: u64) {
-        let mut local = self.local();
+        let _ = self.record_loss(&mut self.local(), scope, reason, through);
+    }
+
+    fn record_loss(
+        &self,
+        local: &mut Local,
+        scope: Scope,
+        reason: &'static str,
+        through: u64,
+    ) -> Result<()> {
+        if local.losses_closed {
+            return Err(unavailable("dispatcher cannot settle a lost signal"));
+        }
         let previous = local.losses.get(&scope);
         if previous.is_some_and(|previous| previous.through >= through) {
-            return;
+            return Ok(());
         }
+        self.metrics.dispatch_failed();
         if through == u64::MAX
             && let Some(revoked) = local.queued.remove(&scope).and_then(|flag| flag.upgrade())
         {
@@ -650,9 +717,13 @@ impl WakeService {
             reason,
             "wake signal lost"
         );
-        if !local.losses.contains_key(&scope) && local.losses.len() == LOSS_LIMIT {
+        let result = if !local.losses.contains_key(&scope) && local.losses.len() == LOSS_LIMIT {
             tracing::error!("wake disabled: signal failure ledger exceeds capacity");
             local.disable();
+            Err(GatewayError::new(
+                ErrorKind::Overloaded,
+                "wake failure ledger exceeds capacity",
+            ))
         } else {
             local.losses.insert(
                 scope,
@@ -662,13 +733,20 @@ impl WakeService {
                     through,
                 },
             );
-        }
+            Ok(())
+        };
         self.losses_changed.notify_one();
         self.timers_changed.notify_one();
         self.activity.advance();
+        result
     }
 
     fn note_stall(&self, id: i64, operation: &str, error: &GatewayError) {
+        self.metrics.write_lost();
+        self.stall(id, operation, error);
+    }
+
+    fn stall(&self, id: i64, operation: &str, error: &GatewayError) {
         tracing::error!(trigger_id = id, operation, error = ?error, "wake: trigger stalled after wing.db failure");
         let mut local = self.local();
         local.prune_activation_fences();
@@ -700,7 +778,8 @@ impl WakeService {
         let count = self
             .store
             .lost(scope.source.clone(), scope.kind, loss.reason, exclude)
-            .await?;
+            .await
+            .inspect_err(|_| self.metrics.write_lost())?;
         {
             let mut local = self.local();
             if local.losses.get(scope) == Some(&loss) {
@@ -895,7 +974,11 @@ impl BackgroundService for WakeService {
             if !stop.is_cancelled() {
                 tracing::error!(error = ?error, "wake disabled: wing.db unavailable at startup");
             }
-            self.local().disable();
+            {
+                let mut local = self.local();
+                local.disable();
+                local.losses_closed = true;
+            }
             self.running.store(true, Ordering::Release);
             drop(signals);
             self.started.notify_waiters();
@@ -912,10 +995,11 @@ impl BackgroundService for WakeService {
         let dispatch = async {
             let (_, timers) =
                 tokio::join!(self.run_signals(signals, &stop), self.run_timers(&stop),);
+            self.local().losses_closed = true;
             losses_stop.cancel();
             timers
         };
-        let (timers, _, _, _) = tokio::join!(
+        let (timers, _, _, losses) = tokio::join!(
             dispatch,
             self.run_controls(controls, &stop),
             self.run_controls(archives, &stop),
@@ -923,7 +1007,7 @@ impl BackgroundService for WakeService {
         );
         self.running.store(false, Ordering::Release);
         self.started.notify_waiters();
-        timers
+        timers.and(losses)
     }
 }
 

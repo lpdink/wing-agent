@@ -190,11 +190,13 @@ impl Status {
 
 pub struct TraceIndexer {
     worker: Worker,
+    started: CancellationToken,
 }
 
 impl TraceIndexer {
     pub(super) fn new(memory: Arc<Memory>, root: Arc<str>, source: Arc<dyn HistorySource>) -> Self {
         Self {
+            started: CancellationToken::new(),
             worker: Worker {
                 store: store::Store { memory, root },
                 source,
@@ -206,6 +208,16 @@ impl TraceIndexer {
 
     pub fn metrics(&self) -> TraceMetrics {
         self.worker.store.memory.trace_status.metrics()
+    }
+
+    pub(in crate::services) async fn wait_started(&self, stop: &CancellationToken) -> Result<()> {
+        let closing = &self.worker.store.memory.stopping;
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => Err(GatewayError::new(ErrorKind::Cancelled, "Trace startup cancelled")),
+            () = closing.cancelled() => Err(GatewayError::new(ErrorKind::Unavailable, "Memory has stopped")),
+            () = self.started.cancelled() => Ok(()),
+        }
     }
 
     async fn run_every(&self, stop: CancellationToken, period: Duration) -> Result<()> {
@@ -236,6 +248,7 @@ impl TraceIndexer {
         let mut state = State::default();
         let mut jobs = Jobs::new();
         state.publish(&worker.store.memory.trace_status);
+        self.started.cancel();
         let mut ticks = tokio::time::interval(period);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

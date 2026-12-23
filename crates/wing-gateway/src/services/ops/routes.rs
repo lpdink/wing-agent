@@ -110,11 +110,11 @@ async fn metrics(State(state): State<Routes>) -> Response {
     let source = source.clone();
     let body = tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        let mut output = metrics.render(source.as_ref());
-        if let Binding::Gateway(services) = state.binding {
-            services.wake().write_metrics(&mut output);
-        }
-        output
+        let services = match &state.binding {
+            Binding::Gateway(services) => Some(services.as_ref()),
+            Binding::Standalone(_, _) => None,
+        };
+        metrics.render(source.as_ref(), services)
     })
     .await;
     match body {

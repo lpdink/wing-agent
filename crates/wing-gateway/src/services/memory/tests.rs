@@ -802,3 +802,45 @@ async fn first_write_with_sqlite_busy_before_job_start_is_safe_to_retry() {
     );
     managed.shutdown.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn oversized_page_integers_follow_base_validation_without_touching_sqlite() {
+    #[derive(Deserialize)]
+    struct PageCase {
+        path: String,
+        request: String,
+        status: u16,
+        response: Value,
+    }
+    let cases: Vec<PageCase> =
+        serde_json::from_str(include_str!("fixtures/base-pagination.json")).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("memory.db");
+    fixture(&path);
+    let db = FileDb::open(&path);
+    let (memory, handle) = open_memory_with_handle(trace_config(false), db.clone())
+        .await
+        .unwrap();
+    let app = routes(memory.port.clone());
+    for case in cases {
+        let request = Request::post(case.path)
+            .header("content-type", "application/json")
+            .body(Body::from(case.request))
+            .unwrap();
+        let result = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(result.status().as_u16(), case.status);
+        let actual = to_bytes(result.into_body(), 8192).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&actual).unwrap(),
+            case.response
+        );
+    }
+    assert!(!*handle.0.ready.lock().await);
+    assert!(
+        handle
+            .read_metrics()
+            .iter()
+            .all(|(_, reads, hits)| *reads == 0 && *hits == 0)
+    );
+    memory.shutdown.shutdown().await.unwrap();
+}

@@ -1773,3 +1773,310 @@ async fn release_reservation_and_rewind_settle_against_dream_admission() {
     memory.shutdown.shutdown().await.unwrap();
     env.store.shutdown.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn assembled_services_share_live_memory_metrics_and_real_storage() {
+    use crate::boundary::Shutdown;
+    use crate::boundary::services::{ServiceDependencies, WakeEvents};
+    use crate::services::{
+        ServiceAssembly, assemble, new_wake, open_memory_with_handle, ops,
+        ops::tests::{MaintenanceSessions, live},
+        routes,
+        tests::{Worker as Supervised, request, settled, subscribe, wire},
+        wake::tests::{FileDb, Sessions, signal},
+    };
+    use axum::http::StatusCode;
+
+    let base = fixture();
+    let (url, mut requests, http_stop, server) =
+        start_endpoints(base["response"].as_str().unwrap().into(), None).await;
+    let mut settings = config(json!(IDLE.as_secs_f64()), url);
+    Arc::get_mut(&mut Arc::get_mut(&mut settings).unwrap().0)
+        .unwrap()
+        .effective["memory"]["index_history"] = json!(true);
+    let env = Env::new(settings).await;
+    let (files, _) = env.file(SID).await;
+    install_trace_history(&env.paths).await;
+    let core = env.paths.core.clone();
+    let provider = provider::new(env.config.clone()).unwrap();
+    let ledger = provider::cache_ledger(env.store.db.clone());
+    let (memory, handle) = open_memory_with_handle(env.config.clone(), env.store.memory_db.clone())
+        .await
+        .unwrap();
+    let storage = Arc::new(env.store);
+    let read_port = FileDb::read_only(&core.join("wing.db"));
+    let ops = ops::Ops::new(env.config.clone(), storage.db.clone(), read_port).unwrap();
+    let wake = new_wake(env.config.clone(), storage.db.clone()).unwrap();
+    let sessions = Sessions::standard();
+    let maintenance = Arc::new(MaintenanceSessions {
+        evicted: Semaphore::new(0),
+        archived: Semaphore::new(0),
+        flushed: false.into(),
+    });
+    let dependencies = || ServiceDependencies {
+        config: env.config.clone(),
+        database: storage.db.clone(),
+        history: storage.history.clone(),
+        provider: provider.port.clone(),
+        wake_sessions: sessions.clone(),
+        maintenance: maintenance.clone(),
+        memory: memory.port.clone(),
+    };
+    let assembly = |sessions_root| ServiceAssembly {
+        storage: storage.clone(),
+        sessions_root,
+        memory: handle.clone(),
+        cache: ledger.clone(),
+        ops: ops.clone(),
+        metrics_source: live(),
+        terminals: None,
+    };
+    let mut wrong = dependencies();
+    let (other, _) = open_memory_with_handle(env.config.clone(), storage.memory_db.clone())
+        .await
+        .unwrap();
+    wrong.memory = other.port;
+    let wrong = assemble(wrong, wake.clone(), assembly(env.paths.sessions.clone())).await;
+    assert_eq!(wrong.err().unwrap().kind, ErrorKind::InvalidInput);
+    other.shutdown.shutdown().await.unwrap();
+    let missing = assemble(dependencies(), wake.clone(), assembly(core.join("missing"))).await;
+    assert_eq!(missing.err().unwrap().kind, ErrorKind::Unavailable);
+    let services = assemble(
+        dependencies(),
+        wake.clone(),
+        assembly(env.paths.sessions.clone()),
+    )
+    .await
+    .unwrap();
+    let repeated = assemble(
+        dependencies(),
+        wake.clone(),
+        assembly(env.paths.sessions.clone()),
+    )
+    .await;
+    assert_eq!(repeated.err().unwrap().kind, ErrorKind::Conflict);
+    let bound = services.operational().unwrap();
+    assert!(Arc::ptr_eq(&ops, &bound.ops));
+    let app = routes(services.clone());
+    let wake_worker = Supervised::start(wake.clone());
+    let audit_worker = Supervised::start(ops.audit.clone());
+    let cancel = CancellationToken::new();
+    let without_memory = timeout(Duration::from_millis(30), services.wait_ready(&cancel)).await;
+    assert!(without_memory.is_err());
+    let stop = CancellationToken::new();
+    let memory_worker = tokio::spawn({
+        let services = services.clone();
+        let stop = stop.clone();
+        async move { services.memory_workers().unwrap().run(stop).await }
+    });
+    timeout(WAIT, services.wait_ready(&cancel))
+        .await
+        .unwrap()
+        .unwrap();
+    let workers = services.memory_workers().unwrap();
+    assert_eq!(
+        workers
+            .run(CancellationToken::new())
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    let maintenance = Supervised::start(bound.maintenance.clone());
+    let log = Arc::new(EventLog::default());
+    let session = workers
+        .dream()
+        .session(SID.into(), true, log.clone(), move || {
+            Ok(snapshot(files.clone()))
+        })
+        .unwrap();
+    turn(&session, 6);
+    let dream = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    assert_eq!(dream["model"], MODEL);
+    log.notice("记忆整理已保存 2 条。").await;
+    let trace = workers.trace().unwrap();
+    timeout(WAIT, async {
+        while trace.metrics().lagging || trace.metrics().model_total == 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let explicit = wire(
+        &app,
+        "POST",
+        "/api/memory",
+        Some(json!({
+            "summary":"Explicit assembly note", "content":"copy this across restarts"
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let id = explicit["id"].as_i64().unwrap();
+    let detail = memory
+        .port
+        .query(doc(json!({"id":id})), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(detail["content"], "copy this across restarts");
+    let list = wire(
+        &app,
+        "POST",
+        "/api/memory/list",
+        Some(json!({"sources":["dream"],"limit":1})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(list["next_offset"], 1);
+    let trace_hit = wire(
+        &app,
+        "POST",
+        "/api/memory/search",
+        Some(json!({"sources":["trace"],"text":"iolite"})),
+        StatusCode::OK,
+    )
+    .await;
+    let trace_items = trace_hit["items"].as_array().unwrap();
+    assert_eq!(trace_items.len(), 1);
+    let trace_id = trace_items[0]["id"].as_i64().unwrap();
+    let page = wire(
+        &app,
+        "GET",
+        &format!("/api/memory/{trace_id}"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(page["content"], "Assistant\nAnswer iolite and emerald");
+    wire(
+        &app,
+        "GET",
+        "/api/memory/9223372036854775807",
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let canceled = CancellationToken::new();
+    canceled.cancel();
+    assert_eq!(
+        memory
+            .port
+            .query(doc(json!({"id":id})), &canceled)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Cancelled
+    );
+
+    let wake_id = subscribe(&app).await;
+    wake.accept(signal("done", "source"), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(settled(&app, wake_id).await["fire_count"], 1);
+    let failed_id = subscribe(&app).await;
+    wake.report_rejected_ask("source").unwrap();
+    assert_eq!(settled(&app, failed_id).await["state"], "failed");
+    ops.metrics.aside_started("btw");
+    ops.metrics.aside_finished("btw", "success");
+    let (status, metrics) = request(&app, "GET", "/metrics", None).await;
+    assert_eq!(status, StatusCode::OK);
+    for sample in [
+        "wing_memory_hits_total{source=\"dream\"} 1",
+        "wing_memory_hits_total{source=\"trace\"} 1",
+        "wing_memory_hits_total{source=\"explicit\"} 0",
+        "wing_memory_reads_total{source=\"explicit\"} 1",
+        "wing_memory_reads_total{source=\"dream\"} 0",
+        "wing_memory_reads_total{source=\"trace\"} 1",
+        "wing_aside_started_total{purpose=\"dream\"} 1",
+        "wing_aside_finished_total{purpose=\"dream\",outcome=\"success\"} 1",
+        "wing_aside_finished_total{purpose=\"btw\",outcome=\"success\"} 1",
+        "wing_aside_started_total{purpose=\"other\"} 0",
+        "wing_dream_notes_total{outcome=\"inserted\"} 2",
+        "wing_wake_deliveries_total{kind=\"session\",outcome=\"delivered\"} 1",
+        "wing_wake_deliveries_total{kind=\"session\",outcome=\"failed\"} 0",
+        "wing_errors_total{component=\"wake\",kind=\"dispatch_failed\"} 1",
+    ] {
+        assert_eq!(
+            metrics.lines().filter(|line| *line == sample).count(),
+            1,
+            "{sample}"
+        );
+    }
+    for (field, ratio) in trace.metrics().attribution_ratios() {
+        let expected = format!(
+            "wing_memory_trace_attribution_ratio{{field=\"{field}\"}} {}",
+            ratio.unwrap()
+        );
+        assert!(metrics.lines().any(|line| line == expected), "{expected}");
+    }
+    for family in [
+        "wing_aside_started_total",
+        "wing_aside_finished_total",
+        "wing_dream_notes_total",
+        "wing_memory_hits_total",
+        "wing_memory_reads_total",
+        "wing_memory_trace_attribution_ratio",
+        "wing_wake_deliveries_total",
+    ] {
+        assert_eq!(
+            metrics
+                .lines()
+                .filter(|line| line.starts_with(&format!("# TYPE {family} ")))
+                .count(),
+            1
+        );
+    }
+    maintenance.stop().await;
+    stop.cancel();
+    timeout(WAIT, memory_worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    wake_worker.stop().await;
+    ops.audit.shutdown().await.unwrap();
+    audit_worker.join().await;
+    provider.shutdown.shutdown().await.unwrap();
+    memory.shutdown.shutdown().await.unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+    http_stop.cancel();
+    server.await.unwrap().unwrap();
+
+    let reopened = storage::open(env.paths, CancellationToken::new())
+        .await
+        .unwrap();
+    let memory = open_memory_with_dream(env.config, reopened.memory_db.clone())
+        .await
+        .unwrap()
+        .0;
+    let result = memory
+        .port
+        .query(doc(json!({"id":id})), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(result["content"], "copy this across restarts");
+    assert_eq!(
+        memory
+            .port
+            .query(doc(json!({"id":trace_id})), &cancel)
+            .await
+            .unwrap()["content"],
+        "Assistant\nAnswer iolite and emerald"
+    );
+    memory.shutdown.shutdown().await.unwrap();
+    reopened.shutdown.shutdown().await.unwrap();
+}
+
+async fn install_trace_history(paths: &Paths) {
+    let history = include_bytes!("../memory/trace/fixtures/history.jsonl");
+    let oracle = paths.sessions.join("oracle");
+    tokio::fs::create_dir_all(&oracle).await.unwrap();
+    tokio::fs::write(oracle.join("metadata.json"), "{}")
+        .await
+        .unwrap();
+    tokio::fs::write(oracle.join("history.jsonl"), history)
+        .await
+        .unwrap();
+}
