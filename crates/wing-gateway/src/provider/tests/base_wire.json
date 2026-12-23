@@ -1,0 +1,533 @@
+{
+  "media": {
+    "id": "8f8cbb7dcf46e0bc7d53265749a6c17d116093a6ba95e442764060c76fd4a86c",
+    "mime": "image/png",
+    "bytes": 3,
+    "width": 1,
+    "height": 1,
+    "name": null
+  },
+  "protocols": {
+    "openai": {
+      "body": {
+        "model": "wire-openai",
+        "messages": [
+          {
+            "role": "system",
+            "content": "系统"
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "[wing] comes from wing session: origin\n\nlook 🦀"
+              },
+              {
+                "type": "image_url",
+                "image_url": {
+                  "url": "data:image/png;base64,cG5n"
+                }
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": " raw \n",
+            "reasoning_content": "plan ",
+            "tool_calls": [
+              {
+                "id": "tool-id",
+                "type": "function",
+                "function": {
+                  "name": "ReadFile",
+                  "arguments": "{\"path\": \"file.txt\", \"options\": {\"latin\": 1e-05, \"中文\": [null, true, 1e+16], \"integers\": [18446744073709551614, 18446744073709551615, -9223372036854775808]}}"
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "content": "source",
+            "tool_call_id": "tool-id"
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Images read by the preceding tool results are attached below."
+              },
+              {
+                "type": "image_url",
+                "image_url": {
+                  "url": "data:image/png;base64,cG5n"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "continue",
+                "cache_control": {
+                  "type": "ephemeral"
+                }
+              }
+            ]
+          }
+        ],
+        "stream": true,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "ReadFile",
+              "description": "Read test file",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "description": "file path"
+                  },
+                  "options": {
+                    "type": "object",
+                    "default": {
+                      "verbose": true,
+                      "eps": 1e-05
+                    }
+                  }
+                },
+                "required": [
+                  "path"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        ],
+        "stream_options": {
+          "include_usage": true
+        },
+        "temperature": 0.2,
+        "enable_thinking": true,
+        "preserve_thinking": true,
+        "reasoning_effort": "medium",
+        "prompt_cache_key": "affinity-sid"
+      },
+      "parts": [
+        {
+          "label": "system:base",
+          "sha": "ea8cc7ff3f0bfe20",
+          "chars": 2,
+          "src": null
+        },
+        {
+          "label": "system:wire",
+          "sha": "3fa9f70e820eb8f8",
+          "chars": 34,
+          "src": null
+        },
+        {
+          "label": "tools:ReadFile",
+          "sha": "24a9f13c3e2b589b",
+          "chars": 294,
+          "src": null
+        },
+        {
+          "label": "history:u:user",
+          "sha": "16d2a73a9c4d4fc0",
+          "chars": 171,
+          "src": null
+        },
+        {
+          "label": "history:a:assistant",
+          "sha": "878192bce957d5cc",
+          "chars": 332,
+          "src": null
+        },
+        {
+          "label": "history:t:tool",
+          "sha": "b851e51b35167af5",
+          "chars": 59,
+          "src": null
+        },
+        {
+          "label": "history:tail:user",
+          "sha": "1e69d4ae16fe46af",
+          "chars": 36,
+          "src": null
+        }
+      ]
+    },
+    "anthropic": {
+      "body": {
+        "model": "wire-anthropic",
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "[wing] comes from wing session: origin\n\nlook 🦀"
+              },
+              {
+                "type": "image",
+                "source": {
+                  "type": "base64",
+                  "media_type": "image/png",
+                  "data": "cG5n"
+                }
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "plan ",
+                "signature": "opaque-signature"
+              },
+              {
+                "type": "redacted_thinking",
+                "data": "opaque-redacted"
+              },
+              {
+                "type": "text",
+                "text": " raw \n"
+              },
+              {
+                "type": "tool_use",
+                "id": "tool-id",
+                "name": "ReadFile",
+                "input": {
+                  "path": "file.txt",
+                  "options": {
+                    "latin": 1e-05,
+                    "中文": [
+                      null,
+                      true,
+                      1e+16
+                    ],
+                    "integers": [
+                      18446744073709551614,
+                      18446744073709551615,
+                      -9223372036854775808
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "tool-id",
+                "content": "source"
+              },
+              {
+                "type": "text",
+                "text": "Images read by the preceding tool results are attached below."
+              },
+              {
+                "type": "image",
+                "source": {
+                  "type": "base64",
+                  "media_type": "image/png",
+                  "data": "cG5n"
+                }
+              },
+              {
+                "type": "text",
+                "text": "continue",
+                "cache_control": {
+                  "type": "ephemeral"
+                }
+              }
+            ]
+          }
+        ],
+        "max_tokens": 8192,
+        "stream": true,
+        "system": [
+          {
+            "type": "text",
+            "text": "系统",
+            "cache_control": {
+              "type": "ephemeral"
+            }
+          }
+        ],
+        "tools": [
+          {
+            "name": "ReadFile",
+            "description": "Read test file",
+            "input_schema": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "file path"
+                },
+                "options": {
+                  "type": "object",
+                  "default": {
+                    "verbose": true,
+                    "eps": 1e-05
+                  }
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "additionalProperties": false
+            }
+          }
+        ],
+        "temperature": 0.2,
+        "thinking": {
+          "type": "enabled",
+          "budget_tokens": 4096
+        }
+      },
+      "parts": [
+        {
+          "label": "system:base",
+          "sha": "ea8cc7ff3f0bfe20",
+          "chars": 2,
+          "src": null
+        },
+        {
+          "label": "system:wire",
+          "sha": "f2e83de53b5c8856",
+          "chars": 66,
+          "src": null
+        },
+        {
+          "label": "tools:ReadFile",
+          "sha": "c44d0457fa56a16b",
+          "chars": 265,
+          "src": null
+        },
+        {
+          "label": "history:u:user",
+          "sha": "e73dca25c1867723",
+          "chars": 184,
+          "src": null
+        },
+        {
+          "label": "history:a:assistant",
+          "sha": "4c868192778a2ad7",
+          "chars": 395,
+          "src": null
+        },
+        {
+          "label": "history:t:tool",
+          "sha": "faf5a42e128d70be",
+          "chars": 93,
+          "src": null
+        },
+        {
+          "label": "history:tail:user",
+          "sha": "06ad622914bcc42e",
+          "chars": 61,
+          "src": null
+        }
+      ]
+    }
+  },
+  "retry_notice": {
+    "created_at": "2026-12-24T01:59:24.074124",
+    "type": "notice",
+    "request_id": "9b70bcf6500148d7bee087453e8fe303",
+    "level": "warning",
+    "message": "_generate 调用失败 (1/1): RuntimeError: synthetic upstream overload, 0s 后重试",
+    "attempt": 1,
+    "max_attempts": 1,
+    "retry_in_s": 0.01
+  },
+  "format": "Python BASE 3969411147d84ad89946a90a1cc1a3e16a94dc95",
+  "responses": {
+    "openai": [
+      {
+        "sse": "data: {\"id\": \"chatcmpl-probe-0\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"role\": \"assistant\", \"content\": \"\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-0\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"wire check\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-0\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {}, \"finish_reason\": \"stop\"}]}\n\ndata: {\"id\": \"chatcmpl-probe-0\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [], \"usage\": {\"prompt_tokens\": 0, \"completion_tokens\": 0, \"total_tokens\": 0, \"prompt_tokens_details\": {\"cached_tokens\": 0}}}\n\ndata: [DONE]\n\n"
+      },
+      {
+        "sse": "data: {\"id\": \"chatcmpl-probe-1\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"role\": \"assistant\", \"content\": \"\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-1\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"reasoning_content\": \"pla\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-1\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"reasoning_content\": \"n \"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-1\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"nee\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-1\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"d t\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-1\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"ool\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-1\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \" \"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-1\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"tool_calls\": [{\"index\": 0, \"function\": {\"arguments\": \"{\\\"pat\", \"name\": \"ReadFile\"}, \"id\": \"loop-tool\", \"type\": \"function\"}]}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-1\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"tool_calls\": [{\"index\": 0, \"function\": {\"arguments\": \"h\\\": \\\"\"}}]}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-1\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"tool_calls\": [{\"index\": 0, \"function\": {\"arguments\": \"file.txt\\\"}\"}}]}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-1\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {}, \"finish_reason\": \"tool_calls\"}]}\n\ndata: {\"id\": \"chatcmpl-probe-1\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [], \"usage\": {\"prompt_tokens\": 100, \"completion_tokens\": 10, \"total_tokens\": 110, \"prompt_tokens_details\": {\"cached_tokens\": 30}}}\n\ndata: [DONE]\n\n"
+      },
+      {
+        "sse": "data: {\"id\": \"chatcmpl-probe-2\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"role\": \"assistant\", \"content\": \"\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-2\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"完成\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-2\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \" f\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-2\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"in\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-2\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"al\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-2\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \" \\n\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-2\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {}, \"finish_reason\": \"stop\"}]}\n\ndata: {\"id\": \"chatcmpl-probe-2\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [], \"usage\": {\"prompt_tokens\": 120, \"completion_tokens\": 8, \"total_tokens\": 128, \"prompt_tokens_details\": {\"cached_tokens\": 80}}}\n\ndata: [DONE]\n\n"
+      },
+      {
+        "sse": "data: {\"id\": \"chatcmpl-probe-3\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"role\": \"assistant\", \"content\": \"\"}, \"finish_reason\": null}]}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\ndata: {\"id\": \"chatcmpl-probe-3\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {}, \"finish_reason\": \"stop\"}]}\n\ndata: {\"id\": \"chatcmpl-probe-3\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [], \"usage\": {\"prompt_tokens\": 0, \"completion_tokens\": 0, \"total_tokens\": 0, \"prompt_tokens_details\": {\"cached_tokens\": 0}}}\n\ndata: [DONE]\n\n"
+      },
+      {
+        "sse": "data: {\"id\": \"chatcmpl-probe-4\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"role\": \"assistant\", \"content\": \"\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-4\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"完成\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-4\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \" f\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-4\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"in\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-4\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"al\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-4\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \" \\n\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-4\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {}, \"finish_reason\": \"stop\"}]}\n\ndata: {\"id\": \"chatcmpl-probe-4\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [], \"usage\": {\"prompt_tokens\": 120, \"completion_tokens\": 8, \"total_tokens\": 128, \"prompt_tokens_details\": {\"cached_tokens\": 80}}}\n\ndata: [DONE]\n\n"
+      },
+      {
+        "before_cancel": "data: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"role\": \"assistant\", \"content\": \"\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\n",
+        "after_cancel": "data: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"X\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {}, \"finish_reason\": \"stop\"}]}\n\ndata: {\"id\": \"chatcmpl-probe-5\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [], \"usage\": {\"prompt_tokens\": 0, \"completion_tokens\": 0, \"total_tokens\": 0, \"prompt_tokens_details\": {\"cached_tokens\": 0}}}\n\ndata: [DONE]\n\n"
+      },
+      {
+        "sse": "data: {\"id\": \"chatcmpl-probe-6\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"role\": \"assistant\", \"content\": \"\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-6\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"reasoning_content\": \"dis\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-6\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"reasoning_content\": \"car\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-6\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"reasoning_content\": \"d\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-6\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"not\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-6\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \" co\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-6\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"mmi\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-6\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"tte\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-6\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"d\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-6\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"tool_calls\": [{\"index\": 0, \"function\": {\"arguments\": \"{\\\"pa\", \"name\": \"ReadFile\"}, \"id\": \"call_6_0\", \"type\": \"function\"}]}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-6\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"tool_calls\": [{\"index\": 0, \"function\": {\"arguments\": \"th\\\": \\\"file.txt\\\"}\"}}]}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-6\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [], \"usage\": {\"prompt_tokens\": 0, \"completion_tokens\": 0, \"total_tokens\": 0, \"prompt_tokens_details\": {\"cached_tokens\": 0}}}\n\ndata: [DONE]\n\n"
+      },
+      {
+        "sse": "data: {\"id\": \"chatcmpl-probe-7\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"role\": \"assistant\", \"content\": \"\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-7\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"完成\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-7\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \" f\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-7\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"in\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-7\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"al\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-7\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \" \\n\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-7\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {}, \"finish_reason\": \"stop\"}]}\n\ndata: {\"id\": \"chatcmpl-probe-7\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [], \"usage\": {\"prompt_tokens\": 120, \"completion_tokens\": 8, \"total_tokens\": 128, \"prompt_tokens_details\": {\"cached_tokens\": 80}}}\n\ndata: [DONE]\n\n"
+      },
+      {
+        "sync": "{\"id\": \"chatcmpl-probe-8\", \"object\": \"chat.completion\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"message\": {\"role\": \"assistant\", \"content\": \"summary\"}, \"finish_reason\": \"stop\"}], \"usage\": {\"prompt_tokens\": 21, \"completion_tokens\": 4, \"total_tokens\": 25, \"prompt_tokens_details\": {\"cached_tokens\": 0}}}"
+      },
+      {
+        "sse": "data: {\"id\": \"chatcmpl-probe-9\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"role\": \"assistant\", \"content\": \"\"}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-9\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"tool_calls\": [{\"index\": 0, \"function\": {\"arguments\": \"{\\\"oversi\", \"name\": \"ReadFile\"}, \"id\": \"wide-tool\", \"type\": \"function\"}]}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-9\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {\"tool_calls\": [{\"index\": 0, \"function\": {\"arguments\": \"zed\\\": 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000}\"}}]}, \"finish_reason\": null}]}\n\ndata: {\"id\": \"chatcmpl-probe-9\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"delta\": {}, \"finish_reason\": \"tool_calls\"}]}\n\ndata: {\"id\": \"chatcmpl-probe-9\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [], \"usage\": {\"prompt_tokens\": 0, \"completion_tokens\": 0, \"total_tokens\": 0, \"prompt_tokens_details\": {\"cached_tokens\": 0}}}\n\ndata: [DONE]\n\n"
+      },
+      {
+        "sync": "{\"id\": \"chatcmpl-probe-10\", \"object\": \"chat.completion\", \"created\": 0, \"model\": \"wire-openai\", \"choices\": [{\"index\": 0, \"message\": {\"role\": \"assistant\", \"content\": \"\", \"tool_calls\": [{\"id\": \"wide-tool\", \"type\": \"function\", \"function\": {\"name\": \"ReadFile\", \"arguments\": \"{\\\"oversized\\\": 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000}\"}}]}, \"finish_reason\": \"tool_calls\"}], \"usage\": {\"prompt_tokens\": 0, \"completion_tokens\": 0, \"total_tokens\": 0, \"prompt_tokens_details\": {\"cached_tokens\": 0}}}"
+      }
+    ],
+    "anthropic": [
+      {
+        "sse": "event: message_start\ndata: {\"type\": \"message_start\", \"message\": {\"id\": \"msg-probe-0\", \"type\": \"message\", \"role\": \"assistant\", \"model\": \"wire-anthropic\", \"content\": [], \"usage\": {\"input_tokens\": 0, \"output_tokens\": 0}}}\n\nevent: content_block_start\ndata: {\"type\": \"content_block_start\", \"index\": 0, \"content_block\": {\"type\": \"text\", \"text\": \"\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"wire check\"}}\n\nevent: content_block_stop\ndata: {\"type\": \"content_block_stop\", \"index\": 0}\n\nevent: message_delta\ndata: {\"type\": \"message_delta\", \"delta\": {\"stop_reason\": \"end_turn\"}, \"usage\": {\"output_tokens\": 0}}\n\nevent: message_stop\ndata: {\"type\": \"message_stop\"}\n\n"
+      },
+      {
+        "sse": "event: message_start\ndata: {\"type\": \"message_start\", \"message\": {\"id\": \"msg-probe-1\", \"type\": \"message\", \"role\": \"assistant\", \"model\": \"wire-anthropic\", \"content\": [], \"usage\": {\"input_tokens\": 70, \"output_tokens\": 0, \"cache_read_input_tokens\": 30}}}\n\nevent: content_block_start\ndata: {\"type\": \"content_block_start\", \"index\": 0, \"content_block\": {\"type\": \"redacted_thinking\", \"data\": \"opaque-base\"}}\n\nevent: content_block_stop\ndata: {\"type\": \"content_block_stop\", \"index\": 0}\n\nevent: content_block_start\ndata: {\"type\": \"content_block_start\", \"index\": 1, \"content_block\": {\"type\": \"thinking\", \"thinking\": \"\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 1, \"delta\": {\"type\": \"thinking_delta\", \"thinking\": \"pla\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 1, \"delta\": {\"type\": \"thinking_delta\", \"thinking\": \"n \"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 1, \"delta\": {\"type\": \"signature_delta\", \"signature\": \"sig-base\"}}\n\nevent: content_block_stop\ndata: {\"type\": \"content_block_stop\", \"index\": 1}\n\nevent: content_block_start\ndata: {\"type\": \"content_block_start\", \"index\": 2, \"content_block\": {\"type\": \"text\", \"text\": \"\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 2, \"delta\": {\"type\": \"text_delta\", \"text\": \"nee\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 2, \"delta\": {\"type\": \"text_delta\", \"text\": \"d t\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 2, \"delta\": {\"type\": \"text_delta\", \"text\": \"ool\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 2, \"delta\": {\"type\": \"text_delta\", \"text\": \" \"}}\n\nevent: content_block_stop\ndata: {\"type\": \"content_block_stop\", \"index\": 2}\n\nevent: content_block_start\ndata: {\"type\": \"content_block_start\", \"index\": 3, \"content_block\": {\"type\": \"tool_use\", \"input\": {}, \"name\": \"ReadFile\", \"id\": \"loop-tool\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 3, \"delta\": {\"type\": \"input_json_delta\", \"partial_json\": \"{\\\"pat\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 3, \"delta\": {\"type\": \"input_json_delta\", \"partial_json\": \"h\\\": \\\"\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 3, \"delta\": {\"type\": \"input_json_delta\", \"partial_json\": \"file.txt\\\"}\"}}\n\nevent: content_block_stop\ndata: {\"type\": \"content_block_stop\", \"index\": 3}\n\nevent: message_delta\ndata: {\"type\": \"message_delta\", \"delta\": {\"stop_reason\": \"tool_use\"}, \"usage\": {\"output_tokens\": 10}}\n\nevent: message_stop\ndata: {\"type\": \"message_stop\"}\n\n"
+      },
+      {
+        "sse": "event: message_start\ndata: {\"type\": \"message_start\", \"message\": {\"id\": \"msg-probe-2\", \"type\": \"message\", \"role\": \"assistant\", \"model\": \"wire-anthropic\", \"content\": [], \"usage\": {\"output_tokens\": 0}}}\n\nevent: content_block_start\ndata: {\"type\": \"content_block_start\", \"index\": 0, \"content_block\": {\"type\": \"text\", \"text\": \"\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"完成\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \" f\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"in\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"al\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \" \\n\"}}\n\nevent: content_block_stop\ndata: {\"type\": \"content_block_stop\", \"index\": 0}\n\nevent: message_delta\ndata: {\"type\": \"message_delta\", \"delta\": {\"stop_reason\": \"end_turn\"}, \"usage\": {\"input_tokens\": 35, \"output_tokens\": 8, \"cache_read_input_tokens\": 80, \"cache_creation_input_tokens\": 5}}\n\nevent: message_stop\ndata: {\"type\": \"message_stop\"}\n\n"
+      },
+      {
+        "sse": "event: message_start\ndata: {\"type\": \"message_start\", \"message\": {\"id\": \"msg-probe-3\", \"type\": \"message\", \"role\": \"assistant\", \"model\": \"wire-anthropic\", \"content\": [], \"usage\": {\"input_tokens\": 0, \"output_tokens\": 0}}}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\nevent: message_delta\ndata: {\"type\": \"message_delta\", \"delta\": {\"stop_reason\": \"end_turn\"}, \"usage\": {\"output_tokens\": 0}}\n\nevent: message_stop\ndata: {\"type\": \"message_stop\"}\n\n"
+      },
+      {
+        "sse": "event: message_start\ndata: {\"type\": \"message_start\", \"message\": {\"id\": \"msg-probe-4\", \"type\": \"message\", \"role\": \"assistant\", \"model\": \"wire-anthropic\", \"content\": [], \"usage\": {\"output_tokens\": 0}}}\n\nevent: content_block_start\ndata: {\"type\": \"content_block_start\", \"index\": 0, \"content_block\": {\"type\": \"text\", \"text\": \"\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"完成\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \" f\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"in\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"al\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \" \\n\"}}\n\nevent: content_block_stop\ndata: {\"type\": \"content_block_stop\", \"index\": 0}\n\nevent: message_delta\ndata: {\"type\": \"message_delta\", \"delta\": {\"stop_reason\": \"end_turn\"}, \"usage\": {\"input_tokens\": 35, \"output_tokens\": 8, \"cache_read_input_tokens\": 80, \"cache_creation_input_tokens\": 5}}\n\nevent: message_stop\ndata: {\"type\": \"message_stop\"}\n\n"
+      },
+      {
+        "before_cancel": "event: message_start\ndata: {\"type\": \"message_start\", \"message\": {\"id\": \"msg-probe-5\", \"type\": \"message\", \"role\": \"assistant\", \"model\": \"wire-anthropic\", \"content\": [], \"usage\": {\"input_tokens\": 0, \"output_tokens\": 0}}}\n\nevent: content_block_start\ndata: {\"type\": \"content_block_start\", \"index\": 0, \"content_block\": {\"type\": \"text\", \"text\": \"\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\n",
+        "after_cancel": "event: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"X\"}}\n\nevent: content_block_stop\ndata: {\"type\": \"content_block_stop\", \"index\": 0}\n\nevent: message_delta\ndata: {\"type\": \"message_delta\", \"delta\": {\"stop_reason\": \"end_turn\"}, \"usage\": {\"output_tokens\": 0}}\n\nevent: message_stop\ndata: {\"type\": \"message_stop\"}\n\n"
+      },
+      {
+        "sse": "event: message_start\ndata: {\"type\": \"message_start\", \"message\": {\"id\": \"msg-probe-6\", \"type\": \"message\", \"role\": \"assistant\", \"model\": \"wire-anthropic\", \"content\": [], \"usage\": {\"input_tokens\": 0, \"output_tokens\": 0}}}\n\nevent: content_block_start\ndata: {\"type\": \"content_block_start\", \"index\": 0, \"content_block\": {\"type\": \"thinking\", \"thinking\": \"\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"thinking_delta\", \"thinking\": \"dis\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"thinking_delta\", \"thinking\": \"car\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"thinking_delta\", \"thinking\": \"d\"}}\n\nevent: content_block_stop\ndata: {\"type\": \"content_block_stop\", \"index\": 0}\n\nevent: content_block_start\ndata: {\"type\": \"content_block_start\", \"index\": 1, \"content_block\": {\"type\": \"text\", \"text\": \"\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 1, \"delta\": {\"type\": \"text_delta\", \"text\": \"not\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 1, \"delta\": {\"type\": \"text_delta\", \"text\": \" co\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 1, \"delta\": {\"type\": \"text_delta\", \"text\": \"mmi\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 1, \"delta\": {\"type\": \"text_delta\", \"text\": \"tte\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 1, \"delta\": {\"type\": \"text_delta\", \"text\": \"d\"}}\n\nevent: content_block_stop\ndata: {\"type\": \"content_block_stop\", \"index\": 1}\n\nevent: content_block_start\ndata: {\"type\": \"content_block_start\", \"index\": 2, \"content_block\": {\"type\": \"tool_use\", \"input\": {}, \"name\": \"ReadFile\", \"id\": \"call_6_0\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 2, \"delta\": {\"type\": \"input_json_delta\", \"partial_json\": \"{\\\"pa\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 2, \"delta\": {\"type\": \"input_json_delta\", \"partial_json\": \"th\\\": \\\"file.txt\\\"}\"}}\n\nevent: content_block_stop\ndata: {\"type\": \"content_block_stop\", \"index\": 2}\n\n"
+      },
+      {
+        "sse": "event: message_start\ndata: {\"type\": \"message_start\", \"message\": {\"id\": \"msg-probe-7\", \"type\": \"message\", \"role\": \"assistant\", \"model\": \"wire-anthropic\", \"content\": [], \"usage\": {\"output_tokens\": 0}}}\n\nevent: content_block_start\ndata: {\"type\": \"content_block_start\", \"index\": 0, \"content_block\": {\"type\": \"text\", \"text\": \"\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"完成\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \" f\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"in\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"al\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \" \\n\"}}\n\nevent: content_block_stop\ndata: {\"type\": \"content_block_stop\", \"index\": 0}\n\nevent: message_delta\ndata: {\"type\": \"message_delta\", \"delta\": {\"stop_reason\": \"end_turn\"}, \"usage\": {\"input_tokens\": 35, \"output_tokens\": 8, \"cache_read_input_tokens\": 80, \"cache_creation_input_tokens\": 5}}\n\nevent: message_stop\ndata: {\"type\": \"message_stop\"}\n\n"
+      },
+      {
+        "sync": "{\"id\": \"msg-probe-8\", \"type\": \"message\", \"role\": \"assistant\", \"model\": \"wire-anthropic\", \"content\": [{\"type\": \"text\", \"text\": \"summary\"}], \"stop_reason\": \"end_turn\", \"stop_sequence\": null, \"usage\": {\"input_tokens\": 21, \"output_tokens\": 4}}"
+      },
+      {
+        "sse": "event: message_start\ndata: {\"type\": \"message_start\", \"message\": {\"id\": \"msg-probe-9\", \"type\": \"message\", \"role\": \"assistant\", \"model\": \"wire-anthropic\", \"content\": [], \"usage\": {\"input_tokens\": 0, \"output_tokens\": 0}}}\n\nevent: content_block_start\ndata: {\"type\": \"content_block_start\", \"index\": 0, \"content_block\": {\"type\": \"tool_use\", \"input\": {}, \"name\": \"ReadFile\", \"id\": \"wide-tool\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"input_json_delta\", \"partial_json\": \"{\\\"oversi\"}}\n\nevent: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"input_json_delta\", \"partial_json\": \"zed\\\": 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000}\"}}\n\nevent: content_block_stop\ndata: {\"type\": \"content_block_stop\", \"index\": 0}\n\nevent: message_delta\ndata: {\"type\": \"message_delta\", \"delta\": {\"stop_reason\": \"tool_use\"}, \"usage\": {\"output_tokens\": 0}}\n\nevent: message_stop\ndata: {\"type\": \"message_stop\"}\n\n"
+      },
+      {
+        "sync": "{\"id\": \"msg-probe-10\", \"type\": \"message\", \"role\": \"assistant\", \"model\": \"wire-anthropic\", \"content\": [{\"type\": \"tool_use\", \"id\": \"wide-tool\", \"name\": \"ReadFile\", \"input\": {\"oversized\": 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000}}], \"stop_reason\": \"tool_use\", \"stop_sequence\": null, \"usage\": {\"input_tokens\": 0, \"output_tokens\": 0}}"
+      }
+    ]
+  },
+  "sync_envelopes": {
+    "openai": {
+      "body": [
+        {
+          "error": {
+            "type": "overloaded_error",
+            "message": "unit-synthetic-credential"
+          }
+        },
+        {
+          "id": "chatcmpl-probe-8",
+          "object": "chat.completion",
+          "created": 0,
+          "model": "sync-error-envelope",
+          "choices": [
+            {
+              "index": 0,
+              "message": {
+                "role": "assistant",
+                "content": "authoritative text"
+              },
+              "finish_reason": "stop"
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 20,
+            "completion_tokens": 4,
+            "total_tokens": 24,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          },
+          "error": {
+            "type": "overloaded_error",
+            "message": "unit-synthetic-credential"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    "anthropic": {
+      "body": [
+        {
+          "error": {
+            "type": "overloaded_error",
+            "message": "unit-synthetic-credential"
+          }
+        },
+        {
+          "id": "msg-probe-8",
+          "type": "message",
+          "role": "assistant",
+          "model": "sync-error-envelope",
+          "content": [
+            {
+              "type": "text",
+              "text": "authoritative text"
+            }
+          ],
+          "stop_reason": "end_turn",
+          "stop_sequence": null,
+          "usage": {
+            "input_tokens": 20,
+            "output_tokens": 4
+          },
+          "error": {
+            "type": "overloaded_error",
+            "message": "unit-synthetic-credential"
+          }
+        }
+      ],
+      "requests": 2
+    }
+  },
+  "ledger_before": {
+    "session_id": "cross",
+    "summary": {
+      "calls": 1,
+      "prompt_tokens": 1000,
+      "cached_tokens": 0,
+      "expected_tokens": 0,
+      "theory_rate": 0.0,
+      "actual_rate": 0.0,
+      "provider_debt_rate": 0.0
+    },
+    "forks": [],
+    "calls": [
+      {
+        "ts": "2026-01-01T00:00:00.000",
+        "model": "model",
+        "purpose": "main",
+        "prompt": 1000,
+        "cached": 0,
+        "expected": null,
+        "verdict": "cold",
+        "fp": "f39f089dab2bff22"
+      }
+    ]
+  },
+  "ledger_inserts": [
+    "INSERT INTO \"cache_call\" VALUES(1,'cross','2026-01-01T00:00:00.000',1767196800000,'f39f089dab2bff22','main','model','test-provider',1000,0,NULL,NULL,'cold',1,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL);",
+    "INSERT INTO \"cache_head\" VALUES('cross','f39f089dab2bff22',X'0178018B8E8E562AAE2C2E49CDB54A4A2C4E55D2514A4DB4484E364F4B334E33484A4B3532508A8DD5A9AE8D050024AD0D9A');"
+  ]
+}
