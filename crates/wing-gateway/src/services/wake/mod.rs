@@ -1,0 +1,993 @@
+mod dispatch;
+mod envelope;
+mod routes;
+mod spec;
+mod store;
+
+#[cfg(test)]
+pub(super) mod tests;
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fmt::Write,
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use serde_json::Value;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use uuid::Uuid;
+
+use crate::boundary::{
+    BackgroundService, CancellationToken, ErrorKind, GatewayError, Result,
+    config::ConfigSource,
+    event::Event,
+    services::{WakeEvents, WakeSessionState, WakeSessions, WakeSignal},
+    storage::Database,
+};
+
+use self::store::{Created, Kind, Registration, Store, Trigger};
+
+const EVENT_LIMIT: usize = 256;
+const EVENT_BYTES: usize = 512 * 1024;
+const QUEUE_BYTES: usize = 16 * 1024 * 1024;
+const CONTROL_LIMIT: usize = 64;
+const LOSS_LIMIT: usize = 256;
+const STALL_LIMIT: usize = 4096;
+const MAX_SESSION_ID_BYTES: usize = 128;
+const PORT_DEADLINE: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum SignalKind {
+    Ask,
+    Done,
+}
+
+impl SignalKind {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Done => "done",
+        }
+    }
+
+    fn split(signal: &WakeSignal) -> (Self, &Event) {
+        match signal {
+            WakeSignal::Ask(event) => (Self::Ask, event),
+            WakeSignal::TurnResult(event) => (Self::Done, event),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct Scope {
+    source: String,
+    kind: SignalKind,
+}
+
+struct Signal {
+    scope: Scope,
+    event: WakeSignal,
+    revoked: Arc<AtomicBool>,
+    sequence: SignalSequence,
+    held: bool,
+    _count: OwnedSemaphorePermit,
+    _bytes: OwnedSemaphorePermit,
+}
+
+#[derive(Default)]
+struct Activity {
+    revision: AtomicU64,
+    changed: Notify,
+}
+
+impl Activity {
+    fn advance(&self) {
+        self.revision.fetch_add(1, Ordering::AcqRel);
+        self.changed.notify_one();
+    }
+}
+
+struct SignalSequence {
+    number: u64,
+    local: Arc<Mutex<Local>>,
+    activity: Arc<Activity>,
+}
+
+impl Drop for SignalSequence {
+    fn drop(&mut self) {
+        let mut local = self.local.lock().unwrap();
+        if let Some(scope) = local.pending_sequences.remove(&self.number)
+            && scope.kind == SignalKind::Done
+        {
+            if !local
+                .pending_sequences
+                .values()
+                .any(|pending| *pending == scope)
+            {
+                local.latest_done.remove(&scope.source);
+            }
+            drop(local);
+            self.activity.advance();
+        }
+    }
+}
+
+struct CreateCheck {
+    id: Uuid,
+    local: Arc<Mutex<Local>>,
+}
+
+impl Drop for CreateCheck {
+    fn drop(&mut self) {
+        self.local.lock().unwrap().checking.remove(&self.id);
+    }
+}
+
+struct PendingCreate {
+    target: String,
+    source: Option<String>,
+    revoked: bool,
+}
+
+struct InFlight {
+    source: Option<String>,
+    target: String,
+    events: String,
+    cancel: CancellationToken,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Loss {
+    id: Uuid,
+    reason: &'static str,
+    through: u64,
+}
+
+#[derive(Default)]
+struct Local {
+    disabled: bool,
+    checking: HashMap<Uuid, PendingCreate>,
+    archives: HashMap<String, Uuid>,
+    in_flight: HashMap<i64, InFlight>,
+    stalled: HashSet<i64>,
+    activated_after: HashMap<i64, u64>,
+    last_sequence: u64,
+    pending_sequences: BTreeMap<u64, Scope>,
+    latest_done: HashMap<String, u64>,
+    queued: HashMap<Scope, Weak<AtomicBool>>,
+    losses: HashMap<Scope, Loss>,
+}
+
+impl Local {
+    fn blocks(&self, trigger: &Trigger, signal: Option<(&Scope, u64)>) -> bool {
+        let activated = self.activated_after.get(&trigger.id).copied();
+        self.disabled
+            || self.stalled.contains(&trigger.id)
+            || self.in_flight.contains_key(&trigger.id)
+            || self.archives.contains_key(&trigger.target)
+            || trigger
+                .source
+                .as_ref()
+                .is_some_and(|source| self.archives.contains_key(source))
+            || signal.is_some_and(|(scope, sequence)| {
+                activated.is_some_and(|fence| sequence <= fence)
+                    || self.losses.iter().any(|(lost, loss)| {
+                        lost.source == scope.source
+                            && includes_event(&trigger.events, lost.kind)
+                            && activated.is_none_or(|fence| fence < loss.through)
+                    })
+            })
+    }
+
+    fn prune_activation_fences(&mut self) {
+        let pending = self
+            .pending_sequences
+            .first_key_value()
+            .map_or(u64::MAX, |(seq, _)| *seq);
+        let lost = self
+            .losses
+            .values()
+            .map(|loss| loss.through)
+            .min()
+            .unwrap_or(u64::MAX);
+        self.activated_after
+            .retain(|_, seq| *seq >= pending.min(lost));
+    }
+
+    fn disable(&mut self) {
+        self.disabled = true;
+        for attempt in self.in_flight.values() {
+            attempt.cancel.cancel();
+        }
+    }
+}
+
+#[derive(Default)]
+struct Metrics {
+    held: AtomicU64,
+    cycles: AtomicU64,
+    session_delivered: AtomicU64,
+    session_failed: AtomicU64,
+    timer_delivered: AtomicU64,
+    timer_failed: AtomicU64,
+}
+
+impl Metrics {
+    fn count(&self, kind: Kind, delivered: bool) {
+        let counter = match (kind, delivered) {
+            (Kind::Session, true) => &self.session_delivered,
+            (Kind::Session, false) => &self.session_failed,
+            (Kind::Timer, true) => &self.timer_delivered,
+            (Kind::Timer, false) => &self.timer_failed,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+enum Control {
+    Create {
+        check: CreateCheck,
+        registration: Registration,
+        reply: oneshot::Sender<Result<(Trigger, bool)>>,
+    },
+    Cancel {
+        id: i64,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    Archive {
+        sid: String,
+        generation: Uuid,
+        reply: oneshot::Sender<Result<usize>>,
+    },
+}
+
+struct Receivers {
+    signals: mpsc::Receiver<Signal>,
+    controls: mpsc::Receiver<Control>,
+    archives: mpsc::Receiver<Control>,
+}
+
+/// Durable wake registrations and the explicitly supervised dispatcher.
+pub struct WakeService {
+    sessions: OnceLock<Weak<dyn WakeSessions>>,
+    store: Store,
+    local: Arc<Mutex<Local>>,
+    signals: mpsc::Sender<Signal>,
+    controls: mpsc::Sender<Control>,
+    archives: mpsc::Sender<Control>,
+    receivers: Mutex<Option<Receivers>>,
+    running: AtomicBool,
+    started: Notify,
+    event_slots: Arc<Semaphore>,
+    event_bytes: Arc<Semaphore>,
+    requests: Semaphore,
+    mutation: tokio::sync::Mutex<()>,
+    timers_changed: Notify,
+    losses_changed: Notify,
+    activity: Arc<Activity>,
+    listing: Arc<Semaphore>,
+    metrics: Metrics,
+}
+
+/// Constructs Wake without I/O or task creation. BASE has no Wake config toggle.
+pub fn new_wake(_config: Arc<dyn ConfigSource>, db: Arc<dyn Database>) -> Result<Arc<WakeService>> {
+    let (signals, incoming) = mpsc::channel(EVENT_LIMIT);
+    let (controls, requests) = mpsc::channel(CONTROL_LIMIT);
+    let (archives, archived) = mpsc::channel(CONTROL_LIMIT);
+    Ok(Arc::new(WakeService {
+        sessions: OnceLock::new(),
+        store: Store(db),
+        local: Arc::default(),
+        signals,
+        controls,
+        archives,
+        receivers: Mutex::new(Some(Receivers {
+            signals: incoming,
+            controls: requests,
+            archives: archived,
+        })),
+        running: AtomicBool::new(false),
+        started: Notify::new(),
+        event_slots: Arc::new(Semaphore::new(EVENT_LIMIT)),
+        event_bytes: Arc::new(Semaphore::new(QUEUE_BYTES)),
+        requests: Semaphore::new(CONTROL_LIMIT),
+        mutation: tokio::sync::Mutex::new(()),
+        timers_changed: Notify::new(),
+        losses_changed: Notify::new(),
+        activity: Arc::default(),
+        listing: Arc::new(Semaphore::new(4)),
+        metrics: Metrics::default(),
+    }))
+}
+
+impl WakeService {
+    pub(super) fn uses_database(&self, database: &Arc<dyn Database>) -> bool {
+        Arc::ptr_eq(&self.store.0, database)
+    }
+
+    /// The assembly root retains Sessions. Wake holds a weak reference to break the ownership cycle.
+    pub fn attach_sessions(&self, sessions: Arc<dyn WakeSessions>) -> Result<()> {
+        self.sessions
+            .set(Arc::downgrade(&sessions))
+            .map_err(|_| GatewayError::new(ErrorKind::Conflict, "wake sessions already attached"))
+    }
+
+    /// Waits for startup settlement, including explicitly disarmed startup when wing.db is unavailable.
+    pub async fn wait_started(&self, stop: &CancellationToken) -> Result<()> {
+        loop {
+            let started = self.started.notified();
+            if stop.is_cancelled()
+                || self.signals.is_closed() && !self.running.load(Ordering::Acquire)
+            {
+                return Err(unavailable("dispatcher is stopped"));
+            }
+            if self.running.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            tokio::select! {
+                () = stop.cancelled() => return Err(unavailable("dispatcher is stopped")),
+                () = started => {},
+            }
+        }
+    }
+
+    pub(super) fn check_running(&self) -> Result<()> {
+        if self.running.load(Ordering::Acquire) && !self.archives.is_closed() {
+            return Ok(());
+        }
+        Err(unavailable("dispatcher is stopped"))
+    }
+
+    pub fn routes(self: &Arc<Self>) -> axum::Router<()> {
+        routes::router(self.clone())
+    }
+
+    /// Appends Wake metric families to the gateway's Prometheus exposition.
+    pub fn write_metrics(&self, output: &mut String) {
+        let metrics = &self.metrics;
+        let held = metrics.held.load(Ordering::Relaxed);
+        let cycles = metrics.cycles.load(Ordering::Relaxed);
+        let _ = writeln!(
+            output,
+            "# HELP wing_wake_held_total Done events held by the quiescence check\n\
+             # TYPE wing_wake_held_total counter\nwing_wake_held_total {held}\n\
+             # HELP wing_wake_cycles_rejected_total Self-directed wake registrations rejected by the cycle guard\n\
+             # TYPE wing_wake_cycles_rejected_total counter\nwing_wake_cycles_rejected_total {cycles}\n\
+             # HELP wing_wake_deliveries_total Wake message delivery attempts\n\
+             # TYPE wing_wake_deliveries_total counter"
+        );
+        for (kind, delivered, failed) in [
+            (
+                "session",
+                &metrics.session_delivered,
+                &metrics.session_failed,
+            ),
+            ("timer", &metrics.timer_delivered, &metrics.timer_failed),
+        ] {
+            for (outcome, count) in [("delivered", delivered), ("failed", failed)] {
+                let _ = writeln!(
+                    output,
+                    "wing_wake_deliveries_total{{kind=\"{kind}\",outcome=\"{outcome}\"}} {}",
+                    count.load(Ordering::Relaxed)
+                );
+            }
+        }
+    }
+
+    fn local(&self) -> MutexGuard<'_, Local> {
+        self.local.lock().unwrap()
+    }
+
+    fn sessions(&self) -> Result<Arc<dyn WakeSessions>> {
+        self.sessions
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| unavailable("sessions are not attached"))
+    }
+
+    fn check_create(&self, target: &str, source: Option<&str>) -> Result<CreateCheck> {
+        let mut local = self.local();
+        if !self.running.load(Ordering::Acquire) || local.disabled {
+            return Err(unavailable("dispatcher is stopped"));
+        }
+        if local.archives.contains_key(target)
+            || source.is_some_and(|sid| local.archives.contains_key(sid))
+        {
+            return Err(unavailable("archive wake cancellations are pending"));
+        }
+        let id = Uuid::new_v4();
+        local.checking.insert(
+            id,
+            PendingCreate {
+                target: target.to_owned(),
+                source: source.map(str::to_owned),
+                revoked: false,
+            },
+        );
+        Ok(CreateCheck {
+            id,
+            local: self.local.clone(),
+        })
+    }
+
+    async fn require_session(
+        &self,
+        sid: &str,
+        field: &str,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        if sid.is_empty() {
+            return Err(invalid(format!("{field} is required")));
+        }
+        match self.session_state(sid, cancel).await? {
+            WakeSessionState::Live { .. } => Ok(()),
+            WakeSessionState::Missing => Err(not_found(format!(
+                "{field} '{}' not found",
+                sid.escape_debug()
+            ))),
+            WakeSessionState::Archived => Err(not_found(format!(
+                "{field} '{}' is archived",
+                sid.escape_debug()
+            ))),
+        }
+    }
+
+    async fn session_state(
+        &self,
+        sid: &str,
+        cancel: &CancellationToken,
+    ) -> Result<WakeSessionState> {
+        let token = cancel.child_token();
+        let _cancel = token.clone().drop_guard();
+        let sessions = self.sessions()?;
+        tokio::time::timeout(PORT_DEADLINE, sessions.state(sid, &token))
+            .await
+            .map_err(|_| {
+                GatewayError::new(
+                    ErrorKind::TimedOut,
+                    "wake session state inspection timed out",
+                )
+            })?
+    }
+
+    async fn commit_registration(
+        &self,
+        check: CreateCheck,
+        wake: Registration,
+    ) -> Result<(Trigger, bool)> {
+        let _serial = self.mutation.lock().await;
+        if let Some(source) = &wake.source {
+            let losses = self.local().losses.clone();
+            for (scope, loss) in losses {
+                if scope.source == *source && includes_event(wake.events, scope.kind) {
+                    self.settle_loss(&scope, loss).await?;
+                }
+            }
+        }
+        let fence = {
+            let mut local = self.local();
+            if local.disabled {
+                return Err(unavailable("dispatcher is stopped"));
+            }
+            if local
+                .checking
+                .get(&check.id)
+                .is_none_or(|pending| pending.revoked)
+            {
+                return Err(not_found(
+                    "source or target session was archived during registration",
+                ));
+            }
+            if local.losses.keys().any(|scope| {
+                wake.source.as_deref() == Some(&scope.source)
+                    && includes_event(wake.events, scope.kind)
+            }) {
+                return Err(unavailable("a lost signal is still settling"));
+            }
+            local.prune_activation_fences();
+            if wake.source.is_some()
+                && local.stalled.len() + local.activated_after.len() >= STALL_LIMIT
+            {
+                return Err(GatewayError::new(
+                    ErrorKind::Overloaded,
+                    "wake subscription capacity exceeded",
+                ));
+            }
+            local.last_sequence
+        };
+        let source = wake.source.clone();
+        let target = wake.target.clone();
+        match self.store.create(wake).await? {
+            Created::Saved(trigger, created) => {
+                {
+                    let mut local = self.local();
+                    if trigger.kind == Kind::Session
+                        && (created || local.stalled.remove(&trigger.id))
+                    {
+                        local.activated_after.insert(trigger.id, fence);
+                        local.prune_activation_fences();
+                    }
+                }
+                self.timers_changed.notify_one();
+                Ok((*trigger, created))
+            }
+            Created::Cycle { already_armed } => {
+                self.metrics.cycles.fetch_add(1, Ordering::Relaxed);
+                let suffix = if already_armed {
+                    "; the existing subscription stays armed"
+                } else {
+                    ""
+                };
+                Err(GatewayError::new(
+                    ErrorKind::Conflict,
+                    format!(
+                        "active wakes already lead {target} back to {source}; arming {source} → {target} would loop them{suffix}",
+                        source = source.as_deref().unwrap_or_default()
+                    ),
+                ))
+            }
+        }
+    }
+
+    async fn commit_cancel(&self, id: i64) -> Result<bool> {
+        let _serial = self.mutation.lock().await;
+        let result = self.store.cancel(id).await;
+        if matches!(result, Ok(Some(_)))
+            || matches!(&result, Err(error) if error.kind == ErrorKind::WriteUncertain)
+        {
+            let mut local = self.local();
+            if let Some(attempt) = local.in_flight.get(&id) {
+                attempt.cancel.cancel();
+            }
+            if result.is_ok() {
+                local.stalled.remove(&id);
+                local.activated_after.remove(&id);
+            }
+            self.timers_changed.notify_one();
+            self.activity.advance();
+        }
+        if matches!(&result, Err(error) if error.kind == ErrorKind::WriteUncertain) {
+            let state = self.store.state(id, &CancellationToken::new()).await;
+            tracing::warn!(
+                trigger_id = id,
+                ?state,
+                "wake: cancellation receipt uncertain, admission revoked"
+            );
+        }
+        result?.ok_or_else(|| not_found(format!("wake trigger not found: {id}")))
+    }
+
+    async fn commit_archive(&self, sid: String, generation: Uuid) -> Result<usize> {
+        let _serial = self.mutation.lock().await;
+        match self.store.archive(sid.clone()).await {
+            Ok(count) => {
+                let mut local = self.local();
+                if local.archives.get(&sid) == Some(&generation) {
+                    local.archives.remove(&sid);
+                }
+                self.timers_changed.notify_one();
+                self.activity.advance();
+                Ok(count)
+            }
+            Err(error) => {
+                tracing::warn!(session_id = sid, error = ?error, "wake: archive cancellation did not commit");
+                Err(error)
+            }
+        }
+    }
+
+    async fn run_control(&self, command: Control) {
+        match command {
+            Control::Create {
+                check,
+                registration,
+                reply,
+            } => {
+                let _ = reply.send(self.commit_registration(check, registration).await);
+            }
+            Control::Cancel { id, reply } => {
+                let _ = reply.send(self.commit_cancel(id).await);
+            }
+            Control::Archive {
+                sid,
+                generation,
+                reply,
+            } => {
+                let _ = reply.send(self.commit_archive(sid, generation).await);
+            }
+        }
+    }
+
+    async fn run_controls(&self, mut controls: mpsc::Receiver<Control>, stop: &CancellationToken) {
+        loop {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => break,
+                Some(command) = controls.recv() => self.run_control(command).await,
+                else => return,
+            }
+        }
+        controls.close();
+        while let Some(command) = controls.recv().await {
+            self.run_control(command).await;
+        }
+    }
+
+    fn mark_lost(&self, scope: Scope, reason: &'static str) {
+        self.mark_loss_through(scope, reason, u64::MAX);
+    }
+
+    fn mark_loss_through(&self, scope: Scope, reason: &'static str, through: u64) {
+        let mut local = self.local();
+        let previous = local.losses.get(&scope);
+        if previous.is_some_and(|previous| previous.through >= through) {
+            return;
+        }
+        if through == u64::MAX
+            && let Some(revoked) = local.queued.remove(&scope).and_then(|flag| flag.upgrade())
+        {
+            revoked.store(true, Ordering::Release);
+        }
+        for (&id, attempt) in &local.in_flight {
+            if attempt.source.as_deref() == Some(&scope.source)
+                && includes_event(&attempt.events, scope.kind)
+                && local
+                    .activated_after
+                    .get(&id)
+                    .is_none_or(|fence| *fence < through)
+            {
+                attempt.cancel.cancel();
+            }
+        }
+        tracing::error!(
+            session_id = scope.source,
+            event = scope.kind.text(),
+            reason,
+            "wake signal lost"
+        );
+        if !local.losses.contains_key(&scope) && local.losses.len() == LOSS_LIMIT {
+            tracing::error!("wake disabled: signal failure ledger exceeds capacity");
+            local.disable();
+        } else {
+            local.losses.insert(
+                scope,
+                Loss {
+                    id: Uuid::new_v4(),
+                    reason,
+                    through,
+                },
+            );
+        }
+        self.losses_changed.notify_one();
+        self.timers_changed.notify_one();
+        self.activity.advance();
+    }
+
+    fn note_stall(&self, id: i64, operation: &str, error: &GatewayError) {
+        tracing::error!(trigger_id = id, operation, error = ?error, "wake: trigger stalled after wing.db failure");
+        let mut local = self.local();
+        local.prune_activation_fences();
+        local.activated_after.remove(&id);
+        if !local.stalled.contains(&id)
+            && local.stalled.len() + local.activated_after.len() == STALL_LIMIT
+        {
+            tracing::error!("wake disabled: stalled trigger ledger exceeds capacity");
+            local.disable();
+        } else {
+            local.stalled.insert(id);
+        }
+        self.timers_changed.notify_one();
+        self.activity.advance();
+    }
+
+    async fn settle_loss(&self, scope: &Scope, loss: Loss) -> Result<()> {
+        let exclude = {
+            let local = self.local();
+            if local.losses.get(scope) != Some(&loss) {
+                return Ok(());
+            }
+            local
+                .activated_after
+                .iter()
+                .filter_map(|(&id, &fence)| (fence >= loss.through).then_some(id))
+                .collect::<HashSet<_>>()
+        };
+        let count = self
+            .store
+            .lost(scope.source.clone(), scope.kind, loss.reason, exclude)
+            .await?;
+        {
+            let mut local = self.local();
+            if local.losses.get(scope) == Some(&loss) {
+                local.losses.remove(scope);
+            }
+        }
+        self.activity.advance();
+        tracing::warn!(
+            session_id = scope.source,
+            event = scope.kind.text(),
+            count,
+            "wake: settled lost signal"
+        );
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl WakeEvents for WakeService {
+    async fn accept(&self, signal: WakeSignal, cancel: &CancellationToken) -> Result<()> {
+        let (kind, event) = SignalKind::split(&signal);
+        let source = event
+            .session_id
+            .as_deref()
+            .filter(|id| !id.is_empty() && id.len() <= MAX_SESSION_ID_BYTES)
+            .ok_or_else(|| invalid("wake signal requires a valid source session ID"))?;
+        let scope = Scope {
+            source: source.to_owned(),
+            kind,
+        };
+        {
+            let local = self.local();
+            if local.disabled
+                || local.losses.contains_key(&scope)
+                || local.archives.contains_key(source)
+            {
+                return Err(unavailable(
+                    "wake signal is suppressed after a failed handoff or archive",
+                ));
+            }
+        }
+        if cancel.is_cancelled() {
+            self.mark_lost(scope, "wake signal handoff canceled");
+            return Err(GatewayError::new(
+                ErrorKind::Cancelled,
+                "wake signal handoff canceled",
+            ));
+        }
+        match signal_cost(event).and_then(|bytes| {
+            let count = self.event_slots.clone().try_acquire_owned().ok()?;
+            let bytes = self
+                .event_bytes
+                .clone()
+                .try_acquire_many_owned(bytes)
+                .ok()?;
+            Some((count, bytes))
+        }) {
+            Some((_count, _bytes)) => {
+                let mut local = self.local();
+                if local.disabled
+                    || local.losses.contains_key(&scope)
+                    || local.archives.contains_key(source)
+                {
+                    return Err(unavailable(
+                        "wake signal is suppressed after a failed handoff or archive",
+                    ));
+                }
+                local.queued.retain(|_, flag| flag.strong_count() != 0);
+                let revoked = local
+                    .queued
+                    .get(&scope)
+                    .and_then(Weak::upgrade)
+                    .unwrap_or_else(|| {
+                        let flag = Arc::new(AtomicBool::new(false));
+                        local.queued.insert(scope.clone(), Arc::downgrade(&flag));
+                        flag
+                    });
+                local.last_sequence += 1;
+                let number = local.last_sequence;
+                local.pending_sequences.insert(number, scope.clone());
+                if kind == SignalKind::Done {
+                    local.latest_done.insert(scope.source.clone(), number);
+                }
+                let sequence = SignalSequence {
+                    number,
+                    local: self.local.clone(),
+                    activity: self.activity.clone(),
+                };
+                drop(local);
+                if self
+                    .signals
+                    .try_send(Signal {
+                        scope: scope.clone(),
+                        event: signal,
+                        revoked,
+                        sequence,
+                        held: false,
+                        _count,
+                        _bytes,
+                    })
+                    .is_ok()
+                {
+                    if kind == SignalKind::Done {
+                        self.activity.advance();
+                    }
+                    return Ok(());
+                }
+                if self.signals.is_closed() {
+                    return Err(unavailable("dispatcher is stopped"));
+                }
+            }
+            None if self.signals.is_closed() => return Err(unavailable("dispatcher is stopped")),
+            None => {}
+        }
+        self.mark_lost(scope, "wake signal exceeds handoff capacity");
+        Err(GatewayError::new(
+            ErrorKind::Overloaded,
+            "wake signal exceeds handoff capacity",
+        ))
+    }
+
+    async fn cancel_for_session(&self, sid: &str, _cancel: &CancellationToken) -> Result<usize> {
+        let generation = Uuid::new_v4();
+        {
+            let mut local = self.local();
+            for (scope, flag) in &local.queued {
+                if scope.source == sid
+                    && let Some(flag) = flag.upgrade()
+                {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+            local.queued.retain(|scope, _| scope.source != sid);
+            for check in local.checking.values_mut() {
+                if check.target == sid || check.source.as_deref() == Some(sid) {
+                    check.revoked = true;
+                }
+            }
+            for attempt in local.in_flight.values() {
+                if attempt.target == sid || attempt.source.as_deref() == Some(sid) {
+                    attempt.cancel.cancel();
+                }
+            }
+            if local.archives.len() == LOSS_LIMIT && !local.archives.contains_key(sid) {
+                tracing::error!(
+                    session_id = sid,
+                    "wake disabled: archive cancellation ledger exceeds capacity"
+                );
+                local.disable();
+            } else {
+                local.archives.insert(sid.to_owned(), generation);
+            }
+        }
+        self.activity.advance();
+        if !self.running.load(Ordering::Acquire) {
+            tracing::error!(
+                session_id = sid,
+                "wake: dispatcher stopped before archive cancellation"
+            );
+            return Err(unavailable("dispatcher is stopped"));
+        }
+        let (reply, confirmed) = oneshot::channel();
+        if let Err(error) = self.archives.try_send(Control::Archive {
+            sid: sid.to_owned(),
+            generation,
+            reply,
+        }) {
+            tracing::error!(
+                session_id = sid,
+                "wake: archive cancellation handoff failed"
+            );
+            return Err(control_error(error));
+        }
+        confirmed
+            .await
+            .map_err(|_| unavailable("dispatcher did not confirm archive cancellation"))?
+    }
+}
+
+#[async_trait]
+impl BackgroundService for WakeService {
+    async fn run(&self, stop: CancellationToken) -> Result<()> {
+        self.sessions()?;
+        let Receivers {
+            signals,
+            controls,
+            archives,
+        } = self.receivers.lock().unwrap().take().ok_or_else(|| {
+            GatewayError::new(ErrorKind::Conflict, "wake dispatcher can only run once")
+        })?;
+        if let Err(error) = self.store.ready(&stop).await {
+            if !stop.is_cancelled() {
+                tracing::error!(error = ?error, "wake disabled: wing.db unavailable at startup");
+            }
+            self.local().disable();
+            self.running.store(true, Ordering::Release);
+            drop(signals);
+            self.started.notify_waiters();
+            tokio::join!(
+                self.run_controls(controls, &stop),
+                self.run_controls(archives, &stop)
+            );
+            self.running.store(false, Ordering::Release);
+            return Ok(());
+        }
+        self.running.store(true, Ordering::Release);
+        self.started.notify_waiters();
+        let losses_stop = CancellationToken::new();
+        let dispatch = async {
+            let (_, timers) =
+                tokio::join!(self.run_signals(signals, &stop), self.run_timers(&stop),);
+            losses_stop.cancel();
+            timers
+        };
+        let (timers, _, _, _) = tokio::join!(
+            dispatch,
+            self.run_controls(controls, &stop),
+            self.run_controls(archives, &stop),
+            self.run_losses(&losses_stop),
+        );
+        self.running.store(false, Ordering::Release);
+        self.started.notify_waiters();
+        timers
+    }
+}
+
+fn includes_event(events: &str, kind: SignalKind) -> bool {
+    events == "done,ask" || events == kind.text()
+}
+
+fn signal_cost(event: &Event) -> Option<u32> {
+    fn measure(value: &Value, left: &mut usize, depth: usize) -> Option<()> {
+        if depth > 32 {
+            return None;
+        }
+        *left = left.checked_sub(96)?;
+        match value {
+            Value::String(text) => *left = left.checked_sub(text.capacity())?,
+            Value::Array(items) => {
+                *left = left.checked_sub(
+                    (items.capacity() - items.len()).saturating_mul(size_of::<Value>()),
+                )?;
+                for item in items {
+                    measure(item, left, depth + 1)?;
+                }
+            }
+            Value::Object(map) => {
+                for (key, value) in map {
+                    *left = left.checked_sub(key.capacity())?;
+                    measure(value, left, depth + 1)?;
+                }
+            }
+            _ => {}
+        }
+        Some(())
+    }
+    let mut left =
+        EVENT_BYTES.checked_sub(256 + event.kind.capacity() + event.request_id.capacity())?;
+    left = left.checked_sub(event.session_id.as_ref().map_or(0, String::capacity))?;
+    left = left.checked_sub(event.uuid.as_ref().map_or(0, String::capacity))?;
+    for (key, value) in &event.fields {
+        left = left.checked_sub(key.capacity())?;
+        measure(value, &mut left, 0)?;
+    }
+    Some((EVENT_BYTES - left) as u32)
+}
+
+fn control_error(error: mpsc::error::TrySendError<Control>) -> GatewayError {
+    match error {
+        mpsc::error::TrySendError::Closed(_) => unavailable("dispatcher is stopped"),
+        mpsc::error::TrySendError::Full(_) => {
+            GatewayError::new(ErrorKind::Overloaded, "wake control queue is full")
+        }
+    }
+}
+
+fn invalid(detail: impl Into<String>) -> GatewayError {
+    GatewayError::new(ErrorKind::InvalidInput, detail)
+}
+
+fn not_found(detail: impl Into<String>) -> GatewayError {
+    GatewayError::new(ErrorKind::NotFound, detail)
+}
+
+fn unavailable(detail: &str) -> GatewayError {
+    GatewayError::new(
+        ErrorKind::Unavailable,
+        format!("wake unavailable: {detail}"),
+    )
+}

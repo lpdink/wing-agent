@@ -1,0 +1,703 @@
+[
+  {
+    "method": "GET",
+    "path": "/api/memory/1",
+    "request": null,
+    "status": 200,
+    "response": {
+      "id": 1,
+      "source": "explicit",
+      "ts": "2026-12-23T15:21:06.613266+00:00",
+      "session_id": "s-memory-proof",
+      "workspace": "/fixture/private",
+      "model_name": "fake-memory-model",
+      "content": "Historical FlaskError keeps exact formatting.\n  Keep this.",
+      "summary": "BASE stored Straßen export /tmp/Quartz.v2 C++ 北京"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/api/memory/4",
+    "request": null,
+    "status": 200,
+    "response": {
+      "id": 4,
+      "source": "trace",
+      "ts": "2025-07-15T22:06:00+00:00",
+      "session_id": "s-memory-proof",
+      "workspace": "/fixture/private",
+      "model_name": "fake-memory-model",
+      "message_uuid": "trace-u1",
+      "content": "User\nprefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix FlaskError traceback 北京 /tmp/Quartz.v2 suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix ",
+      "segment": 1,
+      "warnings": [
+        "轨迹采集已关闭，查询使用上次索引快照。",
+        "记忆库中部分轨迹来源已失效并暂停，恢复历史来源或重建轨迹索引后可重新查询。"
+      ]
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/api/memory/5",
+    "request": null,
+    "status": 404,
+    "response": {
+      "error": "not_found",
+      "detail": "Memory not found. 记忆库中部分轨迹来源已失效并暂停，恢复历史来源或重建轨迹索引后可重新查询。"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/memory/list",
+    "request": {},
+    "status": 200,
+    "response": {
+      "items": [
+        {
+          "id": 2,
+          "source": "explicit",
+          "ts": "2026-12-23T15:21:06.655773+00:00",
+          "summary": "Another FlaskError"
+        },
+        {
+          "id": 1,
+          "source": "explicit",
+          "ts": "2026-12-23T15:21:06.613266+00:00",
+          "session_id": "s-memory-proof",
+          "workspace": "/fixture/private",
+          "model_name": "fake-memory-model",
+          "summary": "BASE stored Straßen export /tmp/Quartz.v2 C++ 北京"
+        },
+        {
+          "id": 3,
+          "source": "dream",
+          "ts": "2025-07-16T11:06:00+00:00",
+          "session_id": "s-memory-proof",
+          "workspace": "/fixture/private",
+          "model_name": "fake-memory-model",
+          "message_uuid": "dream-u1",
+          "summary": "Dream FlaskError memo"
+        },
+        {
+          "id": 4,
+          "source": "trace",
+          "ts": "2025-07-15T22:06:00+00:00",
+          "session_id": "s-memory-proof",
+          "workspace": "/fixture/private",
+          "model_name": "fake-memory-model",
+          "message_uuid": "trace-u1",
+          "summary": "User\nprefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix pref"
+        }
+      ],
+      "warnings": [
+        "轨迹采集已关闭，查询使用上次索引快照。",
+        "记忆库中部分轨迹来源已失效并暂停，恢复历史来源或重建轨迹索引后可重新查询。"
+      ]
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/memory/list",
+    "request": {
+      "sources": [
+        "explicit"
+      ],
+      "limit": 1
+    },
+    "status": 200,
+    "response": {
+      "items": [
+        {
+          "id": 2,
+          "source": "explicit",
+          "ts": "2026-12-23T15:21:06.655773+00:00",
+          "summary": "Another FlaskError"
+        }
+      ],
+      "next_offset": 1
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/memory/list",
+    "request": {
+      "sources": [
+        "explicit"
+      ],
+      "limit": 1,
+      "offset": 1
+    },
+    "status": 200,
+    "response": {
+      "items": [
+        {
+          "id": 1,
+          "source": "explicit",
+          "ts": "2026-12-23T15:21:06.613266+00:00",
+          "session_id": "s-memory-proof",
+          "workspace": "/fixture/private",
+          "model_name": "fake-memory-model",
+          "summary": "BASE stored Straßen export /tmp/Quartz.v2 C++ 北京"
+        }
+      ]
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/memory/list",
+    "request": {
+      "sources": [
+        "trace"
+      ],
+      "session_id": "s-memory-proof"
+    },
+    "status": 200,
+    "response": {
+      "items": [
+        {
+          "id": 4,
+          "source": "trace",
+          "ts": "2025-07-15T22:06:00+00:00",
+          "session_id": "s-memory-proof",
+          "workspace": "/fixture/private",
+          "model_name": "fake-memory-model",
+          "message_uuid": "trace-u1",
+          "summary": "User\nprefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix prefix pref"
+        }
+      ],
+      "warnings": [
+        "轨迹采集已关闭，查询使用上次索引快照。",
+        "记忆库中部分轨迹来源已失效并暂停，恢复历史来源或重建轨迹索引后可重新查询。"
+      ]
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/memory/search",
+    "request": {
+      "text": "FlaskError",
+      "limit": 2
+    },
+    "status": 200,
+    "response": {
+      "items": [
+        {
+          "id": 3,
+          "source": "dream",
+          "ts": "2025-07-16T11:06:00+00:00",
+          "session_id": "s-memory-proof",
+          "workspace": "/fixture/private",
+          "model_name": "fake-memory-model",
+          "message_uuid": "dream-u1",
+          "summary": "Dream FlaskError memo"
+        },
+        {
+          "id": 2,
+          "source": "explicit",
+          "ts": "2026-12-23T15:21:06.655773+00:00",
+          "summary": "Another FlaskError"
+        }
+      ],
+      "next_offset": 2,
+      "warnings": [
+        "轨迹采集已关闭，查询使用上次索引快照。",
+        "记忆库中部分轨迹来源已失效并暂停，恢复历史来源或重建轨迹索引后可重新查询。"
+      ]
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/memory/search",
+    "request": {
+      "text": "FlaskError",
+      "limit": 2,
+      "offset": 2
+    },
+    "status": 200,
+    "response": {
+      "items": [
+        {
+          "id": 1,
+          "source": "explicit",
+          "ts": "2026-12-23T15:21:06.613266+00:00",
+          "session_id": "s-memory-proof",
+          "workspace": "/fixture/private",
+          "model_name": "fake-memory-model",
+          "summary": "BASE stored Straßen export /tmp/Quartz.v2 C++ 北京"
+        },
+        {
+          "id": 4,
+          "source": "trace",
+          "ts": "2025-07-15T22:06:00+00:00",
+          "session_id": "s-memory-proof",
+          "workspace": "/fixture/private",
+          "model_name": "fake-memory-model",
+          "message_uuid": "trace-u1",
+          "summary": "User · …x prefix prefix prefix prefix prefix prefix prefix prefix FlaskError traceback 北京 /tmp/Quartz.v2 suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix s…"
+        }
+      ],
+      "warnings": [
+        "轨迹采集已关闭，查询使用上次索引快照。",
+        "记忆库中部分轨迹来源已失效并暂停，恢复历史来源或重建轨迹索引后可重新查询。"
+      ]
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/memory/search",
+    "request": {
+      "text": "FlaskError",
+      "limit": 2,
+      "offset": 4
+    },
+    "status": 200,
+    "response": {
+      "items": [],
+      "warnings": [
+        "轨迹采集已关闭，查询使用上次索引快照。",
+        "记忆库中部分轨迹来源已失效并暂停，恢复历史来源或重建轨迹索引后可重新查询。"
+      ]
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/memory/search",
+    "request": {
+      "text": "FlaskError",
+      "sources": [
+        "trace"
+      ]
+    },
+    "status": 200,
+    "response": {
+      "items": [
+        {
+          "id": 4,
+          "source": "trace",
+          "ts": "2025-07-15T22:06:00+00:00",
+          "session_id": "s-memory-proof",
+          "workspace": "/fixture/private",
+          "model_name": "fake-memory-model",
+          "message_uuid": "trace-u1",
+          "summary": "User · …x prefix prefix prefix prefix prefix prefix prefix prefix FlaskError traceback 北京 /tmp/Quartz.v2 suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix s…"
+        }
+      ],
+      "warnings": [
+        "轨迹采集已关闭，查询使用上次索引快照。",
+        "记忆库中部分轨迹来源已失效并暂停，恢复历史来源或重建轨迹索引后可重新查询。"
+      ]
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/memory/search",
+    "request": {
+      "text": "/tmp/Quartz.v2"
+    },
+    "status": 200,
+    "response": {
+      "items": [
+        {
+          "id": 1,
+          "source": "explicit",
+          "ts": "2026-12-23T15:21:06.613266+00:00",
+          "session_id": "s-memory-proof",
+          "workspace": "/fixture/private",
+          "model_name": "fake-memory-model",
+          "summary": "BASE stored Straßen export /tmp/Quartz.v2 C++ 北京"
+        },
+        {
+          "id": 4,
+          "source": "trace",
+          "ts": "2025-07-15T22:06:00+00:00",
+          "session_id": "s-memory-proof",
+          "workspace": "/fixture/private",
+          "model_name": "fake-memory-model",
+          "message_uuid": "trace-u1",
+          "summary": "User · …refix prefix prefix prefix prefix FlaskError traceback 北京 /tmp/Quartz.v2 suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suff…"
+        }
+      ],
+      "warnings": [
+        "轨迹采集已关闭，查询使用上次索引快照。",
+        "记忆库中部分轨迹来源已失效并暂停，恢复历史来源或重建轨迹索引后可重新查询。"
+      ]
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/memory/search",
+    "request": {
+      "text": "STRASSEN"
+    },
+    "status": 200,
+    "response": {
+      "items": [
+        {
+          "id": 1,
+          "source": "explicit",
+          "ts": "2026-12-23T15:21:06.613266+00:00",
+          "session_id": "s-memory-proof",
+          "workspace": "/fixture/private",
+          "model_name": "fake-memory-model",
+          "summary": "BASE stored Straßen export /tmp/Quartz.v2 C++ 北京"
+        }
+      ],
+      "warnings": [
+        "轨迹采集已关闭，查询使用上次索引快照。",
+        "记忆库中部分轨迹来源已失效并暂停，恢复历史来源或重建轨迹索引后可重新查询。"
+      ]
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/memory/search",
+    "request": {
+      "text": "北京"
+    },
+    "status": 200,
+    "response": {
+      "items": [
+        {
+          "id": 1,
+          "source": "explicit",
+          "ts": "2026-12-23T15:21:06.613266+00:00",
+          "session_id": "s-memory-proof",
+          "workspace": "/fixture/private",
+          "model_name": "fake-memory-model",
+          "summary": "BASE stored Straßen export /tmp/Quartz.v2 C++ 北京"
+        },
+        {
+          "id": 4,
+          "source": "trace",
+          "ts": "2025-07-15T22:06:00+00:00",
+          "session_id": "s-memory-proof",
+          "workspace": "/fixture/private",
+          "model_name": "fake-memory-model",
+          "message_uuid": "trace-u1",
+          "summary": "User · …x prefix prefix prefix prefix prefix FlaskError traceback 北京 /tmp/Quartz.v2 suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix suffix s…"
+        }
+      ],
+      "warnings": [
+        "轨迹采集已关闭，查询使用上次索引快照。",
+        "记忆库中部分轨迹来源已失效并暂停，恢复历史来源或重建轨迹索引后可重新查询。"
+      ]
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/memory/search",
+    "request": {
+      "text": "北"
+    },
+    "status": 400,
+    "response": {
+      "error": "bad_request",
+      "detail": "Use a more specific search term or shorten the memory query."
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/memory/search",
+    "request": {
+      "text": "paused-only"
+    },
+    "status": 200,
+    "response": {
+      "items": [],
+      "warnings": [
+        "轨迹采集已关闭，查询使用上次索引快照。",
+        "记忆库中部分轨迹来源已失效并暂停，恢复历史来源或重建轨迹索引后可重新查询。"
+      ]
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/memory/list",
+    "request": {
+      "session_id": "s-memory-proof",
+      "workspace": "/fixture/private",
+      "model_name": "fake-memory-model",
+      "since": "2025-07-16T13:06+02",
+      "until": "2025-07-16T13:07+0200"
+    },
+    "status": 200,
+    "response": {
+      "items": [
+        {
+          "id": 3,
+          "source": "dream",
+          "ts": "2025-07-16T11:06:00+00:00",
+          "session_id": "s-memory-proof",
+          "workspace": "/fixture/private",
+          "model_name": "fake-memory-model",
+          "message_uuid": "dream-u1",
+          "summary": "Dream FlaskError memo"
+        }
+      ],
+      "warnings": [
+        "轨迹采集已关闭，查询使用上次索引快照。",
+        "记忆库中部分轨迹来源已失效并暂停，恢复历史来源或重建轨迹索引后可重新查询。"
+      ]
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/memory/list",
+    "request": {
+      "sources": [
+        1
+      ]
+    },
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Input should be a valid string"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/memory/list",
+    "request": {
+      "sources": [
+        "missing"
+      ]
+    },
+    "status": 400,
+    "response": {
+      "error": "bad_request",
+      "detail": "sources must contain explicit, dream or trace."
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/memory/list",
+    "request": {
+      "limit": true
+    },
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Input should be a valid integer"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/memory/list",
+    "request": {
+      "limit": null
+    },
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Value error, omit unused fields"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/memory/list",
+    "request": {
+      "offset": 9223372036854775808
+    },
+    "status": 400,
+    "response": {
+      "error": "bad_request",
+      "detail": "offset must be an integer from 0 to 9223372036854775807."
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/memory/search",
+    "request": {
+      "text": "words",
+      "id": 1
+    },
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Extra inputs are not permitted"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/memory",
+    "request": {
+      "summary": "missing content"
+    },
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Field required"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/memory",
+    "request": {
+      "summary": " \t",
+      "content": "ok"
+    },
+    "status": 400,
+    "response": {
+      "error": "bad_request",
+      "detail": "summary must be nonblank UTF-8 text without NUL."
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/memory",
+    "request": {
+      "summary": "valid",
+      "content": "ok",
+      "origin": {
+        "session_id": "x"
+      }
+    },
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Field required"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/memory",
+    "request": {
+      "summary": "valid",
+      "content": "ok",
+      "origin": {
+        "session_id": "x",
+        "model_name": "m",
+        "workspace": null
+      }
+    },
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Value error, omit unused fields"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/api/memory/1.0",
+    "request": null,
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Value error, use a decimal integer memory ID"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/api/memory/9223372036854775808",
+    "request": null,
+    "status": 400,
+    "response": {
+      "error": "bad_request",
+      "detail": "id must be a positive integer up to 9223372036854775807."
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/api/memory/-1",
+    "request": null,
+    "status": 400,
+    "response": {
+      "error": "bad_request",
+      "detail": "id must be a positive integer up to 9223372036854775807."
+    }
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/memory/1",
+    "request": {},
+    "status": 400,
+    "response": {
+      "error": "bad_request",
+      "detail": "Supply summary or content, for example MemoryWrite(action=\"update\", id=123, content=\"…\")."
+    }
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/memory/1",
+    "request": {
+      "content": null
+    },
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Value error, omit unused fields"
+    }
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/memory/4",
+    "request": {
+      "content": "updated"
+    },
+    "status": 409,
+    "response": {
+      "error": "memory_trace_read_only",
+      "detail": "This trace comes from session history and is read-only. Create a note to add or correct a conclusion."
+    }
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/memory/4",
+    "request": null,
+    "status": 409,
+    "response": {
+      "error": "memory_trace_read_only",
+      "detail": "This trace comes from session history and is read-only. Create a note to add or correct a conclusion."
+    }
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/memory/1",
+    "request": {
+      "summary": "BASE stored Straßen export /tmp/Quartz.v2 C++ 北京"
+    },
+    "status": 200,
+    "response": {
+      "id": 1,
+      "source": "explicit",
+      "ts": "2026-12-23T15:21:06.613266+00:00",
+      "session_id": "s-memory-proof",
+      "workspace": "/fixture/private",
+      "model_name": "fake-memory-model"
+    }
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/memory/999",
+    "request": null,
+    "status": 404,
+    "response": {
+      "error": "not_found",
+      "detail": "Memory not found."
+    }
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/memory/0",
+    "request": {
+      "content": null
+    },
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Value error, omit unused fields"
+    }
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/memory/list",
+    "request": {
+      "content": null
+    },
+    "status": 422,
+    "response": {
+      "error": "validation_error",
+      "detail": "Value error, use a decimal integer memory ID; Value error, omit unused fields"
+    }
+  }
+]

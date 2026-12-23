@@ -1,0 +1,282 @@
+{
+  "ask": {
+    "created_at": "2026-01-01T12:00:00.123000",
+    "type": "ask",
+    "session_id": "source",
+    "request_id": "live-ask",
+    "tool_call_id": "call-example",
+    "questions": [
+      {
+        "id": "color",
+        "header": "Color",
+        "question": "Which color?",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "red",
+            "description": "warm"
+          },
+          {
+            "label": "blue",
+            "description": "cool"
+          }
+        ]
+      },
+      {
+        "id": "size",
+        "header": "Size",
+        "question": "Which size?",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "S",
+            "description": "small"
+          },
+          {
+            "label": "L",
+            "description": "large"
+          }
+        ]
+      }
+    ]
+  },
+  "done": {
+    "uuid": "1234567890abcdef1234567890abcdef",
+    "created_at": "2026-01-01T12:00:00.123000",
+    "type": "turn_result",
+    "session_id": "source",
+    "request_id": "live-done",
+    "subtype": "error_max_turns",
+    "is_error": true,
+    "result": "  早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早  ",
+    "num_turns": 7,
+    "duration_ms": 2750,
+    "errors": []
+  },
+  "ask_envelope": "[wing] session source is waiting for your answer (tool_call_id=call-example)\n\nQuestion:\n- [Color] Which color?  (red / blue)\n- [Size] Which size?  (S / L)\n\nAnswer: wing run -r source --tool-call-id call-example -p \"<header>: <answer>  # 每题一行\"",
+  "done_envelope": "[wing] session source finished (subtype=error_max_turns, turns=7, 2.8s)\n\nLast message:\n早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早早…\n\nInspect:   wing tail source\nContinue:  wing run -r source -p \"...\"",
+  "timer_envelope": "[wing] scheduled wake (in:1s, #1)\n\ncold one-shot",
+  "first": {
+    "wake": {
+      "id": 1,
+      "kind": "session",
+      "target_session_id": "target",
+      "source_session_id": "source",
+      "on_events": "done,ask",
+      "spec": null,
+      "prompt": null,
+      "state": "active",
+      "fire_count": 0,
+      "last_fire_at": null,
+      "last_error": null,
+      "created_at": "2026-01-01T12:00:00.123000",
+      "next_fire_at": null
+    },
+    "created": true
+  },
+  "refresh": {
+    "wake": {
+      "id": 1,
+      "kind": "session",
+      "target_session_id": "target",
+      "source_session_id": "source",
+      "on_events": "done,ask",
+      "spec": null,
+      "prompt": null,
+      "state": "active",
+      "fire_count": 0,
+      "last_fire_at": null,
+      "last_error": null,
+      "created_at": "2026-01-01T12:00:00.123000",
+      "next_fire_at": null
+    },
+    "created": false
+  },
+  "once": {
+    "wake": {
+      "id": 2,
+      "kind": "timer",
+      "target_session_id": "cold",
+      "source_session_id": null,
+      "on_events": "done,ask",
+      "spec": "in:1s",
+      "prompt": "cold one-shot",
+      "state": "active",
+      "fire_count": 0,
+      "last_fire_at": null,
+      "last_error": null,
+      "created_at": "2026-01-01T12:00:00.123000",
+      "next_fire_at": "2026-01-01T12:00:01.123000"
+    },
+    "created": true
+  },
+  "every": {
+    "wake": {
+      "id": 3,
+      "kind": "timer",
+      "target_session_id": "cold",
+      "source_session_id": null,
+      "on_events": "done,ask",
+      "spec": "every:1h",
+      "prompt": "new interval",
+      "state": "active",
+      "fire_count": 0,
+      "last_fire_at": null,
+      "last_error": null,
+      "created_at": "2026-01-01T12:00:00.123000",
+      "next_fire_at": "2026-01-01T13:00:00.123000"
+    },
+    "created": true
+  },
+  "list": {
+    "wakes": [
+      {
+        "id": 4,
+        "kind": "session",
+        "target_session_id": "other",
+        "source_session_id": "source",
+        "on_events": "done,ask",
+        "spec": null,
+        "prompt": "custom",
+        "state": "canceled",
+        "fire_count": 0,
+        "last_fire_at": null,
+        "last_error": null,
+        "created_at": "2026-01-01T12:00:00.123000",
+        "next_fire_at": null
+      },
+      {
+        "id": 3,
+        "kind": "timer",
+        "target_session_id": "cold",
+        "source_session_id": null,
+        "on_events": "done,ask",
+        "spec": "every:1h",
+        "prompt": "new interval",
+        "state": "active",
+        "fire_count": 0,
+        "last_fire_at": null,
+        "last_error": null,
+        "created_at": "2026-01-01T12:00:00.123000",
+        "next_fire_at": "2026-01-01T13:00:00.123000"
+      },
+      {
+        "id": 2,
+        "kind": "timer",
+        "target_session_id": "cold",
+        "source_session_id": null,
+        "on_events": "done,ask",
+        "spec": "in:1s",
+        "prompt": "cold one-shot",
+        "state": "active",
+        "fire_count": 0,
+        "last_fire_at": null,
+        "last_error": null,
+        "created_at": "2026-01-01T12:00:00.123000",
+        "next_fire_at": "2026-01-01T12:00:01.123000"
+      },
+      {
+        "id": 1,
+        "kind": "session",
+        "target_session_id": "target",
+        "source_session_id": "source",
+        "on_events": "done,ask",
+        "spec": null,
+        "prompt": null,
+        "state": "active",
+        "fire_count": 0,
+        "last_fire_at": null,
+        "last_error": null,
+        "created_at": "2026-01-01T12:00:00.123000",
+        "next_fire_at": null
+      }
+    ]
+  },
+  "cancel": {
+    "ok": true,
+    "canceled": true
+  },
+  "noop": {
+    "ok": true,
+    "canceled": false
+  },
+  "errors": {
+    "self": {
+      "error": "bad_request",
+      "detail": "source_session_id and target_session_id must differ（唤醒自己会立刻再触发一轮，一律拒绝）"
+    },
+    "cycle": {
+      "error": "wake_cycle",
+      "detail": "active wakes already lead source back to target; arming target → source would loop them"
+    },
+    "missing": {
+      "error": "not_found",
+      "detail": "wake trigger not found: 500"
+    },
+    "archived": {
+      "error": "not_found",
+      "detail": "target_session_id 'archived' is archived"
+    },
+    "kind": {
+      "error": "validation_error",
+      "detail": "Input should be 'session' or 'timer'"
+    },
+    "all": {
+      "error": "validation_error",
+      "detail": "Input should be a valid boolean, unable to interpret input"
+    },
+    "required": {
+      "error": "validation_error",
+      "detail": "Field required; Field required"
+    },
+    "media": {
+      "error": "validation_error",
+      "detail": "Input should be a valid dictionary or object to extract fields from"
+    }
+  },
+  "specs": {
+    "in:90m": "in:1h30m",
+    "every:1h30m": "every:1h30m",
+    "in:١m20s": "in:1m20s",
+    "daily:7:05": "daily:07:05",
+    "at:2027-03-01T09:00": "at:2027-03-01T09:00:00",
+    "at:20270301 0900+03:00": "at:2027-03-01T06:00:00",
+    "at:2027-W09-1T09:00:00.123456Z": "at:2027-03-01T09:00:00.123000",
+    "at:2027-03-01": "at:2027-03-01T00:00:00",
+    "at:2027-03-01T09:00:00-03:00:20": "at:2027-03-01T12:00:20"
+  },
+  "dst": {
+    "daily": [
+      [
+        "daily:01:30",
+        1793509800000,
+        1793511000000
+      ],
+      [
+        "daily:01:30",
+        1793513400000,
+        1793514600000
+      ],
+      [
+        "daily:01:30",
+        1793515200000,
+        1793601000000
+      ],
+      [
+        "daily:02:30",
+        1772952300000,
+        1772955000000
+      ]
+    ],
+    "at": [
+      [
+        "at:2026-11-01T01:30",
+        1793511000000
+      ],
+      [
+        "at:2026-03-08T02:30",
+        1772955000000
+      ]
+    ]
+  }
+}

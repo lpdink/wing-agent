@@ -1,0 +1,44 @@
+{
+  "offset-create": {
+    "source": "create",
+    "stamp": [
+      1769904000000,
+      "2026-02-01T08:00:00+08:00"
+    ],
+    "metadata": {
+      "creation": {
+        "created_at": "2026-02-01T08:00:00+08:00"
+      },
+      "workspace": "/offset"
+    },
+    "record": null
+  },
+  "offset-meta": {
+    "source": "meta",
+    "stamp": [
+      1770083039124,
+      "2026-02-02T21:43:59.124456-04:00"
+    ],
+    "metadata": {
+      "last_interaction": "2026-02-02T21:43:59.124456-04:00"
+    },
+    "record": null
+  },
+  "offset-log": {
+    "source": "log",
+    "stamp": [
+      1770108150594,
+      "2026-02-03T14:12:30.594610+05:30"
+    ],
+    "metadata": {},
+    "record": {
+      "role": "event",
+      "created_at": "2026-02-03T14:12:30.594610+05:30",
+      "type": "user_message_accepted",
+      "session_id": "offset-log",
+      "request_id": "offset-test",
+      "content": "fixture",
+      "origin_request_id": "offset-test"
+    }
+  }
+}

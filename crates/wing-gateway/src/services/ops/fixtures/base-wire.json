@@ -1,0 +1,1628 @@
+{
+  "usage": {
+    "day-window": {
+      "params": {
+        "since": "2026-02-01",
+        "until": "2026-02-03",
+        "group_by": "day"
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "day",
+        "totals": {
+          "sessions": 2,
+          "user_messages": 3,
+          "human_messages": 1,
+          "llm_calls": 4,
+          "tool_calls": 2,
+          "tool_errors": 1,
+          "prompt_tokens": 138,
+          "completion_tokens": 12,
+          "cached_tokens": 8,
+          "llm_time_ms": 124,
+          "tool_time_ms": 14
+        },
+        "rows": [
+          {
+            "sessions": 2,
+            "user_messages": 3,
+            "human_messages": 1,
+            "llm_calls": 2,
+            "tool_calls": 2,
+            "tool_errors": 1,
+            "prompt_tokens": 125,
+            "completion_tokens": 6,
+            "cached_tokens": 4,
+            "llm_time_ms": 62,
+            "tool_time_ms": 14,
+            "key": "2026-02-01",
+            "label": null,
+            "parent_session_id": null
+          },
+          {
+            "sessions": 1,
+            "user_messages": 0,
+            "human_messages": 0,
+            "llm_calls": 2,
+            "tool_calls": 0,
+            "tool_errors": 0,
+            "prompt_tokens": 13,
+            "completion_tokens": 6,
+            "cached_tokens": 4,
+            "llm_time_ms": 62,
+            "tool_time_ms": 0,
+            "key": "2026-02-02",
+            "label": null,
+            "parent_session_id": null
+          },
+          {
+            "sessions": 0,
+            "user_messages": 0,
+            "human_messages": 0,
+            "llm_calls": 0,
+            "tool_calls": 0,
+            "tool_errors": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "llm_time_ms": 0,
+            "tool_time_ms": 0,
+            "key": "2026-02-03",
+            "label": null,
+            "parent_session_id": null
+          }
+        ],
+        "truncated": false
+      }
+    },
+    "day-tree": {
+      "params": {
+        "since": "2026-02-01",
+        "until": "2026-02-03",
+        "group_by": "day",
+        "session_id": "root",
+        "tree": true,
+        "limit": 1
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "day",
+        "totals": {
+          "sessions": 2,
+          "user_messages": 3,
+          "human_messages": 1,
+          "llm_calls": 3,
+          "tool_calls": 2,
+          "tool_errors": 1,
+          "prompt_tokens": 132,
+          "completion_tokens": 9,
+          "cached_tokens": 6,
+          "llm_time_ms": 93,
+          "tool_time_ms": 14
+        },
+        "rows": [
+          {
+            "sessions": 2,
+            "user_messages": 3,
+            "human_messages": 1,
+            "llm_calls": 2,
+            "tool_calls": 2,
+            "tool_errors": 1,
+            "prompt_tokens": 125,
+            "completion_tokens": 6,
+            "cached_tokens": 4,
+            "llm_time_ms": 62,
+            "tool_time_ms": 14,
+            "key": "2026-02-01",
+            "label": null,
+            "parent_session_id": null
+          },
+          {
+            "sessions": 1,
+            "user_messages": 0,
+            "human_messages": 0,
+            "llm_calls": 1,
+            "tool_calls": 0,
+            "tool_errors": 0,
+            "prompt_tokens": 7,
+            "completion_tokens": 3,
+            "cached_tokens": 2,
+            "llm_time_ms": 31,
+            "tool_time_ms": 0,
+            "key": "2026-02-02",
+            "label": null,
+            "parent_session_id": null
+          },
+          {
+            "sessions": 0,
+            "user_messages": 0,
+            "human_messages": 0,
+            "llm_calls": 0,
+            "tool_calls": 0,
+            "tool_errors": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "llm_time_ms": 0,
+            "tool_time_ms": 0,
+            "key": "2026-02-03",
+            "label": null,
+            "parent_session_id": null
+          }
+        ],
+        "truncated": false
+      }
+    },
+    "day-empty": {
+      "params": {
+        "since": "2026-02-01",
+        "until": "2026-02-03",
+        "group_by": "day",
+        "session_id": "empty"
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "day",
+        "totals": {
+          "sessions": 0,
+          "user_messages": 0,
+          "human_messages": 0,
+          "llm_calls": 0,
+          "tool_calls": 0,
+          "tool_errors": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cached_tokens": 0,
+          "llm_time_ms": 0,
+          "tool_time_ms": 0
+        },
+        "rows": [
+          {
+            "sessions": 0,
+            "user_messages": 0,
+            "human_messages": 0,
+            "llm_calls": 0,
+            "tool_calls": 0,
+            "tool_errors": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "llm_time_ms": 0,
+            "tool_time_ms": 0,
+            "key": "2026-02-01",
+            "label": null,
+            "parent_session_id": null
+          },
+          {
+            "sessions": 0,
+            "user_messages": 0,
+            "human_messages": 0,
+            "llm_calls": 0,
+            "tool_calls": 0,
+            "tool_errors": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "llm_time_ms": 0,
+            "tool_time_ms": 0,
+            "key": "2026-02-02",
+            "label": null,
+            "parent_session_id": null
+          },
+          {
+            "sessions": 0,
+            "user_messages": 0,
+            "human_messages": 0,
+            "llm_calls": 0,
+            "tool_calls": 0,
+            "tool_errors": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "llm_time_ms": 0,
+            "tool_time_ms": 0,
+            "key": "2026-02-03",
+            "label": null,
+            "parent_session_id": null
+          }
+        ],
+        "truncated": false
+      }
+    },
+    "day-all": {
+      "params": {
+        "since": "all",
+        "until": "2026-02-03",
+        "group_by": "day"
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "day",
+        "totals": {
+          "sessions": 2,
+          "user_messages": 3,
+          "human_messages": 1,
+          "llm_calls": 4,
+          "tool_calls": 2,
+          "tool_errors": 1,
+          "prompt_tokens": 138,
+          "completion_tokens": 12,
+          "cached_tokens": 8,
+          "llm_time_ms": 124,
+          "tool_time_ms": 14
+        },
+        "rows": [
+          {
+            "sessions": 2,
+            "user_messages": 3,
+            "human_messages": 1,
+            "llm_calls": 2,
+            "tool_calls": 2,
+            "tool_errors": 1,
+            "prompt_tokens": 125,
+            "completion_tokens": 6,
+            "cached_tokens": 4,
+            "llm_time_ms": 62,
+            "tool_time_ms": 14,
+            "key": "2026-02-01",
+            "label": null,
+            "parent_session_id": null
+          },
+          {
+            "sessions": 1,
+            "user_messages": 0,
+            "human_messages": 0,
+            "llm_calls": 2,
+            "tool_calls": 0,
+            "tool_errors": 0,
+            "prompt_tokens": 13,
+            "completion_tokens": 6,
+            "cached_tokens": 4,
+            "llm_time_ms": 62,
+            "tool_time_ms": 0,
+            "key": "2026-02-02",
+            "label": null,
+            "parent_session_id": null
+          },
+          {
+            "sessions": 0,
+            "user_messages": 0,
+            "human_messages": 0,
+            "llm_calls": 0,
+            "tool_calls": 0,
+            "tool_errors": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "llm_time_ms": 0,
+            "tool_time_ms": 0,
+            "key": "2026-02-03",
+            "label": null,
+            "parent_session_id": null
+          }
+        ],
+        "truncated": false
+      }
+    },
+    "model-window": {
+      "params": {
+        "since": "2026-02-01",
+        "until": "2026-02-03",
+        "group_by": "model"
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "model",
+        "totals": {
+          "sessions": 2,
+          "user_messages": 3,
+          "human_messages": 1,
+          "llm_calls": 4,
+          "tool_calls": 2,
+          "tool_errors": 1,
+          "prompt_tokens": 138,
+          "completion_tokens": 12,
+          "cached_tokens": 8,
+          "llm_time_ms": 124,
+          "tool_time_ms": 14
+        },
+        "rows": [
+          {
+            "sessions": 2,
+            "user_messages": 0,
+            "human_messages": 0,
+            "llm_calls": 2,
+            "tool_calls": 0,
+            "tool_errors": 0,
+            "prompt_tokens": 112,
+            "completion_tokens": 6,
+            "cached_tokens": 4,
+            "llm_time_ms": 62,
+            "tool_time_ms": 0,
+            "key": "provider-one/model-two",
+            "label": "Model Two",
+            "parent_session_id": null
+          },
+          {
+            "sessions": 1,
+            "user_messages": 0,
+            "human_messages": 0,
+            "llm_calls": 1,
+            "tool_calls": 0,
+            "tool_errors": 0,
+            "prompt_tokens": 20,
+            "completion_tokens": 3,
+            "cached_tokens": 2,
+            "llm_time_ms": 31,
+            "tool_time_ms": 0,
+            "key": "provider-one/model-one",
+            "label": "Model One",
+            "parent_session_id": null
+          },
+          {
+            "sessions": 0,
+            "user_messages": 0,
+            "human_messages": 0,
+            "llm_calls": 1,
+            "tool_calls": 0,
+            "tool_errors": 0,
+            "prompt_tokens": 6,
+            "completion_tokens": 3,
+            "cached_tokens": 2,
+            "llm_time_ms": 31,
+            "tool_time_ms": 0,
+            "key": "provider-one/",
+            "label": null,
+            "parent_session_id": null
+          }
+        ],
+        "truncated": false
+      }
+    },
+    "model-tree": {
+      "params": {
+        "since": "2026-02-01",
+        "until": "2026-02-03",
+        "group_by": "model",
+        "session_id": "root",
+        "tree": true,
+        "limit": 1
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "model",
+        "totals": {
+          "sessions": 2,
+          "user_messages": 3,
+          "human_messages": 1,
+          "llm_calls": 3,
+          "tool_calls": 2,
+          "tool_errors": 1,
+          "prompt_tokens": 132,
+          "completion_tokens": 9,
+          "cached_tokens": 6,
+          "llm_time_ms": 93,
+          "tool_time_ms": 14
+        },
+        "rows": [
+          {
+            "sessions": 2,
+            "user_messages": 0,
+            "human_messages": 0,
+            "llm_calls": 2,
+            "tool_calls": 0,
+            "tool_errors": 0,
+            "prompt_tokens": 112,
+            "completion_tokens": 6,
+            "cached_tokens": 4,
+            "llm_time_ms": 62,
+            "tool_time_ms": 0,
+            "key": "provider-one/model-two",
+            "label": "Model Two",
+            "parent_session_id": null
+          }
+        ],
+        "truncated": true
+      }
+    },
+    "model-empty": {
+      "params": {
+        "since": "2026-02-01",
+        "until": "2026-02-03",
+        "group_by": "model",
+        "session_id": "empty"
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "model",
+        "totals": {
+          "sessions": 0,
+          "user_messages": 0,
+          "human_messages": 0,
+          "llm_calls": 0,
+          "tool_calls": 0,
+          "tool_errors": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cached_tokens": 0,
+          "llm_time_ms": 0,
+          "tool_time_ms": 0
+        },
+        "rows": [],
+        "truncated": false
+      }
+    },
+    "model-all": {
+      "params": {
+        "since": "all",
+        "until": "2026-02-03",
+        "group_by": "model"
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "model",
+        "totals": {
+          "sessions": 2,
+          "user_messages": 3,
+          "human_messages": 1,
+          "llm_calls": 4,
+          "tool_calls": 2,
+          "tool_errors": 1,
+          "prompt_tokens": 138,
+          "completion_tokens": 12,
+          "cached_tokens": 8,
+          "llm_time_ms": 124,
+          "tool_time_ms": 14
+        },
+        "rows": [
+          {
+            "sessions": 2,
+            "user_messages": 0,
+            "human_messages": 0,
+            "llm_calls": 2,
+            "tool_calls": 0,
+            "tool_errors": 0,
+            "prompt_tokens": 112,
+            "completion_tokens": 6,
+            "cached_tokens": 4,
+            "llm_time_ms": 62,
+            "tool_time_ms": 0,
+            "key": "provider-one/model-two",
+            "label": "Model Two",
+            "parent_session_id": null
+          },
+          {
+            "sessions": 1,
+            "user_messages": 0,
+            "human_messages": 0,
+            "llm_calls": 1,
+            "tool_calls": 0,
+            "tool_errors": 0,
+            "prompt_tokens": 20,
+            "completion_tokens": 3,
+            "cached_tokens": 2,
+            "llm_time_ms": 31,
+            "tool_time_ms": 0,
+            "key": "provider-one/model-one",
+            "label": "Model One",
+            "parent_session_id": null
+          },
+          {
+            "sessions": 0,
+            "user_messages": 0,
+            "human_messages": 0,
+            "llm_calls": 1,
+            "tool_calls": 0,
+            "tool_errors": 0,
+            "prompt_tokens": 6,
+            "completion_tokens": 3,
+            "cached_tokens": 2,
+            "llm_time_ms": 31,
+            "tool_time_ms": 0,
+            "key": "provider-one/",
+            "label": null,
+            "parent_session_id": null
+          }
+        ],
+        "truncated": false
+      }
+    },
+    "session-window": {
+      "params": {
+        "since": "2026-02-01",
+        "until": "2026-02-03",
+        "group_by": "session"
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "session",
+        "totals": {
+          "sessions": 2,
+          "user_messages": 3,
+          "human_messages": 1,
+          "llm_calls": 4,
+          "tool_calls": 2,
+          "tool_errors": 1,
+          "prompt_tokens": 138,
+          "completion_tokens": 12,
+          "cached_tokens": 8,
+          "llm_time_ms": 124,
+          "tool_time_ms": 14
+        },
+        "rows": [
+          {
+            "sessions": 1,
+            "user_messages": 1,
+            "human_messages": 0,
+            "llm_calls": 1,
+            "tool_calls": 1,
+            "tool_errors": 1,
+            "prompt_tokens": 105,
+            "completion_tokens": 3,
+            "cached_tokens": 2,
+            "llm_time_ms": 31,
+            "tool_time_ms": 5,
+            "key": "child",
+            "label": null,
+            "parent_session_id": "root"
+          },
+          {
+            "sessions": 1,
+            "user_messages": 2,
+            "human_messages": 1,
+            "llm_calls": 2,
+            "tool_calls": 1,
+            "tool_errors": 0,
+            "prompt_tokens": 27,
+            "completion_tokens": 6,
+            "cached_tokens": 4,
+            "llm_time_ms": 62,
+            "tool_time_ms": 9,
+            "key": "root",
+            "label": null,
+            "parent_session_id": null
+          }
+        ],
+        "truncated": false
+      }
+    },
+    "session-tree": {
+      "params": {
+        "since": "2026-02-01",
+        "until": "2026-02-03",
+        "group_by": "session",
+        "session_id": "root",
+        "tree": true,
+        "limit": 1
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "session",
+        "totals": {
+          "sessions": 2,
+          "user_messages": 3,
+          "human_messages": 1,
+          "llm_calls": 3,
+          "tool_calls": 2,
+          "tool_errors": 1,
+          "prompt_tokens": 132,
+          "completion_tokens": 9,
+          "cached_tokens": 6,
+          "llm_time_ms": 93,
+          "tool_time_ms": 14
+        },
+        "rows": [
+          {
+            "sessions": 1,
+            "user_messages": 1,
+            "human_messages": 0,
+            "llm_calls": 1,
+            "tool_calls": 1,
+            "tool_errors": 1,
+            "prompt_tokens": 105,
+            "completion_tokens": 3,
+            "cached_tokens": 2,
+            "llm_time_ms": 31,
+            "tool_time_ms": 5,
+            "key": "child",
+            "label": null,
+            "parent_session_id": "root"
+          },
+          {
+            "sessions": 1,
+            "user_messages": 2,
+            "human_messages": 1,
+            "llm_calls": 2,
+            "tool_calls": 1,
+            "tool_errors": 0,
+            "prompt_tokens": 27,
+            "completion_tokens": 6,
+            "cached_tokens": 4,
+            "llm_time_ms": 62,
+            "tool_time_ms": 9,
+            "key": "root",
+            "label": null,
+            "parent_session_id": null
+          }
+        ],
+        "truncated": true
+      }
+    },
+    "session-empty": {
+      "params": {
+        "since": "2026-02-01",
+        "until": "2026-02-03",
+        "group_by": "session",
+        "session_id": "empty"
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "session",
+        "totals": {
+          "sessions": 0,
+          "user_messages": 0,
+          "human_messages": 0,
+          "llm_calls": 0,
+          "tool_calls": 0,
+          "tool_errors": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cached_tokens": 0,
+          "llm_time_ms": 0,
+          "tool_time_ms": 0
+        },
+        "rows": [
+          {
+            "sessions": 0,
+            "user_messages": 0,
+            "human_messages": 0,
+            "llm_calls": 0,
+            "tool_calls": 0,
+            "tool_errors": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "llm_time_ms": 0,
+            "tool_time_ms": 0,
+            "key": "empty",
+            "label": null,
+            "parent_session_id": null
+          }
+        ],
+        "truncated": false
+      }
+    },
+    "session-all": {
+      "params": {
+        "since": "all",
+        "until": "2026-02-03",
+        "group_by": "session"
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "session",
+        "totals": {
+          "sessions": 2,
+          "user_messages": 3,
+          "human_messages": 1,
+          "llm_calls": 4,
+          "tool_calls": 2,
+          "tool_errors": 1,
+          "prompt_tokens": 138,
+          "completion_tokens": 12,
+          "cached_tokens": 8,
+          "llm_time_ms": 124,
+          "tool_time_ms": 14
+        },
+        "rows": [
+          {
+            "sessions": 1,
+            "user_messages": 1,
+            "human_messages": 0,
+            "llm_calls": 1,
+            "tool_calls": 1,
+            "tool_errors": 1,
+            "prompt_tokens": 105,
+            "completion_tokens": 3,
+            "cached_tokens": 2,
+            "llm_time_ms": 31,
+            "tool_time_ms": 5,
+            "key": "child",
+            "label": null,
+            "parent_session_id": "root"
+          },
+          {
+            "sessions": 1,
+            "user_messages": 2,
+            "human_messages": 1,
+            "llm_calls": 2,
+            "tool_calls": 1,
+            "tool_errors": 0,
+            "prompt_tokens": 27,
+            "completion_tokens": 6,
+            "cached_tokens": 4,
+            "llm_time_ms": 62,
+            "tool_time_ms": 9,
+            "key": "root",
+            "label": null,
+            "parent_session_id": null
+          }
+        ],
+        "truncated": false
+      }
+    },
+    "tool-window": {
+      "params": {
+        "since": "2026-02-01",
+        "until": "2026-02-03",
+        "group_by": "tool"
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "tool",
+        "totals": {
+          "sessions": 2,
+          "user_messages": 3,
+          "human_messages": 1,
+          "llm_calls": 4,
+          "tool_calls": 2,
+          "tool_errors": 1,
+          "prompt_tokens": 138,
+          "completion_tokens": 12,
+          "cached_tokens": 8,
+          "llm_time_ms": 124,
+          "tool_time_ms": 14
+        },
+        "rows": [
+          {
+            "sessions": 1,
+            "user_messages": 0,
+            "human_messages": 0,
+            "llm_calls": 0,
+            "tool_calls": 1,
+            "tool_errors": 1,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "llm_time_ms": 0,
+            "tool_time_ms": 5,
+            "key": "Bash",
+            "label": null,
+            "parent_session_id": null
+          },
+          {
+            "sessions": 1,
+            "user_messages": 0,
+            "human_messages": 0,
+            "llm_calls": 0,
+            "tool_calls": 1,
+            "tool_errors": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "llm_time_ms": 0,
+            "tool_time_ms": 9,
+            "key": "Read",
+            "label": null,
+            "parent_session_id": null
+          }
+        ],
+        "truncated": false
+      }
+    },
+    "tool-tree": {
+      "params": {
+        "since": "2026-02-01",
+        "until": "2026-02-03",
+        "group_by": "tool",
+        "session_id": "root",
+        "tree": true,
+        "limit": 1
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "tool",
+        "totals": {
+          "sessions": 2,
+          "user_messages": 3,
+          "human_messages": 1,
+          "llm_calls": 3,
+          "tool_calls": 2,
+          "tool_errors": 1,
+          "prompt_tokens": 132,
+          "completion_tokens": 9,
+          "cached_tokens": 6,
+          "llm_time_ms": 93,
+          "tool_time_ms": 14
+        },
+        "rows": [
+          {
+            "sessions": 1,
+            "user_messages": 0,
+            "human_messages": 0,
+            "llm_calls": 0,
+            "tool_calls": 1,
+            "tool_errors": 1,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "llm_time_ms": 0,
+            "tool_time_ms": 5,
+            "key": "Bash",
+            "label": null,
+            "parent_session_id": null
+          }
+        ],
+        "truncated": true
+      }
+    },
+    "tool-empty": {
+      "params": {
+        "since": "2026-02-01",
+        "until": "2026-02-03",
+        "group_by": "tool",
+        "session_id": "empty"
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "tool",
+        "totals": {
+          "sessions": 0,
+          "user_messages": 0,
+          "human_messages": 0,
+          "llm_calls": 0,
+          "tool_calls": 0,
+          "tool_errors": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cached_tokens": 0,
+          "llm_time_ms": 0,
+          "tool_time_ms": 0
+        },
+        "rows": [],
+        "truncated": false
+      }
+    },
+    "tool-all": {
+      "params": {
+        "since": "all",
+        "until": "2026-02-03",
+        "group_by": "tool"
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "tool",
+        "totals": {
+          "sessions": 2,
+          "user_messages": 3,
+          "human_messages": 1,
+          "llm_calls": 4,
+          "tool_calls": 2,
+          "tool_errors": 1,
+          "prompt_tokens": 138,
+          "completion_tokens": 12,
+          "cached_tokens": 8,
+          "llm_time_ms": 124,
+          "tool_time_ms": 14
+        },
+        "rows": [
+          {
+            "sessions": 1,
+            "user_messages": 0,
+            "human_messages": 0,
+            "llm_calls": 0,
+            "tool_calls": 1,
+            "tool_errors": 1,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "llm_time_ms": 0,
+            "tool_time_ms": 5,
+            "key": "Bash",
+            "label": null,
+            "parent_session_id": null
+          },
+          {
+            "sessions": 1,
+            "user_messages": 0,
+            "human_messages": 0,
+            "llm_calls": 0,
+            "tool_calls": 1,
+            "tool_errors": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "llm_time_ms": 0,
+            "tool_time_ms": 9,
+            "key": "Read",
+            "label": null,
+            "parent_session_id": null
+          }
+        ],
+        "truncated": false
+      }
+    },
+    "workspace-window": {
+      "params": {
+        "since": "2026-02-01",
+        "until": "2026-02-03",
+        "group_by": "workspace"
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "workspace",
+        "totals": {
+          "sessions": 2,
+          "user_messages": 3,
+          "human_messages": 1,
+          "llm_calls": 4,
+          "tool_calls": 2,
+          "tool_errors": 1,
+          "prompt_tokens": 138,
+          "completion_tokens": 12,
+          "cached_tokens": 8,
+          "llm_time_ms": 124,
+          "tool_time_ms": 14
+        },
+        "rows": [
+          {
+            "sessions": 2,
+            "user_messages": 3,
+            "human_messages": 1,
+            "llm_calls": 3,
+            "tool_calls": 2,
+            "tool_errors": 1,
+            "prompt_tokens": 132,
+            "completion_tokens": 9,
+            "cached_tokens": 6,
+            "llm_time_ms": 93,
+            "tool_time_ms": 14,
+            "key": "/fixture/root",
+            "label": null,
+            "parent_session_id": null
+          }
+        ],
+        "truncated": false
+      }
+    },
+    "workspace-tree": {
+      "params": {
+        "since": "2026-02-01",
+        "until": "2026-02-03",
+        "group_by": "workspace",
+        "session_id": "root",
+        "tree": true,
+        "limit": 1
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "workspace",
+        "totals": {
+          "sessions": 2,
+          "user_messages": 3,
+          "human_messages": 1,
+          "llm_calls": 3,
+          "tool_calls": 2,
+          "tool_errors": 1,
+          "prompt_tokens": 132,
+          "completion_tokens": 9,
+          "cached_tokens": 6,
+          "llm_time_ms": 93,
+          "tool_time_ms": 14
+        },
+        "rows": [
+          {
+            "sessions": 2,
+            "user_messages": 3,
+            "human_messages": 1,
+            "llm_calls": 3,
+            "tool_calls": 2,
+            "tool_errors": 1,
+            "prompt_tokens": 132,
+            "completion_tokens": 9,
+            "cached_tokens": 6,
+            "llm_time_ms": 93,
+            "tool_time_ms": 14,
+            "key": "/fixture/root",
+            "label": null,
+            "parent_session_id": null
+          }
+        ],
+        "truncated": false
+      }
+    },
+    "workspace-empty": {
+      "params": {
+        "since": "2026-02-01",
+        "until": "2026-02-03",
+        "group_by": "workspace",
+        "session_id": "empty"
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "workspace",
+        "totals": {
+          "sessions": 0,
+          "user_messages": 0,
+          "human_messages": 0,
+          "llm_calls": 0,
+          "tool_calls": 0,
+          "tool_errors": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cached_tokens": 0,
+          "llm_time_ms": 0,
+          "tool_time_ms": 0
+        },
+        "rows": [],
+        "truncated": false
+      }
+    },
+    "workspace-all": {
+      "params": {
+        "since": "all",
+        "until": "2026-02-03",
+        "group_by": "workspace"
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "workspace",
+        "totals": {
+          "sessions": 2,
+          "user_messages": 3,
+          "human_messages": 1,
+          "llm_calls": 4,
+          "tool_calls": 2,
+          "tool_errors": 1,
+          "prompt_tokens": 138,
+          "completion_tokens": 12,
+          "cached_tokens": 8,
+          "llm_time_ms": 124,
+          "tool_time_ms": 14
+        },
+        "rows": [
+          {
+            "sessions": 2,
+            "user_messages": 3,
+            "human_messages": 1,
+            "llm_calls": 3,
+            "tool_calls": 2,
+            "tool_errors": 1,
+            "prompt_tokens": 132,
+            "completion_tokens": 9,
+            "cached_tokens": 6,
+            "llm_time_ms": 93,
+            "tool_time_ms": 14,
+            "key": "/fixture/root",
+            "label": null,
+            "parent_session_id": null
+          }
+        ],
+        "truncated": false
+      }
+    },
+    "agent-window": {
+      "params": {
+        "since": "2026-02-01",
+        "until": "2026-02-03",
+        "group_by": "agent"
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "agent",
+        "totals": {
+          "sessions": 2,
+          "user_messages": 3,
+          "human_messages": 1,
+          "llm_calls": 4,
+          "tool_calls": 2,
+          "tool_errors": 1,
+          "prompt_tokens": 138,
+          "completion_tokens": 12,
+          "cached_tokens": 8,
+          "llm_time_ms": 124,
+          "tool_time_ms": 14
+        },
+        "rows": [
+          {
+            "sessions": 2,
+            "user_messages": 3,
+            "human_messages": 1,
+            "llm_calls": 3,
+            "tool_calls": 2,
+            "tool_errors": 1,
+            "prompt_tokens": 132,
+            "completion_tokens": 9,
+            "cached_tokens": 6,
+            "llm_time_ms": 93,
+            "tool_time_ms": 14,
+            "key": "default",
+            "label": null,
+            "parent_session_id": null
+          }
+        ],
+        "truncated": false
+      }
+    },
+    "agent-tree": {
+      "params": {
+        "since": "2026-02-01",
+        "until": "2026-02-03",
+        "group_by": "agent",
+        "session_id": "root",
+        "tree": true,
+        "limit": 1
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "agent",
+        "totals": {
+          "sessions": 2,
+          "user_messages": 3,
+          "human_messages": 1,
+          "llm_calls": 3,
+          "tool_calls": 2,
+          "tool_errors": 1,
+          "prompt_tokens": 132,
+          "completion_tokens": 9,
+          "cached_tokens": 6,
+          "llm_time_ms": 93,
+          "tool_time_ms": 14
+        },
+        "rows": [
+          {
+            "sessions": 2,
+            "user_messages": 3,
+            "human_messages": 1,
+            "llm_calls": 3,
+            "tool_calls": 2,
+            "tool_errors": 1,
+            "prompt_tokens": 132,
+            "completion_tokens": 9,
+            "cached_tokens": 6,
+            "llm_time_ms": 93,
+            "tool_time_ms": 14,
+            "key": "default",
+            "label": null,
+            "parent_session_id": null
+          }
+        ],
+        "truncated": false
+      }
+    },
+    "agent-empty": {
+      "params": {
+        "since": "2026-02-01",
+        "until": "2026-02-03",
+        "group_by": "agent",
+        "session_id": "empty"
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "agent",
+        "totals": {
+          "sessions": 0,
+          "user_messages": 0,
+          "human_messages": 0,
+          "llm_calls": 0,
+          "tool_calls": 0,
+          "tool_errors": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cached_tokens": 0,
+          "llm_time_ms": 0,
+          "tool_time_ms": 0
+        },
+        "rows": [],
+        "truncated": false
+      }
+    },
+    "agent-all": {
+      "params": {
+        "since": "all",
+        "until": "2026-02-03",
+        "group_by": "agent"
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "agent",
+        "totals": {
+          "sessions": 2,
+          "user_messages": 3,
+          "human_messages": 1,
+          "llm_calls": 4,
+          "tool_calls": 2,
+          "tool_errors": 1,
+          "prompt_tokens": 138,
+          "completion_tokens": 12,
+          "cached_tokens": 8,
+          "llm_time_ms": 124,
+          "tool_time_ms": 14
+        },
+        "rows": [
+          {
+            "sessions": 2,
+            "user_messages": 3,
+            "human_messages": 1,
+            "llm_calls": 3,
+            "tool_calls": 2,
+            "tool_errors": 1,
+            "prompt_tokens": 132,
+            "completion_tokens": 9,
+            "cached_tokens": 6,
+            "llm_time_ms": 93,
+            "tool_time_ms": 14,
+            "key": "default",
+            "label": null,
+            "parent_session_id": null
+          }
+        ],
+        "truncated": false
+      }
+    },
+    "origin-window": {
+      "params": {
+        "since": "2026-02-01",
+        "until": "2026-02-03",
+        "group_by": "origin"
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "origin",
+        "totals": {
+          "sessions": 2,
+          "user_messages": 3,
+          "human_messages": 1,
+          "llm_calls": 4,
+          "tool_calls": 2,
+          "tool_errors": 1,
+          "prompt_tokens": 138,
+          "completion_tokens": 12,
+          "cached_tokens": 8,
+          "llm_time_ms": 124,
+          "tool_time_ms": 14
+        },
+        "rows": [
+          {
+            "sessions": 1,
+            "user_messages": 2,
+            "human_messages": 1,
+            "llm_calls": 2,
+            "tool_calls": 1,
+            "tool_errors": 0,
+            "prompt_tokens": 27,
+            "completion_tokens": 6,
+            "cached_tokens": 4,
+            "llm_time_ms": 62,
+            "tool_time_ms": 9,
+            "key": "me",
+            "label": null,
+            "parent_session_id": null
+          },
+          {
+            "sessions": 1,
+            "user_messages": 1,
+            "human_messages": 0,
+            "llm_calls": 1,
+            "tool_calls": 1,
+            "tool_errors": 1,
+            "prompt_tokens": 105,
+            "completion_tokens": 3,
+            "cached_tokens": 2,
+            "llm_time_ms": 31,
+            "tool_time_ms": 5,
+            "key": "agents",
+            "label": null,
+            "parent_session_id": null
+          }
+        ],
+        "truncated": false
+      }
+    },
+    "origin-tree": {
+      "params": {
+        "since": "2026-02-01",
+        "until": "2026-02-03",
+        "group_by": "origin",
+        "session_id": "root",
+        "tree": true,
+        "limit": 1
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "origin",
+        "totals": {
+          "sessions": 2,
+          "user_messages": 3,
+          "human_messages": 1,
+          "llm_calls": 3,
+          "tool_calls": 2,
+          "tool_errors": 1,
+          "prompt_tokens": 132,
+          "completion_tokens": 9,
+          "cached_tokens": 6,
+          "llm_time_ms": 93,
+          "tool_time_ms": 14
+        },
+        "rows": [
+          {
+            "sessions": 1,
+            "user_messages": 2,
+            "human_messages": 1,
+            "llm_calls": 2,
+            "tool_calls": 1,
+            "tool_errors": 0,
+            "prompt_tokens": 27,
+            "completion_tokens": 6,
+            "cached_tokens": 4,
+            "llm_time_ms": 62,
+            "tool_time_ms": 9,
+            "key": "me",
+            "label": null,
+            "parent_session_id": null
+          },
+          {
+            "sessions": 1,
+            "user_messages": 1,
+            "human_messages": 0,
+            "llm_calls": 1,
+            "tool_calls": 1,
+            "tool_errors": 1,
+            "prompt_tokens": 105,
+            "completion_tokens": 3,
+            "cached_tokens": 2,
+            "llm_time_ms": 31,
+            "tool_time_ms": 5,
+            "key": "agents",
+            "label": null,
+            "parent_session_id": null
+          }
+        ],
+        "truncated": false
+      }
+    },
+    "origin-empty": {
+      "params": {
+        "since": "2026-02-01",
+        "until": "2026-02-03",
+        "group_by": "origin",
+        "session_id": "empty"
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "origin",
+        "totals": {
+          "sessions": 0,
+          "user_messages": 0,
+          "human_messages": 0,
+          "llm_calls": 0,
+          "tool_calls": 0,
+          "tool_errors": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cached_tokens": 0,
+          "llm_time_ms": 0,
+          "tool_time_ms": 0
+        },
+        "rows": [
+          {
+            "sessions": 0,
+            "user_messages": 0,
+            "human_messages": 0,
+            "llm_calls": 0,
+            "tool_calls": 0,
+            "tool_errors": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "llm_time_ms": 0,
+            "tool_time_ms": 0,
+            "key": "me",
+            "label": null,
+            "parent_session_id": null
+          },
+          {
+            "sessions": 0,
+            "user_messages": 0,
+            "human_messages": 0,
+            "llm_calls": 0,
+            "tool_calls": 0,
+            "tool_errors": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "llm_time_ms": 0,
+            "tool_time_ms": 0,
+            "key": "agents",
+            "label": null,
+            "parent_session_id": null
+          }
+        ],
+        "truncated": false
+      }
+    },
+    "origin-all": {
+      "params": {
+        "since": "all",
+        "until": "2026-02-03",
+        "group_by": "origin"
+      },
+      "wire": {
+        "range": {
+          "since": "2026-02-01",
+          "until": "2026-02-03",
+          "data_since": "2026-02-01"
+        },
+        "group_by": "origin",
+        "totals": {
+          "sessions": 2,
+          "user_messages": 3,
+          "human_messages": 1,
+          "llm_calls": 4,
+          "tool_calls": 2,
+          "tool_errors": 1,
+          "prompt_tokens": 138,
+          "completion_tokens": 12,
+          "cached_tokens": 8,
+          "llm_time_ms": 124,
+          "tool_time_ms": 14
+        },
+        "rows": [
+          {
+            "sessions": 1,
+            "user_messages": 2,
+            "human_messages": 1,
+            "llm_calls": 2,
+            "tool_calls": 1,
+            "tool_errors": 0,
+            "prompt_tokens": 27,
+            "completion_tokens": 6,
+            "cached_tokens": 4,
+            "llm_time_ms": 62,
+            "tool_time_ms": 9,
+            "key": "me",
+            "label": null,
+            "parent_session_id": null
+          },
+          {
+            "sessions": 1,
+            "user_messages": 1,
+            "human_messages": 0,
+            "llm_calls": 1,
+            "tool_calls": 1,
+            "tool_errors": 1,
+            "prompt_tokens": 105,
+            "completion_tokens": 3,
+            "cached_tokens": 2,
+            "llm_time_ms": 31,
+            "tool_time_ms": 5,
+            "key": "agents",
+            "label": null,
+            "parent_session_id": null
+          }
+        ],
+        "truncated": false
+      }
+    }
+  },
+  "session_usage": {
+    "user_messages": 2,
+    "human_messages": 2,
+    "llm_calls": 3,
+    "tool_calls": 1,
+    "turns": 2,
+    "prompt_tokens": 60,
+    "completion_tokens": 6,
+    "cached_tokens": 0,
+    "llm_time_ms": 8,
+    "tool_time_ms": 0
+  }
+}
