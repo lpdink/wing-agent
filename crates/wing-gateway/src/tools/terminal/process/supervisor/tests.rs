@@ -10,11 +10,12 @@ fn reports_real_exit_and_keeps_the_leader_until_release() {
     let launch = Launch::new().unwrap();
     let peer = launch.peer.try_clone().unwrap();
     let owner = std::thread::spawn(move || {
-        let child = Command::new("/bin/sh")
+        let mut child = Command::new("/bin/sh")
             .args(["-c", "exit 17"])
             .spawn()
             .unwrap();
         supervise(peer.as_raw_fd(), child.id() as i32).unwrap();
+        assert_eq!(child.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
     });
     let (pid, supervisor) = launch.started().unwrap();
     let wait_for = |finished: fn(Progress) -> bool| {
@@ -45,8 +46,9 @@ fn closes_after_a_real_child_exits() {
     let launch = Launch::new().unwrap();
     let peer = launch.peer.try_clone().unwrap();
     let owner = std::thread::spawn(move || {
-        let child = Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        let mut child = Command::new("/bin/sleep").arg("5").spawn().unwrap();
         supervise(peer.as_raw_fd(), child.id() as i32).unwrap();
+        assert_eq!(child.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
     });
     let (_, supervisor) = launch.started().unwrap();
     supervisor.close().unwrap();

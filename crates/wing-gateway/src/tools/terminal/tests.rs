@@ -1648,28 +1648,25 @@ async fn supervised_reaper_joins_the_cycle_already_started_by_create() {
 fn pty_input_slices_hold_byte_credit_across_viewer_replacement() {
     let terminals = super::Terminals::new();
     let mut held = Vec::new();
-    for _ in 0..4 {
+    let max_message = 16 * 1024 * 1024;
+    let reserve = super::service::INTERACTIVE_BYTES;
+    for size in [max_message, max_message, max_message, max_message - reserve] {
         let mut message = terminals
-            .charge_input(Bytes::from(vec![7; 16 * 1024 * 1024]))
+            .charge_input(Bytes::from(vec![7; size]))
             .ok()
             .unwrap();
         held.push(message.split_to(64));
         drop(message);
     }
-    assert!(
-        terminals
-            .charge_input(Bytes::from_static(b"next viewer"))
-            .is_err()
+    let paste = Bytes::from(vec![8; super::service::INPUT_CHUNK + 1]);
+    assert!(terminals.charge_input(paste.clone()).is_err());
+    let command = Bytes::from_static(b"next viewer");
+    assert_eq!(
+        terminals.charge_input(command.clone()).ok().unwrap(),
+        command
     );
     drop(held.pop().unwrap());
-    assert_eq!(
-        terminals
-            .charge_input(Bytes::from_static(b"next viewer"))
-            .ok()
-            .unwrap()
-            .as_ref(),
-        b"next viewer"
-    );
+    assert_eq!(terminals.charge_input(paste.clone()).ok().unwrap(), paste);
 }
 
 #[cfg(target_os = "linux")]

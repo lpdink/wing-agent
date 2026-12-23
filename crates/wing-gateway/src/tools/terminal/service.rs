@@ -36,6 +36,7 @@ use super::{
 
 const MAX_TERMINALS: usize = 8;
 const INPUT_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const INTERACTIVE_BYTES: usize = 1024 * 1024;
 pub(super) const INPUT_CHUNK: usize = 64 * 1024;
 const IDLE: Duration = Duration::from_secs(30 * 60);
 const REAP_INTERVAL: Duration = Duration::from_secs(60);
@@ -79,6 +80,7 @@ pub struct Terminals {
     io_panic: Mutex<Option<CancellationToken>>,
     pub(super) viewers: Arc<Semaphore>,
     input_bytes: Arc<Semaphore>,
+    interactive_bytes: Arc<Semaphore>,
 }
 
 #[derive(Default)]
@@ -221,18 +223,27 @@ impl Terminals {
             #[cfg(test)]
             io_panic: Mutex::default(),
             viewers: Arc::new(Semaphore::new(32)),
-            input_bytes: Arc::new(Semaphore::new(INPUT_BYTES)),
+            input_bytes: Arc::new(Semaphore::new(INPUT_BYTES - INTERACTIVE_BYTES)),
+            interactive_bytes: Arc::new(Semaphore::new(INTERACTIVE_BYTES)),
         })
     }
 
     pub(super) fn charge_input(&self, input: Bytes) -> std::result::Result<Bytes, Close> {
-        let size = u32::try_from(input.len())
-            .map_err(|_| Close(1013, "terminal input capacity exhausted"))?;
-        let permit = self
-            .input_bytes
-            .clone()
-            .try_acquire_many_owned(size)
-            .map_err(|_| Close(1013, "terminal input capacity exhausted"))?;
+        let exhausted = Close(1013, "terminal input capacity exhausted");
+        let size = u32::try_from(input.len()).map_err(|_| exhausted)?;
+        // Slow large pastes cannot spend the credit reserved for interactive input.
+        let interactive = (input.len() <= INPUT_CHUNK)
+            .then(|| {
+                self.interactive_bytes
+                    .clone()
+                    .try_acquire_many_owned(size)
+                    .ok()
+            })
+            .flatten();
+        let permit = interactive
+            .map(Ok)
+            .unwrap_or_else(|| self.input_bytes.clone().try_acquire_many_owned(size))
+            .map_err(|_| exhausted)?;
         // Slices staged to the PTY retain this allocation and its charge across viewer changes.
         Ok(Bytes::from_owner(ViewerInput {
             data: Box::from(input.as_ref()),
