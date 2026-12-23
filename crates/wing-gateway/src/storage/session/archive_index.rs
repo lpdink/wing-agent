@@ -613,7 +613,7 @@ impl Store {
                     }
                     if dirty {
                         let current = read_for_listing(&directory).and_then(|index| index.bytes);
-                        let unchanged = match (bytes.as_ref(), current) {
+                        let unchanged = match (bytes.as_ref().and_then(Option::as_ref), current) {
                             (Some(bytes), Some(current)) => &current == bytes,
                             (None, None) => disk::optional(fs::symlink_metadata(directory.join("index.json")))?.is_none(),
                             _ => false,
@@ -626,7 +626,7 @@ impl Store {
                             {
                                 tracing::warn!(%error, "archive index healing could not be persisted");
                             }
-                        } else if bytes.is_some() {
+                        } else if bytes.as_ref().is_some_and(Option::is_some) {
                             return Ok((entries, false));
                         }
                     }
