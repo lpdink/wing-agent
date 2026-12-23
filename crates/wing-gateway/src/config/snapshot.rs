@@ -1,0 +1,432 @@
+use std::{collections::HashSet, sync::Arc};
+
+use indexmap::IndexMap;
+use serde_json::{Value, json};
+
+use super::{catalog::Problem, resources::Commands};
+use crate::boundary::{
+    Document, ErrorKind, GatewayError, Result,
+    config::{AgentTemplate, ConfigSnapshot, ModelBinding, ProviderConfig, ProviderProtocol},
+};
+
+pub struct Snapshot {
+    pub(super) generation: u64,
+    pub(super) effective: Document,
+    pub(super) commands: Commands,
+    providers: IndexMap<String, Arc<ProviderConfig>>,
+    models: IndexMap<String, ModelBinding>,
+    templates: IndexMap<String, StoredTemplate>,
+    default: String,
+}
+
+struct StoredTemplate {
+    model_id: String,
+    system_prompt: String,
+    tool_refs: Vec<String>,
+    skill_patterns: Vec<String>,
+    rule_patterns: Vec<String>,
+    max_turns: Option<i64>,
+    yolo: Option<bool>,
+}
+
+impl Snapshot {
+    pub(super) fn new(effective: Document, commands: Commands, generation: u64) -> Self {
+        let providers = items(effective.get("providers"))
+            .map(|provider| {
+                let mut options = provider.as_object().expect("validated provider").clone();
+                let name = take_text(&mut options, "name");
+                let protocol = match take_text(&mut options, "protocol").as_str() {
+                    "openai" => ProviderProtocol::OpenAi,
+                    "anthropic" => ProviderProtocol::Anthropic,
+                    _ => unreachable!("validated provider protocol"),
+                };
+                let base_url = take_text(&mut options, "base_url");
+                let api_key = take_text(&mut options, "api_key");
+                (
+                    name.clone(),
+                    Arc::new(ProviderConfig {
+                        name,
+                        protocol,
+                        base_url,
+                        api_key,
+                        options,
+                    }),
+                )
+            })
+            .collect::<IndexMap<_, _>>();
+        let models = providers
+            .values()
+            .flat_map(|provider| {
+                items(provider.options.get("models")).map(|spec| {
+                    let id = model_id(spec);
+                    let binding = binding(provider, spec);
+                    (id.to_owned(), binding)
+                })
+            })
+            .collect();
+        let templates = items(effective.get("agents"))
+            .map(|agent| {
+                let name = text(agent, "name").to_owned();
+                let template = StoredTemplate {
+                    model_id: text(agent, "model").trim().to_owned(),
+                    system_prompt: text(agent, "system_prompt").to_owned(),
+                    tool_refs: texts(agent.get("tools")),
+                    skill_patterns: texts(agent.get("skills")),
+                    rule_patterns: texts(agent.get("rules")),
+                    max_turns: agent["max_turns"].as_i64(),
+                    yolo: agent["yolo"].as_bool(),
+                };
+                (name, template)
+            })
+            .collect::<IndexMap<_, _>>();
+        let default = items(effective.get("agents"))
+            .find(|agent| agent["default"] == true)
+            .map(|agent| text(agent, "name"))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| templates.first().expect("validated nonempty templates").0)
+            .to_owned();
+        Self {
+            generation,
+            effective,
+            commands,
+            providers,
+            models,
+            templates,
+            default,
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(super) fn models_document(&self) -> Value {
+        let providers = self
+            .providers
+            .values()
+            .map(|provider| {
+                let models = items(provider.options.get("models"))
+                    .map(|spec| {
+                        json!({
+                            "id": model_id(spec),
+                            "name": spec["name"],
+                            "display_name": spec["display_name"],
+                            "description": spec["description"],
+                            "context_window_tokens": spec["context_window_tokens"],
+                            "keep_recent_tokens": spec["keep_recent_tokens"],
+                            "capabilities": spec["capabilities"],
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                json!({"provider": provider.name, "models": models})
+            })
+            .collect::<Vec<_>>();
+        json!({"providers": providers})
+    }
+
+    pub(super) fn agents_document(&self) -> Value {
+        json!({"agents": self.templates.keys().collect::<Vec<_>>(), "default_agent": self.default})
+    }
+}
+
+impl ConfigSnapshot for Snapshot {
+    fn model(&self, id: &str) -> Result<ModelBinding> {
+        self.models.get(id.trim()).cloned().ok_or_else(|| {
+            invalid(unknown_model(
+                self.models.values().map(|model| {
+                    (
+                        model.model_id.as_deref().expect("catalog model ID"),
+                        model.model_name.as_str(),
+                        model.provider_name.as_str(),
+                    )
+                }),
+                id,
+            ))
+        })
+    }
+
+    fn provider(&self, name: &str) -> Result<Arc<ProviderConfig>> {
+        if name.is_empty() {
+            return Err(invalid("provider name is required"));
+        }
+        self.providers
+            .get(name)
+            .cloned()
+            .ok_or_else(|| invalid(format!("provider '{name}' not found")))
+    }
+
+    fn template(&self, name: Option<&str>) -> Result<AgentTemplate> {
+        let name = name.unwrap_or(&self.default);
+        let template = self.templates.get(name).ok_or_else(|| {
+            invalid(format!(
+                "Agent 模板 '{name}' 不存在。可用模板: {:?}",
+                self.templates.keys().collect::<Vec<_>>()
+            ))
+        })?;
+        Ok(AgentTemplate {
+            name: name.to_owned(),
+            model: self.model(&template.model_id)?,
+            system_prompt: template.system_prompt.clone(),
+            tool_refs: template.tool_refs.clone(),
+            skill_patterns: template.skill_patterns.clone(),
+            rule_patterns: template.rule_patterns.clone(),
+            max_turns: template.max_turns,
+            yolo: template.yolo,
+        })
+    }
+
+    fn expand_prompt(&self, name: &str, arguments: &str) -> Option<String> {
+        self.commands.expand(name, arguments)
+    }
+
+    fn effective(&self) -> &Document {
+        &self.effective
+    }
+}
+
+fn binding(provider: &ProviderConfig, model: &Value) -> ModelBinding {
+    ModelBinding {
+        model_id: Some(model_id(model).to_owned()),
+        model_name: text(model, "name").to_owned(),
+        provider_name: provider.name.clone(),
+        display_name: model["display_name"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned),
+        vision: model["capabilities"]["vision"] == true,
+        context_window_tokens: token_count(model, "context_window_tokens")
+            .expect("validated window"),
+        keep_recent_tokens: token_count(model, "keep_recent_tokens").expect("validated retention"),
+    }
+}
+
+fn token_count(model: &Value, key: &str) -> Option<usize> {
+    usize::try_from(model[key].as_u64()?).ok()
+}
+
+pub(super) fn validate(config: &Value, problems: &mut Vec<Problem>) {
+    let mut providers = HashSet::new();
+    let mut models = IndexMap::new();
+    for (i, provider) in items(config.get("providers")).enumerate() {
+        let path = format!("providers[{i}]");
+        validate_provider(provider, &path, &mut providers, &mut models, problems);
+    }
+    let mut agents = HashSet::new();
+    for (i, agent) in items(config.get("agents")).enumerate() {
+        if let Some(name) = agent["name"].as_str()
+            && !agents.insert(name)
+        {
+            problems.push(Problem::field(
+                &format!("agents[{i}].name"),
+                "duplicate",
+                "duplicate agent name",
+            ));
+        }
+        if let Some(id) = agent["model"].as_str()
+            && !models.contains_key(id.trim())
+        {
+            let message = unknown_model(
+                models
+                    .iter()
+                    .map(|(id, (name, provider))| (*id, *name, *provider)),
+                id,
+            );
+            problems.push(Problem::field(
+                &format!("agents[{i}].model"),
+                "unknown_reference",
+                message,
+            ));
+        }
+    }
+    for (i, entry) in items(config["gateway"]["auth"].get("keys")).enumerate() {
+        if let Some(key) = entry["key"].as_str()
+            && (key.is_empty() || !printable_ascii(key))
+        {
+            problems.push(Problem::field(
+                &format!("gateway.auth.keys[{i}].key"),
+                "invalid_value",
+                "API key must contain only ASCII printable characters (0x20-0x7E)",
+            ));
+        }
+    }
+    if let Some(hosts) = config["fleet"]["hosts"].as_object() {
+        for (alias, host) in hosts {
+            if let Some(key) = host["api_key"].as_str()
+                && !printable_ascii(key)
+            {
+                problems.push(Problem::field(
+                    &format!("fleet.hosts[{}].api_key", json!(alias)),
+                    "invalid_value",
+                    "API key must contain only ASCII printable characters (0x20-0x7E)",
+                ));
+            }
+        }
+    }
+    if config["tool_result_truncate"]["keep_chars"]
+        .as_i64()
+        .is_some_and(|n| n < 0)
+    {
+        problems.push(Problem::field(
+            "tool_result_truncate.keep_chars",
+            "invalid_value",
+            "keep_chars must be >= 0",
+        ));
+    }
+}
+
+fn validate_provider<'a>(
+    provider: &'a Value,
+    path: &str,
+    providers: &mut HashSet<&'a str>,
+    models: &mut IndexMap<&'a str, (&'a str, &'a str)>,
+    problems: &mut Vec<Problem>,
+) {
+    let name = text(provider, "name");
+    if provider["name"].is_string() {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            problems.push(Problem::field(
+                &format!("{path}.name"),
+                "invalid_value",
+                "provider name must match ^[a-zA-Z0-9_-]+$",
+            ));
+        } else if !providers.insert(name) {
+            problems.push(Problem::field(
+                &format!("{path}.name"),
+                "duplicate",
+                "duplicate provider name",
+            ));
+        }
+    }
+    if provider["image_max_bytes"].as_i64().is_some_and(|n| n <= 0) {
+        problems.push(Problem::field(
+            &format!("{path}.image_max_bytes"),
+            "invalid_value",
+            "image_max_bytes must be > 0 when set",
+        ));
+    }
+    let mut call_names = HashSet::new();
+    for (index, spec) in items(provider.get("models")).enumerate() {
+        let path = format!("{path}.models[{index}]");
+        let call_name = text(spec, "name");
+        if !spec["name"].is_string() {
+            continue;
+        }
+        if call_name.is_empty() || call_name.trim() != call_name {
+            problems.push(Problem::field(
+                &format!("{path}.name"),
+                "invalid_value",
+                "model name must be non-empty and have no leading/trailing whitespace",
+            ));
+        } else if !call_names.insert(call_name) {
+            problems.push(Problem::field(
+                &path,
+                "duplicate",
+                format!("duplicate model name: '{call_name}'"),
+            ));
+        }
+        let explicit = spec["id"].as_str();
+        let id = model_id(spec);
+        let id_path = format!("{path}.{}", if explicit.is_some() { "id" } else { "name" });
+        if explicit.is_some()
+            && (id.is_empty()
+                || id.trim() != id
+                || id.chars().count() > 128
+                || id.chars().any(|c| c < ' ' || c == '\x7f'))
+        {
+            problems.push(Problem::field(&id_path, "invalid_value", "model id must be non-empty, at most 128 characters, and contain no control characters or surrounding whitespace"));
+        }
+        if let Some((_, owner)) = models.get(id) {
+            let message = if *owner == name {
+                format!("duplicate model id '{id}' declared twice by provider '{name}'.")
+            } else {
+                format!(
+                    "duplicate model id '{id}': declared by provider '{owner}' and provider '{name}'."
+                )
+            };
+            problems.push(Problem::field(&id_path, "duplicate", message));
+        } else {
+            models.insert(id, (call_name, name));
+        }
+        let window = token_count(spec, "context_window_tokens");
+        let keep = token_count(spec, "keep_recent_tokens");
+        if let (Some(window), Some(keep)) = (window, keep)
+            && keep >= window
+        {
+            problems.push(Problem::field(&format!("{path}.keep_recent_tokens"), "invalid_value", format!("model '{call_name}': keep_recent_tokens ({keep}) must be less than context_window_tokens ({window})")));
+        }
+    }
+}
+
+fn unknown_model<'a>(refs: impl Iterator<Item = (&'a str, &'a str, &'a str)>, id: &str) -> String {
+    let mut ids = Vec::new();
+    let mut hints = Vec::new();
+    for (model_id, name, provider) in refs {
+        if ids.len() < 11 {
+            ids.push(model_id);
+        }
+        if name == id.trim() {
+            hints.push((model_id, provider));
+        }
+    }
+    if ids.len() == 11 {
+        ids[10] = "…";
+    }
+    let mut message = format!("unknown model id '{id}'; available ids: {}", ids.join(", "));
+    if let Some((first, _)) = hints.first() {
+        let noun = if hints.len() == 1 {
+            "model id"
+        } else {
+            "model ids"
+        };
+        let target = if hints.len() == 1 {
+            format!("send '{first}'")
+        } else {
+            "send one of those ids".into()
+        };
+        let described = hints
+            .iter()
+            .map(|(id, provider)| format!("'{id}' (provider '{provider}')"))
+            .collect::<Vec<_>>()
+            .join(" and ");
+        message.push_str(&format!("; note: '{id}' is the call name of {noun} {described} — declare an explicit id or {target}"));
+    }
+    message
+}
+
+fn printable_ascii(key: &str) -> bool {
+    key.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
+
+fn model_id(spec: &Value) -> &str {
+    spec["id"].as_str().unwrap_or_else(|| text(spec, "name"))
+}
+
+fn take_text(doc: &mut Document, key: &str) -> String {
+    match doc.shift_remove(key) {
+        Some(Value::String(text)) => text,
+        _ => unreachable!("validated provider field {key}"),
+    }
+}
+
+pub(super) fn invalid(message: impl Into<String>) -> GatewayError {
+    GatewayError::new(ErrorKind::InvalidInput, message)
+}
+
+pub(super) fn items(value: Option<&Value>) -> impl Iterator<Item = &Value> {
+    value.and_then(Value::as_array).into_iter().flatten()
+}
+
+pub(super) fn texts(value: Option<&Value>) -> Vec<String> {
+    items(value)
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(super) fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    value[key].as_str().unwrap_or_default()
+}

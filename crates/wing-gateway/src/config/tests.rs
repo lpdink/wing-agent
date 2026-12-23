@@ -1,0 +1,844 @@
+use std::{ffi::OsStr, path::Path};
+
+use axum::{
+    Router,
+    body::Body,
+    http::{Request, StatusCode},
+};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use super::*;
+use crate::boundary::{
+    CancellationToken,
+    config::ProviderProtocol,
+    model::ToolDefinition,
+    tools::{ToolExecutor, ToolOutput, ToolRequest},
+};
+
+const PROBE: &str = include_str!("fixtures/probe.yaml");
+const MINIMAL: &str = include_str!("fixtures/minimal.yaml");
+const DEFAULTS: &str = include_str!("fixtures/defaults.json");
+const EFFECTIVE: &str = include_str!("fixtures/effective.json");
+const WIRE: &str = include_str!("fixtures/wire.json");
+
+struct Sandbox {
+    root: tempfile::TempDir,
+    paths: Paths,
+    home: PathBuf,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let paths = Paths {
+            core: root.path().join("wing/core"),
+            sessions: root.path().join("sessions"),
+        };
+        fs::create_dir_all(&paths.core).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        Self { root, paths, home }
+    }
+
+    fn write(&self, name: &str, bytes: impl AsRef<[u8]>) {
+        let path = self.root.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn config(&self, bytes: impl AsRef<[u8]>) {
+        self.write("wing/core/config.yaml", bytes);
+    }
+
+    async fn boot(&self) -> Boot {
+        let cwd = self.root.path().to_owned();
+        let paths = self.paths.clone();
+        let home = self.home.clone();
+        blocking(move || Ok(boot_with(paths, cwd, home)))
+            .await
+            .unwrap()
+    }
+}
+
+struct Registry;
+
+#[async_trait::async_trait]
+impl ToolExecutor for Registry {
+    fn resolve(&self, reference: &str) -> Result<ToolDefinition> {
+        let Some(name) = ["Read", "Bash"].into_iter().find(|name| *name == reference) else {
+            return Err(GatewayError::new(
+                ErrorKind::NotFound,
+                "no such registry entry",
+            ));
+        };
+        Ok(ToolDefinition {
+            name: name.to_owned(),
+            namespace: "builtin".into(),
+            llm_name: None,
+            description: String::new(),
+            params: Vec::new(),
+            strict_args: false,
+        })
+    }
+
+    async fn execute(
+        &self,
+        _request: ToolRequest,
+        _cancel: CancellationToken,
+    ) -> Result<ToolOutput> {
+        panic!("agent configuration must not execute tools")
+    }
+}
+
+async fn http_raw(
+    router: &Router,
+    method: &str,
+    path: &str,
+    body: impl Into<Body>,
+) -> (StatusCode, Value) {
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(body.into())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&body)
+            .unwrap_or_else(|err| panic!("{method} {path}: {status}: {body:?}: {err}")),
+    )
+}
+
+async fn http(router: &Router, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    http_raw(router, method, path, body.to_string()).await
+}
+
+#[test]
+fn path_resolution_uses_the_outer_home_and_session_override() {
+    let cwd = Path::new("/project");
+    let home = Path::new("/private/home");
+    let paths = resolve_paths(cwd, home, None, Some(OsStr::new("")));
+    assert_eq!(paths.core, home.join(".wing/core"));
+    assert_eq!(paths.sessions, home.join(".wing/core/sessions"));
+    let paths = resolve_paths(
+        cwd,
+        home,
+        Some(OsStr::new("~/outer")),
+        Some(OsStr::new("sessions")),
+    );
+    assert_eq!(paths.core, home.join("outer/core"));
+    assert_eq!(paths.sessions, cwd.join("sessions"));
+    assert_eq!(
+        resolve_paths(cwd, home, Some(OsStr::new("relative")), None).core,
+        cwd.join("relative/core")
+    );
+}
+
+#[tokio::test]
+async fn public_boot_uses_the_isolated_environment() {
+    if env::var_os("S7_BOOT_CHILD").is_some() {
+        let home = PathBuf::from(env::var_os("HOME").unwrap());
+        let sessions = PathBuf::from(env::var_os("WING_SESSIONS_PATH").unwrap());
+        let boot = super::boot().await.unwrap();
+        assert_eq!(boot.paths.core, home.join("wing/core"));
+        assert_eq!(boot.paths.sessions, sessions);
+        assert_eq!(boot.mode, BootMode::Normal);
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let executable = env::current_exe().unwrap();
+    let wing = dir.path().join("sub-home/wing");
+    fs::create_dir_all(wing.join("core")).unwrap();
+    fs::write(wing.join("core/config.yaml"), MINIMAL).unwrap();
+    let mut child = std::process::Command::new(executable);
+    child.env_clear().current_dir(dir.path());
+    if let Some(profile) = env::var_os("LLVM_PROFILE_FILE") {
+        child.env("LLVM_PROFILE_FILE", profile);
+    }
+    let output = child
+        .env("HOME", dir.path().join("sub-home"))
+        .env("WING_HOME", "~/wing")
+        .env("WING_SESSIONS_PATH", dir.path().join("sub-sessions"))
+        .env("TMPDIR", dir.path())
+        .env("S7_BOOT_CHILD", "1")
+        .args([
+            "--exact",
+            "config::tests::public_boot_uses_the_isolated_environment",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+async fn probe_yaml_and_missing_fields_match_python_effective_config() {
+    let sandbox = Sandbox::new();
+    for (input, expected) in [(PROBE, EFFECTIVE), (MINIMAL, DEFAULTS)] {
+        sandbox.config(input);
+        let boot = sandbox.boot().await;
+        assert_eq!(boot.mode, BootMode::Normal);
+        assert!(boot.warnings.is_empty());
+        let expected: Value = serde_json::from_str(expected).unwrap();
+        let snapshot = boot.source.snapshot().unwrap();
+        assert!(Arc::ptr_eq(
+            &snapshot,
+            &(boot.service.current().unwrap() as Arc<dyn ConfigSnapshot>)
+        ));
+        assert_eq!(snapshot.effective(), expected.as_object().unwrap());
+        let provider = snapshot.provider("probe").unwrap();
+        let mut options = expected["providers"][0].as_object().unwrap().clone();
+        for key in ["name", "protocol", "base_url", "api_key"] {
+            options.shift_remove(key);
+        }
+        assert_eq!(provider.options, options);
+        assert_eq!(provider.protocol, ProviderProtocol::OpenAi);
+        let template = snapshot.template(None).unwrap();
+        assert_eq!(
+            template.name,
+            expected["agents"][0]["name"].as_str().unwrap()
+        );
+        assert_eq!(template.model.model_id.as_deref(), Some("probe/default"));
+        assert_eq!(template.model.provider_name, "probe");
+        assert_eq!(template.model.context_window_tokens, 256_000);
+        assert_eq!(template.model.keep_recent_tokens, 50_000);
+    }
+    assert!(
+        matches!(sandbox.boot().await.service.current().unwrap().model("missing"), Err(error) if error.kind == ErrorKind::InvalidInput)
+    );
+}
+
+#[tokio::test]
+async fn actual_python_wire_matches_axum_routes() {
+    let expected: Value = serde_json::from_str(WIRE).unwrap();
+    let sandbox = Sandbox::new();
+    sandbox.config(PROBE);
+    let boot = sandbox.boot().await;
+    let snapshot = boot.source.snapshot().unwrap();
+    let alternate = snapshot.model(" preview-alt ").unwrap();
+    assert_eq!(alternate.model_name, "upstream-alt");
+    assert_eq!(alternate.provider_name, "alt");
+    assert_eq!(alternate.display_name.as_deref(), Some("Alternate"));
+    assert!(alternate.vision);
+    let unknown = snapshot.model("upstream-alt").unwrap_err();
+    assert!(
+        unknown
+            .detail
+            .contains("the call name of model id 'preview-alt'")
+    );
+    assert!(unknown.detail.contains("probe/default, preview-alt"));
+    assert!(snapshot.provider("").is_err());
+    assert!(snapshot.provider("missing").is_err());
+    let router = routes(boot.service, Arc::new(Registry));
+    for (name, method, path, body) in [
+        ("models", "GET", "/api/models", Value::Null),
+        ("agents", "GET", "/api/agents", Value::Null),
+        ("commands", "GET", "/api/commands", Value::Null),
+        ("default", "POST", "/api/agent/resolve", json!({})),
+        (
+            "override",
+            "POST",
+            "/api/agent/resolve",
+            json!({"agent":{"model_id":"preview-alt","append_system_prompt":" extra ","effort":"high"}}),
+        ),
+        ("get", "GET", "/api/settings/get", Value::Null),
+        ("status", "GET", "/api/settings/status", Value::Null),
+    ] {
+        let (status, value) = http(&router, method, path, body).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let mut baseline = expected[name].clone();
+        if name == "get" {
+            baseline["config_path"] = sandbox
+                .paths
+                .core
+                .join("config.yaml")
+                .to_string_lossy()
+                .as_ref()
+                .into();
+            baseline["values"]
+                .as_object_mut()
+                .unwrap()
+                .shift_remove("hooks");
+        }
+        assert_eq!(value, baseline, "{path}");
+    }
+    let (status, schema) = http(&router, "GET", "/api/settings/schema", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(schema["groups"][0]["members"], json!(["providers"]));
+    assert_eq!(
+        schema["root"]["children"][0]["element"]["children"][3]["secret"],
+        true
+    );
+    assert_eq!(
+        schema["config_path"],
+        sandbox
+            .paths
+            .core
+            .join("config.yaml")
+            .to_string_lossy()
+            .as_ref()
+    );
+}
+
+#[tokio::test]
+async fn repair_mode_exposes_diagnostics_and_keeps_the_configured_endpoint() {
+    let sandbox = Sandbox::new();
+    let fresh = sandbox.boot().await;
+    assert!(matches!(
+        fresh.mode,
+        BootMode::Setup {
+            reason: BootFailure::TemplateCreated,
+            ..
+        }
+    ));
+    assert_eq!(fresh.endpoint, Endpoint::default());
+    assert_eq!(
+        fs::read_to_string(fresh.service.config_path()).unwrap(),
+        TEMPLATE
+    );
+    assert_eq!(
+        fresh.source.snapshot().err().unwrap().kind,
+        ErrorKind::Unavailable
+    );
+    assert!(!create_template(fresh.service.config_path()).unwrap());
+    let existing = sandbox.boot().await;
+    assert!(matches!(
+        existing.mode,
+        BootMode::Setup {
+            reason: BootFailure::Invalid,
+            ..
+        }
+    ));
+    sandbox.config("gateway: {host: '::1', port: 4321}\n3: should-be-ignored-by-endpoint\n");
+    let invalid = sandbox.boot().await;
+    assert_eq!(
+        invalid.endpoint,
+        Endpoint {
+            host: "::1".into(),
+            port: 4321
+        }
+    );
+    let router = routes(invalid.service.clone(), Arc::new(Registry));
+    for (method, path) in [
+        ("GET", "/api/models"),
+        ("POST", "/api/system/reload"),
+        ("POST", "/api/agent/resolve"),
+    ] {
+        let (status, value) = http(&router, method, path, Value::Null).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(value["error"], "setup_mode");
+        assert!(
+            value["detail"]
+                .as_str()
+                .unwrap()
+                .contains("config.yaml 顶层键必须是字符串")
+        );
+    }
+    sandbox.config(MINIMAL);
+    let (status, settings) = http(&router, "GET", "/api/settings/status", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(settings["valid"], false);
+    assert_eq!(settings["setup_mode"], true);
+    assert!(!settings["problems"].as_array().unwrap().is_empty());
+    assert_eq!(sandbox.boot().await.mode, BootMode::Normal);
+}
+
+#[tokio::test]
+async fn config_io_and_yaml_errors_have_safe_reports() {
+    let sandbox = Sandbox::new();
+    for broken in ["- one\n- two", "secret-synthetic: [unterminated", "\0"] {
+        sandbox.config(broken);
+        let boot = sandbox.boot().await;
+        assert!(matches!(
+            boot.mode,
+            BootMode::Setup {
+                reason: BootFailure::ParseError,
+                ..
+            }
+        ));
+        assert!(!boot.service.setup_detail().contains("secret-synthetic"));
+        let router = routes(boot.service, Arc::new(Registry));
+        let (status, doc) = http(&router, "GET", "/api/settings/get", Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(doc["values"], json!({}));
+        assert_eq!(doc["fingerprint"].as_str().unwrap().len(), 64);
+    }
+    sandbox.config(vec![b' '; MAX_CONFIG_BYTES + 1]);
+    let oversized = sandbox.boot().await;
+    assert!(match oversized.mode {
+        BootMode::Setup {
+            reason: BootFailure::ParseError,
+            problems,
+        } => problems[0].message.contains("InvalidData"),
+        _ => false,
+    });
+    fs::remove_file(oversized.service.config_path()).unwrap();
+    fs::create_dir(oversized.service.config_path()).unwrap();
+    assert!(matches!(
+        sandbox.boot().await.mode,
+        BootMode::Setup {
+            reason: BootFailure::ParseError,
+            ..
+        }
+    ));
+    let blocked = Sandbox::new();
+    fs::remove_dir(&blocked.paths.core).unwrap();
+    fs::write(&blocked.paths.core, "not a directory").unwrap();
+    assert!(matches!(
+        blocked.boot().await.mode,
+        BootMode::Setup {
+            reason: BootFailure::ParseError,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn yaml_merges_and_expansion_limits() {
+    let (doc, bad) = yaml(
+        b"defaults: &defaults {port: 1234, host: localhost}\ngateway: {<<: *defaults, port: 45}\n",
+    )
+    .unwrap();
+    assert!(!bad);
+    assert_eq!(doc["gateway"], json!({"port": 45, "host": "localhost"}));
+    let (_, bad) = yaml(b"0: value\nvalid: 1\n").unwrap();
+    assert!(bad);
+    assert!(yaml(b"first: 1\n---\nsecond: 2").is_err());
+    assert!(yaml(b"a: &a [*a]").is_err());
+    assert!(yaml(b"a: !invalid tagged").is_err());
+    let mut bomb = "a: &a ['a']\n".to_owned();
+    let mut previous = 'a';
+    for name in 'b'..='i' {
+        bomb.push_str(&format!("{name}: &{name} ["));
+        bomb.push_str(&vec![format!("*{previous}"); 10].join(","));
+        bomb.push_str("]\n");
+        previous = name;
+    }
+    assert!(yaml(bomb.as_bytes()).is_err());
+}
+
+#[test]
+fn invalid_config_collects_precise_field_and_cross_field_problems() {
+    let input = "providers:\n  - name: 'wrong name'\n    base_url: https://unused.invalid\n    api_key: 42\n    image_max_bytes: 0\n    models:\n      - {name: same, id: explicit, context_window_tokens: 3000}\n      - {name: same, id: explicit}\n  - {name: dup, base_url: https://unused.invalid, api_key: example, models: [{name: other, id: explicit}]}\n  - {name: dup, base_url: https://unused.invalid, api_key: example}\nagents:\n  - {name: bad, model: typo}\n  - {name: bad, model: explicit}\nmemory: {dream_idle_seconds: '1', index_history: 'true'}\ngateway: {auth: {keys: [{key: 'é'}]}}\ntool_result_truncate: {keep_chars: -1}\n";
+    let disk = Disk::parse(input.as_bytes(), String::new());
+    let problems: Vec<_> = disk
+        .problems
+        .iter()
+        .map(|p| (p.path.as_deref().unwrap(), p.kind))
+        .collect();
+    for problem in [
+        ("providers[0].name", "invalid_value"),
+        ("providers[0].api_key", "invalid_value"),
+        ("providers[0].image_max_bytes", "invalid_value"),
+        ("providers[0].models[0].keep_recent_tokens", "invalid_value"),
+        ("providers[0].models[1]", "duplicate"),
+        ("providers[0].models[1].id", "duplicate"),
+        ("providers[1].models[0].id", "duplicate"),
+        ("providers[2].name", "duplicate"),
+        ("providers[2].models", "missing_required"),
+        ("agents[0].model", "unknown_reference"),
+        ("agents[1].name", "duplicate"),
+        ("memory.dream_idle_seconds", "invalid_value"),
+        ("memory.index_history", "invalid_value"),
+        ("gateway.auth.keys[0].key", "invalid_value"),
+        ("tool_result_truncate.keep_chars", "invalid_value"),
+    ] {
+        assert!(
+            problems.contains(&problem),
+            "missing {problem:?} in {problems:?}"
+        );
+    }
+    assert!(disk.effective.is_none());
+    let invalid = Disk::parse(b"gateway: {host: localhost, port: nope}\n", String::new());
+    assert_eq!(invalid.endpoint, Endpoint::default());
+}
+
+#[tokio::test]
+async fn settings_read_redacts_configured_secrets_even_if_invalid() {
+    let sandbox = Sandbox::new();
+    sandbox.config(MINIMAL.replace("api_key: probe-key", "api_key: {bad: invalid-secret}\n  extra_body: {key: nested-secret}")
+        .replace("http://127.0.0.1:", "http://creds:credential-value@127.0.0.1:")
+        .replace("/v1\n", "/v1?token=query-secret\n") + "fleet:\n  hosts:\n    'dev.one': {api_key: fleet1234}\n    plain: {}\ngateway:\n  auth:\n    keys: [{key: ''}, {}]\n");
+    let boot = sandbox.boot().await;
+    let router = routes(boot.service, Arc::new(Registry));
+    let (status, response) = http(&router, "GET", "/api/settings/get", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["values"]["providers"][0]["api_key"], Value::Null);
+    assert_eq!(
+        response["values"]["providers"][0]["extra_body"]["key"],
+        Value::Null
+    );
+    assert_eq!(
+        response["secrets"]["providers[0].api_key"],
+        json!({"state": "set", "hint": null})
+    );
+    assert_eq!(
+        response["secrets"]["fleet.hosts[\"dev.one\"].api_key"]["hint"],
+        "1234"
+    );
+    assert_eq!(
+        response["secrets"]["fleet.hosts.plain.api_key"]["state"],
+        "absent"
+    );
+    assert_eq!(
+        response["secrets"]["gateway.auth.keys[0].key"]["state"],
+        "empty"
+    );
+    assert_eq!(
+        response["secrets"]["gateway.auth.keys[1].key"]["state"],
+        "absent"
+    );
+    for secret in [
+        "invalid-secret",
+        "nested-secret",
+        "credential-value",
+        "query-secret",
+        "fleet1234",
+    ] {
+        assert!(!response.to_string().contains(secret));
+    }
+}
+
+#[tokio::test]
+async fn reload_replaces_one_generation_and_rolls_back_bad_disk_or_resources() {
+    let sandbox = Sandbox::new();
+    sandbox.config(MINIMAL.to_owned() + "commands: {paths: ['commands/*.md']}\n");
+    sandbox.write(
+        "commands/hello.md",
+        "---\nname: hi\naliases: [hello]\n---\nOld $ARGUMENTS\n",
+    );
+    let boot = sandbox.boot().await;
+    let old = boot.service.current().unwrap();
+    let router = routes(boot.service.clone(), Arc::new(Registry));
+    assert_eq!(
+        old.expand_prompt("hello", "world").as_deref(),
+        Some("Old world <user_input>world</user_input>")
+    );
+    sandbox.config("broken: [");
+    let (status, failure) = http(&router, "POST", "/api/system/reload", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(failure["ok"], false);
+    assert_eq!(failure["results"][0]["name"], "config.yaml");
+    assert!(Arc::ptr_eq(&old, &boot.service.current().unwrap()));
+    let (_, status) = http(&router, "GET", "/api/settings/status", Value::Null).await;
+    assert_eq!(status["valid"], false);
+    assert_eq!(status["setup_mode"], false);
+    sandbox.config(MINIMAL.to_owned() + "commands: {paths: ['[invalid']}\n");
+    let failure = boot.service.reload().await.unwrap();
+    assert!(!failure.ok);
+    assert_eq!(failure.results[0].name, "prompt commands");
+    assert!(Arc::ptr_eq(&old, &boot.service.current().unwrap()));
+    sandbox.config(
+        MINIMAL.replace("api_key: probe-key", "api_key: new-provider-key")
+            + "commands: {paths: ['commands/*.md']}\n",
+    );
+    sandbox.write("commands/hello.md", "---\nname: hi\n---\nNew body\n");
+    let (_, success) = http(&router, "POST", "/api/system/reload", json!({})).await;
+    assert_eq!(success["ok"], true);
+    assert_eq!(success["results"][1]["name"], "prompt commands");
+    let new = boot.service.current().unwrap();
+    assert_eq!(new.generation(), old.generation() + 1);
+    assert_eq!(new.expand_prompt("hi", "").as_deref(), Some("New body"));
+    assert!(new.expand_prompt("hello", "").is_none());
+    assert_eq!(old.expand_prompt("hi", "").as_deref(), Some("Old "));
+    assert_eq!(old.provider("probe").unwrap().api_key, "probe-key");
+    assert_eq!(new.provider("probe").unwrap().api_key, "new-provider-key");
+    assert_eq!(
+        sandbox
+            .boot()
+            .await
+            .source
+            .snapshot()
+            .unwrap()
+            .provider("probe")
+            .unwrap()
+            .api_key,
+        "new-provider-key"
+    );
+    fs::remove_file(boot.service.config_path()).unwrap();
+    let (_, absent) = http(&router, "GET", "/api/settings/status", Value::Null).await;
+    assert_eq!(absent["fingerprint"], "absent");
+    let missing = boot.service.reload().await.unwrap();
+    assert!(
+        missing.results[0]
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("created template")
+    );
+    assert!(Arc::ptr_eq(&new, &boot.service.current().unwrap()));
+}
+
+#[tokio::test]
+async fn reload_and_disk_work_reject_excess_admission() {
+    let sandbox = Sandbox::new();
+    sandbox.config(MINIMAL);
+    let boot = sandbox.boot().await;
+    let permit = boot.service.reload.clone().try_acquire_owned().unwrap();
+    assert!(
+        matches!(boot.service.reload().await, Err(error) if error.kind == ErrorKind::Overloaded)
+    );
+    drop(permit);
+    let work = boot
+        .service
+        .workers
+        .clone()
+        .try_acquire_many_owned(MAX_BLOCKING_JOBS as u32)
+        .unwrap();
+    let router = routes(boot.service.clone(), Arc::new(Registry));
+    let (status, body) = http(&router, "GET", "/api/settings/get", Value::Null).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"], "service_unavailable");
+    assert_eq!(boot.service.current().unwrap().generation(), 1);
+    drop(work);
+    assert!(boot.service.reload().await.unwrap().ok);
+}
+
+#[tokio::test]
+async fn agent_previews_share_resource_discovery_and_validate_tool_resolution() {
+    let sandbox = Sandbox::new();
+    sandbox.config(MINIMAL.replace("name: one\n  model: probe/default", "name: one\n  model: probe/default\n  tools: [Read, Bash]\n  rules: ['rules/*.md', '~/missing/*.md']\n  skills: ['skills/**/SKILL.md']")
+        .replace("name: two\n  model: probe/default", "name: two\n  model: probe/default\n  tools: [Read, Read]"));
+    sandbox.write("selected/rules/team.md", "Scoped rule\r\n");
+    sandbox.write(
+        "selected/skills/a/SKILL.md",
+        "---\r\nname: alpha\r\ndescription: |\r\n  first\r\n  second\r\n---\r\nbody\r\n",
+    );
+    sandbox.write(
+        "selected/skills/b/child/SKILL.md",
+        "---\nname: beta\ndescription: nested\n---\nbody",
+    );
+    sandbox.write(
+        "selected/skills/c/SKILL.md",
+        "---\nname: alpha\ndescription: duplicate\n---\n",
+    );
+    sandbox.write("selected/skills/z/SKILL.md", "no front matter");
+    sandbox.write(
+        "selected/skills/.hidden/SKILL.md",
+        "---\nname: hidden\ndescription: should not match\n---\n",
+    );
+    fs::create_dir_all(sandbox.root.path().join("selected/rules/directory.md")).unwrap();
+    let boot = sandbox.boot().await;
+    let resources = boot
+        .service
+        .load_resources(
+            Some("selected".into()),
+            vec!["skills/**/SKILL.md".into()],
+            vec!["rules/*.md".into()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(resources.rules[0].source.size, Some(13));
+    assert!(resources.rules[0].source.mtime.is_some());
+    let router = routes(boot.service, Arc::new(Registry));
+    let (_, body) = http(
+        &router,
+        "POST",
+        "/api/agent/resolve",
+        json!({"workspace":"selected", "agent":{"append_system_prompt":" Extra ", "tools":[]}}),
+    )
+    .await;
+    let absolute = sandbox.root.path().join("selected");
+    let (_, same) = http(
+        &router,
+        "POST",
+        "/api/agent/resolve",
+        json!({"workspace":absolute, "agent":{"append_system_prompt":" Extra ", "tools":[]}}),
+    )
+    .await;
+    assert_eq!(body, same);
+    assert_eq!(body["skills"], json!(["alpha", "beta"]));
+    assert_eq!(body["rules"], json!([absolute.join("rules/team.md")]));
+    assert_eq!(body["tools"], json!([]));
+    assert_eq!(body["system_prompt"], resources.system_prompt("", "Extra"));
+    assert!(
+        body["skills_info"]
+            .as_str()
+            .unwrap()
+            .contains("alpha: first\nsecond")
+    );
+    for (input, expected) in [
+        (json!({"template":"missing"}), "missing"),
+        (json!({"agent":{"effort":"turbo"}}), "invalid effort"),
+        (json!({"agent":{"model_id":"unknown"}}), "unknown model id"),
+        (
+            json!({"agent":{"tools":["Missing"]}}),
+            "cannot resolve tool reference",
+        ),
+        (
+            json!({"template":"two", "agent":{"tools":[]}}),
+            "LLM name collision",
+        ),
+    ] {
+        let (status, error) = http(&router, "POST", "/api/agent/resolve", input).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["error"], "bad_request");
+        assert!(
+            error["detail"].as_str().unwrap().contains(expected),
+            "{error}"
+        );
+    }
+    let (status, _) = http_raw(
+        &router,
+        "POST",
+        "/api/agent/resolve",
+        r#"{"workspace":"\ud800"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, error) = http(
+        &router,
+        "POST",
+        "/api/agent/resolve",
+        json!({"thinking":42}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(error["error"], "validation_error");
+}
+
+#[tokio::test]
+async fn command_resolution_obeys_primary_names_late_aliases_and_scan_bounds() {
+    let sandbox = Sandbox::new();
+    sandbox.config(MINIMAL.to_owned() + "commands: {paths: ['commands/**/*.md']}\n");
+    sandbox.write(
+        "commands/a.md",
+        "---\nname: review\naliases: [old]\n---\nOld",
+    );
+    sandbox.write(
+        "commands/b.md",
+        "---\nname: review\naliases: [go, shared, go]\n---\nNew",
+    );
+    sandbox.write(
+        "commands/sub/c.md",
+        "---\nname: my command\naliases: [review, shared]\n---\n/help $ARGUMENTS",
+    );
+    sandbox.write(
+        "commands/sub/d.md",
+        "---\nname: no-alias\naliases: wrong\n---\nWorks",
+    );
+    sandbox.write("commands/sub/bad.md", "---\nname: [bad\n---\n");
+    let boot = sandbox.boot().await;
+    let snapshot = boot.source.snapshot().unwrap();
+    assert_eq!(snapshot.expand_prompt("review", "").as_deref(), Some("New"));
+    assert_eq!(
+        snapshot.expand_prompt("shared", "please").as_deref(),
+        Some(" /help please <user_input>please</user_input>")
+    );
+    assert!(snapshot.expand_prompt("old", "").is_none());
+    assert!(
+        snapshot
+            .expand_prompt("shared", &"a".repeat(4 * 1024 * 1024))
+            .is_none()
+    );
+    let router = routes(boot.service.clone(), Arc::new(Registry));
+    let (_, body) = http(&router, "GET", "/api/commands", Value::Null).await;
+    assert_eq!(body["commands"][0]["aliases"], json!(["go"]));
+    assert_eq!(body["commands"][1]["name"], "mycommand");
+    assert_eq!(body["commands"][1]["aliases"], json!(["shared"]));
+    sandbox.write("rules/huge.md", vec![b'x'; 256 * 1024 + 1]);
+    assert!(
+        matches!(boot.service.load_resources(None, Vec::new(), vec!["rules/*.md".into()]).await, Err(error) if error.kind == ErrorKind::Overloaded)
+    );
+    let deep = (0..65).map(|_| "x").collect::<Vec<_>>().join("/");
+    assert!(
+        matches!(boot.service.load_resources(None, Vec::new(), vec![deep]).await, Err(error) if error.kind == ErrorKind::Overloaded)
+    );
+}
+
+#[tokio::test]
+async fn anthropic_preview_honors_provider_defaults_and_template_order() {
+    let sandbox = Sandbox::new();
+    sandbox.config(MINIMAL.replace(
+        "api_key: probe-key",
+        "api_key: probe-key\n  protocol: anthropic\n  extra_body: {thinking: {type: enabled}}\n  image_delivery: inline\n  image_max_bytes: 42\n  max_connections: null",
+    ).replace("name: two\n  model: probe/default", "name: two\n  model: probe/default\n  default: true\n  max_turns: 4\n  yolo: true")
+        + "gateway: {host: '::1', port: 0, auth: {enabled: true}}\n");
+    let boot = sandbox.boot().await;
+    assert_eq!(
+        boot.endpoint,
+        Endpoint {
+            host: "::1".into(),
+            port: 0
+        }
+    );
+    assert!(boot.warnings[0].contains("keys list is empty"));
+    let snapshot = boot.source.snapshot().unwrap();
+    let provider = snapshot.provider("probe").unwrap();
+    assert_eq!(provider.protocol, ProviderProtocol::Anthropic);
+    assert_eq!(provider.options["image_delivery"], "inline");
+    assert_eq!(provider.options["image_max_bytes"], 42);
+    assert_eq!(provider.options["max_connections"], Value::Null);
+    let template = snapshot.template(None).unwrap();
+    assert_eq!(template.name, "two");
+    assert_eq!(template.max_turns, Some(4));
+    let router = routes(boot.service, Arc::new(Registry));
+    let (_, normal) = http(&router, "POST", "/api/agent/resolve", json!({})).await;
+    assert_eq!(normal["thinking"], true);
+    assert_eq!(normal["yolo"], true);
+    let (_, overridden) = http(
+        &router,
+        "POST",
+        "/api/agent/resolve",
+        json!({"thinking":false,"agent":{"yolo":false, "system_prompt":""}}),
+    )
+    .await;
+    assert_eq!(overridden["thinking"], false);
+    assert_eq!(overridden["yolo"], false);
+    assert_eq!(overridden["system_prompt"], "");
+}
+
+#[tokio::test]
+async fn dropping_a_request_does_not_release_its_worker_while_it_is_running() {
+    let sandbox = Sandbox::new();
+    sandbox.config(MINIMAL);
+    let boot = sandbox.boot().await;
+    let service = boot.service.clone();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (settled_tx, settled_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let task = tokio::spawn(async move {
+        service
+            .work(move || {
+                entered_tx.send(()).unwrap();
+                release_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                settled_tx.send(()).unwrap();
+                Ok(())
+            })
+            .await
+    });
+    entered_rx.await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        boot.service.workers.available_permits(),
+        MAX_BLOCKING_JOBS - 1
+    );
+    let (_, status) = http(
+        &routes(boot.service.clone(), Arc::new(Registry)),
+        "GET",
+        "/api/settings/status",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status["valid"], true);
+    release_tx.send(()).unwrap();
+    settled_rx.await.unwrap();
+}

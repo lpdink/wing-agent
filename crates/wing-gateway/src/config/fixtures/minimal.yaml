@@ -1,0 +1,11 @@
+providers:
+- name: probe
+  base_url: http://127.0.0.1:38441/v1
+  api_key: probe-key
+  models:
+  - name: probe/default
+agents:
+- name: one
+  model: probe/default
+- name: two
+  model: probe/default
