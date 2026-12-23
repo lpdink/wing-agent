@@ -297,3 +297,44 @@ async fn history_fd_budget_releases_paused_readers() {
     );
     storage.shutdown.shutdown().await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn media_presence_checks_the_entry_without_opening_its_contents() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let (_root, paths, storage, cancel) = fixture().await;
+    let entry = storage.file.claim("media-presence", &cancel).await.unwrap();
+    let files = storage.file.files(&entry, &cancel).await.unwrap();
+    let media = paths.sessions.join("media-presence/media");
+    fs::create_dir(&media).unwrap();
+    let id = "a".repeat(64);
+    let path = media.join(&id);
+    assert!(!files.media_exists(&id, &cancel).await.unwrap());
+    fs::write(&path, b"opaque").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(files.media_exists(&id, &cancel).await.unwrap());
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert_eq!(
+        files.media_exists(&id, &cancel).await.unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+    fs::remove_dir(&path).unwrap();
+    let target = media.join("other");
+    fs::write(&target, b"other owner").unwrap();
+    symlink(&target, &path).unwrap();
+    assert_eq!(
+        files.media_exists(&id, &cancel).await.unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"other owner");
+    let outside = media.with_extension("outside");
+    fs::rename(&media, &outside).unwrap();
+    symlink(&outside, &media).unwrap();
+    assert_eq!(
+        files.media_exists(&id, &cancel).await.unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+    storage.shutdown.shutdown().await.unwrap();
+}

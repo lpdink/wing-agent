@@ -1179,13 +1179,20 @@ impl MediaReader for Capability {
 #[async_trait]
 impl SessionFiles for Capability {
     async fn media_exists(&self, id: &str, cancel: &CancellationToken) -> Result<bool> {
-        if self.store.root.is_some() {
-            return Ok(self.path(id, cancel).await?.is_some());
-        }
         disk::media_id(id)?;
         let id = id.to_owned();
-        self.run(cancel, false, move |state, _| {
-            Ok(state.memory.media.contains_key(&id))
+        self.run(cancel, false, move |state, path| {
+            let Some(path) = path else {
+                return Ok(state.memory.media.contains_key(&id));
+            };
+            let Some(dir) = bucket(path, "media", false)? else {
+                return Ok(false);
+            };
+            match disk::optional(fs::symlink_metadata(dir.join(id)))? {
+                None => Ok(false),
+                Some(info) if info.is_file() => Ok(true),
+                Some(_) => Err(disk::changed("media entry is not a regular file")),
+            }
         })
         .await
     }
