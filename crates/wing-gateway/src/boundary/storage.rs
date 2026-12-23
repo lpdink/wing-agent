@@ -221,6 +221,11 @@ pub type SqliteJob = Box<dyn FnOnce(&mut rusqlite::Connection) -> Result<()> + S
 
 #[async_trait]
 pub trait Database: Send + Sync {
+    /// Reports owner readiness without submitting SQL. Lazy ports may have no known state.
+    fn readiness(&self) -> Option<bool> {
+        None
+    }
+
     /// Runs one accepted job on the connection owner and returns the job's outcome.
     async fn execute(&self, job: SqliteJob, cancel: &CancellationToken) -> Result<()>;
 }

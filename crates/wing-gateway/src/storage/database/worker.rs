@@ -1,7 +1,10 @@
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -38,10 +41,17 @@ struct Work {
 pub(super) struct Port {
     tx: mpsc::Sender<Work>,
     stop: CancellationToken,
+    main_ready: Option<Arc<AtomicBool>>,
 }
 
 #[async_trait]
 impl Database for Port {
+    fn readiness(&self) -> Option<bool> {
+        self.main_ready
+            .as_ref()
+            .map(|ready| !self.stop.is_cancelled() && ready.load(Ordering::Acquire))
+    }
+
     async fn execute(&self, job: SqliteJob, cancel: &CancellationToken) -> Result<()> {
         check_cancelled(cancel)?;
         if self.stop.is_cancelled() {
@@ -80,14 +90,16 @@ pub(super) fn start(
 ) -> Result<(Arc<Port>, Thread, oneshot::Receiver<()>)> {
     let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
     let (ready, started) = oneshot::channel();
+    let main_ready = (kind == Kind::Main).then(|| Arc::new(AtomicBool::new(false)));
     let port = Arc::new(Port {
         tx,
         stop: stop.clone(),
+        main_ready: main_ready.clone(),
     });
     let runtime = Handle::current();
     let worker = thread::Builder::new()
         .name(kind.name().into())
-        .spawn(move || run(runtime, path, kind, rx, stop, ready))
+        .spawn(move || run(runtime, path, kind, rx, stop, (ready, main_ready)))
         .map_err(|error| unavailable("Cannot start SQLite owner", error))?;
     Ok((port, worker, started))
 }
@@ -150,12 +162,15 @@ fn run(
     kind: Kind,
     mut rx: mpsc::Receiver<Work>,
     stop: CancellationToken,
-    ready: oneshot::Sender<()>,
+    (ready, main_ready): (oneshot::Sender<()>, Option<Arc<AtomicBool>>),
 ) -> Result<()> {
     let mut state = State::Active(None);
-    if kind == Kind::Main {
+    if let Some(mark) = &main_ready {
         match connection::connect(&path, kind, &stop) {
-            Ok(conn) => state = State::Active(Some(conn)),
+            Ok(conn) => {
+                state = State::Active(Some(conn));
+                mark.store(true, Ordering::Release);
+            }
             Err(error) if error.kind == ErrorKind::Cancelled => return Ok(()),
             Err(error) => state.disable(&path, error),
         }
@@ -185,9 +200,17 @@ fn run(
         } else {
             state.execute(&path, kind, work.job)
         };
+        if let Some(mark) = &main_ready
+            && matches!(state, State::Disabled(_))
+        {
+            mark.store(false, Ordering::Release);
+        }
         if let Err(Err(error)) = work.reply.send(result) {
             tracing::warn!(database = kind.name(), cause = %error, "SQLite job failed after the waiter dropped");
         }
+    }
+    if let Some(mark) = main_ready {
+        mark.store(false, Ordering::Release);
     }
     if let State::Active(Some(conn)) = state {
         conn.close()

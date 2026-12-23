@@ -49,15 +49,31 @@ impl Ops {
                 "usage requires an independent database read port",
             ));
         }
+        Ok(Self::from_ports(config, writes, usage_reads))
+    }
+
+    /// First-chain deployment while storage exposes only its bounded main owner.
+    pub(crate) fn with_shared_main(
+        config: Arc<dyn ConfigSource>,
+        main: Arc<dyn Database>,
+    ) -> Arc<Self> {
+        Self::from_ports(config, main.clone(), main)
+    }
+
+    fn from_ports(
+        config: Arc<dyn ConfigSource>,
+        writes: Arc<dyn Database>,
+        usage_reads: Arc<dyn Database>,
+    ) -> Arc<Self> {
         let metrics = Arc::new(Metrics::new(config.clone()));
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             audit: Arc::new(Audit::new(writes.clone(), metrics.clone())),
             catalog: Arc::new(Catalog::new(writes.clone())),
             rollup: Arc::new(rollup::Rollup::new(writes)),
             metrics,
             config,
             usage_reads,
-        }))
+        })
     }
     pub(super) fn matches_dependencies(
         &self,

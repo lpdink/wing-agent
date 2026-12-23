@@ -81,6 +81,7 @@ struct Recycled {
 /// Transport-owned sources for the gateway's connection backlog and recycle metrics.
 #[derive(Default, Debug)]
 pub struct MetricsSnapshot {
+    pub visible_clients: u64,
     pub pending_bytes: usize,
     pub largest_pending_bytes: usize,
     pub backlog_exceeded: u64,
@@ -177,6 +178,7 @@ impl Registry {
             ..MetricsSnapshot::default()
         };
         for client in clients.into_iter().filter(|client| client.visible()) {
+            snapshot.visible_clients += 1;
             let bytes = client.outbox.pending_bytes();
             snapshot.pending_bytes += bytes;
             snapshot.largest_pending_bytes = snapshot.largest_pending_bytes.max(bytes);

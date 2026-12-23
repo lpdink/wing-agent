@@ -112,36 +112,38 @@ fn connect_once(
     };
     let mut conn = Connection::open_with_flags(path, flags).map_err(sqlite_error)?;
     conn.busy_timeout(timeout).map_err(sqlite_error)?;
-    let version = if kind == Kind::Main {
-        checked_version(&conn)?
-    } else {
-        0
-    };
     if conn.is_readonly("main").map_err(sqlite_error)? {
         return Err(GatewayError::new(
             ErrorKind::Unavailable,
             "SQLite database is read-only",
         ));
     }
-    let mode: String = conn
-        .pragma_query_value(None, "journal_mode", |row| row.get(0))
-        .map_err(sqlite_error)?;
-    if mode != "wal" {
-        let mode: String = conn
-            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
-            .map_err(sqlite_error)?;
-        if mode != "wal" {
-            return Err(GatewayError::new(
-                ErrorKind::Unavailable,
-                "SQLite could not enable WAL",
-            ));
+    match kind {
+        Kind::Main => {
+            let version = checked_version(&conn)?;
+            let mode: String = conn
+                .pragma_query_value(None, "journal_mode", |row| row.get(0))
+                .map_err(sqlite_error)?;
+            if mode != "wal" {
+                let mode: String = conn
+                    .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+                    .map_err(sqlite_error)?;
+                if mode != "wal" {
+                    return Err(GatewayError::new(
+                        ErrorKind::Unavailable,
+                        "SQLite could not enable WAL",
+                    ));
+                }
+            }
+            conn.pragma_update(None, "synchronous", "NORMAL")
+                .map_err(sqlite_error)?;
+            migrate(&mut conn, version, cancel)?;
         }
-    }
-    let synchronous = if kind == Kind::Main { "NORMAL" } else { "FULL" };
-    conn.pragma_update(None, "synchronous", synchronous)
-        .map_err(sqlite_error)?;
-    if kind == Kind::Main {
-        migrate(&mut conn, version, cancel)?;
+        Kind::Memory => {
+            // The Memory service enables WAL only after confirming its schema.
+            conn.pragma_update(None, "synchronous", "FULL")
+                .map_err(sqlite_error)?;
+        }
     }
     conn.busy_timeout(kind.busy_timeout())
         .map_err(sqlite_error)?;

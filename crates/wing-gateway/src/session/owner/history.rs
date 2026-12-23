@@ -83,11 +83,10 @@ pub(super) struct ObservedLog {
     pub(super) cpu: Arc<tokio::sync::Semaphore>,
 }
 
-const INBOX_CHECKPOINT: &str = "owner_inbox.json";
+const INBOX_CHECKPOINT: &str = "owner_inbox";
 
 #[derive(Deserialize, Serialize)]
 struct InboxCheckpoint {
-    recent: Vec<String>,
     uncertain: Vec<String>,
     candidate_ids: Vec<String>,
     candidate_records: Vec<String>,
@@ -109,7 +108,6 @@ impl ObservedLog {
                     format!("invalid inbox checkpoint: {err}"),
                 )
             })?;
-        state.remember(checkpoint.recent);
         state.uncertain.extend(checkpoint.uncertain);
         if checkpoint
             .candidate_records
@@ -183,10 +181,9 @@ impl ObservedLog {
                 format!("history batch preparation failed: {err}"),
             )
         })?;
-        let mut checkpoint = {
+        let checkpoint = {
             let state = state.lock().unwrap();
             (!state.preparing.is_empty() && mirror.iter().any(is_input)).then(|| InboxCheckpoint {
-                recent: state.recent.iter().cloned().collect(),
                 uncertain: state.uncertain.iter().cloned().collect(),
                 candidate_ids: state.preparing.clone(),
                 candidate_records: mirror
@@ -195,27 +192,16 @@ impl ObservedLog {
                     .collect(),
             })
         };
-        if let Some(candidate) = &checkpoint {
-            self.write_checkpoint(candidate, cancel).await?;
-        }
         // Storage owns already started writes until the append outcome is known.
         if let Err(err) = self.storage.append(storage, cancel).await {
             if err.kind == ErrorKind::WriteUncertain {
                 state.lock().unwrap().fenced = true;
-            } else if let Some(candidate) = &mut checkpoint {
-                candidate.candidate_ids.clear();
-                candidate.candidate_records.clear();
-                if let Err(cleanup) = self
-                    .write_checkpoint(candidate, &CancellationToken::new())
-                    .await
+                if let Some(candidate) = &checkpoint
+                    && let Err(checkpoint_error) = self
+                        .write_checkpoint(candidate, &CancellationToken::new())
+                        .await
                 {
-                    state.lock().unwrap().fenced = true;
-                    return Err(error(
-                        ErrorKind::WriteUncertain,
-                        format!(
-                            "failed to settle inbox checkpoint after append rejection: {cleanup}"
-                        ),
-                    ));
+                    tracing::error!(kind = ?checkpoint_error.kind, "failed to save an uncertain input checkpoint");
                 }
             }
             return Err(err);

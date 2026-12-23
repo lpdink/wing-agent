@@ -5,7 +5,7 @@ use std::{
 };
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
     http::{StatusCode, header},
     middleware::{self, Next},
@@ -32,7 +32,14 @@ struct RouteState {
 }
 
 pub fn routes(config: Arc<ConfigService>, tools: Arc<dyn ToolExecutor>) -> Router {
-    let operational = Router::new()
+    operational_routes(config.clone(), tools).merge(settings_routes(config, None))
+}
+
+pub(crate) fn operational_routes(
+    config: Arc<ConfigService>,
+    tools: Arc<dyn ToolExecutor>,
+) -> Router {
+    Router::new()
         .route("/api/models", get(models))
         .route("/api/agents", get(agents))
         .route("/api/commands", get(commands))
@@ -41,13 +48,21 @@ pub fn routes(config: Arc<ConfigService>, tools: Arc<dyn ToolExecutor>) -> Route
         .route_layer(middleware::from_fn_with_state(
             config.clone(),
             require_normal,
-        ));
-    operational
+        ))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .with_state(RouteState { config, tools })
+}
+
+pub(crate) fn settings_routes(
+    config: Arc<ConfigService>,
+    runtime_problem: Option<Problem>,
+) -> Router {
+    Router::new()
         .route("/api/settings/schema", get(settings_schema))
         .route("/api/settings/get", get(settings_get))
         .route("/api/settings/status", get(settings_status))
-        .layer(DefaultBodyLimit::max(64 * 1024))
-        .with_state(RouteState { config, tools })
+        .layer(Extension(runtime_problem))
+        .with_state(config)
 }
 
 async fn require_normal(
@@ -130,16 +145,15 @@ async fn reload(State(state): State<RouteState>) -> ApiResult {
     Ok(encode(&state.config.reload().await?)?)
 }
 
-async fn settings_schema(State(state): State<RouteState>) -> ApiResult {
-    let path = state.config.config_path().to_string_lossy().into_owned();
+async fn settings_schema(State(config): State<Arc<ConfigService>>) -> ApiResult {
+    let path = config.config_path().to_string_lossy().into_owned();
     let version = option_env!("WING_BUILD_VERSION")
         .filter(|v| !v.is_empty())
         .unwrap_or(match env!("CARGO_PKG_VERSION") {
             "0.0.0" => "dev",
             version => version,
         });
-    let response = state
-        .config
+    let response = config
         .work(move || {
             let mut schema = catalog::schema();
             schema.insert("config_path".into(), path.into());
@@ -150,19 +164,30 @@ async fn settings_schema(State(state): State<RouteState>) -> ApiResult {
     Ok(response)
 }
 
-async fn settings_get(State(state): State<RouteState>) -> ApiResult {
-    settings_read(state.config, true).await
+async fn settings_get(
+    State(config): State<Arc<ConfigService>>,
+    Extension(runtime_problem): Extension<Option<Problem>>,
+) -> ApiResult {
+    settings_read(config, runtime_problem, true).await
 }
 
-async fn settings_status(State(state): State<RouteState>) -> ApiResult {
-    settings_read(state.config, false).await
+async fn settings_status(
+    State(config): State<Arc<ConfigService>>,
+    Extension(runtime_problem): Extension<Option<Problem>>,
+) -> ApiResult {
+    settings_read(config, runtime_problem, false).await
 }
 
-async fn settings_read(config: Arc<ConfigService>, include_values: bool) -> ApiResult {
+async fn settings_read(
+    config: Arc<ConfigService>,
+    runtime_problem: Option<Problem>,
+    include_values: bool,
+) -> ApiResult {
     let service = config.clone();
     let response = config.work(move || {
         let Disk { raw, fingerprint, mut problems, .. } = Disk::read(service.config_path());
-        let setup_mode = matches!(service.mode(), BootMode::Setup { .. });
+        let setup_mode = runtime_problem.is_some() || matches!(service.mode(), BootMode::Setup { .. });
+        problems.extend(runtime_problem);
         if let BootMode::Setup { problems: boot_problems, .. } = service.mode() {
             merge_problems(&mut problems, boot_problems);
         }

@@ -37,12 +37,14 @@ impl BindAddress {
 
 mod cors;
 mod error;
+mod gateway;
 mod gzip;
 mod instance;
 mod policy;
 mod startup;
 
 pub use error::{error_response, gateway_error};
+pub use gateway::run;
 pub use instance::{INSTANCE_LOCKED, InstanceLock, LockError};
 pub use policy::{AccessMode, AuthPolicy, PolicySource, RequestPolicy, SetupProblem, WsAuthorizer};
 pub use startup::{

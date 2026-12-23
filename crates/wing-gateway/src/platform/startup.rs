@@ -3,11 +3,17 @@ use std::{
     io,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
-use axum::{Json, Router, extract::State, middleware, routing::post};
+use axum::{
+    Json, Router,
+    extract::{MatchedPath, Request, State},
+    middleware::{self, Next},
+    response::Response,
+    routing::post,
+};
 use serde::Serialize;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
@@ -20,6 +26,7 @@ use crate::{
         tools::ToolHosts,
     },
     config::{Boot, BootFailure, BootMode, ConfigService, Problem, Resources},
+    services::ops::Metrics,
 };
 
 use super::{
@@ -188,6 +195,8 @@ pub struct PlatformContext {
     pub policy: RequestPolicy,
     pub stop: CancellationToken,
     attempt_stop: CancellationToken,
+    pub(super) background_failed: CancellationToken,
+    pub(super) http_metrics: Arc<OnceLock<Arc<Metrics>>>,
     attempt_cleanup: Arc<StartupCleanup>,
     process_cleanup: Arc<StartupCleanup>,
 }
@@ -468,6 +477,24 @@ pub fn app_router(policy: RequestPolicy, stop: CancellationToken, routers: Vec<R
         .layer(middleware::from_fn_with_state(policy, cors::apply))
 }
 
+async fn observe_http(
+    State(metrics): State<Arc<Metrics>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let began = Instant::now();
+    let method = request.method().clone();
+    let route = request.extensions().get::<MatchedPath>().cloned();
+    let response = next.run(request).await;
+    metrics.http_completed(
+        method.as_str(),
+        route.as_ref().map(MatchedPath::as_str),
+        response.status().as_u16(),
+        began.elapsed(),
+    );
+    response
+}
+
 #[derive(Serialize)]
 struct ShutdownResponse {
     status: &'static str,
@@ -577,12 +604,16 @@ where
     let attempt_stop = stop.child_token();
     let attempt_cleanup = Arc::new(StartupCleanup::new());
     let process_cleanup = Arc::new(StartupCleanup::new());
+    let background_failed = CancellationToken::new();
+    let http_metrics = Arc::new(OnceLock::new());
     let context = PlatformContext {
         paths: boot.paths,
         listen_addr,
         policy: policy.clone(),
         stop: stop.clone(),
         attempt_stop: attempt_stop.clone(),
+        background_failed: background_failed.clone(),
+        http_metrics: http_metrics.clone(),
         attempt_cleanup: attempt_cleanup.clone(),
         process_cleanup: process_cleanup.clone(),
     };
@@ -591,9 +622,17 @@ where
         tokio::pin!(future);
         tokio::select! {
             outcome = &mut future => outcome.map_err(StartupError::from),
-            () = stop.cancelled() => match tokio::time::timeout(startup_grace, future).await {
+            () = stop.cancelled() => match tokio::time::timeout(startup_grace, &mut future).await {
                 Ok(outcome) => outcome.map_err(StartupError::from),
-                Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "gateway service assembly timed out after shutdown").into()),
+                Err(_) => {
+                    eprintln!("wing-gateway: startup shutdown timed out; waiting for assembly cleanup");
+                    if let Ok(routes) = future.await {
+                        for handle in routes.shutdown {
+                            attempt_cleanup.register(handle)?;
+                        }
+                    }
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "gateway service assembly timed out after shutdown").into())
+                }
             }
         }
     };
@@ -621,11 +660,30 @@ where
             } else {
                 let operational = matches!(startup_access, Ok(AccessMode::Operational(_)));
                 policy.install(boot.origins, access, operational);
-                let router = app_router(policy, stop.clone(), routes.routers);
+                let mut router = app_router(policy, stop.clone(), routes.routers);
+                if operational && let Some(metrics) = http_metrics.get() {
+                    router = router.layer(middleware::from_fn_with_state(
+                        metrics.clone(),
+                        observe_http,
+                    ));
+                }
                 eprintln!("wing-gateway: listening on {listen_addr}");
-                serve(listener, router, stop.clone())
-                    .await
-                    .map_err(StartupError::from)
+                let serving = serve(listener, router, stop.clone());
+                tokio::pin!(serving);
+                tokio::select! {
+                    biased;
+                    () = background_failed.cancelled(), if operational => {
+                        stop.cancel();
+                        if let Err(error) = serving.await {
+                            tracing::error!(%error, "HTTP shutdown after background failure");
+                        }
+                        Err(boundary::GatewayError::new(
+                            boundary::ErrorKind::Unavailable,
+                            "gateway background worker stopped unexpectedly",
+                        ).into())
+                    }
+                    result = &mut serving => result.map_err(StartupError::from),
+                }
             }
         }
         Err(error) => {
@@ -798,7 +856,11 @@ mod tests {
                     if cancel_by_signal {
                         context.stop.cancelled().await;
                         if stalled {
-                            std::future::pending::<()>().await;
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            assert!(matches!(
+                                InstanceLock::acquire(&context.paths, DEFAULT_HOST, 0),
+                                Err(LockError::Occupied(_))
+                            ));
                         }
                         return Err(boundary::GatewayError::new(
                             boundary::ErrorKind::Cancelled,
@@ -836,6 +898,53 @@ mod tests {
             assert!(tokio::net::TcpListener::bind(address).await.is_ok());
             assert!(InstanceLock::acquire(&paths, DEFAULT_HOST, 0).is_ok());
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unexpected_worker_exit_closes_listener_and_drains_before_releasing_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            core: tmp.path().join("core"),
+            sessions: tmp.path().join("sessions"),
+        };
+        let (bound, ready) = tokio::sync::oneshot::channel();
+        let boot = PlatformBoot {
+            paths: paths.clone(),
+            endpoint: None,
+            origins: Vec::new(),
+            access: Arc::new(|| Ok(AccessMode::Operational(Arc::new(AuthPolicy::default())))),
+        };
+        let serving = tokio::spawn(run_with_signal(
+            BindAddress {
+                host: None,
+                port: Some(0),
+            },
+            boot,
+            |context| async move {
+                bound
+                    .send((context.listen_addr, context.background_failed))
+                    .unwrap();
+                Ok(PlatformRoutes::default())
+            },
+            std::future::pending(),
+            Duration::from_secs(1),
+        ));
+        let (address, failed) = ready.await.unwrap();
+        let response = reqwest::get(format!("http://{address}/api/health"))
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        assert!(matches!(
+            InstanceLock::acquire(&paths, DEFAULT_HOST, 0),
+            Err(LockError::Occupied(_))
+        ));
+        failed.cancel();
+        assert!(
+            matches!(serving.await.unwrap(), Err(StartupError::Services(error)) if error.kind == boundary::ErrorKind::Unavailable)
+        );
+        assert!(tokio::net::TcpListener::bind(address).await.is_ok());
+        assert!(InstanceLock::acquire(&paths, DEFAULT_HOST, 0).is_ok());
     }
 
     #[test]

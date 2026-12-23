@@ -72,9 +72,9 @@ async fn new_main_and_lazy_memory_keep_distinct_paths_pragmas_and_schema() {
     let memory_dir = dir.path().join("memory");
     assert!(!memory_dir.exists());
     let paths = [dir.path().join("wing.db"), memory_dir.join("memory.db")];
-    for (port, path, version, sync, busy) in [
-        (&db.main, &paths[0], 8, 1, 250),
-        (&db.memory, &paths[1], 0, 2, 5000),
+    for (port, path, version, sync, busy, journal) in [
+        (&db.main, &paths[0], 8, 1, 250, "wal"),
+        (&db.memory, &paths[1], 0, 2, 5000, "delete"),
     ] {
         assert_eq!(integer(&**port, "PRAGMA user_version").await, version);
         assert_eq!(integer(&**port, "PRAGMA synchronous").await, sync);
@@ -87,10 +87,20 @@ async fn new_main_and_lazy_memory_keep_distinct_paths_pragmas_and_schema() {
             ))
             .await
             .unwrap(),
-            "wal"
+            journal
         );
         assert!(path.is_file());
     }
+    assert_eq!(
+        read(&*db.memory, |conn| conn.query_row(
+            "PRAGMA journal_mode = WAL",
+            [],
+            |row| row.get::<_, String>(0)
+        ))
+        .await
+        .unwrap(),
+        "wal"
+    );
     db.memory.execute(Box::new(|conn| transaction(conn, |tx| {
         tx.execute_batch("CREATE VIRTUAL TABLE example USING fts5(content); INSERT INTO example VALUES ('Unicode 世界')")
     })), &CancellationToken::new()).await.unwrap();

@@ -1,12 +1,7 @@
 use std::process::ExitCode;
 
 use clap::Parser;
-use wing_gateway::{
-    config,
-    platform::{
-        BindAddress, PlatformBoot, PlatformRoutes, StartupError, WebSocketServices, run_gateway,
-    },
-};
+use wing_gateway::platform::{BindAddress, run};
 
 fn main() -> ExitCode {
     start(BindAddress::parse())
@@ -21,17 +16,6 @@ async fn start(address: BindAddress) -> ExitCode {
             ExitCode::from(error.exit_code())
         }
     }
-}
-
-async fn run(address: BindAddress) -> Result<(), StartupError> {
-    let config = config::boot().await.map_err(StartupError::Configuration)?;
-    let boot = PlatformBoot::from_config(&config, address)?;
-    run_gateway(BindAddress::default(), boot, |context| async move {
-        let mut routes = PlatformRoutes::default();
-        routes.mount_websocket(&context, WebSocketServices::default());
-        Ok(routes)
-    })
-    .await
 }
 
 #[cfg(all(test, unix))]
@@ -71,7 +55,7 @@ mod tests {
                 }
                 _ => {
                     drop(endpoint);
-                    let request = std::thread::spawn(move || stop_http(port));
+                    let request = std::thread::spawn(move || verify_routes_and_stop(port, &case));
                     assert_eq!(
                         start(BindAddress {
                             host: None,
@@ -94,12 +78,20 @@ mod tests {
             ),
             ("invalid", "gateway: 42".into()),
             ("normal", MINIMAL.into()),
+            ("database-unavailable", MINIMAL.into()),
+            (
+                "runtime-failure",
+                format!("{MINIMAL}\nsessions: {{archive: {{startup_delay_seconds: 1.0e30}}}}"),
+            ),
             ("repair", "providers: [".into()),
             ("missing", String::new()),
         ] {
             let root = tempfile::tempdir().unwrap();
             let wing = root.path().join("wing");
             std::fs::create_dir_all(wing.join("core")).unwrap();
+            if case == "database-unavailable" {
+                std::fs::create_dir(wing.join("core/wing.db")).unwrap();
+            }
             if case != "missing" {
                 std::fs::write(wing.join("core/config.yaml"), yaml).unwrap();
             }
@@ -127,7 +119,43 @@ mod tests {
         }
     }
 
-    fn stop_http(port: u16) {
+    fn verify_routes_and_stop(port: u16, case: &str) {
+        let settings = request(port, "GET", "/api/settings/get");
+        assert!(settings.starts_with("HTTP/1.1 200"), "{settings}");
+        let status = request(port, "GET", "/api/settings/status");
+        let tools = request(port, "GET", "/api/tools");
+        if matches!(case, "normal" | "database-unavailable") {
+            assert!(settings.contains("\"setup_mode\":false"), "{settings}");
+            assert!(
+                tools.starts_with("HTTP/1.1 200") && tools.contains("Bash"),
+                "{tools}"
+            );
+            let usage = request(port, "GET", "/api/usage");
+            assert!(usage.starts_with("HTTP/1.1 200"), "{usage}");
+            let metrics = request(port, "GET", "/metrics");
+            let db_ready = if case == "normal" { 1 } else { 0 };
+            assert!(
+                metrics.contains(&format!("wing_db_ready {db_ready}")),
+                "{metrics}"
+            );
+            assert!(metrics.contains("/api/tools"), "{metrics}");
+        } else {
+            assert!(settings.contains("\"setup_mode\":true"), "{settings}");
+            assert!(
+                tools.starts_with("HTTP/1.1 503") && tools.contains("setup_mode"),
+                "{tools}"
+            );
+            if case == "runtime-failure" {
+                assert!(settings.contains("runtime: operations"), "{settings}");
+                assert!(status.contains("runtime: operations"), "{status}");
+            }
+        }
+        let response = request(port, "POST", "/api/shutdown");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("shutting_down"), "{response}");
+    }
+
+    fn request(port: u16, method: &str, path: &str) -> String {
         use std::io::{Read, Write};
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut socket = loop {
@@ -142,10 +170,9 @@ mod tests {
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        socket.write_all(b"POST /api/shutdown HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+        write!(socket, "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
-        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        assert!(response.contains("shutting_down"), "{response}");
+        response
     }
 }

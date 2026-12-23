@@ -6,7 +6,7 @@ use std::{
 
 use async_trait::async_trait;
 use futures_util::{FutureExt, StreamExt, stream};
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::{
     sync::{Mutex as AsyncMutex, oneshot},
     task::JoinSet,
@@ -109,7 +109,7 @@ impl Invocation {
         };
         if !matches!(
             (kind.as_str(), durable),
-            ("diff_content", true) | ("notice", false)
+            ("diff_content", true) | ("notice" | "tool_execution_timing", false)
         ) {
             let error = GatewayError::new(ErrorKind::InvalidInput, "unsupported tool event kind");
             self.remember(&error);
@@ -580,20 +580,20 @@ impl Runtime {
             hint: Mutex::new(None),
         });
         let started = Instant::now();
-        let timeout = (call.name == "Bash")
-            .then(|| call.arguments.get("timeout").and_then(Value::as_f64))
-            .flatten();
+        let builtin_bash = definition.namespace == "default" && definition.name == "Bash";
         let timing = |running| {
             event(
                 context,
                 "tool_execution_timing",
                 object(json!({
                     "tool_call_id": invocation.tool_call_id,
-                    "timing": {"running": running, "elapsed_ms": elapsed_ms(started), "timeout_secs": timeout},
+                    "timing": {"running": running, "elapsed_ms": elapsed_ms(started), "timeout_secs": null},
                 })),
             )
         };
-        let _ = self.journal.publish(timing(true));
+        if !builtin_bash {
+            let _ = self.journal.publish(timing(true));
+        }
         let channel = Arc::new(ToolChannel(invocation.clone()));
         let result = AssertUnwindSafe(self.factory.deps.tools.execute(
             ToolRequest {
@@ -619,7 +619,9 @@ impl Runtime {
             ))
         });
         let elapsed = elapsed_ms(started);
-        let _ = self.journal.publish(timing(false));
+        if !builtin_bash {
+            let _ = self.journal.publish(timing(false));
+        }
         let failure = invocation.close().await;
         match result {
             Ok(output) => Execution {

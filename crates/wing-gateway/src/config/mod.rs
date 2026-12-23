@@ -28,6 +28,7 @@ use crate::{
 
 pub use catalog::Problem;
 pub use resources::{Resources, RuleFile, Skill};
+pub(crate) use routes::settings_routes;
 pub use routes::{configured_thinking, resolve_template_tools, resolve_tools, routes};
 pub use snapshot::Snapshot;
 
