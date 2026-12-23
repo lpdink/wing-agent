@@ -374,7 +374,7 @@ async fn usage_query_errors_and_confirmed_degraded_database() {
     }
     assert!(
         !ops.metrics
-            .render(live().as_ref(), None)
+            .render(live().as_ref())
             .contains("wing_errors_total{component=\"db\",kind=\"degraded\"}")
     );
     ops.audit.shutdown().await.unwrap();
@@ -1300,7 +1300,7 @@ async fn metrics_records_domain_signals_and_keeps_failed_job_timestamp() {
     m.heartbeat(Duration::from_millis(4));
     m.job_finished("job-test", Duration::from_millis(103), true);
     m.job_finished("job-test", Duration::from_millis(51), false);
-    let scrape = m.render(live().as_ref(), None);
+    let scrape = m.render(live().as_ref());
     for expected in [
         "wing_interrupts_total 1",
         "wing_user_messages_total 1",
@@ -1347,7 +1347,7 @@ async fn metrics_records_domain_signals_and_keeps_failed_job_timestamp() {
     ] {
         assert!(scrape.contains(expected), "missing {expected}");
     }
-    let next = m.render(live().as_ref(), None);
+    let next = m.render(live().as_ref());
     assert!(next.contains("wing_event_loop_lag_max_seconds 0\n"));
     assert!(next.contains("wing_metrics_scrape_duration_seconds "));
     assert!(!scrape.contains("private-reason"));
@@ -1588,7 +1588,7 @@ async fn maintenance_runs_storage_and_session_callbacks_only_under_supervision()
         .await
         .unwrap();
     assert!(sessions.flushed.load(Ordering::SeqCst));
-    let text = ops.metrics.render(live().as_ref(), None);
+    let text = ops.metrics.render(live().as_ref());
     assert!(text.contains("wing_background_job_failures_total{job=\"session-archive\"} 1"));
     assert!(
         text.contains(
@@ -1649,7 +1649,7 @@ async fn usage_reads_confirmed_facts_after_a_definite_rollback() {
     let failure = "wing_errors_total{component=\"db\",kind=\"write_failed\"}";
     assert!(
         ops.metrics
-            .render(live().as_ref(), None)
+            .render(live().as_ref())
             .contains(&format!("{failure} 1\n"))
     );
     assert_eq!(db.count("audit_user_message"), 5);
@@ -1657,7 +1657,7 @@ async fn usage_reads_confirmed_facts_after_a_definite_rollback() {
     late.committed().await.unwrap_err();
     assert!(
         ops.metrics
-            .render(live().as_ref(), None)
+            .render(live().as_ref())
             .contains(&format!("{failure} 2\n"))
     );
     assert!(rollup::built(&db.open()).unwrap());
@@ -1863,7 +1863,7 @@ async fn real_wal_write_lock_times_out_without_commit_or_deadlock() {
     assert_eq!(error.kind, ErrorKind::TimedOut);
     assert!(
         ops.metrics
-            .render(live().as_ref(), None)
+            .render(live().as_ref())
             .contains("wing_errors_total{component=\"db\",kind=\"busy\"} 1")
     );
     assert!(began.elapsed() >= Duration::from_secs(4));
@@ -1987,7 +1987,7 @@ async fn wait_for_metric(ops: &Ops, sample: &str, budget: Duration) {
     tokio::time::timeout(budget, async {
         while !ops
             .metrics
-            .render(live().as_ref(), None)
+            .render(live().as_ref())
             .lines()
             .any(|line| line.starts_with(sample))
         {
@@ -2077,7 +2077,7 @@ async fn maintenance_uses_s2_spill_retention_and_reclaim_on_base_database() {
     assert!(tmp.join("wing_truncated_link.txt").is_symlink());
     assert!(
         !ops.metrics
-            .render(live().as_ref(), None)
+            .render(live().as_ref())
             .contains("last_success_timestamp_seconds{job=\"db-reclaim\"}")
     );
 
@@ -2166,7 +2166,7 @@ async fn failed_maintenance_is_visible_while_other_storage_work_continues() {
     .await;
     assert!(
         !ops.metrics
-            .render(live().as_ref(), None)
+            .render(live().as_ref())
             .contains("last_success_timestamp_seconds{job=\"spill-retention\"}")
     );
 
@@ -2205,7 +2205,7 @@ async fn failed_maintenance_is_visible_while_other_storage_work_continues() {
     );
     assert!(
         ops.metrics
-            .render(live().as_ref(), None)
+            .render(live().as_ref())
             .contains("wing_errors_total{component=\"db\",kind=\"busy\"} 1")
     );
     writer.execute_batch("ROLLBACK").unwrap();
@@ -2354,7 +2354,7 @@ async fn database_queue_timeout_does_not_increment_sqlite_busy() {
             .kind,
         ErrorKind::TimedOut
     );
-    let scrape = ops.metrics.render(live().as_ref(), None);
+    let scrape = ops.metrics.render(live().as_ref());
     assert!(scrape.contains("wing_errors_total{component=\"db\",kind=\"write_failed\"} 1"));
     assert!(!scrape.contains("wing_errors_total{component=\"db\",kind=\"busy\"}"));
     assert!(ops.audit.shutdown().await.is_err());
@@ -2710,7 +2710,9 @@ fn log_loss_and_compaction_counters_keep_their_labels() {
         };
         metrics.compaction_generation(false, "generated", Duration::from_secs(1), Some(&usage));
     }
-    let scrape = metrics.render(live().as_ref(), None);
+    let gateway = metrics.render_gateway(live().as_ref(), None);
+    assert!(!gateway.contains("wing_log_dropped_total"));
+    let scrape = metrics.render(live().as_ref());
     for sample in [
         "wing_log_dropped_total{sink=\"config_warnings\"} 1\n",
         "wing_log_dropped_total{sink=\"daily_file\"} 2\n",
@@ -3240,7 +3242,7 @@ async fn out_of_range_compaction_keeps_representable_metrics_without_fabricating
         .committed()
         .await
         .unwrap();
-    let metrics = ops.metrics.render(live().as_ref(), None);
+    let metrics = ops.metrics.render(live().as_ref());
     assert!(
         metrics.contains("wing_compaction_tokens_total{mode=\"manual\",kind=\"completion\"} 7\n")
     );

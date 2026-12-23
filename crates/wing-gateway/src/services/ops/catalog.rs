@@ -181,8 +181,24 @@ impl Catalog {
         history: &dyn HistorySource,
         cancel: &CancellationToken,
     ) -> Result<usize> {
-        let sources = match self.confirmed.get() {
-            Some(source) => vec![Source::Confirmed(source.as_ref())],
+        self.backfill_from(
+            self.confirmed.get().map(Arc::as_ref),
+            stores,
+            history,
+            cancel,
+        )
+        .await
+    }
+
+    pub(super) async fn backfill_from(
+        &self,
+        confirmed: Option<&dyn CatalogSource>,
+        stores: &[Arc<dyn SessionStore>],
+        history: &dyn HistorySource,
+        cancel: &CancellationToken,
+    ) -> Result<usize> {
+        let sources = match confirmed {
+            Some(source) => vec![Source::Confirmed(source)],
             None => stores
                 .iter()
                 .map(|store| Source::Store(store.as_ref()))

@@ -86,9 +86,11 @@ pub(crate) fn setup_routes(config: Arc<dyn ConfigSource>, core: PathBuf) -> Rout
     let slots = Arc::new(Semaphore::new(2));
     Router::new().route(
         "/metrics",
-        get(move || async move { scrape(slots, move || metrics.render(source.as_ref(), None)).await })
-            .head(method_not_allowed)
-            .fallback(method_not_allowed),
+        get(move || async move {
+            scrape(slots, move || metrics.render_gateway(source.as_ref(), None)).await
+        })
+        .head(method_not_allowed)
+        .fallback(method_not_allowed),
     )
 }
 
@@ -138,12 +140,9 @@ async fn metrics(State(state): State<Routes>) -> Response {
     }
     let metrics = ops.metrics.clone();
     let source = source.clone();
-    scrape(state.scrape_slots, move || {
-        let services = match &state.binding {
-            Binding::Gateway(services) => Some(services.as_ref()),
-            Binding::Standalone(_, _) => None,
-        };
-        metrics.render(source.as_ref(), services)
+    scrape(state.scrape_slots, move || match &state.binding {
+        Binding::Gateway(services) => metrics.render_gateway(source.as_ref(), Some(services)),
+        Binding::Standalone(_, _) => metrics.render(source.as_ref()),
     })
     .await
 }

@@ -241,11 +241,6 @@ impl PreparedServices {
                 .bind_terminals(terminals)
                 .map_err(operations)?;
         }
-        operational
-            .ops
-            .catalog
-            .bind_source(stores.clone())
-            .map_err(operations)?;
         attach(deps, wake, Some(operational), Some(memory)).map_err(|error| ("services", error))
     }
 }

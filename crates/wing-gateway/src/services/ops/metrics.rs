@@ -741,7 +741,24 @@ impl Metrics {
         *lag = Some((delay, lag.map_or(delay, |(_, max)| max.max(delay))));
     }
 
-    pub(super) fn render(&self, source: &dyn MetricsSource, services: Option<&Services>) -> String {
+    pub(super) fn render(&self, source: &dyn MetricsSource) -> String {
+        self.render_metrics(source, None, true)
+    }
+
+    pub(super) fn render_gateway(
+        &self,
+        source: &dyn MetricsSource,
+        services: Option<&Services>,
+    ) -> String {
+        self.render_metrics(source, services, false)
+    }
+
+    fn render_metrics(
+        &self,
+        source: &dyn MetricsSource,
+        services: Option<&Services>,
+        standalone_logs: bool,
+    ) -> String {
         let began = Instant::now();
         let now = source.snapshot();
         let mut live = BTreeMap::<usize, Series>::new();
@@ -812,9 +829,12 @@ impl Metrics {
             live.remove(&(family as usize));
             self.increment(Family::CollectorErrors, &[SPECS[family as usize].name], 1);
         }
-        let mut log_drops = counter_samples(["config_warnings", "daily_file"], LogSink::drops());
-        log_drops.retain(|_, sample| !matches!(sample, Sample::Integer(0)));
-        live.insert(Family::LogDrops as usize, log_drops);
+        if standalone_logs {
+            let mut log_drops =
+                counter_samples(["config_warnings", "daily_file"], LogSink::drops());
+            log_drops.retain(|_, sample| !matches!(sample, Sample::Integer(0)));
+            live.insert(Family::LogDrops as usize, log_drops);
+        }
         if let Some(counts) = now.ws_recycled {
             let labels = ["backlog_exceeded", "write_timeout", "send_failed"];
             live.insert(Family::Recycled as usize, counter_samples(labels, counts));
@@ -841,6 +861,10 @@ impl Metrics {
         let aside = source.aside_counts();
         let mut output = String::new();
         for (index, spec) in SPECS.iter().enumerate() {
+            // The gateway appends the platform's output-owner counters to both scrape modes.
+            if !standalone_logs && index == Family::LogDrops as usize {
+                continue;
+            }
             let _ = writeln!(
                 output,
                 "# HELP {} {}\n# TYPE {} {}",
