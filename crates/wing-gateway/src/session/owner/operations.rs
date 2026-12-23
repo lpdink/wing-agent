@@ -622,6 +622,16 @@ impl LiveRow {
         config: &dyn ConfigSnapshot,
         summary: StoredSummary,
     ) -> Result<Option<SessionListRow>> {
+        let expected = &self.live.stored.entry;
+        if expected.id != summary.session.id
+            || expected.area != summary.session.area
+            || expected.generation != summary.session.generation
+        {
+            return Err(error(
+                ErrorKind::Unavailable,
+                "the listed session changed storage generation",
+            ));
+        }
         metadata::refresh_display_name(config, &mut self.settings.model)?;
         Ok(projection::row(
             summary.session.id,
@@ -801,13 +811,7 @@ impl Core {
             }
         } else {
             for live in live {
-                if filter
-                    .statuses
-                    .as_ref()
-                    .is_some_and(|states| states.contains(&live.status))
-                {
-                    rows.extend(live.read(self, &*config, cancel).await?);
-                }
+                rows.extend(live.read(self, &*config, cancel).await?);
             }
         }
         self.project(cancel, move || {
@@ -1512,16 +1516,16 @@ impl Core {
                 ));
             }
             if target != "current" {
-                if state.active.is_some() || state.idle_interrupts != 0 {
-                    return Err(error(
-                        ErrorKind::Conflict,
-                        "session has a running turn; wait or interrupt before rewinding",
-                    ));
-                }
                 if !state.preparing.is_empty() {
                     return Err(error(
                         ErrorKind::Conflict,
                         "session is preparing user input; wait or interrupt before rewinding",
+                    ));
+                }
+                if state.active.is_some() || state.idle_interrupts != 0 {
+                    return Err(error(
+                        ErrorKind::Conflict,
+                        "session has a running turn; wait or interrupt before rewinding",
                     ));
                 }
                 if !state.queue.is_empty() {
@@ -1533,6 +1537,7 @@ impl Core {
             }
             Snapshot::capture(&state)
         };
+        let mut aux_failure = None;
         let draft = if target == "current" {
             None
         } else {
@@ -1561,11 +1566,31 @@ impl Core {
                 Ok(()) => prepared.commit().await,
                 Err(err) => Err(err),
             };
-            if let Err(err) = committed {
-                if let Err(close) = replacement.agent.close().await {
-                    tracing::error!(session_id=live.id(), %close, "uncommitted rewind agent did not close cleanly");
+            let cleanup = match committed {
+                Ok(cleanup) => cleanup,
+                Err(err) => {
+                    if let Err(close) = replacement.agent.close().await {
+                        tracing::error!(session_id=live.id(), %close, "uncommitted rewind agent did not close cleanly");
+                    }
+                    return Err(err);
                 }
-                return Err(err);
+            };
+            if let Err(err) = cleanup.finish().await {
+                live.state.lock().unwrap().fenced = true;
+                let detail =
+                    format!("rewind was committed but compaction state cleanup failed: {err}");
+                tracing::warn!(session_id=live.id(), %err, "rewind cleanup needs recovery");
+                live.bus.send(
+                    &Audience::Session,
+                    event(
+                        live.id(),
+                        &context.request_id,
+                        "notice",
+                        object(json!({"message":detail})),
+                        false,
+                    ),
+                );
+                aux_failure = Some(error(ErrorKind::Unavailable, detail));
             }
             if let Some(previous) = install_agent(live, &mut agent, replacement) {
                 close_replaced(live, previous).await;
@@ -1605,7 +1630,7 @@ impl Core {
             for event in events {
                 live.bus.send(&Audience::Session, event);
             }
-            return Ok(draft);
+            return aux_failure.map_or(Ok(draft), Err);
         }
         Err(error(
             ErrorKind::Conflict,

@@ -1156,6 +1156,10 @@ fn metadata_preserves_legacy_model_meaning_and_validates_mutations() {
 }
 
 struct Faults {
+    block_rewind_aux: Mutex<Option<PathBuf>>,
+    hold_preparing: AtomicBool,
+    preparing_started: tokio::sync::Notify,
+    resume_preparing: tokio::sync::Notify,
     fail_open: AtomicBool,
     fail_close: AtomicBool,
     fail_restore_settings: AtomicBool,
@@ -1170,6 +1174,10 @@ struct Faults {
 impl Default for Faults {
     fn default() -> Self {
         Self {
+            block_rewind_aux: Default::default(),
+            hold_preparing: Default::default(),
+            preparing_started: Default::default(),
+            resume_preparing: Default::default(),
             fail_open: Default::default(),
             fail_close: Default::default(),
             fail_restore_settings: Default::default(),
@@ -1216,8 +1224,15 @@ impl AgentFactory for ControlledFactory {
         if self.faults.fail_open.swap(false, Ordering::AcqRel) {
             return Err(error(ErrorKind::Unavailable, "agent could not reopen"));
         }
+        let history = session.history.clone();
+        let inner = self.inner.open(session, cancel).await?;
+        let blocked = self.faults.block_rewind_aux.lock().unwrap().take();
+        if let Some(blocked) = blocked {
+            history.delete_aux("pending_compact", cancel).await?;
+            std::fs::create_dir(blocked).unwrap();
+        }
         Ok(Box::new(ControlledAgent {
-            inner: self.inner.open(session, cancel).await?,
+            inner,
             faults: self.faults.clone(),
         }))
     }
@@ -1248,6 +1263,13 @@ impl Agent for ControlledAgent {
         input: TurnInput,
         cancel: CancellationToken,
     ) -> Result<TurnOutcome> {
+        if self.faults.hold_preparing.swap(false, Ordering::AcqRel) {
+            self.faults.preparing_started.notify_one();
+            tokio::select! {
+                () = self.faults.resume_preparing.notified() => {},
+                () = cancel.cancelled() => return Ok(TurnOutcome::Interrupted),
+            }
+        }
         self.inner.run_turn(input, cancel).await
     }
     async fn compact(
@@ -1756,7 +1778,7 @@ async fn prepared_rewind_history_is_read_only_until_activation_and_tracks_follow
             .unwrap()
             .is_some()
     );
-    pending.commit().await.unwrap();
+    pending.commit().await.unwrap().finish().await.unwrap();
     assert!(
         base.read_aux("pending_compact", &f.stop)
             .await
@@ -2537,6 +2559,13 @@ async fn links_are_not_sessions_and_unreadable_metadata_is_a_retryable_list_erro
     assert!(
         matches!(sessions.list_row("healthy", &f.stop).await, Err(err) if err.kind == ErrorKind::Unavailable)
     );
+    let working = SessionListFilter {
+        statuses: Some(vec![SessionStatus::Working]),
+        ..Default::default()
+    };
+    assert!(
+        matches!(sessions.list(working, &f.stop).await, Err(err) if err.kind == ErrorKind::Unavailable)
+    );
     std::fs::remove_dir(&metadata).unwrap();
     std::fs::rename(&saved, &metadata).unwrap();
     let mut watch = sessions.watch_list(f.stop.child_token()).await.unwrap();
@@ -2965,7 +2994,7 @@ async fn rewind_aux_changes_follow_only_the_confirmed_history_commit() {
             .unwrap(),
         None
     );
-    stage.commit().await.unwrap();
+    stage.commit().await.unwrap().finish().await.unwrap();
     assert_eq!(
         base.read_aux("pending_compact", &f.stop).await.unwrap(),
         None
@@ -2991,7 +3020,7 @@ async fn rewind_aux_changes_follow_only_the_confirmed_history_commit() {
         object(json!({"uuid":"new-tip","role":"system"})),
     );
     next.delete_aux("pending_compact", &f.stop).await.unwrap();
-    next.commit().await.unwrap();
+    assert!(next.commit().await.unwrap().finish().await.is_err());
     assert_eq!(
         base.records(f.stop.child_token())
             .await
@@ -3045,4 +3074,182 @@ fn lifecycle_validates_base_fork_and_title_shapes_without_rewriting_payloads() {
                 .contains(expected)
         );
     }
+}
+
+#[tokio::test]
+async fn session_list_rejects_new_generation_until_the_old_owner_is_released() {
+    let f = Fixture::open(json!({})).await;
+    let sessions = f.sessions();
+    let id = "replaced";
+    f.create(&sessions, id, Some("old owner"), None).await;
+    let directory = f.dir(id);
+    std::fs::rename(&directory, f.root.path().join("first-generation")).unwrap();
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::write(
+        directory.join("metadata.json"),
+        br#"{"session_name":"new owner","model_id":"two"}"#,
+    )
+    .unwrap();
+    for statuses in [None, Some(vec![SessionStatus::Idle])] {
+        let failed = sessions
+            .list(
+                SessionListFilter {
+                    statuses,
+                    ..Default::default()
+                },
+                &f.stop,
+            )
+            .await;
+        assert!(matches!(failed, Err(err) if err.kind == ErrorKind::Unavailable));
+    }
+    assert!(
+        matches!(sessions.list_row(id, &f.stop).await, Err(err) if err.kind == ErrorKind::Unavailable)
+    );
+    assert!(
+        matches!(sessions.watch_list(f.stop.child_token()).await, Err(err) if err.kind == ErrorKind::Unavailable)
+    );
+    assert!(sessions.release(id, &f.stop).await.unwrap().0);
+    sessions.resume(id, None, &f.stop).await.unwrap();
+    let refreshed = sessions.watch_list(f.stop.child_token()).await.unwrap();
+    assert_eq!(refreshed.rows[0].fields["name"], "new owner");
+    assert_eq!(refreshed.rows[0].fields["model_id"], "two");
+    drop(refreshed);
+    f.finish(sessions).await;
+}
+
+#[tokio::test]
+async fn rewind_diagnoses_preparing_before_running_and_keeps_current_refresh() {
+    let f = Fixture::open(json!({})).await;
+    let (sessions, faults) = controlled(&f);
+    let id = "preparing";
+    f.create(&sessions, id, None, None).await;
+    let mut sub = f.sub(&sessions, id).await;
+    turn(&f, &sessions, &mut sub, id, "seed query").await;
+    let branches = sessions.branches(id, &f.stop).await.unwrap();
+    let target = branches["targets"][0]["uuid"].as_str().unwrap();
+    faults.hold_preparing.store(true, Ordering::Release);
+    sessions
+        .post(
+            InboundMessage {
+                context: context(id, "prepared"),
+                content: "next input".into(),
+                media: vec![],
+                tool_call_id: None,
+                origin_session_id: None,
+                sender: None,
+            },
+            &f.stop,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), faults.preparing_started.notified())
+        .await
+        .unwrap();
+    let path = f.dir(id).join("history.jsonl");
+    let old = std::fs::read(&path).unwrap();
+    let err = sessions
+        .rewind(context(id, "rejected"), target, &f.stop)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Conflict);
+    assert!(err.detail.contains("preparing user input"));
+    assert!(
+        sessions
+            .rewind(context(id, "refresh-only"), "current", &f.stop)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(old, std::fs::read(&path).unwrap());
+    faults.resume_preparing.notify_one();
+    event_of(&mut sub, "done").await;
+    drop(sub);
+    f.finish(sessions).await;
+}
+
+#[tokio::test]
+async fn rewind_cleanup_failure_reports_the_confirmed_tip_and_fences_further_writes() {
+    let f = Fixture::open(json!({})).await;
+    let (sessions, faults) = controlled(&f);
+    let id = "aux-fence";
+    f.create(&sessions, id, None, None).await;
+    let mut sub = f.sub(&sessions, id).await;
+    turn(&f, &sessions, &mut sub, id, "seed query").await;
+    let branches = sessions.branches(id, &f.stop).await.unwrap();
+    let target = branches["targets"][0]["uuid"].as_str().unwrap();
+    let aux = f.dir(id).join("pending_compact.json");
+    let history = f.dir(id).join("history.jsonl");
+    let before = std::fs::read(&history).unwrap();
+    *faults.block_rewind_aux.lock().unwrap() = Some(aux.clone());
+    let err = sessions
+        .rewind(context(id, "partially-committed"), target, &f.stop)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Unavailable);
+    assert!(err.detail.contains("rewind was committed"));
+    assert!(
+        event_of(&mut sub, "notice").await.fields["message"]
+            .as_str()
+            .unwrap()
+            .contains("rewind was committed")
+    );
+    assert_eq!(
+        event_of(&mut sub, "sync_session").await.fields["draft"],
+        "seed query"
+    );
+    let committed = std::fs::read(&history).unwrap();
+    assert!(committed.starts_with(&before));
+    let added = &committed[before.len()..];
+    assert_eq!(added.iter().filter(|byte| **byte == b'\n').count(), 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(added).unwrap()["content"],
+        "[rewind_to_root]"
+    );
+    assert_eq!(
+        sessions
+            .rewind(context(id, "repeat"), target, &f.stop)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(std::fs::read(&history).unwrap(), committed);
+    let entry = f.storage.file.resolve(id, &f.stop).await.unwrap().unwrap();
+    let log = f.storage.file.open_log(&entry, &f.stop).await.unwrap();
+    assert_eq!(
+        log.read_aux("pending_compact_write", &f.stop)
+            .await
+            .unwrap()
+            .unwrap()["discarded"],
+        "rewind"
+    );
+    drop(sub);
+    assert!(sessions.release(id, &f.stop).await.unwrap().0);
+    sessions.resume(id, None, &f.stop).await.unwrap();
+    assert!(aux.is_dir());
+    assert!(
+        log.read_aux("pending_compact_write", &f.stop)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        sessions.release(id, &f.stop).await.unwrap_err().kind,
+        ErrorKind::WriteUncertain
+    );
+    std::fs::remove_dir(&aux).unwrap();
+    assert!(!sessions.release(id, &f.stop).await.unwrap().0);
+    sessions.resume(id, None, &f.stop).await.unwrap();
+    assert_eq!(
+        sessions.get(id, &f.stop).await.unwrap()["messages"][0]["content"],
+        "[rewind_to_root]"
+    );
+    assert!(
+        log.read_aux("pending_compact_write", &f.stop)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(std::fs::read(&history).unwrap(), committed);
+    f.finish(sessions).await;
 }
