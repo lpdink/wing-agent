@@ -82,7 +82,7 @@ async fn method_not_allowed() -> RouteError {
 
 #[derive(Clone)]
 pub(super) struct RouteState {
-    host: Arc<Host>,
+    pub(super) host: Arc<Host>,
     builtins: Arc<[ToolDefinition]>,
     sessions: Arc<dyn SessionAccess>,
     config: Arc<dyn ConfigSource>,
@@ -191,15 +191,17 @@ impl RouteState {
         job: impl FnOnce() -> HttpResult<T> + Send + 'static,
     ) -> HttpResult<T> {
         let permit = permit(&self.blocking, "tool I/O")?;
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            job()
-        })
-        .await
-        .map_err(|err| {
-            tracing::error!(error = %err, "tool I/O job failed");
-            RouteError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
-        })?
+        self.host
+            .spawn_io(move || {
+                let _permit = permit;
+                job()
+            })
+            .map_err(|error| RouteError::new(StatusCode::SERVICE_UNAVAILABLE, error.detail))?
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, "tool I/O job failed");
+                RouteError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+            })?
     }
 }
 
@@ -779,8 +781,12 @@ async fn read_media(State(state): State<RouteState>, query: RawQuery) -> HttpRes
         .ok_or_else(|| RouteError::missing("media not found"))?;
     let mime = media::mime(&data).unwrap_or("application/octet-stream");
     let len = data.len();
+    let task = state
+        .host
+        .admit()
+        .map_err(|error| RouteError::new(StatusCode::SERVICE_UNAVAILABLE, error.detail))?;
     let body = Body::from_stream(async_stream::stream! {
-        let _permit = permit;
+        let (_permit, _task) = (permit, task);
         for start in (0..len).step_by(64 * 1024) {
             yield Ok::<_, std::io::Error>(data.slice(start..(start + 64 * 1024).min(len)));
         }

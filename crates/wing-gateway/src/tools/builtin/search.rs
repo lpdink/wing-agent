@@ -16,8 +16,8 @@ use tokio::{
 };
 
 use super::{
-    Arguments, CancellationToken, State, Tool, ToolOutput, ToolRequest, ToolResult, admitted,
-    cancelled, check_cancel, output, path_for,
+    Arguments, CancellationToken, State, Tool, ToolOutput, ToolRequest, ToolResult, cancelled,
+    check_cancel, output, path_for,
     process::{self, End, Process},
     rejected,
 };
@@ -114,22 +114,20 @@ pub(super) async fn execute(
         }
         command.args(["-e", args.text("pattern"), "--"]).arg(target);
     }
-    let permit = admitted(&state.processes, cancel).await?;
     let (run, glob) = if tool == Tool::Glob {
         let (paths, receive) = mpsc::channel(PENDING_PATHS);
         let worker_cancel = cancel.clone();
         let cwd = path.clone();
         let scan = state.blocking(cancel, move || glob_results(cwd, receive, &worker_cancel));
-        let shell = async move { run(&mut command, Capture::Paths(&paths), cancel).await };
+        let shell = async move { run(state, &mut command, Capture::Paths(&paths), cancel).await };
         let (run, glob) = tokio::join!(shell, scan);
         (run?, Some(glob?))
     } else {
         (
-            run(&mut command, Capture::Lines(limit), cancel).await?,
+            run(state, &mut command, Capture::Lines(limit), cancel).await?,
             None,
         )
     };
-    drop(permit);
     let RgResult {
         mut lines,
         truncated,
@@ -243,10 +241,12 @@ struct RgResult {
 }
 
 async fn run(
+    state: &Arc<State>,
     command: &mut Command,
     capture: Capture<'_>,
     cancel: &CancellationToken,
 ) -> ToolResult<RgResult> {
+    let permit = state.process_permit(cancel).await?;
     check_cancel(cancel)?;
     let mut child = Process::spawn(command).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
@@ -265,8 +265,15 @@ async fn run(
             read_tail(stderr, &cut)
         )
     };
-    let settle = child.settle(Instant::now() + SEARCH_BUDGET, cancel, &stop);
-    tokio::pin!(settle, read);
+    let _stop_on_drop = stop.clone().drop_guard();
+    let mut settle = child.start_cleanup(
+        state,
+        permit,
+        Instant::now() + SEARCH_BUDGET,
+        cancel.clone(),
+        stop.clone(),
+    );
+    tokio::pin!(read);
     let (settled, (lines, stderr)) = tokio::select! {
         pipes = &mut read => (settle.await, pipes),
         settled = &mut settle => {
@@ -277,7 +284,9 @@ async fn run(
             (settled, pipes)
         }
     };
-    let (end, status) = settled?;
+    let (end, status) = settled
+        .map_err(io::Error::other)
+        .map_err(process::io_failure)??;
     check_cancel(cancel)?;
     let code = match end {
         End::TimedOut => return Err(rejected("ripgrep command timed out")),

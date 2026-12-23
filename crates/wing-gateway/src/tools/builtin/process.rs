@@ -6,10 +6,15 @@ use std::{
 
 use tokio::{
     process::{Child, Command},
+    sync::OwnedSemaphorePermit,
+    task::JoinHandle,
     time::{self, Instant},
 };
 
-use super::{CancellationToken, ErrorKind, GatewayError, Result};
+use super::{CancellationToken, ErrorKind, GatewayError, Result, State};
+use crate::tools::drain::RETRY_INTERVAL;
+#[cfg(unix)]
+use crate::tools::process::{Members, exited, live_members, signal_group};
 
 pub(super) enum End {
     Exited,
@@ -20,7 +25,8 @@ pub(super) enum End {
 
 pub(super) struct Process {
     child: Child,
-    group: Option<i32>,
+    group: i32,
+    ready_to_reap: bool,
 }
 
 impl Process {
@@ -40,10 +46,13 @@ impl Process {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
             .spawn()?;
-        let group = child.id().map(|id| id as i32);
-        Ok(Self { child, group })
+        let group = child.id().expect("spawned child has a PID") as i32;
+        Ok(Self {
+            child,
+            group,
+            ready_to_reap: false,
+        })
     }
 
     #[cfg(not(unix))]
@@ -58,53 +67,97 @@ impl Process {
         &mut self.child
     }
 
-    pub(super) async fn settle(
-        &mut self,
+    pub(super) fn start_cleanup(
+        mut self,
+        state: &std::sync::Arc<State>,
+        permit: OwnedSemaphorePermit,
         deadline: Instant,
-        cancel: &CancellationToken,
-        stop: &CancellationToken,
-    ) -> Result<(End, ExitStatus)> {
-        let end = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Ok(End::Cancelled),
-            _ = stop.cancelled() => Ok(End::Stopped),
-            _ = time::sleep_until(deadline) => Ok(End::TimedOut),
-            result = self.exited() => result.map(|()| End::Exited),
-        };
-        let kill = self.kill_group();
-        let status = self.child.wait().await.map_err(io_failure);
-        self.group = None;
-        kill.map_err(io_failure)?;
-        Ok((end.map_err(io_failure)?, status?))
+        cancel: CancellationToken,
+        stop: CancellationToken,
+    ) -> JoinHandle<Result<(End, ExitStatus)>> {
+        let state = state.clone();
+        let tasks = state.tasks.clone();
+        tasks.spawn(async move {
+            let _permit = permit;
+            let end = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Ok(End::Cancelled),
+                _ = stop.cancelled() => Ok(End::Stopped),
+                _ = time::sleep_until(deadline) => Ok(End::TimedOut),
+                result = self.exited() => result.map(|()| End::Exited),
+            };
+            let owner = uuid::Uuid::new_v4();
+            let mut warning = end
+                .as_ref()
+                .err()
+                .map(|error| io::Error::new(error.kind(), error.to_string()));
+            let status = loop {
+                match self.try_settle().await {
+                    Ok(status) => break status,
+                    Err(error) => {
+                        let detail =
+                            format!("subprocess group {} cleanup failed: {error}", self.group);
+                        state.cleanup.pending(owner, &detail);
+                        warning.get_or_insert(error);
+                        time::sleep(RETRY_INTERVAL).await;
+                    }
+                }
+            };
+            let result = warning.map_or_else(
+                || status.and_then(|status| end.map(|end| (end, status))),
+                Err,
+            );
+            let detail = result
+                .as_ref()
+                .err()
+                .map(|error| format!("subprocess group {}: {error}", self.group));
+            state.cleanup.settled(owner, detail.as_deref());
+            result.map_err(io_failure)
+        })
     }
 
     #[cfg(unix)]
     async fn exited(&self) -> io::Result<()> {
-        let pid = self.group.expect("valid child process id");
         let mut tick = time::interval(Duration::from_millis(10));
         tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
-            let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-            // WNOWAIT reserves the group leader PID until the final group signal is sent.
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    pid as libc::id_t,
-                    info.as_mut_ptr(),
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            if result == -1 {
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(error);
-            }
-            if unsafe { info.assume_init().si_pid() } != 0 {
+            if exited(self.group)?.is_some() {
                 return Ok(());
             }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn try_settle(&mut self) -> io::Result<io::Result<ExitStatus>> {
+        if !self.ready_to_reap {
+            exited(self.group)?;
+            signal_group(self.group, libc::SIGKILL)?;
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                if exited(self.group)?.is_some()
+                    && live_members(Members::Group(self.group), None).await? == 0
+                {
+                    self.ready_to_reap = true;
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "subprocess group still has live processes",
+                    ));
+                }
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        match self.child.try_wait() {
+            Ok(Some(status)) => Ok(Ok(status)),
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => Ok(Err(error)),
+            Ok(None) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "subprocess leader is not yet reaped",
+            )),
+            Err(error) => Err(error),
         }
     }
 
@@ -113,25 +166,20 @@ impl Process {
         unreachable!("unsupported subprocess platform")
     }
 
-    fn kill_group(&self) -> io::Result<()> {
-        #[cfg(unix)]
-        if let Some(group) = self.group {
-            let result = unsafe { libc::kill(-group, libc::SIGKILL) };
-            if result == -1 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(error);
-                }
-            }
-        }
-        Ok(())
+    #[cfg(not(unix))]
+    async fn try_settle(&mut self) -> io::Result<io::Result<ExitStatus>> {
+        unreachable!("unsupported subprocess platform")
     }
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
-        if let Err(error) = self.kill_group() {
-            tracing::error!(%error, "failed to kill builtin subprocess group");
+        #[cfg(unix)]
+        if !self.ready_to_reap
+            && exited(self.group).is_ok()
+            && let Err(error) = signal_group(self.group, libc::SIGKILL)
+        {
+            tracing::error!(%error, "failed to kill dropped builtin subprocess group");
         }
     }
 }

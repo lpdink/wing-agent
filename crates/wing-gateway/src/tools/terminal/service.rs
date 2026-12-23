@@ -4,13 +4,15 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use futures_util::FutureExt;
 use indexmap::IndexMap;
 use serde::Serialize;
 use tokio::{
@@ -23,6 +25,10 @@ use uuid::Uuid;
 use crate::boundary::{
     BackgroundService, CancellationToken, ErrorKind, GatewayError, Result, Shutdown,
 };
+
+use crate::tools::drain::Cleanup;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::tools::drain::RETRY_INTERVAL;
 
 use super::{
     history::{History, Replay},
@@ -67,7 +73,9 @@ pub struct Terminals {
     filesystem_slots: Arc<Semaphore>,
     reaped_exited: AtomicU64,
     reaped_idle: AtomicU64,
-    failed_shutdown: AtomicBool,
+    cleanup: Arc<Cleanup>,
+    #[cfg(test)]
+    cleanup_gate: Mutex<Option<CancellationToken>>,
     pub(super) viewers: Arc<Semaphore>,
 }
 
@@ -163,7 +171,7 @@ pub(super) struct Terminal {
     screen: Mutex<Screen>,
     close: CancellationToken,
     reap_reason: Mutex<Option<ReapReason>>,
-    finished: watch::Sender<Option<std::result::Result<(), String>>>,
+    close_result: watch::Sender<Option<std::result::Result<(), String>>>,
     input: mpsc::Sender<Input>,
     resize: watch::Sender<(Size, bool)>,
 }
@@ -187,7 +195,9 @@ impl Terminals {
             filesystem_slots: Arc::new(Semaphore::new(8)),
             reaped_exited: AtomicU64::new(0),
             reaped_idle: AtomicU64::new(0),
-            failed_shutdown: AtomicBool::new(false),
+            cleanup: Arc::default(),
+            #[cfg(test)]
+            cleanup_gate: Mutex::default(),
             viewers: Arc::new(Semaphore::new(32)),
         })
     }
@@ -395,30 +405,67 @@ impl Terminals {
             } else {
                 term.begin_close();
             }
+            if term.close.is_cancelled() {
+                registry.closing.insert(id.clone());
+            }
             (id, term, workers)
         };
         let stop = self.stop.clone();
         let service = Arc::downgrade(&self);
+        let cleanup = self.cleanup.clone();
+        #[cfg(test)]
+        let gate = self.cleanup_gate.lock().unwrap().clone();
         drop(self);
-        let run = term.io(&mut pty, workers, &stop).await;
-        if let Err(ref error) = run {
-            tracing::error!(%error, "terminal I/O failed");
-            if let Some(service) = service.upgrade() {
-                let mut registry = service.registry.lock().unwrap();
-                if registry.live.shift_remove(&id).is_some() {
-                    registry.closing.insert(id.clone());
-                }
+        let run = std::panic::AssertUnwindSafe(term.io(&mut pty, workers, &stop))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| Err(io::Error::other("terminal I/O task panicked")));
+        let gateway = if let Some(service) = service.upgrade() {
+            let mut registry = service.registry.lock().unwrap();
+            if run.is_err() && registry.live.shift_remove(&id).is_some() {
+                registry.closing.insert(id.clone());
             }
+            stop.is_cancelled() && !term.close.is_cancelled()
+        } else {
+            stop.is_cancelled() && !term.close.is_cancelled()
+        };
+        let mut warning = run
+            .err()
+            .map(|error| format!("terminal {id} I/O failed: {error}"));
+        if let Some(error) = &warning {
+            tracing::error!(%error);
             term.close_viewer(Close(1011, "terminal I/O failed"));
         }
-        let gateway = stop.is_cancelled() && !term.close.is_cancelled();
-        let settled = pty.stop(gateway).await;
-        if let Ok(exit) = settled {
-            term.exited(exit);
+        let owner = Uuid::new_v4();
+        loop {
+            let attempt = async {
+                #[cfg(test)]
+                if gate.as_ref().is_some_and(|gate| !gate.is_cancelled()) {
+                    return Err(io::Error::other("terminal cleanup temporarily blocked"));
+                }
+                pty.stop(gateway).await
+            }
+            .await;
+            match attempt {
+                Ok((exit, diagnostic)) => {
+                    term.exited(exit);
+                    if let Some(error) = diagnostic {
+                        warning
+                            .get_or_insert_with(|| format!("terminal {id} reap failed: {error}"));
+                    }
+                    break;
+                }
+                Err(error) => {
+                    let detail = format!("terminal {id} cleanup failed: {error}");
+                    cleanup.pending(owner, &detail);
+                    warning.get_or_insert_with(|| detail.clone());
+                    term.close_result.send_replace(Some(Err(detail)));
+                    tokio::time::sleep(RETRY_INTERVAL).await;
+                }
+            }
         }
-        let result = run
-            .and(settled.map(|_| ()))
-            .map_err(|error| error.to_string());
+        cleanup.settled(owner, warning.as_deref().filter(|_| stop.is_cancelled()));
+        let result = warning.map_or(Ok(()), Err);
         if let Some(service) = service.upgrade() {
             service.registry.lock().unwrap().closing.remove(&id);
             if result.is_ok()
@@ -431,15 +478,12 @@ impl Terminals {
                 counter.fetch_add(1, Ordering::Relaxed);
                 tracing::info!(terminal_id = %id, reason, "terminal reaped");
             }
-            if result.is_err() && stop.is_cancelled() {
-                service.failed_shutdown.store(true, Ordering::Release);
-            }
         }
-        if let Err(ref error) = result {
-            tracing::error!(%error, "terminal owner failed to settle");
+        if let Err(error) = &result {
+            tracing::error!(%error, "terminal owner settled with an error");
         }
         drop(slot);
-        term.finished.send_replace(Some(result));
+        term.close_result.send_replace(Some(result));
     }
 
     pub(super) async fn close(&self, id: &str) -> Result<bool> {
@@ -452,7 +496,7 @@ impl Terminals {
             terminal.begin_close();
             terminal
         };
-        terminal.settled().await?;
+        terminal.wait_for_close().await?;
         Ok(true)
     }
 
@@ -502,7 +546,7 @@ impl Terminals {
         };
         let mut reaped = Vec::new();
         for (id, terminal) in candidates {
-            match terminal.settled().await {
+            match terminal.wait_for_close().await {
                 Ok(()) => reaped.push(id),
                 Err(error) => tracing::error!(terminal_id = %id, %error, "terminal reap failed"),
             }
@@ -511,27 +555,32 @@ impl Terminals {
     }
 }
 
+impl Terminals {
+    pub(in crate::tools) fn begin_shutdown(&self) {
+        let mut registry = self.registry.lock().unwrap();
+        for terminal in registry.live.values() {
+            terminal.close_viewer(Close(1000, "terminal closed"));
+        }
+        self.stop.cancel();
+        self.tasks.close();
+        registry.live.clear();
+    }
+
+    pub(in crate::tools) async fn drain(&self) -> Result<Option<GatewayError>> {
+        self.begin_shutdown();
+        self.cleanup.drain(&self.tasks).await
+    }
+
+    #[cfg(test)]
+    pub(in crate::tools) fn block_cleanup(&self, resume: CancellationToken) {
+        *self.cleanup_gate.lock().unwrap() = Some(resume);
+    }
+}
+
 #[async_trait::async_trait]
 impl Shutdown for Terminals {
     async fn shutdown(&self) -> Result<()> {
-        {
-            let mut registry = self.registry.lock().unwrap();
-            for terminal in registry.live.values() {
-                terminal.close_viewer(Close(1000, "terminal closed"));
-            }
-            self.stop.cancel();
-            self.tasks.close();
-            registry.live.clear();
-            registry.closing.clear();
-        }
-        self.tasks.wait().await;
-        if self.failed_shutdown.load(Ordering::Acquire) {
-            return Err(GatewayError::new(
-                ErrorKind::Internal,
-                "terminal shutdown failed",
-            ));
-        }
-        Ok(())
+        self.drain().await?.map_or(Ok(()), Err)
     }
 }
 
@@ -592,7 +641,7 @@ impl Terminal {
                 }),
                 close: CancellationToken::new(),
                 reap_reason: Mutex::new(None),
-                finished: watch::channel(None).0,
+                close_result: watch::channel(None).0,
                 input,
                 resize,
             }),
@@ -666,8 +715,8 @@ impl Terminal {
         screen.emit(Output::Exit(exit));
     }
 
-    async fn settled(&self) -> Result<()> {
-        let mut done = self.finished.subscribe();
+    async fn wait_for_close(&self) -> Result<()> {
+        let mut done = self.close_result.subscribe();
         let value = done
             .wait_for(Option::is_some)
             .await

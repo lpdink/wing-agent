@@ -18,6 +18,7 @@ use chrono::{DateTime, Utc};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::task::task_tracker::TaskTrackerToken;
 use uuid::Uuid;
 
 use super::{
@@ -403,6 +404,9 @@ pub(super) async fn read(
             StreamFile {
                 file,
                 _permit: permit,
+                _task: state.host.admit().map_err(|error| {
+                    RouteError::new(StatusCode::SERVICE_UNAVAILABLE, error.detail)
+                })?,
             },
             state.workspace_read_io,
             sections,
@@ -418,6 +422,7 @@ pub(super) async fn read(
 struct StreamFile {
     file: File,
     _permit: OwnedSemaphorePermit,
+    _task: TaskTrackerToken,
 }
 
 fn stream_file(

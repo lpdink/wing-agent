@@ -1,4 +1,4 @@
-use std::{future::Future, path::PathBuf, sync::Arc, time::Duration};
+use std::{future::Future, io, path::PathBuf, sync::Arc, time::Duration};
 
 use regex::RegexBuilder;
 use serde_json::{Value, json};
@@ -16,7 +16,7 @@ use crate::boundary::{
 
 use super::{
     Arguments, CancellationToken, Completion, ErrorKind, GatewayError, Result, SessionYolo, State,
-    ToolRequest, ToolResult, admitted, ask, cancelled, check_cancel, output,
+    ToolRequest, ToolResult, ask, cancelled, check_cancel, output,
     process::{self, End, Process},
     python_lines, python_space, rejected, warning,
 };
@@ -59,7 +59,7 @@ pub(super) async fn execute(
         }
     }
     check_cancel(cancel)?;
-    let _permit = admitted(&state.processes, cancel).await?;
+    let permit = state.process_permit(cancel).await?;
     let mut shell = Command::new("/bin/sh");
     shell
         .arg("-c")
@@ -90,6 +90,8 @@ pub(super) async fn execute(
     let stderr = child.child().stderr.take().expect("piped stderr");
     let limits = Limits::from_config(config.effective().get("tool_result_truncate"));
     let stop = CancellationToken::new();
+    let _stop_on_drop = stop.clone().drop_guard();
+    let cleanup = child.start_cleanup(state, permit, deadline, cancel.clone(), stop);
     let cut = cancel.child_token();
     let drains = async {
         tokio::join!(
@@ -99,7 +101,11 @@ pub(super) async fn execute(
     };
     let (finished, measured) = oneshot::channel();
     let settle = async {
-        let result = child.settle(deadline, cancel, &stop).await;
+        let result = cleanup
+            .await
+            .map_err(io::Error::other)
+            .map_err(process::io_failure)
+            .and_then(|result| result);
         let elapsed = start.elapsed();
         let publish = matches!(result, Ok((End::Exited | End::TimedOut, _)));
         let _ = finished.send(publish.then_some(elapsed));

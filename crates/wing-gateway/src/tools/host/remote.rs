@@ -6,8 +6,10 @@ use std::{
 
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, oneshot},
+    task::JoinHandle,
     time::Instant,
 };
+use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 use uuid::Uuid;
 
 use crate::boundary::{
@@ -31,7 +33,7 @@ pub struct Host {
     config: Arc<dyn ConfigSource>,
     state: Mutex<State>,
     calls: Arc<Semaphore>,
-    shutdown: tokio::sync::Mutex<()>,
+    tasks: TaskTracker,
     media_uploads: Mutex<MediaUploadCounts>,
 }
 
@@ -125,7 +127,7 @@ impl Host {
             config,
             state: Mutex::new(State::default()),
             calls: Arc::new(Semaphore::new(MAX_CALLS as usize)),
-            shutdown: tokio::sync::Mutex::new(()),
+            tasks: TaskTracker::new(),
             media_uploads: Mutex::default(),
         })
     }
@@ -433,7 +435,7 @@ impl Host {
         let id = Uuid::new_v4().simple().to_string();
         let cancel_write = cancel.child_token();
         let (reply, mut result) = oneshot::channel();
-        let (writer, life, pending) = {
+        let (writer, life, pending, sending) = {
             let mut state = self.state();
             if state.closed {
                 return Err(error(
@@ -494,6 +496,7 @@ impl Host {
                     id: id.clone(),
                     cancel_write: cancel_write.clone(),
                 },
+                self.tasks.token(),
             )
         };
         let disconnected = || {
@@ -530,6 +533,7 @@ impl Host {
         write.check_active().map_err(send_error)?;
         let receipt = writer.try_send(write).map_err(send_error)?;
         drop(writer);
+        drop(sending);
         tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(cancelled()),
@@ -566,20 +570,52 @@ impl ToolHosts for Host {
     }
 }
 
-#[async_trait::async_trait]
-impl Shutdown for Host {
-    async fn shutdown(&self) -> Result<()> {
-        let _shutdown = self.shutdown.lock().await;
-        let clients = {
+impl Host {
+    pub(in crate::tools) fn admit(&self) -> Result<TaskTrackerToken> {
+        let state = self.state();
+        if state.closed {
+            return Err(error(
+                ErrorKind::Unavailable,
+                "tool hosts are shutting down",
+            ));
+        }
+        Ok(self.tasks.token())
+    }
+
+    pub(super) fn spawn_io<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<JoinHandle<T>> {
+        let task = self.admit()?;
+        Ok(tokio::task::spawn_blocking(move || {
+            let _task = task;
+            work()
+        }))
+    }
+
+    pub(in crate::tools) fn begin_shutdown(&self) {
+        let (clients, _closing) = {
             let mut state = self.state();
+            if state.closed {
+                return;
+            }
             state.closed = true;
             for client in state.hosts.values_mut() {
                 client.signal_close("gateway shutting down");
             }
-            std::mem::take(&mut state.hosts)
+            let closing = self.tasks.token();
+            self.tasks.close();
+            (std::mem::take(&mut state.hosts), closing)
         };
         drop(clients);
+    }
+}
 
+#[async_trait::async_trait]
+impl Shutdown for Host {
+    async fn shutdown(&self) -> Result<()> {
+        self.begin_shutdown();
+        self.tasks.wait().await;
         Ok(())
     }
 }

@@ -216,14 +216,19 @@ impl Rig {
         value
     }
     async fn finish(self) {
+        self.finish_with_result().await.unwrap();
+    }
+
+    async fn finish_with_result(self) -> Result<()> {
         self.stop.cancel();
         timeout(WAIT, self.server).await.unwrap().unwrap().unwrap();
         self.registry.shutdown().await.unwrap();
         self.sessions.shutdown().await.unwrap();
-        self.tools.shutdown().await.unwrap();
+        let result = self.tools.shutdown().await;
         self.provider.shutdown().await.unwrap();
         self.store.shutdown.shutdown().await.unwrap();
         drop(self.directory);
+        result
     }
 }
 
@@ -1138,4 +1143,309 @@ async fn directory_probe_admission_is_bounded_and_drains_after_stop() {
         .err()
         .unwrap();
     assert_eq!(stopped.0, 1001);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancelled_close_and_drain_keep_the_pty_and_job_until_recovery() {
+    use crate::config::RuntimeDrain;
+
+    let rig = Rig::start(false).await;
+    let terminals = rig.tools.terminals();
+    let resume = CancellationToken::new();
+    let _resume_on_drop = resume.clone().drop_guard();
+    terminals.block_cleanup(resume.clone());
+    let terminal = rig.create().await;
+    let sid = terminal["pid"].as_i64().unwrap() as i32;
+    let mut viewer = rig
+        .open(id(&terminal), "80", "24", None, None)
+        .await
+        .unwrap();
+    attached(&mut viewer).await;
+    shell(&mut viewer, "trap '' HUP TERM; nohup sh -c 'echo \"$$\" > closing.pid; exec sleep 30' </dev/null >/dev/null 2>&1 &\r").await;
+    let job = find_pid(rig.workspace.join("closing.pid")).await;
+    assert_ne!(unsafe { libc::getpgid(job) }, sid);
+
+    let mut close = Box::pin(terminals.close(id(&terminal)));
+    assert!(futures_util::poll!(&mut close).is_pending());
+    drop(close);
+    closed(&mut viewer, 1000, "terminal closed").await;
+    let mut first = Box::pin(RuntimeDrain::drain(rig.tools.as_ref()));
+    let _ = futures_util::poll!(&mut first);
+    drop(first);
+
+    let (left, right) = timeout(WAIT, async {
+        tokio::join!(rig.tools.drain(), rig.tools.drain())
+    })
+    .await
+    .unwrap();
+    for failure in [left, right] {
+        assert_eq!(failure.unwrap_err().kind, ErrorKind::Unavailable);
+    }
+    assert!(live_pid(sid) && live_pid(job));
+    assert_eq!(terminals.slots_in_use(), 1);
+
+    resume.cancel();
+    let settled = || async {
+        loop {
+            match rig.tools.drain().await {
+                Ok(warning) => return warning.unwrap(),
+                Err(error) => assert_eq!(error.kind, ErrorKind::Unavailable),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let (left, right) = timeout(WAIT, async { tokio::join!(settled(), settled()) })
+        .await
+        .unwrap();
+    assert_eq!(left.kind, ErrorKind::Internal);
+    assert_eq!(left.detail, right.detail);
+    assert!(left.detail.contains("cleanup temporarily blocked"));
+    assert_eq!(unsafe { libc::getsid(sid) }, -1);
+    assert!(!live_pid(job));
+    assert_eq!(terminals.slots_in_use(), 0);
+    assert_eq!(
+        rig.finish_with_result().await.unwrap_err().detail,
+        left.detail
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn runtime_scope_keeps_real_instance_lock_until_tools_settle() {
+    const CHILD: &str = "S6_DRAIN_TEST_ROOT";
+    match std::env::var_os(CHILD) {
+        Some(root) => scope_lock_proof(std::path::Path::new(&root)).await,
+        None => {
+            let root = tempfile::tempdir().unwrap();
+            let outcome = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tools::terminal::tests::runtime_scope_keeps_real_instance_lock_until_tools_settle", "--nocapture"])
+                .env(CHILD, root.path())
+                .env("HOME", root.path())
+                .env("WING_HOME", root.path().join("wing"))
+                .env("WING_SESSIONS_PATH", root.path().join("sessions"))
+                .env_remove("WING_SESSION_ID")
+                .output().unwrap();
+            assert!(
+                outcome.status.success(),
+                "stdout={}\nstderr={}",
+                String::from_utf8_lossy(&outcome.stdout),
+                String::from_utf8_lossy(&outcome.stderr)
+            );
+            assert!(String::from_utf8_lossy(&outcome.stdout).contains("1 passed"));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn scope_lock_proof(root: &std::path::Path) {
+    use crate::config::{
+        ConfigService, PendingRuntime, PreparedRuntime, RuntimeAssembler, RuntimeScope, Snapshot,
+        reload::{OperationalReload, ProviderCommit},
+    };
+    use platform::{
+        BindAddress, DEFAULT_HOST, InstanceLock, LockError, PlatformBoot, PlatformRoutes,
+    };
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicI32, Ordering},
+    };
+    use tokio::sync::{Notify, oneshot};
+
+    struct Ordered {
+        events: Arc<Mutex<Vec<&'static str>>>,
+        label: &'static str,
+        shell: Option<Arc<AtomicI32>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Shutdown for Ordered {
+        async fn shutdown(&self) -> Result<()> {
+            if let Some(shell) = &self.shell {
+                let pid = shell.load(Ordering::Acquire);
+                assert!(pid > 0);
+                assert_eq!(unsafe { libc::getsid(pid) }, -1);
+            }
+            self.events.lock().unwrap().push(self.label);
+            Ok(())
+        }
+    }
+
+    struct Assembly {
+        tools: Arc<tools::Tools>,
+        events: Arc<Mutex<Vec<&'static str>>>,
+        shell: Arc<AtomicI32>,
+    }
+
+    #[async_trait::async_trait]
+    impl OperationalReload for Assembly {
+        async fn configuration_changed(&self, _: &Snapshot, _: &CancellationToken) -> Result<()> {
+            Ok(())
+        }
+        async fn prepare_providers(
+            &self,
+            _: Arc<Snapshot>,
+            _: &CancellationToken,
+        ) -> Result<ProviderCommit> {
+            Ok(Box::new(|| Ok(0)))
+        }
+        async fn refresh_resources(&self, _: &CancellationToken) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RuntimeAssembler for Arc<Assembly> {
+        async fn configure_log(&self, _: &str, _: &CancellationToken) -> Result<()> {
+            Ok(())
+        }
+        async fn assemble(
+            &self,
+            _: &PendingRuntime,
+            scope: &mut RuntimeScope,
+        ) -> Result<PreparedRuntime> {
+            scope.register(Arc::new(Ordered {
+                events: self.events.clone(),
+                label: "dependency",
+                shell: Some(self.shell.clone()),
+            }))?;
+            scope.register_drain(self.tools.clone())?;
+            scope.register(Arc::new(Ordered {
+                events: self.events.clone(),
+                label: "caller",
+                shell: None,
+            }))?;
+            Ok(PreparedRuntime {
+                router: axum::Router::new(),
+                reload: self.clone(),
+            })
+        }
+        async fn prepare_background(
+            &self,
+            _: &PendingRuntime,
+            _: &PreparedRuntime,
+            _: &mut RuntimeScope,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct ConfigShutdown {
+        config: Arc<ConfigService>,
+        pending: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl Shutdown for ConfigShutdown {
+        async fn shutdown(&self) -> Result<()> {
+            loop {
+                match self.config.drain_runtime().await {
+                    Ok(warning) => return warning.map_or(Ok(()), Err),
+                    Err(error) => {
+                        assert_eq!(error.kind, ErrorKind::Unavailable);
+                        assert!(error.detail.contains("cleanup temporarily blocked"));
+                        self.pending.notify_one();
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    let core = root.join("wing/core");
+    std::fs::create_dir_all(&core).unwrap();
+    let minimal = include_str!("../../config/fixtures/minimal.yaml");
+    std::fs::write(
+        core.join("config.yaml"),
+        format!("{minimal}\ngateway: {{auth: {{enabled: false}}}}\n"),
+    )
+    .unwrap();
+    let boot = crate::config::boot().await.unwrap();
+    let paths = boot.paths.clone();
+    let platform_boot = PlatformBoot::from_config(
+        &boot,
+        BindAddress {
+            host: Some(DEFAULT_HOST.into()),
+            port: Some(0),
+        },
+    )
+    .unwrap();
+    let backing = storage::open(
+        Paths {
+            core: root.join("storage"),
+            sessions: root.join("storage/sessions"),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let tools = tools::new(boot.source.clone(), backing.spills.clone()).unwrap();
+    let resume = CancellationToken::new();
+    let _resume_on_drop = resume.clone().drop_guard();
+    tools.terminals().block_cleanup(resume.clone());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let shell = Arc::new(AtomicI32::new(0));
+    let assembly = Arc::new(Assembly {
+        tools: tools.clone(),
+        events: events.clone(),
+        shell: shell.clone(),
+    });
+    let config = Arc::new(ConfigShutdown {
+        config: boot.service.clone(),
+        pending: Notify::new(),
+    });
+    let (notify, ready) = oneshot::channel();
+    let gateway = tokio::spawn(platform::run_gateway(
+        BindAddress::default(),
+        platform_boot,
+        {
+            let config = config.clone();
+            move |context| async move {
+                context.register_process_shutdown(config.clone())?;
+                let report = config.config.install_runtime(Arc::new(assembly)).await?;
+                assert!(report.setup_mode_exited);
+                notify.send(context.listen_addr).unwrap();
+                Ok(PlatformRoutes::default())
+            }
+        },
+    ));
+    let address = timeout(WAIT, ready).await.unwrap().unwrap();
+    let info = tools
+        .terminals()
+        .create(super::service::Create {
+            cwd: root.to_owned(),
+            shell: "/bin/bash".into(),
+            session_id: None,
+            size: super::process::Size { cols: 80, rows: 24 },
+        })
+        .await
+        .unwrap();
+    let pid = info.pid as i32;
+    shell.store(pid, Ordering::Release);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let reply = client
+        .post(format!("http://{address}/api/shutdown"))
+        .send()
+        .await
+        .unwrap();
+    assert!(reply.status().is_success(), "{}", reply.status());
+    timeout(WAIT, config.pending.notified()).await.unwrap();
+    assert!(live_pid(pid));
+    assert_eq!(*events.lock().unwrap(), ["caller"]);
+    assert!(matches!(
+        InstanceLock::acquire(&paths, DEFAULT_HOST, 0),
+        Err(LockError::Occupied(_))
+    ));
+
+    resume.cancel();
+    let final_error = timeout(WAIT, gateway).await.unwrap().unwrap().unwrap_err();
+    let platform::StartupError::Services(error) = final_error else {
+        panic!("{final_error:?}")
+    };
+    assert_eq!(error.kind, ErrorKind::Internal);
+    assert!(error.detail.contains("cleanup temporarily blocked"));
+    assert_eq!(*events.lock().unwrap(), ["caller", "dependency"]);
+    assert_eq!(tools.terminals().slots_in_use(), 0);
+    let _reacquired = InstanceLock::acquire(&paths, DEFAULT_HOST, 0).unwrap();
+    backing.shutdown.shutdown().await.unwrap();
 }
