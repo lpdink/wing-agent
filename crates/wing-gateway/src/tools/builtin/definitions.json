@@ -1,0 +1,397 @@
+[
+  {
+    "name": "AskUserQuestion",
+    "namespace": "default",
+    "llm_name": null,
+    "description": "Ask the user one or more multiple-choice questions and wait for answers.\n\nUse this tool when you need user input during execution:\n- Uncertain technical decisions\n- Conflicts with previous instructions\n- Need for requirement clarification\n- Presenting options for the user to choose\n\nEach question has a short `header` (rendered as the question tab), the\nfull `question` text, and up to 4 `options` (each with a `label` and an\noptional `description`). Set `multiSelect=true` to let the user pick\nseveral options. Do NOT add options like \"Type Something\", \"Submit\" or\n\"Cancel\" — the UI always offers a free-form row and a final\nsubmit/cancel step by itself.\n\nThe user's answers come back as text, one line per question in the order\nasked; the panel's `header: ` prefix is stripped. Multi-select answers\nlist the chosen labels separated by commas. Questions the user left\nunanswered come back as `(user did not answer)`. If the user cancels, the\nresult is \"User cancelled the questions. Proceed with your best judgment.\"\n\nArgs:\n    questions: 1-4 questions. Each has an id, a short header, the question\n        text, optional 2-4 options, and an optional multiSelect flag.\n\nReturns:\n    The user's answers, one line per question in the order asked.",
+    "params": [
+      {
+        "name": "questions",
+        "type": "array",
+        "description": "1-4 questions to show the user. Prefer 1 and never exceed 4. The UI already offers a free-form 'Type Something' row and a final submit/cancel step — do not add options like 'Type Something', 'Submit' or 'Cancel' yourself.",
+        "default": null,
+        "required": null,
+        "enum": null,
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "Stable identifier (snake_case) for mapping answers."
+            },
+            "header": {
+              "type": "string",
+              "description": "Very short label (at most 12 chars) shown as the question tab."
+            },
+            "question": {
+              "type": "string",
+              "description": "The full question to ask the user."
+            },
+            "multiSelect": {
+              "type": "boolean",
+              "description": "true = the user may pick several options.",
+              "default": false
+            },
+            "options": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "label": {
+                    "type": "string",
+                    "description": "Option text shown to the user."
+                  },
+                  "description": {
+                    "type": "string",
+                    "description": "Optional short explanation rendered under the label."
+                  }
+                },
+                "required": [
+                  "label"
+                ]
+              },
+              "description": "2-4 options; each has a label and an optional description. Omit for a free-form-only question."
+            }
+          },
+          "required": [
+            "id",
+            "header",
+            "question"
+          ]
+        }
+      }
+    ],
+    "strict_args": false
+  },
+  {
+    "name": "Bash",
+    "namespace": "default",
+    "llm_name": null,
+    "description": "Execute a shell command.\n\nExecuted commands see `WING_SESSION_ID` and, when available, the batch's\n`WING_MODEL_NAME` and `WING_WORKSPACE`.\n\nArgs:\n    command: The command to execute.\n    timeout: Maximum wait time in seconds (default 120). Pass a larger\n        value explicitly for builds, test suites, or large directory scans.\n\nReturns:\n    Command output with exit code.",
+    "params": [
+      {
+        "name": "command",
+        "type": "string",
+        "description": "",
+        "default": null,
+        "required": null,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "timeout",
+        "type": "integer",
+        "description": "",
+        "default": 120,
+        "required": null,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "description",
+        "type": "string",
+        "description": "简要说明本次工具调用的目的，控制在20个字以内",
+        "default": "",
+        "required": null,
+        "enum": null,
+        "items": null
+      }
+    ],
+    "strict_args": false
+  },
+  {
+    "name": "Edit",
+    "namespace": "default",
+    "llm_name": null,
+    "description": "Replace old_string with new_string. Exact match only. replace_all=True replaces all matches.\n\nArgs:\n    path: Target file path.\n    old_string: Exact text to find (must be unique in file unless replace_all=True).\n    new_string: Replacement text.\n    replace_all: Replace all matches instead of requiring uniqueness.\n\nReturns:\n    Success with location and stats, or concise error with hints.",
+    "params": [
+      {
+        "name": "path",
+        "type": "string",
+        "description": "",
+        "default": null,
+        "required": null,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "old_string",
+        "type": "string",
+        "description": "",
+        "default": null,
+        "required": null,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "new_string",
+        "type": "string",
+        "description": "",
+        "default": null,
+        "required": null,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "replace_all",
+        "type": "boolean",
+        "description": "",
+        "default": false,
+        "required": null,
+        "enum": null,
+        "items": null
+      }
+    ],
+    "strict_args": false
+  },
+  {
+    "name": "Glob",
+    "namespace": "default",
+    "llm_name": null,
+    "description": "Find files matching glob pattern.\n\nSupports glob patterns like \"**/*.py\" or \"src/**/*.ts\".\nReturns matching file paths sorted by modification time (newest first).\n\nArgs:\n    pattern: The glob pattern to match files against (e.g., \"**/*.py\").\n    path: The directory to search in. Defaults to current directory.\n    respect_gitignore: Whether to respect ignore rules (.gitignore, .ignore, etc).\n        Only effective in git repositories. Defaults to True.\n\nReturns:\n    List of matching file paths, one per line.",
+    "params": [
+      {
+        "name": "pattern",
+        "type": "string",
+        "description": "",
+        "default": null,
+        "required": null,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "path",
+        "type": "string",
+        "description": "",
+        "default": ".",
+        "required": null,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "respect_gitignore",
+        "type": "boolean",
+        "description": "",
+        "default": true,
+        "required": null,
+        "enum": null,
+        "items": null
+      }
+    ],
+    "strict_args": false
+  },
+  {
+    "name": "Grep",
+    "namespace": "default",
+    "llm_name": null,
+    "description": "Search file contents with regex pattern.\n\nArgs:\n    pattern: The regular expression pattern to search for.\n    path: Directory or file to search in. Defaults to current directory.\n    glob: Glob pattern to filter files (e.g., \"*.py\", \"*.ts\"). Ignored if path is a file.\n    output_mode: \"files_with_matches\" (default), \"content\", or \"count\".\n    i: Case insensitive search.\n    head_limit: Max results to return (default 100).\n    respect_gitignore: Whether to respect ignore rules (.gitignore, .ignore, etc).\n        Only effective in git repositories. Defaults to True.\n    context: Number of lines to show before and after each match.\n        Only works with output_mode=\"content\". Default is 0.\n\nReturns:\n    - files_with_matches: file paths containing the pattern\n    - content: file:line content for each match (with context if specified)\n    - count: file path and match count",
+    "params": [
+      {
+        "name": "pattern",
+        "type": "string",
+        "description": "",
+        "default": null,
+        "required": null,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "path",
+        "type": "string",
+        "description": "",
+        "default": ".",
+        "required": null,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "glob",
+        "type": "string",
+        "description": "",
+        "default": "*",
+        "required": null,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "output_mode",
+        "type": "string",
+        "description": "",
+        "default": "files_with_matches",
+        "required": null,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "i",
+        "type": "boolean",
+        "description": "",
+        "default": false,
+        "required": null,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "head_limit",
+        "type": "integer",
+        "description": "",
+        "default": 100,
+        "required": null,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "respect_gitignore",
+        "type": "boolean",
+        "description": "",
+        "default": true,
+        "required": null,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "context",
+        "type": "integer",
+        "description": "",
+        "default": 0,
+        "required": null,
+        "enum": null,
+        "items": null
+      }
+    ],
+    "strict_args": false
+  },
+  {
+    "name": "Read",
+    "namespace": "default",
+    "llm_name": null,
+    "description": "Read file segment.\n\nArgs:\n    path: File to read.\n    offset: Line number to start from (1-based). Negative counts from end (-1 = last line).\n    limit: Number of lines to read (capped at 2000).\n    line_numbers: Prefix each line with its line number.\n\nReturns:\n    [file: PATH | lines START-END/TOTAL | ENCODING | mtime MTIME]\n    Content...\n    [... N more lines]  # if truncated\n\nFiles larger than 64 MiB are refused (use sed or Grep for a slice instead); a\nsingle line longer than 1 MiB is cut in place and marked\n`… [line truncated: +N chars over MAX_LINE_BYTES]` (line count and TOTAL are\nunaffected). Result-level truncation still applies on top: a reply over the\ntool-result budget is reduced to head + tail with the full text saved to a\ntemp file. Only the requested window is held in memory, and the scan runs off\nthe event loop.\n\nErrors: \"read_file: PATH: No such file|Is a directory|Permission denied|Not a regular file|Binary file\"",
+    "params": [
+      {
+        "name": "path",
+        "type": "string",
+        "description": "",
+        "default": null,
+        "required": null,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "offset",
+        "type": "integer",
+        "description": "",
+        "default": 1,
+        "required": null,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "limit",
+        "type": "integer",
+        "description": "",
+        "default": 2000,
+        "required": null,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "line_numbers",
+        "type": "boolean",
+        "description": "",
+        "default": false,
+        "required": null,
+        "enum": null,
+        "items": null
+      }
+    ],
+    "strict_args": false
+  },
+  {
+    "name": "ReadImage",
+    "namespace": "default",
+    "llm_name": null,
+    "description": "Read an image file and attach it to the conversation so you can see it.\n\nSupports PNG, JPEG, WebP and GIF (detected by file content, not by the\nfile extension). The image bytes are stored in the session media store;\nthis tool returns a one-line text envelope instead of the bytes.\n\nArgs:\n    path: Image file path (relative paths resolve against the workspace).\n\nReturns:\n    A single-line envelope `[image: PATH | FORMAT WxH | SIZE | id ID | mtime MTIME]`\n    with the image attached.",
+    "params": [
+      {
+        "name": "path",
+        "type": "string",
+        "description": "",
+        "default": null,
+        "required": null,
+        "enum": null,
+        "items": null
+      }
+    ],
+    "strict_args": false
+  },
+  {
+    "name": "TodoWrite",
+    "namespace": "default",
+    "llm_name": null,
+    "description": "Update the todo list for the current session. Use proactively for complex multi-step tasks (3+ steps). Rules: keep exactly ONE task as in_progress at a time; mark completed IMMEDIATELY after finishing; remove irrelevant tasks; provide content (imperative) and optionally activeForm (present continuous).",
+    "params": [
+      {
+        "name": "todos",
+        "type": "array",
+        "description": "The updated todo list (replaces the entire previous list)",
+        "default": null,
+        "required": null,
+        "enum": null,
+        "items": {
+          "type": "object",
+          "properties": {
+            "content": {
+              "type": "string",
+              "description": "Task description in imperative form (e.g. 'Run tests')"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "pending",
+                "in_progress",
+                "completed"
+              ],
+              "description": "Task state: pending = not started, in_progress = currently working, completed = done"
+            },
+            "activeForm": {
+              "type": "string",
+              "description": "Present continuous form (e.g. 'Running tests'). Optional — defaults to content if omitted."
+            }
+          },
+          "required": [
+            "content",
+            "status"
+          ]
+        }
+      }
+    ],
+    "strict_args": false
+  },
+  {
+    "name": "Write",
+    "namespace": "default",
+    "llm_name": null,
+    "description": "Write content to file (overwrite).\n\nArgs:\n    path: Target file path.\n    content: Content to write.\n\nReturns:\n    Success with stats, or error message.",
+    "params": [
+      {
+        "name": "path",
+        "type": "string",
+        "description": "",
+        "default": null,
+        "required": null,
+        "enum": null,
+        "items": null
+      },
+      {
+        "name": "content",
+        "type": "string",
+        "description": "",
+        "default": null,
+        "required": null,
+        "enum": null,
+        "items": null
+      }
+    ],
+    "strict_args": false
+  }
+]

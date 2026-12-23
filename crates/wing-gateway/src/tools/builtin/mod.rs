@@ -1,0 +1,613 @@
+//! Session-scoped invocations of the process-wide builtin registry.
+
+mod ask;
+mod bash;
+mod files;
+mod image;
+mod process;
+mod search;
+mod todo;
+
+#[cfg(test)]
+mod tests;
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex, Weak},
+};
+
+use async_trait::async_trait;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio_util::task::TaskTracker;
+
+use crate::boundary::{
+    CancellationToken, Document, ErrorKind, GatewayError, Result, Shutdown,
+    config::ConfigSource,
+    message::RequestContext,
+    model::ToolDefinition,
+    storage::SpillStore,
+    tools::{ToolEvent, ToolExecutor, ToolOutput, ToolRequest},
+};
+
+const MAX_CALLS: usize = 32;
+const MAX_BLOCKING: usize = 4;
+const MAX_PROCESSES: usize = 8;
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+enum Tool {
+    AskUserQuestion,
+    Bash,
+    Edit,
+    Glob,
+    Grep,
+    Read,
+    ReadImage,
+    TodoWrite,
+    Write,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    name: String,
+    namespace: String,
+    llm_name: Option<String>,
+    description: String,
+    params: Vec<Document>,
+    strict_args: bool,
+}
+
+static DEFINITIONS: LazyLock<Vec<(Tool, ToolDefinition)>> = LazyLock::new(|| {
+    let raw: Vec<Entry> = serde_json::from_str(include_str!("definitions.json"))
+        .expect("definitions serialized by the BASE tool registry");
+    raw.into_iter()
+        .map(|entry| {
+            (
+                serde_json::from_value(Value::String(entry.name.clone()))
+                    .expect("implemented builtin name"),
+                ToolDefinition {
+                    name: entry.name,
+                    namespace: entry.namespace,
+                    llm_name: entry.llm_name,
+                    description: entry.description,
+                    params: entry.params,
+                    strict_args: entry.strict_args,
+                },
+            )
+        })
+        .collect()
+});
+
+/// Builtin component owned by the composite tools service.
+pub struct Builtins {
+    state: Arc<State>,
+}
+
+struct State {
+    config: Arc<dyn ConfigSource>,
+    spills: Arc<dyn SpillStore>,
+    tasks: TaskTracker,
+    admission: Mutex<Option<HashMap<uuid::Uuid, CancellationToken>>>,
+    calls: Arc<Semaphore>,
+    blocking: Semaphore,
+    processes: Semaphore,
+    files: Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>,
+    todos: Mutex<todo::Sessions>,
+}
+
+impl Builtins {
+    pub fn new(config: Arc<dyn ConfigSource>, spills: Arc<dyn SpillStore>) -> Self {
+        LazyLock::force(&DEFINITIONS);
+        Self {
+            state: Arc::new(State {
+                config,
+                spills,
+                tasks: TaskTracker::new(),
+                admission: Mutex::new(Some(HashMap::new())),
+                calls: Arc::new(Semaphore::new(MAX_CALLS)),
+                blocking: Semaphore::new(MAX_BLOCKING),
+                processes: Semaphore::new(MAX_PROCESSES),
+                files: Mutex::new(HashMap::new()),
+                todos: Mutex::new(todo::Sessions::default()),
+            }),
+        }
+    }
+
+    /// Definitions in registry order, without the remote or deferred tools.
+    pub fn definitions(&self) -> impl ExactSizeIterator<Item = &'static ToolDefinition> {
+        DEFINITIONS.iter().map(|(_, definition)| definition)
+    }
+
+    pub fn resolve(&self, reference: &str) -> Result<ToolDefinition> {
+        resolve(reference)
+            .map(|(_, definition)| definition.clone())
+            .ok_or_else(|| {
+                GatewayError::new(
+                    ErrorKind::NotFound,
+                    format!("cannot resolve tool reference: '{reference}'"),
+                )
+            })
+    }
+
+    /// Runs a definition enabled by the caller for this invocation.
+    pub async fn execute(
+        &self,
+        request: ToolRequest,
+        cancel: CancellationToken,
+    ) -> Result<ToolOutput> {
+        self.invoke(request, cancel, None).await
+    }
+
+    /// Supplies the session owner for persistent permission changes requested through Bash feedback.
+    pub async fn execute_with_session_yolo(
+        &self,
+        request: ToolRequest,
+        cancel: CancellationToken,
+        session: Arc<dyn SessionYolo>,
+    ) -> Result<ToolOutput> {
+        self.invoke(request, cancel, Some(session)).await
+    }
+
+    async fn invoke(
+        &self,
+        request: ToolRequest,
+        cancel: CancellationToken,
+        session: Option<Arc<dyn SessionYolo>>,
+    ) -> Result<ToolOutput> {
+        check_cancel(&cancel)?;
+        let active = cancel.child_token();
+        let _cancel_on_drop = active.clone().drop_guard();
+        let (deliver, receive) = oneshot::channel();
+        let owner = {
+            let mut admission = self.state.admission.lock().unwrap();
+            let calls = admission.as_mut().ok_or_else(|| {
+                GatewayError::new(ErrorKind::Unavailable, "builtin tools are shut down")
+            })?;
+            let permit = self
+                .state
+                .calls
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| overloaded("builtin calls"))?;
+            let id = uuid::Uuid::new_v4();
+            calls.insert(id, active.clone());
+            let invocation = Invocation {
+                id,
+                state: self.state.clone(),
+                _permit: permit,
+            };
+            let active = active.clone();
+            self.state.tasks.spawn(async move {
+                let result = invocation
+                    .state
+                    .clone()
+                    .run(request, session.as_deref(), &active)
+                    .await;
+                deliver_result(result, deliver, &active).await;
+            })
+        };
+        let result = match receive.await {
+            Ok(Delivery {
+                result,
+                receipt: Some(receipt),
+            }) => {
+                if active.is_cancelled() || receipt.send(()).is_err() {
+                    Err(cancelled())
+                } else {
+                    result
+                }
+            }
+            Ok(Delivery {
+                result,
+                receipt: None,
+            }) => result,
+            Err(_) => Err(GatewayError::new(
+                ErrorKind::Internal,
+                "builtin invocation lost its result",
+            )),
+        };
+        owner.await.map_err(|error| {
+            GatewayError::new(
+                ErrorKind::Internal,
+                format!("builtin invocation task failed: {error}"),
+            )
+        })?;
+        result
+    }
+
+    fn stop(&self) {
+        let mut admission = self.state.admission.lock().unwrap();
+        if let Some(calls) = admission.take() {
+            for active in calls.into_values() {
+                active.cancel();
+            }
+        }
+        self.state.tasks.close();
+    }
+}
+
+/// A capability bound to the current session owner and permission generation.
+#[async_trait]
+pub trait SessionYolo: Send + Sync {
+    /// Acknowledges the effective permission change for subsequent invocations.
+    async fn enable(&self, context: &RequestContext, cancel: &CancellationToken) -> Result<()>;
+}
+
+struct Invocation {
+    id: uuid::Uuid,
+    state: Arc<State>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for Invocation {
+    fn drop(&mut self) {
+        if let Some(calls) = self.state.admission.lock().unwrap().as_mut() {
+            calls.remove(&self.id);
+        }
+    }
+}
+
+struct Delivery {
+    result: Result<ToolOutput>,
+    receipt: Option<oneshot::Sender<()>>,
+}
+
+struct Completion {
+    output: ToolOutput,
+    spills: Vec<PathBuf>,
+}
+
+impl From<ToolOutput> for Completion {
+    fn from(output: ToolOutput) -> Self {
+        Self {
+            output,
+            spills: Vec::new(),
+        }
+    }
+}
+
+async fn deliver_result(
+    result: ToolResult<Completion>,
+    deliver: oneshot::Sender<Delivery>,
+    active: &CancellationToken,
+) {
+    let (result, spills) = match result {
+        Ok(Completion { output, spills }) => (Ok(output), spills),
+        Err(Failure::Tool(content)) => (Ok(output(content, false)), Vec::new()),
+        Err(Failure::Infrastructure(error)) => (Err(error), Vec::new()),
+    };
+    if spills.is_empty() {
+        let _ = deliver.send(Delivery {
+            result,
+            receipt: None,
+        });
+        return;
+    }
+    if !active.is_cancelled() {
+        let (receipt, accepted) = oneshot::channel();
+        if deliver
+            .send(Delivery {
+                result,
+                receipt: Some(receipt),
+            })
+            .is_ok()
+        {
+            let published = tokio::select! {
+                biased;
+                answer = accepted => answer.is_ok(),
+                _ = active.cancelled() => false,
+            };
+            if published {
+                return;
+            }
+        }
+        remove_spills(spills).await;
+    } else {
+        remove_spills(spills).await;
+        let _ = deliver.send(Delivery {
+            result: Err(cancelled()),
+            receipt: None,
+        });
+    }
+}
+
+async fn remove_spills(spills: Vec<PathBuf>) {
+    for path in spills {
+        if let Err(error) = tokio::fs::remove_file(&path).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %path.display(), %error, "could not remove unpublished Bash spill");
+        }
+    }
+}
+
+impl Drop for Builtins {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[async_trait]
+impl ToolExecutor for Builtins {
+    fn resolve(&self, reference: &str) -> Result<ToolDefinition> {
+        Self::resolve(self, reference)
+    }
+
+    async fn execute(&self, request: ToolRequest, cancel: CancellationToken) -> Result<ToolOutput> {
+        Self::execute(self, request, cancel).await
+    }
+}
+
+#[async_trait]
+impl Shutdown for Builtins {
+    async fn shutdown(&self) -> Result<()> {
+        self.stop();
+        self.state.tasks.wait().await;
+        self.state.todos.lock().unwrap().clear();
+        Ok(())
+    }
+}
+
+fn resolve(reference: &str) -> Option<&'static (Tool, ToolDefinition)> {
+    let (namespace, name) = reference.rsplit_once('.').unwrap_or(("default", reference));
+    DEFINITIONS
+        .iter()
+        .find(|(_, entry)| entry.namespace == namespace && entry.name == name)
+}
+
+impl State {
+    async fn run(
+        self: Arc<Self>,
+        request: ToolRequest,
+        session: Option<&dyn SessionYolo>,
+        cancel: &CancellationToken,
+    ) -> ToolResult<Completion> {
+        check_cancel(cancel)?;
+        if let Some(error) = &request.call.arguments_error {
+            return Err(rejected(format!(
+                "Error: tool call '{}' was NOT executed — the arguments you generated are invalid.\n{error}\nPlease re-issue the tool call with corrected arguments.",
+                request.call.name,
+            )));
+        }
+        let (tool, definition) = resolve(&request.definition.name)
+            .filter(|(_, builtin)| {
+                builtin.namespace == request.definition.namespace
+                    && builtin.llm_name == request.definition.llm_name
+                    && builtin.effective_llm_name() == request.call.name
+            })
+            .ok_or_else(|| {
+                rejected(format!(
+                    "Error: unknown tool: {}, or you don't have permission to use it.",
+                    request.call.name
+                ))
+            })?;
+        let args = Arguments::parse(&request.call.arguments, definition)?;
+        if *tool == Tool::Bash {
+            return bash::execute(&self, &request, &args, session, cancel).await;
+        }
+        let result = match tool {
+            Tool::AskUserQuestion => ask::execute(&request, &args, cancel).await,
+            Tool::Bash => unreachable!("Bash returns spill ownership"),
+            Tool::Edit | Tool::Read | Tool::Write => {
+                files::execute(self, *tool, request, args, cancel).await
+            }
+            Tool::Glob | Tool::Grep => search::execute(&self, *tool, &request, &args, cancel).await,
+            Tool::ReadImage => image::execute(self, &request, &args, cancel).await,
+            Tool::TodoWrite => todo::execute(&self, &request, &args, cancel),
+        };
+        result.map(Into::into)
+    }
+
+    async fn blocking<F, T>(self: &Arc<Self>, cancel: &CancellationToken, work: F) -> ToolResult<T>
+    where
+        F: FnOnce() -> ToolResult<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let permit = admitted(&self.blocking, cancel).await?;
+        let result = tokio::task::spawn_blocking(work).await;
+        drop(permit);
+        result.map_err(|error| {
+            GatewayError::new(
+                ErrorKind::Internal,
+                format!("builtin blocking task failed: {error}"),
+            )
+        })?
+    }
+}
+
+async fn admitted<'a>(
+    semaphore: &'a Semaphore,
+    cancel: &CancellationToken,
+) -> Result<tokio::sync::SemaphorePermit<'a>> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(cancelled()),
+        permit = semaphore.acquire() => permit.map_err(|_| GatewayError::new(ErrorKind::Unavailable, "builtin execution capacity is closed")),
+    }
+}
+
+enum Failure {
+    Tool(String),
+    Infrastructure(GatewayError),
+}
+
+impl From<GatewayError> for Failure {
+    fn from(error: GatewayError) -> Self {
+        Self::Infrastructure(error)
+    }
+}
+
+type ToolResult<T> = std::result::Result<T, Failure>;
+
+fn rejected(message: impl Into<String>) -> Failure {
+    Failure::Tool(message.into())
+}
+
+fn output(content: impl Into<String>, success: bool) -> ToolOutput {
+    ToolOutput {
+        content: content.into(),
+        media: Vec::new(),
+        success,
+    }
+}
+
+fn cancelled() -> GatewayError {
+    GatewayError::new(ErrorKind::Cancelled, "builtin tool invocation cancelled")
+}
+
+fn check_cancel(cancel: &CancellationToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        Err(cancelled())
+    } else {
+        Ok(())
+    }
+}
+
+fn overloaded(resource: &str) -> GatewayError {
+    GatewayError::new(ErrorKind::Overloaded, format!("{resource} are at capacity"))
+}
+
+fn path_for(workspace: Option<&Path>, path: &str) -> ToolResult<PathBuf> {
+    if path.is_empty() || path.contains('\0') {
+        return Err(rejected("path must be nonempty and contain no NUL bytes"));
+    }
+    let path = Path::new(path);
+    if path.is_absolute() {
+        return Ok(path.into());
+    }
+    if let Some(workspace) = workspace {
+        return Ok(workspace.join(path).components().collect());
+    }
+    let base = std::env::current_dir().map_err(|error| {
+        GatewayError::new(
+            ErrorKind::Unavailable,
+            format!("cannot resolve the gateway working directory: {error}"),
+        )
+    })?;
+    let mut absolute = PathBuf::new();
+    for part in base.join(path).components() {
+        match part {
+            std::path::Component::ParentDir => {
+                absolute.pop();
+            }
+            part => absolute.push(part),
+        }
+    }
+    Ok(absolute)
+}
+
+async fn warning(request: &ToolRequest, message: &str) -> Result<()> {
+    request
+        .events
+        .emit(ToolEvent::Notice {
+            kind: "notice".into(),
+            fields: json!({"level": "warning", "message": message})
+                .as_object()
+                .unwrap()
+                .clone(),
+        })
+        .await
+}
+
+fn python_string(text: &str) -> String {
+    use std::fmt::Write;
+    let quote = if text.contains('\'') && !text.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut repr = String::with_capacity(text.len() + 2);
+    repr.push(quote);
+    for ch in text.chars() {
+        match ch {
+            '\n' => repr.push_str("\\n"),
+            '\r' => repr.push_str("\\r"),
+            '\t' => repr.push_str("\\t"),
+            '\\' => repr.push_str("\\\\"),
+            ch if ch == quote => {
+                repr.push('\\');
+                repr.push(ch);
+            }
+            ch if ch.is_control() || (ch != ' ' && ch.is_whitespace()) => {
+                let code = ch as u32;
+                if code <= 0xff {
+                    write!(repr, "\\x{code:02x}").unwrap();
+                } else {
+                    write!(repr, "\\u{code:04x}").unwrap();
+                }
+            }
+            ch => repr.push(ch),
+        }
+    }
+    repr.push(quote);
+    repr
+}
+
+fn python_repr(value: &Value) -> String {
+    match value {
+        Value::Null => "None".into(),
+        Value::Bool(true) => "True".into(),
+        Value::Bool(false) => "False".into(),
+        Value::String(text) => python_string(text),
+        Value::Number(number) => number.to_string(),
+        Value::Array(items) => format!(
+            "[{}]",
+            items.iter().map(python_repr).collect::<Vec<_>>().join(", ")
+        ),
+        Value::Object(items) => format!(
+            "{{{}}}",
+            items
+                .iter()
+                .map(|(key, value)| { format!("{}: {}", python_string(key), python_repr(value)) })
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+struct Arguments(Document);
+
+impl Arguments {
+    fn parse(arguments: &Document, definition: &ToolDefinition) -> ToolResult<Self> {
+        let mut normal = Document::new();
+        for parameter in &definition.params {
+            let name = parameter["name"].as_str().unwrap();
+            // Bash's description only labels the invocation in clients.
+            if definition.name == "Bash" && name == "description" {
+                continue;
+            }
+            let value = arguments.get(name).unwrap_or(&parameter["default"]);
+            let kind = parameter["type"].as_str().unwrap();
+            let valid = match kind {
+                "string" => value.is_string(),
+                "integer" => value.as_i64().is_some(),
+                "boolean" => value.is_boolean(),
+                "array" => value.is_array(),
+                _ => false,
+            };
+            if !valid {
+                return Err(rejected(format!(
+                    "Error executing tool '{}': argument '{name}' must be {kind}",
+                    definition.name
+                )));
+            }
+            normal.insert(name.into(), value.clone());
+        }
+        Ok(Self(normal))
+    }
+
+    fn text(&self, name: &str) -> &str {
+        self.0[name].as_str().unwrap()
+    }
+    fn integer(&self, name: &str) -> i64 {
+        self.0[name].as_i64().unwrap()
+    }
+    fn flag(&self, name: &str) -> bool {
+        self.0[name].as_bool().unwrap()
+    }
+    fn array(&self, name: &str) -> &[Value] {
+        self.0[name].as_array().unwrap()
+    }
+}
