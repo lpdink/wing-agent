@@ -1,0 +1,462 @@
+use std::time::Duration;
+
+use axum::{
+    Json,
+    extract::{OriginalUri, State},
+    http::StatusCode,
+    response::IntoResponse,
+};
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+
+use super::{
+    HttpState, dto,
+    wire::{Body, ClientId, HttpError, HttpResult, RequestCancel, ok},
+};
+use crate::boundary::{
+    Document, ErrorKind, GatewayError,
+    event::EventSubscription,
+    message::{InboundMessage, MessageSender},
+    session::{SessionStatus, SessionSubscription},
+};
+
+pub(super) async fn create(
+    State(state): State<HttpState>,
+    request: RequestCancel,
+    Body(dto::Create(body)): Body<dto::Create>,
+) -> HttpResult {
+    let identity = state.sessions.create(body, &request.token).await?;
+    Ok(Json(json!({
+        "session_id": identity.session_id,
+        "template_name": identity.template_name.unwrap_or_default(),
+        "workspace": identity.workspace,
+        "backend": identity.backend,
+        "parent_session_id": identity.parent_session_id,
+        "title": identity.title,
+    }))
+    .into_response())
+}
+
+pub(super) async fn resume(
+    State(state): State<HttpState>,
+    request: RequestCancel,
+    Body(body): Body<dto::Resume>,
+) -> HttpResult {
+    let identity = state
+        .sessions
+        .resume(&body.session_id, body.agent.map(Into::into), &request.token)
+        .await
+        .map_err(HttpError::missing_session)?;
+    Ok(Json(json!({"session_id": identity.session_id, "template_name": identity.template_name, "workspace": identity.workspace})).into_response())
+}
+
+pub(super) async fn fork(
+    State(state): State<HttpState>,
+    request: RequestCancel,
+    Body(body): Body<dto::Fork>,
+) -> HttpResult {
+    let response = state.encoder.reserve_mutation()?;
+    let (session_id, draft) = state
+        .sessions
+        .fork(&body.source_session_id, &body.target_uuid, &request.token)
+        .await
+        .map_err(|error| HttpError::missing(error, "session or uuid not found"))?;
+    #[derive(serde::Serialize)]
+    struct Forked {
+        session_id: String,
+        draft: Option<String>,
+    }
+    response.json(Forked { session_id, draft }).await
+}
+
+pub(super) async fn send(
+    State(state): State<HttpState>,
+    request: RequestCancel,
+    Body(body): Body<dto::Send>,
+) -> HttpResult {
+    let context = dto::context(body.session_id, body.request_id);
+    let request_id = context.request_id.clone();
+    let sender = if body
+        .origin_session_id
+        .as_ref()
+        .is_some_and(|sid| !sid.is_empty())
+    {
+        MessageSender::Agent
+    } else {
+        MessageSender::User
+    };
+    let media = body
+        .media
+        .unwrap_or_default()
+        .into_iter()
+        .map(TryInto::try_into)
+        .collect::<HttpResult<_>>()?;
+    state
+        .sessions
+        .post(
+            InboundMessage {
+                context,
+                content: body.content,
+                media,
+                tool_call_id: body.tool_call_id,
+                origin_session_id: body.origin_session_id,
+                sender: Some(sender),
+            },
+            &request.token,
+        )
+        .await
+        .map_err(HttpError::missing_session)?;
+    Ok(Json(json!({"ok": true, "request_id": request_id})).into_response())
+}
+
+pub(super) async fn subscribe(
+    State(state): State<HttpState>,
+    request: RequestCancel,
+    ClientId(client_id): ClientId,
+    Body(body): Body<dto::Subscribe>,
+) -> HttpResult {
+    let connection = state
+        .connections
+        .lookup(&client_id)
+        .map_err(HttpError::connection)?;
+    let change =
+        state
+            .bindings
+            .get(&connection)
+            .begin(&body.session_id, true, &connection.closed)?;
+    let stream_cancel = change.cancel.clone();
+    let guard = stream_cancel.clone().drop_guard();
+    let subscription = SessionSubscription {
+        session_id: body.session_id,
+        client_id: connection.key.client_id.clone(),
+        replay: body.replay,
+        kinds: body.kinds,
+    };
+    let EventSubscription {
+        session_id,
+        mut events,
+    } = tokio::select! {
+        biased;
+        () = request.token.cancelled() => return Err(HttpError::new(StatusCode::SERVICE_UNAVAILABLE, "request cancelled")),
+        () = stream_cancel.cancelled() => return Err(subscription_cancelled(&connection.closed)),
+        result = state.sessions.subscribe(subscription, stream_cancel.clone()) => result.map_err(HttpError::missing_session)?,
+    };
+    let events = Box::pin(async_stream::stream! {
+        let failure = loop {
+            let next = tokio::select! {
+                biased;
+                () = stream_cancel.cancelled() => break None,
+                next = events.next() => next,
+            };
+            match next {
+                Some(Ok(event)) => yield Ok(event),
+                Some(Err(error)) => break Some(error),
+                None => break Some(GatewayError::new(ErrorKind::Unavailable, "session subscription ended")),
+            }
+        };
+        drop(events);
+        drop(guard);
+        if let Some(error) = failure { yield Err(error); }
+    });
+    if request.token.is_cancelled() {
+        return Err(HttpError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "request cancelled",
+        ));
+    }
+    let canonical = session_id.clone();
+    if !change.apply(&canonical, true, || {
+        state
+            .connections
+            .bind_session(&connection.key, EventSubscription { session_id, events })
+            .map_err(HttpError::connection)
+    })? {
+        return Err(subscription_cancelled(&connection.closed));
+    }
+    Ok(ok())
+}
+
+fn subscription_cancelled(closed: &crate::boundary::CancellationToken) -> HttpError {
+    if closed.is_cancelled() {
+        return HttpError::bad("client not connected");
+    }
+    HttpError::new(StatusCode::CONFLICT, "session subscription superseded")
+}
+
+pub(super) async fn unsubscribe(
+    State(state): State<HttpState>,
+    request: RequestCancel,
+    ClientId(client_id): ClientId,
+    Body(body): Body<dto::Sid>,
+) -> HttpResult {
+    let connection = match state.connections.lookup(&client_id) {
+        Ok(connection) => connection,
+        Err(error) if matches!(error.kind, ErrorKind::NotFound | ErrorKind::Cancelled) => {
+            return Ok(ok());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let change =
+        state
+            .bindings
+            .get(&connection)
+            .begin(&body.session_id, false, &connection.closed)?;
+    let canonical = tokio::select! {
+        biased;
+        () = change.cancel.cancelled() => {
+            if connection.closed.is_cancelled() { return Ok(ok()); }
+            return Err(subscription_cancelled(&connection.closed));
+        }
+        result = state.sessions.canonical_session_id(&body.session_id, &request.token) => result?,
+    };
+    request.check()?;
+    let canonical = canonical.as_deref().unwrap_or(&body.session_id);
+    change.apply(canonical, false, || {
+        state.connections.unbind_session(&connection.key, canonical);
+        Ok(())
+    })?;
+    Ok(ok())
+}
+
+pub(super) async fn get_session(
+    State(state): State<HttpState>,
+    request: RequestCancel,
+    OriginalUri(uri): OriginalUri,
+) -> HttpResult {
+    let result = state
+        .sessions
+        .get(&dto::query_sid(&uri)?, &request.token)
+        .await
+        .map_err(HttpError::missing_session)?;
+    state.encoder.json(result).await
+}
+
+pub(super) async fn info(
+    State(state): State<HttpState>,
+    request: RequestCancel,
+    OriginalUri(uri): OriginalUri,
+) -> HttpResult {
+    let result = state
+        .sessions
+        .info(&dto::query_sid(&uri)?, &request.token)
+        .await
+        .map_err(HttpError::missing_session)?;
+    state.encoder.json(result).await
+}
+
+pub(super) async fn status(
+    State(state): State<HttpState>,
+    request: RequestCancel,
+    OriginalUri(uri): OriginalUri,
+) -> HttpResult {
+    let result = state
+        .sessions
+        .status(&dto::query_sid(&uri)?, &request.token)
+        .await
+        .map_err(HttpError::missing_session)?;
+    if result.status == SessionStatus::Inactive {
+        return Err(HttpError::new(StatusCode::NOT_FOUND, "session not found"));
+    }
+    Ok(Json(
+        json!({"session_id": result.session_id, "status": dto::status_name(result.status),
+        "last_turn_end": result.last_turn_end, "last_turn_subtype": result.last_turn_subtype}),
+    )
+    .into_response())
+}
+
+pub(super) async fn branches(
+    State(state): State<HttpState>,
+    request: RequestCancel,
+    OriginalUri(uri): OriginalUri,
+) -> HttpResult {
+    let result = state
+        .sessions
+        .branches(&dto::query_sid(&uri)?, &request.token)
+        .await
+        .map_err(HttpError::missing_session)?;
+    state.encoder.json(result).await
+}
+
+pub(super) async fn cache(
+    State(state): State<HttpState>,
+    request: RequestCancel,
+    OriginalUri(uri): OriginalUri,
+) -> HttpResult {
+    let result = state
+        .sessions
+        .cache(
+            &dto::query_sid(&uri)?,
+            dto::cache_limit(&uri)?,
+            &request.token,
+        )
+        .await?;
+    state.encoder.json(result).await
+}
+
+pub(super) async fn update(
+    State(state): State<HttpState>,
+    request: RequestCancel,
+    Body(body): Body<dto::Update>,
+) -> HttpResult {
+    let (session_id, update) = body.split()?;
+    state
+        .sessions
+        .update(dto::context(session_id, None), update, &request.token)
+        .await?;
+    Ok(ok())
+}
+
+fn with_ok(mut result: Document) -> Document {
+    result.insert("ok".to_owned(), Value::Bool(true));
+    result
+}
+
+pub(super) async fn tag(
+    State(state): State<HttpState>,
+    request: RequestCancel,
+    Body(body): Body<dto::Tag>,
+) -> HttpResult {
+    let result = state
+        .sessions
+        .tag(
+            &body.session_id,
+            body.add.unwrap_or_default(),
+            body.remove.unwrap_or_default(),
+            &request.token,
+        )
+        .await?;
+    Ok(Json(with_ok(result)).into_response())
+}
+
+pub(super) async fn interrupt(
+    State(state): State<HttpState>,
+    request: RequestCancel,
+    Body(body): Body<dto::Sid>,
+) -> HttpResult {
+    state
+        .sessions
+        .interrupt(&body.session_id, &request.token)
+        .await
+        .map_err(HttpError::missing_session)?;
+    Ok(ok())
+}
+
+pub(super) async fn release(
+    State(state): State<HttpState>,
+    request: RequestCancel,
+    Body(body): Body<dto::Sid>,
+) -> HttpResult {
+    let (released, detail) = state
+        .sessions
+        .release(&body.session_id, &request.token)
+        .await
+        .map_err(HttpError::missing_session)?;
+    Ok(Json(json!({"ok": true, "released": released, "detail": detail})).into_response())
+}
+
+pub(super) async fn rewind(
+    State(state): State<HttpState>,
+    request: RequestCancel,
+    Body(body): Body<dto::Rewind>,
+) -> HttpResult {
+    let response = state.encoder.reserve_mutation()?;
+    let draft = state
+        .sessions
+        .rewind(
+            dto::context(body.session_id, None),
+            &body.target_uuid,
+            &request.token,
+        )
+        .await?;
+    #[derive(serde::Serialize)]
+    struct Rewound {
+        ok: bool,
+        draft: Option<String>,
+    }
+    response.json(Rewound { ok: true, draft }).await
+}
+
+pub(super) async fn archive(
+    State(state): State<HttpState>,
+    request: RequestCancel,
+    Body(body): Body<dto::Archive>,
+) -> HttpResult {
+    let result = state
+        .sessions
+        .set_archived(&body.session_id, body.archived, &request.token)
+        .await
+        .map_err(|error| {
+            if error.kind == ErrorKind::WriteUncertain {
+                return HttpError::new(StatusCode::CONFLICT, error.detail);
+            }
+            HttpError::missing_session(error)
+        })?;
+    Ok(Json(with_ok(result)).into_response())
+}
+
+pub(super) async fn archives(State(state): State<HttpState>, request: RequestCancel) -> HttpResult {
+    let sessions = state.sessions.list_archived(&request.token).await?;
+    #[derive(serde::Serialize)]
+    struct ArchivedSessions {
+        sessions: Vec<Document>,
+    }
+    state.encoder.json(ArchivedSessions { sessions }).await
+}
+
+pub(super) async fn compact(
+    State(state): State<HttpState>,
+    request: RequestCancel,
+    Body(body): Body<dto::Compact>,
+) -> HttpResult {
+    const TIMEOUT: Duration = Duration::from_secs(1200);
+    let compact = state.sessions.compact(
+        dto::context(body.session_id, None),
+        body.instruction,
+        &request.token,
+    );
+    let result = tokio::time::timeout(TIMEOUT, compact).await;
+    let result = match result {
+        Ok(result) => result.map_err(|error| match error.kind {
+            ErrorKind::TimedOut => {
+                HttpError::new(StatusCode::GATEWAY_TIMEOUT, "compact timed out (1200s)")
+            }
+            ErrorKind::Cancelled if !request.token.is_cancelled() => {
+                HttpError::new(StatusCode::CONFLICT, error.detail)
+            }
+            _ => HttpError::missing_session(error),
+        })?,
+        Err(_) => {
+            request.token.cancel();
+            return Err(HttpError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "compact timed out (1200s)",
+            ));
+        }
+    };
+    Ok(
+        Json(json!({"ok": true, "original_tokens": result.0, "compressed_tokens": result.1}))
+            .into_response(),
+    )
+}
+
+pub(super) async fn aside(
+    State(state): State<HttpState>,
+    request: RequestCancel,
+    Body(body): Body<dto::Aside>,
+) -> HttpResult {
+    let response = state.encoder.reserve_mutation()?;
+    let context = dto::context(body.session_id, body.request_id);
+    let request_id = context.request_id.clone();
+    let mut result = state
+        .sessions
+        .aside(context, body.content, request.token.clone())
+        .await
+        .map_err(|error| match error.kind {
+            ErrorKind::Cancelled if !request.token.is_cancelled() => {
+                HttpError::new(StatusCode::CONFLICT, error.detail)
+            }
+            _ => HttpError::missing_session(error),
+        })?;
+    result.insert("request_id".to_owned(), Value::String(request_id));
+    response.json(with_ok(result)).await
+}
