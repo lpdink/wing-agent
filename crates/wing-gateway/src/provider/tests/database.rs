@@ -1,0 +1,361 @@
+use rusqlite::{Connection, params};
+
+use crate::boundary::{
+    model::{CachePart, CacheSource},
+    provider::CacheObservation,
+    storage::SqliteJob,
+};
+
+use super::*;
+
+pub(super) struct TestDb(pub(super) Arc<Mutex<Connection>>);
+
+#[async_trait]
+impl Database for TestDb {
+    async fn execute(&self, job: SqliteJob, cancel: &CancellationToken) -> Result<()> {
+        let db = self.0.clone();
+        let cancel = cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut db = db.lock().unwrap();
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            job(&mut db)
+        })
+        .await
+        .unwrap()
+    }
+}
+
+fn init(path: &std::path::Path) -> Arc<TestDb> {
+    let conn = Connection::open(path).unwrap();
+    let source = include_str!("../../../../../libs/core/wing/db/migrations.py");
+    for (index, sql) in source.split("\"\"\"").skip(3).step_by(2).enumerate() {
+        conn.execute_batch(sql).unwrap();
+        conn.pragma_update(None, "user_version", index as i64 + 1)
+            .unwrap();
+    }
+    Arc::new(TestDb(Arc::new(Mutex::new(conn))))
+}
+
+pub(super) fn cache_part(label: &str, text: &str) -> CachePart {
+    fingerprint::part(label.into(), &json!(text))
+}
+
+pub(super) fn observation(
+    session: &str,
+    purpose: &str,
+    parts: Vec<CachePart>,
+    prompt: u64,
+    cached: u64,
+) -> CacheObservation {
+    CacheObservation {
+        session_id: session.into(),
+        parts,
+        purpose: purpose.into(),
+        model: "model".into(),
+        provider: "test-provider".into(),
+        prompt_tokens: prompt,
+        cached_tokens: cached,
+        advance_head: !purpose.starts_with("aside:"),
+    }
+}
+
+#[tokio::test]
+async fn cache_observations_survive_reopen_and_explain_branches() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("wing.db");
+    let db = init(&path);
+    let ledger = cache_ledger(db.clone());
+    let cancel = CancellationToken::new();
+    let system = cache_part("system:base", "instruction");
+    let mut first = cache_part("rules:/rules.md", "first rule");
+    first.source = Some(CacheSource {
+        path: "/rules.md".into(),
+        mtime: Some("2026-01-01T12:00:00".into()),
+        size: Some(10),
+    });
+    assert!(
+        ledger
+            .record(
+                observation("s", "aside:btw", vec![system.clone()], 1100, 0),
+                &cancel
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        ledger
+            .record(observation("s", "main", vec![], 0, 0), &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut main = vec![system.clone(), first.clone()];
+    let cold = ledger
+        .record(observation("s", "main", main.clone(), 1200, 0), &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cold["verdict"], "cold");
+    let mut leaf = main.clone();
+    leaf.push(cache_part("history:-:user", "aside"));
+    for _ in 0..2 {
+        let row = ledger
+            .record(
+                observation("s", "aside:btw", leaf.clone(), 1300, 1200),
+                &cancel,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row["expected"], 1200);
+    }
+    main.push(cache_part("history:new:user", "question"));
+    let row = ledger
+        .record(observation("s", "main", main.clone(), 1500, 1000), &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row["verdict"], "block_granularity");
+    assert_eq!(row["expected"], 1200);
+    let row = ledger
+        .record(observation("s", "main", main.clone(), 1500, 0), &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row["verdict"], "provider_underdelivered");
+    let mut changed = cache_part("rules:/rules.md", "different rule");
+    changed.source = first.source.clone();
+    main[1] = changed;
+    let row = ledger
+        .record(observation("s", "main", main.clone(), 1500, 0), &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row["verdict"], "prefix_broken");
+    assert_eq!(row["diverged"], "rules:/rules.md");
+    assert_eq!(
+        ledger.report("different", 20, &cancel).await.unwrap()["summary"]["actual_rate"],
+        Value::Null
+    );
+    let whole = ledger.report("s", 100, &cancel).await.unwrap();
+    assert_eq!(whole["summary"]["calls"], 6);
+    let summary = ledger.report("s", 1, &cancel).await.unwrap();
+    assert_eq!(summary["summary"], whole["summary"]);
+    assert_eq!(summary["calls"].as_array().unwrap().len(), 1);
+    let fork = &summary["forks"][0];
+    assert_eq!(fork["blame"], "external");
+    assert_eq!(fork["kind"], "modify");
+    assert_eq!(fork["avoidable"], true);
+    assert_eq!(fork["detail"]["path"], "/rules.md");
+    assert_ne!(fork["detail"]["sha_before"], fork["detail"]["sha_after"]);
+    drop(ledger);
+    drop(db);
+    let db = Arc::new(TestDb(Arc::new(Mutex::new(
+        Connection::open(path).unwrap(),
+    ))));
+    let ledger = cache_ledger(db.clone());
+    assert_eq!(ledger.report("s", 100, &cancel).await.unwrap(), whole);
+    db.0.lock()
+        .unwrap()
+        .execute("UPDATE cache_call SET ts_ms=1 WHERE session_id='s'", [])
+        .unwrap();
+    let row = ledger
+        .record(observation("s", "main", main, 1500, 1500), &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row["verdict"], "cold_expired");
+    ledger.clear("s", &cancel).await.unwrap();
+    assert_eq!(
+        ledger.report("s", 20, &cancel).await.unwrap()["summary"]["calls"],
+        0
+    );
+}
+
+#[tokio::test]
+async fn cache_head_survives_leaf_window_and_corrupt_snapshot_recovers() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = init(&temp.path().join("wing.db"));
+    let ledger = cache_ledger(db.clone());
+    let cancel = CancellationToken::new();
+    let initial = cache_part("history:u:user", "original");
+    let first = vec![initial.clone()];
+    ledger
+        .record(observation("s", "main", first.clone(), 700, 0), &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let leaf = vec![initial, cache_part("history:-:user", "leaf")];
+    for _ in 0..202 {
+        ledger
+            .record(
+                observation("s", "aside:btw", leaf.clone(), 900, 700),
+                &cancel,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let count: i64 =
+        db.0.lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM cache_call", [], |row| row.get(0))
+            .unwrap();
+    assert_eq!(count, 201);
+    let report = ledger.report("s", 250, &cancel).await.unwrap();
+    assert_eq!(report["calls"][200]["purpose"], "main");
+    let row = ledger
+        .record(observation("s", "main", first.clone(), 700, 700), &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row["verdict"], "hit");
+    db.0.lock()
+        .unwrap()
+        .execute("UPDATE cache_head SET segments=x'006768'", [])
+        .unwrap();
+    let different = vec![cache_part("history:new:user", "change")];
+    let row = ledger
+        .record(observation("s", "main", different.clone(), 1, 0), &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row["verdict"], "prefix_broken");
+    assert_eq!(row["diverged"], "");
+    let row = ledger
+        .record(observation("s", "main", different, 1, 1), &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row["verdict"], "hit");
+    db.0.lock()
+        .unwrap()
+        .execute(
+            "UPDATE cache_call SET cached=? WHERE id=(SELECT max(id) FROM cache_call)",
+            params!["corrupt"],
+        )
+        .unwrap();
+    let report = ledger.report("s", 10, &cancel).await.unwrap();
+    assert_eq!(report["summary"]["calls"], 199);
+}
+
+#[tokio::test]
+async fn cache_record_and_clear_only_acknowledge_after_commit() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("wing.db");
+    let db = init(&path);
+    let ledger = cache_ledger(db.clone());
+    let cancel = CancellationToken::new();
+    db.0.lock().unwrap().execute_batch("PRAGMA foreign_keys=ON;
+        CREATE TABLE parents (id INTEGER PRIMARY KEY);
+        CREATE TABLE children (parent INTEGER REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED);
+        CREATE TRIGGER failing_commit AFTER INSERT ON cache_call BEGIN INSERT INTO children VALUES (2); END;").unwrap();
+    let sample = || {
+        observation(
+            "s",
+            "main",
+            vec![cache_part("system:base", "prompt")],
+            300,
+            0,
+        )
+    };
+    assert!(ledger.record(sample(), &cancel).await.is_err());
+    let conn = Connection::open(&path).unwrap();
+    for table in ["cache_call", "cache_head", "children"] {
+        let count: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+    db.0.lock().unwrap().execute_batch("DROP TRIGGER failing_commit;
+        CREATE TRIGGER failing_head BEFORE INSERT ON cache_head BEGIN SELECT RAISE(ABORT, 'head failed'); END;").unwrap();
+    assert!(ledger.record(sample(), &cancel).await.is_err());
+    assert_eq!(
+        ledger.report("s", 20, &cancel).await.unwrap()["summary"]["calls"],
+        0
+    );
+    db.0.lock().unwrap().execute_batch("DROP TRIGGER failing_head;
+        CREATE TRIGGER failing_clear BEFORE DELETE ON cache_head BEGIN SELECT RAISE(ABORT, 'clear failed'); END;").unwrap();
+    assert!(ledger.record(sample(), &cancel).await.unwrap().is_some());
+    assert!(ledger.clear("s", &cancel).await.is_err());
+    assert_eq!(
+        ledger.report("s", 20, &cancel).await.unwrap()["summary"]["calls"],
+        1
+    );
+    cancel.cancel();
+    assert_eq!(
+        ledger.report("s", 20, &cancel).await.unwrap_err().kind,
+        ErrorKind::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn cache_fork_retains_removed_source_and_known_prefix_cost() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = init(&temp.path().join("wing.db"));
+    let ledger = cache_ledger(db.clone());
+    let cancel = CancellationToken::new();
+    let root = cache_part("history:root:user", "root");
+    let child = cache_part("history:suffix:user", "suffix");
+    let mut script = cache_part("rules:/old", "rule");
+    script.source = Some(CacheSource {
+        path: "/old".into(),
+        mtime: None,
+        size: None,
+    });
+    let stable = vec![root.clone(), child.clone()];
+    ledger
+        .record(observation("s", "main", stable.clone(), 1000, 0), &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    ledger
+        .record(
+            observation("s", "compact", vec![root.clone()], 0, 0),
+            &cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let result = ledger
+        .record(observation("s", "main", stable.clone(), 2000, 0), &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result["verdict"], "prefix_broken");
+    assert_eq!(result["diverged"], child.label);
+    let report = ledger.report("s", 20, &cancel).await.unwrap();
+    assert_eq!(report["forks"][0]["kind"], "insert");
+    assert_eq!(report["forks"][0]["blame"], "compact");
+    assert_eq!(report["forks"][0]["tokens_lost"], 571);
+    ledger
+        .record(
+            observation("remove", "main", vec![root.clone(), script], 1, 0),
+            &cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    ledger
+        .record(observation("remove", "main", vec![root], 1, 0), &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let report = ledger.report("remove", 20, &cancel).await.unwrap();
+    assert_eq!(report["forks"][0]["kind"], "remove");
+    assert_eq!(report["forks"][0]["detail"]["path"], "/old");
+    assert_eq!(report["forks"][0]["detail"]["sha_after"], Value::Null);
+    assert_eq!(
+        ledger
+            .record(observation("s", "main", stable, u64::MAX, 0), &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidInput
+    );
+}
