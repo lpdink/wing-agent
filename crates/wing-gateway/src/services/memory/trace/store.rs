@@ -65,12 +65,18 @@ impl Store {
         op: impl FnOnce(&Connection, &str) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let root = self.root.clone();
+        let query_cancel = cancel.clone();
         self.memory
             .execute(cancel, move |db| {
-                sql::transaction(db, writing, |tx| {
+                let operation = |tx: &Connection| {
                     schema::check_current(tx)?;
                     op(tx, &root)
-                })
+                };
+                if writing {
+                    sql::transaction(db, true, operation)
+                } else {
+                    sql::read_transaction(db, query_cancel, operation)
+                }
             })
             .await
     }
@@ -165,32 +171,39 @@ impl Store {
             if let Some(cursor) = cursor {
                 let offset = i64::try_from(cursor.point.offset).map_err(|_| offset_limit())?;
                 let pending = i64::try_from(cursor.pending.offset).map_err(|_| offset_limit())?;
-                db.execute(
-                    &format!(
-                        "INSERT OR REPLACE INTO trace_cursors (root, session_id, {CURSOR})
+                let written = db
+                    .execute(
+                        &format!(
+                            "INSERT OR REPLACE INTO trace_cursors (root, session_id, {CURSOR})
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                    ),
-                    params![
-                        root,
-                        id.as_ref(),
-                        offset,
-                        cursor.point.prefix,
-                        cursor.version,
-                        cursor.lineage,
-                        cursor.settled,
-                        cursor.paused,
-                        cursor.rejected_version,
-                        pending,
-                        cursor.pending.prefix,
-                        cursor.counts.bad,
-                        cursor.counts.unmatched,
-                        cursor.counts.model_known,
-                        cursor.counts.model_total,
-                        cursor.counts.workspace_known,
-                        cursor.counts.workspace_total
-                    ],
-                )
-                .map_err(sql::sqlite)?;
+                        ),
+                        params![
+                            root,
+                            id.as_ref(),
+                            offset,
+                            cursor.point.prefix,
+                            cursor.version,
+                            cursor.lineage,
+                            cursor.settled,
+                            cursor.paused,
+                            cursor.rejected_version,
+                            pending,
+                            cursor.pending.prefix,
+                            cursor.counts.bad,
+                            cursor.counts.unmatched,
+                            cursor.counts.model_known,
+                            cursor.counts.model_total,
+                            cursor.counts.workspace_known,
+                            cursor.counts.workspace_total
+                        ],
+                    )
+                    .map_err(sql::sqlite)?;
+                if written != 1 || load(db, root, &id)? != cursor {
+                    return Err(GatewayError::new(
+                        ErrorKind::Unavailable,
+                        "Trace cursor update did not install its checkpoint.",
+                    ));
+                }
             }
             Ok(())
         })

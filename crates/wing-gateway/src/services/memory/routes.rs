@@ -10,6 +10,7 @@ use axum::{
 };
 use indexmap::IndexMap;
 use serde_json::{Value, json, value::RawValue};
+use tokio::sync::Semaphore;
 
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, services::MemoryAccess,
@@ -29,6 +30,7 @@ pub fn routes(memory: Arc<dyn MemoryAccess>) -> Router<()> {
 struct MemoryRoutes {
     port: Arc<dyn MemoryAccess>,
     counters: Option<Arc<ReadCounters>>,
+    bodies: Arc<Semaphore>,
 }
 
 impl MemoryRoutes {
@@ -65,7 +67,11 @@ pub(in crate::services) fn observed_routes(
             "/api/memory/{id}",
             get(get_one).patch(update).delete(delete),
         )
-        .with_state(MemoryRoutes { port, counters })
+        .with_state(MemoryRoutes {
+            port,
+            counters,
+            bodies: Arc::new(Semaphore::new(BODY_CAPACITY)),
+        })
 }
 
 struct HttpError(StatusCode, &'static str, String);
@@ -128,6 +134,7 @@ enum Body {
     Origin,
 }
 
+pub(super) const BODY_CAPACITY: usize = 8;
 const PYTHON_INTEGER_DIGITS: usize = 4300;
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -217,7 +224,13 @@ fn validate_body(body: &Document, shape: Body, page: &Pagination) -> Result<(), 
     }
 }
 
-async fn body(request: Request, shape: Body) -> Result<Document, HttpError> {
+async fn body(memory: &MemoryRoutes, request: Request, shape: Body) -> Result<Document, HttpError> {
+    let slot = memory.bodies.clone().try_acquire_owned().map_err(|_| {
+        HttpError::from(GatewayError::new(
+            ErrorKind::Overloaded,
+            "Memory request body capacity reached. Retry shortly.",
+        ))
+    })?;
     let content_type = request
         .headers()
         .get(CONTENT_TYPE)
@@ -245,13 +258,37 @@ async fn body(request: Request, shape: Body) -> Result<Document, HttpError> {
                 HttpError::validation("There was an error parsing the body")
             }
         })?;
+    let cancel = CancellationToken::new();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        parse_body(&bytes, shape, &cancel)
+    })
+    .await
+    .map_err(|_| HttpError::from(super::unavailable()))?
+}
+
+fn check_cancel(cancel: &CancellationToken) -> Result<(), HttpError> {
+    if cancel.is_cancelled() {
+        Err(super::cancelled().into())
+    } else {
+        Ok(())
+    }
+}
+
+fn parse_body(
+    bytes: &[u8],
+    shape: Body,
+    cancel: &CancellationToken,
+) -> Result<Document, HttpError> {
+    check_cancel(cancel)?;
     if bytes.is_empty() {
         return Err(HttpError::validation("Field required"));
     }
     let raw: &RawValue =
-        serde_json::from_slice(&bytes).map_err(|_| HttpError::validation("JSON decode error"))?;
+        serde_json::from_slice(bytes).map_err(|_| HttpError::validation("JSON decode error"))?;
     let (mut document, page) = match raw.get().as_bytes()[0] {
-        b'{' => parse_object(raw, shape)?,
+        b'{' => parse_object(raw, shape, cancel)?,
         b'n' => return Err(HttpError::validation("Field required")),
         _ => {
             return Err(HttpError::validation(
@@ -259,6 +296,7 @@ async fn body(request: Request, shape: Body) -> Result<Document, HttpError> {
             ));
         }
     };
+    check_cancel(cancel)?;
     validate_body(&document, shape, &page)?;
     let limit_overflow = page.limit == PageField::IntegerOverflow;
     let offset_overflow = page.offset == PageField::IntegerOverflow;
@@ -268,12 +306,17 @@ async fn body(request: Request, shape: Body) -> Result<Document, HttpError> {
     Ok(document)
 }
 
-fn parse_object(raw: &RawValue, shape: Body) -> Result<(Document, Pagination), HttpError> {
+fn parse_object(
+    raw: &RawValue,
+    shape: Body,
+    cancel: &CancellationToken,
+) -> Result<(Document, Pagination), HttpError> {
     let fields: IndexMap<String, &RawValue> =
         serde_json::from_str(raw.get()).map_err(|_| HttpError::validation("JSON decode error"))?;
     let mut pagination = Pagination::default();
     let mut document = Document::new();
     for (key, raw) in fields {
+        check_cancel(cancel)?;
         let token = raw.get();
         let digits = token.strip_prefix('-').unwrap_or(token);
         let integer = digits.bytes().all(|byte| byte.is_ascii_digit());
@@ -316,7 +359,7 @@ async fn create(
     State(memory): State<MemoryRoutes>,
     request: Request,
 ) -> Result<(StatusCode, Json<Value>), HttpError> {
-    let options = body(request, Body::Create).await?;
+    let options = body(&memory, request, Body::Create).await?;
     let created = memory
         .port
         .write("create", options, &CancellationToken::new())
@@ -328,7 +371,7 @@ async fn list(
     State(memory): State<MemoryRoutes>,
     request: Request,
 ) -> Result<Json<Document>, HttpError> {
-    let options = body(request, Body::List).await?;
+    let options = body(&memory, request, Body::List).await?;
     Ok(Json(memory.query(options, false).await?))
 }
 
@@ -336,7 +379,7 @@ async fn search(
     State(memory): State<MemoryRoutes>,
     request: Request,
 ) -> Result<Json<Document>, HttpError> {
-    let options = body(request, Body::Search).await?;
+    let options = body(&memory, request, Body::Search).await?;
     Ok(Json(memory.query(options, false).await?))
 }
 
@@ -348,10 +391,10 @@ async fn invalid_static_id() -> HttpError {
     invalid_decimal_id()
 }
 
-async fn invalid_static_patch(request: Request) -> HttpError {
+async fn invalid_static_patch(State(memory): State<MemoryRoutes>, request: Request) -> HttpError {
     patch_error(
         invalid_decimal_id(),
-        body(request, Body::Update).await.err(),
+        body(&memory, request, Body::Update).await.err(),
     )
 }
 
@@ -381,7 +424,7 @@ async fn update(
     Path(id): Path<String>,
     request: Request,
 ) -> Result<Json<Value>, HttpError> {
-    let options = body(request, Body::Update).await;
+    let options = body(&memory, request, Body::Update).await;
     let options = match id_field(&id) {
         Ok(id) => {
             let mut options = options?;

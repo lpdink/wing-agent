@@ -62,7 +62,7 @@ impl Work {
             .is_some_and(|batch| batch.started || batch.uncertain)
     }
 
-    fn uncertain(&self) -> bool {
+    pub(super) fn uncertain(&self) -> bool {
         self.batch.as_ref().is_some_and(|batch| batch.uncertain)
     }
 }
@@ -79,7 +79,8 @@ pub(super) struct Outcome {
     pub work: Option<Work>,
     pub issue: Option<Issue>,
     pub deferred: bool,
-    pub paused: Option<bool>,
+    pub paused: Option<(bool, bool)>,
+    pub reload_diagnostics: bool,
     pub counts: Counts,
 }
 
@@ -106,6 +107,7 @@ impl Worker {
             issue: None,
             deferred: false,
             paused: None,
+            reload_diagnostics: false,
             counts: Counts::default(),
         };
         let mut attempt = Attempt {
@@ -126,26 +128,50 @@ impl Worker {
         if let Err(error) = result {
             let cursor = work.as_ref().map(|work| &work.cursor).or(cursor.as_ref());
             if let Some(cursor) = cursor {
-                outcome.paused = Some(cursor.paused);
+                outcome.paused.get_or_insert((cursor.paused, cursor.paused));
             }
             match error.kind {
                 ErrorKind::Cancelled if cancel.is_cancelled() => {}
                 ErrorKind::HistoryChanged | ErrorKind::HistoryShrank | ErrorKind::Conflict
                     if cursor.is_some() =>
                 {
-                    let mut cursor = cursor.expect("known checkpoint").clone();
-                    cursor.paused = true;
-                    cursor.rejected_version = Some(rejected);
-                    match self
+                    let before = cursor.expect("known checkpoint").clone();
+                    let mut paused = before.clone();
+                    paused.paused = true;
+                    paused.rejected_version = Some(rejected);
+                    let committed = self
                         .store
-                        .commit(id.clone(), Some(cursor), Arc::from([]), cancel)
-                        .await
-                    {
-                        Ok(()) => {
-                            outcome.paused = Some(true);
+                        .commit(id.clone(), Some(paused.clone()), Arc::from([]), cancel)
+                        .await;
+                    let uncertain = committed
+                        .as_ref()
+                        .is_err_and(|error| error.kind == ErrorKind::WriteUncertain);
+                    let confirmed = match committed {
+                        Ok(()) => Ok(true),
+                        Err(error) if error.kind == ErrorKind::WriteUncertain => {
+                            self.store
+                                .confirm(
+                                    id.clone(),
+                                    before.clone(),
+                                    Some(paused),
+                                    Arc::from([]),
+                                    &CancellationToken::new(),
+                                )
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    match confirmed {
+                        Ok(true) => {
+                            outcome.paused = Some((before.paused, true));
                             tracing::warn!(session_id = %id, kind = ?error.kind, "trace source paused");
                         }
+                        Ok(false) => {
+                            outcome.issue = Some(Issue::Retry(ErrorKind::Unavailable));
+                            retain_accepted(&mut work, &mut outcome);
+                        }
                         Err(error) => {
+                            outcome.reload_diagnostics = uncertain;
                             retry(&mut outcome, error);
                             retain_accepted(&mut work, &mut outcome);
                         }
@@ -192,7 +218,7 @@ impl Worker {
                 return Err(request::invalid("Invalid trace session id."));
             }
             let cursor = self.store.load(id.clone(), cancel).await?;
-            outcome.paused = Some(cursor.paused);
+            outcome.paused = Some((cursor.paused, cursor.paused));
             *loaded = Some(cursor.clone());
             let Some(mut reader) = self.source.open_reader(id, cancel).await? else {
                 if (cursor.point.offset > 0 || cursor.pending.offset > 0)
@@ -244,7 +270,7 @@ impl Worker {
         }
         let work = active.as_mut().expect("active work installed");
         rejected.clone_from(&work.reader.version().key);
-        outcome.paused = Some(work.cursor.paused);
+        outcome.paused = Some((work.cursor.paused, work.cursor.paused));
         if work.verify_pending && !self.verify(id, work, cancel).await? {
             retain(active, outcome);
             return Ok(());
@@ -353,7 +379,8 @@ impl Worker {
             work: None,
             issue: None,
             deferred: false,
-            paused: Some(work.cursor.paused),
+            paused: Some((work.cursor.paused, work.cursor.paused)),
+            reload_diagnostics: false,
             counts: Counts::default(),
         };
         let cancel = CancellationToken::new();
@@ -448,7 +475,9 @@ impl Worker {
             }
             work.cursor = next;
         }
-        outcome.paused = Some(work.cursor.paused);
+        if let Some((_, after)) = &mut outcome.paused {
+            *after = work.cursor.paused;
+        }
         Ok(())
     }
 
