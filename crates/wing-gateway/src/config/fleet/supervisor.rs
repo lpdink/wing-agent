@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    io,
     panic::AssertUnwindSafe,
     path::PathBuf,
     sync::{Arc, Mutex, RwLock},
@@ -235,22 +236,42 @@ struct Actor {
     workers: BTreeMap<String, Worker>,
 }
 
+enum Work {
+    Configure(Reconcile),
+    Refresh(Refresh),
+}
+
 impl Actor {
     async fn run(mut self, mut pending: Receivers) {
-        loop {
-            tokio::select! {
-                biased;
-                () = self.stop.cancelled() => break,
-                request = pending.configuration.recv() => {
-                    let Some(Reconcile { settings, reply }) = request else { break };
-                    self.settings = settings;
-                    let result = self.reconcile(self.settings.clone()).await;
-                    let _ = reply.send(result);
+        let mut queued = None;
+        while !self.stop.is_cancelled() {
+            let work = if let Some(config) = queued.take() {
+                Some(Work::Configure(config))
+            } else {
+                tokio::select! {
+                    biased;
+                    () = self.stop.cancelled() => break,
+                    request = pending.configuration.recv() => request.map(Work::Configure),
+                    refresh = pending.refreshes.recv() => refresh.map(Work::Refresh),
                 }
-                refresh = pending.refreshes.recv() => {
-                    let Some(reply) = refresh else { break };
-                    let result = self.reconcile(self.settings.clone()).await.map(|()| {
-                        self.workers.values().map(|worker| worker.host.probe()).collect()
+            };
+            let Some(work) = work else { break };
+            if let Work::Configure(request) = &work {
+                self.settings.clone_from(&request.settings);
+            }
+            let result = self
+                .reconcile(&mut pending.configuration, &mut queued)
+                .await;
+            match work {
+                Work::Configure(request) => {
+                    let _ = request.reply.send(result);
+                }
+                Work::Refresh(reply) => {
+                    let result = result.map(|()| {
+                        self.workers
+                            .values()
+                            .map(|worker| worker.host.probe())
+                            .collect()
                     });
                     let _ = reply.send(result);
                 }
@@ -261,27 +282,22 @@ impl Actor {
         join_workers(std::mem::take(&mut self.workers).into_values().collect()).await;
     }
 
-    async fn reconcile(&mut self, settings: Option<Arc<Settings>>) -> boundary::Result<()> {
+    async fn reconcile(
+        &mut self,
+        commands: &mut mpsc::Receiver<Reconcile>,
+        next: &mut Option<Reconcile>,
+    ) -> boundary::Result<()> {
         let mut desired = Vec::new();
         let mut interval = Duration::ZERO;
-        if let Some(settings) = settings.clone() {
+        if let Some(settings) = self.settings.clone() {
             interval = settings.interval();
             let config = self.ssh_config.clone();
-            desired =
-                tokio::task::spawn_blocking(move || discovery::hosts(config.as_deref(), &settings))
-                    .await
-                    .map_err(|error| {
-                        GatewayError::new(
-                            ErrorKind::Internal,
-                            format!("Fleet discovery stopped: {error}"),
-                        )
-                    })?
-                    .map_err(|error| {
-                        GatewayError::new(
-                            ErrorKind::Unavailable,
-                            format!("Fleet discovery failed: {error}"),
-                        )
-                    })?;
+            let cancel = self.stop.child_token();
+            let scan_stop = cancel.clone();
+            let scan = tokio::task::spawn_blocking(move || {
+                discovery::discover(config.as_deref(), &settings, &scan_stop)
+            });
+            desired = finish_discovery(scan, &self.stop, &cancel, commands, next).await?;
         }
         if self.stop.is_cancelled() {
             return Err(closing());
@@ -315,13 +331,9 @@ impl Actor {
         *self.hosts.write().unwrap() = visible;
         for host in new {
             let ssh = self.ssh.clone();
-            let config = self.ssh_config.clone();
             let worker_host = host.clone();
             let job = tokio::spawn(async move {
-                supervise_worker(&worker_host, || {
-                    watch_host(&worker_host, &ssh, config.as_deref())
-                })
-                .await;
+                supervise_worker(&worker_host, || watch_host(&worker_host, &ssh)).await;
             });
             self.workers
                 .insert(host.spec.alias.clone(), Worker { host, job });
@@ -329,6 +341,31 @@ impl Actor {
         join_workers(retired).await;
         Ok(())
     }
+}
+
+async fn finish_discovery(
+    mut job: JoinHandle<io::Result<Vec<HostSpec>>>,
+    stop: &CancellationToken,
+    scan: &CancellationToken,
+    commands: &mut mpsc::Receiver<Reconcile>,
+    next: &mut Option<Reconcile>,
+) -> boundary::Result<Vec<HostSpec>> {
+    let result = tokio::select! {
+        biased;
+        () = stop.cancelled() => Err(closing()),
+        request = commands.recv() => {
+            *next = request;
+            Err(GatewayError::new(ErrorKind::Conflict, "Fleet discovery superseded by configuration"))
+        }
+        result = &mut job => return result
+            .map_err(|error| GatewayError::new(ErrorKind::Internal, format!("Fleet discovery stopped: {error}")))?
+            .map_err(|error| GatewayError::new(ErrorKind::Unavailable, format!("Fleet discovery failed: {error}"))),
+    };
+    scan.cancel();
+    if let Err(error) = job.await {
+        tracing::error!(%error, "Could not join cancelled Fleet discovery");
+    }
+    result
 }
 
 async fn join_workers(workers: Vec<Worker>) {
@@ -544,7 +581,7 @@ async fn supervise_worker<F: Future<Output = ()>>(host: &Host, mut run: impl FnM
     }
 }
 
-async fn watch_host(host: &Host, ssh: &std::path::Path, config: Option<&std::path::Path>) {
+async fn watch_host(host: &Host, ssh: &std::path::Path) {
     let mut requested = host.requested.subscribe();
     let mut failures = 0;
     let mut reported = None;
@@ -555,7 +592,7 @@ async fn watch_host(host: &Host, ssh: &std::path::Path, config: Option<&std::pat
             state.status = HostStatus::Connecting;
             state.error = None;
         }
-        let (probe, error) = match ssh::open(ssh, config, &host.spec, &host.stop).await {
+        let (probe, error) = match ssh::open(ssh, &host.spec, &host.stop).await {
             Ok(mut tunnel) => {
                 let target = Arc::new(Target {
                     port: tunnel.port,
