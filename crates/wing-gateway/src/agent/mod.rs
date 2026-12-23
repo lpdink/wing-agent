@@ -1,5 +1,6 @@
 //! Session-owned agent turn execution and model request projection.
 
+pub mod compact;
 mod control;
 mod history;
 mod prompt;
@@ -63,11 +64,11 @@ struct Runtime {
     memory: Option<Arc<dyn MemoryAccess>>,
     tools: Arc<[ToolDefinition]>,
     prompt: prompt::Prompt,
-    history_bytes: usize,
-    prompt_tokens: Option<u64>,
     steer: bool,
     reload: bool,
     fenced: bool,
+    window: compact::Window,
+    compaction: compact::Compaction,
 }
 
 #[async_trait]
@@ -77,6 +78,25 @@ impl AgentFactory for Factory {
         session: AgentSession,
         cancel: &CancellationToken,
     ) -> Result<Box<dyn Agent>> {
+        Ok(Box::new(self.open_runtime(session, None, cancel).await?))
+    }
+
+    async fn aside(&self, _: AsideRequest, cancel: CancellationToken) -> Result<Document> {
+        check_cancel(&cancel)?;
+        Err(GatewayError::new(
+            ErrorKind::Unavailable,
+            "aside is unavailable in this agent implementation",
+        ))
+    }
+}
+
+impl Factory {
+    async fn open_runtime(
+        &self,
+        session: AgentSession,
+        owner: Option<Arc<dyn compact::HistoryOwner>>,
+        cancel: &CancellationToken,
+    ) -> Result<Runtime> {
         check_cancel(cancel)?;
         let config = self.deps.config.snapshot()?;
         let steer = config
@@ -105,26 +125,16 @@ impl AgentFactory for Factory {
             memory: session.memory,
             tools,
             prompt,
-            history_bytes: 0,
-            prompt_tokens: None,
             steer,
             reload: false,
             fenced: false,
+            window: compact::Window::default(),
+            compaction: compact::Compaction::with_owner(owner),
         };
         runtime.install_history(history, cancel).await?;
-        Ok(Box::new(runtime))
+        Ok(runtime)
     }
 
-    async fn aside(&self, _: AsideRequest, cancel: CancellationToken) -> Result<Document> {
-        check_cancel(&cancel)?;
-        Err(GatewayError::new(
-            ErrorKind::Unavailable,
-            "aside is unavailable in this agent implementation",
-        ))
-    }
-}
-
-impl Factory {
     fn resolve_tools(&self, settings: &AgentSettings) -> Result<Arc<[ToolDefinition]>> {
         if settings.tool_refs.len() > MAX_TOOL_DEFINITIONS {
             return Err(GatewayError::new(
@@ -202,8 +212,7 @@ impl Agent for Runtime {
         if self.reload {
             let reload = async {
                 check_cancel(&cancel)?;
-                let history = self.journal.reload(&cancel).await?;
-                self.install_history(history, &cancel).await?;
+                self.sync_confirmed_tail(&cancel).await?;
                 check_cancel(&cancel)
             }
             .await;
@@ -212,6 +221,9 @@ impl Agent for Runtime {
                     self.publish_dropped(&input.context, &input.messages);
                 }
                 if error.kind == ErrorKind::Cancelled && cancel.is_cancelled() {
+                    if let Err(error) = self.stop_compaction(&input.context, true).await {
+                        self.publish_failure(&input.context, &error);
+                    }
                     return self.interrupted();
                 }
                 self.publish_failure(&input.context, &error);
@@ -228,6 +240,11 @@ impl Agent for Runtime {
         let context = input.context.clone();
         let work = self.run(&mut input, &mut turn, &cancel).await;
         self.control.set_progress(None);
+        if cancel.is_cancelled()
+            && let Err(error) = self.stop_compaction(&context, true).await
+        {
+            self.publish_failure(&context, &error);
+        }
         match work {
             Ok(End::Interrupted) => self.interrupted(),
             Ok(End::Success) => self.settle(&context, turn, "success", None).await,
@@ -269,22 +286,35 @@ impl Agent for Runtime {
 
     async fn compact(
         &mut self,
-        _: RequestContext,
-        _: Option<String>,
+        context: RequestContext,
+        instruction: Option<String>,
         cancel: CancellationToken,
     ) -> Result<Document> {
-        check_cancel(&cancel)?;
-        Err(GatewayError::new(
-            ErrorKind::Unavailable,
-            "context compaction is unavailable in this agent implementation",
-        ))
+        let result = self.manual_compact(&context, instruction, &cancel).await;
+        match result {
+            Err(error) if error.kind == ErrorKind::Cancelled => Err(GatewayError::new(
+                ErrorKind::Conflict,
+                "compaction interrupted",
+            )),
+            Err(error) if error.kind == ErrorKind::WriteUncertain => {
+                self.fenced = true;
+                self.control.set_request(None);
+                self.publish_failure(&context, &error);
+                Err(error)
+            }
+            other => other,
+        }
     }
 
-    async fn close(self: Box<Self>) -> Result<()> {
+    async fn close(mut self: Box<Self>) -> Result<()> {
         self.control.set_request(None);
         self.control.set_progress(None);
-        // Agent's exclusive owner waits for run_turn before close can obtain the handle.
-        Ok(())
+        let context = RequestContext {
+            session_id: self.control.session_id.clone(),
+            request_id: String::new(),
+            client_id: None,
+        };
+        self.stop_compaction(&context, false).await
     }
 }
 
@@ -340,15 +370,7 @@ impl Runtime {
         history: Hydrated,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let system = self.prompt.message();
-        let messages = compute(&self.factory.workers, cancel, move || {
-            Ok(std::iter::once(system).chain(history.messages).collect())
-        })
-        .await?;
-        self.prompt_tokens = history.prompt_tokens;
-        self.history_bytes = history.bytes;
-        self.install_prefix(messages);
-        Ok(())
+        self.install_compaction_state(history, cancel).await
     }
 
     fn install_prefix(&self, messages: Arc<[ModelMessage]>) {
@@ -388,9 +410,10 @@ impl Runtime {
                 return Err(error);
             }
         };
-        self.publish_input(initial)?;
+        let mut just_compacted = self.publish_input(&input.context, initial).await?;
         input.messages.clear();
         let context = input.context.clone();
+        let mut overflow_recovered = false;
         loop {
             if cancel.is_cancelled() {
                 return Ok(End::Interrupted);
@@ -398,8 +421,39 @@ impl Runtime {
             if !self.can_call(turn.rounds) {
                 return Ok(End::MaxTurns);
             }
-            self.check_context_budget()?;
-            let mut generated = match self.generate_validated(&context, turn, cancel).await? {
+            self.prepare_window(&context, just_compacted, cancel)
+                .await?;
+            just_compacted = false;
+            let generated = match self.generate_validated(&context, turn, cancel).await {
+                Err(error) if !overflow_recovered && compact::is_context_overflow(&error) => {
+                    match self.recover_overflow(&context, &error, cancel).await {
+                        Ok(true) => {
+                            overflow_recovered = true;
+                            just_compacted = true;
+                            continue;
+                        }
+                        Ok(false) => return Err(error),
+                        Err(recovery)
+                            if matches!(
+                                recovery.kind,
+                                ErrorKind::Cancelled
+                                    | ErrorKind::WriteUncertain
+                                    | ErrorKind::Lagged
+                            ) =>
+                        {
+                            return Err(recovery);
+                        }
+                        Err(recovery) => {
+                            return Err(GatewayError::new(
+                                error.kind,
+                                format!("{error}; context recovery failed: {recovery}"),
+                            ));
+                        }
+                    }
+                }
+                other => other?,
+            };
+            let mut generated = match generated {
                 Generation::Complete(generated) => generated,
                 Generation::Interrupted(partial) => {
                     if !partial.blocks.is_empty() {
@@ -473,7 +527,7 @@ impl Runtime {
             }
             turn.rounds += 1;
             if executed {
-                self.steer(input, turn.rounds, cancel).await?;
+                just_compacted = self.steer(input, turn.rounds, cancel).await?;
             }
             self.publish_stats(&context);
             if !used_tools {
@@ -487,12 +541,12 @@ impl Runtime {
         input: &mut TurnInput,
         rounds: u64,
         cancel: &CancellationToken,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(batch) = input
             .reserve_steer(self.steer, self.can_call(rounds), cancel)
             .await?
         else {
-            return Ok(());
+            return Ok(false);
         };
         let result = self
             .commit_input(&input.context, batch.messages(), false, cancel)
@@ -514,7 +568,7 @@ impl Runtime {
         };
         let settlement = batch.settle(disposition).await;
         let result = match result {
-            Ok(events) => self.publish_input(events),
+            Ok(events) => self.publish_input(&input.context, events).await,
             Err(error) => Err(error),
         };
         if let Err(error) = settlement {
@@ -588,19 +642,49 @@ impl Runtime {
                 sender: message.sender,
             })
             .collect::<Vec<_>>();
-        let context = context.clone();
         let workspace = self.settings.workspace.clone();
-        let (events, records) = compute(&self.factory.workers, cancel, move || {
-            prepare_input(&context, &owned, workspace.as_deref(), initial)
-        })
-        .await?;
-        self.commit_messages(records, Append::Regular, cancel)
+        let context_for_input = context.clone();
+        let (mut events, records, input_tokens) =
+            compute(&self.factory.workers, cancel, move || {
+                let (events, records) =
+                    prepare_input(&context_for_input, &owned, workspace.as_deref(), initial)?;
+                let (_, tokens) = compact::project(&[Arc::new(records[0].clone())], None)?;
+                Ok((events, records, tokens))
+            })
             .await?;
+        if let Some(cut) = self
+            .pending_cut(context, input_tokens, false, cancel)
+            .await?
+        {
+            self.apply_pending(context, cut, records, cancel).await?;
+            events.compacted = true;
+        } else {
+            self.commit_messages(records, Append::Regular, cancel)
+                .await?;
+        }
         Ok(events)
     }
 
-    fn publish_input(&self, events: InputEvents) -> Result<()> {
-        self.publish_committed(std::iter::once(events.committed).chain(events.facts))
+    async fn publish_input(&self, context: &RequestContext, events: InputEvents) -> Result<bool> {
+        let ids = if events.compacted {
+            events.committed.fields["origin_request_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let published =
+            self.publish_committed(std::iter::once(events.committed).chain(events.facts));
+        if events.compacted {
+            self.refresh_history(context, compact::RefreshCause::Compaction, ids)
+                .await?;
+        }
+        published?;
+        Ok(events.compacted)
     }
 
     fn publish_committed(
@@ -647,37 +731,26 @@ impl Runtime {
         cancel: &CancellationToken,
     ) -> Result<()> {
         let current = self.control.request_snapshot()?.prefix.messages;
-        let previous = self.history_bytes;
-        let (records, messages, bytes) = compute(&self.factory.workers, cancel, move || {
-            let (mut projected, mut bytes) = (Vec::new(), previous);
-            for record in &records {
-                let Some(id) = record.get("uuid").and_then(Value::as_str) else {
-                    continue;
-                };
-                if record.get("role").and_then(Value::as_str) == Some("event") {
-                    continue;
-                }
-                let message = decode_message(record, id).map_err(|()| {
-                    GatewayError::new(ErrorKind::Internal, "could not project new history message")
-                })?;
-                bytes = bytes.saturating_add(document_bytes(record)?);
-                projected.push(message);
-            }
-            if bytes > history::MAX_HISTORY_BYTES {
-                return Err(GatewayError::new(
-                    ErrorKind::HistoryTooLarge,
-                    "agent context exceeds its byte budget",
-                ));
-            }
-            Ok((
-                records,
-                current.iter().cloned().chain(projected).collect(),
-                bytes,
-            ))
-        })
-        .await?;
+        let (records, raw, messages, estimate) =
+            compute(&self.factory.workers, cancel, move || {
+                let raw = records
+                    .iter()
+                    .filter(|row| row["role"] != "event")
+                    .cloned()
+                    .map(Arc::new)
+                    .collect::<Vec<_>>();
+                let (projected, estimate) = compact::project(&raw, None)?;
+                Ok((
+                    records,
+                    raw,
+                    current.iter().cloned().chain(projected).collect(),
+                    estimate,
+                ))
+            })
+            .await?;
         self.journal.append(records, kind, cancel).await?;
-        self.history_bytes = bytes;
+        self.window.records.extend(raw);
+        self.window.estimate = self.window.estimate.saturating_add(estimate);
         self.install_prefix(messages);
         Ok(())
     }
@@ -690,6 +763,7 @@ impl Runtime {
         executions: Vec<Execution>,
         cancel: &CancellationToken,
     ) -> Result<Vec<Execution>> {
+        let calls_count = calls.len();
         let model = self.settings.model.model_name.clone();
         let workspace = self.settings.workspace.clone();
         let ctx = context.clone();
@@ -737,35 +811,19 @@ impl Runtime {
             return Err(error);
         }
         self.control.set_progress(None);
-        self.prompt_tokens = prompt_tokens.or(self.prompt_tokens);
+        if let Some(tokens) = prompt_tokens {
+            self.window.anchor = Some((self.window.records.len() - 1 - calls_count, tokens));
+        }
         self.publish_committed(events)?;
         Ok(executions)
     }
 
-    fn check_context_budget(&self) -> Result<()> {
-        let limit = self.settings.model.context_window_tokens as u64;
-        if limit > 0 && self.context_tokens() >= limit {
-            return Err(GatewayError::new(
-                ErrorKind::HistoryTooLarge,
-                "context window is full; automatic compaction is unavailable",
-            ));
-        }
-        Ok(())
-    }
-
-    fn context_tokens(&self) -> u64 {
-        self.prompt_tokens
-            .unwrap_or((self.history_bytes / 4) as u64)
-    }
-
     fn publish_stats(&self, context: &RequestContext) {
-        if let Ok(snapshot) = self.control.request_snapshot() {
-            let _ = self.journal.publish(event(context, "context_stats", object(json!({
-                "message_count": snapshot.prefix.messages.len() - 1, "total_tokens": self.context_tokens(),
-                "context_window_tokens": self.settings.model.context_window_tokens,
-                "system_prompt_parts": [],
-            }))));
-        }
+        let _ = self.journal.publish(event(
+            context,
+            "context_stats",
+            self.context_stats().fields(),
+        ));
     }
 
     fn publish_failure(&self, context: &RequestContext, error: &GatewayError) {
@@ -844,6 +902,7 @@ impl Runtime {
 struct InputEvents {
     committed: crate::boundary::event::Event,
     facts: Vec<crate::boundary::event::Event>,
+    compacted: bool,
 }
 
 fn prepare_input(
@@ -921,7 +980,14 @@ fn prepare_input(
     let records = std::iter::once(user)
         .chain(facts.iter().map(event_record))
         .collect();
-    Ok((InputEvents { committed, facts }, records))
+    Ok((
+        InputEvents {
+            committed,
+            facts,
+            compacted: false,
+        },
+        records,
+    ))
 }
 
 fn sender(input: &InboundMessage) -> &'static str {
