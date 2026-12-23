@@ -1,11 +1,11 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
+    io,
     sync::{Arc, Mutex},
     time::Instant,
 };
 
 use indexmap::IndexMap;
-use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 
 use super::budget::ResponseBudget;
@@ -32,6 +32,7 @@ pub(super) struct Attempt {
     pub(super) tool_attempted: bool,
     pub(super) usage: Usage,
     pub(super) first: Option<Instant>,
+    pub(super) usage_at: Option<Instant>,
     anthropic_input: u64,
     cache_creation: u64,
 }
@@ -46,6 +47,7 @@ pub(super) struct Pending {
     args: Arc<String>,
     emitted: usize,
     initial: Option<Arc<Document>>,
+    initial_bytes: usize,
     error: Option<&'static str>,
 }
 
@@ -73,6 +75,8 @@ impl Pending {
             None
         } else if !value.is_object() {
             Some("Tool call arguments must be a JSON object")
+        } else if raw.is_none() {
+            Some("Tool call arguments could not be verified from the original input")
         } else if raw.is_some_and(|raw| raw.get().len() > MAX_TOOL_BYTES) {
             Some("Tool call arguments exceed the provider byte limit")
         } else {
@@ -87,6 +91,7 @@ impl Pending {
                 None
             },
             error,
+            initial_bytes: raw.map_or(0, |value| value.get().len()),
             ..Self::default()
         }
     }
@@ -127,46 +132,122 @@ impl Pending {
 
 pub(super) struct ToolFinal(u64, Pending);
 
+pub(super) struct FinalTool {
+    index: u64,
+    block: Option<ContentBlock>,
+    pub(super) extra_bytes: usize,
+}
+
 impl ToolFinal {
-    pub(super) fn parse(self) -> (u64, Option<ContentBlock>) {
+    pub(super) fn parse(self) -> FinalTool {
         if self.1.id.is_empty() {
             tracing::warn!("upstream returned a tool call without a pairing ID");
-            (self.0, None)
+            return FinalTool {
+                index: self.0,
+                block: None,
+                extra_bytes: 0,
+            };
+        }
+        let raw_bytes = if self.1.args.trim().is_empty() {
+            self.1.initial_bytes
         } else {
-            (self.0, Some(self.1.finish()))
+            self.1.args.len()
+        };
+        let block = self.1.finish();
+        let bytes = tool_arg_size(&block);
+        FinalTool {
+            index: self.0,
+            block: Some(block),
+            extra_bytes: bytes.saturating_sub(raw_bytes),
         }
     }
 }
 
-#[derive(Deserialize)]
-struct RawInput<'a> {
-    #[serde(borrow)]
-    input: Option<&'a RawValue>,
+fn tool_arg_size(block: &ContentBlock) -> usize {
+    let ContentBlock::ToolUse(call) = block else {
+        return 0;
+    };
+    struct Count(usize);
+    impl io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, &call.arguments)
+        .expect("infallible tool argument byte count");
+    count.0 + call.arguments_error.as_ref().map_or(0, String::len)
+}
+
+type RawObject<'a> = IndexMap<String, &'a RawValue>;
+
+fn raw_field<'a>(raw: &'a str, field: &str) -> Option<&'a RawValue> {
+    serde_json::from_str::<RawObject<'a>>(raw)
+        .ok()?
+        .get(field)
+        .copied()
+}
+
+fn block_input(raw: &RawValue) -> Option<&RawValue> {
+    raw_field(raw.get(), "input")
 }
 
 pub(super) fn anthropic_input(raw: &str, data: &Value) -> Option<Pending> {
-    #[derive(Deserialize)]
-    struct Block<'a> {
-        #[serde(borrow)]
-        content_block: RawInput<'a>,
-    }
     let block = &data["content_block"];
     if block["type"] != "tool_use" {
         return None;
     }
-    let input = serde_json::from_str::<Block<'_>>(raw)
-        .ok()
-        .and_then(|block| block.content_block.input);
+    let input = raw_field(raw, "content_block").and_then(block_input);
     Some(Pending::with_input(block, input))
 }
 
 fn anthropic_inputs(raw: &str) -> Vec<&RawValue> {
-    #[derive(Deserialize)]
-    struct Message<'a> {
-        #[serde(borrow)]
-        content: Vec<&'a RawValue>,
+    raw_field(raw, "content")
+        .and_then(|content| serde_json::from_str(content.get()).ok())
+        .unwrap_or_default()
+}
+
+pub(super) fn parse_response(
+    raw: &str,
+    anthropic: bool,
+    streaming: bool,
+) -> serde_json::Result<Value> {
+    let result = serde_json::from_str(raw);
+    if result.is_ok() || !anthropic {
+        return result;
     }
-    serde_json::from_str::<Message<'_>>(raw).map_or_else(|_| Vec::new(), |message| message.content)
+    let blocks = if streaming {
+        raw_field(raw, "content_block").into_iter().collect()
+    } else {
+        anthropic_inputs(raw)
+    };
+    let inputs: Vec<_> = blocks
+        .into_iter()
+        .filter_map(block_input)
+        .filter(|input| oversized_integer(input.get()))
+        .map(|input| {
+            let text = input.get();
+            let start = text.as_ptr() as usize - raw.as_ptr() as usize;
+            start..start + text.len()
+        })
+        .collect();
+    if inputs.is_empty() {
+        return result;
+    }
+    // Borrowed map entries retain the same last-key selection as the Value projection.
+    let mut safe = String::with_capacity(raw.len());
+    let mut previous = 0;
+    for range in inputs {
+        safe.push_str(&raw[previous..range.start]);
+        safe.push_str("{}");
+        previous = range.end;
+    }
+    safe.push_str(&raw[previous..]);
+    serde_json::from_str(&safe)
 }
 
 fn oversized_integer(raw: &str) -> bool {
@@ -206,10 +287,10 @@ fn oversized_integer(raw: &str) -> bool {
 }
 
 fn parse_tool_arguments(raw: &str) -> (Document, Option<String>) {
+    if raw.trim_start().starts_with('{') && oversized_integer(raw) {
+        return (Document::new(), Some(TOOL_NUMBER_RANGE.into()));
+    }
     match serde_json::from_str::<Value>(raw) {
-        Ok(Value::Object(_)) if oversized_integer(raw) => {
-            (Document::new(), Some(TOOL_NUMBER_RANGE.into()))
-        }
         Ok(Value::Object(fields)) => (fields, None),
         Ok(_) => (
             Document::new(),
@@ -299,6 +380,14 @@ fn anthropic_block(value: &Value) -> Option<ContentBlock> {
     }
 }
 
+fn identity_fits(id: &Value, function: &Value) -> bool {
+    str_field(id, "id").len() <= 4096 && str_field(function, "name").len() <= 4096
+}
+
+fn pending_delta_bytes(call: &Pending) -> usize {
+    call.id.len() + call.name.len() + call.args.len() - call.emitted
+}
+
 impl Attempt {
     fn snapshot(&self) -> StreamSnapshot {
         let mut pending: Vec<_> = self.pending.iter().collect();
@@ -320,12 +409,8 @@ impl Attempt {
         }
     }
 
-    pub(super) fn install_finals(
-        &mut self,
-        finals: Vec<(u64, Option<ContentBlock>)>,
-        anthropic: bool,
-    ) {
-        for (index, block) in finals {
+    pub(super) fn install_finals(&mut self, finals: Vec<FinalTool>, anthropic: bool) {
+        for FinalTool { index, block, .. } in finals {
             self.pending.swap_remove(&index);
             if let Some(block) = block {
                 if anthropic {
@@ -337,8 +422,106 @@ impl Attempt {
         }
     }
 
-    pub(super) fn bounded_blocks(&self) -> bool {
-        self.pending.len() + self.openai_tools.len() + self.anthropic_blocks.len() <= 4096
+    fn block_count(&self) -> usize {
+        self.pending.len()
+            + self.openai_tools.len()
+            + self.anthropic_blocks.len()
+            + usize::from(!self.text.is_empty())
+            + usize::from(!self.reasoning.is_empty())
+    }
+
+    pub(super) fn checked_sync(&self, cap: usize) -> bool {
+        if self.block_count() > 4096 {
+            return false;
+        }
+        let mut bytes = self.text.len() + self.reasoning.len();
+        for block in self
+            .openai_tools
+            .iter()
+            .chain(self.anthropic_blocks.values())
+        {
+            bytes = bytes.saturating_add(match block {
+                ContentBlock::Text(text) => text.len(),
+                ContentBlock::Thinking {
+                    text, signature, ..
+                } => text.len() + signature.as_ref().map_or(0, String::len),
+                ContentBlock::ToolUse(tool) => {
+                    if tool.id.len() > 4096 || tool.name.len() > 4096 {
+                        return false;
+                    }
+                    tool.id.len() + tool.name.len() + tool_arg_size(block)
+                }
+            });
+            if bytes > cap {
+                return false;
+            }
+        }
+        bytes <= cap
+    }
+
+    pub(super) fn estimate_delta(
+        &self,
+        anthropic: bool,
+        kind: &str,
+        data: &Value,
+    ) -> Option<(usize, usize)> {
+        let mut blocks = self.block_count();
+        let (frames, carried) = if anthropic {
+            let index = data["index"].as_u64().unwrap_or_default();
+            let block = &data["content_block"];
+            let starts = kind == "content_block_start"
+                && matches!(
+                    block["type"].as_str(),
+                    Some("text" | "thinking" | "redacted_thinking" | "tool_use")
+                );
+            if starts
+                && !self.pending.contains_key(&index)
+                && !self.anthropic_blocks.contains_key(&index)
+            {
+                blocks += 1;
+            }
+            if starts && !identity_fits(block, block) {
+                return None;
+            }
+            let carry = self.pending.get(&index).map_or(0, pending_delta_bytes);
+            (
+                usize::from(starts || matches!(kind, "content_block_delta" | "content_block_stop")),
+                carry,
+            )
+        } else {
+            let choice = &data["choices"][0];
+            let delta = &choice["delta"];
+            let text = !str_field(delta, "content").is_empty();
+            let thinking = !str_field(delta, "reasoning_content").is_empty();
+            blocks += usize::from(text && self.text.is_empty())
+                + usize::from(thinking && self.reasoning.is_empty());
+            let tools = array(&delta["tool_calls"]);
+            if tools
+                .iter()
+                .any(|tool| !identity_fits(tool, &tool["function"]))
+            {
+                return None;
+            }
+            let indexes: BTreeSet<_> = tools
+                .iter()
+                .map(|tool| tool["index"].as_u64().unwrap_or_default())
+                .filter(|index| !self.pending.contains_key(index))
+                .collect();
+            blocks += indexes.len();
+            let tool_frames = !tools.is_empty() || choice["finish_reason"] == "tool_calls";
+            let count = if tool_frames {
+                self.pending.len() + indexes.len()
+            } else {
+                0
+            };
+            let carry = if tool_frames {
+                self.pending.values().map(pending_delta_bytes).sum()
+            } else {
+                0
+            };
+            (usize::from(text) + usize::from(thinking) + count, carry)
+        };
+        (blocks <= 4096).then_some((frames, carried))
     }
 
     pub(super) fn blocks(&self) -> Vec<ContentBlock> {
@@ -404,10 +587,7 @@ impl Attempt {
                     self.anthropic_blocks.insert(index as u64, block);
                 } else if block["type"] == "tool_use" {
                     self.tool_attempted = true;
-                    let raw_input = inputs
-                        .get(index)
-                        .and_then(|raw| serde_json::from_str::<RawInput<'_>>(raw.get()).ok())
-                        .and_then(|block| block.input);
+                    let raw_input = inputs.get(index).and_then(|raw| block_input(raw));
                     self.anthropic_blocks
                         .insert(index as u64, Pending::with_input(block, raw_input).finish());
                 } else if block["type"] == "server_tool_use" {

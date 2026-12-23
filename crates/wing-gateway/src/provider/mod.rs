@@ -5,18 +5,21 @@ mod decode;
 mod fingerprint;
 mod ledger;
 mod media;
+mod observe;
+mod pool;
 mod transport;
 mod wire;
 
 use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_util::task::TaskTracker;
+use tracing::{Instrument, instrument::WithSubscriber};
 
 use crate::boundary::{
     CancellationToken, ErrorKind, GatewayError, Managed, Result, Shutdown,
@@ -26,9 +29,7 @@ use crate::boundary::{
 };
 
 use self::{
-    decode::Progress,
-    media::ImagePolicy,
-    transport::{Call, Transport},
+    decode::Progress, media::ImagePolicy, observe::Observation, pool::Registry, transport::Call,
 };
 
 const MAX_REQUEST_BYTES: usize = 128 << 20;
@@ -38,36 +39,40 @@ const MAX_MEDIA_LOADS: usize = 4;
 const REQUEST_BUDGET: usize = (512 << 20) / budget::UNIT;
 const FRAME_CAPACITY: usize = 8;
 
+pub use observe::{
+    CallIdentity, CallObservation, FailureClass, ProviderCall, ProviderFrame, ProviderObserver,
+    RetryDelivery, RetryNotice, RetryPolicy,
+};
+pub use pool::PreparedReload;
+
 pub fn new(config: Arc<dyn ConfigSource>) -> Result<Managed<dyn ModelProvider>> {
-    let provider = Arc::new(Provider {
-        config,
-        pools: Mutex::new(None),
-        stopping: CancellationToken::new(),
-        workers: TaskTracker::new(),
-        admission: Arc::new(Semaphore::new(MAX_ACTIVE_CALLS)),
-        preparation: Arc::new(Semaphore::new(MAX_PREPARATIONS)),
-        media_load: Arc::new(Semaphore::new(MAX_MEDIA_LOADS)),
-        outgoing_bytes: Arc::new(Semaphore::new(REQUEST_BUDGET)),
-        incoming_bytes: Arc::new(Semaphore::new(budget::RESPONSE_UNITS)),
-    });
-    Ok(Managed {
-        port: provider.clone(),
-        shutdown: provider,
-    })
+    let mut registry = Registry::default();
+    registry.current = config.snapshot().ok();
+    Ok(Arc::new(Provider::make(Some(config), registry, None)).managed())
+}
+
+/// Pins the runtime to an explicitly published configuration generation.
+pub fn new_with_admin(
+    initial: Arc<dyn ConfigSnapshot>,
+    generation: u64,
+    observer: Option<Arc<dyn ProviderObserver>>,
+) -> Arc<Provider> {
+    Arc::new(Provider::make(
+        None,
+        Registry::new(initial, generation),
+        observer,
+    ))
 }
 
 pub fn cache_ledger(db: Arc<dyn Database>) -> Arc<dyn CacheLedger> {
     Arc::new(ledger::Ledger(db))
 }
 
-struct Pools {
-    snapshot: Weak<dyn ConfigSnapshot>,
-    transports: HashMap<String, Arc<Transport>>,
-}
-
-struct Provider {
-    config: Arc<dyn ConfigSource>,
-    pools: Mutex<Option<Pools>>,
+pub struct Provider {
+    source: Option<Arc<dyn ConfigSource>>,
+    registry: Arc<Mutex<Registry>>,
+    reload: Arc<Semaphore>,
+    observer: Option<Arc<dyn ProviderObserver>>,
     stopping: CancellationToken,
     workers: TaskTracker,
     admission: Arc<Semaphore>,
@@ -77,54 +82,96 @@ struct Provider {
     incoming_bytes: Arc<Semaphore>,
 }
 
-#[async_trait]
-impl ModelProvider for Provider {
-    async fn generate(
+impl Provider {
+    fn make(
+        source: Option<Arc<dyn ConfigSource>>,
+        registry: Registry,
+        observer: Option<Arc<dyn ProviderObserver>>,
+    ) -> Self {
+        Self {
+            source,
+            registry: Arc::new(Mutex::new(registry)),
+            reload: Arc::new(Semaphore::new(1)),
+            observer,
+            stopping: CancellationToken::new(),
+            workers: TaskTracker::new(),
+            admission: Arc::new(Semaphore::new(MAX_ACTIVE_CALLS)),
+            preparation: Arc::new(Semaphore::new(MAX_PREPARATIONS)),
+            media_load: Arc::new(Semaphore::new(MAX_MEDIA_LOADS)),
+            outgoing_bytes: Arc::new(Semaphore::new(REQUEST_BUDGET)),
+            incoming_bytes: Arc::new(Semaphore::new(budget::RESPONSE_UNITS)),
+        }
+    }
+
+    pub fn managed(self: &Arc<Self>) -> Managed<dyn ModelProvider> {
+        Managed {
+            port: self.clone(),
+            shutdown: self.clone(),
+        }
+    }
+
+    /// The stream carries retry notices in order with ordinary frames.
+    pub async fn generate_observed(
         &self,
         request: ModelRequest,
+        request_id: Option<String>,
         cancel: CancellationToken,
-    ) -> Result<ModelCall> {
-        if cancel.is_cancelled() {
-            return Err(cancelled());
-        }
-        let mut registry = self.pools.lock().expect("provider pool lock");
-        if self.stopping.is_cancelled() {
-            return Err(GatewayError::new(
-                ErrorKind::Unavailable,
-                "model provider has shut down",
-            ));
-        }
-        let slot = self.admission.clone().try_acquire_owned().map_err(|_| {
-            GatewayError::new(ErrorKind::Overloaded, "model provider admission is full")
-        })?;
-        let snapshot = self.config.snapshot()?;
-        let key = Arc::downgrade(&snapshot);
-        if registry
-            .as_ref()
-            .is_none_or(|pools| !pools.snapshot.ptr_eq(&key))
-        {
-            *registry = Some(Pools {
-                snapshot: key,
-                transports: HashMap::new(),
-            });
-        }
-        let pools = registry.as_mut().expect("current provider generation");
-        let name = &request.model.provider_name;
-        let effective = snapshot.effective();
-        let policy = ImagePolicy::from_config(effective);
-        let transport = if let Some(transport) = pools.transports.get(name) {
-            transport.clone()
-        } else {
-            let config = snapshot.provider(name)?;
-            let preset = effective
-                .get("user_agent")
-                .and_then(|config| config["preset"].as_str())
-                .unwrap_or("qwen-code");
-            let transport = Arc::new(Transport::new(config, preset)?);
-            pools.transports.insert(name.clone(), transport.clone());
-            transport
-        };
+    ) -> Result<ProviderCall> {
+        self.generate_call(request, request_id, cancel, true).await
+    }
 
+    async fn generate_call(
+        &self,
+        request: ModelRequest,
+        request_id: Option<String>,
+        cancel: CancellationToken,
+        acknowledge_retry: bool,
+    ) -> Result<ProviderCall> {
+        let started = Instant::now();
+        let identity = CallIdentity {
+            provider: request.model.provider_name.clone(),
+            model: request.model.model_name.clone(),
+            session_id: request.session_id.clone(),
+            request_id,
+        };
+        let observer = self.observer.clone();
+        let observation = Observation {
+            observer: observer.as_deref(),
+            identity: &identity,
+            started,
+        };
+        let admission = self.admit(&cancel).await;
+        let slot = match admission {
+            Ok(slot) => slot,
+            Err(error) => {
+                observation.failed(&error);
+                return Err(error);
+            }
+        };
+        let mut registry = self.registry.lock().expect("provider pool lock");
+        let resolved = self.check_open().and_then(|()| {
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            let policy = ImagePolicy::from_config(
+                registry
+                    .current
+                    .as_ref()
+                    .expect("initialized provider configuration")
+                    .effective(),
+            );
+            let transport = registry.transport(&identity.provider)?;
+            let inflight = registry.admit(self.registry.clone(), identity.provider.clone());
+            Ok((policy, transport, inflight))
+        });
+        let (policy, transport, inflight) = match resolved {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                drop(registry);
+                observation.failed(&error);
+                return Err(error);
+            }
+        };
         let progress = Arc::new(Progress::default());
         let worker_progress = progress.clone();
         let (sender, mut receiver) = mpsc::channel(FRAME_CAPACITY);
@@ -137,14 +184,20 @@ impl ModelProvider for Provider {
         let outgoing_bytes = self.outgoing_bytes.clone();
         let incoming_bytes = self.incoming_bytes.clone();
         let tracker = self.workers.clone();
+        let parent = tracing::Span::current();
+        let span = if let Some(session) = &identity.session_id {
+            tracing::info_span!(parent: &parent, "wing_session", session_id = session.as_str(), request_id = identity.request_id.as_deref().unwrap_or_default())
+        } else {
+            parent
+        };
         self.workers.spawn(async move {
+            let observation = Observation { observer:observer.as_deref(), identity:&identity, started };
             let result = tokio::select! {
                 biased;
                 () = service_stop.cancelled() => Err(cancelled()),
                 () = call_stop.cancelled() => Err(cancelled()),
                 () = sender.closed() => Err(cancelled()),
                 result = async {
-                    let model = request.model.model_name.clone();
                     let streaming = request.stream;
                     let media_slot = if media::has_attachments(&request) {
                         Some(media_load.acquire_owned().await.expect("media loading remains open"))
@@ -163,26 +216,73 @@ impl ModelProvider for Provider {
                         })?;
                         Ok::<_, GatewayError>((payload, slot))
                     }).await.map_err(|_| GatewayError::new(ErrorKind::Internal, "model request preparation task failed"))??;
-                    transport.run(Call { progress: &worker_progress, frames: &sender, payload: &payload, model: &model, streaming, tracker: &tracker, preparation: &preparation, incoming_bytes: &incoming_bytes }).await
+                    transport.run(Call { progress: &worker_progress, frames: &sender, payload: &payload, streaming, tracker: &tracker, preparation: &preparation, incoming_bytes: &incoming_bytes, observation: &observation, acknowledge_retry }).await
                 } => result,
             };
             call_stop.cancel();
             worker_progress.seal();
+            drop(inflight);
             drop(slot);
+            let terminal = match result {
+                Ok(completed) => Ok(completed.publish(&observation)),
+                Err(error) => {
+                    observation.failed(&error);
+                    Err(error)
+                }
+            };
             drop(sender);
-            let _ = settle.send(result);
-        });
+            let _ = settle.send(terminal);
+        }.instrument(span).with_current_subscriber());
+        drop(registry);
         let frames = async_stream::stream! {
             let _stream_stop = stream_stop;
             while let Some(frame) = receiver.recv().await {
                 yield Ok(frame.frame);
             }
             match settled.await {
-                Ok(Ok(())) => (),
+                Ok(Ok(completed)) => yield Ok(completed.frame),
                 Ok(Err(error)) => yield Err(error),
                 Err(_) => yield Err(GatewayError::new(ErrorKind::Internal, "model provider task stopped before settling the call")),
             }
         };
+        Ok(ProviderCall {
+            frames: Box::pin(frames),
+            progress,
+        })
+    }
+
+    async fn admit(&self, cancel: &CancellationToken) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        self.check_open()?;
+        let slot = self.admission.clone().try_acquire_owned().map_err(|_| {
+            GatewayError::new(ErrorKind::Overloaded, "model provider admission is full")
+        })?;
+        self.follow_source(cancel).await?;
+        Ok(slot)
+    }
+}
+
+#[async_trait]
+impl ModelProvider for Provider {
+    async fn generate(
+        &self,
+        request: ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<ModelCall> {
+        let ProviderCall { frames, progress } =
+            self.generate_call(request, None, cancel, false).await?;
+        let frames = frames.filter_map(|frame| {
+            std::future::ready(match frame {
+                Ok(ProviderFrame::Model(frame)) => Some(Ok(frame)),
+                Ok(ProviderFrame::Retry(retry)) => {
+                    retry.acknowledge();
+                    None
+                }
+                Err(error) => Some(Err(error)),
+            })
+        });
         Ok(ModelCall {
             frames: Box::pin(frames),
             progress,
@@ -222,12 +322,13 @@ fn cancelled() -> GatewayError {
 #[async_trait]
 impl Shutdown for Provider {
     async fn shutdown(&self) -> Result<()> {
-        {
-            let mut registry = self.pools.lock().expect("provider pool lock");
+        let transports = {
+            let mut registry = self.registry.lock().expect("provider pool lock");
             self.stopping.cancel();
-            *registry = None;
             self.workers.close();
-        }
+            registry.stop()
+        };
+        drop(transports);
         self.workers.wait().await;
         Ok(())
     }

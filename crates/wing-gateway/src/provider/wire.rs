@@ -20,6 +20,7 @@ pub(super) struct Payload {
     pub(super) body: bytes::Bytes,
     pub(super) parts: Vec<CachePart>,
     pub(super) thinking_beta: bool,
+    pub(super) message_count: usize,
 }
 
 fn text_block(text: impl Into<String>) -> Value {
@@ -451,11 +452,13 @@ pub(super) fn build(
         parts.extend(tool_parts);
         parts.extend(history);
     }
+    let message_count = request.snapshot.messages.len() + usize::from(request.tail.is_some());
     let body = encode_body(&body, MAX_REQUEST_BYTES)?;
     Ok(Payload {
         body,
         parts,
         thinking_beta,
+        message_count,
     })
 }
 

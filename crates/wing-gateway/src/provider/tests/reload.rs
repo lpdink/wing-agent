@@ -1,0 +1,846 @@
+use std::time::Instant;
+
+use super::*;
+
+#[derive(Debug)]
+enum Seen {
+    Retry(String, u32, FailureClass),
+    Completed(String, u64, Duration, Option<Duration>),
+    Failed(String, FailureClass),
+    Cancelled(String),
+    Incomplete(String),
+}
+
+#[derive(Default)]
+struct ObservationLog(Mutex<Vec<Seen>>);
+
+impl ProviderObserver for ObservationLog {
+    fn observe(&self, call: &CallIdentity, observation: CallObservation<'_>) {
+        assert_eq!(call.provider, "test-provider");
+        assert_eq!(call.session_id.as_deref(), Some("affinity-sid"));
+        assert_eq!(call.request_id.as_deref(), Some(call.model.as_str()));
+        let model = call.model.clone();
+        let entry = match observation {
+            CallObservation::Retry(notice) => Seen::Retry(model, notice.attempt, notice.class),
+            CallObservation::Completed {
+                usage,
+                elapsed,
+                usage_elapsed,
+            } => Seen::Completed(model, usage.prompt_tokens, elapsed, usage_elapsed),
+            CallObservation::Failed { class, .. } => Seen::Failed(model, class),
+            CallObservation::Cancelled { .. } => Seen::Cancelled(model),
+            CallObservation::Incomplete { .. } => Seen::Incomplete(model),
+        };
+        self.0.lock().unwrap().push(entry);
+    }
+}
+
+async fn next_observed(call: &mut ProviderCall) -> Option<Result<ProviderFrame>> {
+    timeout(WAIT, call.frames.next()).await.unwrap()
+}
+
+async fn observed(provider: &Provider, model: &str, stop: CancellationToken) -> ProviderCall {
+    provider
+        .generate_observed(request(model, vec![]), Some(model.into()), stop)
+        .await
+        .unwrap()
+}
+
+async fn text_result(call: &mut ProviderCall, expected: &str) {
+    while let Some(frame) = next_observed(call).await {
+        if let ProviderFrame::Model(ModelFrame::Completed { blocks, .. }) = frame.unwrap() {
+            assert!(matches!(blocks.as_slice(), [ContentBlock::Text(text)] if text == expected));
+            assert!(next_observed(call).await.is_none());
+            return;
+        }
+    }
+    panic!("no completed frame");
+}
+
+#[tokio::test]
+async fn retry_is_offered_before_backoff_and_retired_pool_keeps_the_same_call() {
+    let mut old = Server::start([
+        Reply::json(
+            json!({"error":{"message":format!("rate limit {SECRET}")}}),
+            429,
+        ),
+        Reply::sse([
+            delta(json!({"content":"old"})),
+            stop("stop"),
+            event(json!({"usage":{"prompt_tokens":11,"completion_tokens":3}})),
+            "data: [DONE]\n\n".into(),
+        ]),
+    ])
+    .await;
+    let mut fresh = Server::start([final_text("fresh")]).await;
+    let initial = config(
+        &old.url("/v1"),
+        Protocol::OpenAi,
+        json!({"max_retries":2,"max_retry_delay":0.8,"max_connections":1}),
+    );
+    let receiver = Arc::new(ObservationLog::default());
+    let provider = new_with_admin(initial, 1, Some(receiver.clone()));
+    let cancel = CancellationToken::new();
+    let mut call = observed(&provider, "old-request", cancel.child_token()).await;
+    assert!(matches!(
+        next_observed(&mut call).await.unwrap().unwrap(),
+        ProviderFrame::Model(ModelFrame::AttemptStarted(1))
+    ));
+    let ProviderFrame::Retry(delivery) = next_observed(&mut call).await.unwrap().unwrap() else {
+        panic!("retry notice missing")
+    };
+    let notice = &delivery.notice;
+    assert_eq!(
+        (
+            notice.attempt,
+            notice.max_attempts,
+            notice.class,
+            notice.delay
+        ),
+        (1, 2, FailureClass::Http429, Duration::from_millis(800))
+    );
+    assert!(notice.detail.contains("rate limited") && !notice.detail.contains(SECRET));
+    let first = old.seen().await;
+    assert!(old.seen.try_recv().is_err());
+    assert!(
+        timeout(Duration::from_millis(850), old.seen.recv())
+            .await
+            .is_err()
+    );
+    assert_eq!(call.progress.snapshot().attempt, Some(1));
+    let notice_received = Instant::now();
+    delivery.acknowledge();
+    assert_eq!(provider.inflight()["test-provider"], 1);
+    let retired = Arc::downgrade(
+        &provider
+            .registry
+            .lock()
+            .unwrap()
+            .transport("test-provider")
+            .unwrap(),
+    );
+    let candidate = config(
+        &fresh.url("/v1"),
+        Protocol::OpenAi,
+        json!({"max_retries":0}),
+    );
+    let ticket = provider
+        .prepare_reload(1, 2, candidate, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(ticket.commit().unwrap(), 1);
+    assert_eq!(provider.inflight()["test-provider"], 1);
+    assert!(retired.upgrade().is_some());
+    let mut next = observed(&provider, "fresh-request", cancel).await;
+    text_result(&mut next, "fresh").await;
+    assert_eq!(fresh.seen().await.body["model"], "fresh-request");
+    assert!(notice_received.elapsed() < Duration::from_millis(800));
+    assert_eq!(provider.inflight()["test-provider"], 1);
+    assert!(matches!(
+        next_observed(&mut call).await.unwrap().unwrap(),
+        ProviderFrame::Model(ModelFrame::AttemptStarted(2))
+    ));
+    assert!(notice_received.elapsed() >= Duration::from_millis(700));
+    let second = old.seen().await;
+    assert_eq!(first.body, second.body);
+    text_result(&mut call, "old").await;
+    assert_eq!(provider.inflight()["test-provider"], 0);
+    provider.shutdown().await.unwrap();
+    assert!(retired.upgrade().is_none());
+    let reports = receiver.0.lock().unwrap();
+    assert!(
+        matches!(&reports[0], Seen::Retry(model, 1, FailureClass::Http429) if model == "old-request")
+    );
+    assert!(matches!(&reports[1], Seen::Completed(model, 0, _, None) if model == "fresh-request"));
+    assert!(
+        matches!(&reports[2], Seen::Completed(model, 11, elapsed, Some(through_usage)) if model == "old-request" && elapsed >= through_usage && *through_usage >= Duration::from_millis(700))
+    );
+    assert_eq!(reports.len(), 3);
+}
+
+#[tokio::test]
+async fn terminal_cancellation_failure_and_unfinished_generation_report_once() {
+    let stalled = Reply {
+        before_headers: Some(Arc::new(Notify::new())),
+        ..final_text("stalled")
+    };
+    let mut server = Server::start([
+        stalled,
+        Reply::json(json!({"error":{"message":"model not found"}}), 400),
+        Reply::sse([event(json!({"type":"content_block_start", "content_block":{"type":"text","text":"not final"}}))]),
+    ])
+    .await;
+    let log = Arc::new(ObservationLog::default());
+    let provider = new_with_admin(
+        config(
+            &server.url("/v1"),
+            Protocol::OpenAi,
+            json!({"max_retries":4}),
+        ),
+        7,
+        Some(log.clone()),
+    );
+    let cancel = CancellationToken::new();
+    let mut call = observed(&provider, "cancel", cancel.clone()).await;
+    server.seen().await;
+    cancel.cancel();
+    for (model, expected) in [
+        ("cancel", ErrorKind::Cancelled),
+        ("bad", ErrorKind::Unavailable),
+        ("unfinished", ErrorKind::Unavailable),
+    ] {
+        if model == "unfinished" {
+            let replacement = config(
+                &server.url(""),
+                Protocol::Anthropic,
+                json!({"max_retries":4}),
+            );
+            provider
+                .prepare_reload(7, 8, replacement, &CancellationToken::new())
+                .await
+                .unwrap()
+                .commit()
+                .unwrap();
+        }
+        if model != "cancel" {
+            call = observed(&provider, model, CancellationToken::new()).await;
+        }
+        while let Some(frame) = next_observed(&mut call).await {
+            if let Err(error) = frame {
+                assert_eq!(error.kind, expected);
+                assert_eq!(is_incomplete_generation(&error), model == "unfinished");
+                assert!(next_observed(&mut call).await.is_none());
+                break;
+            }
+        }
+    }
+    assert_eq!(provider.inflight()["test-provider"], 0);
+    provider.shutdown().await.unwrap();
+    let error = provider
+        .generate_observed(
+            request("closed", vec![]),
+            Some("closed".into()),
+            CancellationToken::new(),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(transport::failure_class(&error), FailureClass::Closed);
+    let report = log.0.lock().unwrap();
+    assert_eq!(report.len(), 4);
+    assert!(matches!(&report[0], Seen::Cancelled(model) if model == "cancel"));
+    assert!(matches!(&report[1], Seen::Failed(model, FailureClass::Http4xx) if model == "bad"));
+    assert!(matches!(&report[2], Seen::Incomplete(model) if model == "unfinished"));
+    assert!(matches!(&report[3], Seen::Failed(model, FailureClass::Closed) if model == "closed"));
+}
+
+#[tokio::test]
+async fn prepared_reload_rejects_concurrent_stale_cancelled_and_after_shutdown_tickets() {
+    let cfg = config("http://127.0.0.1/v1", Protocol::OpenAi, json!({}));
+    let provider = new_with_admin(cfg.clone(), 1, None);
+    let stop = CancellationToken::new();
+    let child = stop.child_token();
+    let ticket = provider
+        .prepare_reload(1, 2, cfg.clone(), &child)
+        .await
+        .unwrap();
+    assert_eq!(
+        provider
+            .prepare_reload(1, 3, cfg.clone(), &stop)
+            .await
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::Overloaded
+    );
+    child.cancel();
+    let replacement = provider
+        .prepare_reload(1, 3, cfg.clone(), &stop)
+        .await
+        .unwrap();
+    assert_eq!(ticket.commit().unwrap_err().kind, ErrorKind::Cancelled);
+    assert_eq!(
+        provider
+            .prepare_reload(1, 1, cfg.clone(), &stop)
+            .await
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::Conflict
+    );
+    assert_eq!(replacement.commit().unwrap(), 1);
+    assert_eq!(
+        provider
+            .prepare_reload(1, 4, cfg.clone(), &stop)
+            .await
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::Conflict
+    );
+    let ticket = provider.prepare_reload(3, 4, cfg, &stop).await.unwrap();
+    provider.shutdown().await.unwrap();
+    let later = config("http://127.0.0.1/v1", Protocol::OpenAi, json!({}));
+    assert_eq!(
+        provider
+            .prepare_reload(3, 5, later, &stop)
+            .await
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::Unavailable
+    );
+    assert_eq!(ticket.commit().unwrap_err().kind, ErrorKind::Unavailable);
+    assert!(provider.inflight().is_empty());
+}
+
+#[tokio::test]
+async fn automatic_reload_rejects_entire_bad_catalog_and_recovers_on_next_valid_snapshot() {
+    let mut old = Server::start([
+        final_text("old"),
+        final_text("kept"),
+        final_text("still kept"),
+    ])
+    .await;
+    let mut fresh = Server::start([final_text("new")]).await;
+    let initial = config(&old.url("/v1"), Protocol::OpenAi, json!({}));
+    let source = Arc::new(Source(Mutex::new(initial)));
+    let provider = Arc::new(Provider::make(
+        Some(source.clone()),
+        Registry::default(),
+        None,
+    ));
+    let port = provider.managed();
+    let cancel = CancellationToken::new();
+    let mut call = start(&port, request("original", vec![]), cancel.clone()).await;
+    assert!(matches!(&completed(&mut call).await.0[0], ContentBlock::Text(text) if text == "old"));
+    old.seen().await;
+    let mut rejected = config(&fresh.url("/v1"), Protocol::OpenAi, json!({}));
+    Arc::get_mut(&mut rejected).unwrap().effective["providers"] =
+        json!([{"name":"test-provider"},{"name":"unresolvable"}]);
+    *source.0.lock().unwrap() = rejected;
+    for expected in ["kept", "still kept"] {
+        let mut call = start(&port, request("after-disk-publish", vec![]), cancel.clone()).await;
+        assert!(
+            matches!(&completed(&mut call).await.0[0], ContentBlock::Text(text) if text == expected)
+        );
+        old.seen().await;
+    }
+    assert!(fresh.seen.try_recv().is_err());
+    *source.0.lock().unwrap() = config(&fresh.url("/v1"), Protocol::OpenAi, json!({}));
+    let mut call = start(&port, request("good-reload", vec![]), cancel).await;
+    assert!(matches!(&completed(&mut call).await.0[0], ContentBlock::Text(text) if text == "new"));
+    fresh.seen().await;
+}
+
+#[tokio::test]
+async fn out_of_range_anthropic_wire_number_keeps_pairing_in_stream_and_sync() {
+    let huge = "9".repeat(400);
+    let block =
+        format!(r#"{{"type":"tool_use","id":"wide","name":"ReadFile","input":{{"size":{huge}}}}}"#);
+    let stream = Reply::sse([
+        format!(
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{block}}}\n\n"
+        ),
+        event(json!({"type":"content_block_stop","index":0})),
+        event(json!({"type":"message_stop"})),
+    ]);
+    let sync = Reply {
+        chunks: vec![Bytes::from(format!(r#"{{"content":[{block}]}}"#))],
+        ..Reply::json(Value::Null, 200)
+    };
+    let server = Server::start([stream, sync]).await;
+    let provider = managed(config(
+        &server.url(""),
+        Protocol::Anthropic,
+        json!({"max_retries":0}),
+    ));
+    for stream in [true, false] {
+        let mut request = request("wide", vec![]);
+        request.stream = stream;
+        let mut call = start(&provider, request, CancellationToken::new()).await;
+        let (blocks, _, attempted, _) = completed(&mut call).await;
+        assert!(attempted);
+        assert!(matches!(blocks.as_slice(), [ContentBlock::ToolUse(call)] if
+            call.id == "wide" && call.name == "ReadFile" && call.arguments.is_empty() &&
+            call.arguments_error.as_ref().unwrap().contains("64-bit")));
+    }
+}
+
+#[tokio::test]
+async fn anthropic_tool_raw_selection_is_safe_for_duplicate_keys_and_unrelated_fields() {
+    let duplicate = r#"{"type":"tool_use","id":"t1","name":"ReadFile","input":{},"input":{"n":18446744073709551617}}"#;
+    let wide =
+        r#"{"type":"tool_use","id":"t1","name":"ReadFile","input":{"n":18446744073709551617}}"#;
+    let gigantic = "9".repeat(400);
+    let huge = wide.replace("18446744073709551617", &gigantic);
+    let stream = |block: &str| {
+        Reply::sse([
+            format!(
+                r#"data: {{"type":"content_block_start","content":"annotation","content_block":{block}}}"#
+            ) + "\n\n",
+            event(json!({"type":"content_block_stop"})),
+            event(json!({"type":"message_stop"})),
+        ])
+    };
+    let sync = |block: &str| Reply {
+        chunks: vec![Bytes::from(format!(r#"{{"content":[{block}]}}"#))],
+        ..Reply::json(Value::Null, 200)
+    };
+    let server = Server::start([
+        stream(duplicate),
+        stream(wide),
+        stream(&huge),
+        sync(duplicate),
+        sync(&huge),
+    ])
+    .await;
+    let provider = managed(config(
+        &server.url(""),
+        Protocol::Anthropic,
+        json!({"max_retries":0}),
+    ));
+    for stream in [true, true, true, false, false] {
+        let mut req = request("tool", vec![]);
+        req.stream = stream;
+        let (blocks, _, attempted, _) =
+            completed(&mut start(&provider, req, CancellationToken::new()).await).await;
+        assert!(attempted);
+        assert!(
+            matches!(blocks.as_slice(), [ContentBlock::ToolUse(tool)] if tool.id == "t1" && tool.arguments.is_empty() &&
+            tool.arguments_error.as_ref().unwrap().contains("64-bit")),
+            "{blocks:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn abandoned_reload_future_cancels_catalog_build_before_next_provider() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::oneshot;
+    struct BlockingSnapshot {
+        inner: Arc<Snap>,
+        catalog: Document,
+        entered: Mutex<Option<oneshot::Sender<()>>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+        looked_up: AtomicUsize,
+    }
+    impl ConfigSnapshot for BlockingSnapshot {
+        fn provider(&self, name: &str) -> Result<Arc<crate::boundary::config::ProviderConfig>> {
+            self.looked_up.fetch_add(1, Ordering::SeqCst);
+            if let Some(entered) = self.entered.lock().unwrap().take() {
+                entered.send(()).unwrap();
+                self.release.lock().unwrap().recv_timeout(WAIT).unwrap();
+            }
+            self.inner.provider(name)
+        }
+        fn effective(&self) -> &Document {
+            &self.catalog
+        }
+        fn model(&self, id: &str) -> Result<ModelBinding> {
+            self.inner.model(id)
+        }
+        fn template(&self, name: Option<&str>) -> Result<AgentTemplate> {
+            self.inner.template(name)
+        }
+        fn expand_prompt(&self, name: &str, arguments: &str) -> Option<String> {
+            self.inner.expand_prompt(name, arguments)
+        }
+    }
+    let initial = config("http://127.0.0.1/v1", Protocol::OpenAi, json!({}));
+    let provider = new_with_admin(initial.clone(), 1, None);
+    let (enter, entered) = oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let candidate = Arc::new(BlockingSnapshot {
+        inner: initial.clone(),
+        catalog: document(json!({"providers":[{"name":"test-provider"},{"name":"second"}]})),
+        entered: Mutex::new(Some(enter)),
+        release: Mutex::new(wait),
+        looked_up: AtomicUsize::new(0),
+    });
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn({
+        let (provider, candidate, cancel) = (provider.clone(), candidate.clone(), cancel.clone());
+        async move { provider.prepare_reload(1, 2, candidate, &cancel).await }
+    });
+    timeout(WAIT, entered).await.unwrap().unwrap();
+    task.abort();
+    assert!(task.await.err().unwrap().is_cancelled());
+    assert!(!cancel.is_cancelled());
+    release.send(()).unwrap();
+    drop(
+        timeout(WAIT, provider.reload.acquire())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(candidate.looked_up.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        provider
+            .prepare_reload(1, 3, initial, &cancel)
+            .await
+            .unwrap()
+            .commit()
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn anthropic_usage_through_message_stop_and_session_only_logs_are_authoritative() {
+    const CHILD: &str = "S5_PROVIDER_LOG_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .env_clear()
+            .current_dir(dir.path())
+            .env(CHILD, "1")
+            .env("HOME", dir.path())
+            .env("TMPDIR", dir.path());
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", profile);
+        }
+        let output = command.args(["--exact", "provider::tests::reload::anthropic_usage_through_message_stop_and_session_only_logs_are_authoritative", "--nocapture"]).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    use crate::services::ops::{CorrelationFormat, CorrelationLayer};
+    use std::io::Write;
+    use tracing::Instrument;
+    use tracing_subscriber::layer::SubscriberExt;
+    #[derive(Clone)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+    impl Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let output = Log(Arc::new(Mutex::new(Vec::new())));
+    let subscriber = tracing_subscriber::registry().with(CorrelationLayer).with(
+        tracing_subscriber::fmt::layer()
+            .event_format(CorrelationFormat)
+            .with_ansi(false)
+            .with_writer({
+                let output = output.clone();
+                move || output.clone()
+            }),
+    );
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+    let gate = Arc::new(Notify::new());
+    let mut reply = Reply::sse([
+        [
+            event(json!({"type":"message_start","message":{"usage":{"input_tokens":19}}})),
+            event(
+                json!({"type":"content_block_start","content_block":{"type":"text","text":"body"}}),
+            ),
+            event(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}})),
+        ]
+        .concat(),
+        event(json!({"type":"message_stop"})),
+    ]);
+    reply.after_first = Some(gate.clone());
+    let mut server = Server::start([
+        reply,
+        Reply::json(json!({"error":{"message":"model not found"}}), 400),
+        Reply::json(json!({"error":{"message":"model not found"}}), 400),
+    ])
+    .await;
+    struct Sample(Mutex<Option<(Duration, Duration)>>);
+    impl ProviderObserver for Sample {
+        fn observe(&self, _: &CallIdentity, sample: CallObservation<'_>) {
+            if let CallObservation::Completed {
+                usage,
+                elapsed,
+                usage_elapsed,
+            } = sample
+            {
+                assert_eq!(usage.prompt_tokens, 19);
+                *self.0.lock().unwrap() = Some((elapsed, usage_elapsed.unwrap()));
+            }
+        }
+    }
+    let sample = Arc::new(Sample(Mutex::new(None)));
+    let provider = new_with_admin(
+        config(
+            &server.url(""),
+            Protocol::Anthropic,
+            json!({"max_retries":0}),
+        ),
+        1,
+        Some(sample.clone()),
+    );
+    let begun = Instant::now();
+    async {
+        let mut initial_request = request("one\ntwo", vec![]);
+        initial_request.session_id = Some("inner-only".into());
+        let mut call = provider
+            .generate_observed(initial_request, None, CancellationToken::new())
+            .instrument(crate::services::ops::session_span(
+                "outer-session",
+                Some("outer-request"),
+            ))
+            .await
+            .unwrap();
+        server.seen().await;
+        while !matches!(
+            next_observed(&mut call).await.unwrap().unwrap(),
+            ProviderFrame::Model(ModelFrame::Text(_))
+        ) {}
+        assert!(
+            timeout(Duration::from_millis(50), call.frames.next())
+                .await
+                .is_err()
+        );
+        let before_release = begun.elapsed();
+        gate.notify_one();
+        text_result(&mut call, "body").await;
+        let (elapsed, usage_elapsed) = sample.0.lock().unwrap().unwrap();
+        assert!(elapsed >= usage_elapsed);
+        assert!(usage_elapsed + Duration::from_millis(10) >= before_release);
+        let mut rejected = request("line\nbreak", vec![]);
+        rejected.session_id = Some("second-session".into());
+        let mut call = provider
+            .generate_observed(
+                rejected,
+                Some("inner-request".into()),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        while let Some(frame) = next_observed(&mut call).await {
+            if let Err(error) = frame {
+                assert!(error.detail.contains("line\\nbreak") && !error.detail.contains('\n'));
+            }
+        }
+        let mut plain = request("without request", vec![]);
+        plain.session_id = Some("plain-only".into());
+        let mut call = provider
+            .generate_observed(plain, None, CancellationToken::new())
+            .instrument(tracing::info_span!("ordinary_parent"))
+            .await
+            .unwrap();
+        while next_observed(&mut call).await.is_some() {}
+    }
+    .await;
+    let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+    let begin: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("[BEGIN]"))
+        .collect();
+    assert_eq!(begin.len(), 3, "{text}");
+    assert!(
+        begin[0].contains("[inner-only]")
+            && begin[0].contains("one\\ntwo")
+            && !begin[0].contains("outer-request"),
+        "{text}"
+    );
+    assert!(
+        begin[1].contains("[second-session inner-request]") && begin[1].contains("line\\nbreak"),
+        "{text}"
+    );
+    assert!(begin[2].contains("[plain-only]"), "{text}");
+}
+
+#[tokio::test]
+async fn progress_limits_keep_previous_legal_snapshot_and_bound_sync_blocks() {
+    let pair = delta(json!({"content":"x","reasoning_content":"y"}));
+    let stream = Reply::sse([pair.repeat(131_072), "data: [DONE]\n\n".into()]);
+    let start_tools: Vec<_> = (0..4096)
+        .map(|index| json!({"index":index,"id":format!("tool-{index}"),"function":{"name":"Demo"}}))
+        .collect();
+    let blocks = Reply::sse([
+        delta(json!({"tool_calls":start_tools})),
+        delta(json!({"content":"unaccepted block"})),
+        "data: [DONE]\n\n".into(),
+    ]);
+    let sync_large = Reply::json(
+        json!({"choices":[{"message":{"content":"z".repeat(16 << 20)}}]}),
+        200,
+    );
+    let sync_blocks = Reply::json(
+        json!({"choices":[{"message":{"content":"final", "reasoning_content":"reason", "tool_calls":start_tools}}]}),
+        200,
+    );
+    let mut server = Server::start([stream, blocks, sync_large, sync_blocks]).await;
+    let provider = managed(config(
+        &server.url("/v1"),
+        Protocol::OpenAi,
+        json!({"max_retries":0}),
+    ));
+    let mut call = start(
+        &provider,
+        request("frame-bound", vec![]),
+        CancellationToken::new(),
+    )
+    .await;
+    let mut count = 0;
+    while let Some(frame) = next(&mut call).await {
+        match frame {
+            Err(error) => {
+                assert!(error.detail.contains("progress exceeds"));
+                break;
+            }
+            Ok(ModelFrame::Completed { .. }) => panic!("over-limit completion"),
+            _ => count += 1,
+        }
+    }
+    assert_eq!(count, 262_143);
+    let snapshot = call.progress.snapshot();
+    assert!(matches!(&snapshot.blocks[1], ContentBlock::Text(text) if text.len() == 131_071));
+    drop(call);
+    server.seen().await;
+    let mut call = start(
+        &provider,
+        request("block-bound", vec![]),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(failure(&mut call).await.detail.contains("progress exceeds"));
+    assert_eq!(call.progress.snapshot().unfinished_tool_calls, 4096);
+    assert!(call.progress.snapshot().blocks.is_empty());
+    server.seen().await;
+    for model in ["sync-large", "sync-blocks"] {
+        let mut req = request(model, vec![]);
+        req.stream = false;
+        let mut call = start(&provider, req, CancellationToken::new()).await;
+        assert!(failure(&mut call).await.detail.contains("progress exceeds"));
+        assert!(call.progress.snapshot().blocks.is_empty());
+        server.seen().await;
+    }
+}
+
+#[tokio::test]
+async fn openai_clean_eof_keeps_authoritative_text_and_unfinished_tool_count() {
+    let pending = delta(
+        json!({"content":"prefix", "tool_calls":[{"id":"pending","function":{"name":"Demo","arguments":"{"}}]}),
+    );
+    let mut server = Server::start([
+        Reply::sse([delta(json!({"content":"no marker"}))]),
+        Reply::sse([pending]),
+    ])
+    .await;
+    let provider = managed(config(
+        &server.url("/v1"),
+        Protocol::OpenAi,
+        json!({"max_retries":2,"max_retry_delay":0}),
+    ));
+    for (index, expected) in ["no marker", "prefix"].into_iter().enumerate() {
+        let mut call = start(
+            &provider,
+            request("clean-eof", vec![]),
+            CancellationToken::new(),
+        )
+        .await;
+        let (blocks, usage, attempted, _) = completed(&mut call).await;
+        assert!(matches!(blocks.as_slice(), [ContentBlock::Text(text)] if text == expected));
+        assert_eq!(usage.stop_reason, None);
+        assert_eq!(call.progress.snapshot().unfinished_tool_calls, index);
+        assert_eq!(call.progress.snapshot().attempt, Some(1));
+        assert_eq!(attempted, index > 0);
+        server.seen().await;
+    }
+}
+
+#[tokio::test]
+async fn truncated_http_body_is_a_transport_retry_and_unacknowledged_notice_can_cancel() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        loop {
+            let mut part = [0u8; 4096];
+            let size = socket.read(&mut part).await.unwrap();
+            assert!(size > 0);
+            request.extend_from_slice(&part[..size]);
+            let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&request[..end]);
+            let content = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            if request.len() >= end + 4 + content {
+                break;
+            }
+        }
+        let frame = delta(json!({"content":"network partial"}));
+        let header = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n",
+            frame.len() + 200
+        );
+        socket.write_all(header.as_bytes()).await.unwrap();
+        socket.write_all(frame.as_bytes()).await.unwrap();
+        socket.shutdown().await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+    });
+    let provider = new_with_admin(
+        config(
+            &format!("http://{addr}/v1"),
+            Protocol::OpenAi,
+            json!({"max_retries":1,"max_retry_delay":0.01}),
+        ),
+        1,
+        None,
+    );
+    let cancel = CancellationToken::new();
+    let mut call = observed(&provider, "truncated-connection", cancel.clone()).await;
+    let retry = loop {
+        if let ProviderFrame::Retry(retry) = next_observed(&mut call).await.unwrap().unwrap() {
+            break retry;
+        }
+    };
+    assert_eq!(retry.notice.class, FailureClass::Connect);
+    assert_eq!(call.progress.snapshot().attempt, Some(1));
+    cancel.cancel();
+    assert!(
+        matches!(next_observed(&mut call).await, Some(Err(error)) if error.kind == ErrorKind::Cancelled)
+    );
+    retry.acknowledge();
+    assert!(next_observed(&mut call).await.is_none());
+    assert_eq!(provider.inflight()["test-provider"], 0);
+    upstream.await.unwrap();
+}
+
+#[tokio::test]
+async fn dropping_unpolled_call_releases_connection_and_inflight() {
+    let mut waiting = final_text("unconsumed");
+    waiting.before_headers = Some(Arc::new(Notify::new()));
+    let mut server = Server::start([waiting, final_text("next")]).await;
+    let provider = new_with_admin(
+        config(
+            &server.url("/v1"),
+            Protocol::OpenAi,
+            json!({"max_connections":1}),
+        ),
+        1,
+        None,
+    );
+    let first = observed(&provider, "unpolled", CancellationToken::new()).await;
+    server.seen().await;
+    let mut second = observed(&provider, "next", CancellationToken::new()).await;
+    assert_eq!(provider.inflight()["test-provider"], 2);
+    drop(first);
+    text_result(&mut second, "next").await;
+    assert_eq!(provider.inflight()["test-provider"], 0);
+}
