@@ -604,7 +604,14 @@ fn timed_bash(tools: &Tools, f: &Fixture, ports: &Arc<BashPorts>, command: &str)
 #[tokio::test]
 async fn bash_timing_constructor_preserves_approval_and_process_results() {
     for enabled in [false, true] {
-        let (f, tools) = Fixture::integrated_with(if enabled { new_with_bash_timing } else { new });
+        let (f, tools) = Fixture::integrated_with(|config, spills| {
+            if enabled {
+                new(config, spills)
+            } else {
+                let builtins = builtin::Builtins::new(config.clone(), spills);
+                Ok(assemble(config, builtins))
+            }
+        });
         let deny = BashPorts::new(enabled, "Dangerous command: n");
         let blocked = timed_bash(&tools, &f, &deny, "printf denied > rejected.txt");
         let denied = launch(&tools, blocked, CancellationToken::new());

@@ -36,6 +36,7 @@ use crate::boundary::{
 
 const MAX_CALLS: usize = 32;
 const MAX_BLOCKING: usize = 4;
+const MAX_MEDIA_WRITES: usize = 4;
 const MAX_PROCESSES: usize = 8;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -97,6 +98,7 @@ struct State {
     admission: Mutex<Option<HashMap<uuid::Uuid, CancellationToken>>>,
     calls: Arc<Semaphore>,
     blocking: Semaphore,
+    media_writes: Semaphore,
     processes: Semaphore,
     files: Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>,
     todos: Mutex<todo::Sessions>,
@@ -130,6 +132,7 @@ impl Builtins {
                 admission: Mutex::new(Some(HashMap::new())),
                 calls: Arc::new(Semaphore::new(MAX_CALLS)),
                 blocking: Semaphore::new(MAX_BLOCKING),
+                media_writes: Semaphore::new(MAX_MEDIA_WRITES),
                 processes: Semaphore::new(MAX_PROCESSES),
                 files: Mutex::new(HashMap::new()),
                 todos: Mutex::new(todo::Sessions::default()),

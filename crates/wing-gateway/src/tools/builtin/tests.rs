@@ -2594,10 +2594,17 @@ async fn read_image_uses_generation_bound_s2_file_store() {
     let files = storage.file.files(&stored, &cancel).await.unwrap();
     let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x02\x00\x00\x00\x03";
     tokio::fs::write(rig.file("image.dat"), png).await.unwrap();
-    let mut request = rig.request("ReadImage", json!({"path":"image.dat"}), false);
-    request.model.vision = true;
-    request.files = Some(files.clone());
-    let out = rig.tools.execute(request, cancel.clone()).await.unwrap();
+    let request = |path: &str| {
+        let mut request = rig.request("ReadImage", json!({"path": path}), false);
+        request.model.vision = true;
+        request.files = Some(files.clone());
+        request
+    };
+    let out = rig
+        .tools
+        .execute(request("image.dat"), cancel.clone())
+        .await
+        .unwrap();
     assert!(out.success && out.media.len() == 1);
     let media = &out.media[0];
     assert_eq!(
@@ -2608,6 +2615,49 @@ async fn read_image_uses_generation_bound_s2_file_store() {
         files.read(&media.id, &cancel).await.unwrap().unwrap(),
         &png[..]
     );
+    let media_dir = rig.file("media-store/sessions/media-tools/media");
+    let backup = media_dir.with_extension("original");
+    tokio::fs::rename(&media_dir, &backup).await.unwrap();
+    tokio::fs::write(&media_dir, b"occupied").await.unwrap();
+    let failure = rig
+        .tools
+        .execute(request("image.dat"), cancel.clone())
+        .await
+        .unwrap();
+    assert!(!failure.success && failure.media.is_empty());
+    assert!(
+        failure
+            .content
+            .contains("failed to persist image bytes: Not a directory")
+    );
+    assert_eq!(tokio::fs::read(&media_dir).await.unwrap(), b"occupied");
+    tokio::fs::remove_file(&media_dir).await.unwrap();
+    tokio::fs::rename(&backup, &media_dir).await.unwrap();
+
+    let mut paths = Vec::new();
+    for index in 0..16 {
+        let path = format!("parallel-{index}.png");
+        let mut data = png.to_vec();
+        data.push(index);
+        tokio::fs::write(rig.file(&path), data).await.unwrap();
+        paths.push(path);
+    }
+    let results = futures_util::future::join_all(
+        paths
+            .iter()
+            .map(|path| rig.tools.execute(request(path), cancel.clone())),
+    )
+    .await;
+    for (index, result) in results.into_iter().enumerate() {
+        let out = result.unwrap();
+        assert!(out.success, "{}", out.content);
+        let bytes = files
+            .read(&out.media[0].id, &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes.last().copied(), Some(index as u8));
+    }
     storage.shutdown.shutdown().await.unwrap();
 }
 
