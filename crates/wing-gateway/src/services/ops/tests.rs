@@ -42,6 +42,7 @@ pub(in crate::services) struct FileDb {
     before_write: Option<Arc<Gate>>,
     read_only: bool,
     fail_after_job: AtomicBool,
+    veto_commit: AtomicBool,
 }
 
 struct Gate {
@@ -70,6 +71,7 @@ impl FileDb {
             before_write,
             read_only: false,
             fail_after_job: AtomicBool::new(false),
+            veto_commit: false.into(),
         })
     }
 
@@ -79,6 +81,7 @@ impl FileDb {
             before_write: gate,
             read_only: true,
             fail_after_job: false.into(),
+            veto_commit: false.into(),
         })
     }
 
@@ -108,6 +111,7 @@ impl Database for FileDb {
         let path = self.path();
         let fail = self.fail_after_job.swap(false, Ordering::SeqCst);
         let read_only = self.read_only;
+        let veto_commit = self.veto_commit.swap(false, Ordering::SeqCst);
         tokio::task::spawn_blocking(move || {
             let mut conn = if read_only {
                 Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -115,6 +119,9 @@ impl Database for FileDb {
                 Connection::open(path)
             }
             .map_err(sql)?;
+            if veto_commit {
+                conn.commit_hook(Some(|| true)).map_err(sql)?;
+            }
             job(&mut conn)?;
             if fail {
                 return Err(GatewayError::new(
@@ -2866,4 +2873,204 @@ async fn catalog_checks_cancellation_when_the_last_stream_ends() {
         ErrorKind::Cancelled
     );
     assert_eq!(db.count("session_catalog"), 0);
+}
+
+#[tokio::test]
+async fn audit_recovers_lost_commit_and_rollback_receipts_after_read_outage() {
+    for committed in [true, false] {
+        let db = FileDb::empty();
+        let read_gate = Arc::new(Gate {
+            started: Semaphore::new(0),
+            proceed: Semaphore::new(0),
+        });
+        let ops = Ops::new(
+            config(true),
+            db.clone(),
+            db.read_lane(Some(read_gate.clone())),
+        )
+        .unwrap();
+        let (stop, worker) = start(&ops.audit).await;
+        let router = routes(ops.clone(), live());
+        db.fail_after_job.store(committed, Ordering::SeqCst);
+        db.veto_commit.store(!committed, Ordering::SeqCst);
+        let first = ops.audit.submit(message("unknown", None), &stop).unwrap();
+        read_gate.started.acquire().await.unwrap().forget();
+        let later = ops.audit.submit(message("later", None), &stop).unwrap();
+        let response =
+            tokio::time::timeout(Duration::from_secs(2), get(&router, "/api/usage?since=all"))
+                .await
+                .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(db.count("audit_user_message"), i64::from(committed));
+        read_gate.proceed.add_permits(8);
+        if committed {
+            first.committed().await.unwrap();
+        } else {
+            assert_eq!(
+                first.committed().await.unwrap_err().kind,
+                ErrorKind::Unavailable
+            );
+        }
+        later.committed().await.unwrap();
+        let response = get(&router, "/api/usage?since=all").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let data: Value = serde_json::from_slice(&body(response).await).unwrap();
+        assert_eq!(data["totals"]["user_messages"], 1 + i64::from(committed));
+        let conn = db.open();
+        let id: i64 = conn
+            .query_row(
+                "SELECT id FROM audit_user_message WHERE session_id='later'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(id, 1 + i64::from(committed));
+        assert_eq!(ops.audit.shutdown().await.is_ok(), committed);
+        worker.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn audit_shutdown_settles_unreadable_witness_without_replaying() {
+    let db = FileDb::empty();
+    let read_gate = Arc::new(Gate {
+        started: Semaphore::new(0),
+        proceed: Semaphore::new(0),
+    });
+    let ops = Ops::new(
+        config(true),
+        db.clone(),
+        db.read_lane(Some(read_gate.clone())),
+    )
+    .unwrap();
+    let (stop, worker) = start(&ops.audit).await;
+    db.fail_after_job.store(true, Ordering::SeqCst);
+    let receipt = ops.audit.submit(message("unknown", None), &stop).unwrap();
+    read_gate.started.acquire().await.unwrap().forget();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), ops.audit.shutdown())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(
+        receipt.committed().await.unwrap_err().kind,
+        ErrorKind::WriteUncertain
+    );
+    worker.await.unwrap().unwrap();
+    assert_eq!(db.count("audit_user_message"), 1);
+}
+
+#[tokio::test]
+async fn rollup_requires_empty_old_projection_and_a_visible_built_marker() {
+    let db = FileDb::empty();
+    let ops = new_ops(db.clone());
+    let (stop, worker) = start(&ops.audit).await;
+    let router = routes(ops.clone(), live());
+    db.open()
+        .execute_batch(
+            "WITH RECURSIVE input(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM input WHERE n < 300)
+         INSERT INTO audit_user_message(ts_ms, ts, session_id, sender_kind)
+         SELECT 1770031353123, '2026-02-02T11:22:33.123', 'old-root', 'user' FROM input;
+         INSERT INTO usage_rollup (day,session_id,provider,model,tool_name,user_messages)
+         VALUES ('2026-02-02','old-root','','','',1000);
+         CREATE TRIGGER block_clear BEFORE DELETE ON usage_rollup BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+    async fn totals(router: &axum::Router) -> Value {
+        let response = get(router, "/api/usage?since=all").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_slice::<Value>(&body(response).await).unwrap()["totals"].clone()
+    }
+    let cold = totals(&router).await;
+    assert_eq!(cold["user_messages"], 300);
+    assert!(ops.rollup.advance(16, &stop).await.is_err());
+    assert!(!rollup::built(&db.open()).unwrap());
+    assert_eq!(totals(&router).await, cold);
+    db.open()
+        .execute_batch(
+            "DROP TRIGGER block_clear;
+         CREATE TRIGGER drop_ready AFTER INSERT ON usage_rollup_meta
+         BEGIN DELETE FROM usage_rollup_meta WHERE id=NEW.id; END;",
+        )
+        .unwrap();
+    assert!(ops.rollup.advance(16, &stop).await.is_err());
+    assert!(!rollup::built(&db.open()).unwrap());
+    assert_eq!(totals(&router).await, cold);
+    db.open().execute_batch("DROP TRIGGER drop_ready;").unwrap();
+    assert!(!ops.rollup.advance(4, &stop).await.unwrap());
+    ops.audit
+        .submit(message("later", None), &stop)
+        .unwrap()
+        .committed()
+        .await
+        .unwrap();
+    assert!(ops.rollup.advance(16, &stop).await.unwrap());
+    let warm = totals(&router).await;
+    assert_eq!(warm["user_messages"], 301);
+    ops.audit.shutdown().await.unwrap();
+    worker.await.unwrap().unwrap();
+    let reopened = new_ops(db);
+    let (_, worker) = start(&reopened.audit).await;
+    assert_eq!(totals(&routes(reopened.clone(), live())).await, warm);
+    reopened.audit.shutdown().await.unwrap();
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn catalog_maintenance_retries_and_keeps_confirmed_initial_fields() {
+    let db = FileDb::empty();
+    let config = config(true);
+    let ops = Ops::new(config.clone(), db.clone(), db.read_lane(None)).unwrap();
+    ops.catalog.bind_source(Arc::new(PublishedCatalog)).unwrap();
+    let ports = Arc::new(UnusedPorts);
+    let deps = crate::boundary::services::ServiceDependencies {
+        config,
+        database: db.clone(),
+        history: Arc::new(History),
+        provider: ports.clone(),
+        wake_sessions: ports.clone(),
+        memory: ports,
+        maintenance: Arc::new(MaintenanceSessions {
+            evicted: Semaphore::new(0),
+            archived: Semaphore::new(0),
+            flushed: false.into(),
+        }),
+    };
+    db.open().execute_batch(
+        "CREATE TRIGGER block_catalog BEFORE INSERT ON session_catalog BEGIN SELECT RAISE(IGNORE); END;",
+    ).unwrap();
+    let worker = Maintenance::new(ops.clone(), &deps, vec![]).unwrap();
+    let stop = CancellationToken::new();
+    let lifetime = stop.clone();
+    let task = tokio::spawn(async move { worker.run(lifetime).await });
+    wait_for_metric(
+        &ops,
+        "wing_background_job_failures_total{job=\"session-catalog\"} 1",
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(db.count("session_catalog"), 0);
+    db.open()
+        .execute_batch("DROP TRIGGER block_catalog")
+        .unwrap();
+    wait_for_metric(
+        &ops,
+        "wing_background_job_last_success_timestamp_seconds{job=\"session-catalog\"}",
+        Duration::from_secs(4),
+    )
+    .await;
+    assert_eq!(db.count("session_catalog"), 2);
+    let fork: (String, String) = db
+        .open()
+        .query_row(
+            "SELECT workspace,model_id FROM session_catalog WHERE session_id='fork'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(fork, ("/initial".into(), "initial-model".into()));
+    assert_eq!(ops.catalog.backfill(&[], &History, &stop).await.unwrap(), 0);
+    stop.cancel();
+    task.await.unwrap().unwrap();
 }
