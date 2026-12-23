@@ -245,15 +245,16 @@ impl Store {
         cancel: &CancellationToken,
     ) -> Result<Vec<Trigger>> {
         self.execute(move |conn| {
-            let mut statement = conn.prepare(
+            let filter = if all { "" } else { "AND state='active'" };
+            let mut statement = conn.prepare(&format!(
                 "SELECT *, (length(CAST(target_session_id AS BLOB))
                     + coalesce(length(CAST(source_session_id AS BLOB)),0)
                     + length(CAST(state AS BLOB)) + length(CAST(on_events AS BLOB))
                     + coalesce(length(CAST(prompt AS BLOB)),0) + coalesce(length(CAST(spec AS BLOB)),0)
                     + coalesce(length(CAST(last_error AS BLOB)),0)) AS row_bytes
-                 FROM wake_trigger WHERE id<=?1 AND (?3 OR state='active') ORDER BY id DESC LIMIT ?2",
-            )?;
-            let mut rows = statement.query(params![upper, BATCH, all])?;
+                 FROM wake_trigger WHERE id<=?1 {filter} ORDER BY id DESC LIMIT ?2",
+            ))?;
+            let mut rows = statement.query(params![upper, BATCH])?;
             let mut list = Vec::new();
             let mut bytes = 0;
             while let Some(row) = rows.next()? {
@@ -289,6 +290,9 @@ impl Store {
                     return Err(rusqlite::Error::InvalidQuery);
                 }
                 return Ok(Some(true));
+            }
+            if state.as_deref().is_some_and(|state| !known_terminal(state)) {
+                return Err(rusqlite::Error::InvalidQuery);
             }
             Ok(state.map(|_| false))
         })
@@ -608,6 +612,9 @@ impl Store {
     ) -> Result<()> {
         self.write(move |tx| {
             let previous = get(tx, id)?;
+            if previous.state != "active" && !known_terminal(&previous.state) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
             let remaining = match previous.remaining_done {
                 Some(quota) => Some(quota.checked_sub(charge).ok_or(rusqlite::Error::InvalidQuery)?),
                 None => None,
@@ -635,8 +642,12 @@ impl Store {
     pub(super) async fn failed(&self, id: i64, reason: String) -> Result<()> {
         let reason: String = reason.chars().take(MAX_ERROR_CHARS).collect();
         self.write(move |tx| {
-            if get(tx, id)?.state != "active" {
+            let state = get(tx, id)?.state;
+            if known_terminal(&state) {
                 return Ok(());
+            }
+            if state != "active" {
+                return Err(rusqlite::Error::InvalidQuery);
             }
             one_row(tx.execute(
                 "UPDATE wake_trigger SET state='failed', last_error=?2, next_fire_at_ms=NULL WHERE id=?1",
@@ -652,8 +663,12 @@ impl Store {
 
     pub(super) async fn reschedule(&self, id: i64, previous: i64, next: i64) -> Result<()> {
         self.write(move |tx| {
-            if get(tx, id)?.state != "active" {
+            let state = get(tx, id)?.state;
+            if known_terminal(&state) {
                 return Ok(());
+            }
+            if state != "active" || next <= previous {
+                return Err(rusqlite::Error::InvalidQuery);
             }
             one_row(tx.execute(
                 "UPDATE wake_trigger SET next_fire_at_ms=?3 WHERE id=?1 AND next_fire_at_ms=?2",
@@ -700,6 +715,10 @@ impl Store {
             Ok(changed)
         }).await
     }
+}
+
+fn known_terminal(state: &str) -> bool {
+    matches!(state, "done" | "failed" | "canceled")
 }
 
 fn one_row(changed: usize) -> rusqlite::Result<()> {
