@@ -844,3 +844,99 @@ async fn dropping_unpolled_call_releases_connection_and_inflight() {
     text_result(&mut second, "next").await;
     assert_eq!(provider.inflight()["test-provider"], 0);
 }
+
+#[tokio::test]
+async fn observed_header_and_http_failures_preserve_retry_budget_and_terminal_detail() {
+    for protocol in [Protocol::OpenAi, Protocol::Anthropic] {
+        for (status, class, detail, retries) in [
+            (
+                None,
+                FailureClass::HeaderTimeout,
+                "response header timeout",
+                2,
+            ),
+            (Some(500), FailureClass::Http5xx, "LLM API error 500", 2),
+            (Some(400), FailureClass::Http4xx, "model not found", 0),
+        ] {
+            let replies = (0..=retries).map(|_| match status {
+                Some(status) => Reply::json(
+                    json!({"error":{"message":format!("model not found {SECRET}")}}),
+                    status,
+                ),
+                None => Reply {
+                    before_headers: Some(Arc::new(Notify::new())),
+                    ..Reply::sse([])
+                },
+            });
+            let mut server = Server::start(replies).await;
+            let log = Arc::new(ObservationLog::default());
+            let provider = new_with_admin(
+                config(
+                    &server.url(""),
+                    protocol,
+                    json!({
+                        "max_retries":2,"max_retry_delay":0.001,"timeout_first_chunk":0.15,
+                    }),
+                ),
+                1,
+                Some(log.clone()),
+            );
+            let mut call = observed(&provider, "failure-model", CancellationToken::new()).await;
+            let mut first = None;
+            for attempt in 1..=retries + 1 {
+                assert!(matches!(next_observed(&mut call).await.unwrap().unwrap(),
+                    ProviderFrame::Model(ModelFrame::AttemptStarted(n)) if n == attempt));
+                let request = server.seen().await;
+                if let Some(expected) = &first {
+                    assert_eq!(expected, &request.body);
+                } else {
+                    first = Some(request.body);
+                }
+                if attempt <= retries {
+                    let ProviderFrame::Retry(delivery) =
+                        next_observed(&mut call).await.unwrap().unwrap()
+                    else {
+                        panic!("missing retry notice for {class:?}");
+                    };
+                    assert_eq!(
+                        (
+                            delivery.notice.attempt,
+                            delivery.notice.max_attempts,
+                            delivery.notice.class
+                        ),
+                        (attempt, 2, class)
+                    );
+                    assert!(
+                        delivery.notice.detail.contains(detail)
+                            && !delivery.notice.detail.contains(SECRET)
+                    );
+                    assert!(server.seen.try_recv().is_err());
+                    delivery.acknowledge();
+                }
+            }
+            let error = next_observed(&mut call)
+                .await
+                .unwrap()
+                .err()
+                .expect("terminal provider error");
+            assert!(error.detail.contains(detail) && !error.detail.contains(SECRET));
+            assert_eq!(
+                error.kind,
+                if status.is_some() {
+                    ErrorKind::Unavailable
+                } else {
+                    ErrorKind::TimedOut
+                }
+            );
+            assert!(next_observed(&mut call).await.is_none());
+            assert!(server.seen.try_recv().is_err());
+            assert_eq!(provider.inflight()["test-provider"], 0);
+            let entries = log.0.lock().unwrap();
+            assert_eq!(entries.len(), retries as usize + 1);
+            assert!(
+                matches!(&entries[retries as usize], Seen::Failed(model, observed)
+                if model == "failure-model" && *observed == class)
+            );
+        }
+    }
+}

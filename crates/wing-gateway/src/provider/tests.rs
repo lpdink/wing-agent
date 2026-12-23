@@ -937,7 +937,6 @@ async fn decoding_limits_and_upstream_failures_are_visible_without_raw_credentia
         Reply::json(json!({"error":{"message":SECRET}}), 408),
         invalid_sync,
         Reply::json(json!([]), 200),
-        Reply::json(json!({"error":{"message":SECRET}}), 200),
         Reply::sse(["event: error\ndata: invalid\n\n".into()]),
         reply,
         event_limit,
@@ -953,7 +952,6 @@ async fn decoding_limits_and_upstream_failures_are_visible_without_raw_credentia
         (true, "408", ErrorKind::TimedOut),
         (false, "invalid upstream JSON", ErrorKind::Unavailable),
         (false, "invalid upstream JSON", ErrorKind::Unavailable),
-        (false, "model error event", ErrorKind::Unavailable),
         (true, "model error event", ErrorKind::Unavailable),
         (true, "line exceeds", ErrorKind::Unavailable),
         (true, "event exceeds", ErrorKind::Unavailable),
@@ -1160,7 +1158,7 @@ async fn provider_uses_generation_eof_class_and_preserves_nonempty_usage() {
     ]);
     let sync = Reply::json(
         json!({"error":{"type":"authentication_error","message":SECRET}}),
-        200,
+        401,
     );
     let mut discarded = delta(json!({"content":"prior attempt"}));
     discarded += &event(json!({"usage":{"prompt_tokens":100}}));

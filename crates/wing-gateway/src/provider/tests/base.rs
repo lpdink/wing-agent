@@ -104,22 +104,64 @@ async fn assert_text(call: &mut ModelCall, expected: &str) -> Usage {
     usage
 }
 
+fn replay_response(response: &Value) -> Reply {
+    if let Some(body) = response["sync"].as_str() {
+        return Reply {
+            chunks: vec![Bytes::copy_from_slice(body.as_bytes())],
+            ..Reply::json(Value::Null, 200)
+        };
+    }
+    if let Some(before) = response["before_cancel"].as_str() {
+        return Reply {
+            after_first: Some(Arc::new(Notify::new())),
+            ..Reply::sse([
+                before.into(),
+                response["after_cancel"].as_str().unwrap().into(),
+            ])
+        };
+    }
+    Reply::sse([response["sse"].as_str().unwrap().into()])
+}
+
 #[tokio::test]
-#[ignore = "run with the isolated BASE wing_probe evidence driver"]
 async fn provider_base_loopback_and_sqlite_interop() {
-    let root = PathBuf::from(std::env::var_os("S5_PROVIDER_EVIDENCE").unwrap());
-    let endpoint = std::fs::read_to_string(root.join("base-url")).unwrap();
-    let fixture = load(&root.join("python-fixture.json"));
+    let local = tempfile::tempdir().unwrap();
+    let live = std::env::var_os("S5_PROVIDER_EVIDENCE").map(PathBuf::from);
+    let root = live.as_deref().unwrap_or(local.path());
+    // The default replay uses the actual frozen BASE encoders and SQLite dump.
+    let fixture: Value = if live.is_some() {
+        load(&root.join("python-fixture.json"))
+    } else {
+        serde_json::from_str(include_str!("base_wire.json")).unwrap()
+    };
     let media: MediaRef = serde_json::from_value(fixture["media"].clone()).unwrap();
     let stop = CancellationToken::new();
     for (name, protocol) in [
         ("openai", Protocol::OpenAi),
         ("anthropic", Protocol::Anthropic),
     ] {
+        let mut replay = if live.is_none() {
+            Some(
+                Server::start(
+                    fixture["responses"][name]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(replay_response),
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        let endpoint = match &replay {
+            Some(server) => server.url(""),
+            None => std::fs::read_to_string(root.join("base-url")).unwrap(),
+        };
         let url = if protocol == Protocol::OpenAi {
             format!("{endpoint}/v1")
         } else {
-            endpoint.clone()
+            endpoint
         };
         let model = format!("wire-{name}");
         let snap = config(
@@ -293,18 +335,66 @@ async fn provider_base_loopback_and_sqlite_interop() {
             );
         }
         provider.shutdown.shutdown().await.unwrap();
+        if let Some(server) = &mut replay {
+            let mut seen = Vec::new();
+            for _ in 0..11 {
+                seen.push(server.seen().await);
+            }
+            assert!(server.seen.try_recv().is_err());
+            assert_eq!(seen[0].body, fixture["protocols"][name]["body"]);
+            assert!(seen[2].body.to_string().contains("file contents from Rust"));
+            assert_eq!(seen[3].body, seen[4].body);
+            assert_eq!(seen[6].body, seen[7].body);
+            assert_eq!(
+                seen[8..]
+                    .iter()
+                    .map(|req| req.body["stream"].as_bool().unwrap())
+                    .collect::<Vec<_>>(),
+                [false, true, false]
+            );
+        }
         println!(
             "BASE {name} request serialization, SHA segment values, streaming, tool flow, retry, cancel, and sync verified"
         );
     }
 
-    let db = Connection::open(root.join("python-ledger.db")).unwrap();
-    let ledger = cache_ledger(Arc::new(TestDb(Arc::new(Mutex::new(db)))));
+    let db_path = root.join("python-ledger.db");
+    let db = if live.is_some() {
+        let db = Connection::open(db_path).unwrap();
+        Arc::new(TestDb(Arc::new(Mutex::new(db))))
+    } else {
+        let db = database::init(&db_path);
+        for statement in fixture["ledger_inserts"].as_array().unwrap() {
+            db.0.lock()
+                .unwrap()
+                .execute_batch(statement.as_str().unwrap())
+                .unwrap();
+        }
+        db
+    };
+    let ledger = cache_ledger(db.clone());
     let before = ledger.report("cross", 20, &stop).await.unwrap();
     assert_eq!(
         Value::Object(before),
-        load(&root.join("python-ledger-before.json"))
+        if live.is_some() {
+            load(&root.join("python-ledger-before.json"))
+        } else {
+            fixture["ledger_before"].clone()
+        }
     );
+    if live.is_none() {
+        let now = chrono::Local::now();
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "UPDATE cache_call SET ts=?1, ts_ms=?2 WHERE session_id='cross'",
+                (
+                    now.format("%Y-%m-%dT%H:%M:%S%.3f").to_string(),
+                    now.timestamp_millis(),
+                ),
+            )
+            .unwrap();
+    }
     let parts = vec![system_part(), cache_part("history:next:user", "next")];
     let row = ledger
         .record(observation("cross", "main", parts, 1200, 1000), &stop)
@@ -318,4 +408,47 @@ async fn provider_base_loopback_and_sqlite_interop() {
         serde_json::to_vec_pretty(&after).unwrap(),
     )
     .unwrap();
+}
+
+#[tokio::test]
+async fn successful_sync_http_status_keeps_content_even_with_an_error_field() {
+    let fixture: Value = serde_json::from_str(include_str!("base_wire.json")).unwrap();
+    for (name, protocol) in [
+        ("openai", Protocol::OpenAi),
+        ("anthropic", Protocol::Anthropic),
+    ] {
+        let oracle = &fixture["sync_envelopes"][name];
+        assert_eq!(oracle["requests"], 2);
+        let mut server = Server::start(
+            oracle["body"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|body| Reply::json(body.clone(), 200)),
+        )
+        .await;
+        let provider = managed(config(
+            &server.url("/"),
+            protocol,
+            json!({"max_retries":3,"max_retry_delay":0.0}),
+        ));
+        let sync_request = || {
+            let mut req = request("sync-error-envelope", vec![]);
+            req.stream = false;
+            req
+        };
+        let mut empty = start(&provider, sync_request(), CancellationToken::new()).await;
+        let (blocks, usage, attempted, _) = completed(&mut empty).await;
+        assert!(blocks.is_empty());
+        assert!(!attempted);
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (0, 0));
+        assert_eq!(empty.progress.snapshot().attempt, Some(1));
+        server.seen().await;
+        let mut text = start(&provider, sync_request(), CancellationToken::new()).await;
+        let usage = assert_text(&mut text, "authoritative text").await;
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (20, 4));
+        assert_eq!(text.progress.snapshot().attempt, Some(1));
+        server.seen().await;
+        assert!(server.seen.try_recv().is_err());
+    }
 }
