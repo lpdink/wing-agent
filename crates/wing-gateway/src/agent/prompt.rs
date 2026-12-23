@@ -241,7 +241,8 @@ impl Runtime {
         let mut enabled_steer = steer(config.as_ref());
         let mut settings = incoming.unwrap_or_else(|| self.settings.as_ref().clone());
         let changed_model = validate_model(config.as_ref(), &self.settings, &settings)?;
-        if changed_model || (new_generation && !self.factory.reload_resources_explicitly) {
+        // The resident pool may still serve an unchanged binding after rejecting a reload.
+        if changed_model {
             self.factory
                 .check_provider(config.as_ref(), &settings.model.provider_name)?;
         }

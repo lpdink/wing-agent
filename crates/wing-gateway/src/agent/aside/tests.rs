@@ -292,6 +292,26 @@ agents:
     )
 }
 
+fn assert_standalone_reload(reload: config::ReloadReport) {
+    assert!(!reload.ok);
+    assert!(
+        reload
+            .results
+            .iter()
+            .any(|step| step.name == "config.yaml" && step.ok)
+    );
+    assert_eq!(
+        reload
+            .results
+            .iter()
+            .filter(|step| !step.ok)
+            .map(|step| (step.name, step.detail.as_deref()))
+            .collect::<Vec<_>>(),
+        ["provider", "skills & rules", "log level"]
+            .map(|name| (name, Some("configuration step has no runtime owner")))
+    );
+}
+
 fn request(fixture: &Fixture, snapshot: AgentRequestSnapshot, id: &str) -> AsideRequest {
     AsideRequest {
         context: context(id),
@@ -634,24 +654,7 @@ async fn real_loopback() {
     )
     .await
     .unwrap();
-    let reload = service.reload().await.unwrap();
-    assert!(!reload.ok);
-    assert!(
-        reload
-            .results
-            .iter()
-            .any(|step| step.name == "config.yaml" && step.ok)
-    );
-    assert_eq!(
-        reload
-            .results
-            .iter()
-            .filter(|step| !step.ok)
-            .map(|step| (step.name, step.detail.as_deref()))
-            .collect::<Vec<_>>(),
-        ["provider", "skills & rules", "log level"]
-            .map(|name| (name, Some("configuration step has no runtime owner")))
-    );
+    assert_standalone_reload(service.reload().await.unwrap());
     paused_log.release.add_permits(1);
     let open_result = open_task.await.unwrap();
     assert!(matches!(open_result, Err(error) if error.kind == ErrorKind::Conflict));
@@ -802,7 +805,7 @@ async fn real_loopback() {
     tokio::fs::write(&config_path, good.replacen(&route, "'http://['", 1))
         .await
         .unwrap();
-    assert!(service.reload().await.unwrap().ok);
+    assert_standalone_reload(service.reload().await.unwrap());
     server.replies([Reply::text("resident answer", 25, 0)]);
     let old = settled(
         live.run_turn(fault_fixture.input("retained-pool"), token.clone())
@@ -818,7 +821,7 @@ async fn real_loopback() {
     )
     .await
     .unwrap();
-    assert!(service.reload().await.unwrap().ok);
+    assert_standalone_reload(service.reload().await.unwrap());
     server.replies([Reply::text("switched answer", 25, 0)]);
     let new = settled(
         live.run_turn(fault_fixture.input("switched-pool"), token.clone())
