@@ -1907,6 +1907,78 @@ async fn cold_paused_census_and_transient_issues_use_bounded_samples() {
     fixture.stop().await;
 }
 
+#[tokio::test]
+async fn discarded_fork_never_indexes_and_same_id_can_be_published_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::open(dir.path(), true).await;
+    let index = fixture.index().await;
+    let mut state = State::default();
+    fixture.write(
+        "parent",
+        StorageArea::Live,
+        &wire([user("old", "anglesite")]),
+    );
+    rounds(&index, &mut state, 3).await;
+    let original = items(&fixture.search("anglesite").await)[0]["id"].clone();
+
+    let stage = fixture
+        .storage
+        .begin_fork(storage::SessionBackend::File, "child", &fixture.token)
+        .await
+        .unwrap();
+    stage
+        .save_metadata(as_doc(json!({"session_name": "fork"})), &fixture.token)
+        .await
+        .unwrap();
+    stage
+        .history
+        .append(vec![user("discarded", "realgar")], &fixture.token)
+        .await
+        .unwrap();
+    rounds(&index, &mut state, 3).await;
+    assert!(items(&fixture.search("realgar").await).is_empty());
+    stage.discard().await.unwrap();
+    rounds(&index, &mut state, 3).await;
+    assert_eq!(
+        index
+            .worker
+            .store
+            .ids(String::new(), &fixture.token)
+            .await
+            .unwrap(),
+        ["parent"]
+    );
+    assert_eq!(items(&fixture.search("anglesite").await)[0]["id"], original);
+    fixture.stop().await;
+
+    let fixture = Fixture::open(dir.path(), true).await;
+    let index = fixture.index().await;
+    let mut state = State::default();
+    let stage = fixture
+        .storage
+        .begin_fork(storage::SessionBackend::File, "child", &fixture.token)
+        .await
+        .unwrap();
+    stage
+        .save_metadata(as_doc(json!({"session_name": "fork"})), &fixture.token)
+        .await
+        .unwrap();
+    stage
+        .history
+        .append(vec![user("confirmed", "azurite")], &fixture.token)
+        .await
+        .unwrap();
+    stage.publish(&fixture.token).await.unwrap();
+    rounds(&index, &mut state, 3).await;
+    assert!(items(&fixture.search("realgar").await).is_empty());
+    assert_eq!(
+        items(&fixture.search("azurite").await)[0]["session_id"],
+        "child"
+    );
+    assert_eq!(items(&fixture.search("anglesite").await)[0]["id"], original);
+    fixture.stop().await;
+}
+
 struct PendingHistory {
     inner: Arc<dyn HistorySource>,
     pending: AtomicBool,
