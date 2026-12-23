@@ -29,6 +29,7 @@ pub struct Host {
     config: Arc<dyn ConfigSource>,
     state: Mutex<State>,
     calls: Arc<Semaphore>,
+    shutdown: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -56,6 +57,7 @@ struct Pending {
     deadline: Instant,
     cancel: CancellationToken,
     reply: Option<oneshot::Sender<RemoteResult>>,
+    _permit: OwnedSemaphorePermit,
 }
 
 /// Owned by a WS task. Late completion and cleanup are confined to this connection generation.
@@ -90,7 +92,6 @@ struct Call<'a> {
     generation: Uuid,
     id: String,
     cancel_write: CancellationToken,
-    _permit: OwnedSemaphorePermit,
 }
 
 impl Drop for Call<'_> {
@@ -105,11 +106,11 @@ impl Drop for Call<'_> {
 }
 
 impl Client {
-    fn signal_close(&self, reason: &str) {
+    fn signal_close(&mut self, reason: &str) {
         let _ = self.life.reason.set(reason.to_owned());
         // Publish the reason before waking callers or losing their reply senders.
         self.life.stop.cancel();
-        for pending in self.pending.values() {
+        for pending in self.pending.drain().map(|(_, pending)| pending) {
             pending.cancel.cancel();
         }
     }
@@ -121,6 +122,7 @@ impl Host {
             config,
             state: Mutex::new(State::default()),
             calls: Arc::new(Semaphore::new(MAX_CALLS as usize)),
+            shutdown: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -327,7 +329,7 @@ impl Host {
     fn detach_for(&self, client_id: &str, generation: Option<Uuid>, reason: &str) {
         let client = {
             let mut state = self.state();
-            let Some(client) = state.hosts.get(client_id) else {
+            let Some(client) = state.hosts.get_mut(client_id) else {
                 return;
             };
             if generation.is_some_and(|id| client.generation != id) {
@@ -461,6 +463,7 @@ impl Host {
                     deadline,
                     cancel: cancel_write.clone(),
                     reply: Some(reply),
+                    _permit: permit,
                 },
             );
             (
@@ -472,7 +475,6 @@ impl Host {
                     generation: client.generation,
                     id: id.clone(),
                     cancel_write: cancel_write.clone(),
-                    _permit: permit,
                 },
             )
         };
@@ -509,6 +511,7 @@ impl Host {
         };
         write.check_active().map_err(send_error)?;
         let receipt = writer.try_send(write).map_err(send_error)?;
+        drop(writer);
         tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(cancelled()),
@@ -518,9 +521,7 @@ impl Host {
             () = life.stop.cancelled() => return Err(disconnected()),
             () = tokio::time::sleep_until(deadline) => return Err(timeout()),
         }
-        if Instant::now() >= deadline {
-            return Err(timeout());
-        }
+        // Completion checks the deadline on receipt, independently of this caller’s poll time.
         let settled = tokio::select! {
             biased;
             () = cancel.cancelled() => Err(cancelled()),
@@ -550,20 +551,17 @@ impl ToolHosts for Host {
 #[async_trait::async_trait]
 impl Shutdown for Host {
     async fn shutdown(&self) -> Result<()> {
+        let _shutdown = self.shutdown.lock().await;
         let clients = {
             let mut state = self.state();
             state.closed = true;
-            for client in state.hosts.values() {
+            for client in state.hosts.values_mut() {
                 client.signal_close("gateway shutting down");
             }
             std::mem::take(&mut state.hosts)
         };
         drop(clients);
-        let _drained = self
-            .calls
-            .acquire_many(MAX_CALLS)
-            .await
-            .expect("pending semaphore is never closed");
+
         Ok(())
     }
 }

@@ -49,6 +49,7 @@ pub fn routes(
         media_reads: Arc::new(Semaphore::new(MEDIA_READ_SLOTS)),
         blocking: Arc::new(Semaphore::new(WORK_SLOTS)),
         workspace_reads: Arc::new(Semaphore::new(64)),
+        workspace_read_io: Arc::new(Semaphore::new(8)),
     };
     Router::new()
         .route("/api/tools/register", post(register))
@@ -89,6 +90,7 @@ pub(super) struct RouteState {
     media_reads: Arc<Semaphore>,
     blocking: Arc<Semaphore>,
     pub workspace_reads: Arc<Semaphore>,
+    pub workspace_read_io: Arc<Semaphore>,
 }
 
 pub(super) type HttpResult<T> = Result<T, RouteError>;

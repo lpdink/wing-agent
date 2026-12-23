@@ -1,7 +1,8 @@
 use std::{
     fs::{self, File, Metadata, OpenOptions},
-    io,
+    io::{self, Read, Seek},
     path::{Component, Path, PathBuf},
+    sync::Arc,
     time::UNIX_EPOCH,
 };
 
@@ -16,7 +17,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use super::{
@@ -368,7 +369,8 @@ pub(super) async fn read(
                 end - start,
             )
         } else {
-            let boundary = Uuid::new_v4().simple().to_string();
+            let random = Uuid::new_v4().simple().to_string();
+            let boundary = &random[..26];
             response
                 .headers_mut()
                 .expect("valid file headers")
@@ -407,7 +409,15 @@ pub(super) async fn read(
     let body = if method == Method::HEAD {
         Body::empty()
     } else {
-        Body::from_stream(stream_file(file, permit, sections, tail))
+        Body::from_stream(stream_file(
+            StreamFile {
+                file,
+                _permit: permit,
+            },
+            state.workspace_read_io,
+            sections,
+            tail,
+        ))
     };
     Ok(response
         .header(header::CONTENT_LENGTH, length)
@@ -415,28 +425,41 @@ pub(super) async fn read(
         .expect("valid file headers"))
 }
 
-fn stream_file(
+struct StreamFile {
     file: File,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    _permit: OwnedSemaphorePermit,
+}
+
+fn stream_file(
+    mut file: StreamFile,
+    read_slots: Arc<Semaphore>,
     sections: Vec<Section>,
     tail: Option<Bytes>,
 ) -> impl futures_util::Stream<Item = io::Result<Bytes>> {
     async_stream::try_stream! {
-            let _permit = permit;
-            let mut file = tokio::fs::File::from_std(file);
-            for section in sections {
-                if let Some(prefix) = section.prefix { yield prefix; }
-                if section.start != 0 { file.seek(io::SeekFrom::Start(section.start)).await?; }
-                let mut remaining = section.end - section.start;
-                while remaining != 0 {
-                    let mut chunk = vec![0; remaining.min(CHUNK as u64) as usize];
-                    file.read_exact(&mut chunk).await?;
-                    remaining -= chunk.len() as u64;
-                    yield Bytes::from(chunk);
-                }
-                if tail.is_some() { yield Bytes::from_static(b"\r\n"); }
+        let mut cursor = 0;
+        for section in sections {
+            if let Some(prefix) = section.prefix { yield prefix; }
+            let mut offset = section.start;
+            while offset < section.end {
+                let size = (section.end - offset).min(CHUNK as u64) as usize;
+                let read_slot = read_slots.clone().acquire_owned().await.expect("workspace pool is never closed");
+                // The blocking job owns both the file and its slot if the HTTP body is dropped.
+                let (returned_file, chunk) = tokio::task::spawn_blocking(move || -> io::Result<_> {
+                    let _read_slot = read_slot;
+                    if cursor != offset { file.file.seek(io::SeekFrom::Start(offset))?; }
+                    let mut chunk = vec![0; size];
+                    file.file.read_exact(&mut chunk)?;
+                    Ok((file, Bytes::from(chunk)))
+                }).await.map_err(io::Error::other)??;
+                file = returned_file;
+                offset += chunk.len() as u64;
+                cursor = offset;
+                yield chunk;
             }
-            if let Some(tail) = tail { yield tail; }
+            if tail.is_some() { yield Bytes::from_static(b"\r\n"); }
+        }
+        if let Some(tail) = tail { yield tail; }
     }
 }
 
@@ -492,27 +515,24 @@ fn parse_ranges(header: &str, size: u64) -> Result<Vec<(u64, u64)>, RangeError> 
         let first = first.trim();
         let last = last.trim();
         let (start, end) = if first.is_empty() {
-            let Ok(suffix) = last.parse::<u64>() else {
+            let Ok(suffix) = range_number(last) else {
                 continue;
             };
             (size.saturating_sub(suffix), size)
         } else {
-            let Ok(start) = first.parse::<u64>() else {
+            let Ok(start) = range_number(first) else {
                 continue;
             };
             let end = if last.is_empty() {
                 size
             } else {
-                let Ok(last) = last.parse::<u64>() else {
+                let Ok(last) = range_number(last) else {
                     continue;
                 };
                 last.saturating_add(1).min(size)
             };
             (start, end)
         };
-        if parsed.len() >= MAX_RANGES {
-            return Err(RangeError::Malformed("Range header: too many ranges"));
-        }
         parsed.push((start, end));
     }
     if parsed.is_empty() {
@@ -534,8 +554,28 @@ fn parse_ranges(header: &str, size: u64) -> Result<Vec<(u64, u64)>, RangeError> 
         if let Some((_, previous_end)) = merged.last_mut().filter(|(_, end)| start <= *end) {
             *previous_end = (*previous_end).max(end);
         } else {
+            if merged.len() >= MAX_RANGES {
+                return Err(RangeError::Malformed("Range header: too many ranges"));
+            }
             merged.push((start, end));
         }
     }
     Ok(merged)
+}
+
+fn range_number(value: &str) -> Result<u64, std::num::ParseIntError> {
+    value
+        .parse::<u64>()
+        .or_else(|err: std::num::ParseIntError| {
+            if *err.kind() == std::num::IntErrorKind::PosOverflow
+                && value
+                    .trim_start_matches('+')
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit())
+            {
+                Ok(u64::MAX)
+            } else {
+                Err(err)
+            }
+        })
 }

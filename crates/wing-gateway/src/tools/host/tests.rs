@@ -794,6 +794,29 @@ async fn reconnected_host_isolated_from_stale_execution_cleanup_and_registration
             .content
             .contains("not connected")
     );
+    let (writer, mut third_rx) = channel(4);
+    let third = f.host.attach_connection("host", writer).unwrap();
+    json_response(
+        &f.router,
+        registration(
+            Some("host"),
+            json!({"tools":[{"name":"Echo","description":"new schema"}]}),
+        ),
+        200,
+    )
+    .await;
+    let changed = f
+        .host
+        .execute(&old_definition, tool_call(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!changed.success && changed.content.contains("no longer registered"));
+    assert!(third_rx.is_empty());
+    let rebound = invoke(&f.host, "host.Echo", CancellationToken::new());
+    let (write, receipt) = queued(&mut third_rx).await;
+    receipt.send(Ok(())).unwrap();
+    third.complete(reply(&write, "rebound", false)).unwrap();
+    assert!(finish(rebound).await.unwrap().success);
 }
 
 fn uri(path: &str, fields: &[(&str, &str)]) -> String {
@@ -1060,6 +1083,20 @@ async fn workspace_read_range_and_security_headers_with_real_file_descriptor() {
         );
         assert_eq!(to_bytes(r.into_body(), 100).await.unwrap(), body);
     }
+    let repeated = format!("bytes={}", ["2-4"; 17].join(","));
+    let r = response(&f.router, get("GET", Some(repeated.parse().unwrap()), None)).await;
+    assert_eq!(r.status(), 206);
+    assert_eq!(r.headers()["content-range"], "bytes 2-4/10");
+    let r = response(
+        &f.router,
+        get(
+            "GET",
+            Some("bytes=18446744073709551616-".parse().unwrap()),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(r.status(), 416);
     let r = response(
         &f.router,
         get("HEAD", Some("bytes=2-4".parse().unwrap()), None),
@@ -1079,6 +1116,7 @@ async fn workspace_read_range_and_security_headers_with_real_file_descriptor() {
         .unwrap()
         .to_owned();
     assert_eq!(r.headers().get_all("content-type").iter().count(), 1);
+    assert_eq!(boundary.len(), 26);
     let len: usize = r.headers()["content-length"]
         .to_str()
         .unwrap()
@@ -1712,6 +1750,12 @@ async fn compare_python_serialization_and_observed_route_responses() {
         ("workspace_range", "bytes=2-4"),
         ("workspace_unsatisfiable", "bytes=10-"),
         ("workspace_bad_range", "units=10-"),
+        ("workspace_multi_range", "bytes=0-1,8-9"),
+        ("workspace_out_of_u64", "bytes=18446744073709551616-"),
+        (
+            "workspace_repeated_range",
+            "bytes=2-4,2-4,2-4,2-4,2-4,2-4,2-4,2-4,2-4,2-4,2-4,2-4,2-4,2-4,2-4,2-4,2-4",
+        ),
     ] {
         let mut req = request("GET", &endpoint, Body::empty());
         req.headers_mut().insert("range", range.parse().unwrap());
@@ -1729,8 +1773,23 @@ async fn compare_response(router: &Router, req: Request<Body>, base: &Value) {
         base["status"].as_u64().unwrap()
     );
     let json_mime = base["headers"]["content-type"] == "application/json";
+    let multipart = "multipart/byteranges; boundary=";
+    let boundaries = base["headers"]["content-type"]
+        .as_str()
+        .and_then(|mime| mime.strip_prefix(multipart))
+        .map(|expected| {
+            let actual = res.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .strip_prefix(multipart)
+                .unwrap();
+            (wire_hex(expected.as_bytes()), wire_hex(actual.as_bytes()))
+        });
     for (name, value) in base["headers"].as_object().unwrap() {
-        if !json_mime || name != "content-length" {
+        if name == "vary" || (json_mime && name == "content-length") {
+            continue;
+        }
+        if name != "content-type" || boundaries.is_none() {
             assert_eq!(
                 res.headers()[name].to_str().unwrap(),
                 value.as_str().unwrap(),
@@ -1745,19 +1804,69 @@ async fn compare_response(router: &Router, req: Request<Body>, base: &Value) {
             base["body"]
         );
     } else {
-        let mut hex = String::new();
-        for byte in bytes {
-            std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}")).unwrap();
+        let expected = base["body"].as_str().unwrap();
+        let expected = boundaries.map_or_else(
+            || expected.into(),
+            |(old, new)| expected.replace(&old, &new),
+        );
+        assert_eq!(wire_hex(&bytes), expected);
+    }
+}
+
+fn wire_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(out, "{byte:02x}").unwrap();
+    }
+    out
+}
+
+#[tokio::test]
+async fn deadline_is_based_on_frame_admission_and_not_caller_poll_time() {
+    let f = Fixture::new();
+    f.settings
+        .set(json!({"gateway":{"remote_tool_timeout":0.08}}));
+    let (writer, mut rx) = channel(2);
+    f.host.attach("host", writer).unwrap();
+    add(&f.router, "host", "Echo").await;
+    let definition = f.host.resolve("host.Echo").unwrap();
+    for completed_in_time in [true, false] {
+        let run = f
+            .host
+            .execute(&definition, tool_call(), CancellationToken::new());
+        tokio::pin!(run);
+        assert!(futures_util::poll!(&mut run).is_pending());
+        let (write, receipt) = queued(&mut rx).await;
+        if completed_in_time {
+            receipt.send(Ok(())).unwrap();
+            f.host
+                .complete("host", reply(&write, "early result", false))
+                .unwrap();
+            tokio::time::sleep_until(write.deadline).await;
+        } else {
+            tokio::time::sleep_until(write.deadline).await;
+            assert!(
+                f.host
+                    .complete("host", reply(&write, "late result", false))
+                    .is_err()
+            );
+            receipt.send(Ok(())).unwrap();
         }
-        assert_eq!(hex, base["body"]);
+        let output = run.await.unwrap();
+        assert_eq!(output.success, completed_in_time);
+        assert!(output.content.contains(if completed_in_time {
+            "early result"
+        } else {
+            "timed out"
+        }));
+        assert!(write.cancel.is_cancelled());
     }
 }
 
 #[tokio::test]
-async fn receipt_observed_after_deadline_cannot_confirm_an_early_result() {
+async fn shutdown_settles_an_unpolled_tool_future_and_allows_parallel_shutdown() {
     let f = Fixture::new();
-    f.settings
-        .set(json!({"gateway":{"remote_tool_timeout":0.08}}));
     let (writer, mut rx) = channel(2);
     f.host.attach("host", writer).unwrap();
     add(&f.router, "host", "Echo").await;
@@ -1767,13 +1876,70 @@ async fn receipt_observed_after_deadline_cannot_confirm_an_early_result() {
         .execute(&definition, tool_call(), CancellationToken::new());
     tokio::pin!(run);
     assert!(futures_util::poll!(&mut run).is_pending());
-    let (write, receipt) = queued(&mut rx).await;
-    f.host
-        .complete("host", reply(&write, "early result", false))
-        .unwrap();
-    tokio::time::sleep_until(write.deadline).await;
-    receipt.send(Ok(())).unwrap();
-    let output = run.await.unwrap();
-    assert!(!output.success && output.content.contains("timed out"));
+    let (write, _receipt) = queued(&mut rx).await;
+    timeout(WAIT, async {
+        tokio::try_join!(f.host.shutdown(), f.host.shutdown()).unwrap();
+    })
+    .await
+    .unwrap();
     assert!(write.cancel.is_cancelled());
+    assert!(f.host.resolve("host.Echo").is_err());
+    assert!(
+        f.host
+            .complete("host", reply(&write, "late", false))
+            .is_err()
+    );
+    assert_eq!(
+        run.await.unwrap().content,
+        "remote tool call aborted: gateway shutting down"
+    );
+}
+
+#[test]
+fn workspace_cancelled_body_counts_its_fd_until_the_blocking_read_finishes() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        use http_body_util::BodyExt;
+        let f = Fixture::new();
+        let path = f.sessions.root.join("stream.txt");
+        std::fs::write(&path, b"stream").unwrap();
+        let read = uri("/api/workspace/read", &[("path", path.to_str().unwrap())]);
+        let mut held = Vec::new();
+        for _ in 0..64 {
+            let opened = response(&f.router, request("GET", &read, Body::empty())).await;
+            assert_eq!(opened.status(), 200);
+            held.push(opened.into_body());
+        }
+        let (started, ready) = oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let occupied = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = gate.recv();
+        });
+        ready.await.unwrap();
+        let mut in_flight = held.pop().unwrap();
+        {
+            let frame = in_flight.frame();
+            tokio::pin!(frame);
+            assert!(futures_util::poll!(&mut frame).is_pending());
+        }
+        drop(in_flight);
+        let still_full = timeout(
+            WAIT,
+            response(&f.router, request("HEAD", &read, Body::empty())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(still_full.status(), 503);
+        release.send(()).unwrap();
+        occupied.await.unwrap();
+        // A barrier on the only blocking thread runs after the queued file read.
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        let available = response(&f.router, request("HEAD", &read, Body::empty())).await;
+        assert_eq!(available.status(), 200);
+    });
 }
