@@ -326,12 +326,11 @@ impl Transport {
                 if !parsed.is_object() {
                     return Err(Failure::protocol("invalid upstream JSON response"));
                 }
-                if let Some(mut error) = event_failure("", &parsed) {
-                    error.retry = false;
-                    return Err(error);
-                }
                 let mut state = Attempt::default();
                 state.sync(&parsed, raw, anthropic);
+                if let Some(error) = event_failure("", &parsed) {
+                    tracing::warn!(detail = %error.error.detail, "upstream sent an error in a successful model response");
+                }
                 if !state.checked_sync(PROGRESS_BYTES) {
                     return Err(progress_limit());
                 }
