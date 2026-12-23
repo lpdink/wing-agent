@@ -93,3 +93,45 @@ async fn session_physical_history_verification_rejects_inode_swap_and_truncation
     }
     storage.shutdown.shutdown().await.unwrap();
 }
+
+#[test]
+fn tracked_agent_tail_only_reuses_consecutive_terminal_events_on_same_branch() {
+    let history = History::default();
+    let row = |role, kind, id, parent| {
+        object(json!({"role":role,"type":kind,"uuid":id,"parent_uuid":parent}))
+    };
+    history.insert(row("user", "", "user", None::<&str>));
+    history.insert(row("event", "turn_result", "result", Some("user")));
+    history.insert(row("event", "error", "error", Some("result")));
+    history.insert(row("event", "done", "done", Some("error")));
+    let TailUpdate::Events(events) = history.confirmed_tail(1, Some("user"), Some("done")) else {
+        panic!("terminal tail should advance");
+    };
+    assert_eq!(
+        events
+            .iter()
+            .map(|row| row["uuid"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["result", "error", "done"]
+    );
+    assert!(
+        matches!(history.confirmed_tail(4,Some("done"),Some("done")),TailUpdate::Events(rows) if rows.is_empty())
+    );
+    assert!(matches!(
+        history.confirmed_tail(4, Some("done"), Some("user")),
+        TailUpdate::Reopen
+    ));
+    assert!(matches!(
+        history.confirmed_tail(1, Some("missing"), Some("done")),
+        TailUpdate::Reopen
+    ));
+    assert!(matches!(
+        history.confirmed_tail(1, Some("user"), Some("error")),
+        TailUpdate::Reopen
+    ));
+    history.insert(row("user", "", "next", Some("done")));
+    assert!(matches!(
+        history.confirmed_tail(1, Some("user"), Some("next")),
+        TailUpdate::Reopen
+    ));
+}

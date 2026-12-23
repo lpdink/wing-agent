@@ -147,6 +147,7 @@ impl HistoryLog for DiskLog {
                 record
                     .contains_key("usage_boundary_uuid")
                     .then_some("rewind")
+                    .or_else(|| str_field(record, "role"))
             })
         });
         let slow = self
@@ -419,7 +420,7 @@ impl SessionStore for Store {
     }
 }
 
-struct Config(Document);
+pub(super) struct Config(pub(super) Document);
 impl ConfigSource for Config {
     fn snapshot(&self) -> Result<Arc<dyn ConfigSnapshot>> {
         Ok(Arc::new(Self(self.0.clone())))
@@ -716,7 +717,7 @@ impl Agent for TestAgent {
     }
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     root: tempfile::TempDir,
     store: Arc<Store>,
     factory: Arc<Factory>,
@@ -725,7 +726,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join(".archive")).unwrap();
         std::fs::create_dir(root.path().join("memory")).unwrap();
@@ -741,7 +742,7 @@ impl Fixture {
             cancel: CancellationToken::new(),
         }
     }
-    fn sessions(&self) -> Arc<Sessions> {
+    pub(super) fn sessions(&self) -> Arc<Sessions> {
         self.sessions_with_wake(self.wake.clone())
     }
 
@@ -768,7 +769,7 @@ impl Fixture {
         })
         .unwrap()
     }
-    async fn create(&self, sessions: &Sessions, id: &str) {
+    pub(super) async fn create(&self, sessions: &Sessions, id: &str) {
         assert_eq!(
             sessions
                 .create(
@@ -784,7 +785,12 @@ impl Fixture {
             id
         );
     }
-    async fn sub(&self, sessions: &Sessions, id: &str, replay: bool) -> EventSubscription {
+    pub(super) async fn sub(
+        &self,
+        sessions: &Sessions,
+        id: &str,
+        replay: bool,
+    ) -> EventSubscription {
         sessions
             .subscribe(
                 SessionSubscription {
@@ -798,7 +804,13 @@ impl Fixture {
             .await
             .unwrap()
     }
-    async fn send(&self, sessions: &Sessions, id: &str, request: &str, text: &str) -> Result<()> {
+    pub(super) async fn send(
+        &self,
+        sessions: &Sessions,
+        id: &str,
+        request: &str,
+        text: &str,
+    ) -> Result<()> {
         sessions.post(input(id, request, text), &self.cancel).await
     }
 }
@@ -813,7 +825,7 @@ fn input(id: &str, request: &str, text: &str) -> InboundMessage {
         sender: None,
     }
 }
-fn context(id: &str, request: &str) -> RequestContext {
+pub(super) fn context(id: &str, request: &str) -> RequestContext {
     RequestContext {
         session_id: id.into(),
         request_id: request.into(),
@@ -821,7 +833,7 @@ fn context(id: &str, request: &str) -> RequestContext {
     }
 }
 
-async fn take(sub: &mut EventSubscription, kind: &str) -> crate::boundary::event::Event {
+pub(super) async fn take(sub: &mut EventSubscription, kind: &str) -> crate::boundary::event::Event {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let event = sub.events.next().await.unwrap().unwrap();
@@ -1274,7 +1286,7 @@ async fn list_tag_fork_rewind_archive_and_cold_restore() {
 }
 
 #[tokio::test]
-async fn history_projection_retains_real_tool_records_when_base_sample_is_supplied() {
+async fn history_projection_retains_records_from_python_base() {
     let f = Fixture::new();
     let sessions = f.sessions();
     f.create(&sessions, "projection").await;
@@ -1282,47 +1294,61 @@ async fn history_projection_retains_real_tool_records_when_base_sample_is_suppli
     live.log.append(vec![object(json!({"role":"tool","uuid":"known-id","tool_call_id":"call","tool_success":false,"content":"observed failure"}))],&f.cancel).await.unwrap();
     let result = sessions.get("projection", &f.cancel).await.unwrap();
     assert_eq!(result["messages"][0]["tool_success"], false);
-    if let Some(source) = std::env::var_os("WING_S3_TEST_BASE_SAMPLE") {
-        let source = PathBuf::from(source);
+    {
+        let source = std::env::var_os("WING_S3_TEST_BASE_SAMPLE").map(PathBuf::from);
         let id = "s2-store-roundtrip";
         let dir = f.root.path().join(id);
         tokio::fs::create_dir(&dir).await.unwrap();
-        for name in ["metadata.json", "history.jsonl"] {
-            tokio::fs::copy(source.join(name), dir.join(name))
-                .await
-                .unwrap();
+        for (name, fixture) in [
+            (
+                "metadata.json",
+                include_str!("tests/real/base/metadata.json"),
+            ),
+            (
+                "history.jsonl",
+                include_str!("tests/real/base/history.jsonl"),
+            ),
+        ] {
+            if let Some(source) = &source {
+                tokio::fs::copy(source.join(name), dir.join(name))
+                    .await
+                    .unwrap();
+            } else {
+                tokio::fs::write(dir.join(name), fixture).await.unwrap();
+            }
         }
         let identity = sessions.resume(id, None, &f.cancel).await.unwrap();
         assert_eq!(identity.title.as_deref(), Some("读取 synthetic fixture"));
         let mut sub = f.sub(&sessions, id, true).await;
         let sync = take(&mut sub, "sync_session").await;
-        if let Some(tape) = std::env::var_os("WING_S3_TEST_BASE_SYNC") {
+        let baseline: Value = if let Some(tape) = std::env::var_os("WING_S3_TEST_BASE_SYNC") {
             let tape = tokio::fs::read_to_string(tape).await.unwrap();
-            let baseline = tape
-                .lines()
+            tape.lines()
                 .find_map(|line| {
                     let entry: Value = serde_json::from_str(line).ok()?;
                     let frame: Value = serde_json::from_str(entry["text"].as_str()?).ok()?;
                     (frame["type"] == "sync_session" && frame["session_id"] == id).then_some(frame)
                 })
-                .expect("real Python sync_session frame");
-            for key in [
-                "messages",
-                "status",
-                "events",
-                "usage",
-                "uncommitted_tools",
-                "pending_user_messages",
-                "tool_execution_timings",
-            ] {
-                assert_eq!(
-                    sync.fields.get(key),
-                    baseline.get(key),
-                    "Python snapshot {key}"
-                );
-            }
-            eprintln!("matched seven fields to the original Python WS snapshot");
+                .expect("real Python sync_session frame")
+        } else {
+            serde_json::from_str(include_str!("tests/real/base/sync.json")).unwrap()
+        };
+        for key in [
+            "messages",
+            "status",
+            "events",
+            "usage",
+            "uncommitted_tools",
+            "pending_user_messages",
+            "tool_execution_timings",
+        ] {
+            assert_eq!(
+                sync.fields.get(key),
+                baseline.get(key),
+                "Python snapshot {key}"
+            );
         }
+        eprintln!("matched seven fields to the original Python WS snapshot");
         let messages = sync.fields["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 4);
         assert_eq!(messages[1]["tool_calls"][0]["id"], "call_0_0");
@@ -1343,10 +1369,6 @@ async fn history_projection_retains_real_tool_records_when_base_sample_is_suppli
                 .last_turn_subtype
                 .as_deref(),
             Some("success")
-        );
-        eprintln!(
-            "verified real Python BASE history, metadata and tool replay at {}",
-            source.display()
         );
     }
     sessions.shutdown().await.unwrap();

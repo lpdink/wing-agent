@@ -25,6 +25,20 @@ pub trait FeedbackDelivery: Send + Sync {
     ) -> Result<()>;
 }
 
+/// Settles an Ask rejected before it could reach the Wake service.
+pub trait WakeRejection: Send + Sync {
+    fn rejected_ask(&self, event: &crate::boundary::event::Event, kind: ErrorKind) -> Result<()>;
+}
+
+impl Sessions {
+    pub fn install_wake_rejection(&self, port: Arc<dyn WakeRejection>) -> Result<()> {
+        self.core
+            .wake_rejection
+            .set(port)
+            .map_err(|_| error(ErrorKind::Conflict, "wake rejection port already installed"))
+    }
+}
+
 pub(super) fn audit_accepted(ops: &Ops, id: &str, event: &crate::boundary::event::Event) {
     ops.metrics.user_message_accepted();
     let sender = match str_field(&event.fields, "sender") {

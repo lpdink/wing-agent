@@ -1023,3 +1023,112 @@ async fn definite_interruption_report_failure_is_visible_and_leaves_writes_avail
     assert_eq!(take(&mut watch, "done").await.request_id, "next");
     sessions.shutdown().await.unwrap();
 }
+
+#[derive(Default)]
+struct BlockingAskWake {
+    entered: Notify,
+    release: Notify,
+    delivered: Notify,
+}
+
+#[async_trait]
+impl WakeEvents for BlockingAskWake {
+    async fn accept(&self, signal: WakeSignal, cancel: &CancellationToken) -> Result<()> {
+        match signal {
+            WakeSignal::Ask(event) if event.fields["tool_call_id"] == "first" => {
+                self.entered.notify_one();
+                tokio::select! {
+                    () = cancel.cancelled() => return Err(error(ErrorKind::Cancelled,"test Wake cancelled")),
+                    () = self.release.notified() => {},
+                }
+            }
+            WakeSignal::TurnResult(_) => self.delivered.notify_one(),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn cancel_for_session(&self, _: &str, _: &CancellationToken) -> Result<usize> {
+        Ok(0)
+    }
+}
+
+#[derive(Default)]
+struct LostAsks(Mutex<Vec<(String, ErrorKind)>>);
+
+impl crate::session::WakeRejection for LostAsks {
+    fn rejected_ask(&self, event: &Event, kind: ErrorKind) -> Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((event.fields["tool_call_id"].as_str().unwrap().into(), kind));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn wake_intent_survives_local_capacity_and_ask_rejection_settles_once() {
+    let f = Fixture::new();
+    let wake = Arc::new(BlockingAskWake::default());
+    let rejected = Arc::new(LostAsks::default());
+    let owner = f.sessions_with_wake(wake.clone());
+    owner.install_wake_rejection(rejected.clone()).unwrap();
+    assert_eq!(
+        owner
+            .install_wake_rejection(rejected.clone())
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    let id = "wake-intent";
+    f.create(&owner, id).await;
+    let live = owner.core.live(id).unwrap();
+    let ask = |call: &str| {
+        live.bus.publish(
+            Audience::Session,
+            event(
+                id,
+                "ask",
+                "ask",
+                object(json!({"tool_call_id":call})),
+                false,
+            ),
+        )
+    };
+    ask("first").unwrap();
+    bounded(wake.entered.notified()).await;
+    for n in 0..32 {
+        ask(&n.to_string()).unwrap();
+    }
+    assert_eq!(ask("rejected").unwrap_err().kind, ErrorKind::Overloaded);
+    assert_eq!(
+        *rejected.0.lock().unwrap(),
+        [("rejected".into(), ErrorKind::Overloaded)]
+    );
+    let mut watch = f.sub(&owner, id, false).await;
+    f.send(&owner, id, "ordinary", "ok").await.unwrap();
+    take(&mut watch, "done").await;
+    assert_eq!(
+        owner.status(id, &f.cancel).await.unwrap().status,
+        SessionStatus::Idle
+    );
+    assert_eq!(
+        WakeSessions::state(owner.as_ref(), id, &f.cancel)
+            .await
+            .unwrap(),
+        WakeSessionState::Live {
+            will_run_again: true
+        }
+    );
+    wake.release.notify_one();
+    bounded(wake.delivered.notified()).await;
+    assert_eq!(
+        WakeSessions::state(owner.as_ref(), id, &f.cancel)
+            .await
+            .unwrap(),
+        WakeSessionState::Live {
+            will_run_again: false
+        }
+    );
+    owner.shutdown().await.unwrap();
+}

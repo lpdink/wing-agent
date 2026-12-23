@@ -1,6 +1,7 @@
 //! Session coordination over the gateway's storage, agent, and service ports.
 
 mod bridges;
+mod dream;
 mod history;
 mod live;
 mod metadata;
@@ -19,7 +20,7 @@ use std::{
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, OwnedMutexGuard, Semaphore, mpsc};
+use tokio::sync::{Notify, OwnedMutexGuard, Semaphore, mpsc, watch};
 use tokio_util::task::TaskTracker;
 
 use crate::boundary::{
@@ -44,7 +45,8 @@ use self::{
     },
 };
 
-pub use bridges::{FeedbackDelivery, SessionBridges};
+pub use bridges::{FeedbackDelivery, SessionBridges, WakeRejection};
+pub use dream::{DreamBridge, DreamGuard, DreamSnapshot, DreamSnapshotSource, SessionDream};
 pub use native::new_integrated;
 
 pub struct Sessions {
@@ -55,6 +57,8 @@ struct Core {
     deps: SessionDependencies,
     bridges: SessionBridges,
     native: Option<native::Native>,
+    dream: std::sync::OnceLock<Arc<dyn DreamBridge>>,
+    wake_rejection: Arc<std::sync::OnceLock<Arc<dyn WakeRejection>>>,
     live: Mutex<HashMap<String, Arc<Live>>>,
     gates: Mutex<HashMap<String, Arc<Gate>>>,
     list: Arc<ListHub>,
@@ -181,6 +185,8 @@ fn build(
             deps,
             bridges,
             native,
+            dream: Default::default(),
+            wake_rejection: Arc::default(),
             live: Mutex::default(),
             gates: Mutex::default(),
             list: Arc::default(),
@@ -480,12 +486,23 @@ impl Core {
             (template, settings, None)
         } else {
             let config = self.deps.config.snapshot()?;
-            let (template, settings) = template_settings(
+            let (template, mut settings) = template_settings(
                 &*config,
                 str_field(&meta, "template_name"),
                 &meta,
                 !creating,
             )?;
+            if !creating && let Some(native) = &self.native {
+                let mut selected = native.recover_tool_references(&id, &settings.tool_refs)?;
+                if selected.is_empty()
+                    && !settings.tool_refs.is_empty()
+                    && meta.get("tools").is_some_and(Value::is_array)
+                {
+                    let template = config.template(Some(&template))?;
+                    selected = native.recover_tool_references(&id, &template.tool_refs)?;
+                }
+                settings.tool_refs = selected;
+            }
             let aligned = if !creating
                 && settings.model.model_id.is_some()
                 && metadata::recorded_model(&*config, &meta)?
@@ -579,6 +596,7 @@ impl Core {
             id.clone(),
             wake_tx,
             self.bridges.ops.clone(),
+            self.wake_rejection.clone(),
         );
         let opened = self
             .open_agent(
@@ -609,6 +627,8 @@ impl Core {
             wake_worker: Mutex::default(),
             wake_stop: CancellationToken::new(),
             wake_abort: CancellationToken::new(),
+            wake_changed: watch::channel(()).0,
+            dream: Default::default(),
             ops: self.bridges.ops.clone(),
         });
         if creating {
@@ -638,6 +658,7 @@ impl Core {
                 ops.metrics.session_hydrated();
             }
         }
+        live.attach_dream(self.dream.get());
         self.live.lock().unwrap().insert(id, live.clone());
         *live.worker.lock().unwrap() = Some(tokio::spawn({
             let live = live.clone();
@@ -789,6 +810,13 @@ impl Core {
         cancel: &CancellationToken,
     ) -> Result<()> {
         live.state.lock().unwrap().require_open()?;
+        if let Some(parent) = request.parent_session_id.as_deref() {
+            tracing::info!(
+                session_id = live.id(),
+                parent_session_id = parent,
+                "create_or_adopt ignores parent session id for existing session"
+            );
+        }
         let mut meta = (*live.state.lock().unwrap().meta).clone();
         let (_, changed) = metadata::apply_tags(live.id(), &mut meta, request.tags, Vec::new())?;
         if let Some(agent) = request.agent {
@@ -984,6 +1012,7 @@ impl Sessions {
                     let mut state = live.state.lock().unwrap();
                     state.require_open().map(|()| {
                         live.bus.send(&Audience::Session, event(live.id(), &request_id, "delivered", Document::new(), false));
+                        if let Some(dream) = live.dream.get() { dream.leave_idle(); }
                         let queued = state.enqueue(message);
                         state.touched = std::time::Instant::now();
                         live.bus.send(
@@ -1009,6 +1038,7 @@ impl Sessions {
         let id = session_id.to_owned();
         self.admit(cancel, true, move |core, cancel| async move {
             let live = core.require_live(&id, &cancel).await?;
+            let _dream_interrupt = live.dream.get().map(|dream| dream.interrupting());
             let (idle, controls, turn) = {
                 let mut state = live.state.lock().unwrap();
                 if state.closing {
@@ -1352,29 +1382,21 @@ impl Sessions {
         session_id: &str,
         cancel: &CancellationToken,
     ) -> Result<WakeSessionState> {
-        fn active(live: &Live) -> WakeSessionState {
-            let state = live.state.lock().unwrap();
-            WakeSessionState::Live {
-                will_run_again: !state.closing
-                    && !state.fenced
-                    && (state.active.is_some()
-                        || !state.queue.is_empty()
-                        || !state.asks.is_empty()),
-            }
-        }
         if let Some(live) = self.core.live(session_id) {
-            return Ok(active(&live));
+            return live.wake_state(cancel).await;
         }
-        Ok(match self.core.resolve(session_id, cancel).await? {
-            None => WakeSessionState::Missing,
-            Some(found) if found.entry.area == StorageArea::Archived => WakeSessionState::Archived,
-            Some(found) => self.core.live(&found.entry.id).map_or(
-                WakeSessionState::Live {
-                    will_run_again: false,
-                },
-                |live| active(&live),
-            ),
-        })
+        let Some(found) = self.core.resolve(session_id, cancel).await? else {
+            return Ok(WakeSessionState::Missing);
+        };
+        if found.entry.area == StorageArea::Archived {
+            return Ok(WakeSessionState::Archived);
+        }
+        match self.core.live(&found.entry.id) {
+            Some(live) => live.wake_state(cancel).await,
+            None => Ok(WakeSessionState::Live {
+                will_run_again: false,
+            }),
+        }
     }
 
     async fn deliver_wake(&self, wake: WakeDelivery, cancel: &CancellationToken) -> Result<()> {

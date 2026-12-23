@@ -9,7 +9,7 @@ use chrono::{Local, Timelike};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Value, json};
 use tokio::{
-    sync::{Notify, OnceCell, mpsc},
+    sync::{Notify, OnceCell, mpsc, watch},
     task::JoinHandle,
 };
 
@@ -20,7 +20,7 @@ use crate::boundary::{
     },
     event::{Audience, Event, EventSink},
     message::{InboundMessage, MessageSender},
-    services::{WakeEvents, WakeSignal},
+    services::{WakeEvents, WakeSessionState, WakeSignal},
     session::SessionStatus,
     storage::{HistoryLog, SessionFiles},
 };
@@ -61,6 +61,9 @@ pub(super) struct State {
     pub(super) idle_interrupts: usize,
     pub(super) revision: u64,
     pub(super) recent: IndexSet<String>,
+    wake_pending: usize,
+    wake_accepting: bool,
+    pub(super) dream_source: Option<super::dream::DreamSource>,
     pub(super) asks: IndexSet<String>,
     pub(super) text: String,
     pub(super) reasoning: String,
@@ -138,6 +141,9 @@ impl State {
             idle_interrupts: 0,
             revision: 0,
             recent: IndexSet::new(),
+            wake_pending: 0,
+            wake_accepting: false,
+            dream_source: None,
             asks: IndexSet::new(),
             text: String::new(),
             reasoning: String::new(),
@@ -542,6 +548,7 @@ pub(super) struct Bus {
     wake: mpsc::Sender<WakeSignal>,
     ops: Option<Arc<crate::services::ops::Ops>>,
     control: OnceLock<Control>,
+    wake_rejection: Arc<OnceLock<Arc<dyn super::WakeRejection>>>,
 }
 
 pub(super) fn changed(hub: &ListHub, id: &str) {
@@ -651,6 +658,12 @@ impl EventSink for Bus {
                         mpsc::error::TrySendError::Closed(()) => ErrorKind::Unavailable,
                     };
                     tracing::error!(session_id = self.id, request_id = %event.request_id, tool_call_id = id, ?kind, "Ask rejected before publication: wake handoff unavailable");
+                    drop(state);
+                    if let Some(port) = self.wake_rejection.get()
+                        && let Err(err) = port.rejected_ask(&event, kind)
+                    {
+                        tracing::error!(session_id=self.id,%err,"could not settle rejected Ask with Wake");
+                    }
                     return Err(error(kind, "Ask wake handoff unavailable"));
                 }
             };
@@ -823,6 +836,8 @@ pub(super) struct Live {
     pub(super) wake_worker: Mutex<Option<JoinHandle<Result<()>>>>,
     pub(super) wake_stop: CancellationToken,
     pub(super) wake_abort: CancellationToken,
+    pub(super) wake_changed: watch::Sender<()>,
+    pub(super) dream: OnceLock<Arc<dyn super::SessionDream>>,
     pub(super) ops: Option<Arc<crate::services::ops::Ops>>,
 }
 
@@ -833,6 +848,7 @@ impl Live {
         id: String,
         wake: mpsc::Sender<WakeSignal>,
         ops: Option<Arc<crate::services::ops::Ops>>,
+        wake_rejection: Arc<OnceLock<Arc<dyn super::WakeRejection>>>,
     ) -> Arc<Bus> {
         Arc::new(Bus {
             subscribers: Hub::default(),
@@ -842,6 +858,7 @@ impl Live {
             wake,
             ops,
             control: OnceLock::new(),
+            wake_rejection,
         })
     }
 
@@ -973,6 +990,9 @@ impl Live {
                 }
                 continue;
             };
+            if let Some(dream) = self.dream.get() {
+                dream.start_turn();
+            }
             self.notify_list();
             let request_id = input.context.request_id.clone();
             let Some(agent) = agent_guard.as_mut() else {
@@ -1013,6 +1033,7 @@ impl Live {
             if let Some(signal) = signal {
                 // Both the agent guard and the session gate have been released here.
                 if self.bus.wake.send(signal).await.is_err() {
+                    self.state.lock().unwrap().wake_pending -= 1;
                     self.wake_failure("turn wake handoff closed before admission");
                 }
             }
@@ -1058,6 +1079,34 @@ impl Live {
         );
     }
 
+    pub(super) async fn wake_state(&self, cancel: &CancellationToken) -> Result<WakeSessionState> {
+        let mut changed = self.wake_changed.subscribe();
+        loop {
+            let result = {
+                let state = self.state.lock().unwrap();
+                let running = !state.closing
+                    && !state.fenced
+                    && (state.active.is_some()
+                        || !state.queue.is_empty()
+                        || !state.asks.is_empty());
+                if running || state.wake_pending > usize::from(state.wake_accepting) {
+                    Some(true)
+                } else if state.wake_accepting {
+                    None
+                } else {
+                    Some(false)
+                }
+            };
+            if let Some(will_run_again) = result {
+                return Ok(WakeSessionState::Live { will_run_again });
+            }
+            tokio::select! {
+                () = cancel.cancelled() => return Err(error(ErrorKind::Cancelled,"wake inspection cancelled")),
+                _ = changed.changed() => {},
+            }
+        }
+    }
+
     async fn handoff(&self, wake: &dyn WakeEvents, signal: WakeSignal) -> Result<()> {
         let event = match &signal {
             WakeSignal::Ask(event) | WakeSignal::TurnResult(event) => event,
@@ -1068,7 +1117,26 @@ impl Live {
             event.uuid.clone(),
         );
         let tool_call_id = str_field(&event.fields, "tool_call_id").map(str::to_owned);
-        let handoff = wake.accept(signal, &self.wake_abort);
+        let done = matches!(signal, WakeSignal::TurnResult(_));
+        let handoff = async {
+            let accept = wake.accept(signal, &self.wake_abort);
+            tokio::pin!(accept);
+            if !done {
+                return accept.await;
+            }
+            use std::future::Future;
+            // S8 registers its sequence before returning Ready; readers wait only during that poll.
+            std::future::poll_fn(|cx| {
+                self.state.lock().unwrap().wake_accepting = true;
+                let result = accept.as_mut().poll(cx);
+                let mut state = self.state.lock().unwrap();
+                state.wake_pending -= usize::from(result.is_ready());
+                state.wake_accepting = false;
+                self.wake_changed.send_replace(());
+                result
+            })
+            .await
+        };
         tokio::pin!(handoff);
         let result = match tokio::time::timeout(Duration::from_secs(5), &mut handoff).await {
             Ok(result) => result,
@@ -1159,7 +1227,7 @@ impl Live {
                 true,
             );
             let persistence = self.persist_report(&mut notice).await;
-            let late = self.complete_state();
+            let late = self.complete_state(false);
             if let Err(err) = persistence {
                 self.publish_error(request, format!("could not commit interruption: {err}"));
             }
@@ -1296,7 +1364,7 @@ impl Live {
                 state.dirty = false;
             }
         }
-        let late = self.complete_state();
+        let late = self.complete_state(true);
         self.report_dropped(&result.request_id, late);
         self.bus.send(&Audience::Session, result.clone());
         if let Some(report) = report {
@@ -1319,6 +1387,21 @@ impl Live {
                 .and_then(Value::as_u64)
                 .unwrap_or_default();
             ops.metrics.turn_completed(subtype, elapsed, rounds);
+        }
+        if subtype == "success"
+            && let Some(dream) = self.dream.get()
+        {
+            let idle = {
+                let state = self.state.lock().unwrap();
+                !state.closing
+                    && !state.fenced
+                    && state.queue.is_empty()
+                    && state.compact.is_none()
+                    && !self.stop.is_cancelled()
+            };
+            if idle {
+                dream.enter_idle();
+            }
         }
         Some(WakeSignal::TurnResult(result))
     }
@@ -1359,8 +1442,9 @@ impl Live {
         }
     }
 
-    fn complete_state(&self) -> Vec<String> {
+    fn complete_state(&self, will_handoff: bool) -> Vec<String> {
         let mut state = self.state.lock().unwrap();
+        state.wake_pending += usize::from(will_handoff);
         let mut dropped = state
             .active
             .take()
@@ -1419,6 +1503,9 @@ impl Live {
             );
         }
         let workers = async {
+            if let Some(dream) = self.dream.get() {
+                dream.close().await;
+            }
             let worker = self.worker.lock().unwrap().take();
             let joined = if let Some(worker) = worker {
                 worker

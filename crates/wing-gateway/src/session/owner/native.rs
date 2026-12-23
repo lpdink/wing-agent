@@ -38,6 +38,30 @@ pub(super) struct Native {
     pub(super) tools: Arc<dyn crate::boundary::tools::ToolExecutor>,
 }
 
+impl Native {
+    pub(super) fn recover_tool_references(
+        &self,
+        sid: &str,
+        references: &[String],
+    ) -> Result<Vec<String>> {
+        let mut usable = Vec::with_capacity(references.len());
+        for reference in references {
+            match self.tools.resolve(reference) {
+                Ok(_) => usable.push(reference.clone()),
+                Err(err) if matches!(err.kind, ErrorKind::NotFound | ErrorKind::InvalidInput) => {
+                    tracing::warn!(
+                        session_id = sid,
+                        tool_reference = reference,
+                        "recorded tool reference is unavailable during recovery"
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(usable)
+    }
+}
+
 pub fn new_integrated(
     storage: Arc<Storage>,
     config: Arc<ConfigService>,
@@ -140,6 +164,20 @@ impl Hydration {
 tokio::task_local! {
     static OPENING: (String, Mutex<Hydration>);
     static ACTIVE_OWNER: Arc<Bus>;
+}
+
+pub(super) fn check_current_owner(live: &super::Live) -> Result<()> {
+    if ACTIVE_OWNER
+        .try_with(|owner| Arc::ptr_eq(owner, &live.bus))
+        .unwrap_or(false)
+    {
+        Ok(())
+    } else {
+        Err(error(
+            ErrorKind::HistoryChanged,
+            "session owner is no longer installed",
+        ))
+    }
 }
 
 pub(super) async fn with_owner<T>(live: &super::Live, future: impl Future<Output = T>) -> T {
@@ -346,3 +384,6 @@ impl HistoryOwner for Owner {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

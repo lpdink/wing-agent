@@ -424,6 +424,8 @@ async fn native_ask_limit_and_permission_change_clear_committed_draft() {
         assert_eq!(count,1);
         let count: i64 = db.query_row("SELECT count(*) FROM audit_user_message WHERE session_id='real-ask' AND tool_call_id='ask-real'", [], |row|row.get(0)).unwrap();
         assert_eq!(count,1);
+        let ordinary: i64 = db.query_row("SELECT count(*) FROM audit_user_message WHERE session_id='real-ask' AND tool_call_id IS NULL", [], |row|row.get(0)).unwrap();
+        assert_eq!(ordinary,1);
         Ok(())
     }),&f.cancel).await.unwrap();
     ops.audit.shutdown().await.unwrap();
@@ -725,4 +727,677 @@ async fn shutdown_discards_unstarted_native_inputs_and_persists_last_usage() {
     );
     assert!(f.provider.0.lock().unwrap().is_empty());
     f.close().await;
+}
+
+#[tokio::test]
+async fn request_ids_share_http_and_ws_admission_across_prepare_and_agent_replacement() {
+    use super::composed::wire::{ADMIN, Gateway, frame};
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let f = Fixture::new();
+    let owner = f.sessions();
+    let id = "request-ledger";
+    f.create(&owner, id).await;
+    f.create(&owner, "peer-ledger").await;
+    let gateway = Gateway::start(&owner).await;
+    let mut observer = gateway.connect("observer", ADMIN).await.unwrap();
+    frame(&mut observer, "connected").await;
+    gateway
+        .bind(
+            "observer",
+            id,
+            false,
+            json!(["delivered", "user_message_queued", "done"]),
+        )
+        .await;
+    frame(&mut observer, "session_init").await;
+    frame(&mut observer, "context_stats").await;
+    let mut peer = gateway.connect("sender", ADMIN).await.unwrap();
+    frame(&mut peer, "connected").await;
+    let send = |request: &str| json!({"session_id":id,"request_id":request,"content":request});
+    let first = "p".repeat(64);
+    *f.store.faults.slow_append.lock().unwrap() = Some("user".into());
+    assert!(
+        gateway
+            .post("send", send(&first), "sender")
+            .await
+            .0
+            .is_success()
+    );
+    tokio::time::timeout(Duration::from_secs(3), f.store.faults.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(frame(&mut observer, "delivered").await["request_id"], first);
+    assert_eq!(
+        frame(&mut observer, "user_message_queued").await["origin_request_id"],
+        first
+    );
+    peer.send(Message::text(send("queued").to_string()))
+        .await
+        .unwrap();
+    assert_eq!(
+        frame(&mut observer, "delivered").await["request_id"],
+        "queued"
+    );
+    assert_eq!(
+        frame(&mut observer, "user_message_queued").await["origin_request_id"],
+        "queued"
+    );
+    let assert_duplicate_http = |request: &str| {
+        let call = gateway.post("send", send(request), "sender");
+        async move {
+            let (status, body) = call.await;
+            assert_eq!(status.as_u16(), 400);
+            assert_eq!(body["detail"], "request_id already used in this session");
+        }
+    };
+    for request in [&first[..], "queued"] {
+        assert_duplicate_http(request).await;
+        peer.send(Message::text(send(request).to_string()))
+            .await
+            .unwrap();
+        let rejected = frame(&mut peer, "error").await;
+        assert_eq!(rejected["request_id"], request);
+        assert_eq!(
+            rejected["message"],
+            "request_id already used in this session"
+        );
+    }
+    f.store.faults.release.notify_one();
+    assert_eq!(frame(&mut observer, "done").await["request_id"], first);
+    assert_eq!(frame(&mut observer, "done").await["request_id"], "queued");
+    assert!(
+        gateway
+            .post(
+                "update",
+                json!({"session_id":id,"agent":"default","model_id":"probe/s2-storage"}),
+                "sender"
+            )
+            .await
+            .0
+            .is_success()
+    );
+    for request in [first.as_str(), "queued"] {
+        assert_duplicate_http(request).await;
+        peer.send(Message::text(send(request).to_string()))
+            .await
+            .unwrap();
+        assert_eq!(frame(&mut peer, "error").await["request_id"], request);
+    }
+    gateway
+        .bind("observer", "peer-ledger", false, json!(["done"]))
+        .await;
+    frame(&mut observer, "session_init").await;
+    frame(&mut observer, "context_stats").await;
+    peer.send(Message::text(
+        json!({"session_id":"peer-ledger","request_id":first,"content":"peer"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        frame(&mut observer, "done").await["session_id"],
+        "peer-ledger"
+    );
+    drop(peer);
+    drop(observer);
+    gateway.end().await;
+    owner.shutdown().await.unwrap();
+}
+
+#[derive(Default)]
+struct DreamObserver {
+    calls: Arc<Mutex<Vec<&'static str>>>,
+    idle: Arc<Notify>,
+    snapshot: Mutex<Option<crate::session::DreamSnapshotSource>>,
+}
+
+impl crate::session::DreamBridge for DreamObserver {
+    fn attach(
+        &self,
+        _sid: String,
+        _events: Arc<dyn EventSink>,
+        snapshot: crate::session::DreamSnapshotSource,
+    ) -> Option<Arc<dyn crate::session::SessionDream>> {
+        self.calls.lock().unwrap().push("attach");
+        *self.snapshot.lock().unwrap() = Some(snapshot);
+        Some(Arc::new(DreamWatch {
+            calls: self.calls.clone(),
+            idle: self.idle.clone(),
+        }))
+    }
+}
+
+struct DreamWatch {
+    calls: Arc<Mutex<Vec<&'static str>>>,
+    idle: Arc<Notify>,
+}
+struct DreamInterrupt(Arc<Mutex<Vec<&'static str>>>);
+
+impl Drop for DreamInterrupt {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().push("interrupt-settled");
+    }
+}
+
+#[async_trait]
+impl crate::session::SessionDream for DreamWatch {
+    fn leave_idle(&self) {
+        self.calls.lock().unwrap().push("admitted");
+    }
+    fn start_turn(&self) {
+        self.calls.lock().unwrap().push("started");
+    }
+    fn main_call_committed(&self) {
+        self.calls.lock().unwrap().push("committed");
+    }
+    fn enter_idle(&self) {
+        self.calls.lock().unwrap().push("idle");
+        self.idle.notify_one();
+    }
+    fn interrupting(&self) -> Box<dyn Send + '_> {
+        self.calls.lock().unwrap().push("interrupting");
+        Box::new(DreamInterrupt(self.calls.clone()))
+    }
+    fn pause_idle_for_compaction(&self) {
+        unreachable!()
+    }
+    fn resume_idle_after_compaction(&self) {
+        unreachable!()
+    }
+    fn reset(&self) {
+        unreachable!()
+    }
+    fn try_release(&self) -> Result<Box<dyn crate::session::DreamGuard + '_>> {
+        unreachable!()
+    }
+    fn begin_rewind(&self) -> Result<Box<dyn crate::session::DreamGuard + '_>> {
+        unreachable!()
+    }
+    fn has_active(&self) -> bool {
+        false
+    }
+    async fn close(&self) {
+        self.calls.lock().unwrap().push("closed");
+    }
+}
+
+#[tokio::test]
+async fn installed_dream_uses_real_confirmed_tool_prefix_and_interrupt_lifetime() {
+    let f = Real::open().await;
+    let owner = f.owner(f.agents.clone());
+    let hook = Arc::new(DreamObserver::default());
+    let precheck = context("unloaded", "turn");
+    assert_eq!(
+        owner
+            .dream_main_call_committed(&precheck, "absent", true, true)
+            .unwrap_err()
+            .kind,
+        ErrorKind::HistoryChanged
+    );
+    let requests = owner
+        .core
+        .requests
+        .clone()
+        .acquire_many_owned(256)
+        .await
+        .unwrap();
+    assert!(owner.install_dream(hook.clone()).is_err());
+    drop(requests);
+    let controls = owner
+        .core
+        .controls
+        .clone()
+        .acquire_many_owned(64)
+        .await
+        .unwrap();
+    assert!(owner.install_dream(hook.clone()).is_err());
+    drop(controls);
+    owner.install_dream(hook.clone()).unwrap();
+    assert!(owner.install_dream(hook.clone()).is_err());
+    let id = "dream-prefix";
+    let mut request = create(id);
+    request.agent = Some(AgentOverrides {
+        tools: Some(vec!["AskUserQuestion".into()]),
+        ..Default::default()
+    });
+    owner.create(request, &f.cancel).await.unwrap();
+    assert!(
+        matches!(hook.snapshot.lock().unwrap().as_ref().unwrap()(),Err(err) if err.kind==ErrorKind::Unavailable)
+    );
+    let mut memory = create("dream-memory");
+    memory.backend = Some("memory".into());
+    owner.create(memory, &f.cancel).await.unwrap();
+    assert_eq!(
+        owner.install_dream(hook.clone()).unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+    f.provider
+        .0
+        .lock()
+        .unwrap()
+        .extend([Script::Ask, Script::Hold]);
+    let mut watch = f.sub(&owner, id).await;
+    owner
+        .post(input(id, "turn", "ask"), &f.cancel)
+        .await
+        .unwrap();
+    take(&mut watch, "ask").await;
+    let mut answer = input(id, "answer", "continue");
+    answer.tool_call_id = Some("ask-real".into());
+    owner.post(answer, &f.cancel).await.unwrap();
+    take(&mut watch, "tool_result_turn").await;
+    assert_eq!(take(&mut watch, "text").await.fields["content"], "partial");
+    let rows = f.rows(id).await;
+    let assistant = rows.iter().find(|row| row["role"] == "assistant").unwrap()["uuid"]
+        .as_str()
+        .unwrap();
+    let tool = rows.iter().find(|row| row["role"] == "tool").unwrap()["uuid"]
+        .as_str()
+        .unwrap();
+    let ctx = context(id, "turn");
+    assert_eq!(
+        owner
+            .dream_main_call_committed(&ctx, assistant, true, true)
+            .unwrap_err()
+            .kind,
+        ErrorKind::HistoryChanged
+    );
+    let live = owner.core.live(id).unwrap();
+    crate::session::owner::native::with_owner(&live, async {
+        assert!(
+            owner
+                .dream_main_call_committed(&context(id, "not-running"), assistant, true, true)
+                .is_err()
+        );
+        assert!(
+            owner
+                .dream_main_call_committed(&ctx, "wrong", true, true)
+                .is_err()
+        );
+        owner
+            .dream_main_call_committed(&ctx, assistant, true, true)
+            .unwrap();
+        owner
+            .dream_main_call_committed(&ctx, assistant, true, true)
+            .unwrap();
+    })
+    .await;
+    let captured = hook.snapshot.lock().unwrap().as_ref().unwrap()().unwrap();
+    assert_eq!(captured.message_uuid.as_deref(), Some(tool));
+    assert_eq!(captured.request.model.model_name, "probe/s2-storage");
+    assert_eq!(
+        captured.request.prefix.tools[0].effective_llm_name(),
+        "AskUserQuestion"
+    );
+    assert!(captured.stream && captured.cache_probe);
+    owner.interrupt(id, &f.cancel).await.unwrap();
+    take(&mut watch, "interrupted").await;
+    assert_eq!(owner.live_counts(), ([2, 0, 0], 0));
+    f.provider
+        .0
+        .lock()
+        .unwrap()
+        .push_back(Script::Text("idle success"));
+    owner
+        .post(input(id, "complete", "ordinary"), &f.cancel)
+        .await
+        .unwrap();
+    take(&mut watch, "done").await;
+    tokio::time::timeout(Duration::from_secs(3), hook.idle.notified())
+        .await
+        .unwrap();
+    owner.shutdown().await.unwrap();
+    assert_eq!(
+        *hook.calls.lock().unwrap(),
+        [
+            "attach",
+            "admitted",
+            "started",
+            "committed",
+            "interrupting",
+            "interrupt-settled",
+            "admitted",
+            "started",
+            "idle",
+            "closed"
+        ]
+    );
+    f.close().await;
+}
+
+#[test]
+fn integrated_owner_uses_tracked_storage_and_native_feedback() {
+    const CHILD: &str = "WING_TEST_INTEGRATED_OWNER";
+    if std::env::var_os(CHILD).is_some() {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(integrated_owner_case());
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    std::fs::create_dir_all(root.join("wing/core")).unwrap();
+    std::fs::write(
+        root.join("wing/core/config.yaml"),
+        r#"
+providers:
+- name: probe
+  protocol: openai
+  base_url: http://127.0.0.1:1/v1
+  api_key: offline-test
+  max_retries: 0
+  models:
+  - name: s2-storage
+    id: probe/s2-storage
+agents:
+- name: default
+  model: probe/s2-storage
+  tools: [AskUserQuestion, TodoWrite]
+"#,
+    )
+    .unwrap();
+    #[cfg(target_os = "linux")]
+    let fault_library = {
+        let source = root.join("append_fault.c");
+        let library = root.join("append_fault.so");
+        std::fs::write(&source, include_str!("real/append_fault.c")).unwrap();
+        assert!(
+            std::process::Command::new("cc")
+                .args(["-shared", "-fPIC", "-o"])
+                .arg(&library)
+                .arg(&source)
+                .arg("-ldl")
+                .status()
+                .unwrap()
+                .success()
+        );
+        library
+    };
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child.args(["--exact","session::owner::tests::real::integrated_owner_uses_tracked_storage_and_native_feedback","--nocapture"])
+        .current_dir(root)
+        .env(CHILD,"1").env("HOME",root.join("home")).env("WING_HOME",root.join("wing"))
+        .env("WING_SESSIONS_PATH",root.join("sessions"))
+        .env_remove("WING_SESSION_ID").env_remove("WING_MODEL_NAME").env_remove("WING_WORKSPACE");
+    #[cfg(target_os = "linux")]
+    child.env("LD_PRELOAD", fault_library);
+    assert!(child.status().unwrap().success());
+}
+
+async fn integrated_owner_case() {
+    use crate::boundary::BackgroundService;
+    let boot = crate::config::boot().await.unwrap();
+    assert!(
+        matches!(boot.mode, crate::config::BootMode::Normal),
+        "{:?}",
+        boot.mode
+    );
+    let token = CancellationToken::new();
+    let storage = Arc::new(
+        storage::open(boot.paths.clone(), token.clone())
+            .await
+            .unwrap(),
+    );
+    let provider = Arc::new(Provider::default());
+    let ops = crate::services::ops::Ops::new(
+        boot.source.clone(),
+        storage.db.clone(),
+        storage.usage_reads.clone(),
+    )
+    .unwrap();
+    let audit = tokio::spawn({
+        let audit = ops.audit.clone();
+        let token = token.clone();
+        async move { audit.run(token).await }
+    });
+    ops.audit.wait_ready(&token).await.unwrap();
+    let tools = tools::new(boot.source.clone(), storage.spills.clone()).unwrap();
+    let owner = crate::session::new_integrated(
+        storage.clone(),
+        boot.service,
+        AgentDependencies {
+            config: boot.source,
+            provider: provider.clone(),
+            tools: tools.clone(),
+            cache: Arc::new(Cache),
+            spills: storage.spills.clone(),
+        },
+        None,
+        Arc::new(Wake::default()),
+        ops.clone(),
+    )
+    .unwrap();
+    let id = "tracked-owner";
+    owner.create(create(id), &token).await.unwrap();
+    assert_eq!(owner.live_counts(), ([1, 0, 0], 0));
+    let mut watch = owner
+        .subscribe(
+            SessionSubscription {
+                session_id: id.into(),
+                client_id: "native".into(),
+                replay: true,
+                kinds: None,
+            },
+            token.child_token(),
+        )
+        .await
+        .unwrap();
+    provider
+        .0
+        .lock()
+        .unwrap()
+        .extend([Script::Ask, Script::Text("settled"), Script::Text("cold")]);
+    let mut from_peer = input(id, "turn", "please ask");
+    from_peer.origin_session_id = Some("peer-origin".into());
+    owner.post(from_peer, &token).await.unwrap();
+    take(&mut watch, "ask").await;
+    assert_eq!(owner.live_counts(), ([0, 0, 1], 1));
+    let mut reply = input(id, "answer", "yes");
+    reply.tool_call_id = Some("ask-real".into());
+    owner.post(reply, &token).await.unwrap();
+    let delivered = take(&mut watch, "delivered").await;
+    assert_eq!(delivered.request_id, "answer");
+    assert_eq!(
+        take(&mut watch, "ask_settled").await.fields["state"],
+        "answered"
+    );
+    assert_eq!(
+        take(&mut watch, "turn_result").await.fields["result"],
+        "settled"
+    );
+    take(&mut watch, "done").await;
+    assert_eq!(
+        owner
+            .post(input(id, "turn", "duplicate"), &token)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidInput
+    );
+    drop(watch);
+    let entry = storage.file.resolve(id, &token).await.unwrap().unwrap();
+    let log = storage.file.open_log(&entry, &token).await.unwrap();
+    let mut meta = storage
+        .file
+        .metadata(&entry, &token)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(owner.release(id, &token).await.unwrap().0);
+    meta.insert("tools".into(), json!(["NoSuchTool"]));
+    storage
+        .file
+        .save_metadata(&entry, meta, &token)
+        .await
+        .unwrap();
+    let mut cold = owner
+        .subscribe(
+            SessionSubscription {
+                session_id: id.into(),
+                client_id: "cold".into(),
+                replay: true,
+                kinds: None,
+            },
+            token.child_token(),
+        )
+        .await
+        .unwrap();
+    take(&mut cold, "sync_session").await;
+    assert_eq!(
+        take(&mut cold, "session_init").await.fields["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    owner
+        .post(input(id, "turn", "same id after cold open"), &token)
+        .await
+        .unwrap();
+    assert_eq!(
+        take(&mut cold, "turn_result").await.fields["result"],
+        "cold"
+    );
+    take(&mut cold, "done").await;
+    drop(cold);
+    let (child, draft) = owner.fork(id, "current", &token).await.unwrap();
+    assert_eq!(draft.as_deref(), Some(""));
+    let child_entry = storage.file.resolve(&child, &token).await.unwrap().unwrap();
+    let child_meta = storage
+        .file
+        .metadata(&child_entry, &token)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(child_meta["forked_from"], id);
+    assert_eq!(owner.live_counts(), ([2, 0, 0], 0));
+    owner
+        .create(
+            CreateSession {
+                backend: Some("memory".into()),
+                session_id: Some("tracked-memory".into()),
+                ..Default::default()
+            },
+            &token,
+        )
+        .await
+        .unwrap();
+    assert!(
+        storage
+            .memory
+            .resolve("tracked-memory", &token)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        log.read_aux("owner_history_uncertain", &token)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    #[cfg(target_os = "linux")]
+    integrated_append_faults(&owner, &provider, &boot.paths.sessions, id, &token).await;
+    ops.audit.flush(&token).await.unwrap();
+    storage.db.execute(Box::new(|db| {
+        let count: i64=db.query_row("SELECT count(*) FROM audit_user_message WHERE session_id='tracked-owner' AND origin_session_id='peer-origin' AND sender_kind='agent' AND tool_call_id IS NULL",[],|row|row.get(0)).unwrap();
+        assert_eq!(count,1);
+        let count: i64=db.query_row("SELECT count(*) FROM audit_user_message WHERE session_id='tracked-owner' AND tool_call_id='ask-real'",[],|row|row.get(0)).unwrap();
+        assert_eq!(count,1);
+        Ok(())
+    }),&token).await.unwrap();
+    owner.shutdown().await.unwrap();
+    ops.audit.shutdown().await.unwrap();
+    audit.await.unwrap().unwrap();
+    tools.shutdown().await.unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+async fn integrated_append_faults(
+    owner: &Sessions,
+    provider: &Provider,
+    sessions: &Path,
+    id: &str,
+    token: &CancellationToken,
+) {
+    std::fs::hard_link(sessions.join(id).join("history.jsonl"), "append-target").unwrap();
+    let mut watch = owner
+        .subscribe(
+            SessionSubscription {
+                session_id: id.into(),
+                client_id: "rollback".into(),
+                replay: false,
+                kinds: None,
+            },
+            token.child_token(),
+        )
+        .await
+        .unwrap();
+    for (request, uncertain) in [("rolled-back", false), ("unknown", true)] {
+        std::fs::write("append-sync-error", []).unwrap();
+        if uncertain {
+            std::fs::write("append-truncate-error", []).unwrap();
+        }
+        owner
+            .post(input(id, request, "must not reappear"), token)
+            .await
+            .unwrap();
+        assert_eq!(
+            take(&mut watch, "turn_result").await.fields["is_error"],
+            true
+        );
+        take(&mut watch, "done").await;
+        assert!(Path::new("append-sync-hit").is_file());
+        std::fs::remove_file("append-sync-hit").unwrap();
+        if uncertain {
+            assert!(Path::new("append-truncate-hit").is_file());
+            let refresh = take(&mut watch, "session_history_refreshed").await;
+            assert_eq!(refresh.fields["pending_user_messages"], json!([]));
+            assert!(
+                !refresh.fields["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["content"] == "must not reappear")
+            );
+            std::fs::remove_file("append-truncate-error").unwrap();
+        }
+        provider
+            .0
+            .lock()
+            .unwrap()
+            .push_back(Script::Text("retry completed"));
+        owner
+            .post(input(id, request, "retry once"), token)
+            .await
+            .unwrap();
+        assert_eq!(
+            take(&mut watch, "turn_result").await.fields["result"],
+            "retry completed"
+        );
+        take(&mut watch, "done").await;
+    }
+    let messages = owner.get(id, token).await.unwrap();
+    assert_eq!(
+        messages["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["content"] == "retry once")
+            .count(),
+        2
+    );
+    assert!(
+        !messages["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["content"] == "must not reappear")
+    );
 }

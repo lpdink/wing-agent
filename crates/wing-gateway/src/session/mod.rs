@@ -6,7 +6,8 @@ pub mod http;
 mod owner;
 
 pub use owner::{
-    FeedbackDelivery, SessionBridges, Sessions, new, new_integrated, new_with_bridges,
+    DreamBridge, DreamGuard, DreamSnapshot, DreamSnapshotSource, FeedbackDelivery, SessionBridges,
+    SessionDream, Sessions, WakeRejection, new, new_integrated, new_with_bridges,
 };
 
 use std::sync::Arc;
