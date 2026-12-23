@@ -23,6 +23,16 @@ async fn move_receipt_settles_both_directions_after_two_sync_failures_and_cold_o
         .save_metadata(&live, meta(), &cancel)
         .await
         .unwrap();
+    let history =
+        serde_json::from_value(json!({"uuid":"seed","role":"user","content":"saved"})).unwrap();
+    storage
+        .file
+        .open_log(&live, &cancel)
+        .await
+        .unwrap()
+        .append(vec![history], &cancel)
+        .await
+        .unwrap();
     let mut storage = storage;
     let mut entry = live;
     let mut completed = None;
@@ -70,6 +80,42 @@ async fn move_receipt_settles_both_directions_after_two_sync_failures_and_cold_o
         assert!(
             storage
                 .creations(SessionBackend::File, direction.to(), cancel.clone())
+                .await
+                .unwrap()
+                .try_next()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let physical = paths.sessions.join(".archive/index.json");
+        assert!(storage.archive_entries(&cancel).await.unwrap().is_empty());
+        assert_eq!(physical.exists(), direction == MoveDirection::Restore);
+        assert!(
+            storage
+                .history
+                .open_reader("moving", &cancel)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let located = storage
+            .file
+            .resolve("moving", &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(located.area, direction.to());
+        assert!(
+            storage
+                .summary(SessionBackend::File, &located, &cancel)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            storage
+                .history
+                .sessions(direction.to(), cancel.clone())
                 .await
                 .unwrap()
                 .try_next()
@@ -192,5 +238,59 @@ async fn move_rejects_replaced_directory_and_corrupted_receipt_after_restart() {
     );
     assert!(cold.file.claim("independent", &cancel).await.is_ok());
     assert_eq!(fs::read(receipt_path).unwrap(), b"broken");
+    cold.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn move_checksum_rejects_parseable_damage_and_torn_confirmation_is_retryable() {
+    let (_tmp, paths, storage, cancel) = fixture().await;
+    let live = storage.file.claim("integrity", &cancel).await.unwrap();
+    storage
+        .file
+        .save_metadata(&live, meta(), &cancel)
+        .await
+        .unwrap();
+    let receipt = storage
+        .begin_move(&live, MoveDirection::Archive, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let path = paths.sessions.join(".wing-moves/integrity");
+    let mut bytes = fs::read(&path).unwrap();
+    let key = b"source_generation\":";
+    let digit = bytes
+        .windows(key.len())
+        .position(|slice| slice == key)
+        .unwrap()
+        + key.len();
+    let original = bytes[digit];
+    bytes[digit] = if original == b'9' { b'8' } else { b'9' };
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(
+        storage
+            .pending_move("integrity", &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    bytes[digit] = original;
+    let boundary = bytes.len();
+    bytes.extend_from_slice(b"\ncommitt");
+    fs::write(&path, &bytes).unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+    let cold = open(paths, CancellationToken::new()).await.unwrap();
+    assert_eq!(
+        cold.pending_move("integrity", &cancel).await.unwrap(),
+        Some(receipt.clone())
+    );
+    assert!(
+        cold.settle_move(&receipt, &cancel)
+            .await
+            .unwrap()
+            .index_updated
+    );
+    assert!(fs::read(&path).unwrap()[boundary..].starts_with(b"\ncommitted:"));
     cold.shutdown.shutdown().await.unwrap();
 }

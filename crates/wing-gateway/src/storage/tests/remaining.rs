@@ -284,7 +284,7 @@ async fn archive_index_keeps_known_time_heals_stale_rows_without_fabrication_and
             .find(|entry| entry.id == "native")
             .unwrap()
             .archived_at,
-        Some(archived_time)
+        Some(archived_time.clone())
     );
     assert!(
         healed
@@ -310,13 +310,24 @@ async fn archive_index_keeps_known_time_heals_stale_rows_without_fabrication_and
     );
     fs::remove_dir(paths.sessions.join("native")).unwrap();
     fs::write(&index, b"malformed").unwrap();
-    assert!(
-        storage
-            .archive_entries(&token)
-            .await
-            .unwrap()
+    let rebuilt = storage.archive_entries(&token).await.unwrap();
+    assert_eq!(rebuilt.len(), 2);
+    assert_eq!(
+        rebuilt
             .iter()
-            .all(|entry| entry.archived_at.is_none())
+            .find(|entry| entry.id == "native")
+            .unwrap()
+            .archived_at
+            .as_deref(),
+        Some(archived_time.as_str())
+    );
+    assert!(
+        rebuilt
+            .iter()
+            .find(|entry| entry.id == "untracked")
+            .unwrap()
+            .archived_at
+            .is_none()
     );
     storage.file.restore("native", &token).await.unwrap();
     assert_eq!(
@@ -357,7 +368,8 @@ async fn archive_index_io_error_preserves_move_and_can_be_rebuilt() {
     );
     let recovered = storage.archive_entries(&token).await.unwrap();
     assert_eq!(recovered[0].id, "index-error");
-    assert!(recovered[0].archived_at.is_none());
+    let recovered_time = recovered[0].archived_at.as_ref().unwrap();
+    assert!(chrono::NaiveDateTime::parse_from_str(recovered_time, "%Y-%m-%dT%H:%M:%S%.f").is_ok());
     let unrelated = storage.file.claim("unrelated", &token).await.unwrap();
     storage
         .file
@@ -383,7 +395,7 @@ async fn archive_index_io_error_preserves_move_and_can_be_rebuilt() {
     assert_eq!(rows.len(), 2);
     let recovered = rows.iter().find(|row| row.id == "index-error").unwrap();
     assert_eq!(recovered.name.as_deref(), Some("recover"));
-    assert!(recovered.archived_at.is_none());
+    assert_eq!(recovered.archived_at.as_ref(), Some(recovered_time));
     storage.shutdown.shutdown().await.unwrap();
 }
 
@@ -498,6 +510,10 @@ async fn archived_point_fallback_and_size_limit_leave_other_state_untouched() {
         .unwrap();
     storage.file.archive(id, &token).await.unwrap();
     let index = paths.sessions.join(".archive/index.json");
+    let archived_at = storage.archive_entries(&token).await.unwrap()[0]
+        .archived_at
+        .clone()
+        .unwrap();
     fs::File::options()
         .write(true)
         .open(&index)
@@ -506,7 +522,10 @@ async fn archived_point_fallback_and_size_limit_leave_other_state_untouched() {
         .unwrap();
     let fallback = storage.archive_entries(&token).await.unwrap();
     assert_eq!(fallback[0].name.as_deref(), Some("from history"));
-    assert!(fallback[0].archived_at.is_none());
+    assert_eq!(
+        fallback[0].archived_at.as_deref(),
+        Some(archived_at.as_str())
+    );
     assert!(fs::metadata(&index).unwrap().len() > 64 * 1024 * 1024);
     fs::remove_file(&index).unwrap();
     assert_eq!(
@@ -646,7 +665,7 @@ async fn index_move_failure_and_cold_reopen_cannot_reuse_a_stale_archive_snapsho
 }
 
 #[tokio::test]
-async fn archived_summaries_heal_the_shared_index_and_project_only_indexed_times() {
+async fn archived_summaries_rebuild_the_shared_index_with_confirmed_times() {
     let (_root, paths, storage, token) = fixture().await;
     let child = storage.file.claim("titled-empty", &token).await.unwrap();
     storage
@@ -666,7 +685,7 @@ async fn archived_summaries_heal_the_shared_index_and_project_only_indexed_times
         .await
         .unwrap()
         .unwrap();
-    assert!(row.metadata["archived_at"].as_str().is_some());
+    let archived_at = row.metadata["archived_at"].as_str().unwrap().to_owned();
     assert!(
         !storage
             .file
@@ -687,14 +706,20 @@ async fn archived_summaries_heal_the_shared_index_and_project_only_indexed_times
         .await
         .unwrap()
         .unwrap();
-    assert!(!row.metadata.contains_key("archived_at"));
+    assert_eq!(
+        row.metadata["archived_at"].as_str(),
+        Some(archived_at.as_str())
+    );
     assert_eq!(
         row.first_user_message.as_deref(),
         Some("named before writing")
     );
     let rebuilt: serde_json::Value = serde_json::from_slice(&fs::read(index).unwrap()).unwrap();
     assert_eq!(rebuilt["sessions"][0]["id"], "titled-empty");
-    assert!(rebuilt["sessions"][0].get("archived_at").is_none());
+    assert_eq!(
+        rebuilt["sessions"][0]["archived_at"].as_str(),
+        Some(archived_at.as_str())
+    );
     storage.shutdown.shutdown().await.unwrap();
 }
 

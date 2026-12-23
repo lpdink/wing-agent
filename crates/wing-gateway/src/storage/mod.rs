@@ -164,6 +164,14 @@ impl Storage {
         self.file_backend.pending_publication(id, cancel).await
     }
 
+    /// Discovers unconfirmed creations and forks, independently of session resolution.
+    pub async fn pending_publications(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<crate::boundary::ResultStream<PublicationReceipt>> {
+        self.file_backend.pending_publications(cancel).await
+    }
+
     pub async fn settle_publication(
         &self,
         receipt: &PublicationReceipt,

@@ -339,24 +339,39 @@ async fn entry_names(
         .background(&cancel, move || disk::directory_entries(&path))
         .await?;
     let entries = Arc::new(Mutex::new(entries));
-    Ok(Box::pin(async_stream::try_stream! {
+    Ok(Box::pin(async_stream::stream! {
         loop {
             let mut entries = entries.clone().lock_owned().await;
-            let (names, eof) = jobs.background(&cancel, move || {
+            let batch = jobs.background(&cancel, move || {
                 let mut names = Vec::new();
                 if let Some(iter) = entries.as_mut() {
                     for _ in 0..128 {
-                        let Some(entry) = iter.next().transpose().map_err(disk::io)? else { return Ok((names, true)) };
-                        if let Ok(id) = entry.file_name().into_string()
-                            && disk::valid_id(&id) && (!only_dirs || entry.file_type().map_err(disk::io)?.is_dir())
-                        { names.push(id); }
+                        let Some(entry) = iter.next() else { return Ok((names, true)) };
+                        let entry = match entry {
+                            Ok(entry) => entry,
+                            Err(error) => { names.push(Err(disk::io(error))); continue; }
+                        };
+                        if let Ok(id) = entry.file_name().into_string() && disk::valid_id(&id) {
+                            if only_dirs {
+                                match entry.file_type() {
+                                    Ok(kind) if kind.is_dir() => names.push(Ok(id)),
+                                    Ok(_) => {},
+                                    Err(error) => names.push(Err(disk::io(error))),
+                                }
+                            } else { names.push(Ok(id)); }
+                        }
                     }
                     return Ok((names, false));
                 }
                 Ok((names, true))
-            }).await?;
-            for name in names { yield name; }
-            if eof { break; }
+            }).await;
+            match batch {
+                Ok((names, eof)) => {
+                    for name in names { yield name; }
+                    if eof { break; }
+                }
+                Err(error) => { yield Err(error); break; }
+            }
         }
     }))
 }
@@ -692,15 +707,18 @@ impl HistorySource for Store {
         };
         let store = self.clone();
         let mut names = directories(self.jobs.clone(), path.clone(), cancel.clone()).await?;
-        Ok(Box::pin(async_stream::try_stream! {
-            while let Some(id) = names.next().await {
-                let id = id?;
+        Ok(Box::pin(async_stream::stream! {
+            while let Some(next) = names.next().await {
+                let id = match next { Ok(id) => id, Err(error) => { yield Err(error); continue; } };
                 let name = id.clone();
                 let directory = path.join(&id);
-                let visible = store.at(&id, &cancel, move |state| {
-                    Ok(!super::session::publication_pending(state, &directory, &name)?)
-                }).await?;
-                if visible { yield id; }
+                let owner = store.clone();
+                match store.at(&id, &cancel, move |state| owner.history_visible(state, &name, &directory)).await {
+                    Ok(true) => yield Ok(id),
+                    Ok(false) => {},
+                    Err(error) => yield Err(error),
+                }
+                if cancel.is_cancelled() || store.jobs.stop.is_cancelled() { break; }
             }
         }))
     }

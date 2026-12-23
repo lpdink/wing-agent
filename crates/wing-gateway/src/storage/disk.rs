@@ -280,9 +280,15 @@ pub fn write_object(path: &Path, data: &Document) -> Result<()> {
 /// Persists directory entries after an atomic write or a move.
 pub fn sync_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
-    File::open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(io)?;
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)
+            .and_then(|file| file.sync_all())
+            .map_err(io)?;
+    }
     #[cfg(not(unix))]
     let _ = path;
     Ok(())

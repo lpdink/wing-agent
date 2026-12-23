@@ -64,6 +64,18 @@ async fn creation_enumerates_confirmed_empty_sessions_and_preserves_initial_snap
         br#"{"last_interaction":"2024-01-01T00:01:00"}"#,
     )
     .unwrap();
+    for (id, name, bytes) in [
+        ("20240102-000000-empty", disk::HISTORY, b"".as_slice()),
+        (
+            "20240103-000000-damaged",
+            disk::METADATA,
+            b"{damaged".as_slice(),
+        ),
+    ] {
+        let directory = paths.sessions.join(id);
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join(name), bytes).unwrap();
+    }
     let pending = storage.file.claim("in-flight", &cancel).await.unwrap();
     let path = paths.sessions.join("in-flight");
     let bytes = serde_json::to_vec(&data).unwrap();
@@ -87,7 +99,13 @@ async fn creation_enumerates_confirmed_empty_sessions_and_preserves_initial_snap
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 4);
+    for id in ["20240102-000000-empty", "20240103-000000-damaged"] {
+        assert!(
+            rows.iter()
+                .any(|row| row.session.id == id && row.metadata.is_empty())
+        );
+    }
     assert!(
         rows.iter()
             .any(|row| row.session.id == "20240101-000000-legacy")
@@ -111,6 +129,15 @@ async fn creation_enumerates_confirmed_empty_sessions_and_preserves_initial_snap
         .unwrap();
     assert_eq!(pending, receipt);
     assert_eq!(
+        cold.pending_publications(cancel.clone())
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap(),
+        [receipt]
+    );
+    assert_eq!(
         cold.settle_publication(&pending, &cancel)
             .await
             .unwrap()
@@ -126,7 +153,7 @@ async fn creation_enumerates_confirmed_empty_sessions_and_preserves_initial_snap
             .await
             .unwrap()
             .len(),
-        3
+        5
     );
     cold.shutdown.shutdown().await.unwrap();
 }

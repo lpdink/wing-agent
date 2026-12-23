@@ -201,6 +201,28 @@ impl Store {
         .await
     }
 
+    pub async fn pending_publications(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<ResultStream<PublicationReceipt>> {
+        let root = self.root.clone().expect("file publications");
+        let mut names = scan::directories(self.jobs.clone(), root, cancel.clone()).await?;
+        let owner = self.clone();
+        Ok(Box::pin(async_stream::stream! {
+            while let Some(item) = names.next().await {
+                match item {
+                    Ok(id) => match owner.pending_publication(&id, &cancel).await {
+                        Ok(Some(receipt)) => yield Ok(receipt),
+                        Ok(None) => {},
+                        Err(error) => yield Err(error),
+                    },
+                    Err(error) => yield Err(error),
+                }
+                if cancel.is_cancelled() || owner.jobs.stop.is_cancelled() { break; }
+            }
+        }))
+    }
+
     pub async fn settle_publication(
         &self,
         receipt: &PublicationReceipt,
@@ -256,37 +278,56 @@ impl Store {
             };
             Box::pin(futures_util::stream::iter(ids.into_iter().map(Ok)))
         };
+        let (mut archived_hints, revision) = if area == StorageArea::Archived && self.root.is_some()
+        {
+            let (entries, revision) = self.archive_snapshot(&cancel).await?;
+            (
+                entries
+                    .into_iter()
+                    .map(|entry| (entry.id.clone(), entry))
+                    .collect(),
+                revision,
+            )
+        } else {
+            (std::collections::HashMap::new(), 0)
+        };
         let store = self.clone();
         Ok(Box::pin(async_stream::stream! {
             while let Some(next) = ids.next().await {
                 let id = match next { Ok(id) => id, Err(error) => { yield Err(error); continue; } };
                 let owner = store.clone();
                 let name = id.clone();
+                let hint = archived_hints.remove(&id);
                 let result = store.at(&id, &cancel, move |state| {
-                    if state.stage.is_some() || state.move_sync || owner.read_move(&name)?.is_some_and(|record| !record.committed) { return Ok(None); }
+                    if state.stage.is_some() || !owner.move_catalog_visible(state, &name)? { return Ok(None); }
+                    let hint = hint.filter(|_| owner.moves.unchanged(revision));
                     let (identity, metadata) = if let Some((path, info)) = owner.owned_dir(&name, area)? {
                         if incomplete(state, &path, &name)? { return Ok(None); }
                         let metadata = match disk::read_bytes(&path.join(disk::METADATA))? {
-                            Some(bytes) => crate::storage::json::decode(&bytes)?,
+                            Some(bytes) => match crate::storage::json::decode(&bytes) {
+                                Ok(Some(metadata)) => Some(metadata),
+                                _ => {
+                                    tracing::warn!(session_id = %name, "legacy creation has invalid metadata; using available disk evidence");
+                                    hint.is_none().then(Document::new)
+                                }
+                            },
                             None => None,
                         };
-                        if metadata.is_none() {
-                            let mut history = false;
-                            if append::confirmed_limit(state, &path)?.or(state.confirmed) != Some(0) {
-                                for file in [disk::HISTORY, disk::GZIP] {
-                                    if let Some(file) = disk::regular(&path.join(file), false)? {
-                                        history |= file.metadata().map_err(disk::io)?.len() > 0;
-                                    }
-                                }
-                            }
-                            if !history { return Ok(None); }
-                        }
-                        (disk::entry_id(&info), metadata.unwrap_or_default())
+                        if metadata.is_none() && hint.is_none()
+                            && (append::confirmed_limit(state, &path)?.or(state.confirmed) == Some(0)
+                                || (disk::regular(&path.join(disk::HISTORY), false)?.is_none()
+                                    && disk::regular(&path.join(disk::GZIP), false)?.is_none()))
+                        { return Ok(None); }
+                        (disk::entry_id(&info), metadata)
                     } else if owner.root.is_none() && (state.memory.metadata.is_some() || !state.memory.log.is_empty()) {
-                        (String::new(), state.memory.metadata.clone().unwrap_or_default())
+                        (String::new(), state.memory.metadata.clone())
                     } else { return Ok(None); };
                     let session = owner.stamp(state, &name, area, identity);
-                    Ok(Some(StoredSummary { session, metadata, first_user_message: None }))
+                    let summary = match (metadata, hint) {
+                        (None, Some(hint)) => hint.into_summary(session),
+                        (metadata, _) => StoredSummary { session, metadata: metadata.unwrap_or_default(), first_user_message: None },
+                    };
+                    Ok(Some(summary))
                 }).await;
                 match result { Ok(Some(summary)) => yield Ok(summary), Ok(None) => {}, Err(error) => yield Err(error) }
                 if cancel.is_cancelled() || store.jobs.stop.is_cancelled() { break; }

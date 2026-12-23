@@ -4,7 +4,6 @@ mod fork;
 mod movement;
 mod publication;
 pub use movement::{MoveDirection, MoveReceipt, MoveSettlement};
-pub(super) use publication::incomplete as publication_pending;
 pub use publication::{PublicationKind, PublicationReceipt};
 mod version;
 pub use version::HistoryBoundary;
@@ -168,6 +167,7 @@ pub(super) struct State {
     fork_sync: Option<u64>,
     publication: Option<PublicationReceipt>,
     move_sync: bool,
+    move_read_checked: bool,
     prepared_move: Option<uuid::Uuid>,
     intent: Option<append::Proof>,
 }
@@ -444,12 +444,24 @@ impl Store {
         })
     }
 
+    pub(super) fn history_visible(
+        &self,
+        state: &mut State,
+        id: &str,
+        directory: &Path,
+    ) -> Result<bool> {
+        Ok(self.check_move_read(state, id)? && !publication::incomplete(state, directory, id)?)
+    }
+
     pub(super) fn history_snapshot(
         &self,
         state: &mut State,
         id: &str,
         area: StorageArea,
     ) -> Result<Option<scan::Snapshot>> {
+        if !self.check_move_read(state, id)? {
+            return Ok(None);
+        }
         let Some((path, metadata)) = self.owned_dir(id, area)? else {
             return Ok(None);
         };
