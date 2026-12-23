@@ -3,13 +3,13 @@ use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 use async_trait::async_trait;
 
 use super::{
-    CancellationToken, Result, ResultStream,
+    CancellationToken, Result,
     agent::AgentFactory,
     config::ConfigSource,
-    event::Event,
+    event::EventSubscription,
     message::InboundMessage,
     provider::CacheLedger,
-    services::MemoryAccess,
+    services::{MemoryAccess, WakeEvents},
     storage::{SessionFiles, SessionStore},
 };
 
@@ -37,7 +37,7 @@ pub trait SessionPort: Send + Sync {
         &self,
         request: SessionSubscription,
         cancel: CancellationToken,
-    ) -> Result<ResultStream<Event>>;
+    ) -> Result<EventSubscription>;
 }
 
 pub struct SessionResources {
@@ -63,4 +63,5 @@ pub struct SessionDependencies {
     pub agents: Arc<dyn AgentFactory>,
     pub memory: Option<Arc<dyn MemoryAccess>>,
     pub cache: Arc<dyn CacheLedger>,
+    pub wake: Arc<dyn WakeEvents>,
 }

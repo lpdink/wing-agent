@@ -1,19 +1,18 @@
-use std::{future::IntoFuture, io, time::Duration};
+use std::io;
 
-use axum::Router;
 use clap::Parser;
 use tokio::net::TcpListener;
-use tokio_util::sync::CancellationToken;
 
 mod health;
+mod http;
 mod signal;
 
 pub use health::health_router;
+pub use http::serve;
 pub use signal::ShutdownSignal;
 
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 32523;
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Parser)]
 #[command(name = "wing-gateway", about = "Wing Gateway")]
@@ -31,23 +30,6 @@ impl BindAddress {
         TcpListener::bind((host, port)).await.map_err(|error| {
             io::Error::new(error.kind(), format!("cannot bind {host}:{port}: {error}"))
         })
-    }
-}
-
-pub async fn serve(
-    listener: TcpListener,
-    router: Router,
-    stop: CancellationToken,
-) -> io::Result<()> {
-    let serving = axum::serve(listener, router)
-        .with_graceful_shutdown(stop.clone().cancelled_owned())
-        .into_future();
-    tokio::pin!(serving);
-    tokio::select! {
-        result = &mut serving => result,
-        () = stop.cancelled() => tokio::time::timeout(SHUTDOWN_TIMEOUT, serving)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP shutdown timed out"))?,
     }
 }
 

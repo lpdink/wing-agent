@@ -30,6 +30,7 @@ pub trait MediaReader: Send + Sync {
     async fn path(&self, id: &str, cancel: &CancellationToken) -> Result<Option<PathBuf>>;
 }
 
+/// A generation-bound capability. Writes validate the live generation at storage admission.
 #[async_trait]
 pub trait SessionFiles: MediaReader {
     async fn media_exists(&self, id: &str, cancel: &CancellationToken) -> Result<bool>;
@@ -84,6 +85,28 @@ pub enum StorageArea {
 pub struct StoredSession {
     pub id: String,
     pub area: StorageArea,
+    pub generation: u64,
+}
+
+pub struct ArchiveBudget {
+    pub max_files: usize,
+    pub source_bytes: u64,
+}
+
+impl Default for ArchiveBudget {
+    fn default() -> Self {
+        Self {
+            max_files: 256,
+            source_bytes: 256 * 1024 * 1024,
+        }
+    }
+}
+
+impl ArchiveBudget {
+    /// The byte budget is checked before starting each archive file.
+    pub fn allows_next(&self, committed_files: usize, committed_source_bytes: u64) -> bool {
+        committed_files < self.max_files && committed_source_bytes < self.source_bytes
+    }
 }
 
 pub struct StoredSummary {
@@ -95,7 +118,7 @@ pub struct StoredSummary {
 #[async_trait]
 pub trait SessionStore: Send + Sync {
     async fn resolve(&self, id: &str, cancel: &CancellationToken) -> Result<Option<StoredSession>>;
-    async fn claim(&self, id: &str, cancel: &CancellationToken) -> Result<String>;
+    async fn claim(&self, id: &str, cancel: &CancellationToken) -> Result<StoredSession>;
     async fn metadata(
         &self,
         session: &StoredSession,
@@ -103,7 +126,7 @@ pub trait SessionStore: Send + Sync {
     ) -> Result<Option<Document>>;
     async fn save_metadata(
         &self,
-        id: &str,
+        session: &StoredSession,
         data: Document,
         cancel: &CancellationToken,
     ) -> Result<()>;
@@ -117,18 +140,37 @@ pub trait SessionStore: Send + Sync {
         session: &StoredSession,
         cancel: &CancellationToken,
     ) -> Result<Arc<dyn HistoryLog>>;
-    fn files(&self, session_id: &str) -> Arc<dyn SessionFiles>;
+    async fn files(
+        &self,
+        session: &StoredSession,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<dyn SessionFiles>>;
     async fn archive(&self, id: &str, cancel: &CancellationToken) -> Result<()>;
     async fn restore(&self, id: &str, cancel: &CancellationToken) -> Result<()>;
+    async fn compress_archived(
+        &self,
+        budget: ArchiveBudget,
+        cancel: &CancellationToken,
+    ) -> Result<usize>;
 }
 
 pub struct HistoryCheckpoint {
     pub offset: u64,
-    pub prefix: Vec<u8>,
+    pub prefix: Option<Vec<u8>>,
+    pub version: Option<String>,
+    pub lineage: Option<String>,
+}
+
+pub struct HistoryVersion {
+    pub key: String,
+    pub lineage: Option<String>,
+    pub upper: Option<u64>,
+    pub compressed: bool,
 }
 
 pub struct HistoryLine {
-    pub end: HistoryCheckpoint,
+    pub end: u64,
+    pub prefix: Vec<u8>,
     pub record: Option<Document>,
     pub blank: bool,
 }
@@ -142,6 +184,11 @@ pub struct HistoryBatch {
 
 #[async_trait]
 pub trait HistoryReader: Send {
+    fn version(&self) -> &HistoryVersion;
+    fn resume(&mut self, checkpoint: HistoryCheckpoint);
+    /// True once the checkpoint has been verified and the cursor is still at the offset.
+    fn at_offset(&self, offset: u64) -> bool;
+
     async fn read(
         &mut self,
         max_bytes: usize,
@@ -165,8 +212,7 @@ pub trait HistorySource: Send + Sync {
     ) -> Result<ResultStream<String>>;
     async fn open_reader(
         &self,
-        session: &StoredSession,
-        checkpoint: Option<HistoryCheckpoint>,
+        session_id: &str,
         cancel: &CancellationToken,
     ) -> Result<Option<Box<dyn HistoryReader>>>;
 }
@@ -177,4 +223,17 @@ pub type SqliteJob = Box<dyn FnOnce(&mut rusqlite::Connection) -> Result<()> + S
 pub trait Database: Send + Sync {
     /// Runs one accepted job on the connection owner and returns the job's outcome.
     async fn execute(&self, job: SqliteJob, cancel: &CancellationToken) -> Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_budget_stops_at_either_base_limit() {
+        let budget = ArchiveBudget::default();
+        assert!(budget.allows_next(255, 256 * 1024 * 1024 - 1));
+        assert!(!budget.allows_next(256, 0));
+        assert!(!budget.allows_next(1, 256 * 1024 * 1024));
+    }
 }

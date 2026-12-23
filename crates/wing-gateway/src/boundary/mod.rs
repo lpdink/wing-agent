@@ -26,6 +26,7 @@ pub type ResultStream<T> = Pin<Box<dyn Stream<Item = Result<T>> + Send + 'static
 pub enum ErrorKind {
     InvalidInput,
     NotFound,
+    Forbidden,
     SessionArchived,
     Conflict,
     Overloaded,
@@ -34,6 +35,9 @@ pub enum ErrorKind {
     Cancelled,
     Lagged,
     WriteUncertain,
+    HistoryChanged,
+    HistoryShrank,
+    HistoryTooLarge,
     Internal,
 }
 
@@ -60,4 +64,15 @@ impl GatewayError {
 #[async_trait::async_trait]
 pub trait BackgroundService: Send + Sync {
     async fn run(&self, stop: CancellationToken) -> Result<()>;
+}
+
+#[async_trait::async_trait]
+pub trait Shutdown: Send + Sync {
+    /// Stops admission and joins owned work before returning.
+    async fn shutdown(&self) -> Result<()>;
+}
+
+pub struct Managed<T: ?Sized> {
+    pub port: std::sync::Arc<T>,
+    pub shutdown: std::sync::Arc<dyn Shutdown>,
 }

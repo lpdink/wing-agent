@@ -5199,6 +5199,8 @@ dependencies = [
  "glob",
  "http",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "image",
  "indexmap 2.14.2",
  "libc",

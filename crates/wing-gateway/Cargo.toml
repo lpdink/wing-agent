@@ -24,6 +24,8 @@ futures-util.workspace = true
 glob = "0.3"
 http = "1"
 http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
 image.workspace = true
 indexmap = { version = "2", features = ["serde"] }
 memchr = "2"

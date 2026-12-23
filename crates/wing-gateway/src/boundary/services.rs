@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use super::{
-    CancellationToken, Document, Result, ResultStream,
+    CancellationToken, Document, Result,
     config::ConfigSource,
     event::Event,
     provider::ModelProvider,
@@ -41,8 +41,23 @@ pub trait WakeSessions: Send + Sync {
     async fn state(&self, session_id: &str, cancel: &CancellationToken)
     -> Result<WakeSessionState>;
     async fn deliver(&self, wake: WakeDelivery, cancel: &CancellationToken) -> Result<()>;
-    /// Live Ask/TurnResult feed independent of WS subscriptions; no historical replay.
-    async fn observe(&self, cancel: CancellationToken) -> Result<ResultStream<Event>>;
+}
+
+pub enum WakeSignal {
+    Ask(Event),
+    TurnResult(Event),
+}
+
+#[async_trait]
+pub trait WakeEvents: Send + Sync {
+    /// Confirms bounded handoff of a complete live signal or reports an explicit failure.
+    async fn accept(&self, signal: WakeSignal, cancel: &CancellationToken) -> Result<()>;
+    /// Cancels active triggers targeting or sourced from a session after archive commits.
+    async fn cancel_for_session(
+        &self,
+        session_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<usize>;
 }
 
 #[async_trait]
