@@ -2,34 +2,93 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex, OnceLock, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
 use tokio::sync::mpsc;
 
-use crate::boundary::{CancellationToken, ErrorKind, Result, ResultStream};
+use crate::{
+    boundary::{CancellationToken, ErrorKind, Result, ResultStream},
+    session::{api::SessionListChange, http::budget::JsonBudget},
+};
 
-use super::error;
+use super::{error, live::Delivery};
 
 const QUEUE_BYTES: usize = 16 * 1024 * 1024;
+const LARGE_EVENT_BYTES: usize = 64 * 1024 * 1024;
 const QUEUE_ITEMS: usize = 128;
 const SUBSCRIBERS: usize = 256;
 
+pub(super) trait QueueCharge {
+    fn event_bytes(&self) -> Option<usize>;
+}
+
+impl QueueCharge for Delivery {
+    fn event_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Event(event) => {
+                let mut budget = JsonBudget::new(LARGE_EVENT_BYTES);
+                Some(match budget.charge_event(event) {
+                    Ok(()) => LARGE_EVENT_BYTES - budget.remaining(),
+                    Err(_) => LARGE_EVENT_BYTES + 1,
+                })
+            }
+            Self::Refresh(_) => None,
+        }
+    }
+}
+
+impl QueueCharge for SessionListChange {
+    fn event_bytes(&self) -> Option<usize> {
+        None
+    }
+}
+
+#[derive(Default)]
 struct Budget {
-    bytes: std::sync::atomic::AtomicUsize,
+    bytes: AtomicUsize,
+    large_pending: AtomicBool,
     lagged: AtomicBool,
+}
+
+enum Charge {
+    Queued(usize),
+    Large,
+}
+
+impl Budget {
+    fn reserve(&self, bytes: usize) -> Option<Charge> {
+        if bytes > QUEUE_BYTES {
+            // A single event can exceed the backlog only when the transport can frame it.
+            return (bytes <= LARGE_EVENT_BYTES
+                && !self.large_pending.swap(true, Ordering::Relaxed))
+            .then_some(Charge::Large);
+        }
+        self.bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
+                let next = previous + bytes;
+                (next <= QUEUE_BYTES).then_some(next)
+            })
+            .ok()
+            .map(|_| Charge::Queued(bytes))
+    }
 }
 
 struct Item<T> {
     value: Arc<T>,
-    size: usize,
+    charge: Charge,
     budget: Arc<Budget>,
 }
 
 impl<T> Drop for Item<T> {
     fn drop(&mut self) {
-        self.budget.bytes.fetch_sub(self.size, Ordering::Relaxed);
+        match self.charge {
+            Charge::Queued(bytes) => {
+                self.budget.bytes.fetch_sub(bytes, Ordering::Relaxed);
+            }
+            Charge::Large => self.budget.large_pending.store(false, Ordering::Relaxed),
+        }
     }
 }
 
@@ -86,10 +145,7 @@ impl<T: Clone + Send + Sync + 'static, F: Send + 'static> Hub<T, F> {
             members: Arc::downgrade(&self.members),
         };
         let (sender, mut receiver) = mpsc::channel(QUEUE_ITEMS);
-        let budget = Arc::new(Budget {
-            bytes: 0.into(),
-            lagged: false.into(),
-        });
+        let budget = Arc::new(Budget::default());
         members.insert(
             id,
             Subscriber {
@@ -109,7 +165,9 @@ impl<T: Clone + Send + Sync + 'static, F: Send + 'static> Hub<T, F> {
                 };
                 if budget.lagged.load(Ordering::Acquire) { break true; }
                 let Some(item) = item else { break false; };
-                yield Ok((*item.value).clone());
+                let value = (*item.value).clone();
+                drop(item);
+                yield Ok(value);
             };
             drop(registration);
             drop(receiver);
@@ -132,7 +190,9 @@ impl<T: Clone + Send + Sync + 'static, F: Send + 'static> Hub<T, F> {
         value: T,
         size: impl FnOnce(&T) -> usize,
         accepts: impl Fn(&F) -> bool,
-    ) {
+    ) where
+        T: QueueCharge,
+    {
         let mut members = self.members.lock().unwrap();
         if !members
             .values()
@@ -140,7 +200,7 @@ impl<T: Clone + Send + Sync + 'static, F: Send + 'static> Hub<T, F> {
         {
             return;
         }
-        let size = size(&value);
+        let size = value.event_bytes().unwrap_or_else(|| size(&value));
         let value = Arc::new(value);
         members.retain(|_, member| {
             if member.cancel.is_cancelled() || member.sender.is_closed() {
@@ -149,13 +209,18 @@ impl<T: Clone + Send + Sync + 'static, F: Send + 'static> Hub<T, F> {
             if !accepts(&member.filter) {
                 return true;
             }
-            let previous = member.budget.bytes.fetch_add(size, Ordering::Relaxed);
-            let item = Item {
-                value: value.clone(),
-                size,
-                budget: member.budget.clone(),
+            let Some(charge) = member.budget.reserve(size) else {
+                member.budget.lagged.store(true, Ordering::Release);
+                return false;
             };
-            if previous.saturating_add(size) > QUEUE_BYTES || member.sender.try_send(item).is_err()
+            if member
+                .sender
+                .try_send(Item {
+                    value: value.clone(),
+                    charge,
+                    budget: member.budget.clone(),
+                })
+                .is_err()
             {
                 member.budget.lagged.store(true, Ordering::Release);
                 return false;
@@ -205,3 +270,6 @@ impl super::Sessions {
         Ok(result)
     }
 }
+
+#[cfg(test)]
+mod tests;
