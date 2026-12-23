@@ -6,8 +6,7 @@ mod routes;
 mod service;
 mod viewer;
 
-pub use routes::{UpgradeJob, UpgradeOwner};
-pub(super) use routes::{http_routes, ws_routes};
+pub(super) use routes::routes;
 pub use service::{ReapCounts, Terminals};
 
 #[cfg(test)]

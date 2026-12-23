@@ -1,7 +1,5 @@
 use std::{
-    future::Future,
     path::{Path, PathBuf},
-    pin::Pin,
     sync::Arc,
 };
 
@@ -24,8 +22,8 @@ use tokio_tungstenite::{
 };
 
 use crate::{
-    boundary::{CancellationToken, ErrorKind, GatewayError, Result, session::SessionAccess},
-    platform::ws::HandshakeAuth,
+    boundary::{CancellationToken, ErrorKind, GatewayError, session::SessionAccess},
+    platform::UpgradeOwner,
 };
 
 use super::{
@@ -34,62 +32,26 @@ use super::{
     viewer,
 };
 
-/// Run by the HTTP connection owner after it has committed the WebSocket upgrade.
-pub type UpgradeJob = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
-
-/// Per-request capability supplied by S0. Installing a job transfers ownership and the join obligation.
-#[derive(Clone)]
-pub struct UpgradeOwner {
-    stop: CancellationToken,
-    install: Arc<dyn Fn(UpgradeJob) -> Result<()> + Send + Sync>,
-}
-
-impl UpgradeOwner {
-    pub fn new(
-        stop: CancellationToken,
-        install: impl Fn(UpgradeJob) -> Result<()> + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            stop,
-            install: Arc::new(install),
-        }
-    }
-}
-
 #[derive(Clone)]
 struct HttpState {
     terminals: Arc<Terminals>,
     sessions: Arc<dyn SessionAccess>,
 }
 
-pub(in crate::tools) fn http_routes(
+pub(in crate::tools) fn routes(
     terminals: Arc<Terminals>,
     sessions: Arc<dyn SessionAccess>,
 ) -> Router {
-    Router::new()
+    let http = Router::new()
         .route("/api/terminal/create", post(create))
         .route("/api/terminal/list", get(list))
         .route("/api/terminal/close", post(close))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(HttpState {
-            terminals,
+            terminals: terminals.clone(),
             sessions,
-        })
-}
-
-#[derive(Clone)]
-struct WsState {
-    terminals: Arc<Terminals>,
-    authorize: HandshakeAuth,
-}
-
-pub(in crate::tools) fn ws_routes(terminals: Arc<Terminals>, authorize: HandshakeAuth) -> Router {
-    Router::new()
-        .route("/ws/term", get(upgrade))
-        .with_state(WsState {
-            terminals,
-            authorize,
-        })
+        });
+    http.route("/ws/term", get(upgrade).with_state(terminals))
 }
 
 async fn list(State(state): State<HttpState>) -> Json<Value> {
@@ -238,30 +200,17 @@ async fn close(
 }
 
 async fn upgrade(
-    State(state): State<WsState>,
+    State(terminals): State<Arc<Terminals>>,
     owner: Option<Extension<UpgradeOwner>>,
     mut request: Request,
 ) -> Response {
-    match (state.authorize)(request.headers(), request.uri()) {
-        Ok(false) => {}
-        Ok(true) | Err(_) => return StatusCode::FORBIDDEN.into_response(),
-    }
     let Some(Extension(owner)) = owner else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    if owner.stop.is_cancelled() {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
     let Ok(response) = create_response_with_body(&request, Body::empty) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let Some(upgraded) = request
-        .extensions_mut()
-        .remove::<hyper::upgrade::OnUpgrade>()
-    else {
-        return StatusCode::UPGRADE_REQUIRED.into_response();
-    };
-    let Ok(slot) = state.terminals.viewers.clone().try_acquire_owned() else {
+    let Ok(slot) = terminals.viewers.clone().try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let query: std::collections::HashMap<_, _> =
@@ -276,14 +225,8 @@ async fn upgrade(
     let size = query_dimension(query.get("cols"))
         .zip(query_dimension(query.get("rows")))
         .map(|(cols, rows)| Size { cols, rows });
-    let stop = owner.stop;
-    let job = Box::pin(async move {
+    let registered = owner.register(&mut request, move |io, stop| async move {
         let _slot = slot;
-        let io = tokio::select! {
-            biased;
-            () = stop.cancelled() => return,
-            result = upgraded => match result { Ok(io) => io, Err(error) => { tracing::debug!(%error, "terminal upgrade failed"); return; } },
-        };
         let config = WebSocketConfig::default()
             .read_buffer_size(16 * 1024)
             .max_write_buffer_size(9 * 1024 * 1024)
@@ -291,15 +234,9 @@ async fn upgrade(
             .max_message_size(Some(16 * 1024 * 1024));
         let socket =
             WebSocketStream::from_raw_socket(TokioIo::new(io), Role::Server, Some(config)).await;
-        viewer::serve(socket, state.terminals, id, size, stop).await;
+        viewer::serve(socket, terminals, id, size, stop).await;
     });
-    match (owner.install)(job) {
-        Ok(()) => response,
-        Err(error) => {
-            tracing::warn!(%error, "terminal upgrade owner declined handoff");
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
-        }
-    }
+    registered.map_or_else(IntoResponse::into_response, |()| response)
 }
 
 fn valid_id(id: &str) -> bool {

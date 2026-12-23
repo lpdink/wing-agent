@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use crate::boundary::storage::MediaRef;
 
 use super::{
-    Arguments, CancellationToken, ErrorKind, State, ToolOutput, ToolRequest, ToolResult,
+    Arguments, CancellationToken, ErrorKind, State, ToolOutput, ToolRequest, ToolResult, admitted,
     check_cancel,
     files::{file_reason, mtime, regular_file, size_label},
     path_for, rejected,
@@ -42,6 +42,7 @@ pub(super) async fn execute(
         .and_then(|images| images.get("max_edge"))
         .and_then(|value| value.as_u64())
         .unwrap_or(8000);
+    let _media_write = admitted(&state.media_writes, cancel).await?;
     let active = cancel.clone();
     let (content, media, bytes) = state
         .blocking(cancel, move || {
@@ -55,6 +56,13 @@ pub(super) async fn execute(
     })?;
     check_cancel(cancel)?;
     if let Err(error) = files.write_media(&media.id, bytes, cancel).await {
+        if error.kind == ErrorKind::Conflict
+            && error.detail == "storage directory is occupied by a non-directory entry"
+        {
+            return Err(rejected(format!(
+                "ReadImage: {shown}: failed to persist image bytes: Not a directory ({error})"
+            )));
+        }
         let known_io_failure = matches!(error.kind, ErrorKind::Unavailable | ErrorKind::Forbidden)
             || (error.kind == ErrorKind::Internal
                 && error

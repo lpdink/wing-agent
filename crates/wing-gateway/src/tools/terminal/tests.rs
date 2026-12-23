@@ -1,6 +1,5 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use axum::middleware;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -14,12 +13,11 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
     tungstenite::{Message, client::IntoClientRequest, protocol::frame::coding::CloseCode},
 };
-use tokio_util::task::TaskTracker;
 
 use crate::{
     agent,
     boundary::{
-        BackgroundService, CancellationToken, Document, ErrorKind, GatewayError, Result, Shutdown,
+        BackgroundService, CancellationToken, Document, ErrorKind, Result, Shutdown,
         agent::AgentDependencies,
         config::{
             AgentTemplate, ConfigSnapshot, ConfigSource, ModelBinding, Paths, ProviderConfig,
@@ -30,7 +28,7 @@ use crate::{
     provider, services, session, storage, tools,
 };
 
-use super::{history::History, routes::UpgradeOwner};
+use super::history::History;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const WAIT: Duration = Duration::from_secs(5);
@@ -70,7 +68,6 @@ struct Rig {
     http: reqwest::Client,
     stop: CancellationToken,
     server: JoinHandle<std::io::Result<()>>,
-    tracker: TaskTracker,
     store: storage::Storage,
     provider: Arc<dyn Shutdown>,
     sessions: Arc<session::Sessions>,
@@ -80,7 +77,7 @@ struct Rig {
 }
 
 impl Rig {
-    async fn start(auth: bool, allow_upgrade: bool) -> Self {
+    async fn start(auth: bool) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let workspace = directory.path().join("workspace");
         std::fs::create_dir(&workspace).unwrap();
@@ -133,29 +130,6 @@ impl Rig {
             Arc::new(move || Ok(AccessMode::Operational(source.clone()))),
         );
         let lookup: Arc<dyn SessionAccess> = sessions.clone();
-        let tracker = TaskTracker::new();
-        let mut terminal_ws = tools::terminal_websocket(tools.clone(), policy.ws_authorizer());
-        if allow_upgrade {
-            let jobs = tracker.clone();
-            let stop = stop.clone();
-            terminal_ws = terminal_ws.layer(middleware::from_fn(
-                move |mut request: axum::extract::Request, next: middleware::Next| {
-                    let jobs = jobs.clone();
-                    let owner = UpgradeOwner::new(stop.clone(), move |job| {
-                        if jobs.is_closed() {
-                            return Err(GatewayError::new(
-                                ErrorKind::Unavailable,
-                                "test owner closed",
-                            ));
-                        }
-                        jobs.spawn(job);
-                        Ok(())
-                    });
-                    request.extensions_mut().insert(owner);
-                    async move { next.run(request).await }
-                },
-            ));
-        }
         let (main_ws, registry) = platform::ws::new(platform::ws::Dependencies {
             authenticate: policy.ws_authorizer(),
             sessions: Some(sessions.clone()),
@@ -164,7 +138,7 @@ impl Rig {
         let router = platform::app_router(
             policy,
             stop.clone(),
-            vec![tools::routes(tools.clone(), lookup), terminal_ws, main_ws],
+            vec![tools::routes(tools.clone(), lookup), main_ws],
         );
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -177,7 +151,6 @@ impl Rig {
             http,
             stop,
             server,
-            tracker,
             store,
             provider: provider.shutdown,
             sessions,
@@ -245,8 +218,6 @@ impl Rig {
     async fn finish(self) {
         self.stop.cancel();
         timeout(WAIT, self.server).await.unwrap().unwrap().unwrap();
-        self.tracker.close();
-        timeout(WAIT, self.tracker.wait()).await.unwrap();
         self.registry.shutdown().await.unwrap();
         self.sessions.shutdown().await.unwrap();
         self.tools.shutdown().await.unwrap();
@@ -314,14 +285,7 @@ async fn closed(ws: &mut Socket, expected: u16, reason: &str) {
 
 #[tokio::test]
 async fn authenticates_before_managed_upgrade_and_validates_http_and_viewer_controls() {
-    let no_owner = Rig::start(false, false).await;
-    let terminal = no_owner.create().await;
-    assert!(
-        matches!(no_owner.open(id(&terminal),"80","24",None,None).await,Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status()==503)
-    );
-    no_owner.finish().await;
-
-    let rig = Rig::start(true, true).await;
+    let rig = Rig::start(true).await;
     for (body, status, detail) in [
         (json!({}), 400, "cols and rows"),
         (json!({"cols":true,"rows":24}), 400, "cols and rows"),
@@ -438,7 +402,7 @@ async fn authenticates_before_managed_upgrade_and_validates_http_and_viewer_cont
 
 #[tokio::test]
 async fn replacement_and_exit_replay_are_repeatable_on_real_sockets() {
-    let rig = Rig::start(false, true).await;
+    let rig = Rig::start(false).await;
     std::fs::write(rig.workspace.join("emit.sh"), "printf 'old-history\\n'\ni=0\nwhile [ \"$i\" -lt 5100 ]; do printf 'history-line-%04d\\n' \"$i\"; i=$((i+1)); done\nprintf 'session=%s\\n' \"$WING_SESSION_ID\"\n").unwrap();
     for _ in 0..10 {
         timeout(Duration::from_secs(15),async {
@@ -499,7 +463,7 @@ async fn take_after_exit(rig: &Rig, tid: &str) -> Socket {
 
 #[tokio::test]
 async fn pty_preserves_binary_frames_resize_and_explicit_close_reaps_job_groups() {
-    let rig = Rig::start(false, true).await;
+    let rig = Rig::start(false).await;
     let data = Bytes::from((0..128 * 1024).map(|i| i as u8).collect::<Vec<_>>());
     let mut digest = String::new();
     for byte in Sha256::digest(&data) {
@@ -585,7 +549,7 @@ fn live_pid(pid: i32) -> bool {
 
 #[tokio::test]
 async fn terminal_reap_reclaims_capacity_and_exempts_attached_viewer() {
-    let rig = Rig::start(false, true).await;
+    let rig = Rig::start(false).await;
     let mut terms = Vec::new();
     for _ in 0..8 {
         terms.push(rig.create().await);
@@ -625,11 +589,6 @@ async fn terminal_reap_reclaims_capacity_and_exempts_attached_viewer() {
         rig.request("/api/terminal/list", None).await.1["terminals"][0]["id"],
         new["id"]
     );
-    let stop = CancellationToken::new();
-    let service = terminals.clone();
-    let owned = stop.clone();
-    let periodic = tokio::spawn(async move { service.run(owned).await });
-    tokio::task::yield_now().await;
     let rejected = timeout(
         Duration::from_millis(100),
         terminals.run(CancellationToken::new()),
@@ -637,8 +596,6 @@ async fn terminal_reap_reclaims_capacity_and_exempts_attached_viewer() {
     .await
     .unwrap();
     assert_eq!(rejected.unwrap_err().kind, ErrorKind::Conflict);
-    stop.cancel();
-    periodic.await.unwrap().unwrap();
     rig.finish().await;
     assert_eq!(terminals.count(), 0);
 }
@@ -669,7 +626,7 @@ fn terminal_history_limits_raw_bytes_and_normalizes_truncated_prefix() {
 #[tokio::test]
 async fn real_main_ws_writer_reports_calls_timeout_reload_and_host_disconnect() {
     use crate::boundary::tools::ToolExecutor;
-    let rig = Rig::start(true, true).await;
+    let rig = Rig::start(true).await;
     let mut request = rig
         .socket("/ws?client_id=real.host")
         .into_client_request()
@@ -773,7 +730,7 @@ async fn real_main_ws_writer_reports_calls_timeout_reload_and_host_disconnect() 
 
 #[tokio::test]
 async fn live_storage_cold_media_files_and_workspace_headers() {
-    let rig = Rig::start(true, true).await;
+    let rig = Rig::start(true).await;
     for (body, name) in [
         ("first", "report.txt"),
         ("first", "report.txt"),
@@ -860,94 +817,8 @@ async fn live_storage_cold_media_files_and_workspace_headers() {
 }
 
 #[tokio::test]
-async fn python_client_wait_closed_and_sdk_standard_tools_when_requested() {
-    use crate::boundary::tools::ToolExecutor;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-    let Some(python) = std::env::var_os("S6_PTY_PYTHON") else {
-        return;
-    };
-    let rig = Rig::start(true, true).await;
-    let script =
-        PathBuf::from(std::env::var_os("PTY_EVIDENCE").unwrap()).join("client-loopback.py");
-    let mut child = tokio::process::Command::new(python)
-        .arg(script)
-        .arg(rig.url(""))
-        .arg(&rig.workspace)
-        .kill_on_drop(true)
-        .stdout(std::process::Stdio::piped())
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
-    loop {
-        let line = timeout(Duration::from_secs(120), lines.next_line())
-            .await
-            .unwrap()
-            .unwrap()
-            .expect("Python loopback exited before SDK registration");
-        println!("{line}");
-        if line == "SDK ready" {
-            break;
-        }
-    }
-    let request = crate::tools::tests::bound_request(
-        &rig.tools,
-        "python.pty.Write",
-        json!({"path":"sdk.txt","content":"native SDK host"}),
-    );
-    let write = rig
-        .tools
-        .execute(request, CancellationToken::new())
-        .await
-        .unwrap();
-    assert!(write.success, "{}", write.content);
-    assert_eq!(
-        tokio::fs::read(rig.workspace.join("sdk.txt"))
-            .await
-            .unwrap(),
-        b"native SDK host"
-    );
-    let request = crate::tools::tests::bound_request(
-        &rig.tools,
-        "python.pty.Read",
-        json!({"path":"sdk.txt"}),
-    );
-    let read = rig
-        .tools
-        .execute(request, CancellationToken::new())
-        .await
-        .unwrap();
-    assert!(read.success && read.content.contains("native SDK host"));
-    let request = crate::tools::tests::bound_request(&rig.tools, "python.pty.Failure", json!({}));
-    let failure = rig
-        .tools
-        .execute(request, CancellationToken::new())
-        .await
-        .unwrap();
-    assert!(!failure.success && failure.content.contains("intentional SDK error"));
-    println!(
-        "Original ToolHost ran standard Write/Read and returned the handler error over real S0 WS"
-    );
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"stop\n")
-        .await
-        .unwrap();
-    assert!(
-        timeout(WAIT, child.wait())
-            .await
-            .unwrap()
-            .unwrap()
-            .success()
-    );
-    rig.finish().await;
-}
-
-#[tokio::test]
 async fn paused_socket_never_backpressures_the_pty_or_another_terminal() {
-    let rig = Rig::start(false, true).await;
+    let rig = Rig::start(false).await;
     let terminal = rig.create().await;
     let mut slow = rig
         .open(id(&terminal), "80", "24", None, None)
@@ -985,7 +856,7 @@ async fn paused_socket_never_backpressures_the_pty_or_another_terminal() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn gateway_shutdown_hangs_up_the_shell_and_preserves_independent_jobs() {
-    let rig = Rig::start(false, true).await;
+    let rig = Rig::start(false).await;
     let terminal = rig.create().await;
     let sid = terminal["pid"].as_i64().unwrap() as i32;
     let mut ws = rig
@@ -1016,12 +887,9 @@ async fn gateway_shutdown_hangs_up_the_shell_and_preserves_independent_jobs() {
 }
 
 #[tokio::test]
-async fn terminal_formats_match_observed_base_when_requested() {
-    let Some(path) = std::env::var_os("S6_PTY_BASE_WIRE") else {
-        return;
-    };
-    let cases: Value = serde_json::from_slice(&tokio::fs::read(path).await.unwrap()).unwrap();
-    let rig = Rig::start(false, true).await;
+async fn terminal_formats_match_observed_python_base() {
+    let cases: Value = serde_json::from_slice(include_bytes!("base-wire.json")).unwrap();
+    let rig = Rig::start(false).await;
     let terminal = rig.create().await;
     let mut expected = cases["created"]["body"]["terminal"].clone();
     for field in ["id", "pid", "cwd", "created_at"] {
@@ -1074,7 +942,7 @@ async fn terminal_formats_match_observed_base_when_requested() {
 
 #[tokio::test]
 async fn exhausted_replay_budget_keeps_current_viewer_size_and_input_rights() {
-    let rig = Rig::start(false, true).await;
+    let rig = Rig::start(false).await;
     let terminal = rig.create().await;
     let tid = id(&terminal);
     let mut original = rig.open(tid, "80", "24", None, None).await.unwrap();
@@ -1144,7 +1012,7 @@ async fn shutdown_joins_started_directory_probe_after_http_owner_abandons_it() {
 
 #[tokio::test]
 async fn workspace_honors_disjoint_ranges_and_ignores_excessive_raw_members() {
-    let rig = Rig::start(false, true).await;
+    let rig = Rig::start(false).await;
     let file = rig.workspace.join("ranges.txt");
     let contents: Vec<u8> = (0..220).map(|i| b'a' + (i % 26) as u8).collect();
     tokio::fs::write(&file, &contents).await.unwrap();

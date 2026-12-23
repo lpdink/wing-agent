@@ -44,18 +44,16 @@ pub struct Tools {
 }
 
 pub fn new(config: Arc<dyn ConfigSource>, spills: Arc<dyn SpillStore>) -> Result<Arc<Tools>> {
-    let builtins = builtin::Builtins::new(config.clone(), spills);
+    let builtins = builtin::Builtins::new_with_bash_timing(config.clone(), spills);
     Ok(assemble(config, builtins))
 }
 
-/// Install when the agent forwards `tool_execution_timing` from `ToolEvents`
-/// and delegates Bash timing to the process owner.
+/// Explicit constructor for process timing, also enabled by `new`.
 pub fn new_with_bash_timing(
     config: Arc<dyn ConfigSource>,
     spills: Arc<dyn SpillStore>,
 ) -> Result<Arc<Tools>> {
-    let builtins = builtin::Builtins::new_with_bash_timing(config.clone(), spills);
-    Ok(assemble(config, builtins))
+    new(config, spills)
 }
 
 fn assemble(config: Arc<dyn ConfigSource>, builtins: builtin::Builtins) -> Arc<Tools> {
@@ -78,16 +76,8 @@ pub fn routes(tools: Arc<Tools>, sessions: Arc<dyn SessionAccess>) -> Router {
         sessions.clone(),
         tools.config.clone(),
     )
-    .merge(terminal::http_routes(tools.terminals.clone(), sessions))
+    .merge(terminal::routes(tools.terminals.clone(), sessions))
     .layer(middleware::from_fn_with_state(tools, admit_http))
-}
-
-/// Mount under S0 with its real WS policy and per-request `terminal::UpgradeOwner` capability.
-pub fn terminal_websocket(
-    tools: Arc<Tools>,
-    authorize: crate::platform::ws::HandshakeAuth,
-) -> Router {
-    terminal::ws_routes(tools.terminals.clone(), authorize)
 }
 
 async fn admit_http(State(tools): State<Arc<Tools>>, request: Request, next: Next) -> Response {

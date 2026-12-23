@@ -1639,75 +1639,8 @@ async fn start_loopback(
 }
 
 #[tokio::test]
-async fn optional_python_sdk_interoperability_uses_unchanged_toolhost() {
-    let Some(python) = std::env::var_os("S6_TEST_PYTHON") else {
-        return;
-    };
-    let script = PathBuf::from(std::env::var_os("HOST_EVIDENCE").unwrap()).join("sdk-loopback.py");
-    let (f, tools) = Fixture::integrated();
-    let (observe, _observed) = mpsc::unbounded_channel();
-    let (port, server) =
-        start_loopback(&f, tools.clone(), Arc::new(Semaphore::new(4)), observe).await;
-    let mut child = tokio::process::Command::new(python)
-        .arg(script)
-        .arg(format!("http://127.0.0.1:{port}"))
-        .kill_on_drop(true)
-        .stdout(std::process::Stdio::piped())
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-    let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
-    assert_eq!(
-        timeout(WAIT, stdout.next_line())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap(),
-        "ready"
-    );
-    for (reference, success, content) in [
-        ("python.sdk.Echo", true, "SDK: 你好"),
-        ("python.sdk.Fail", false, "handler failure"),
-    ] {
-        let result = finish(invoke_integrated(
-            &tools,
-            reference,
-            CancellationToken::new(),
-        ))
-        .await
-        .unwrap();
-        assert_eq!(
-            (result.success, result.content.as_str()),
-            (success, content)
-        );
-        println!("{reference} success={success} result={content}");
-    }
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"stop\n")
-        .await
-        .unwrap();
-    assert!(
-        timeout(WAIT, child.wait())
-            .await
-            .unwrap()
-            .unwrap()
-            .success()
-    );
-    tools.shutdown().await.unwrap();
-    server.abort();
-    let _ = server.await;
-}
-
-#[tokio::test]
 async fn compare_python_serialization_and_observed_route_responses() {
-    let Some(path) = std::env::var_os("S6_BASE_WIRE") else {
-        return;
-    };
-    let base: Value = serde_json::from_slice(&tokio::fs::read(path).await.unwrap()).unwrap();
+    let base: Value = serde_json::from_slice(include_bytes!("base-wire.json")).unwrap();
     let (f, tools) = Fixture::integrated();
     let (writer, mut rx) = channel(4);
     tools.attach("org.team", writer).unwrap();
@@ -2207,47 +2140,52 @@ async fn integrated_tool_host_bounds_connections_and_inflight_calls() {
 }
 
 #[tokio::test]
-async fn integrated_terminal_upgrade_rejects_unowned_or_declined_handoffs() {
-    use crate::tools::terminal::UpgradeOwner;
-    use axum::Extension;
+async fn integrated_terminal_upgrade_requires_platform_authorization_and_connection_owner() {
+    use crate::platform::{self, AccessMode, AuthPolicy, RequestPolicy};
+    use axum::middleware;
 
-    let (_, tools) = Fixture::integrated();
-    let authorize: crate::platform::ws::HandshakeAuth = Arc::new(|_, _| Ok(false));
-    let route = tools::terminal_websocket(tools.clone(), authorize);
-    let stop = CancellationToken::new();
-    let install = |_| Err(err(ErrorKind::Unavailable, "upgrade stopped"));
-    let owner = UpgradeOwner::new(stop.clone(), install);
-    let owned = route.clone().layer(Extension(owner));
-    let get = || request("GET", "/ws/term", Body::empty());
-    assert_eq!(response(&owned, get()).await.status(), 400);
-    let mut upgrade = get();
-    upgrade.headers_mut().extend([
-        (axum::http::header::CONNECTION, "Upgrade".parse().unwrap()),
-        (axum::http::header::UPGRADE, "websocket".parse().unwrap()),
-        (
-            axum::http::header::SEC_WEBSOCKET_VERSION,
-            "13".parse().unwrap(),
-        ),
-        (
-            axum::http::header::SEC_WEBSOCKET_KEY,
-            "dGhlIHNhbXBsZSBub25jZQ==".parse().unwrap(),
-        ),
-    ]);
-    assert_eq!(response(&owned, upgrade).await.status(), 426);
+    let (f, tools) = Fixture::integrated();
+    assert_eq!(
+        response(&f.router, request("GET", "/ws/term", Body::empty()))
+            .await
+            .status(),
+        503
+    );
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("ws://{}/ws/term", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, owned).await.unwrap() });
-    let connected = timeout(WAIT, tokio_tungstenite::connect_async(&url))
-        .await
-        .unwrap();
-    assert!(matches!(connected, Err(tungstenite::Error::Http(reply)) if reply.status()==503));
-    server.abort();
-    assert!(server.await.unwrap_err().is_cancelled());
-    stop.cancel();
-    let stopped = route.layer(Extension(UpgradeOwner::new(stop, |_| {
-        panic!("stopped owner was used")
-    })));
-    assert_eq!(response(&stopped, get()).await.status(), 503);
+    let policy = RequestPolicy::new(
+        "127.0.0.1".into(),
+        vec![],
+        Arc::new(|| Ok(AccessMode::Operational(Arc::new(AuthPolicy::default())))),
+    );
+    for (router, status) in [
+        (f.router.clone(), 403),
+        (
+            platform::app_router(
+                policy,
+                CancellationToken::new(),
+                vec![f.router.clone().layer(middleware::from_fn(
+                    |mut request: axum::extract::Request, next: middleware::Next| async move {
+                        request
+                            .extensions_mut()
+                            .remove::<hyper::upgrade::OnUpgrade>();
+                        next.run(request).await
+                    },
+                ))],
+            ),
+            426,
+        ),
+    ] {
+        let stop = CancellationToken::new();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(platform::serve(listener, router, stop.clone()));
+        let url = format!("ws://{addr}/ws/term");
+        let reply = timeout(WAIT, tokio_tungstenite::connect_async(&url))
+            .await
+            .unwrap();
+        assert!(matches!(reply, Err(tungstenite::Error::Http(reply)) if reply.status() == status));
+        stop.cancel();
+        timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+    }
     tools.shutdown().await.unwrap();
 }

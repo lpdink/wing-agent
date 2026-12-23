@@ -1,0 +1,82 @@
+{
+  "created": {
+    "status": 200,
+    "body": {
+      "terminal": {
+        "id": "t-003c9ba4",
+        "title": "sh",
+        "cwd": "/home/abiter/.wing/tasks/rg-4c2bbb2d/S6/pty/sandbox.dA97lV/wire/workspace",
+        "shell": "/bin/sh",
+        "pid": 954332,
+        "cols": 80,
+        "rows": 24,
+        "created_at": "2026-12-23T16:55:00.624254Z",
+        "alive": true,
+        "exit": null
+      }
+    }
+  },
+  "attached": {
+    "type": "attached",
+    "id": "t-003c9ba4",
+    "cols": 80,
+    "rows": 24,
+    "pid": 954332,
+    "replayed": false
+  },
+  "replay_prefix": "1b5b306d1b5b324a1b5b48",
+  "exit": {
+    "type": "exit",
+    "code": 7,
+    "signal": null
+  },
+  "closed": {
+    "status": 200,
+    "body": {
+      "ok": true,
+      "closed": true
+    }
+  },
+  "closed_again": {
+    "status": 200,
+    "body": {
+      "ok": true,
+      "closed": false
+    }
+  },
+  "invalid_size": {
+    "status": 400,
+    "body": {
+      "error": "bad_request",
+      "detail": "cols and rows must be integers in 1..500"
+    }
+  },
+  "null_body": {
+    "status": 422,
+    "body": {
+      "error": "validation_error",
+      "detail": "Input should be a valid dictionary or object to extract fields from"
+    }
+  },
+  "invalid_id": {
+    "status": 400,
+    "body": {
+      "error": "bad_request",
+      "detail": "invalid terminal id"
+    }
+  },
+  "registration_validation": {
+    "status": 422,
+    "body": {
+      "error": "validation_error",
+      "detail": "Value error, tool name must not contain '.'; Input should be a valid string; Input should be a valid string; Input should be 'string', 'integer', 'number', 'boolean', 'array' or 'object'; Value error, tool name must not be empty"
+    }
+  },
+  "invalid_json_without_header": {
+    "status": 422,
+    "body": {
+      "error": "validation_error",
+      "detail": "JSON decode error"
+    }
+  }
+}
