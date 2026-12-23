@@ -1,0 +1,1775 @@
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
+use axum::{Json, Router, extract::State, http::header, routing::post};
+use futures_util::StreamExt;
+use serde_json::json;
+use tempfile::TempDir;
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, oneshot},
+    task::JoinHandle,
+    time::{Instant, sleep, timeout},
+};
+
+use crate::{
+    boundary::{
+        Document, Managed,
+        config::{
+            AgentTemplate, ConfigSnapshot, ModelBinding, Paths, ProviderConfig, ProviderProtocol,
+        },
+        event::{Audience, Event},
+        model::{
+            CachePart, ContentBlock, ModelContent, ModelMessage, RequestSnapshot, ToolCall,
+            ToolDefinition,
+        },
+        provider::{
+            CacheObservation, ModelCall, ModelFrame, ModelProgress, ModelRequest, StreamSnapshot,
+            ToolDelta, Usage,
+        },
+        services::MemoryAccess,
+        storage::{Database, HistoryLog, SqliteJob},
+    },
+    provider, storage,
+};
+
+use super::*;
+use crate::services::open_memory_with_dream;
+
+const WAIT: Duration = Duration::from_secs(5);
+const IDLE: Duration = Duration::from_millis(35);
+const SID: &str = "dream-file";
+const MODEL: &str = "probe/dream";
+
+fn doc(value: Value) -> Document {
+    let Value::Object(document) = value else {
+        panic!("expected JSON object")
+    };
+    document
+}
+
+fn fixture() -> Value {
+    serde_json::from_str(include_str!("fixtures/base.json")).unwrap()
+}
+
+struct Config {
+    provider: Arc<ProviderConfig>,
+    effective: Document,
+}
+
+struct Source(Arc<Config>);
+
+impl ConfigSource for Source {
+    fn snapshot(&self) -> Result<Arc<dyn ConfigSnapshot>> {
+        Ok(self.0.clone())
+    }
+}
+
+impl ConfigSnapshot for Config {
+    fn provider(&self, name: &str) -> Result<Arc<ProviderConfig>> {
+        assert_eq!(name, "dream-test");
+        Ok(self.provider.clone())
+    }
+    fn effective(&self) -> &Document {
+        &self.effective
+    }
+    fn model(&self, _: &str) -> Result<ModelBinding> {
+        unreachable!()
+    }
+    fn template(&self, _: Option<&str>) -> Result<AgentTemplate> {
+        unreachable!()
+    }
+    fn expand_prompt(&self, _: &str, _: &str) -> Option<String> {
+        unreachable!()
+    }
+}
+
+fn config(idle: Value, address: String) -> Arc<Source> {
+    config_options(
+        idle,
+        address,
+        json!({"max_retries":0, "timeout_first_chunk":2}),
+    )
+}
+
+fn config_options(idle: Value, address: String, options: Value) -> Arc<Source> {
+    Arc::new(Source(Arc::new(Config {
+        effective: doc(json!({"memory":{"dream_idle_seconds":idle}})),
+        provider: Arc::new(ProviderConfig {
+            name: "dream-test".into(),
+            protocol: ProviderProtocol::OpenAi,
+            base_url: address,
+            api_key: "synthetic-dream-test-key".into(),
+            options: doc(options),
+        }),
+    })))
+}
+
+fn user(text: &str) -> ModelMessage {
+    ModelMessage {
+        content: ModelContent::User {
+            text: text.into(),
+            media: Vec::new(),
+            origin_session_id: None,
+        },
+        uuid: Some("last-user".into()),
+    }
+}
+
+fn snapshot(files: Arc<dyn SessionFiles>) -> DreamSnapshot {
+    DreamSnapshot {
+        request: AgentRequestSnapshot {
+            prefix: RequestSnapshot {
+                messages: vec![
+                    ModelMessage {
+                        uuid: None,
+                        content: ModelContent::System("instructions".into()),
+                    },
+                    user("task prompt"),
+                    ModelMessage {
+                        uuid: Some("final-assistant".into()),
+                        content: ModelContent::Assistant(vec![ContentBlock::Text("main 6".into())]),
+                    },
+                ]
+                .into(),
+                tools: vec![ToolDefinition {
+                    name: "Read".into(),
+                    namespace: "default".into(),
+                    llm_name: None,
+                    description: "Read a file".into(),
+                    params: Vec::new(),
+                    strict_args: true,
+                }]
+                .into(),
+                cache_parts: Arc::from([]),
+            },
+            model: ModelBinding {
+                model_id: None,
+                model_name: MODEL.into(),
+                provider_name: "dream-test".into(),
+                display_name: None,
+                vision: true,
+                context_window_tokens: 100_000,
+                keep_recent_tokens: 5_000,
+            },
+            thinking: None,
+            reasoning_effort: Some("low".into()),
+        },
+        files,
+        workspace: Some("/fixture/workspace".into()),
+        message_uuid: Some("final-assistant".into()),
+        stream: true,
+        cache_probe: true,
+    }
+}
+
+struct Env {
+    _dir: TempDir,
+    paths: Paths,
+    store: storage::Storage,
+    config: Arc<Source>,
+}
+
+impl Env {
+    async fn new(config: Arc<Source>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            core: dir.path().join("core"),
+            sessions: dir.path().join("sessions"),
+        };
+        let store = storage::open(paths.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        Self {
+            _dir: dir,
+            paths,
+            store,
+            config,
+        }
+    }
+
+    async fn memory(&self, db: Arc<dyn Database>) -> (Managed<dyn MemoryAccess>, DreamMemory) {
+        open_memory_with_dream(self.config.clone(), db)
+            .await
+            .unwrap()
+    }
+
+    async fn file(&self, id: &str) -> (Arc<dyn SessionFiles>, Arc<dyn HistoryLog>) {
+        let stop = CancellationToken::new();
+        let stored = self.store.file.claim(id, &stop).await.unwrap();
+        let files = self.store.file.files(&stored, &stop).await.unwrap();
+        let history = self.store.file.open_log(&stored, &stop).await.unwrap();
+        (files, history)
+    }
+}
+
+struct Worker {
+    service: Arc<DreamService>,
+    stop: CancellationToken,
+    worker: JoinHandle<Result<()>>,
+}
+
+impl Worker {
+    async fn start(service: Arc<DreamService>) -> Self {
+        let stop = CancellationToken::new();
+        let worker = tokio::spawn({
+            let service = service.clone();
+            let stop = stop.clone();
+            async move { service.run(stop).await }
+        });
+        timeout(WAIT, service.wait_started(&stop))
+            .await
+            .unwrap()
+            .unwrap();
+        Self {
+            service,
+            stop,
+            worker,
+        }
+    }
+
+    fn session(
+        &self,
+        sid: &str,
+        files: &Arc<dyn SessionFiles>,
+        log: &Arc<EventLog>,
+    ) -> DreamSession {
+        let files = files.clone();
+        self.service
+            .session(sid.into(), true, log.clone(), move || {
+                Ok(snapshot(files.clone()))
+            })
+            .unwrap()
+    }
+
+    async fn finish(self) {
+        self.stop.cancel();
+        timeout(WAIT, self.worker).await.unwrap().unwrap().unwrap();
+    }
+}
+
+#[derive(Default)]
+struct EventLog {
+    entries: Mutex<Vec<Event>>,
+    changed: Notify,
+    reject_next: AtomicBool,
+}
+
+impl EventSink for EventLog {
+    fn publish(&self, audience: Audience, event: Event) -> Result<()> {
+        assert!(matches!(audience, Audience::Session));
+        if self.reject_next.swap(false, Ordering::Relaxed) {
+            return Err(GatewayError::new(ErrorKind::Lagged, "test slow subscriber"));
+        }
+        self.entries.lock().unwrap().push(event);
+        self.changed.notify_waiters();
+        Ok(())
+    }
+}
+
+impl EventLog {
+    async fn find(&self, check: impl Fn(&Event) -> bool) -> Event {
+        timeout(WAIT, async {
+            loop {
+                let changed = self.changed.notified();
+                if let Some(event) = self
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|event| check(event))
+                    .cloned()
+                {
+                    return event;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .expect("expected Dream event")
+    }
+
+    async fn kind(&self, kind: &str) -> Event {
+        self.find(|event| event.kind == kind).await
+    }
+
+    async fn notice(&self, message: &str) -> Event {
+        self.find(|event| event.kind == "notice" && event.fields["message"] == message)
+            .await
+    }
+
+    fn count(&self, kind: &str) -> usize {
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind == kind)
+            .count()
+    }
+}
+
+fn turn(session: &DreamSession, calls: usize) {
+    session.start_turn();
+    for _ in 0..calls {
+        session.main_call_committed();
+    }
+    session.enter_idle();
+}
+
+fn wire(event: &Event, fixture: &Value) -> Value {
+    assert!(event.uuid.is_none());
+    assert_eq!(event.request_id.len(), 32);
+    assert!(uuid::Uuid::parse_str(&event.request_id).is_ok());
+    let mut fields = event.fields.clone();
+    fields.insert("type".into(), event.kind.as_str().into());
+    fields.insert(
+        "session_id".into(),
+        event.session_id.as_ref().unwrap().as_str().into(),
+    );
+    fields.insert("request_id".into(), fixture["request_id"].clone());
+    fields.insert("created_at".into(), fixture["created_at"].clone());
+    fields.into()
+}
+
+fn metrics(service: &DreamService) -> String {
+    let mut output = String::new();
+    service.metrics().write_prometheus(&mut output).unwrap();
+    output
+}
+
+async fn wait_for_metric(service: &DreamService, sample: &str) {
+    timeout(WAIT, async {
+        while !metrics(service).lines().any(|line| line == sample) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect(sample);
+}
+
+struct PendingCall {
+    request: ModelRequest,
+    cancel: CancellationToken,
+    reply: oneshot::Sender<Vec<Result<ModelFrame>>>,
+}
+
+struct Script(mpsc::UnboundedSender<PendingCall>);
+
+struct Progress;
+
+impl ModelProgress for Progress {
+    fn snapshot(&self) -> StreamSnapshot {
+        StreamSnapshot::default()
+    }
+}
+
+#[async_trait]
+impl ModelProvider for Script {
+    async fn generate(
+        &self,
+        request: ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<ModelCall> {
+        let (reply, deliver) = oneshot::channel();
+        self.0
+            .send(PendingCall {
+                request,
+                cancel,
+                reply,
+            })
+            .ok()
+            .unwrap();
+        let frames = async_stream::stream! {
+            for frame in deliver.await.expect("test must settle the Provider") {
+                yield frame;
+            }
+        };
+        Ok(ModelCall {
+            frames: Box::pin(frames),
+            progress: Arc::new(Progress),
+        })
+    }
+}
+
+fn frames(text: &str, reason: &str) -> Vec<Result<ModelFrame>> {
+    vec![
+        Ok(ModelFrame::AttemptStarted(1)),
+        Ok(ModelFrame::Completed {
+            blocks: vec![ContentBlock::Text(text.into())],
+            usage: Usage {
+                stop_reason: Some(reason.into()),
+                ..Usage::default()
+            },
+            tool_attempted: false,
+            cache_parts: Vec::new(),
+        }),
+    ]
+}
+
+async fn next_call(calls: &mut mpsc::UnboundedReceiver<PendingCall>) -> PendingCall {
+    timeout(WAIT, calls.recv()).await.unwrap().unwrap()
+}
+
+async fn no_call(calls: &mut mpsc::UnboundedReceiver<PendingCall>, interval: Duration) {
+    assert!(timeout(interval, calls.recv()).await.is_err());
+}
+
+async fn script_worker(
+    env: &Env,
+    database: Arc<dyn Database>,
+    deadline: Duration,
+) -> (
+    Managed<dyn MemoryAccess>,
+    Worker,
+    mpsc::UnboundedReceiver<PendingCall>,
+) {
+    script_worker_with(
+        env,
+        database,
+        provider::cache_ledger(env.store.db.clone()),
+        deadline,
+        WRITE_OBSERVE,
+    )
+    .await
+}
+
+async fn script_worker_with(
+    env: &Env,
+    database: Arc<dyn Database>,
+    ledger: Arc<dyn CacheLedger>,
+    deadline: Duration,
+    write_observe: Duration,
+) -> (
+    Managed<dyn MemoryAccess>,
+    Worker,
+    mpsc::UnboundedReceiver<PendingCall>,
+) {
+    let (memory, dream) = env.memory(database).await;
+    let (send, calls) = mpsc::unbounded_channel();
+    let mut service =
+        DreamService::new(env.config.as_ref(), dream, Arc::new(Script(send)), ledger).unwrap();
+    let execution = Arc::get_mut(&mut Arc::get_mut(&mut service).unwrap().execution).unwrap();
+    execution.generation_timeout = deadline;
+    execution.write_observe = write_observe;
+    (memory, Worker::start(service).await, calls)
+}
+
+async fn start_endpoints(
+    response: String,
+    first_body: Option<String>,
+) -> (
+    String,
+    mpsc::UnboundedReceiver<Value>,
+    CancellationToken,
+    JoinHandle<std::io::Result<()>>,
+) {
+    #[derive(Clone)]
+    struct Replies {
+        requests: mpsc::UnboundedSender<Value>,
+        response: String,
+        first: Arc<Mutex<Option<String>>>,
+    }
+    async fn chat(
+        State(state): State<Replies>,
+        Json(request): Json<Value>,
+    ) -> ([(header::HeaderName, &'static str); 1], String) {
+        let is_dream = request["messages"].as_array().unwrap().len() == 4;
+        state.requests.send(request).unwrap();
+        if let Some(body) = state.first.lock().unwrap().take() {
+            return ([(header::CONTENT_TYPE, "text/event-stream")], body);
+        }
+        let content = if is_dream { &state.response } else { "main 6" };
+        let events = [
+            json!({"id":"test-id","model":MODEL,"choices":[{"index":0,"delta":{"reasoning_content":"one thought"}}]}),
+            json!({"id":"test-id","model":MODEL,"choices":[{"index":0,"delta":{"content":content}}]}),
+            json!({"id":"test-id","model":MODEL,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
+                   "usage":{"prompt_tokens":1000,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":3}}}),
+        ];
+        let mut body = String::new();
+        for event in events {
+            body.push_str(&format!("data: {event}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
+        ([(header::CONTENT_TYPE, "text/event-stream")], body)
+    }
+    let (requests, received) = mpsc::unbounded_channel();
+    let router = Router::new()
+        .route("/v1/chat/completions", post(chat))
+        .with_state(Replies {
+            requests,
+            response,
+            first: Arc::new(Mutex::new(first_body)),
+        });
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = format!("http://{}/v1", listener.local_addr().unwrap());
+    let stop = CancellationToken::new();
+    let server = tokio::spawn(
+        axum::serve(listener, router)
+            .with_graceful_shutdown(stop.clone().cancelled_owned())
+            .into_future(),
+    );
+    (address, received, stop, server)
+}
+
+async fn head(db: &dyn Database) -> String {
+    let (send, receive) = oneshot::channel();
+    db.execute(
+        Box::new(move |conn| {
+            let head: String = conn
+                .query_row(
+                    "SELECT fp FROM cache_head WHERE session_id = ?",
+                    [SID],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            send.send(head).unwrap();
+            Ok(())
+        }),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    receive.await.unwrap()
+}
+
+#[tokio::test]
+async fn real_provider_cache_and_sqlite_match_frozen_python_wire() {
+    let base = fixture();
+    let response = base["response"].as_str().unwrap();
+    let (url, mut requests, http_stop, server) = start_endpoints(response.into(), None).await;
+    let env = Env::new(config(json!(IDLE.as_secs_f64()), url)).await;
+    let provider = provider::new(env.config.clone()).unwrap();
+    let ledger = provider::cache_ledger(env.store.db.clone());
+    let (memory, dream) = env.memory(env.store.memory_db.clone()).await;
+    let worker = Worker::start(
+        DreamService::new(
+            env.config.as_ref(),
+            dream,
+            provider.port.clone(),
+            ledger.clone(),
+        )
+        .unwrap(),
+    )
+    .await;
+    let (files, history) = env.file(SID).await;
+    let cancel = CancellationToken::new();
+    let original = doc(json!({"role":"assistant","uuid":"final-assistant","content":"main 6"}));
+    history
+        .append(vec![original.clone()], &cancel)
+        .await
+        .unwrap();
+    let log = Arc::new(EventLog::default());
+    let session = worker.session(SID, &files, &log);
+
+    let frozen = snapshot(files);
+    let mut main = frozen.request.prefix.clone();
+    main.messages = main.messages[..2].to_vec().into();
+    let mut call = provider
+        .port
+        .generate(
+            ModelRequest {
+                snapshot: main,
+                tail: None,
+                model: frozen.request.model,
+                session_id: Some(SID.into()),
+                media: Some(frozen.files),
+                thinking: frozen.request.thinking,
+                reasoning_effort: frozen.request.reasoning_effort,
+                stream: frozen.stream,
+                cache_probe: frozen.cache_probe,
+            },
+            cancel.child_token(),
+        )
+        .await
+        .unwrap();
+    let mut recorded = false;
+    while let Some(frame) = call.frames.next().await {
+        if let ModelFrame::Completed {
+            usage, cache_parts, ..
+        } = frame.unwrap()
+        {
+            ledger
+                .record(
+                    CacheObservation {
+                        session_id: SID.into(),
+                        parts: cache_parts,
+                        purpose: "main".into(),
+                        model: MODEL.into(),
+                        provider: "dream-test".into(),
+                        prompt_tokens: usage.prompt_tokens,
+                        cached_tokens: usage.cached_tokens,
+                        advance_head: true,
+                    },
+                    &cancel,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            recorded = true;
+        }
+    }
+    assert!(recorded);
+    let main_head = head(env.store.db.as_ref()).await;
+    let mut main_request = requests.recv().await.unwrap();
+    turn(&session, 5);
+    assert!(timeout(IDLE * 2, requests.recv()).await.is_err());
+    let t0 = Instant::now();
+    turn(&session, 1);
+    let mut dream_request = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    assert!(t0.elapsed() >= IDLE);
+    let main_messages = main_request
+        .as_object_mut()
+        .unwrap()
+        .remove("messages")
+        .unwrap();
+    let dream_messages = dream_request
+        .as_object_mut()
+        .unwrap()
+        .remove("messages")
+        .unwrap();
+    assert_eq!(main_request, dream_request);
+    let messages = dream_messages.as_array().unwrap();
+    assert_eq!(messages[0], main_messages[0]);
+    assert_eq!(messages[1], json!({"role":"user", "content":"task prompt"}));
+    assert_eq!(
+        main_messages[1],
+        json!({"role":"user", "content":[{
+            "type":"text", "text":"task prompt", "cache_control":{"type":"ephemeral"}
+        }]})
+    );
+    assert_eq!(messages[2]["content"], "main 6");
+    assert_eq!(
+        messages[3],
+        json!({"role":"user","content":[{
+            "type":"text", "text":base["tails"]["6"], "cache_control":{"type":"ephemeral"}
+        }]})
+    );
+
+    let saved = log.notice("记忆整理已保存 2 条。").await;
+    let received = log.entries.lock().unwrap().clone();
+    assert_eq!(received.len(), 5);
+    let correlation = &received[0].request_id;
+    for (event, expected) in received.iter().zip(base["events"].as_array().unwrap()) {
+        assert_eq!(&event.request_id, correlation);
+        let mut actual = wire(event, expected);
+        let mut expected = expected.clone();
+        if event.kind == "aside_done" {
+            for sample in [&mut actual, &mut expected] {
+                assert!(sample["duration_ms"].is_u64());
+                assert!(sample["cache_expected_tokens"].is_u64());
+                assert!(!sample["cache_verdict"].as_str().unwrap().is_empty());
+                let map = sample.as_object_mut().unwrap();
+                for field in ["duration_ms", "cache_expected_tokens", "cache_verdict"] {
+                    map.remove(field);
+                }
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+    assert_eq!(&saved.request_id, correlation);
+    assert_eq!(
+        ledger.report(SID, 10, &cancel).await.unwrap()["calls"][0]["purpose"],
+        "aside:dream"
+    );
+    assert_eq!(head(env.store.db.as_ref()).await, main_head);
+    let records: Vec<_> = history
+        .records(cancel.clone())
+        .await
+        .unwrap()
+        .map(|value| value.unwrap())
+        .collect()
+        .await;
+    assert_eq!(records, [original]);
+    let mut stored = memory
+        .port
+        .query(doc(json!({"text":"zeolite policy"})), &cancel)
+        .await
+        .unwrap();
+    let note = &mut stored["items"][0];
+    let time = note["ts"].as_str().unwrap().to_owned();
+    assert!(chrono::DateTime::parse_from_rfc3339(&time).is_ok());
+    note["ts"] = base["search"]["items"][0]["ts"].clone();
+    assert_eq!(Value::Object(stored), base["search"]);
+    let update = memory
+        .port
+        .write(
+            "update",
+            doc(json!({"id":2,"content":"Updated opal setup"})),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(update["source"], "dream");
+    assert!(update["updated_at"].is_string());
+    let rejected = memory
+        .port
+        .write(
+            "create",
+            doc(json!({"content":"x","summary":"y","source":"dream"})),
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.kind, ErrorKind::InvalidInput);
+    wait_for_metric(
+        &worker.service,
+        "wing_dream_finished_total{outcome=\"saved\"} 1",
+    )
+    .await;
+    assert_eq!(worker.service.metrics().aside_started(), 1);
+    assert_eq!(worker.service.metrics().aside_finished()[0], ("success", 1));
+    assert!(metrics(&worker.service).contains("wing_dream_notes_total{outcome=\"inserted\"} 2"));
+
+    worker.finish().await;
+    provider.shutdown.shutdown().await.unwrap();
+    memory.shutdown.shutdown().await.unwrap();
+    env.store.shutdown.shutdown().await.unwrap();
+    let reopened = storage::open(env.paths, CancellationToken::new())
+        .await
+        .unwrap();
+    let memory = crate::services::open_memory(env.config, reopened.memory_db.clone())
+        .await
+        .unwrap();
+    let mut detail = memory
+        .port
+        .query(doc(json!({"id":1})), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(detail["ts"], time);
+    detail.insert("ts".into(), base["detail"]["ts"].clone());
+    assert_eq!(Value::Object(detail), base["detail"]);
+    assert_eq!(
+        memory
+            .port
+            .write("delete", doc(json!({"id":2})), &cancel)
+            .await
+            .unwrap(),
+        2
+    );
+    memory.shutdown.shutdown().await.unwrap();
+    reopened.shutdown.shutdown().await.unwrap();
+    http_stop.cancel();
+    timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn idle_windows_follow_turn_interrupt_compaction_and_reset() {
+    let env = Env::new(config(json!(IDLE.as_secs_f64()), String::new())).await;
+    let (memory, worker, mut calls) = script_worker(&env, env.store.memory_db.clone(), WAIT).await;
+    let (files, _) = env.file(SID).await;
+    let log = Arc::new(EventLog::default());
+    assert!(
+        worker
+            .service
+            .session(SID.into(), false, log.clone(), || unreachable!())
+            .is_none()
+    );
+    let file = worker.session(SID, &files, &log);
+    let another = worker.session("other", &files, &log);
+    turn(&file, 6);
+    file.pause_idle_for_compaction();
+    no_call(&mut calls, IDLE * 2).await;
+    file.resume_idle_after_compaction();
+    no_call(&mut calls, IDLE / 2).await;
+    file.leave_idle();
+    file.start_turn();
+    no_call(&mut calls, IDLE * 2).await;
+    let interrupt = file.interrupting();
+    turn(&file, 1);
+    drop(interrupt);
+    file.enter_idle();
+    no_call(&mut calls, IDLE * 2).await;
+    file.reset();
+    turn(&file, 5);
+    no_call(&mut calls, IDLE * 2).await;
+    turn(&file, 1);
+    let active = next_call(&mut calls).await;
+    assert!(file.has_active());
+    let mut active_request = active.request;
+    let ModelContent::User { text, .. } = active_request.tail.take().unwrap().content else {
+        panic!("expected user tail")
+    };
+    assert_eq!(text, fixture()["tails"]["6"]);
+    turn(&another, 6);
+    no_call(&mut calls, IDLE * 2).await;
+    assert!(!another.has_active());
+    another.close().await;
+    file.leave_idle();
+    file.start_turn();
+    assert!(!active.cancel.is_cancelled());
+    active.reply.send(frames("[]", "stop")).ok().unwrap();
+    wait_for_metric(
+        &worker.service,
+        "wing_dream_finished_total{outcome=\"empty\"} 1",
+    )
+    .await;
+    no_call(&mut calls, IDLE * 2).await;
+    assert_eq!(log.count("aside_started"), 1);
+    assert_eq!(log.count("notice"), 0);
+    worker.finish().await;
+    memory.shutdown.shutdown().await.unwrap();
+    env.store.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_and_empty_replies_do_not_write_and_failed_windows_are_reconsidered() {
+    let env = Env::new(config(json!(IDLE.as_secs_f64()), String::new())).await;
+    let (memory, worker, mut calls) = script_worker(&env, env.store.memory_db.clone(), WAIT).await;
+    let (files, _) = env.file(SID).await;
+    let log = Arc::new(EventLog::default());
+    let session = worker.session(SID, &files, &log);
+    let good = r#"{"summary":"acceptable","content":"candidate"}"#;
+    let malformed = [
+        format!(r#"[{good},{{"summary":"first","summary":"second","content":"candidate"}}]"#),
+        format!(r#"[{good},{{"summary":"extra","content":"text","ignored":true}}]"#),
+        format!(r#"[{good},{{"summary":"spaces","content":"\u001c"}}]"#),
+        format!(r#"[{good},{{"summary":"nul","content":"a\u0000b"}}]"#),
+        format!(r#"[{good},{{"summary":1,"content":"candidate"}}]"#),
+        format!(r#"[{good},{{"summary":"lonely"}}]"#),
+        format!(
+            r#"[{good},{{"summary":"{}","content":"candidate"}}]"#,
+            "界".repeat(241)
+        ),
+        format!(
+            r#"[{good},{{"summary":"limit","content":"{}"}}]"#,
+            "界".repeat(8193)
+        ),
+        format!(r#"[{good},["array","entry"]]"#),
+        format!("[{good},{good},{good},{good}]"),
+        format!("[{good}]trailing"),
+        format!("```json\n[{good}]\n```"),
+        good.to_string(),
+    ];
+    for (index, content) in malformed.iter().enumerate() {
+        turn(&session, 6);
+        let call = next_call(&mut calls).await;
+        if index == 1 {
+            let ModelContent::User { text, .. } = call.request.tail.unwrap().content else {
+                panic!("expected user tail")
+            };
+            assert_eq!(text, fixture()["tails"]["12"]);
+        }
+        call.reply.send(frames(content, "stop")).ok().unwrap();
+        wait_for_metric(
+            &worker.service,
+            &format!(
+                "wing_dream_finished_total{{outcome=\"invalid\"}} {}",
+                index + 1
+            ),
+        )
+        .await;
+    }
+    turn(&session, 6);
+    next_call(&mut calls)
+        .await
+        .reply
+        .send(frames(&format!("[{good}]"), "length"))
+        .ok()
+        .unwrap();
+    wait_for_metric(
+        &worker.service,
+        "wing_dream_finished_total{outcome=\"invalid\"} 14",
+    )
+    .await;
+
+    turn(&session, 6);
+    let call = next_call(&mut calls).await;
+    let mut reply = frames(&format!("[{good}]"), "end_turn");
+    reply.insert(
+        1,
+        Ok(ModelFrame::ToolDelta(ToolDelta {
+            id: "hidden".into(),
+            name: "Read".into(),
+            args_fragment: "{".into(),
+            is_final: false,
+        })),
+    );
+    call.reply.send(reply).ok().unwrap();
+    wait_for_metric(
+        &worker.service,
+        "wing_dream_finished_total{outcome=\"invalid\"} 15",
+    )
+    .await;
+
+    turn(&session, 6);
+    let call = next_call(&mut calls).await;
+    let mut reply = frames("[]", "stop_sequence");
+    let Ok(ModelFrame::Completed { blocks, .. }) = &mut reply[1] else {
+        unreachable!()
+    };
+    blocks.push(ContentBlock::Thinking {
+        text: "hidden reasoning".into(),
+        signature: None,
+        redacted: true,
+    });
+    blocks.push(ContentBlock::ToolUse(ToolCall {
+        id: "ignored".into(),
+        name: "Read".into(),
+        arguments: Document::new(),
+        arguments_error: None,
+    }));
+    call.reply.send(reply).ok().unwrap();
+    wait_for_metric(
+        &worker.service,
+        "wing_dream_finished_total{outcome=\"invalid\"} 16",
+    )
+    .await;
+    let with_tools = log
+        .find(|event| {
+            event.kind == "aside_done" && event.fields["tools_ignored"] == json!(["Read"])
+        })
+        .await;
+    assert!(!with_tools.fields.contains_key("reasoning_content"));
+
+    turn(&session, 6);
+    let call = next_call(&mut calls).await;
+    call.reply.send(frames("\u{1c}", "stop")).ok().unwrap();
+    wait_for_metric(
+        &worker.service,
+        "wing_dream_finished_total{outcome=\"generation_error\"} 1",
+    )
+    .await;
+    assert_eq!(
+        log.kind("aside_failed").await.fields["message"],
+        "model returned no text"
+    );
+    turn(&session, 6);
+    next_call(&mut calls).await.reply.send(vec![]).ok().unwrap();
+    wait_for_metric(
+        &worker.service,
+        "wing_dream_finished_total{outcome=\"generation_error\"} 2",
+    )
+    .await;
+    turn(&session, 6);
+    next_call(&mut calls)
+        .await
+        .reply
+        .send(vec![Err(GatewayError::new(
+            ErrorKind::TimedOut,
+            "private upstream error",
+        ))])
+        .ok()
+        .unwrap();
+    wait_for_metric(
+        &worker.service,
+        "wing_dream_finished_total{outcome=\"generation_error\"} 3",
+    )
+    .await;
+    let warning = log
+        .notice("记忆整理生成失败（调用超时），未保存记录。")
+        .await;
+    let timeout_event = log
+        .find(|event| {
+            event.kind == "aside_failed" && event.fields["message"] == "model provider timed out"
+        })
+        .await;
+    assert_eq!(warning.request_id, timeout_event.request_id);
+    assert!(log.entries.lock().unwrap().iter().all(|event| {
+        !event
+            .fields
+            .values()
+            .filter_map(Value::as_str)
+            .any(|value| value.contains("private upstream error"))
+    }));
+
+    turn(&session, 6);
+    next_call(&mut calls)
+        .await
+        .reply
+        .send(frames("[]", "stop_sequence"))
+        .ok()
+        .unwrap();
+    wait_for_metric(
+        &worker.service,
+        "wing_dream_finished_total{outcome=\"empty\"} 1",
+    )
+    .await;
+    turn(&session, 6);
+    let call = next_call(&mut calls).await;
+    let ModelContent::User { text, .. } = call.request.tail.unwrap().content else {
+        panic!("expected user tail")
+    };
+    assert_eq!(text, fixture()["tails"]["6"]);
+    call.reply.send(frames("[]", "end_turn")).ok().unwrap();
+    wait_for_metric(
+        &worker.service,
+        "wing_dream_finished_total{outcome=\"empty\"} 2",
+    )
+    .await;
+    assert_eq!(
+        memory
+            .port
+            .query(Document::new(), &CancellationToken::new())
+            .await
+            .unwrap()["items"],
+        json!([])
+    );
+    assert_eq!(
+        worker.service.metrics().aside_finished(),
+        [("success", 18), ("error", 3), ("cancelled", 0)]
+    );
+    worker.finish().await;
+    memory.shutdown.shutdown().await.unwrap();
+    env.store.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_transport_pauses_other_sessions_until_real_exit_and_discards_late_output() {
+    let env = Env::new(config(json!(IDLE.as_secs_f64()), String::new())).await;
+    let (memory, worker, mut calls) = script_worker(&env, env.store.memory_db.clone(), WAIT).await;
+    let (files, _) = env.file(SID).await;
+    let original_log = Arc::new(EventLog::default());
+    let other_log = Arc::new(EventLog::default());
+    let first = worker.session(SID, &files, &original_log);
+    let second = worker.session("other", &files, &other_log);
+    turn(&first, 6);
+    let late = next_call(&mut calls).await;
+    turn(&second, 6);
+    let interrupt = first.interrupting();
+    timeout(WAIT, late.cancel.cancelled()).await.unwrap();
+    assert_eq!(original_log.count("aside_failed"), 0);
+    assert!(first.has_active());
+    assert!(!second.has_active());
+    other_log
+        .notice("记忆整理队列已暂停，正在等待前一批旁路退出。")
+        .await;
+    no_call(&mut calls, IDLE * 2).await;
+    late.reply
+        .send(frames(fixture()["response"].as_str().unwrap(), "stop"))
+        .ok()
+        .unwrap();
+    other_log
+        .notice("前一批旁路已退出，记忆整理队列已恢复。")
+        .await;
+    let failed = original_log.kind("aside_failed").await;
+    assert_eq!(
+        wire(&failed, &fixture()["events"][5]),
+        fixture()["events"][5]
+    );
+    let next = next_call(&mut calls).await;
+    assert_eq!(next.request.session_id.as_deref(), Some("other"));
+    next.reply.send(frames("[]", "stop")).ok().unwrap();
+    drop(interrupt);
+    first.close().await;
+    wait_for_metric(
+        &worker.service,
+        "wing_dream_finished_total{outcome=\"empty\"} 1",
+    )
+    .await;
+    assert_eq!(original_log.count("aside_done"), 0);
+    assert_eq!(
+        worker.service.metrics().aside_finished()[2],
+        ("cancelled", 1)
+    );
+    assert_eq!(
+        memory
+            .port
+            .query(Document::new(), &CancellationToken::new())
+            .await
+            .unwrap()["items"],
+        json!([])
+    );
+    worker.finish().await;
+    memory.shutdown.shutdown().await.unwrap();
+    env.store.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn deadline_warns_then_shutdown_joins_a_provider_that_settles_late() {
+    let env = Env::new(config(json!(IDLE.as_secs_f64()), String::new())).await;
+    let (memory, mut worker, mut calls) =
+        script_worker(&env, env.store.memory_db.clone(), IDLE * 4).await;
+    let (files, _) = env.file(SID).await;
+    let log = Arc::new(EventLog::default());
+    let file = worker.session(SID, &files, &log);
+    turn(&file, 6);
+    let late = next_call(&mut calls).await;
+    let warning = log.notice("记忆整理超时，未保存记录。").await;
+    assert_eq!(log.count("aside_failed"), 0);
+    assert_eq!(
+        worker.service.metrics().aside_finished()[2],
+        ("cancelled", 0)
+    );
+    wait_for_metric(
+        &worker.service,
+        "wing_dream_finished_total{outcome=\"timeout\"} 1",
+    )
+    .await;
+    assert!(file.has_active());
+    worker.stop.cancel();
+    assert!(timeout(IDLE, &mut worker.worker).await.is_err());
+    late.reply
+        .send(frames(fixture()["response"].as_str().unwrap(), "stop"))
+        .ok()
+        .unwrap();
+    let failed = log.kind("aside_failed").await;
+    assert_eq!(warning.request_id, failed.request_id);
+    assert_eq!(failed.fields["message"], "interrupted");
+    assert_eq!(
+        worker.service.metrics().aside_finished()[2],
+        ("cancelled", 1)
+    );
+    worker.finish().await;
+    assert!(!file.has_active());
+    assert_eq!(log.count("aside_done"), 0);
+    assert_eq!(
+        memory
+            .port
+            .query(Document::new(), &CancellationToken::new())
+            .await
+            .unwrap()["items"],
+        json!([])
+    );
+    memory.shutdown.shutdown().await.unwrap();
+    env.store.shutdown.shutdown().await.unwrap();
+}
+
+#[derive(Default)]
+struct Actions(Mutex<std::collections::VecDeque<DbAction>>);
+
+enum DbAction {
+    Fail(ErrorKind),
+    Unconfirmed,
+    Hold {
+        arrived: oneshot::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    },
+}
+
+struct ControlledDb {
+    real: Arc<dyn Database>,
+    actions: Arc<Actions>,
+}
+
+#[async_trait]
+impl Database for ControlledDb {
+    async fn execute(&self, job: SqliteJob, token: &CancellationToken) -> Result<()> {
+        let action = self.actions.0.lock().unwrap().pop_front();
+        match action {
+            Some(DbAction::Fail(kind)) => Err(GatewayError::new(kind, "test database failure")),
+            Some(DbAction::Unconfirmed) => {
+                self.real.execute(job, token).await?;
+                Err(GatewayError::new(
+                    ErrorKind::WriteUncertain,
+                    "test lost commit acknowledgement",
+                ))
+            }
+            Some(DbAction::Hold { arrived, release }) => {
+                self.real
+                    .execute(
+                        Box::new(move |conn| {
+                            let result = job(conn);
+                            arrived.send(()).unwrap();
+                            release.recv_timeout(WAIT).unwrap();
+                            result
+                        }),
+                        token,
+                    )
+                    .await
+            }
+            None => self.real.execute(job, token).await,
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn slow_commits_settle_after_interrupt_without_stalling_another_session() {
+    let env = Env::new(config(json!(IDLE.as_secs_f64()), String::new())).await;
+    let actions = Arc::new(Actions::default());
+    let storage = Arc::new(ControlledDb {
+        real: env.store.memory_db.clone(),
+        actions: actions.clone(),
+    });
+    let (memory, worker, mut calls) = script_worker_with(
+        &env,
+        storage,
+        provider::cache_ledger(env.store.db.clone()),
+        WAIT,
+        IDLE * 3,
+    )
+    .await;
+    let cancel = CancellationToken::new();
+    memory.port.query(Document::new(), &cancel).await.unwrap();
+    let (arrived, committed) = oneshot::channel();
+    let (finish, release) = std::sync::mpsc::channel();
+    actions
+        .0
+        .lock()
+        .unwrap()
+        .push_back(DbAction::Hold { arrived, release });
+    let log = Arc::new(EventLog::default());
+    let (files, _) = env.file(SID).await;
+    let dreamer = worker.session(SID, &files, &log);
+    turn(&dreamer, 6);
+    next_call(&mut calls)
+        .await
+        .reply
+        .send(frames(fixture()["response"].as_str().unwrap(), "stop"))
+        .ok()
+        .unwrap();
+    timeout(WAIT, committed).await.unwrap().unwrap();
+    let other_log = Arc::new(EventLog::default());
+    let waiting = worker.session("queued", &files, &other_log);
+    turn(&waiting, 6);
+    let rewind = dreamer.begin_rewind().unwrap();
+    let interrupt = dreamer.interrupting();
+    assert!(dreamer.has_active());
+    let t0 = Instant::now();
+    let (_, history) = env.file("independent").await;
+    history
+        .append(
+            vec![doc(json!({"role":"user","content":"unblocked"}))],
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let rows: Vec<_> = history
+        .records(cancel.clone())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert_eq!(rows[0].as_ref().unwrap()["content"], "unblocked");
+    sleep(IDLE).await;
+    println!(
+        "Independent session append/read and Tokio timer during stopped Memory acknowledgement: {:?}",
+        t0.elapsed()
+    );
+    assert!(dreamer.has_active());
+    log.notice("记忆整理保存等待超时，提交结果尚未确认。").await;
+    other_log
+        .notice("记忆整理队列已暂停，正在等待前一批保存结果。")
+        .await;
+    assert!(metrics(&worker.service).contains("wing_dream_notes_total{outcome=\"inserted\"} 0"));
+    assert!(timeout(IDLE, rewind.drain_writes()).await.is_err());
+    no_call(&mut calls, IDLE).await;
+    finish.send(()).unwrap();
+    rewind.drain_writes().await;
+    rewind.commit();
+    dreamer.close().await;
+    other_log
+        .notice("前一批保存已结算，记忆整理队列已恢复。")
+        .await;
+    next_call(&mut calls)
+        .await
+        .reply
+        .send(frames("[]", "stop"))
+        .ok()
+        .unwrap();
+    wait_for_metric(
+        &worker.service,
+        "wing_dream_finished_total{outcome=\"cancelled\"} 1",
+    )
+    .await;
+    assert!(metrics(&worker.service).contains("wing_dream_notes_total{outcome=\"inserted\"} 1"));
+    assert!(metrics(&worker.service).contains("wing_dream_notes_total{outcome=\"skipped\"} 1"));
+    let documents = memory.port.query(Document::new(), &cancel).await.unwrap();
+    assert_eq!(documents["items"].as_array().unwrap().len(), 1);
+    assert_eq!(documents["items"][0]["summary"], "zeolite policy");
+    drop(interrupt);
+    worker.finish().await;
+    memory.shutdown.shutdown().await.unwrap();
+    env.store.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn write_outcomes_account_for_partial_failure_and_unconfirmed_durability() {
+    let env = Env::new(config(json!(IDLE.as_secs_f64()), String::new())).await;
+    let actions = Arc::new(Actions::default());
+    let storage = Arc::new(ControlledDb {
+        real: env.store.memory_db.clone(),
+        actions: actions.clone(),
+    });
+    let (memory, worker, mut calls) = script_worker(&env, storage, WAIT).await;
+    let cancel = CancellationToken::new();
+    memory.port.query(Document::new(), &cancel).await.unwrap();
+    let log = Arc::new(EventLog::default());
+    let (files, _) = env.file(SID).await;
+    let dreamer = worker.session(SID, &files, &log);
+    let base = fixture();
+    let answer = base["response"].as_str().unwrap();
+    for (failures, outcome) in [
+        (vec![DbAction::Fail(ErrorKind::Unavailable)], "partial"),
+        (
+            vec![
+                DbAction::Fail(ErrorKind::Overloaded),
+                DbAction::Fail(ErrorKind::Unavailable),
+            ],
+            "write_error",
+        ),
+        (
+            vec![
+                DbAction::Unconfirmed,
+                DbAction::Fail(ErrorKind::Unavailable),
+            ],
+            "unconfirmed",
+        ),
+    ] {
+        actions.0.lock().unwrap().extend(failures);
+        turn(&dreamer, 6);
+        next_call(&mut calls)
+            .await
+            .reply
+            .send(frames(answer, "stop"))
+            .ok()
+            .unwrap();
+        wait_for_metric(
+            &worker.service,
+            &format!("wing_dream_finished_total{{outcome=\"{outcome}\"}} 1"),
+        )
+        .await;
+    }
+    log.notice("记忆整理已保存 1 条，1 条保存失败。").await;
+    log.notice("记忆整理已保存 0 条，2 条保存失败。").await;
+    log.notice("记忆整理已保存 0 条，1 条保存失败。1 条提交结果未确认。")
+        .await;
+    assert!(metrics(&worker.service).contains("wing_dream_notes_total{outcome=\"failed\"} 4"));
+    assert!(metrics(&worker.service).contains("wing_dream_notes_total{outcome=\"unconfirmed\"} 1"));
+    let documents = memory.port.query(Document::new(), &cancel).await.unwrap();
+    assert_eq!(documents["items"].as_array().unwrap().len(), 2);
+    worker.finish().await;
+    memory.shutdown.shutdown().await.unwrap();
+    env.store.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bounded_admission_disabled_config_and_snapshot_failures_are_visible() {
+    let env = Env::new(config(json!(IDLE.as_secs_f64()), String::new())).await;
+    let (send, mut calls) = mpsc::unbounded_channel();
+    let script = Arc::new(Script(send));
+    let ledger = provider::cache_ledger(env.store.db.clone());
+    let (memory, dream) = env.memory(env.store.memory_db.clone()).await;
+    let disabled = DreamService::new(
+        config(Value::Null, String::new()).as_ref(),
+        dream,
+        script.clone(),
+        ledger.clone(),
+    )
+    .unwrap();
+    let log = Arc::new(EventLog::default());
+    assert!(
+        disabled
+            .session(SID.into(), true, log.clone(), || unreachable!())
+            .is_none()
+    );
+    let text = metrics(&disabled);
+    assert!(text.contains("wing_dream_started_total 0"));
+    assert!(text.contains("wing_dream_finished_total{outcome=\"saved\"} 0"));
+    assert!(text.contains("wing_dream_notes_total{outcome=\"unconfirmed\"} 0"));
+    let (invalid_mem, capability) = env.memory(env.store.memory_db.clone()).await;
+    let invalid = DreamService::new(
+        config(json!(0), String::new()).as_ref(),
+        capability,
+        script.clone(),
+        ledger.clone(),
+    );
+    assert_eq!(invalid.err().unwrap().kind, ErrorKind::InvalidInput);
+    invalid_mem.shutdown.shutdown().await.unwrap();
+
+    let (overload_mem, capability) = env.memory(env.store.memory_db.clone()).await;
+    let overload = DreamService::new(
+        config(json!(1e100), String::new()).as_ref(),
+        capability,
+        script.clone(),
+        ledger.clone(),
+    )
+    .unwrap();
+    let sessions: Vec<_> = (0..CAPACITY)
+        .map(|index| {
+            let session = overload
+                .session(
+                    format!("session-{index}"),
+                    true,
+                    log.clone(),
+                    || unreachable!(),
+                )
+                .unwrap();
+            turn(&session, 6);
+            session
+        })
+        .collect();
+    let extra = overload
+        .session(SID.into(), true, log.clone(), || unreachable!())
+        .unwrap();
+    turn(&extra, 6);
+    log.notice("记忆整理队列已满，本次未开始。").await;
+    assert!(sessions.iter().all(|session| !session.has_active()));
+    let worker = Worker::start(overload).await;
+    assert_eq!(
+        worker
+            .service
+            .run(CancellationToken::new())
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    drop(sessions);
+    worker.stop.cancel();
+    worker.service.stop.cancelled().await;
+    assert_eq!(
+        worker
+            .service
+            .wait_started(&CancellationToken::new())
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unavailable
+    );
+    assert!(
+        worker
+            .service
+            .session(SID.into(), true, log.clone(), || unreachable!())
+            .is_none()
+    );
+    worker.finish().await;
+    overload_mem.shutdown.shutdown().await.unwrap();
+
+    let (memory2, capability) = env.memory(env.store.memory_db.clone()).await;
+    let service = DreamService::new(env.config.as_ref(), capability, script, ledger).unwrap();
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert_eq!(
+        service.wait_started(&cancelled).await.unwrap_err().kind,
+        ErrorKind::Cancelled
+    );
+    let worker = Worker::start(service).await;
+    let file = worker
+        .service
+        .session(SID.into(), true, log.clone(), || {
+            Err(GatewayError::new(
+                ErrorKind::Unavailable,
+                "test snapshot failed",
+            ))
+        })
+        .unwrap();
+    log.reject_next.store(true, Ordering::Relaxed);
+    turn(&file, 6);
+    wait_for_metric(
+        &worker.service,
+        "wing_dream_finished_total{outcome=\"generation_error\"} 1",
+    )
+    .await;
+    assert_eq!(worker.service.metrics().aside_started(), 0);
+    no_call(&mut calls, IDLE).await;
+    turn(&file, 6);
+    log.notice("记忆整理失败，未保存记录。").await;
+    worker.finish().await;
+    memory2.shutdown.shutdown().await.unwrap();
+    memory.shutdown.shutdown().await.unwrap();
+    env.store.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn queue_freezes_origin_and_model_at_admission_and_worker_surfaces_a_panicked_job() {
+    let env = Env::new(config(json!(IDLE.as_secs_f64()), String::new())).await;
+    let (memory, worker, mut calls) = script_worker(&env, env.store.memory_db.clone(), WAIT).await;
+    let log = Arc::new(EventLog::default());
+    let (files, _) = env.file(SID).await;
+    let first = worker.session(SID, &files, &log);
+    turn(&first, 6);
+    let work = next_call(&mut calls).await;
+    let current = Arc::new(Mutex::new("created"));
+    let snapshot_model = current.clone();
+    let files2 = files.clone();
+    let second = worker
+        .service
+        .session("queued".into(), true, log.clone(), move || {
+            let mut frozen = snapshot(files2.clone());
+            let source = *snapshot_model.lock().unwrap();
+            frozen.request.model.model_name = source.into();
+            frozen.message_uuid = Some(source.into());
+            frozen.workspace = None;
+            frozen.cache_probe = false;
+            Ok(frozen)
+        })
+        .unwrap();
+    turn(&second, 6);
+    no_call(&mut calls, IDLE * 2).await;
+    *current.lock().unwrap() = "at-admission";
+    work.reply.send(frames("[]", "stop")).ok().unwrap();
+    let call = next_call(&mut calls).await;
+    assert_eq!(call.request.model.model_name, "at-admission");
+    *current.lock().unwrap() = "after-admission";
+    call.reply
+        .send(frames(fixture()["response"].as_str().unwrap(), "stop"))
+        .ok()
+        .unwrap();
+    log.notice("记忆整理已保存 2 条。").await;
+    let found = memory
+        .port
+        .query(
+            doc(json!({"text":"zeolite policy"})),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(found["items"][0]["session_id"], "queued");
+    assert_eq!(found["items"][0]["model_name"], "at-admission");
+    assert_eq!(found["items"][0]["message_uuid"], "at-admission");
+    assert!(found["items"][0].get("workspace").is_none());
+
+    let no_source = worker
+        .service
+        .session("missing".into(), true, log.clone(), move || {
+            let mut request = snapshot(files.clone());
+            request.message_uuid = None;
+            Ok(request)
+        })
+        .unwrap();
+    turn(&no_source, 6);
+    wait_for_metric(
+        &worker.service,
+        "wing_dream_finished_total{outcome=\"generation_error\"} 1",
+    )
+    .await;
+    assert_eq!(worker.service.metrics().aside_started(), 2);
+
+    let broken = worker
+        .service
+        .session("panics".into(), true, log, || panic!("test snapshot panic"))
+        .unwrap();
+    turn(&broken, 6);
+    let error = timeout(WAIT, worker.worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Internal);
+    broken.close().await;
+    assert!(!broken.has_active());
+    memory.shutdown.shutdown().await.unwrap();
+    env.store.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn real_sse_retry_keeps_tool_attempt_even_when_final_answer_is_plain_text() {
+    let attempted = json!({"id":"first","model":MODEL,"choices":[{"index":0,"delta":{"tool_calls":[
+        {"index":0,"id":"call-1","type":"function","function":{"name":"Read","arguments":"{"}}
+    ]}}]});
+    let retry = json!({"error":{"type":"overloaded_error"}});
+    let first = format!("data: {attempted}\n\ndata: {retry}\n\n");
+    let (url, mut requests, http_stop, server) =
+        start_endpoints(fixture()["response"].as_str().unwrap().into(), Some(first)).await;
+    let env = Env::new(config_options(
+        json!(IDLE.as_secs_f64()),
+        url,
+        json!({
+            "max_retries": 1, "max_retry_delay": 0, "timeout_first_chunk": 2,
+        }),
+    ))
+    .await;
+    let provider = provider::new(env.config.clone()).unwrap();
+    let (memory, dream) = env.memory(env.store.memory_db.clone()).await;
+    let ledger = provider::cache_ledger(env.store.db.clone());
+    let worker = Worker::start(
+        DreamService::new(env.config.as_ref(), dream, provider.port.clone(), ledger).unwrap(),
+    )
+    .await;
+    let (files, _) = env.file(SID).await;
+    let events = Arc::new(EventLog::default());
+    let session = worker.session(SID, &files, &events);
+    turn(&session, 6);
+    let first = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    let second = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    assert_eq!(first, second);
+    assert_eq!(
+        events.kind("aside_done").await.fields["tools_ignored"],
+        json!([])
+    );
+    events.notice("记忆整理失败，未保存记录。").await;
+    wait_for_metric(
+        &worker.service,
+        "wing_dream_finished_total{outcome=\"invalid\"} 1",
+    )
+    .await;
+    assert_eq!(events.count("aside_done"), 1);
+    assert_eq!(events.count("aside_failed"), 0);
+    assert_eq!(
+        memory
+            .port
+            .query(Document::new(), &CancellationToken::new())
+            .await
+            .unwrap()["items"],
+        json!([])
+    );
+    worker.finish().await;
+    provider.shutdown.shutdown().await.unwrap();
+    memory.shutdown.shutdown().await.unwrap();
+    env.store.shutdown.shutdown().await.unwrap();
+    http_stop.cancel();
+    timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_and_deadline_keep_answers_acquired_before_slow_cache_ack() {
+    for interrupt in [true, false] {
+        let env = Env::new(config(json!(IDLE.as_secs_f64()), String::new())).await;
+        let actions = Arc::new(Actions::default());
+        let ledger_db = Arc::new(ControlledDb {
+            real: env.store.db.clone(),
+            actions: actions.clone(),
+        });
+        let (arrived, committed) = oneshot::channel();
+        let (finish, release) = std::sync::mpsc::channel();
+        actions
+            .0
+            .lock()
+            .unwrap()
+            .push_back(DbAction::Hold { arrived, release });
+        let ledger = provider::cache_ledger(ledger_db);
+        let deadline = if interrupt { WAIT } else { IDLE * 6 };
+        let (memory, mut worker, mut calls) = script_worker_with(
+            &env,
+            env.store.memory_db.clone(),
+            ledger,
+            deadline,
+            WRITE_OBSERVE,
+        )
+        .await;
+        let (files, _) = env.file(SID).await;
+        let sessions = Arc::new(EventLog::default());
+        let first = worker.session(SID, &files, &sessions);
+        let second_log = Arc::new(EventLog::default());
+        let second = worker.session("queued", &files, &second_log);
+        turn(&first, 6);
+        let mut reply = frames(fixture()["response"].as_str().unwrap(), "stop");
+        let Ok(ModelFrame::Completed { cache_parts, .. }) = &mut reply[1] else {
+            unreachable!()
+        };
+        cache_parts.push(CachePart {
+            label: "system:wire".into(),
+            sha: "anchor".into(),
+            chars: 5,
+            source: None,
+        });
+        next_call(&mut calls).await.reply.send(reply).ok().unwrap();
+        timeout(WAIT, committed).await.unwrap().unwrap();
+        turn(&second, 6);
+        let guard = interrupt.then(|| first.interrupting());
+        let answer = sessions.kind("aside_done").await;
+        assert!(!answer.fields.contains_key("cache_expected_tokens"));
+        assert_eq!(answer.fields["cache_verdict"], "");
+        assert_eq!(sessions.count("aside_failed"), 0);
+        let outcome = if interrupt { "cancelled" } else { "timeout" };
+        wait_for_metric(
+            &worker.service,
+            &format!("wing_dream_finished_total{{outcome=\"{outcome}\"}} 1"),
+        )
+        .await;
+        let next = next_call(&mut calls).await;
+        assert_eq!(next.request.session_id.as_deref(), Some("queued"));
+        assert_eq!(second_log.count("notice"), 0);
+        next.reply.send(frames("[]", "stop")).ok().unwrap();
+        second_log.kind("aside_done").await;
+        assert_eq!(worker.service.metrics().aside_finished()[0], ("success", 2));
+        assert_eq!(
+            memory
+                .port
+                .query(Document::new(), &CancellationToken::new())
+                .await
+                .unwrap()["items"],
+            json!([])
+        );
+        drop(guard);
+        worker.stop.cancel();
+        assert!(timeout(IDLE, &mut worker.worker).await.is_err());
+        finish.send(()).unwrap();
+        worker.finish().await;
+        memory.shutdown.shutdown().await.unwrap();
+        env.store.shutdown.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn release_reservation_and_rewind_settle_against_dream_admission() {
+    let env = Env::new(config(json!(IDLE.as_secs_f64()), String::new())).await;
+    let (memory, worker, mut calls) = script_worker(&env, env.store.memory_db.clone(), WAIT).await;
+    let (files, _) = env.file(SID).await;
+    let events = Arc::new(EventLog::default());
+    let session = worker.session(SID, &files, &events);
+    let cancelled = CancellationToken::new();
+    turn(&session, 6);
+    let release = session.try_release().ok().unwrap();
+    no_call(&mut calls, IDLE * 2).await;
+    assert!(session.begin_rewind().is_err());
+    drop(release);
+    let active = next_call(&mut calls).await;
+    assert!(session.try_release().is_err());
+    let rewind = session.begin_rewind().ok().unwrap();
+    rewind.drain_writes().await;
+    active
+        .reply
+        .send(frames(fixture()["response"].as_str().unwrap(), "stop"))
+        .ok()
+        .unwrap();
+    let ended = events.kind("aside_done").await;
+    assert_eq!(
+        memory
+            .port
+            .query(Document::new(), &cancelled)
+            .await
+            .unwrap()["items"],
+        json!([])
+    );
+    rewind.commit();
+    wait_for_metric(
+        &worker.service,
+        "wing_dream_finished_total{outcome=\"cancelled\"} 1",
+    )
+    .await;
+    assert_eq!(
+        memory
+            .port
+            .query(Document::new(), &cancelled)
+            .await
+            .unwrap()["items"],
+        json!([])
+    );
+    turn(&session, 5);
+    no_call(&mut calls, IDLE * 2).await;
+    turn(&session, 1);
+    let active = next_call(&mut calls).await;
+    let rewind = session.begin_rewind().ok().unwrap();
+    rewind.drain_writes().await;
+    active
+        .reply
+        .send(frames(fixture()["response"].as_str().unwrap(), "stop"))
+        .ok()
+        .unwrap();
+    events
+        .find(|event| event.kind == "aside_done" && event.request_id != ended.request_id)
+        .await;
+    assert_eq!(
+        memory
+            .port
+            .query(Document::new(), &cancelled)
+            .await
+            .unwrap()["items"],
+        json!([])
+    );
+    drop(rewind);
+    events.notice("记忆整理已保存 2 条。").await;
+    wait_for_metric(
+        &worker.service,
+        "wing_dream_finished_total{outcome=\"saved\"} 1",
+    )
+    .await;
+    let released = worker.session("released", &files, &events);
+    turn(&released, 6);
+    released.try_release().ok().unwrap().commit();
+    turn(&released, 6);
+    no_call(&mut calls, IDLE * 2).await;
+    let uncertain = worker.session("uncertain", &files, &events);
+    turn(&uncertain, 6);
+    uncertain.begin_rewind().ok().unwrap().fence();
+    assert!(uncertain.begin_rewind().is_err());
+    no_call(&mut calls, IDLE * 2).await;
+    worker.finish().await;
+    memory.shutdown.shutdown().await.unwrap();
+    env.store.shutdown.shutdown().await.unwrap();
+}
