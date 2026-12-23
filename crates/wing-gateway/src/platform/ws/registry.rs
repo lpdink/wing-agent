@@ -365,6 +365,19 @@ impl ConnectionRegistry for Registry {
         self.bind_session_with_initial(key, subscription, Vec::new())
     }
 
+    fn bind_session_with_initial(
+        &self,
+        key: &ConnectionKey,
+        subscription: EventSubscription,
+        initial: Vec<Event>,
+    ) -> Result<()> {
+        Registry::bind_session_with_initial(self, key, subscription, initial)
+    }
+
+    fn unbind_list_through(&self, key: &ConnectionKey, generation: u64) -> Result<()> {
+        Registry::unbind_list_through(self, key, generation)
+    }
+
     fn unbind_session(&self, key: &ConnectionKey, session_id: &str) {
         if let Ok(client) = self.current(key, ErrorKind::InvalidInput)
             && let Some(cancel) = client

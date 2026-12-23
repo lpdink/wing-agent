@@ -11,11 +11,12 @@ pub mod ws;
 pub use health::health_router;
 pub use http::serve;
 pub use signal::ShutdownSignal;
+pub use ws::UpgradeOwner;
 
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 32523;
 
-#[derive(Debug, Parser)]
+#[derive(Debug, Default, Parser)]
 #[command(name = "wing-gateway", about = "Wing Gateway")]
 pub struct BindAddress {
     #[arg(short = 'H', long)]

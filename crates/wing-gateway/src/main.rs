@@ -1,13 +1,19 @@
 use std::process::ExitCode;
 
 use clap::Parser;
-use wing_gateway::platform::{
-    BindAddress, PlatformBoot, PlatformRoutes, StartupError, WebSocketServices, run_gateway,
+use wing_gateway::{
+    config,
+    platform::{
+        BindAddress, PlatformBoot, PlatformRoutes, StartupError, WebSocketServices, run_gateway,
+    },
 };
 
+fn main() -> ExitCode {
+    start(BindAddress::parse())
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
-    let address = BindAddress::parse();
+async fn start(address: BindAddress) -> ExitCode {
     match run(address).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -18,12 +24,128 @@ async fn main() -> ExitCode {
 }
 
 async fn run(address: BindAddress) -> Result<(), StartupError> {
-    let boot = PlatformBoot::unconfigured().await?;
-    eprintln!("wing-gateway: 配置服务尚未装配，修复访问要求可信的本机连接");
-    run_gateway(address, boot, |context| async move {
+    let config = config::boot().await.map_err(StartupError::Configuration)?;
+    let boot = PlatformBoot::from_config(&config, address)?;
+    run_gateway(BindAddress::default(), boot, |context| async move {
         let mut routes = PlatformRoutes::default();
         routes.mount_websocket(&context, WebSocketServices::default());
         Ok(routes)
     })
     .await
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{
+        net::TcpListener,
+        process::Command,
+        time::{Duration, Instant},
+    };
+
+    use super::*;
+
+    const CHILD: &str = "WING_BOOT_ENTRY_TEST_CASE";
+    const MINIMAL: &str = include_str!("config/fixtures/minimal.yaml");
+
+    #[test]
+    fn gateway_entry_uses_real_boot_and_releases_port() {
+        if let Ok(case) = std::env::var(CHILD) {
+            let endpoint = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = endpoint.local_addr().unwrap().port();
+            match case.as_str() {
+                "invalid-port" => assert_eq!(start(BindAddress::default()), ExitCode::FAILURE),
+                "occupied" | "lockout" => {
+                    assert_eq!(
+                        start(BindAddress {
+                            host: None,
+                            port: Some(port)
+                        }),
+                        ExitCode::FAILURE
+                    );
+                    drop(endpoint);
+                    let paths = wing_gateway::platform::resolve_paths().unwrap();
+                    assert!(
+                        wing_gateway::platform::InstanceLock::acquire(&paths, "127.0.0.1", port)
+                            .is_ok()
+                    );
+                }
+                _ => {
+                    drop(endpoint);
+                    let request = std::thread::spawn(move || stop_http(port));
+                    assert_eq!(
+                        start(BindAddress {
+                            host: None,
+                            port: Some(port)
+                        }),
+                        ExitCode::SUCCESS
+                    );
+                    request.join().unwrap();
+                    assert!(TcpListener::bind(("127.0.0.1", port)).is_ok());
+                }
+            }
+            return;
+        }
+        for (case, yaml) in [
+            ("invalid-port", format!("{MINIMAL}\ngateway: {{port: -1}}")),
+            ("occupied", MINIMAL.into()),
+            (
+                "lockout",
+                format!("{MINIMAL}\ngateway: {{auth: {{enabled: true, keys: []}}}}"),
+            ),
+            ("invalid", "gateway: 42".into()),
+            ("normal", MINIMAL.into()),
+            ("repair", "providers: [".into()),
+            ("missing", String::new()),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let wing = root.path().join("wing");
+            std::fs::create_dir_all(wing.join("core")).unwrap();
+            if case != "missing" {
+                std::fs::write(wing.join("core/config.yaml"), yaml).unwrap();
+            }
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::gateway_entry_uses_real_boot_and_releases_port",
+                    "--nocapture",
+                ])
+                .env(CHILD, case)
+                .env("HOME", root.path())
+                .env("WING_HOME", wing)
+                .env("WING_SESSIONS_PATH", root.path().join("sessions"))
+                .output()
+                .unwrap();
+            if case == "lockout" {
+                assert!(String::from_utf8_lossy(&output.stderr).contains("keys list is empty"));
+            }
+            assert!(
+                output.status.success(),
+                "{case}: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    fn stop_http(port: u16) {
+        use std::io::{Read, Write};
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut socket = loop {
+            match std::net::TcpStream::connect(("127.0.0.1", port)) {
+                Ok(socket) => break socket,
+                Err(error) => {
+                    assert!(Instant::now() < deadline, "gateway never listened: {error}");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        socket.write_all(b"POST /api/shutdown HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("shutting_down"), "{response}");
+    }
 }

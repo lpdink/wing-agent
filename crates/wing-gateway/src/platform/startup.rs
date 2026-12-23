@@ -12,12 +12,20 @@ use serde::Serialize;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-use crate::boundary::{self, Shutdown, config::Paths, session::SessionPort, tools::ToolHosts};
+use crate::{
+    boundary::{
+        self, Shutdown,
+        config::{Paths, PromptSource, ResourceSource},
+        session::SessionPort,
+        tools::ToolHosts,
+    },
+    config::{Boot, BootFailure, BootMode, ConfigService, Problem, Resources},
+};
 
 use super::{
     BindAddress, DEFAULT_HOST, DEFAULT_PORT, ShutdownSignal, cors, error, gzip, health_router,
     instance::{INSTANCE_LOCKED, InstanceLock, LockError},
-    policy::{self, AccessMode, PolicySource, RequestPolicy, SetupProblem},
+    policy::{self, AccessMode, AuthPolicy, PolicySource, RequestPolicy, SetupProblem},
     serve, ws,
 };
 
@@ -44,6 +52,58 @@ pub struct PlatformBoot {
 }
 
 impl PlatformBoot {
+    /// Resolves CLI overrides against the real Boot and captures the restart-only CORS configuration.
+    pub fn from_config(boot: &Boot, address: BindAddress) -> Result<Self, StartupError> {
+        let endpoint = boot
+            .bind_endpoint(address.host, address.port)
+            .map_err(|_| StartupError::InvalidEndpoint)?;
+        for warning in &boot.warnings {
+            eprintln!("wing-gateway: {warning}. Edit config.yaml and restart to fix.");
+        }
+        let (origins, access): (Vec<String>, PolicySource) = match &boot.mode {
+            BootMode::Normal => {
+                let startup = boot.source.snapshot()?;
+                let origins = startup
+                    .effective()
+                    .get("gateway")
+                    .and_then(|gateway| gateway["cors"]["origins"].as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|value| value.as_str().map(str::to_owned))
+                    .collect();
+                let source = boot.source.clone();
+                let access = move || {
+                    let current = source.snapshot()?;
+                    Ok(AccessMode::Operational(Arc::new(
+                        AuthPolicy::from_effective(current.effective())?,
+                    )))
+                };
+                (origins, Arc::new(access))
+            }
+            BootMode::Setup { reason, problems } => {
+                let problems: Arc<[SetupProblem]> = problems.iter().map(public_problem).collect();
+                eprintln!(
+                    "wing-gateway: 配置不可用（{}），进入修复模式",
+                    boot_reason(*reason)
+                );
+                eprintln!("{}", policy::setup_detail(&problems));
+                (
+                    Vec::new(),
+                    Arc::new(move || Ok(AccessMode::Setup(problems.clone()))),
+                )
+            }
+        };
+        Ok(Self {
+            paths: boot.paths.clone(),
+            endpoint: Some(Endpoint {
+                host: endpoint.host,
+                port: endpoint.port,
+            }),
+            origins,
+            access,
+        })
+    }
+
     /// Standalone platform boot before the S7 service is installed.
     pub async fn unconfigured() -> Result<Self, StartupError> {
         let (paths, endpoint) = tokio::task::spawn_blocking(|| {
@@ -67,30 +127,85 @@ impl PlatformBoot {
     }
 }
 
+#[async_trait::async_trait]
+impl PromptSource for ConfigService {
+    async fn expand_prompt(
+        &self,
+        name: String,
+        arguments: String,
+    ) -> boundary::Result<Option<String>> {
+        ConfigService::expand_prompt(self, name, arguments).await
+    }
+}
+
+#[async_trait::async_trait]
+impl ResourceSource for ConfigService {
+    type Resources = Resources;
+
+    async fn load_resources(
+        self: Arc<Self>,
+        workspace: Option<PathBuf>,
+        skill_patterns: Vec<String>,
+        rule_patterns: Vec<String>,
+    ) -> boundary::Result<Self::Resources> {
+        ConfigService::load_resources(&self, workspace, skill_patterns, rule_patterns).await
+    }
+}
+
+fn boot_reason(reason: BootFailure) -> &'static str {
+    match reason {
+        BootFailure::MissingFile => "missing_file",
+        BootFailure::ParseError => "parse_error",
+        BootFailure::Invalid => "invalid",
+        BootFailure::TemplateCreated => "template_created",
+    }
+}
+
+fn public_problem(problem: &Problem) -> SetupProblem {
+    let path = problem.path.as_deref().unwrap_or_default();
+    // Some S7 diagnostics interpolate configured names, map keys or filesystem paths.
+    let message = match (problem.kind, path) {
+        ("unknown_reference", _) => "引用的模型未配置",
+        ("duplicate", _) => "配置项重复",
+        (_, "commands.paths") => "无法加载命令，请检查匹配规则和文件权限",
+        _ if path.ends_with(".keep_recent_tokens") => "保留的 token 数必须小于上下文窗口",
+        _ => &problem.message,
+    };
+    let path = if path.starts_with("fleet.hosts[") {
+        "fleet.hosts"
+    } else {
+        path
+    };
+    SetupProblem {
+        path: path.to_owned(),
+        message: message.to_owned(),
+    }
+}
+
 pub struct PlatformContext {
     pub paths: Paths,
     pub listen_addr: SocketAddr,
     pub policy: RequestPolicy,
     pub stop: CancellationToken,
-    startup_cleanup: Arc<StartupCleanup>,
+    attempt_stop: CancellationToken,
+    attempt_cleanup: Arc<StartupCleanup>,
+    process_cleanup: Arc<StartupCleanup>,
 }
 
 impl PlatformContext {
-    /// Registers a driver before it can start work. Successful routes can also own later handles.
+    /// Cancels on gateway shutdown or before a failed operational attempt is drained for repair.
+    pub fn assembly_stop(&self) -> CancellationToken {
+        self.attempt_stop.clone()
+    }
+
+    /// Registers a driver for the current operating attempt before it can start work.
     pub fn register_shutdown(&self, handle: Arc<dyn Shutdown>) -> boundary::Result<()> {
-        let mut handles = self
-            .startup_cleanup
-            .handles
-            .lock()
-            .expect("startup cleanup poisoned");
-        let handles = handles.as_mut().ok_or_else(|| {
-            boundary::GatewayError::new(
-                boundary::ErrorKind::Cancelled,
-                "gateway startup cleanup already began",
-            )
-        })?;
-        handles.push(handle);
-        Ok(())
+        self.attempt_cleanup.register(handle)
+    }
+
+    /// Registers a gateway-level owner that remains available in repair mode.
+    pub fn register_process_shutdown(&self, handle: Arc<dyn Shutdown>) -> boundary::Result<()> {
+        self.process_cleanup.register(handle)
     }
 }
 
@@ -103,6 +218,18 @@ impl StartupCleanup {
         Self {
             handles: Mutex::new(Some(Vec::new())),
         }
+    }
+
+    fn register(&self, handle: Arc<dyn Shutdown>) -> boundary::Result<()> {
+        let mut handles = self.handles.lock().expect("startup cleanup poisoned");
+        let handles = handles.as_mut().ok_or_else(|| {
+            boundary::GatewayError::new(
+                boundary::ErrorKind::Cancelled,
+                "gateway startup cleanup already began",
+            )
+        })?;
+        handles.push(handle);
+        Ok(())
     }
 
     fn take(&self) -> Vec<Arc<dyn Shutdown>> {
@@ -130,6 +257,19 @@ pub struct WebSocketServices {
 }
 
 impl PlatformRoutes {
+    /// Describes a recoverable assembly failure without publishing its underlying error detail.
+    pub fn repair(step: &'static str, failure: &boundary::GatewayError) -> Self {
+        let problems: Arc<[SetupProblem]> = [SetupProblem {
+            path: String::new(),
+            message: format!("配置合法但运行时装配失败：{step}: {:?}", failure.kind),
+        }]
+        .into();
+        Self {
+            access: Some(Arc::new(move || Ok(AccessMode::Setup(problems.clone())))),
+            ..Self::default()
+        }
+    }
+
     /// Mount the WebSocket route once and return the registry used by domain routes.
     /// Add the domain shutdown handles first so the registry closes before its dependencies.
     pub fn mount_websocket(
@@ -137,7 +277,7 @@ impl PlatformRoutes {
         context: &PlatformContext,
         services: WebSocketServices,
     ) -> Arc<ws::Registry> {
-        let (router, registry) = ws::new(ws::Dependencies {
+        let (router, registry) = ws::with_request_policy(ws::Dependencies {
             authenticate: context.policy.ws_authorizer(),
             sessions: services.sessions,
             tool_hosts: services.tool_hosts,
@@ -154,6 +294,10 @@ pub enum StartupError {
     Lock(#[from] LockError),
     #[error(transparent)]
     Io(#[from] io::Error),
+    #[error("gateway configuration failed: {0}")]
+    Configuration(boundary::GatewayError),
+    #[error("gateway.port must be in 0..=65535 to bind")]
+    InvalidEndpoint,
     #[error("gateway services failed")]
     Services(#[from] boundary::GatewayError),
 }
@@ -430,13 +574,17 @@ where
     }
 
     let policy = RequestPolicy::pending(host);
-    let startup_cleanup = Arc::new(StartupCleanup::new());
+    let attempt_stop = stop.child_token();
+    let attempt_cleanup = Arc::new(StartupCleanup::new());
+    let process_cleanup = Arc::new(StartupCleanup::new());
     let context = PlatformContext {
         paths: boot.paths,
         listen_addr,
         policy: policy.clone(),
         stop: stop.clone(),
-        startup_cleanup: startup_cleanup.clone(),
+        attempt_stop: attempt_stop.clone(),
+        attempt_cleanup: attempt_cleanup.clone(),
+        process_cleanup: process_cleanup.clone(),
     };
     let assembled = {
         let future = assemble(context);
@@ -449,16 +597,30 @@ where
             }
         }
     };
-    let mut shutdown = startup_cleanup.take();
+    let mut attempt = attempt_cleanup.take();
+    let mut shutdown = process_cleanup.take();
     let result = match assembled {
         Ok(routes) => {
+            let selected_access = routes.access.is_some();
+            let access = routes.access.unwrap_or(boot.access);
+            let startup_access = access();
+            let drained =
+                if selected_access && let Ok(AccessMode::Setup(problems)) = &startup_access {
+                    attempt_stop.cancel();
+                    let outcome = close_services(std::mem::take(&mut attempt), Ok(())).await;
+                    eprintln!("wing-gateway: {}", policy::setup_detail(problems));
+                    outcome
+                } else {
+                    Ok(())
+                };
+            shutdown.extend(attempt);
             shutdown.extend(routes.shutdown);
-            if stop.is_cancelled() {
+            if stop.is_cancelled() || drained.is_err() {
                 drop(listener);
-                Ok(())
+                drained
             } else {
-                policy.activate(boot.origins, routes.access.unwrap_or(boot.access));
-                policy.warn_lockout();
+                let operational = matches!(startup_access, Ok(AccessMode::Operational(_)));
+                policy.install(boot.origins, access, operational);
                 let router = app_router(policy, stop.clone(), routes.routers);
                 eprintln!("wing-gateway: listening on {listen_addr}");
                 serve(listener, router, stop.clone())
@@ -468,6 +630,7 @@ where
         }
         Err(error) => {
             drop(listener);
+            shutdown.extend(attempt);
             if stop.is_cancelled()
                 && matches!(&error, StartupError::Services(error) if error.kind == boundary::ErrorKind::Cancelled)
             {
@@ -701,5 +864,162 @@ mod tests {
             (endpoint.host.as_str(), endpoint.port),
             (DEFAULT_HOST, 34567)
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod boot_tests {
+    use std::{path::Path, process::Command};
+
+    use axum::http::{HeaderMap, StatusCode};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    const CHILD: &str = "WING_PLATFORM_BOOT_TEST_ROOT";
+    const MINIMAL: &str = include_str!("../config/fixtures/minimal.yaml");
+
+    fn config(key: &str, origin: &str, commands: &Path) -> String {
+        format!(
+            "{MINIMAL}\ngateway: {{host: '::1', port: 23456, auth: {{enabled: true, keys: [{{key: '{key}'}}]}}, cors: {{origins: ['{origin}']}}}}\ncommands: {{paths: ['{}']}}\n",
+            commands.display()
+        )
+    }
+
+    #[tokio::test]
+    async fn config_generations_drive_requests_and_commands_with_startup_cors() {
+        if let Some(root) = std::env::var_os(CHILD) {
+            check_config_reload_and_ports(Path::new(&root)).await;
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "platform::startup::boot_tests::config_generations_drive_requests_and_commands_with_startup_cors", "--nocapture"])
+            .env(CHILD, root.path())
+            .env("HOME", root.path())
+            .env("WING_HOME", root.path().join("wing"))
+            .env("WING_SESSIONS_PATH", root.path().join("sessions"))
+            .output().unwrap();
+        assert!(
+            result.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    async fn check_config_reload_and_ports(root: &Path) {
+        let file = root.join("wing/core/config.yaml");
+        let cmd = root.join("cmd.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&cmd, "---\nname: live\n---\ninitial $ARGUMENTS\n").unwrap();
+        std::fs::write(&file, config("original", "https://startup.test", &cmd)).unwrap();
+        let legacy = PlatformBoot::unconfigured().await.unwrap();
+        assert_eq!(legacy.paths.sessions, root.join("sessions"));
+        assert!(matches!((legacy.access)().unwrap(), AccessMode::Setup(_)));
+        let boot = crate::config::boot().await.unwrap();
+        let ops = PlatformBoot::from_config(
+            &boot,
+            BindAddress {
+                host: None,
+                port: Some(0),
+            },
+        )
+        .unwrap();
+        assert_eq!(ops.paths.sessions, root.join("sessions"));
+        let binding = ops.endpoint.unwrap();
+        assert_eq!((binding.host.as_str(), binding.port), ("::1", 0));
+        let host = PlatformBoot::from_config(
+            &boot,
+            BindAddress {
+                host: Some("127.0.0.1".into()),
+                port: None,
+            },
+        )
+        .unwrap()
+        .endpoint
+        .unwrap();
+        assert_eq!((host.host.as_str(), host.port), ("127.0.0.1", 23456));
+        let policy = RequestPolicy::new(binding.host, ops.origins, ops.access);
+        let router = app_router(policy.clone(), CancellationToken::new(), vec![]);
+        let http = |key: &str, origin: &str| {
+            let request = axum::http::Request::builder()
+                .uri("/api/missing")
+                .header("X-API-Key", key)
+                .header("Origin", origin)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            router.clone().oneshot(request)
+        };
+        let ws = |key: &'static str, origin: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-api-key", key.parse().unwrap());
+            headers.insert("origin", origin.parse().unwrap());
+            policy.authorize_ws(&headers, &"/ws".parse().unwrap())
+        };
+        assert_eq!(
+            http("original", "https://startup.test")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert!(ws("original", "https://startup.test").is_ok());
+        let pinned = boot.source.snapshot().unwrap();
+        let commands: Arc<dyn PromptSource> = boot.service.clone();
+        assert!(
+            commands
+                .expand_prompt("missing".into(), "x".into())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        std::fs::write(&cmd, "---\nname: live\n---\nupdated $ARGUMENTS\n").unwrap();
+        assert!(
+            commands
+                .expand_prompt("live".into(), "x".into())
+                .await
+                .unwrap()
+                .unwrap()
+                .starts_with("updated x")
+        );
+        let resources: Arc<dyn ResourceSource<Resources = Resources>> = boot.service.clone();
+        let rule = root.join("RULE.md");
+        std::fs::write(&rule, "current rules").unwrap();
+        let loaded = resources
+            .load_resources(Some(root.to_path_buf()), vec![], vec!["RULE.md".into()])
+            .await
+            .unwrap();
+        assert!(loaded.system_prompt("base", "").contains("current rules"));
+
+        std::fs::write(&file, config("rotated", "https://changed.test", &cmd)).unwrap();
+        assert!(boot.service.reload().await.unwrap().ok);
+        assert!(!Arc::ptr_eq(&pinned, &boot.source.snapshot().unwrap()));
+        assert_eq!(
+            http("original", "https://startup.test")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(ws("original", "https://startup.test").is_err());
+        let authorized = http("rotated", "https://startup.test").await.unwrap();
+        assert_eq!(authorized.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            authorized.headers()["access-control-allow-origin"],
+            "https://startup.test"
+        );
+        assert!(ws("rotated", "https://startup.test").is_ok());
+        assert!(ws("rotated", "https://changed.test").is_err());
+        assert!(
+            !http("rotated", "https://changed.test")
+                .await
+                .unwrap()
+                .headers()
+                .contains_key("access-control-allow-origin")
+        );
+        std::fs::write(file, "gateway: [invalid").unwrap();
+        assert!(!boot.service.reload().await.unwrap().ok);
+        assert!(ws("rotated", "https://startup.test").is_ok());
     }
 }

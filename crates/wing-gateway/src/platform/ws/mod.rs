@@ -28,6 +28,8 @@ use tokio_util::task::TaskTracker;
 
 use crate::boundary::{CancellationToken, Result, session::SessionPort, tools::ToolHosts};
 
+use super::policy::AuthorizedUpgrade;
+
 mod connection;
 mod io;
 mod queue;
@@ -40,10 +42,7 @@ pub use registry::{MetricsSnapshot, Registry};
 /// A successful `true` denotes the restricted `tool_runtime` role.
 pub type HandshakeAuth = Arc<dyn Fn(&HeaderMap, &Uri) -> Result<bool> + Send + Sync>;
 
-/// Attach this typed source to an invalid-input GatewayError to expose a public request code.
-#[derive(Debug, thiserror::Error)]
-#[error("request error code: {0}")]
-pub struct RequestErrorCode(pub &'static str);
+pub use crate::boundary::RequestErrorCode;
 
 pub struct Dependencies {
     pub authenticate: HandshakeAuth,
@@ -86,15 +85,24 @@ struct Transport {
     encode: Arc<Semaphore>,
     decode: Arc<Semaphore>,
     limits: Limits,
+    reuse_request_policy: bool,
 }
 
 /// Construct a router for `platform::serve` and the registry shared with HTTP routes.
 /// The registry implements `ConnectionRegistry`, `EventSink` and `Shutdown`.
 pub fn new(dependencies: Dependencies) -> (Router, Arc<Registry>) {
-    with_limits(dependencies, Limits::default())
+    with_limits(dependencies, Limits::default(), false)
 }
 
-fn with_limits(dependencies: Dependencies, limits: Limits) -> (Router, Arc<Registry>) {
+pub(super) fn with_request_policy(dependencies: Dependencies) -> (Router, Arc<Registry>) {
+    with_limits(dependencies, Limits::default(), true)
+}
+
+fn with_limits(
+    dependencies: Dependencies,
+    limits: Limits,
+    reuse_request_policy: bool,
+) -> (Router, Arc<Registry>) {
     let registry = Arc::new(Registry::new(limits));
     let state = Arc::new(Transport {
         dependencies,
@@ -102,6 +110,7 @@ fn with_limits(dependencies: Dependencies, limits: Limits) -> (Router, Arc<Regis
         encode: Arc::new(Semaphore::new(2)),
         decode: Arc::new(Semaphore::new(2)),
         limits,
+        reuse_request_policy,
     });
     (
         Router::new().route("/ws", get(upgrade)).with_state(state),
@@ -112,7 +121,7 @@ fn with_limits(dependencies: Dependencies, limits: Limits) -> (Router, Arc<Regis
 type UpgradeJob = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 #[derive(Clone)]
-pub(super) struct UpgradeOwner {
+pub struct UpgradeOwner {
     stop: CancellationToken,
     job: Arc<Mutex<Option<UpgradeJob>>>,
     cpu: TaskTracker,
@@ -127,6 +136,49 @@ impl UpgradeOwner {
         }
     }
 
+    /// Gives a vetted upgrade to the HTTP connection owner. The driver must observe `stop`
+    /// and join any work it starts before returning. The handler validates the handshake first.
+    pub fn register<F, Fut>(
+        &self,
+        request: &mut Request,
+        driver: F,
+    ) -> std::result::Result<(), StatusCode>
+    where
+        F: FnOnce(hyper::upgrade::Upgraded, CancellationToken) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        if self.stop.is_cancelled() {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        if request.extensions().get::<AuthorizedUpgrade>().is_none() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let mut job = self.job.lock().unwrap();
+        if job.is_some() {
+            return Err(StatusCode::CONFLICT);
+        }
+        let upgraded = request
+            .extensions_mut()
+            .remove::<hyper::upgrade::OnUpgrade>()
+            .ok_or(StatusCode::UPGRADE_REQUIRED)?;
+        let stop = self.stop.clone();
+        *job = Some(Box::pin(async move {
+            let io = tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                result = upgraded => match result {
+                    Ok(io) => io,
+                    Err(error) => {
+                        tracing::debug!(%error, "WebSocket upgrade failed");
+                        return;
+                    }
+                },
+            };
+            driver(io, stop).await;
+        }));
+        Ok(())
+    }
+
     pub(super) fn take(&self) -> Option<UpgradeJob> {
         self.job.lock().unwrap().take()
     }
@@ -137,27 +189,30 @@ async fn upgrade(
     owner: Option<Extension<UpgradeOwner>>,
     mut request: Request,
 ) -> Response {
-    let tool_only = match (state.dependencies.authenticate)(request.headers(), request.uri()) {
-        Ok(tool_only) => tool_only,
-        Err(error) => {
-            tracing::debug!(kind = ?error.kind, "WebSocket handshake denied by gateway policy");
-            return StatusCode::FORBIDDEN.into_response();
-        }
+    let shared = request
+        .extensions()
+        .get::<AuthorizedUpgrade>()
+        .filter(|_| state.reuse_request_policy);
+    let tool_only = match shared {
+        Some(AuthorizedUpgrade(tool_only)) => *tool_only,
+        None => match (state.dependencies.authenticate)(request.headers(), request.uri()) {
+            Ok(tool_only) => {
+                request
+                    .extensions_mut()
+                    .insert(AuthorizedUpgrade(tool_only));
+                tool_only
+            }
+            Err(error) => {
+                tracing::debug!(kind = ?error.kind, "WebSocket handshake denied by gateway policy");
+                return StatusCode::FORBIDDEN.into_response();
+            }
+        },
     };
     let Some(Extension(owner)) = owner else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    if owner.stop.is_cancelled() {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
     let Ok(response) = create_response_with_body(&request, Body::empty) else {
         return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Some(upgraded) = request
-        .extensions_mut()
-        .remove::<hyper::upgrade::OnUpgrade>()
-    else {
-        return StatusCode::UPGRADE_REQUIRED.into_response();
     };
     let declared = request.uri().query().and_then(|query| {
         url::form_urlencoded::parse(query.as_bytes())
@@ -170,21 +225,11 @@ async fn upgrade(
         Ok(reservation) => reservation,
         Err(error) => return error.into_response(),
     };
-    let stop = owner.stop.clone();
     let cpu = owner.cpu.clone();
-    *owner.job.lock().unwrap() = Some(Box::pin(async move {
-        let io = tokio::select! {
-            biased;
-            () = stop.cancelled() => return,
-            () = lease.client.closed.cancelled() => return,
-            result = upgraded => match result {
-                Ok(io) => io,
-                Err(error) => {
-                    tracing::debug!(%error, "WebSocket upgrade failed");
-                    return;
-                }
-            },
-        };
+    let registered = owner.register(&mut request, move |io, stop| async move {
+        if lease.client.closed.is_cancelled() {
+            return;
+        }
         let config = WebSocketConfig::default()
             .read_buffer_size(16 * 1024)
             .max_write_buffer_size(wire::HARD_FRAME_BYTES + 16 * 1024)
@@ -199,8 +244,8 @@ async fn upgrade(
         };
         let socket = WebSocketStream::from_raw_socket(io, Role::Server, Some(config)).await;
         connection::run(socket, state, lease, outbox, stop, (cpu, gate)).await;
-    }));
-    response
+    });
+    registered.map_or_else(IntoResponse::into_response, |()| response)
 }
 
 #[cfg(test)]

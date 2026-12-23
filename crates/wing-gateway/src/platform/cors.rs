@@ -25,7 +25,7 @@ pub(super) async fn apply(
     let reflected = origin.as_ref().filter(|value| {
         value.to_str().is_ok_and(|origin| {
             policy.origins().iter().any(|allowed| allowed == origin)
-                || (is_loopback(&policy.host) && http_loopback_origin(origin))
+                || (policy.bound_loopback(&request) && http_loopback_origin(origin))
         })
     });
     if request.method() == Method::OPTIONS

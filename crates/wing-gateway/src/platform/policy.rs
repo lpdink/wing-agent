@@ -14,7 +14,7 @@ use subtle::ConstantTimeEq;
 
 use crate::boundary::{self, Document, ErrorKind, GatewayError};
 
-use super::{cors, error::error_response};
+use super::{cors, error::error_response, http::ListenerAddress};
 
 const HEALTH: &str = "/api/health";
 const TOOL_REGISTER: &str = "/api/tools/register";
@@ -99,13 +99,16 @@ impl AuthPolicy {
 #[derive(Clone)]
 pub struct RequestPolicy {
     installed: Arc<OnceLock<InstalledPolicy>>,
-    pub(super) host: Arc<str>,
+    host: Arc<str>,
 }
 
 struct InstalledPolicy {
     source: PolicySource,
     origins: Vec<String>,
 }
+
+#[derive(Clone, Copy)]
+pub(super) struct AuthorizedUpgrade(pub bool);
 
 #[derive(Clone, Copy)]
 enum WsDenied {
@@ -157,8 +160,18 @@ impl RequestPolicy {
         }
     }
 
-    pub(super) fn activate(&self, mut origins: Vec<String>, source: PolicySource) {
-        if !matches!(source(), Ok(AccessMode::Operational(_))) {
+    pub(super) fn activate(&self, origins: Vec<String>, source: PolicySource) {
+        let operational = matches!(source(), Ok(AccessMode::Operational(_)));
+        self.install(origins, source, operational);
+    }
+
+    pub(super) fn install(
+        &self,
+        mut origins: Vec<String>,
+        source: PolicySource,
+        operational: bool,
+    ) {
+        if !operational {
             origins.clear();
         }
         assert!(
@@ -177,15 +190,12 @@ impl RequestPolicy {
         self.installed.get().map_or(&[], |policy| &policy.origins)
     }
 
-    pub(super) fn warn_lockout(&self) {
-        if let Ok(AccessMode::Operational(auth)) = self.access()
-            && auth.enabled
-            && auth.keys.is_empty()
-        {
-            eprintln!(
-                "wing-gateway: gateway.auth.enabled=true but keys list is empty; authenticated requests will be rejected. Edit config.yaml and restart to fix."
-            );
-        }
+    pub(super) fn bound_loopback(&self, request: &Request) -> bool {
+        is_loopback(&self.host)
+            && request
+                .extensions()
+                .get::<ListenerAddress>()
+                .is_none_or(|address| address.0.ip().is_loopback())
     }
 
     pub fn ws_authorizer(&self) -> WsAuthorizer {
@@ -290,13 +300,17 @@ pub(super) fn is_ws_upgrade(request: &Request) -> bool {
 
 pub(super) async fn guard(
     State(policy): State<RequestPolicy>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     if is_ws_upgrade(&request) {
-        if let Err(denial) = policy.check_ws(request.headers(), request.uri()) {
-            return denial.response(fleet_suffix(request.uri().path()).is_some());
-        }
+        let tool_only = match policy.check_ws(request.headers(), request.uri()) {
+            Ok(tool_only) => tool_only,
+            Err(denial) => return denial.response(fleet_suffix(request.uri().path()).is_some()),
+        };
+        request
+            .extensions_mut()
+            .insert(AuthorizedUpgrade(tool_only));
         return next.run(request).await;
     }
     let mode = match policy.access() {
@@ -328,12 +342,11 @@ pub(super) async fn guard(
                     ),
                 );
             }
-            if !is_loopback(&policy.host) {
-                let detail = format!(
-                    "gateway is in setup mode: it is bound to a non-loopback address ({}) — keyless repair access is not offered; set gateway.host back to 127.0.0.1 and restart, or edit config.yaml directly",
-                    policy.host
-                );
-                return error_response(StatusCode::FORBIDDEN, None, Some(&detail));
+            if !policy.bound_loopback(&request) {
+                let detail = "gateway is in setup mode: it is bound to a non-loopback address \
+                    — keyless repair access is not offered; set gateway.host back to 127.0.0.1 \
+                    and restart, or edit config.yaml directly";
+                return error_response(StatusCode::FORBIDDEN, None, Some(detail));
             }
             if !SETUP_PATHS.contains(&path) {
                 return error_response(
@@ -372,7 +385,7 @@ pub(super) async fn guard(
     next.run(request).await
 }
 
-fn setup_detail(problems: &[SetupProblem]) -> String {
+pub(super) fn setup_detail(problems: &[SetupProblem]) -> String {
     use std::fmt::Write;
     const LIMIT: usize = 10;
     let mut text = format!(

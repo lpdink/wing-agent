@@ -6,12 +6,16 @@ use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use tokio::{
     net::{TcpListener, TcpStream},
     task::JoinSet,
+    time::{Instant, timeout_at},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use super::ws::UpgradeOwner;
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy)]
+pub(super) struct ListenerAddress(pub SocketAddr);
 
 pub async fn serve(
     listener: TcpListener,
@@ -27,6 +31,7 @@ async fn serve_with_timeout(
     stop: CancellationToken,
     grace: Duration,
 ) -> io::Result<()> {
+    let router = router.layer(Extension(ListenerAddress(listener.local_addr()?)));
     let mut connections = JoinSet::new();
     let upgrades = TaskTracker::new();
     let accepting = loop {
@@ -48,7 +53,8 @@ async fn serve_with_timeout(
     drop(listener);
     stop.cancel();
 
-    let drained = tokio::time::timeout(grace, async {
+    let deadline = Instant::now() + grace;
+    let drained = timeout_at(deadline, async {
         let mut result = Ok(());
         while let Some(connection) = connections.join_next().await {
             if let Err(error) = connection {
@@ -69,7 +75,16 @@ async fn serve_with_timeout(
         }
     };
     upgrades.close();
-    upgrades.wait().await;
+    if timeout_at(deadline, upgrades.wait()).await.is_err() {
+        eprintln!(
+            "wing-gateway: WebSocket shutdown timed out; waiting for active upgrades to finish cleanup"
+        );
+        upgrades.wait().await;
+        return result.and(Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "WebSocket shutdown timed out",
+        )));
+    }
     result
 }
 
@@ -80,7 +95,7 @@ async fn serve_connection(
     stop: CancellationToken,
     upgrades: TaskTracker,
 ) {
-    let upgrade = UpgradeOwner::new(stop.clone(), upgrades);
+    let upgrade = UpgradeOwner::new(stop.clone(), upgrades.clone());
     let router = router
         .layer(Extension(ConnectInfo(peer)))
         .layer(Extension(upgrade.clone()));
@@ -100,7 +115,8 @@ async fn serve_connection(
         return;
     }
     if let Some(job) = upgrade.take() {
-        job.await;
+        // HTTP can abort while draining. Once upgraded, cleanup belongs to the upgrade tracker.
+        drop(upgrades.spawn(job));
     }
 }
 
@@ -211,5 +227,105 @@ mod tests {
         assert!(release.send(()).is_err());
         assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
         assert!(TcpListener::bind(address).await.is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upgraded_driver_joins_its_child_even_after_the_http_deadline() {
+        use axum::{body::Body, extract::Request};
+        use tokio::time::timeout;
+        use tokio_tungstenite::{
+            connect_async, tungstenite::handshake::server::create_response_with_body,
+        };
+
+        use crate::boundary::config::Paths;
+        use crate::platform::{
+            AccessMode, AuthPolicy, DEFAULT_HOST, InstanceLock, LockError, RequestPolicy,
+            app_router,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            core: tmp.path().join("core"),
+            sessions: tmp.path().join("sessions"),
+        };
+        let lock = InstanceLock::acquire(&paths, DEFAULT_HOST, 0).unwrap();
+        let (driving, upgraded) = oneshot::channel();
+        let (started, entered) = oneshot::channel();
+        let (release, blocked) = oneshot::channel();
+        let controls =
+            std::sync::Arc::new(std::sync::Mutex::new(Some((driving, started, blocked))));
+        let routes = Router::new().route(
+            "/ws/term",
+            get(
+                move |Extension(owner): Extension<UpgradeOwner>, mut request: Request| {
+                    let controls = controls.clone();
+                    async move {
+                        let response = create_response_with_body(&request, Body::empty).unwrap();
+                        let (driving, started, blocked) = controls.lock().unwrap().take().unwrap();
+                        owner
+                            .register(&mut request, move |socket, stop| async move {
+                                driving.send(()).unwrap();
+                                stop.cancelled().await;
+                                tokio::spawn(async move {
+                                    started.send(()).unwrap();
+                                    blocked.await.unwrap();
+                                    drop(socket);
+                                })
+                                .await
+                                .unwrap();
+                            })
+                            .unwrap();
+                        response
+                    }
+                },
+            ),
+        );
+        let listener = TcpListener::bind((DEFAULT_HOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let policy = RequestPolicy::new(
+            DEFAULT_HOST.into(),
+            vec![],
+            std::sync::Arc::new(|| {
+                Ok(AccessMode::Operational(std::sync::Arc::new(
+                    AuthPolicy::default(),
+                )))
+            }),
+        );
+        let router = app_router(policy, stop.clone(), vec![routes]);
+        let gateway_stop = stop.clone();
+        let mut server = tokio::spawn(async move {
+            let _lock = lock;
+            serve_with_timeout(listener, router, gateway_stop, Duration::ZERO).await
+        });
+        let wait = Duration::from_secs(5);
+        let (_client, _) = timeout(wait, connect_async(format!("ws://{address}/ws/term")))
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(wait, upgraded).await.unwrap().unwrap();
+        stop.cancel();
+        timeout(wait, entered).await.unwrap().unwrap();
+        assert!(
+            timeout(Duration::from_millis(20), &mut server)
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            InstanceLock::acquire(&paths, DEFAULT_HOST, 0),
+            Err(LockError::Occupied(_))
+        ));
+        release.send(()).unwrap();
+        assert_eq!(
+            timeout(wait, server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(InstanceLock::acquire(&paths, DEFAULT_HOST, 0).is_ok());
     }
 }
