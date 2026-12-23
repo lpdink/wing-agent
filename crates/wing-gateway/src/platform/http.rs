@@ -1,13 +1,15 @@
-use std::{io, time::Duration};
+use std::{io, net::SocketAddr, time::Duration};
 
-use axum::Router;
+use axum::{Extension, Router, extract::ConnectInfo};
 use hyper::server::conn::http1;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use tokio::{
     net::{TcpListener, TcpStream},
     task::JoinSet,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+use super::ws::UpgradeOwner;
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -26,6 +28,7 @@ async fn serve_with_timeout(
     grace: Duration,
 ) -> io::Result<()> {
     let mut connections = JoinSet::new();
+    let upgrades = TaskTracker::new();
     let accepting = loop {
         tokio::select! {
             biased;
@@ -36,7 +39,7 @@ async fn serve_with_timeout(
                 }
             }
             result = listener.accept() => match result {
-                Ok((socket, _)) => { connections.spawn(serve_connection(socket, router.clone(), stop.clone())); }
+                Ok((socket, peer)) => { connections.spawn(serve_connection(socket, peer, router.clone(), stop.clone(), upgrades.clone())); }
                 Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset) => {},
                 Err(error) => break Err(error),
             }
@@ -55,7 +58,7 @@ async fn serve_with_timeout(
         result
     })
     .await;
-    match drained {
+    let result = match drained {
         Ok(result) => accepting.and(result),
         Err(_) => {
             connections.shutdown().await;
@@ -64,12 +67,26 @@ async fn serve_with_timeout(
                 "HTTP shutdown timed out",
             )))
         }
-    }
+    };
+    upgrades.close();
+    upgrades.wait().await;
+    result
 }
 
-async fn serve_connection(socket: TcpStream, router: Router, stop: CancellationToken) {
+async fn serve_connection(
+    socket: TcpStream,
+    peer: SocketAddr,
+    router: Router,
+    stop: CancellationToken,
+    upgrades: TaskTracker,
+) {
+    let upgrade = UpgradeOwner::new(stop.clone(), upgrades);
+    let router = router
+        .layer(Extension(ConnectInfo(peer)))
+        .layer(Extension(upgrade.clone()));
     let connection = http1::Builder::new()
-        .serve_connection(TokioIo::new(socket), TowerToHyperService::new(router));
+        .serve_connection(TokioIo::new(socket), TowerToHyperService::new(router))
+        .with_upgrades();
     tokio::pin!(connection);
     let result = tokio::select! {
         result = &mut connection => result,
@@ -80,6 +97,10 @@ async fn serve_connection(socket: TcpStream, router: Router, stop: CancellationT
     };
     if let Err(error) = result {
         tracing::debug!(%error, "HTTP connection closed");
+        return;
+    }
+    if let Some(job) = upgrade.take() {
+        job.await;
     }
 }
 

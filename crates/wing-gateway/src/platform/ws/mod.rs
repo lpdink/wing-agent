@@ -1,0 +1,207 @@
+//! WebSocket transport and its connection-scoped routing table.
+
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    Extension, Router,
+    body::Body,
+    extract::{Request, State},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use http::{HeaderMap, StatusCode, Uri};
+use hyper_util::rt::TokioIo;
+use tokio::sync::Semaphore;
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{
+        handshake::server::create_response_with_body,
+        protocol::{Role, WebSocketConfig},
+    },
+};
+use tokio_util::task::TaskTracker;
+
+use crate::boundary::{CancellationToken, Result, session::SessionPort, tools::ToolHosts};
+
+mod connection;
+mod io;
+mod queue;
+mod registry;
+mod wire;
+
+pub use registry::{MetricsSnapshot, Registry};
+
+/// The shared HTTP policy checks setup state, authentication and Origin before admission.
+/// A successful `true` denotes the restricted `tool_runtime` role.
+pub type HandshakeAuth = Arc<dyn Fn(&HeaderMap, &Uri) -> Result<bool> + Send + Sync>;
+
+/// Attach this typed source to an invalid-input GatewayError to expose a public request code.
+#[derive(Debug, thiserror::Error)]
+#[error("request error code: {0}")]
+pub struct RequestErrorCode(pub &'static str);
+
+pub struct Dependencies {
+    pub authenticate: HandshakeAuth,
+    pub sessions: Option<Arc<dyn SessionPort>>,
+    pub tool_hosts: Option<Arc<dyn ToolHosts>>,
+}
+
+#[derive(Clone, Copy)]
+struct Limits {
+    connections: usize,
+    subscriptions: usize,
+    outbound_slots: usize,
+    outbound_bytes: usize,
+    inbound_slots: usize,
+    inbound_bytes: usize,
+    inbound_message: usize,
+    frame_bytes: usize,
+    write_timeout: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            connections: 256,
+            subscriptions: 256,
+            outbound_slots: 1024,
+            outbound_bytes: 128 * 1024 * 1024,
+            inbound_slots: 32,
+            inbound_bytes: 32 * 1024 * 1024,
+            inbound_message: wire::HARD_FRAME_BYTES,
+            frame_bytes: 8 * 1024 * 1024,
+            write_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+struct Transport {
+    dependencies: Dependencies,
+    registry: Arc<Registry>,
+    encode: Arc<Semaphore>,
+    decode: Arc<Semaphore>,
+    limits: Limits,
+}
+
+/// Construct a router for `platform::serve` and the registry shared with HTTP routes.
+/// The registry implements `ConnectionRegistry`, `EventSink` and `Shutdown`.
+pub fn new(dependencies: Dependencies) -> (Router, Arc<Registry>) {
+    with_limits(dependencies, Limits::default())
+}
+
+fn with_limits(dependencies: Dependencies, limits: Limits) -> (Router, Arc<Registry>) {
+    let registry = Arc::new(Registry::new(limits));
+    let state = Arc::new(Transport {
+        dependencies,
+        registry: registry.clone(),
+        encode: Arc::new(Semaphore::new(2)),
+        decode: Arc::new(Semaphore::new(2)),
+        limits,
+    });
+    (
+        Router::new().route("/ws", get(upgrade)).with_state(state),
+        registry,
+    )
+}
+
+type UpgradeJob = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+#[derive(Clone)]
+pub(super) struct UpgradeOwner {
+    stop: CancellationToken,
+    job: Arc<Mutex<Option<UpgradeJob>>>,
+    cpu: TaskTracker,
+}
+
+impl UpgradeOwner {
+    pub(super) fn new(stop: CancellationToken, cpu: TaskTracker) -> Self {
+        Self {
+            stop,
+            job: Arc::default(),
+            cpu,
+        }
+    }
+
+    pub(super) fn take(&self) -> Option<UpgradeJob> {
+        self.job.lock().unwrap().take()
+    }
+}
+
+async fn upgrade(
+    State(state): State<Arc<Transport>>,
+    owner: Option<Extension<UpgradeOwner>>,
+    mut request: Request,
+) -> Response {
+    let tool_only = match (state.dependencies.authenticate)(request.headers(), request.uri()) {
+        Ok(tool_only) => tool_only,
+        Err(error) => {
+            tracing::debug!(kind = ?error.kind, "WebSocket handshake denied by gateway policy");
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    };
+    let Some(Extension(owner)) = owner else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    if owner.stop.is_cancelled() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let Ok(response) = create_response_with_body(&request, Body::empty) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(upgraded) = request
+        .extensions_mut()
+        .remove::<hyper::upgrade::OnUpgrade>()
+    else {
+        return StatusCode::UPGRADE_REQUIRED.into_response();
+    };
+    let declared = request.uri().query().and_then(|query| {
+        url::form_urlencoded::parse(query.as_bytes())
+            .filter(|(key, _)| key == "client_id")
+            .last()
+            .map(|(_, value)| value.into_owned())
+            .filter(|value| !value.is_empty())
+    });
+    let (lease, outbox) = match state.registry.reserve(declared, tool_only) {
+        Ok(reservation) => reservation,
+        Err(error) => return error.into_response(),
+    };
+    let stop = owner.stop.clone();
+    let cpu = owner.cpu.clone();
+    *owner.job.lock().unwrap() = Some(Box::pin(async move {
+        let io = tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            () = lease.client.closed.cancelled() => return,
+            result = upgraded => match result {
+                Ok(io) => io,
+                Err(error) => {
+                    tracing::debug!(%error, "WebSocket upgrade failed");
+                    return;
+                }
+            },
+        };
+        let config = WebSocketConfig::default()
+            .read_buffer_size(16 * 1024)
+            .max_write_buffer_size(wire::HARD_FRAME_BYTES + 16 * 1024)
+            .max_message_size(Some(state.limits.inbound_message))
+            .max_frame_size(Some(
+                state.limits.inbound_message.min(wire::HARD_FRAME_BYTES),
+            ));
+        let gate = Arc::new(io::WriteGate::default());
+        let io = io::GuardedIo {
+            io: TokioIo::new(io),
+            gate: gate.clone(),
+        };
+        let socket = WebSocketStream::from_raw_socket(io, Role::Server, Some(config)).await;
+        connection::run(socket, state, lease, outbox, stop, (cpu, gate)).await;
+    }));
+    response
+}
+
+#[cfg(test)]
+mod tests;

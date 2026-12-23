@@ -6,6 +6,7 @@ use tokio::net::TcpListener;
 mod health;
 mod http;
 mod signal;
+pub mod ws;
 
 pub use health::health_router;
 pub use http::serve;
