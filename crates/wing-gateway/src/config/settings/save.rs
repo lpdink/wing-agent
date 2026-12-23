@@ -186,7 +186,6 @@ pub(super) fn save(path: &Path, request: SetRequest) -> Result<Outcome> {
             fingerprint: fp,
             changed: changes.changed,
             restart_required: changes.restart_required,
-            setup_mode_exited: false,
         },
         backup_path,
         warnings,

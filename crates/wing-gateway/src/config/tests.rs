@@ -62,7 +62,7 @@ impl Sandbox {
     }
 }
 
-struct Registry;
+pub(super) struct Registry;
 
 #[async_trait::async_trait]
 impl ToolExecutor for Registry {
@@ -1236,7 +1236,7 @@ async fn unknown_model_diagnostics_are_bounded_for_many_matching_call_names() {
 const RELOAD_WIRE: &str = include_str!("fixtures/reload/base-wire.json");
 
 #[derive(Default)]
-struct ReloadTrace {
+pub(super) struct ReloadTrace {
     events: std::sync::Mutex<Vec<&'static str>>,
     failures: std::sync::Mutex<std::collections::HashSet<&'static str>>,
     panics: std::sync::Mutex<std::collections::HashSet<&'static str>>,
@@ -1251,15 +1251,15 @@ struct ReloadPause {
 }
 
 impl ReloadTrace {
-    fn configure_failures(&self, failures: &[&'static str]) {
+    pub(super) fn configure_failures(&self, failures: &[&'static str]) {
         *self.failures.lock().unwrap() = failures.iter().copied().collect();
     }
 
-    fn take_events(&self) -> Vec<&'static str> {
+    pub(super) fn take_events(&self) -> Vec<&'static str> {
         std::mem::take(&mut *self.events.lock().unwrap())
     }
 
-    fn pause_at(
+    pub(super) fn pause_at(
         &self,
         step: &'static str,
     ) -> (
@@ -1304,7 +1304,7 @@ impl ReloadTrace {
     }
 }
 
-struct TraceOwner(Arc<ReloadTrace>);
+pub(super) struct TraceOwner(pub(super) Arc<ReloadTrace>);
 struct TraceHandle {
     name: &'static str,
     trace: Arc<ReloadTrace>,
@@ -1340,7 +1340,7 @@ impl RuntimeAssembler for TraceOwner {
         );
         self.0.sources.lock().unwrap().push(source.clone());
         self.0.execute("runtime").await?;
-        let router = Router::new().route(
+        let router = candidate.config_routes(Arc::new(Registry)).route(
             "/runtime-fixture",
             axum::routing::get(move || {
                 let source = source.clone();
@@ -1452,6 +1452,17 @@ async fn mounted_reload_wire_matches_base_and_propagates_independent_errors() {
         Some("Plan it")
     );
 
+    for content in ["", "null\n", "{}\n"] {
+        sandbox.config(content);
+        let (_, reload) = http(&router, "POST", "/api/system/reload", json!({})).await;
+        assert_eq!(step_status(&reload), [("config.yaml", false)]);
+        assert_eq!(
+            reload["results"][0]["detail"],
+            format!("Config file is empty: {}", service.config_path().display())
+        );
+        assert!(Arc::ptr_eq(&previous, &service.current().unwrap()));
+        assert!(trace.take_events().is_empty());
+    }
     sandbox.config("agents: []\nproviders: []\n");
     let (_, reload) = http(&router, "POST", "/api/system/reload", json!({})).await;
     assert_eq!(
@@ -1527,6 +1538,43 @@ async fn mounted_reload_wire_matches_base_and_propagates_independent_errors() {
     assert_eq!(trace.take_events(), ["close jobs", "close runtime"]);
     assert!(service.active_runtime().unwrap().is_none());
     assert!(service.reload().await.is_err());
+}
+
+#[tokio::test]
+async fn request_configuration_routes_can_use_the_snapshot_pinned_by_transport() {
+    let sandbox = Sandbox::new();
+    sandbox.config(MINIMAL);
+    let boot = sandbox.boot().await;
+    let service = boot.service;
+    let trace = Arc::new(ReloadTrace::default());
+    service
+        .install_runtime(Arc::new(TraceOwner(trace)))
+        .await
+        .unwrap();
+    let (policy, old) = service.transport_view().unwrap();
+    let old = old.unwrap();
+    let crate::platform::AccessMode::Operational(policy) = policy else {
+        panic!("missing policy")
+    };
+    assert!(Arc::ptr_eq(&policy, &old.auth));
+    sandbox.config(MINIMAL.replace("probe/default", "probe/next"));
+    assert!(service.reload().await.unwrap().ok);
+    let new = service.active_runtime().unwrap().unwrap();
+    assert!(!Arc::ptr_eq(&old.auth, &new.auth));
+    for (view, wanted) in [(old, "probe/default"), (new, "probe/next")] {
+        let mut request = axum::http::Request::builder()
+            .uri("/api/models")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        request.extensions_mut().insert(view.snapshot);
+        let response = view.router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(std::str::from_utf8(&body).unwrap().contains(wanted));
+    }
+    crate::boundary::Shutdown::shutdown(service.as_ref())
+        .await
+        .unwrap();
 }
 
 fn commit_test_config(path: &Path, content: &str) -> Result<SettingsWrite<usize>> {
@@ -1671,7 +1719,7 @@ async fn setup_stops_at_each_failure_then_recovers_while_preserving_published_au
         true
     );
     assert!(Arc::ptr_eq(&view.snapshot, &service.current().unwrap()));
-    assert_eq!(*service.mode(), BootMode::Normal);
+    assert_eq!(service.mode().unwrap(), BootMode::Normal);
     assert_eq!(service.setup_detail(), "");
     crate::boundary::Shutdown::shutdown(service.as_ref())
         .await

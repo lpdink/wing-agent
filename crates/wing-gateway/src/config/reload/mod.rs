@@ -1,6 +1,6 @@
 use std::{
     panic::AssertUnwindSafe,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock, RwLock, Weak},
 };
 
@@ -11,13 +11,19 @@ use tokio::sync::Semaphore;
 
 use super::{
     BootFailure, BootMode, ConfigService, Disk, Problem, ReloadReport, Snapshot, blocking,
-    create_template, io_failure, operational_warnings, reload_detail, resources::Commands,
-    snapshot::texts, state_error,
+    create_template,
+    fleet::{self, Fleet, FleetHealth},
+    io_failure, operational_warnings, reload_detail,
+    resources::Commands,
+    settings::SettingsFailure,
+    snapshot::texts,
+    state_error,
 };
 use crate::{
     boundary::{
         CancellationToken, Document, ErrorKind, GatewayError, Result, Shutdown,
         config::{ConfigSnapshot, ConfigSource},
+        event::EventSink,
     },
     platform::{AccessMode, AuthPolicy, SetupProblem},
 };
@@ -34,7 +40,7 @@ const RESOURCES: &str = "skills & rules";
 /// Runs effects on the actual owners of the operational runtime.
 #[async_trait]
 pub trait OperationalReload: Send + Sync {
-    /// Reconcile dependent configuration (such as Fleet) before reporting success.
+    /// Reconcile any other runtime-owned configuration before reporting success.
     async fn configuration_changed(
         &self,
         config: &Snapshot,
@@ -64,10 +70,31 @@ pub trait RuntimeAssembler: Send + Sync {
     ) -> Result<()>;
 }
 
+/// Process-owned inputs supplied once in the platform's listener assembly callback.
+pub struct RuntimeServices {
+    pub events: Arc<dyn EventSink>,
+    pub ssh_config: Option<PathBuf>,
+    pub local_health: Arc<dyn Fn() -> FleetHealth + Send + Sync>,
+}
+
+struct Installed {
+    assembler: Arc<dyn RuntimeAssembler>,
+    fleet: Option<(Arc<Fleet>, Router)>,
+    events: Option<Arc<dyn EventSink>>,
+}
+
 pub struct PendingRuntime {
     pub snapshot: Arc<Snapshot>,
     /// Reads this candidate while isolated, then follows the live configuration after publication.
     pub source: Arc<RuntimeConfigSource>,
+    config: Weak<ConfigService>,
+}
+
+impl PendingRuntime {
+    /// Mounts the configuration business routes alongside the other staged domains.
+    pub fn config_routes(&self, tools: Arc<dyn crate::boundary::tools::ToolExecutor>) -> Router {
+        super::routes::runtime_routes(self.config.clone(), tools)
+    }
 }
 
 #[derive(Clone)]
@@ -151,7 +178,6 @@ impl RuntimeScope {
     }
 
     fn push(&mut self, handle: RuntimeHandle) -> Result<()> {
-        check_stop(self.stop())?;
         if self.handles.len() >= 64 {
             return Err(GatewayError::new(
                 ErrorKind::Overloaded,
@@ -159,7 +185,7 @@ impl RuntimeScope {
             ));
         }
         self.handles.push(handle);
-        Ok(())
+        check_stop(self.stop())
     }
 
     async fn close(&mut self) -> Result<Option<GatewayError>> {
@@ -216,6 +242,8 @@ pub struct SettingsActivation<T> {
 
 pub(super) struct State {
     pub(super) snapshot: Option<Arc<Snapshot>>,
+    pub(super) mode: BootMode,
+    pub(super) settings_failure: Option<SettingsFailure>,
     auth: Option<Arc<AuthPolicy>>,
     runtime: Option<PreparedRuntime>,
     scope: Option<RuntimeScope>,
@@ -223,12 +251,14 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn new(snapshot: Option<Arc<Snapshot>>) -> Self {
+    pub(super) fn new(snapshot: Option<Arc<Snapshot>>, mode: BootMode) -> Self {
         let last_generation = snapshot
             .as_ref()
             .map_or(0, |snapshot| snapshot.generation());
         Self {
             snapshot,
+            mode,
+            settings_failure: None,
             runtime: None,
             auth: None,
             scope: None,
@@ -240,9 +270,7 @@ impl State {
 pub(super) struct Control {
     pub(super) admission: Arc<Semaphore>,
     pub(super) stop: CancellationToken,
-    owner: OnceLock<Arc<dyn RuntimeAssembler>>,
-    failure: OnceLock<BootMode>,
-    pending: BootMode,
+    installed: OnceLock<Installed>,
 }
 
 impl Control {
@@ -250,12 +278,7 @@ impl Control {
         Self {
             admission: Arc::new(Semaphore::new(1)),
             stop: CancellationToken::new(),
-            owner: OnceLock::new(),
-            failure: OnceLock::new(),
-            pending: BootMode::Setup {
-                reason: BootFailure::Invalid,
-                problems: vec![Problem::document("配置服务正在装配运行态")],
-            },
+            installed: OnceLock::new(),
         }
     }
 }
@@ -306,79 +329,121 @@ impl Drop for ScopeDrain<'_> {
 }
 
 impl ConfigService {
-    pub(super) fn current_mode(&self) -> &BootMode {
-        if self
-            .state
-            .read()
-            .is_ok_and(|state| state.snapshot.is_some())
-        {
-            return &BootMode::Normal;
-        }
-        self.control.failure.get().unwrap_or(match &self.boot_mode {
-            BootMode::Normal => &self.control.pending,
-            setup => setup,
-        })
-    }
-
     pub fn active_runtime(&self) -> Result<Option<ActiveRuntime>> {
-        let state = self.state.read().map_err(|_| state_error())?;
-        Ok(state
-            .snapshot
-            .as_ref()
-            .zip(state.runtime.as_ref())
-            .zip(state.auth.as_ref())
-            .map(|((snapshot, runtime), auth)| ActiveRuntime {
-                snapshot: snapshot.clone(),
-                auth: auth.clone(),
-                router: runtime.router.clone(),
-            }))
+        Ok(self.transport_view()?.1)
     }
 
-    /// Use this source in the platform's HTTP and WS authorization.
-    pub fn access_mode(&self) -> Result<AccessMode> {
+    /// Read one publication for authorization and dispatch of the same request.
+    pub fn transport_view(&self) -> Result<(AccessMode, Option<ActiveRuntime>)> {
         let state = self.state.read().map_err(|_| state_error())?;
-        if state.runtime.is_some()
-            && let Some(auth) = &state.auth
+        if let (Some(snapshot), Some(runtime), Some(auth)) =
+            (&state.snapshot, &state.runtime, &state.auth)
         {
-            return Ok(AccessMode::Operational(auth.clone()));
+            return Ok((
+                AccessMode::Operational(auth.clone()),
+                Some(ActiveRuntime {
+                    snapshot: snapshot.clone(),
+                    auth: auth.clone(),
+                    router: runtime.router.clone(),
+                }),
+            ));
         }
-        let inactive = self.control.failure.get().unwrap_or(match &self.boot_mode {
-            BootMode::Normal => &self.control.pending,
-            setup => setup,
-        });
-        let BootMode::Setup { problems, .. } = inactive else {
-            unreachable!()
-        };
-        Ok(AccessMode::Setup(
-            problems
+        let problems = match &state.mode {
+            BootMode::Setup { problems, .. } => problems
                 .iter()
                 .map(|p| SetupProblem {
                     path: p.path.clone().unwrap_or_default(),
                     message: p.message.clone(),
                 })
-                .collect::<Vec<_>>()
-                .into(),
-        ))
+                .collect::<Vec<_>>(),
+            BootMode::Normal => vec![SetupProblem {
+                path: String::new(),
+                message: "运行态尚未装配".to_owned(),
+            }],
+        };
+        Ok((AccessMode::Setup(problems.into()), None))
     }
 
-    /// Install one assembler before exposing network entry points, then attempt startup in place.
+    pub fn access_mode(&self) -> Result<AccessMode> {
+        Ok(self.transport_view()?.0)
+    }
+
+    pub(super) fn event_sink(&self) -> Result<Option<&dyn EventSink>> {
+        self.control
+            .installed
+            .get()
+            .map(|installed| {
+                installed.events.as_deref().ok_or_else(|| {
+                    GatewayError::new(
+                        ErrorKind::Unavailable,
+                        "settings event sink is not installed",
+                    )
+                })
+            })
+            .transpose()
+    }
+
+    /// Install an assembler for callers that own their own transport.
     pub async fn install_runtime(
         self: &Arc<Self>,
         owner: Arc<dyn RuntimeAssembler>,
     ) -> Result<ActivationReport> {
+        self.install(owner, None).await
+    }
+
+    /// Install the production runtime and share the platform registry and health source.
+    pub async fn install_runtime_with(
+        self: &Arc<Self>,
+        owner: Arc<dyn RuntimeAssembler>,
+        services: RuntimeServices,
+    ) -> Result<ActivationReport> {
+        self.install(owner, Some(services)).await
+    }
+
+    async fn install(
+        self: &Arc<Self>,
+        assembler: Arc<dyn RuntimeAssembler>,
+        services: Option<RuntimeServices>,
+    ) -> Result<ActivationReport> {
         self.serial(move |service| async move {
-            service.control.owner.set(owner).map_err(|_| {
-                GatewayError::new(
+            if service.control.installed.get().is_some() {
+                return Err(GatewayError::new(
                     ErrorKind::Conflict,
                     "runtime assembler is already installed",
-                )
-            })?;
-            let bootstrap = service
-                .state
-                .write()
-                .map_err(|_| state_error())?
-                .snapshot
-                .take();
+                ));
+            }
+            let (fleet, events) = match services {
+                Some(RuntimeServices {
+                    events,
+                    ssh_config,
+                    local_health,
+                }) => {
+                    let owner = Fleet::new(ssh_config, service.control.stop.clone());
+                    let router = fleet::routes(owner.clone(), move || local_health());
+                    (Some((owner, router)), Some(events))
+                }
+                None => (None, None),
+            };
+            service
+                .control
+                .installed
+                .set(Installed {
+                    assembler,
+                    fleet,
+                    events,
+                })
+                .map_err(|_| state_error())?;
+            let bootstrap = {
+                let mut state = service.state.write().map_err(|_| state_error())?;
+                let snapshot = state.snapshot.take();
+                if snapshot.is_some() {
+                    state.mode = BootMode::Setup {
+                        reason: BootFailure::Invalid,
+                        problems: vec![Problem::document("配置服务正在装配运行态")],
+                    };
+                }
+                snapshot
+            };
             if let Some(snapshot) = bootstrap {
                 let mut report = ReloadReport::new();
                 report.step(CONFIG, Ok(None));
@@ -453,7 +518,7 @@ impl ConfigService {
         }).await
     }
 
-    async fn serial<T, F, Fut>(self: &Arc<Self>, job: F) -> Result<T>
+    pub(super) async fn serial<T, F, Fut>(self: &Arc<Self>, job: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(Arc<Self>) -> Fut + Send + 'static,
@@ -486,35 +551,46 @@ impl ConfigService {
         expected: Option<String>,
     ) -> Result<ActivationReport> {
         check_stop(&self.control.stop)?;
+        let path = self.config_path.clone();
+        let read = blocking(move || Ok(read_effective(&path, expected.as_deref()))).await?;
+        match read {
+            Ok((effective, fingerprint)) => {
+                let activation = self.activate_document(effective).await?;
+                if activation.reload.ok {
+                    self.clear_activation_failure(&fingerprint)?;
+                }
+                Ok(activation)
+            }
+            Err(detail) => {
+                let mut reload = ReloadReport::failed(CONFIG, detail);
+                if matches!(self.mode()?, BootMode::Setup { .. }) {
+                    self.reconcile_fleet(None, &mut reload).await;
+                }
+                Ok(ActivationReport {
+                    reload,
+                    setup_mode_exited: false,
+                })
+            }
+        }
+    }
+
+    pub(super) async fn activate_document(
+        self: &Arc<Self>,
+        effective: Document,
+    ) -> Result<ActivationReport> {
+        check_stop(&self.control.stop)?;
         let (setup, generation) = {
             let state = self.state.read().map_err(|_| state_error())?;
             (
-                state.snapshot.is_none(),
+                matches!(state.mode, BootMode::Setup { .. }),
                 state
                     .last_generation
                     .checked_add(1)
                     .ok_or_else(state_error)?,
             )
         };
-        let path = self.config_path.clone();
-        let document = blocking(move || Ok(read_effective(&path, expected.as_deref()))).await?;
         let mut report = ReloadReport::new();
-        let effective = match document {
-            Ok(document) => {
-                report.step(CONFIG, Ok(None));
-                document
-            }
-            Err(detail) => {
-                let reload = ReloadReport::failed(CONFIG, detail);
-                if setup {
-                    self.record_setup_failure(&reload);
-                }
-                return Ok(ActivationReport {
-                    reload,
-                    setup_mode_exited: false,
-                });
-            }
-        };
+        report.step(CONFIG, Ok(None));
         let setup_mode_exited = if setup {
             self.enter_setup(
                 SetupCandidate::Disk {
@@ -567,6 +643,7 @@ impl ConfigService {
         };
         drop(old);
         auth_warning(&snapshot);
+        self.reconcile_fleet(Some(&snapshot), report).await;
         if let Some(runtime) = &runtime
             && let Err(error) =
                 effect(stop, runtime.reload.configuration_changed(&snapshot, stop)).await
@@ -574,7 +651,7 @@ impl ConfigService {
             report.warn(error.detail, true);
         }
         report.step(COMMANDS, command_result);
-        if let (Some(runtime), Some(owner)) = (runtime, self.control.owner.get()) {
+        if let (Some(runtime), Some(owner)) = (runtime, self.control.installed.get()) {
             report.step(
                 PROVIDER,
                 effect(stop, runtime.reload.rebuild_providers(&snapshot, stop))
@@ -591,7 +668,9 @@ impl ConfigService {
                 LOG,
                 effect(
                     stop,
-                    owner.configure_log(log_level(&snapshot.effective), stop),
+                    owner
+                        .assembler
+                        .configure_log(log_level(&snapshot.effective), stop),
                 )
                 .await
                 .map(|()| None),
@@ -609,15 +688,12 @@ impl ConfigService {
         candidate: SetupCandidate,
         report: &mut ReloadReport,
     ) -> Result<bool> {
-        let Some(owner) = self.control.owner.get() else {
+        let Some(installed) = self.control.installed.get() else {
             report.step(LOG, Err(no_owner()));
             return Ok(false);
         };
         let mut scope = RuntimeScope::new(self.control.stop.child_token());
-        let Some(prepared) = self
-            .prepare(owner.as_ref(), candidate, report, &mut scope)
-            .await
-        else {
+        let Some(prepared) = self.prepare(installed, candidate, report, &mut scope).await else {
             self.finish_failed_setup(scope, report).await?;
             return Ok(false);
         };
@@ -642,6 +718,7 @@ impl ConfigService {
                 state.auth = Some(auth);
                 state.runtime = Some(runtime.clone());
                 state.last_generation = snapshot.generation();
+                state.mode = BootMode::Normal;
                 ready.published.cancel();
             }
         }
@@ -651,6 +728,7 @@ impl ConfigService {
             return Ok(false);
         }
         report.step(AUTH, Ok(auth_warning(&snapshot)));
+        self.reconcile_fleet(Some(&snapshot), report).await;
         if let Err(error) = effect(
             &self.control.stop,
             runtime
@@ -683,17 +761,19 @@ impl ConfigService {
                 report.warn(format!("runtime cleanup failed: {}", error.detail), true);
             }
         }
-        self.record_setup_failure(report);
+        self.record_setup_failure(report)?;
+        self.reconcile_fleet(None, report).await;
         Ok(())
     }
 
     async fn prepare(
-        &self,
-        owner: &dyn RuntimeAssembler,
+        self: &Arc<Self>,
+        installed: &Installed,
         candidate: SetupCandidate,
         report: &mut ReloadReport,
         scope: &mut RuntimeScope,
     ) -> Option<Prepared> {
+        let owner = installed.assembler.as_ref();
         if !report.step(
             LOG,
             effect(
@@ -734,8 +814,9 @@ impl ConfigService {
         let candidate = PendingRuntime {
             snapshot: snapshot.clone(),
             source: source.clone(),
+            config: Arc::downgrade(self),
         };
-        let runtime = match self.prepare_runtime(owner, &candidate, scope).await {
+        let runtime = match self.prepare_runtime(installed, &candidate, scope).await {
             Ok(runtime) => {
                 report.step(RUNTIME, Ok(None));
                 runtime
@@ -769,7 +850,7 @@ impl ConfigService {
 
     async fn prepare_runtime(
         &self,
-        owner: &dyn RuntimeAssembler,
+        installed: &Installed,
         candidate: &PendingRuntime,
         scope: &mut RuntimeScope,
     ) -> Result<PreparedRuntime> {
@@ -777,20 +858,47 @@ impl ConfigService {
             tracing::warn!(detail = %warning, "previous runtime drained with a flush error");
         }
         check_stop(scope.stop())?;
-        invoke(owner.assemble(candidate, scope)).await
+        invoke(async {
+            let mut runtime = installed.assembler.assemble(candidate, scope).await?;
+            if let Some((_, router)) = &installed.fleet {
+                runtime.router = runtime.router.merge(router.clone());
+            }
+            Ok(runtime)
+        })
+        .await
     }
 
-    fn record_setup_failure(&self, report: &ReloadReport) {
+    fn record_setup_failure(&self, report: &ReloadReport) -> Result<()> {
         if let Some(step) = report.results.iter().rev().find(|item| !item.ok) {
             let detail = step.detail.as_deref().unwrap_or("failed");
             tracing::error!(step = step.name, detail, "runtime remains in setup mode");
-            let _ = self.control.failure.set(BootMode::Setup {
+            self.state.write().map_err(|_| state_error())?.mode = BootMode::Setup {
                 reason: BootFailure::Invalid,
                 problems: vec![Problem::document(format!(
                     "运行时装配失败：{}: {detail}",
                     step.name
                 ))],
-            });
+            };
+        }
+        Ok(())
+    }
+
+    async fn reconcile_fleet(&self, snapshot: Option<&Snapshot>, report: &mut ReloadReport) {
+        let Some((fleet, _)) = self
+            .control
+            .installed
+            .get()
+            .and_then(|installed| installed.fleet.as_ref())
+        else {
+            return;
+        };
+        if let Err(error) = fleet
+            .reconcile(snapshot.map(|snapshot| &snapshot.effective))
+            .await
+        {
+            let detail = format!("Fleet reconciliation failed: {}", error.detail);
+            tracing::warn!(%detail);
+            report.warn(detail, true);
         }
     }
 
@@ -852,6 +960,10 @@ impl ConfigService {
             .map_err(|_| state_error())?;
         let old = {
             let mut state = self.state.write().map_err(|_| state_error())?;
+            state.mode = BootMode::Setup {
+                reason: BootFailure::Invalid,
+                problems: vec![Problem::document("configuration service is stopping")],
+            };
             (
                 state.snapshot.take(),
                 state.auth.take(),
@@ -859,7 +971,16 @@ impl ConfigService {
             )
         };
         drop(old);
-        self.close_scope().await
+        let drained = self.close_scope().await?;
+        if let Some((fleet, _)) = self
+            .control
+            .installed
+            .get()
+            .and_then(|installed| installed.fleet.as_ref())
+        {
+            fleet.shutdown().await?;
+        }
+        Ok(drained)
     }
 }
 
@@ -880,7 +1001,7 @@ pub(super) fn check_stop(stop: &CancellationToken) -> Result<()> {
     Ok(())
 }
 
-async fn invoke<T>(operation: impl Future<Output = Result<T>>) -> Result<T> {
+pub(super) async fn invoke<T>(operation: impl Future<Output = Result<T>>) -> Result<T> {
     AssertUnwindSafe(operation)
         .catch_unwind()
         .await
@@ -919,7 +1040,10 @@ fn log_level(effective: &Document) -> &str {
     effective["log"]["level"].as_str().unwrap_or("WARNING")
 }
 
-fn read_effective(path: &Path, expected: Option<&str>) -> std::result::Result<Document, String> {
+fn read_effective(
+    path: &Path,
+    expected: Option<&str>,
+) -> std::result::Result<(Document, String), String> {
     let mut disk = Disk::read(path);
     if let Some(expected) = expected
         && disk.fingerprint != expected
@@ -939,6 +1063,7 @@ fn read_effective(path: &Path, expected: Option<&str>) -> std::result::Result<Do
         }
     }
     disk.effective
+        .map(|effective| (effective, disk.fingerprint))
         .ok_or_else(|| reload_detail(disk.reason, disk.empty, path, &disk.problems))
 }
 

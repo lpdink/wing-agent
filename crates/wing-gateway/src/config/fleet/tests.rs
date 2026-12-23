@@ -427,6 +427,26 @@ async fn proxies_real_http_streams_gzip_and_downstream_disconnect() {
     let (wait_tx, wait_rx) = oneshot::channel();
     let (drop_tx, drop_rx) = oneshot::channel();
     let controls = Arc::new(std::sync::Mutex::new(Some((wait_tx, drop_tx))));
+    let config_root = tempdir().unwrap();
+    let core = config_root.path().join("core");
+    fs::create_dir(&core).unwrap();
+    fs::write(
+        core.join("config.yaml"),
+        include_str!("../fixtures/minimal.yaml"),
+    )
+    .unwrap();
+    let remote_config = super::super::boot_with(
+        crate::boundary::config::Paths {
+            core,
+            sessions: config_root.path().join("sessions"),
+        },
+        config_root.path().into(),
+        config_root.path().into(),
+    );
+    let config_routes = super::super::routes(
+        remote_config.service,
+        Arc::new(super::super::tests::Registry),
+    );
     let fixture_remote = Router::new()
         .route("/inspect/{*rest}", any(inspect))
         .route(
@@ -494,7 +514,7 @@ async fn proxies_real_http_streams_gzip_and_downstream_disconnect() {
         platform::app_router(
             policy(REMOTE_KEY),
             remote_stop.clone(),
-            vec![fixture_remote],
+            vec![fixture_remote, config_routes],
         ),
         remote_stop,
     )
@@ -564,6 +584,46 @@ async fn proxies_real_http_streams_gzip_and_downstream_disconnect() {
             .unwrap();
         assert_eq!(redirect.status(), 307);
         assert_eq!(redirect.headers()[header::LOCATION], hub.url(output));
+    }
+    let query = "item=%2f&item=+";
+    let direct = client
+        .get(remote.url(&format!("/api/models/?{query}")))
+        .bearer_auth(REMOTE_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(direct.status(), 307);
+    let direct_location = remote.url(&format!("/api/models?{query}"));
+    assert_eq!(direct.headers()[header::LOCATION], direct_location);
+    let models = client
+        .get(direct_location)
+        .bearer_auth(REMOTE_KEY)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(models.contains("probe/default"));
+    for forwarded_proto in [None, Some("https")] {
+        let mut request = client
+            .get(hub.url(&format!("/m/working/api/models/?{query}")))
+            .bearer_auth(HUB_KEY);
+        if let Some(proto) = forwarded_proto {
+            request = request.header("X-Forwarded-Proto", proto);
+        }
+        let redirect = request.send().await.unwrap();
+        assert_eq!(redirect.status(), 307);
+        let location = format!("/m/working/api/models?{query}");
+        assert_eq!(redirect.headers()[header::LOCATION], location);
+        let proxied = client
+            .get(hub.url(&location))
+            .bearer_auth(HUB_KEY)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(proxied.status(), 200);
+        assert_eq!(proxied.text().await.unwrap(), models);
     }
     let host = fleet.host("working").unwrap();
     for limit in [&fleet.http_limit, &host.http_limit] {

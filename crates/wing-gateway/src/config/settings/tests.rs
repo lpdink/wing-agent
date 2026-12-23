@@ -1,9 +1,4 @@
-use std::{
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
-};
+use std::{fs, path::PathBuf, sync::Mutex, time::Duration};
 
 use axum::{
     Router,
@@ -12,12 +7,17 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use tokio::sync::Notify;
 use tower::ServiceExt;
 
+use super::super::{
+    RuntimeServices,
+    fleet::FleetHealth,
+    operational_routes,
+    tests::{ReloadTrace, TraceOwner},
+};
 use super::*;
 use crate::boundary::{
-    CancellationToken,
+    CancellationToken, GatewayError, Shutdown,
     config::{ConfigSnapshot, Paths},
     model::ToolDefinition,
     tools::{ToolExecutor, ToolOutput, ToolRequest},
@@ -177,12 +177,20 @@ async fn saved_wire_shape_matches_observed_base_and_only_reports_executed_steps(
     assert_eq!(saved["backup_path"], json!(sandbox.backup()));
     assert_eq!(fs::read(sandbox.backup()).unwrap(), MINIMAL.as_bytes());
     assert_eq!(
-        saved["reload"]["results"],
-        json!([
-            expected["reload"]["results"][0],
-            expected["reload"]["results"][2]
-        ])
+        saved["reload"]["results"].as_array().unwrap()[..2],
+        [
+            expected["reload"]["results"][0].clone(),
+            expected["reload"]["results"][2].clone()
+        ]
     );
+    assert_eq!(saved["reload"]["ok"], false);
+    for (step, name) in saved["reload"]["results"].as_array().unwrap()[2..]
+        .iter()
+        .zip(["provider", "skills & rules", "log level"])
+    {
+        assert_eq!(step["name"], name);
+        assert_eq!(step["ok"], false);
+    }
     assert_eq!(sandbox.config.current().unwrap().generation(), 2);
     let before = fs::read(&sandbox.path).unwrap();
     values["providers"][0]["protocol"] = json!("grpc");
@@ -211,7 +219,7 @@ async fn document_keeps_safe_extensions_and_never_exports_provider_credentials()
         .replace("api_key: probe-key", "api_key: probe-key\n  extra_body:\n    stop: [END]\n    access_token: private-extension\n    thinking: {type: enabled, private: private-inner}\n    top_p: 0.1")
         + "gateway: {future.note: 'on', '': []}\nfuture: {date: 2020-02-03, flags: {false: null, 7: [null]}, wire: 1e3, float: 1.0e+3}\n";
     let sandbox = Sandbox::new(&initial);
-    let settings = SettingsService::standalone(sandbox.config.clone());
+    let settings = sandbox.config.clone();
     let router = settings_routes(settings);
     let first = get(&router, "get").await;
     let view = &first["values"]["providers"][0];
@@ -285,7 +293,7 @@ async fn collisions_and_yaml_pairs_leave_both_files_unchanged() {
         let initial = format!("{MINIMAL}{extra}");
         let sandbox = Sandbox::new(&initial);
         fs::write(sandbox.backup(), b"previous backup").unwrap();
-        let router = settings_routes(SettingsService::standalone(sandbox.config.clone()));
+        let router = settings_routes(sandbox.config.clone());
         let mut current = get(&router, "get").await;
         current["values"].as_object_mut().unwrap().remove("gateway");
         let receipt = set(&router, &current["fingerprint"], &current["values"]).await;
@@ -311,7 +319,7 @@ async fn secrets_follow_provider_identity_and_preserve_typed_map_entries() {
     let initial = MINIMAL.replace("agents:", "- name: second\n  base_url: https://other.example.test\n  api_key: probe-secret-second\n  models: [{name: other}]\nagents:")
         + "fleet: {hosts: {'east.one': {user: builder, api_key: probe-fleet-secret, nested.future: [1, true]}}}\n";
     let sandbox = Sandbox::new(&initial);
-    let router = settings_routes(SettingsService::standalone(sandbox.config.clone()));
+    let router = settings_routes(sandbox.config.clone());
     let current = get(&router, "get").await;
     let mut values = current["values"].clone();
     values["providers"].as_array_mut().unwrap().remove(0);
@@ -373,33 +381,14 @@ async fn secrets_follow_provider_identity_and_preserve_typed_map_entries() {
 
 #[derive(Default)]
 struct Recorder {
-    touched: AtomicUsize,
-    changed: AtomicUsize,
+    events: Mutex<Vec<Event>>,
     fail_event: bool,
 }
 
-#[async_trait::async_trait]
-impl SettingsActivation for Recorder {
-    async fn activate(&self, candidate: &SettingsCandidate) -> Result<SettingsEffect> {
-        self.touched.fetch_add(1, Ordering::Relaxed);
-        let snapshot = candidate.prepare_snapshot().await?;
-        assert_eq!(snapshot.snapshot().effective(), candidate.effective());
-        snapshot.publish()?;
-        Ok(SettingsEffect {
-            reload: ReloadReport {
-                ok: true,
-                results: vec![ReloadItem {
-                    name: "config.yaml",
-                    ok: true,
-                    detail: None,
-                }],
-            },
-            warnings: Vec::new(),
-        })
-    }
-
-    async fn settings_changed(&self, _: &SavedSettings) -> Result<()> {
-        self.changed.fetch_add(1, Ordering::Relaxed);
+impl EventSink for Recorder {
+    fn publish(&self, audience: Audience, event: Event) -> Result<()> {
+        assert!(matches!(audience, Audience::Global));
+        self.events.lock().unwrap().push(event);
         if self.fail_event {
             return Err(GatewayError::new(
                 ErrorKind::Unavailable,
@@ -408,6 +397,31 @@ impl SettingsActivation for Recorder {
         }
         Ok(())
     }
+}
+
+fn runtime_services(sandbox: &Sandbox, events: Arc<dyn EventSink>) -> RuntimeServices {
+    RuntimeServices {
+        events,
+        ssh_config: Some(sandbox.root.path().join("ssh-config")),
+        local_health: Arc::new(|| FleetHealth {
+            version: "test-only".into(),
+            commit: None,
+            uptime: 1.0,
+        }),
+    }
+}
+
+async fn install(sandbox: &Sandbox, events: Arc<dyn EventSink>) -> Arc<ReloadTrace> {
+    let trace = Arc::new(ReloadTrace::default());
+    sandbox
+        .config
+        .install_runtime_with(
+            Arc::new(TraceOwner(trace.clone())),
+            runtime_services(sandbox, events),
+        )
+        .await
+        .unwrap();
+    trace
 }
 
 fn minimal() -> Value {
@@ -428,7 +442,8 @@ async fn setup_only_exits_after_a_real_published_snapshot() {
             fail_event: true,
             ..Default::default()
         });
-        let settings = SettingsService::new(sandbox.config.clone(), activation.clone());
+        let trace = install(&sandbox, activation.clone()).await;
+        let settings = sandbox.config.clone();
         let router = operational_routes(settings.clone(), Arc::new(NoTools))
             .merge(settings_routes(settings.clone()));
         let status = get(&router, "status").await;
@@ -457,22 +472,32 @@ async fn setup_only_exits_after_a_real_published_snapshot() {
             200
         );
         assert_eq!(fs::read(sandbox.backup()).unwrap(), initial.as_bytes());
-        assert_eq!(activation.touched.load(Ordering::Relaxed), 1);
-        assert_eq!(activation.changed.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            trace.take_events(),
+            ["log level", "runtime", "background jobs", "fleet"]
+        );
+        {
+            let events = activation.events.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].fields["fingerprint"], receipt["fingerprint"]);
+            assert_eq!(events[0].fields["setup_mode_exited"], false);
+        }
+        settings.shutdown().await.unwrap();
     }
     let sandbox = Sandbox::new("null\n");
-    let router = settings_routes(SettingsService::standalone(sandbox.config.clone()));
+    let router = settings_routes(sandbox.config.clone());
     let receipt = set(&router, &Value::Null, &minimal()).await;
     assert_eq!(receipt["ok"], true);
     assert_eq!(receipt["setup_mode_exited"], false);
-    assert_eq!(receipt["reload"]["results"][2]["name"], "runtime");
+    assert_eq!(receipt["reload"]["results"][1]["name"], "log level");
+    assert_eq!(receipt["reload"]["results"][1]["ok"], false);
     assert_eq!(get(&router, "status").await["valid"], false);
 }
 
 #[tokio::test]
 async fn absent_config_and_real_io_failure_leave_consistent_generation() {
     let sandbox = Sandbox::new(MINIMAL);
-    let service = SettingsService::standalone(sandbox.config.clone());
+    let service = sandbox.config.clone();
     let router = settings_routes(service);
     fs::remove_file(&sandbox.path).unwrap();
     let before = get(&router, "get").await;
@@ -525,85 +550,52 @@ async fn absent_config_and_real_io_failure_leave_consistent_generation() {
     );
 }
 
-#[derive(Default)]
-struct Gate {
-    entered: Notify,
-    release: Notify,
-    count: AtomicUsize,
-}
-
-#[async_trait::async_trait]
-impl SettingsActivation for Gate {
-    async fn activate(&self, candidate: &SettingsCandidate) -> Result<SettingsEffect> {
-        if self.count.fetch_add(1, Ordering::Relaxed) == 0 {
-            self.entered.notify_one();
-            self.release.notified().await;
-        }
-        Recorder::default().activate(candidate).await
-    }
-}
-
 #[tokio::test]
 async fn a_disconnected_writer_finishes_and_shutdown_drains_before_returning() {
     let sandbox = Sandbox::new(MINIMAL);
-    let gate = Arc::new(Gate::default());
-    let service = SettingsService::new(sandbox.config.clone(), gate.clone());
+    let events = Arc::new(Recorder::default());
+    let trace = install(&sandbox, events.clone()).await;
+    let service = sandbox.config.clone();
     let router = settings_routes(service.clone());
     let mut current = get(&router, "get").await;
     let stale = current["fingerprint"].clone();
     current["values"]["yolo"] = json!(true);
+    let (entered, release) = trace.pause_at("provider");
     let client = tokio::spawn({
         let router = router.clone();
         async move { set(&router, &current["fingerprint"], &current["values"]).await }
     });
-    tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+    tokio::time::timeout(Duration::from_secs(2), entered)
         .await
+        .unwrap()
         .unwrap();
     client.abort();
     assert!(client.await.unwrap_err().is_cancelled());
     assert_eq!(parsed(&sandbox.path)["yolo"], true);
-    assert_eq!(sandbox.config.current().unwrap().generation(), 1);
-    let mut peers = Vec::new();
-    for _ in 1..MAX_PENDING {
-        let router = router.clone();
-        let body = json!({"base":stale,"document":minimal()});
-        peers.push(tokio::spawn(async move {
-            post(&router, "/api/settings/set", body).await
-        }));
-    }
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while service.slots.available_permits() != 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    assert_eq!(sandbox.config.current().unwrap().generation(), 2);
+    assert!(events.events.lock().unwrap().is_empty());
     assert_eq!(
-        request(&router, "GET", "/api/settings/status", None, Body::empty())
-            .await
-            .0,
+        post(
+            &router,
+            "/api/settings/set",
+            json!({"base":stale,"document":minimal()})
+        )
+        .await
+        .0,
         503
     );
-    let closing = tokio::spawn({
-        let service = service.clone();
-        async move { service.shutdown().await }
-    });
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !service.tasks.is_closed() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(!closing.is_finished());
-    gate.release.notify_one();
-    for peer in peers {
-        assert_eq!(peer.await.unwrap().0, 409);
-    }
-    closing.await.unwrap().unwrap();
-    assert_eq!(sandbox.config.current().unwrap().generation(), 2);
-    let (_, closed) = request(&router, "GET", "/api/settings/status", None, Body::empty()).await;
-    assert_eq!(closed["detail"], "settings service is closed");
+    assert_eq!(get(&router, "status").await["setup_mode"], false);
+    let closing = service.shutdown();
+    tokio::pin!(closing);
+    assert!(futures_util::poll!(&mut closing).is_pending());
+    release.send(()).unwrap();
+    closing.await.unwrap();
+    assert!(sandbox.config.current().is_err());
+    assert_eq!(events.events.lock().unwrap().len(), 1);
+    let (status, closed) =
+        request(&router, "GET", "/api/settings/status", None, Body::empty()).await;
+    assert_eq!(status, 503);
+    assert_eq!(closed["detail"], "configuration service is stopping");
 }
 
 #[tokio::test]
@@ -680,7 +672,7 @@ async fn body_limits_and_preview_decoding_keep_existing_route_shapes() {
 async fn duplicate_providers_and_ambiguous_auth_items_do_not_silently_share_keys() {
     let initial = format!("{}gateway: {{auth: {{keys: [{{key: abcdef-1234}}, {{key: foobar-2345}}]}}}}\n", MINIMAL.replace("agents:", "- name: probe\n  base_url: https://other.example.test\n  api_key: second-secret\n  models: [{name: other}]\n- 5\nagents:"));
     let sandbox = Sandbox::new(&initial);
-    let router = settings_routes(SettingsService::standalone(sandbox.config));
+    let router = settings_routes(sandbox.config);
     let before = get(&router, "get").await;
     assert_eq!(before["values"]["providers"][2], 5);
     let receipt = set(&router, &before["fingerprint"], &before["values"]).await;
@@ -704,7 +696,7 @@ async fn supported_yaml_tags_remain_typed_and_legacy_hook_values_stay_opaque() {
         "{MINIMAL}future:\n  binary: !!binary AA==\n  stamp: !!timestamp 2026-01-01\n  set: !!set {{key: null}}\n  typed: !!str 456\n  big: 18446744073709551616\n  small: -9223372036854775809\n  octal: -077\n  obsolete: 0o77\n  word: ON\n  negative_infinity: -.inf\n  positive_infinity: .inf\n  ? '{long}'\n  : {{null: name}}\nhooks: ['missing-dir/*.py']\n"
     );
     let sandbox = Sandbox::new(&initial);
-    let router = settings_routes(SettingsService::standalone(sandbox.config));
+    let router = settings_routes(sandbox.config);
     let current = get(&router, "get").await;
     assert!(current["values"].get("hooks").is_none());
     assert_eq!(current["problems"], json!([]));
@@ -768,47 +760,19 @@ fn failing_main_rename_restores_backups_with_or_without_previous_bytes() {
     }
 }
 
-struct RecoverCommands;
-
-#[async_trait::async_trait]
-impl SettingsActivation for RecoverCommands {
-    async fn activate(&self, candidate: &SettingsCandidate) -> Result<SettingsEffect> {
-        assert!(candidate.config_path().ends_with("config.yaml"));
-        match candidate.prepare_snapshot().await {
-            Ok(snapshot) => {
-                snapshot.publish()?;
-                Ok(SettingsEffect {
-                    reload: ReloadReport {
-                        ok: true,
-                        results: Vec::new(),
-                    },
-                    warnings: Vec::new(),
-                })
-            }
-            Err(error) => {
-                if !candidate.setup_mode() {
-                    candidate.prepare_without_commands().await?.publish()?;
-                }
-                Ok(SettingsEffect {
-                    reload: ReloadReport::failed("prompt commands", error.detail),
-                    warnings: Vec::new(),
-                })
-            }
-        }
-    }
-}
-
 #[tokio::test]
 async fn settings_owner_handles_manual_reload_and_reports_config_and_command_failures() {
     let sandbox = Sandbox::new(MINIMAL);
-    let settings = SettingsService::new(sandbox.config.clone(), Arc::new(RecoverCommands));
+    install(&sandbox, Arc::new(Recorder::default())).await;
+    let settings = sandbox.config.clone();
     let router = settings_routes(settings.clone());
     let mut before = get(&router, "get").await;
-    before["values"]["commands"] = json!({"paths":["[invalid"]});
+    before["values"]["commands"] = json!({"paths":["~wing-s7-nonexistent-7c491791/*.md"]});
     let receipt = set(&router, &before["fingerprint"], &before["values"]).await;
     assert_eq!(receipt["ok"], true);
     assert_eq!(receipt["reload"]["ok"], false);
-    assert_eq!(receipt["reload"]["results"][0]["name"], "prompt commands");
+    assert_eq!(receipt["reload"]["results"][1]["name"], "prompt commands");
+    assert_eq!(receipt["reload"]["results"][1]["ok"], false);
     assert_eq!(sandbox.config.current().unwrap().generation(), 2);
     fs::remove_file(&sandbox.path).unwrap();
     let failed = settings.reload().await.unwrap();
@@ -831,63 +795,66 @@ async fn settings_owner_handles_manual_reload_and_reports_config_and_command_fai
     fs::write(&sandbox.path, MINIMAL).unwrap();
     assert!(settings.reload().await.unwrap().ok);
     assert_eq!(sandbox.config.current().unwrap().generation(), 3);
-    settings.require_setup(Vec::new()).unwrap();
-    assert_eq!(
-        settings.reload().await.err().unwrap().kind,
-        ErrorKind::Unavailable
-    );
-    assert_eq!(
-        get(&router, "status").await["problems"][0]["path"],
-        Value::Null
-    );
-}
-
-struct BadActivator(bool);
-
-#[async_trait::async_trait]
-impl SettingsActivation for BadActivator {
-    async fn activate(&self, _: &SettingsCandidate) -> Result<SettingsEffect> {
-        if self.0 {
-            Err(GatewayError::new(
-                ErrorKind::Internal,
-                "private activated detail",
-            ))
-        } else {
-            Ok(SettingsEffect {
-                reload: ReloadReport {
-                    ok: true,
-                    results: Vec::new(),
-                },
-                warnings: Vec::new(),
-            })
-        }
-    }
+    settings.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn failed_or_unpublished_activation_keeps_setup_and_reports_a_public_problem() {
-    for error in [true, false] {
-        let sandbox = Sandbox::new(MINIMAL);
-        let settings = SettingsService::new(sandbox.config.clone(), Arc::new(BadActivator(error)));
-        settings
-            .require_setup(vec![Problem::document("runtime: isolated assembly error")])
-            .unwrap();
-        let router = settings_routes(settings);
-        let receipt = set(&router, &Value::Null, &minimal()).await;
-        assert_eq!(receipt["ok"], true);
-        assert_eq!(receipt["reload"]["ok"], false);
-        assert_eq!(receipt["setup_mode_exited"], false);
-        let status = get(&router, "status").await;
-        assert_eq!(status["valid"], false);
-        assert!(
-            status["problems"][0]["message"]
-                .as_str()
-                .unwrap()
-                .starts_with("runtime:")
+async fn failed_staged_runtime_keeps_setup_and_reports_the_latest_named_problem() {
+    let sandbox = Sandbox::new(MINIMAL);
+    let trace = Arc::new(ReloadTrace::default());
+    trace.configure_failures(&["runtime"]);
+    let events = Arc::new(Recorder::default());
+    let service = sandbox.config.clone();
+    let startup = service
+        .install_runtime_with(
+            Arc::new(TraceOwner(trace.clone())),
+            runtime_services(&sandbox, events.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(!startup.setup_mode_exited);
+    let router = super::super::routes(service.clone(), Arc::new(NoTools));
+    let status = get(&router, "status").await;
+    assert_eq!(status["valid"], false);
+    assert_eq!(status["setup_mode"], true);
+    assert_eq!(status["problems"][0]["path"], Value::Null);
+    assert!(
+        status["problems"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("runtime:")
+    );
+    assert_eq!(post(&router, "/api/system/reload", json!({})).await.0, 503);
+    let mut invalid = minimal();
+    invalid["commands"] = json!({"paths":["~wing-s7-nonexistent-7c491791/*.md"]});
+    let receipt = set(&router, &status["fingerprint"], &invalid).await;
+    assert_eq!(receipt["ok"], true);
+    assert_eq!(receipt["reload"]["ok"], false);
+    assert_eq!(receipt["setup_mode_exited"], false);
+    let status = get(&router, "status").await;
+    assert_eq!(status["valid"], false);
+    assert!(
+        status["problems"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("prompt commands:")
+    );
+    assert!(service.current().is_err());
+    assert!(service.active_runtime().unwrap().is_none());
+    trace.configure_failures(&[]);
+    let receipt = set(&router, &status["fingerprint"], &minimal()).await;
+    assert_eq!(receipt["setup_mode_exited"], true);
+    assert_eq!(receipt["reload"]["ok"], true);
+    assert_eq!(service.current().unwrap().generation(), 2);
+    {
+        let events = events.events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_ne!(
+            events[0].fields["fingerprint"],
+            events[1].fields["fingerprint"]
         );
-        assert!(!status.to_string().contains("private activated detail"));
-        assert_eq!(sandbox.config.current().unwrap().generation(), 1);
     }
+    service.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -895,7 +862,7 @@ async fn legacy_sexagesimal_and_typed_freeform_values_survive_unrelated_edit() {
     let original = MINIMAL.replace("api_key: probe-key", "api_key: probe-key\n  extra_body: {custom: {7: seven}, thinking: {type: enabled, private: sensitive}, stop: END}")
         + "future: {duration: 1:20, text: '1:20', fractional: -1:20.5, default_underscores: 2_048, ratio: 1_000.125, signed_text: +.25, huge: 12345678901234567890123456789012345678901234567890}\n";
     let sandbox = Sandbox::new(&original);
-    let router = settings_routes(SettingsService::standalone(sandbox.config.clone()));
+    let router = settings_routes(sandbox.config.clone());
     let mut current = get(&router, "get").await;
     assert_eq!(current["problems"], json!([]));
     assert_eq!(
@@ -975,37 +942,17 @@ fn editor_committing_after_backup_is_detected_and_previous_backup_restored() {
     assert_eq!(fs::read(&backup).unwrap(), b"old backup");
 }
 
-#[derive(Default)]
-struct FailingAfterDisconnect {
-    committed: Notify,
-    release: Notify,
-    recover: std::sync::atomic::AtomicBool,
-}
-
-#[async_trait::async_trait]
-impl SettingsActivation for FailingAfterDisconnect {
-    async fn activate(&self, candidate: &SettingsCandidate) -> Result<SettingsEffect> {
-        if self.recover.load(Ordering::Relaxed) {
-            return Recorder::default().activate(candidate).await;
-        }
-        self.committed.notify_one();
-        self.release.notified().await;
-        Err(GatewayError::new(ErrorKind::Internal, "private detail"))
-    }
-
-    async fn settings_changed(&self, _: &SavedSettings) -> Result<()> {
-        Err(GatewayError::new(
-            ErrorKind::Unavailable,
-            "private notification detail",
-        ))
-    }
-}
-
 #[tokio::test]
 async fn detached_save_retains_failure_and_manual_reload_clears_only_activation_failure() {
     let sandbox = Sandbox::new(MINIMAL);
-    let activation = Arc::new(FailingAfterDisconnect::default());
-    let settings = SettingsService::new(sandbox.config.clone(), activation.clone());
+    let events = Arc::new(Recorder {
+        fail_event: true,
+        ..Default::default()
+    });
+    let trace = install(&sandbox, events.clone()).await;
+    trace.configure_failures(&["provider"]);
+    let (entered, release) = trace.pause_at("provider");
+    let settings = sandbox.config.clone();
     let router = settings_routes(settings.clone());
     let mut current = get(&router, "get").await;
     current["values"]["yolo"] = json!(true);
@@ -1013,12 +960,13 @@ async fn detached_save_retains_failure_and_manual_reload_clears_only_activation_
         let router = router.clone();
         async move { set(&router, &current["fingerprint"], &current["values"]).await }
     });
-    tokio::time::timeout(Duration::from_secs(2), activation.committed.notified())
+    tokio::time::timeout(Duration::from_secs(2), entered)
         .await
+        .unwrap()
         .unwrap();
     request.abort();
     assert!(request.await.unwrap_err().is_cancelled());
-    activation.release.notify_one();
+    release.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         while settings.last_failure().unwrap().is_none() {
             tokio::task::yield_now().await;
@@ -1033,12 +981,12 @@ async fn detached_save_retains_failure_and_manual_reload_clears_only_activation_
         status["problems"][0]["message"]
             .as_str()
             .unwrap()
-            .contains("activation failed")
+            .contains("provider: isolated provider failure")
     );
-    assert!(!status.to_string().contains("private detail"));
+    assert!(!status.to_string().contains("event sink closed"));
     assert_eq!(parsed(&sandbox.path)["yolo"], true);
-    assert_eq!(sandbox.config.current().unwrap().generation(), 1);
-    activation.recover.store(true, Ordering::Relaxed);
+    assert_eq!(sandbox.config.current().unwrap().generation(), 2);
+    trace.configure_failures(&[]);
     assert!(settings.reload().await.unwrap().ok);
     assert_eq!(get(&router, "status").await["valid"], true);
     settings.shutdown().await.unwrap();
@@ -1046,6 +994,93 @@ async fn detached_save_retains_failure_and_manual_reload_clears_only_activation_
     assert_eq!(retained.notification, Some(ErrorKind::Unavailable));
     assert!(retained.activation.is_empty());
     assert_eq!(retained.fingerprint, status["fingerprint"]);
+}
+
+#[tokio::test]
+async fn fleet_is_reconciled_through_setup_save_reload_and_shutdown() {
+    let sandbox = Sandbox::new("null\n");
+    let sink = Arc::new(Recorder::default());
+    let services = runtime_services(&sandbox, sink.clone());
+    let ssh = services.ssh_config.clone().unwrap();
+    let access = sandbox.config.clone();
+    let trace = Arc::new(ReloadTrace::default());
+    let startup = access
+        .install_runtime_with(Arc::new(TraceOwner(trace)), services)
+        .await
+        .unwrap();
+    assert!(!startup.setup_mode_exited);
+    assert!(access.active_runtime().unwrap().is_none());
+
+    fs::write(&ssh, vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    let settings = settings_routes(access.clone());
+    let mut values = minimal();
+    values["fleet"] = json!({"enabled":true,"include":["first"],"connect_timeout_seconds":0.2});
+    let repaired = set(&settings, &Value::Null, &values).await;
+    assert_eq!(repaired["ok"], true);
+    assert_eq!(repaired["setup_mode_exited"], true);
+    assert_eq!(repaired["reload"]["ok"], false);
+    assert!(
+        repaired["reload"]["results"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Fleet reconciliation failed")
+    );
+    let active = access.active_runtime().unwrap().unwrap();
+    let host_names = |hosts: Value| {
+        hosts["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|host| host["alias"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    fs::write(&ssh, "Host first second\n HostName 127.0.0.1\n Port 1\n").unwrap();
+    let (status, hosts) = post(&active.router, "/api/fleet/refresh", json!({})).await;
+    assert_eq!(status, 200);
+    assert_eq!(host_names(hosts), ["local", "first"]);
+
+    values["fleet"]["include"] = json!(["second"]);
+    let saved = set(&settings, &repaired["fingerprint"], &values).await;
+    assert_eq!(saved["reload"]["ok"], true);
+    assert_eq!(saved["setup_mode_exited"], false);
+    let (_, hosts) = request(
+        &active.router,
+        "GET",
+        "/api/fleet/hosts",
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(host_names(hosts), ["local", "second"]);
+
+    fs::write(
+        &sandbox.path,
+        MINIMAL.to_owned() + "fleet: {enabled: false}\n",
+    )
+    .unwrap();
+    assert!(access.reload().await.unwrap().ok);
+    let (_, hosts) = request(
+        &active.router,
+        "GET",
+        "/api/fleet/hosts",
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(host_names(hosts), ["local"]);
+    {
+        let events = sink.events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].fields["fingerprint"], repaired["fingerprint"]);
+        assert_eq!(events[1].fields["fingerprint"], saved["fingerprint"]);
+    }
+    access.shutdown().await.unwrap();
+    assert_eq!(
+        post(&active.router, "/api/fleet/refresh", json!({}))
+            .await
+            .0,
+        503
+    );
 }
 
 #[tokio::test]

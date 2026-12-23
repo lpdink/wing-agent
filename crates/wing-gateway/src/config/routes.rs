@@ -1,25 +1,23 @@
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Request, State, rejection::BytesRejection},
+    extract::{DefaultBodyLimit, State, rejection::BytesRejection},
     http::{HeaderMap, StatusCode, header},
-    middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{any, get, post},
 };
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, json, value::RawValue};
 
 use super::{
-    ConfigService, Disk, Problem, catalog, public_url, resources,
-    settings::{SetRequest, SettingsService},
-    snapshot::invalid,
+    BootMode, ConfigService, Disk, Problem, Snapshot, catalog, fleet::canonical, public_url,
+    resources, settings::SetRequest, snapshot::invalid,
 };
 use crate::boundary::{
     Document, ErrorKind, GatewayError, Result,
@@ -30,73 +28,72 @@ use crate::boundary::{
 
 #[derive(Clone)]
 struct RouteState {
-    settings: Arc<SettingsService>,
+    config: Weak<ConfigService>,
     tools: Arc<dyn ToolExecutor>,
 }
 
 pub fn routes(config: Arc<ConfigService>, tools: Arc<dyn ToolExecutor>) -> Router {
-    let settings = SettingsService::standalone(config);
-    operational_routes(settings.clone(), tools).merge(settings_routes(settings))
+    operational_routes(config.clone(), tools).merge(settings_routes(config))
 }
 
-pub fn settings_routes(settings: Arc<SettingsService>) -> Router {
+pub fn settings_routes(config: Arc<ConfigService>) -> Router {
     Router::new()
         .route("/api/settings/schema", get(settings_schema))
+        .route("/api/settings/schema/", any(canonical))
         .route("/api/settings/get", get(settings_get))
+        .route("/api/settings/get/", any(canonical))
         .route("/api/settings/status", get(settings_status))
+        .route("/api/settings/status/", any(canonical))
         .route("/api/settings/set", post(settings_set))
+        .route("/api/settings/set/", any(canonical))
         .layer(DefaultBodyLimit::max(super::input::MAX_CONFIG_BYTES))
-        .with_state(settings)
+        .with_state(config)
 }
 
-pub(super) fn operational_routes(
-    settings: Arc<SettingsService>,
-    tools: Arc<dyn ToolExecutor>,
-) -> Router {
+/// Mount in the runtime router. The platform may attach the authorized publication's snapshot.
+pub fn operational_routes(config: Arc<ConfigService>, tools: Arc<dyn ToolExecutor>) -> Router {
+    runtime_routes(Arc::downgrade(&config), tools)
+}
+
+pub(super) fn runtime_routes(config: Weak<ConfigService>, tools: Arc<dyn ToolExecutor>) -> Router {
     Router::new()
         .route("/api/models", get(models))
+        .route("/api/models/", any(canonical))
         .route("/api/agents", get(agents))
+        .route("/api/agents/", any(canonical))
         .route("/api/commands", get(commands))
+        .route("/api/commands/", any(canonical))
         .route("/api/agent/resolve", post(resolve_agent))
+        .route("/api/agent/resolve/", any(canonical))
         .route("/api/system/reload", post(reload))
-        .route_layer(middleware::from_fn_with_state(
-            settings.clone(),
-            require_normal,
-        ))
+        .route("/api/system/reload/", any(canonical))
         .layer(DefaultBodyLimit::max(64 * 1024))
-        .with_state(RouteState { settings, tools })
+        .with_state(RouteState { config, tools })
 }
 
-async fn require_normal(
-    State(settings): State<Arc<SettingsService>>,
-    request: Request,
-    next: Next,
-) -> Response {
-    match settings.setup_problems() {
-        Ok(None) => next.run(request).await,
-        Ok(Some(problems)) => {
-            let mut detail = format!(
-                "网关处于修复模式（配置不可用，共 {} 条问题）：\n",
-                problems.len()
-            );
-            for problem in problems.iter().take(10) {
-                use std::fmt::Write;
-                writeln!(
-                    detail,
-                    "- {}: {}",
-                    problem.path.as_deref().unwrap_or("<document>"),
-                    problem.message
-                )
-                .expect("write to a string");
-            }
-            if problems.len() > 10 {
-                detail.push_str(&format!("……另有 {} 条问题。\n", problems.len() - 10));
-            }
-            detail.push_str("运行 `wing` 打开设置面板修复，或 `wing config doctor` 查看详情。");
-            failure(StatusCode::SERVICE_UNAVAILABLE, "setup_mode", detail)
-        }
-        Err(error) => ApiError(error).into_response(),
+impl RouteState {
+    fn config(&self) -> Result<Arc<ConfigService>> {
+        self.config.upgrade().ok_or_else(|| {
+            GatewayError::new(ErrorKind::Unavailable, "configuration service is closed")
+        })
     }
+}
+
+fn read_snapshot(
+    config: &ConfigService,
+    pinned: Option<Extension<Arc<Snapshot>>>,
+) -> Result<Arc<Snapshot>> {
+    match pinned {
+        Some(Extension(snapshot)) => Ok(snapshot),
+        None => config.current(),
+    }
+}
+
+fn operational_error(error: GatewayError) -> Response {
+    if error.kind == ErrorKind::Unavailable {
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "setup_mode", error.detail);
+    }
+    ApiError(error).into_response()
 }
 
 struct ApiError(GatewayError);
@@ -137,48 +134,65 @@ fn encode(value: &impl Serialize) -> Result<Response> {
     Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
 }
 
-async fn models(State(state): State<RouteState>) -> ApiResult {
-    let config = state.settings.config();
-    let snapshot = config.current()?;
+async fn models(
+    State(state): State<RouteState>,
+    pinned: Option<Extension<Arc<Snapshot>>>,
+) -> ApiResult {
+    let config = state.config()?;
+    let snapshot = match read_snapshot(&config, pinned) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return Ok(operational_error(error)),
+    };
     Ok(config
         .work(move || encode(&snapshot.models_document()))
         .await?)
 }
 
-async fn agents(State(state): State<RouteState>) -> ApiResult {
-    let config = state.settings.config();
-    let snapshot = config.current()?;
+async fn agents(
+    State(state): State<RouteState>,
+    pinned: Option<Extension<Arc<Snapshot>>>,
+) -> ApiResult {
+    let config = state.config()?;
+    let snapshot = match read_snapshot(&config, pinned) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return Ok(operational_error(error)),
+    };
     Ok(config
         .work(move || encode(&snapshot.agents_document()))
         .await?)
 }
 
-async fn commands(State(state): State<RouteState>) -> ApiResult {
-    let config = state.settings.config();
-    let snapshot = config.current()?;
+async fn commands(
+    State(state): State<RouteState>,
+    pinned: Option<Extension<Arc<Snapshot>>>,
+) -> ApiResult {
+    let config = state.config()?;
+    let snapshot = match read_snapshot(&config, pinned) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return Ok(operational_error(error)),
+    };
     Ok(config
         .work(move || encode(&json!({"commands": snapshot.commands.list().collect::<Vec<_>>() })))
         .await?)
 }
 
 async fn reload(State(state): State<RouteState>) -> ApiResult {
-    Ok(encode(&state.settings.reload().await?)?)
+    match state.config()?.reload().await {
+        Ok(report) => Ok(encode(&report)?),
+        Err(error) => Ok(operational_error(error)),
+    }
 }
 
-async fn settings_schema(State(settings): State<Arc<SettingsService>>) -> ApiResult {
-    let path = settings
-        .config()
-        .config_path()
-        .to_string_lossy()
-        .into_owned();
+async fn settings_schema(State(config): State<Arc<ConfigService>>) -> ApiResult {
+    let path = config.config_path().to_string_lossy().into_owned();
     let version = option_env!("WING_BUILD_VERSION")
         .filter(|v| !v.is_empty())
         .unwrap_or(match env!("CARGO_PKG_VERSION") {
             "0.0.0" => "dev",
             version => version,
         });
-    let response = settings
-        .read(move || {
+    let response = config
+        .work(move || {
             let mut schema = catalog::schema();
             schema.insert("config_path".into(), path.into());
             schema.insert("version".into(), version.into());
@@ -188,23 +202,23 @@ async fn settings_schema(State(settings): State<Arc<SettingsService>>) -> ApiRes
     Ok(response)
 }
 
-async fn settings_get(State(settings): State<Arc<SettingsService>>) -> ApiResult {
-    settings_read(settings, true).await
+async fn settings_get(State(config): State<Arc<ConfigService>>) -> ApiResult {
+    settings_read(config, true).await
 }
 
-async fn settings_status(State(settings): State<Arc<SettingsService>>) -> ApiResult {
-    settings_read(settings, false).await
+async fn settings_status(State(config): State<Arc<ConfigService>>) -> ApiResult {
+    settings_read(config, false).await
 }
 
-async fn settings_read(settings: Arc<SettingsService>, include_values: bool) -> ApiResult {
-    let service = settings.clone();
-    let response = settings.read(move || {
-        let Disk { raw, fingerprint, mut problems, .. } = Disk::read(service.config().config_path());
-        let setup = service.setup_problems()?;
-        let setup_mode = setup.is_some();
-        if let Some(boot_problems) = setup {
+async fn settings_read(config: Arc<ConfigService>, include_values: bool) -> ApiResult {
+    let service = config.clone();
+    let response = config.work(move || {
+        let Disk { raw, fingerprint, mut problems, .. } = Disk::read(service.config_path());
+        let (mode, last_failure) = service.settings_diagnostics()?;
+        let setup_mode = matches!(&mode, BootMode::Setup { .. });
+        if let BootMode::Setup { problems: boot_problems, .. } = mode {
             merge_problems(&mut problems, &boot_problems);
-        } else if let Some(failure) = service.last_failure()?
+        } else if let Some(failure) = last_failure
             && failure.fingerprint == fingerprint
         {
             problems.extend(failure.activation);
@@ -213,7 +227,7 @@ async fn settings_read(settings: Arc<SettingsService>, include_values: bool) -> 
             let mut secrets = Document::new();
             let values = catalog::root().masked(raw.as_ref(), "", &mut secrets).unwrap_or_else(|| json!({}));
             encode(&json!({"values": values, "secrets": secrets, "problems": problems, "setup_mode": setup_mode,
-                "fingerprint": fingerprint, "config_path": service.config().config_path().to_string_lossy()}))
+                "fingerprint": fingerprint, "config_path": service.config_path().to_string_lossy()}))
         } else {
             encode(&json!({"valid": !setup_mode && problems.is_empty(), "setup_mode": setup_mode,
                 "problems": problems, "fingerprint": fingerprint}))
@@ -223,7 +237,7 @@ async fn settings_read(settings: Arc<SettingsService>, include_values: bool) -> 
 }
 
 async fn settings_set(
-    State(settings): State<Arc<SettingsService>>,
+    State(config): State<Arc<ConfigService>>,
     headers: HeaderMap,
     body: std::result::Result<Bytes, BytesRejection>,
 ) -> Response {
@@ -234,7 +248,7 @@ async fn settings_set(
     let Some(request) = SetRequest::decode(&body) else {
         return invalid_body("Invalid settings save request");
     };
-    match settings.set(request).await {
+    match config.set(request).await {
         Ok(receipt) => encode(&receipt).unwrap_or_else(|error| ApiError(error).into_response()),
         Err(error) => ApiError(error).into_response(),
     }
@@ -390,9 +404,18 @@ fn optional_integer<'de, D: Deserializer<'de>>(
 
 async fn resolve_agent(
     State(state): State<RouteState>,
+    pinned: Option<Extension<Arc<Snapshot>>>,
     headers: HeaderMap,
     body: std::result::Result<Bytes, BytesRejection>,
 ) -> Response {
+    let service = match state.config() {
+        Ok(service) => service,
+        Err(error) => return ApiError(error).into_response(),
+    };
+    let snapshot = match read_snapshot(&service, pinned) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return operational_error(error),
+    };
     let body = match json_body(&headers, body) {
         Ok(body) => body,
         Err(error) => return error.response(),
@@ -414,10 +437,9 @@ async fn resolve_agent(
             };
         }
     };
-    let service = state.settings.config().clone();
-    match state
-        .settings
-        .read(move || encode(&resolve(&service, state.tools.as_ref(), body)?))
+    let paths = service.clone();
+    match service
+        .work(move || encode(&resolve(&paths, &snapshot, state.tools.as_ref(), body)?))
         .await
     {
         Ok(response) => response,
@@ -470,8 +492,12 @@ fn invalid_utf8_string(raw: &RawValue) -> bool {
     raw.get().starts_with('"') && serde_json::from_str::<String>(raw.get()).is_err()
 }
 
-fn resolve(service: &ConfigService, tools: &dyn ToolExecutor, body: ResolveAgent) -> Result<Value> {
-    let snapshot = service.current()?;
+fn resolve(
+    service: &ConfigService,
+    snapshot: &Snapshot,
+    tools: &dyn ToolExecutor,
+    body: ResolveAgent,
+) -> Result<Value> {
     let template = snapshot.template(body.template.as_deref())?;
     let overrides = body.agent.unwrap_or_default();
     if let Some(effort) = &overrides.effort

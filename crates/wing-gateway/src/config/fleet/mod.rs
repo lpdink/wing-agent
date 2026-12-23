@@ -113,7 +113,7 @@ async fn hosts_method() -> Response {
     response
 }
 
-async fn canonical(request: Request) -> Response {
+pub(super) async fn canonical(request: Request) -> Response {
     if ws::requested(request.headers()) {
         return error_response(StatusCode::FORBIDDEN, None, None);
     }

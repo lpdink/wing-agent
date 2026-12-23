@@ -31,10 +31,13 @@ pub use catalog::Problem;
 pub use reload::{
     ActivationReport, ActiveRuntime, OperationalReload, PendingRuntime, PreparedRuntime,
     RuntimeAssembler, RuntimeConfigSource, RuntimeDrain, RuntimeGate, RuntimeScope,
-    SettingsActivation, SettingsWrite,
+    RuntimeServices, SettingsActivation, SettingsWrite,
 };
 pub use resources::{Resources, RuleFile, Skill};
-pub use routes::{configured_thinking, resolve_template_tools, resolve_tools, routes};
+pub use routes::{
+    configured_thinking, operational_routes, resolve_template_tools, resolve_tools, routes,
+    settings_routes,
+};
 pub use snapshot::{ModelOrigin, RestoredModel, Snapshot};
 
 pub mod reload;
@@ -117,7 +120,6 @@ pub struct ConfigService {
     config_path: PathBuf,
     cwd: PathBuf,
     home: PathBuf,
-    boot_mode: BootMode,
     state: RwLock<reload::State>,
     workers: Arc<Semaphore>,
     control: reload::Control,
@@ -264,8 +266,7 @@ fn boot_with(paths: Paths, cwd: PathBuf, home: PathBuf) -> Boot {
         config_path,
         cwd,
         home,
-        boot_mode: mode.clone(),
-        state: RwLock::new(reload::State::new(current)),
+        state: RwLock::new(reload::State::new(current, mode.clone())),
         workers: Arc::new(Semaphore::new(MAX_BLOCKING_JOBS)),
         control: reload::Control::new(),
     });
@@ -291,40 +292,26 @@ impl ConfigService {
         &self.config_path
     }
 
-    pub fn mode(&self) -> &BootMode {
-        self.current_mode()
+    pub fn mode(&self) -> Result<BootMode> {
+        Ok(self.state.read().map_err(|_| state_error())?.mode.clone())
     }
 
     pub fn current(&self) -> Result<Arc<Snapshot>> {
-        let snapshot = self
-            .state
-            .read()
-            .map_err(|_| state_error())?
-            .snapshot
-            .clone();
-        snapshot.ok_or_else(|| GatewayError::new(ErrorKind::Unavailable, self.setup_detail()))
+        let state = self.state.read().map_err(|_| state_error())?;
+        state.snapshot.clone().ok_or_else(|| {
+            let BootMode::Setup { problems, .. } = &state.mode else {
+                return state_error();
+            };
+            GatewayError::new(ErrorKind::Unavailable, setup_detail(problems))
+        })
     }
 
     pub fn setup_detail(&self) -> String {
-        let BootMode::Setup { problems, .. } = self.mode() else {
-            return String::new();
-        };
-        let mut detail = format!(
-            "网关处于修复模式（配置不可用，共 {} 条问题）：\n",
-            problems.len()
-        );
-        for problem in problems.iter().take(10) {
-            detail.push_str(&format!(
-                "- {}: {}\n",
-                problem.path.as_deref().unwrap_or("<document>"),
-                problem.message
-            ));
+        match self.mode() {
+            Ok(BootMode::Normal) => String::new(),
+            Ok(BootMode::Setup { problems, .. }) => setup_detail(&problems),
+            Err(error) => error.detail,
         }
-        if problems.len() > 10 {
-            detail.push_str(&format!("……另有 {} 条问题。\n", problems.len() - 10));
-        }
-        detail.push_str("运行 `wing` 打开设置面板修复，或 `wing config doctor` 查看详情。");
-        detail
     }
 
     pub async fn reload(self: &Arc<Self>) -> Result<ReloadReport> {
@@ -379,6 +366,29 @@ impl ConfigService {
         })
         .await
     }
+}
+
+fn setup_detail(problems: &[Problem]) -> String {
+    use std::fmt::Write;
+
+    let mut detail = format!(
+        "网关处于修复模式（配置不可用，共 {} 条问题）：\n",
+        problems.len()
+    );
+    for problem in problems.iter().take(10) {
+        writeln!(
+            detail,
+            "- {}: {}",
+            problem.path.as_deref().unwrap_or("<document>"),
+            problem.message
+        )
+        .expect("write to a string");
+    }
+    if problems.len() > 10 {
+        detail.push_str(&format!("……另有 {} 条问题。\n", problems.len() - 10));
+    }
+    detail.push_str("运行 `wing` 打开设置面板修复，或 `wing config doctor` 查看详情。");
+    detail
 }
 
 async fn blocking<T: Send + 'static>(
@@ -569,10 +579,10 @@ fn reload_detail(
     path: &Path,
     problems: &[Problem],
 ) -> String {
+    if empty && reason == Some(BootFailure::Invalid) {
+        return format!("Config file is empty: {}", path.display());
+    }
     let prefix = match reason {
-        Some(BootFailure::Invalid) if empty && problems.iter().all(|p| p.kind == "empty_list") => {
-            "Config file is empty"
-        }
         Some(BootFailure::Invalid) => "Invalid config",
         Some(_) => "Could not read config",
         None => "Could not load prompt commands",
