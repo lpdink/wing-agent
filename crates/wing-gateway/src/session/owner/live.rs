@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -9,7 +9,7 @@ use chrono::{Local, Timelike};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Value, json};
 use tokio::{
-    sync::{Notify, Semaphore, mpsc, watch},
+    sync::{Notify, OnceCell, mpsc, watch},
     task::JoinHandle,
 };
 
@@ -57,6 +57,8 @@ pub(super) struct State {
     pub(super) pending: IndexMap<String, (Document, usize)>,
     pending_bytes: usize,
     pub(super) preparing: Vec<String>,
+    admitting: IndexSet<String>,
+    pub(super) history_cut: Option<Option<String>>,
     pub(super) idle_interrupts: usize,
     pub(super) revision: u64,
     pub(super) recent: IndexSet<String>,
@@ -111,6 +113,8 @@ impl State {
             pending: IndexMap::new(),
             pending_bytes: 0,
             preparing: Vec::new(),
+            admitting: IndexSet::new(),
+            history_cut: None,
             idle_interrupts: 0,
             revision: 0,
             recent: IndexSet::new(),
@@ -162,7 +166,10 @@ impl State {
     }
 
     pub(super) fn check_request_id(&self, request_id: &str) -> Result<()> {
-        if self.recent.contains(request_id) || self.pending.contains_key(request_id) {
+        if self.recent.contains(request_id)
+            || self.pending.contains_key(request_id)
+            || self.admitting.contains(request_id)
+        {
             return Err(error(
                 ErrorKind::InvalidInput,
                 "request_id already used in this session",
@@ -298,6 +305,27 @@ fn input_size(message: &InboundMessage) -> usize {
             .sum::<usize>()
 }
 
+pub(super) struct InputClaim {
+    id: String,
+    state: Arc<Mutex<State>>,
+}
+
+impl InputClaim {
+    pub(super) fn register(owner: &Arc<Mutex<State>>, state: &mut State, id: &str) -> Self {
+        state.admitting.insert(id.into());
+        Self {
+            id: id.into(),
+            state: owner.clone(),
+        }
+    }
+}
+
+impl Drop for InputClaim {
+    fn drop(&mut self) {
+        self.state.lock().unwrap().admitting.shift_remove(&self.id);
+    }
+}
+
 struct Inbox(Arc<Mutex<State>>);
 struct Batch {
     state: Arc<Mutex<State>>,
@@ -407,17 +435,27 @@ impl Drop for Batch {
 #[derive(Clone)]
 pub(super) enum Delivery {
     Event(Event),
-    Refresh(Event, Arc<Snapshot>, usize),
+    Refresh(Arc<Refresh>),
 }
 
 impl Delivery {
     fn size(&self) -> usize {
         match self {
             Self::Event(event) => document_size(&event.fields) + 128,
-            Self::Refresh(_, _, bytes) => *bytes,
+            Self::Refresh(refresh) => refresh.bytes,
         }
     }
 }
+
+pub(super) struct Refresh {
+    pub(super) event: Event,
+    pub(super) snapshot: Arc<Snapshot>,
+    pub(super) tools: Vec<String>,
+    pub(super) frame: OnceCell<Event>,
+    bytes: usize,
+}
+
+type Control = Arc<Mutex<Arc<dyn AgentControl>>>;
 
 pub(super) struct Bus {
     pub(super) subscribers: Hub<Delivery, Filter>,
@@ -425,6 +463,7 @@ pub(super) struct Bus {
     list: Arc<ListHub>,
     id: String,
     wake: mpsc::Sender<WakeSignal>,
+    control: OnceLock<Control>,
 }
 
 pub(super) fn changed(hub: &ListHub, id: &str) {
@@ -439,6 +478,47 @@ impl Bus {
     pub(super) fn send(&self, audience: &Audience, event: Event) {
         let kind = event.kind.clone();
         self.send_delivery(audience, &kind, Delivery::Event(event));
+    }
+
+    pub(super) fn install_control(&self, control: Arc<dyn AgentControl>) -> Control {
+        let control = Arc::new(Mutex::new(control));
+        self.control.get_or_init(|| control.clone()).clone()
+    }
+
+    fn refresh(&self, audience: &Audience, state: &State, event: Event) {
+        if !self.subscribers.has_subscribers() {
+            return;
+        }
+        let tools = self
+            .control
+            .get()
+            .and_then(|control| control.lock().unwrap().request_snapshot().ok())
+            .map_or_else(
+                || state.settings.tool_refs.clone(),
+                |snapshot| {
+                    snapshot
+                        .prefix
+                        .tools
+                        .iter()
+                        .map(|tool| tool.effective_llm_name().to_owned())
+                        .collect()
+                },
+            );
+        let refresh = Arc::new(Refresh {
+            event,
+            snapshot: Arc::new(Snapshot::capture(state)),
+            tools,
+            frame: OnceCell::new(),
+            bytes: state
+                .pending_bytes
+                .saturating_add(state.live_bytes)
+                .saturating_add(1024),
+        });
+        self.send_delivery(
+            audience,
+            "session_history_refreshed",
+            Delivery::Refresh(refresh),
+        );
     }
 
     fn send_delivery(&self, audience: &Audience, kind: &str, delivery: Delivery) {
@@ -477,14 +557,7 @@ impl EventSink for Bus {
         state.revision = state.revision.wrapping_add(1);
         if event.kind == "session_history_refreshed" && event.fields.is_empty() {
             state.clear_stream();
-            if self.subscribers.has_subscribers() {
-                let bytes = state.pending_bytes.saturating_mul(6) + 256;
-                self.send_delivery(
-                    &audience,
-                    "session_history_refreshed",
-                    Delivery::Refresh(event, Arc::new(Snapshot::capture(&state)), bytes),
-                );
-            }
+            self.refresh(&audience, &state, event);
             return Ok(());
         }
         let status = state.status();
@@ -508,6 +581,29 @@ impl EventSink for Bus {
         } else {
             None
         };
+        if matches!(event.kind.as_str(), "tool_call" | "ask")
+            && state.assistant.is_none()
+            && state
+                .active
+                .as_ref()
+                .is_some_and(|active| active.request == event.request_id)
+            && let Some(control) = self.control.get()
+        {
+            let control = control.lock().unwrap().clone();
+            if let Some(draft) = terminals::tool_draft(control.live_snapshot().blocks)
+                && state.reserve_snapshot(document_size(&draft))
+            {
+                if let Some(blocks) = draft.get("content_blocks").and_then(Value::as_array) {
+                    for id in blocks
+                        .iter()
+                        .filter_map(|block| block.get("id").and_then(Value::as_str))
+                    {
+                        state.tools.shift_remove(id);
+                    }
+                }
+                state.assistant = Some(Arc::new(draft));
+            }
+        }
         match event.kind.as_str() {
             "ask_settled" => {
                 if let Some(id) = str_field(&event.fields, "tool_call_id") {
@@ -647,10 +743,9 @@ pub(super) struct Live {
     pub(super) state: Arc<Mutex<State>>,
     pub(super) log: Arc<ObservedLog>,
     pub(super) files: Arc<dyn SessionFiles>,
-    pub(super) control: Mutex<Arc<dyn AgentControl>>,
+    pub(super) control: Control,
     pub(super) agent: tokio::sync::Mutex<Option<Box<dyn Agent>>>,
     pub(super) gate: Arc<Gate>,
-    pub(super) feedback: Semaphore,
     pub(super) bus: Arc<Bus>,
     pub(super) stop: CancellationToken,
     pub(super) ready: Notify,
@@ -675,6 +770,7 @@ impl Live {
             list,
             id,
             wake,
+            control: OnceLock::new(),
         })
     }
 
@@ -705,12 +801,19 @@ impl Live {
             .await
         {
             if err.kind == ErrorKind::WriteUncertain {
-                {
+                let dropped = {
                     let mut state = self.state.lock().unwrap();
                     state.fenced = true;
                     state.metadata_fenced = true;
-                }
+                    state.dirty = true;
+                    if state.active.is_none() {
+                        state.drop_queue()
+                    } else {
+                        Vec::new()
+                    }
+                };
                 self.log.fence_metadata().await;
+                self.report_dropped("", dropped);
             }
             return Err(err);
         }
@@ -924,6 +1027,7 @@ impl Live {
             }
             self.bus.send(&Audience::Session, notice);
             self.report_dropped(request, late);
+            self.refresh_fenced(request);
             if let Some(ops) = &self.ops {
                 ops.metrics.interrupted();
             }
@@ -1003,6 +1107,7 @@ impl Live {
         if let Some(event) = &mut report {
             let _ = self.persist_report(event).await;
         }
+        let mut settlement_error = None;
         let mut done = event(self.id(), &result.request_id, "done", Document::new(), true);
         if let Err(err) = self.persist_event(&done).await {
             let detail = format!("could not commit session done: {err}");
@@ -1020,18 +1125,9 @@ impl Live {
             } else {
                 *errors = json!([detail]);
             }
-            if let Some(event) = &mut report {
-                event.fields.entry("message").and_modify(|message| {
-                    *message = format!("{}. {detail}", message.as_str().unwrap_or_default()).into()
-                });
-                event.uuid = None;
-            } else {
-                report = Some(terminals::error_event(
-                    self.id(),
-                    &result.request_id,
-                    detail,
-                ));
-            }
+            let mut diagnostic = terminals::error_event(self.id(), &result.request_id, detail);
+            diagnostic.uuid = None;
+            settlement_error = Some(diagnostic);
         }
         let end = now();
         let subtype = str_field(&result.fields, "subtype").unwrap_or("success");
@@ -1066,7 +1162,11 @@ impl Live {
         if let Some(report) = report {
             self.bus.send(&Audience::Session, report);
         }
+        if let Some(error) = settlement_error {
+            self.bus.send(&Audience::Session, error);
+        }
         self.bus.send(&Audience::Session, done);
+        self.refresh_fenced(&result.request_id);
         if let Some(ops) = &self.ops {
             let elapsed = result
                 .fields
@@ -1106,12 +1206,32 @@ impl Live {
         );
     }
 
+    fn refresh_fenced(&self, request: &str) {
+        let state = self.state.lock().unwrap();
+        if state.fenced {
+            let frame = event(
+                self.id(),
+                request,
+                "session_history_refreshed",
+                Document::new(),
+                false,
+            );
+            self.bus.refresh(&Audience::Session, &state, frame);
+        }
+    }
+
     fn complete_state(&self) -> Vec<String> {
         let mut state = self.state.lock().unwrap();
-        let dropped = state
+        let mut dropped = state
             .active
             .take()
             .map_or_else(Vec::new, |active| active.dropped);
+        if state.fenced {
+            dropped.extend(state.drop_queue());
+            for id in state.preparing.clone() {
+                state.remove_pending(&id);
+            }
+        }
         state.asks.clear();
         state.clear_stream();
         state.touched = Instant::now();

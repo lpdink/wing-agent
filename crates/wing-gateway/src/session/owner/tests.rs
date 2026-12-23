@@ -57,6 +57,7 @@ struct Faults {
     fail_aux: AtomicBool,
     fail_append: AtomicBool,
     fail_done: AtomicBool,
+    unknown_done: AtomicBool,
     commit_then_uncertain: AtomicBool,
     slow_append: Mutex<Option<String>>,
     slow_save: Mutex<Option<String>>,
@@ -161,6 +162,12 @@ impl HistoryLog for DiskLog {
             return Err(error(
                 ErrorKind::Unavailable,
                 "injected done append failure",
+            ));
+        }
+        if kind == Some("done") && self.faults.unknown_done.swap(false, Ordering::Relaxed) {
+            return Err(error(
+                ErrorKind::WriteUncertain,
+                "injected unknown done append",
             ));
         }
         let committed_uncertain = self

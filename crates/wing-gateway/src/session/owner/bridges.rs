@@ -82,8 +82,8 @@ impl crate::tools::SessionYolo for Sessions {
         self.admit(cancel, true, move |core, cancel| async move {
             let live = core.require_live(&context.session_id, &cancel).await?;
             let _gate = live.gate.lock(&cancel).await?;
-            let mut meta = {
-                let state = live.state.lock().unwrap();
+            {
+                let mut state = live.state.lock().unwrap();
                 state.require_open()?;
                 if !state.active.as_ref().is_some_and(|active| {
                     active.request == context.request_id && !active.cancel.is_cancelled()
@@ -96,12 +96,6 @@ impl crate::tools::SessionYolo for Sessions {
                 if state.settings.yolo {
                     return Ok(());
                 }
-                (*state.meta).clone()
-            };
-            meta.insert("yolo".into(), true.into());
-            live.save(meta).await?;
-            {
-                let mut state = live.state.lock().unwrap();
                 state.settings.yolo = true;
                 state.apply_permission = true;
             }

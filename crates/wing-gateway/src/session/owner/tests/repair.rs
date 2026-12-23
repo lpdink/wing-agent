@@ -91,7 +91,7 @@ async fn interrupt_during_done_write_reports_late_dropped_request() {
 }
 
 #[tokio::test]
-async fn confirmed_recovery_does_not_restore_recent_ids() {
+async fn unconfirmed_physical_tail_is_excluded_after_reopen() {
     let f = Fixture::new();
     let sessions = f.sessions();
     f.create(&sessions, "uncertain").await;
@@ -112,23 +112,30 @@ async fn confirmed_recovery_does_not_restore_recent_ids() {
     let resumed = f.sessions();
     let mut watch = f.sub(&resumed, "uncertain", true).await;
     let sync = take(&mut watch, "sync_session").await;
-    assert_eq!(sync.fields["messages"][0]["content"], "kept on disk");
+    assert_eq!(sync.fields["messages"], json!([]));
     assert!(
-        !f.root
+        f.root
             .path()
             .join("uncertain/owner_history_uncertain")
             .exists()
     );
-    f.send(&resumed, "uncertain", "same-id", "new turn with same id")
-        .await
-        .unwrap();
-    assert_eq!(take(&mut watch, "done").await.request_id, "same-id");
+    let active = resumed.core.live("uncertain").unwrap();
+    assert!(
+        active
+            .log
+            .records(f.cancel.child_token())
+            .await
+            .unwrap()
+            .next()
+            .await
+            .is_none()
+    );
     assert_eq!(
-        f.send(&resumed, "uncertain", "same-id", "duplicate while loaded")
+        f.send(&resumed, "uncertain", "same-id", "unproven")
             .await
             .unwrap_err()
             .kind,
-        ErrorKind::InvalidInput
+        ErrorKind::WriteUncertain
     );
     resumed.shutdown().await.unwrap();
 }
@@ -147,12 +154,9 @@ async fn terminal_append_failure_reports_error_and_never_wakes_success() {
     assert_eq!(result.fields["subtype"], "error_during_execution");
     assert_eq!(result.fields["is_error"], true);
     assert!(!result.fields.contains_key("result"));
-    assert!(
-        take(&mut watch, "error").await.fields["message"]
-            .as_str()
-            .unwrap()
-            .contains("done")
-    );
+    let error = take(&mut watch, "error").await;
+    assert!(error.fields["message"].as_str().unwrap().contains("done"));
+    assert_eq!(error.uuid, None);
     assert_eq!(take(&mut watch, "done").await.uuid, None);
     sessions.shutdown().await.unwrap();
     let original =
@@ -650,7 +654,14 @@ async fn metadata_unknown_admission_never_replaces_existing_metadata() {
         live.log.delete_aux("other", token).await.unwrap_err().kind,
         ErrorKind::WriteUncertain
     );
-    assert!(sessions.release(id, token).await.unwrap().0);
+    assert_eq!(
+        sessions.release(id, token).await.unwrap_err().kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(
+        sessions.shutdown().await.unwrap_err().kind,
+        ErrorKind::WriteUncertain
+    );
     let resumed = f.sessions();
     let _watch = f.sub(&resumed, id, true).await;
     assert_eq!(
@@ -665,8 +676,10 @@ async fn metadata_unknown_admission_never_replaces_existing_metadata() {
         .unwrap()
         .unwrap();
     assert_eq!(meta["session_name"], "committed name");
-    resumed.shutdown().await.unwrap();
-    sessions.shutdown().await.unwrap();
+    assert_eq!(
+        resumed.shutdown().await.unwrap_err().kind,
+        ErrorKind::WriteUncertain
+    );
 }
 
 #[tokio::test]
@@ -705,4 +718,113 @@ async fn failed_recovery_marker_blocks_reopening_same_owner_process() {
         sessions.shutdown().await.unwrap_err().kind,
         ErrorKind::WriteUncertain
     );
+}
+
+#[tokio::test]
+async fn late_uncertain_terminal_or_metadata_resolves_queued_input_and_refreshes() {
+    for metadata in [false, true] {
+        let f = Fixture::new();
+        let sessions = f.sessions();
+        let sid = "late-fence";
+        f.create(&sessions, sid).await;
+        let mut first = f.sub(&sessions, sid, false).await;
+        let mut second = f.sub(&sessions, sid, false).await;
+        *f.store.faults.slow_append.lock().unwrap() = Some("turn_result".into());
+        f.send(&sessions, sid, "first", "body").await.unwrap();
+        bounded(f.store.faults.entered.notified()).await;
+        f.send(&sessions, sid, "queued", "must be dropped")
+            .await
+            .unwrap();
+        if metadata {
+            f.store.faults.uncertain_save.store(true, Ordering::Relaxed);
+        } else {
+            f.store.faults.unknown_done.store(true, Ordering::Relaxed);
+        }
+        f.store.faults.release.notify_one();
+        for watch in [&mut first, &mut second] {
+            assert_eq!(
+                take(watch, "user_messages_dropped").await.fields["origin_request_ids"],
+                json!(["queued"])
+            );
+            let done = take(watch, "done").await;
+            assert_eq!(done.uuid.is_some(), metadata);
+            let sync = take(watch, "session_history_refreshed").await;
+            assert_eq!(sync.fields["pending_user_messages"], json!([]));
+            assert_eq!(sync.fields["status"], "idle");
+        }
+        drop(first);
+        drop(second);
+        let released = sessions.release(sid, &f.cancel).await;
+        if metadata {
+            assert_eq!(released.unwrap_err().kind, ErrorKind::WriteUncertain);
+            assert_eq!(
+                sessions.shutdown().await.unwrap_err().kind,
+                ErrorKind::WriteUncertain
+            );
+        } else {
+            assert!(released.unwrap().0);
+            sessions.shutdown().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn refresh_shares_a_complete_cut_with_large_pending_across_old_subscribers() {
+    let f = Fixture::new();
+    let sessions = f.sessions();
+    let sid = "large-refresh";
+    f.create(&sessions, sid).await;
+    let mut all = f.sub(&sessions, sid, false).await;
+    let mut watches = Vec::new();
+    for client in ["one", "two"] {
+        watches.push(
+            sessions
+                .subscribe(
+                    SessionSubscription {
+                        session_id: sid.into(),
+                        client_id: client.into(),
+                        replay: false,
+                        kinds: Some(
+                            ["session_history_refreshed".to_owned()]
+                                .into_iter()
+                                .collect(),
+                        ),
+                    },
+                    f.cancel.child_token(),
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    f.send(&sessions, sid, "asking", "ask").await.unwrap();
+    take(&mut all, "ask").await;
+    let large = "x".repeat(3 * 1024 * 1024);
+    f.send(&sessions, sid, "large", &large).await.unwrap();
+    let live = sessions.core.live(sid).unwrap();
+    live.bus
+        .publish(
+            Audience::Session,
+            event(
+                sid,
+                "asking",
+                "session_history_refreshed",
+                Document::new(),
+                false,
+            ),
+        )
+        .unwrap();
+    for watch in &mut watches {
+        let refresh = take(watch, "session_history_refreshed").await;
+        assert!(refresh.fields["agent"].is_object());
+        assert_eq!(refresh.fields["name"], "ask");
+        assert_eq!(
+            refresh.fields["pending_user_messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .len(),
+            large.len()
+        );
+    }
+    sessions.interrupt(sid, &f.cancel).await.unwrap();
+    sessions.shutdown().await.unwrap();
 }

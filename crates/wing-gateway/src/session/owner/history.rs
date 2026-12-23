@@ -94,26 +94,35 @@ impl ObservedLog {
         cancel: &CancellationToken,
     ) -> Result<()> {
         if let Some(marker) = log.read_aux(HISTORY_FENCE, cancel).await? {
-            let proven = marker
-                .get("records")
-                .and_then(Value::as_array)
-                .is_some_and(|records| {
-                    !records.is_empty()
-                        && records.iter().all(|id| {
-                            id.as_str()
-                                .is_some_and(|id| state.history.get(id).is_some())
-                        })
-                });
-            if proven {
-                log.delete_aux(HISTORY_FENCE, cancel).await?;
-            } else {
-                state.fenced = true;
-                state.history_marker = true;
-            }
-        }
-        if log.read_aux(METADATA_FENCE, cancel).await?.is_some() {
-            state.metadata_fenced = true;
+            let confirmed = str_field(&marker, "confirmed_tip")
+                .filter(|id| state.history.get(id).is_some())
+                .map(str::to_owned);
+            state.tip = confirmed.clone();
+            state.history_cut = Some(confirmed);
             state.fenced = true;
+            state.history_marker = true;
+        }
+        match Self::check_metadata_write(log, cancel).await {
+            Ok(()) => {}
+            Err(err) if err.kind == ErrorKind::WriteUncertain => {
+                state.metadata_fenced = true;
+                state.fenced = true;
+                state.dirty = true;
+            }
+            Err(err) => return Err(err),
+        }
+        Ok(())
+    }
+
+    pub(super) async fn check_metadata_write(
+        log: &dyn HistoryLog,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        if log.read_aux(METADATA_FENCE, cancel).await?.is_some() {
+            return Err(error(
+                ErrorKind::WriteUncertain,
+                "session metadata requires recovery",
+            ));
         }
         Ok(())
     }
@@ -137,16 +146,22 @@ impl ObservedLog {
     }
 
     async fn record_fence(&self, key: &str, records: Vec<String>) {
-        if let Ok(state) = self.state()
+        let confirmed = if let Ok(state) = self.state()
             && key == HISTORY_FENCE
         {
-            state.lock().unwrap().history_marker = true;
-        }
+            let mut state = state.lock().unwrap();
+            state.history_marker = true;
+            let confirmed = state.tip.clone();
+            state.history_cut = Some(confirmed.clone());
+            confirmed
+        } else {
+            None
+        };
         if let Err(err) = self
             .storage
             .write_aux(
                 key,
-                object(json!({"records":records,"generation":self.generation.number})),
+                object(json!({"records":records,"generation":self.generation.number,"confirmed_tip":confirmed})),
                 &CancellationToken::new(),
             )
             .await
@@ -266,7 +281,23 @@ fn is_input(record: &Document) -> bool {
 #[async_trait]
 impl HistoryLog for ObservedLog {
     async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
-        self.storage.records(cancel).await
+        let cutoff = self.state()?.lock().unwrap().history_cut.clone();
+        let Some(cutoff) = cutoff else {
+            return self.storage.records(cancel).await;
+        };
+        let Some(tip) = cutoff else {
+            return Ok(Box::pin(futures_util::stream::empty()));
+        };
+        let mut source = self.storage.records(cancel).await?;
+        Ok(Box::pin(async_stream::try_stream! {
+            while let Some(record) = source.next().await {
+                let record = record?;
+                let last = str_field(&record,"uuid") == Some(&tip);
+                yield record;
+                if last { return; }
+            }
+            Err(error(ErrorKind::WriteUncertain,"confirmed history prefix is no longer readable"))?;
+        }))
     }
 
     async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {

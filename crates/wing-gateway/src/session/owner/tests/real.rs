@@ -357,6 +357,10 @@ async fn native_ask_limit_and_permission_change_clear_committed_draft() {
     let sync = take(&mut midturn, "sync_session").await;
     assert_eq!(sync.fields["status"], "waiting");
     assert_eq!(sync.fields["uncommitted"]["content"], "tool prelude");
+    assert_eq!(
+        sync.fields["uncommitted"]["tool_calls"][0]["id"],
+        "ask-real"
+    );
     let err =
         crate::tools::SessionYolo::enable(owner.as_ref(), &context(id, "wrong-turn"), &f.cancel)
             .await
@@ -414,6 +418,20 @@ async fn native_ask_limit_and_permission_change_clear_committed_draft() {
     worker.await.unwrap().unwrap();
     reads.shutdown.shutdown().await.unwrap();
     owner.shutdown().await.unwrap();
+    let cold = f.owner(f.agents.clone());
+    let _watch = f.sub(&cold, id).await;
+    assert!(
+        !cold
+            .core
+            .live(id)
+            .unwrap()
+            .state
+            .lock()
+            .unwrap()
+            .settings
+            .yolo
+    );
+    cold.shutdown().await.unwrap();
     f.close().await;
 }
 

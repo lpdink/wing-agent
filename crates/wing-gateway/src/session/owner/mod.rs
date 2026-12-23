@@ -36,7 +36,7 @@ use crate::session::api::CreateSession;
 
 use self::{
     history::{History, ObservedLog},
-    live::{Delivery, Filter, ListHub, Live, State, event},
+    live::{Delivery, Filter, InputClaim, ListHub, Live, State, event},
     metadata::{
         new_id, now, object, put, str_field, template_settings, title_line, valid_id,
         validate_request_id,
@@ -339,16 +339,14 @@ impl Core {
         let raw_log = resolved.store.open_log(&resolved.entry, cancel).await?;
         let files = resolved.store.files(&resolved.entry, cancel).await?;
         let (history, tip) = History::load(&*raw_log, cancel.child_token()).await?;
-        let stats = if tip.is_some() {
-            let (history, tip) = (history.clone(), tip.clone());
-            self.project(cancel, move || projection::cold_stats(&history, tip))
-                .await?
-        } else {
-            Document::new()
-        };
         let mut state = State::new(meta.clone(), settings.clone(), history, tip);
-        state.stats = stats;
         ObservedLog::recover(&*raw_log, &mut state, cancel).await?;
+        if state.tip.is_some() {
+            let (history, tip) = (state.history.clone(), state.tip.clone());
+            state.stats = self
+                .project(cancel, move || projection::cold_stats(&history, tip))
+                .await?;
+        }
         if creating {
             state.require_open()?;
         }
@@ -384,10 +382,9 @@ impl Core {
             state,
             log,
             files,
-            control: Mutex::new(control),
+            control: bus.install_control(control),
             agent: tokio::sync::Mutex::new(Some(agent)),
             gate,
-            feedback: Semaphore::new(1),
             bus,
             stop: self.stop.child_token(),
             ready: Notify::new(),
@@ -636,10 +633,11 @@ impl SessionPort for Sessions {
                         MessageSender::User
                     });
                 }
-                let original = {
-                    let state = live.state.lock().unwrap();
+                let (original, _claim) = {
+                    let mut state = live.state.lock().unwrap();
                     state.preflight(&message)?;
-                    state.meta.clone()
+                    let claim = InputClaim::register(&live.state,&mut state,&message.context.request_id);
+                    (state.meta.clone(),claim)
                 };
                 let mut meta = (*original).clone();
                 validate_media(&live, &message, &cancel).await?;
@@ -650,10 +648,6 @@ impl SessionPort for Sessions {
                     ));
                 }
                 let request_id = message.context.request_id.clone();
-                live.bus.send(
-                    &Audience::Session,
-                    event(live.id(), &request_id, "delivered", Document::new(), false),
-                );
                 if str_field(&meta, "session_name").is_none()
                     && matches!(
                         message.sender,
@@ -671,6 +665,7 @@ impl SessionPort for Sessions {
                 let admitted = {
                     let mut state = live.state.lock().unwrap();
                     state.require_open().map(|()| {
+                        live.bus.send(&Audience::Session, event(live.id(), &request_id, "delivered", Document::new(), false));
                         let queued = state.enqueue(message);
                         state.touched = std::time::Instant::now();
                         live.bus.send(
@@ -803,16 +798,29 @@ impl SessionPort for Sessions {
                 async move {
                     match item? {
                         Delivery::Event(event) => Ok(event),
-                        Delivery::Refresh(mut event, snapshot, _) => {
-                            core.project(&cancel, move || {
-                                let id = event.session_id.as_deref().unwrap_or_default();
-                                let mut snapshot = snapshot.initial(id, Vec::new(), true).remove(0);
-                                snapshot.fields.shift_remove("agent");
-                                snapshot.fields.shift_remove("name");
-                                event.fields = snapshot.fields;
-                                event
-                            })
-                            .await
+                        Delivery::Refresh(refresh) => {
+                            let captured = refresh.clone();
+                            refresh
+                                .frame
+                                .get_or_try_init(|| {
+                                    core.project(&cancel, move || {
+                                        let id = captured
+                                            .event
+                                            .session_id
+                                            .as_deref()
+                                            .unwrap_or_default();
+                                        let mut snapshot = captured
+                                            .snapshot
+                                            .initial(id, captured.tools.clone(), true)
+                                            .remove(0);
+                                        snapshot.kind.clone_from(&captured.event.kind);
+                                        snapshot.request_id.clone_from(&captured.event.request_id);
+                                        snapshot.created_at = captured.event.created_at;
+                                        snapshot
+                                    })
+                                })
+                                .await
+                                .cloned()
                         }
                     }
                 }
@@ -897,22 +905,25 @@ impl Core {
                 .await?;
             live
         };
-        let _feedback = live.feedback.try_acquire().map_err(|_| {
-            error(
-                ErrorKind::Conflict,
-                "another feedback answer is being processed",
-            )
-        })?;
         let tool_call_id = message.tool_call_id.clone().unwrap_or_default();
         {
             let state = live.state.lock().unwrap();
-            state.check_request_id(&message.context.request_id)?;
             if !state.asks.contains(&tool_call_id) {
                 return Err(inactive_feedback());
             }
             state.require_open()?;
+            state.check_request_id(&message.context.request_id)?;
         }
         validate_media(&live, &message, cancel).await?;
+        let claim = {
+            let mut state = live.state.lock().unwrap();
+            if !state.asks.contains(&tool_call_id) {
+                return Err(inactive_feedback());
+            }
+            state.require_open()?;
+            state.check_request_id(&message.context.request_id)?;
+            InputClaim::register(&live.state, &mut state, &message.context.request_id)
+        };
         let control = live.control.lock().unwrap().clone();
         let request_id = message.context.request_id.clone();
         let origin = message.origin_session_id.clone();
@@ -952,6 +963,7 @@ impl Core {
                 err
             }
         })?;
+        drop(claim);
         self.audit_feedback(live.id(), tool_call_id, origin, sender);
         let _gate = live.gate.serial.lock().await;
         let mut meta = (*live.state.lock().unwrap().meta).clone();
