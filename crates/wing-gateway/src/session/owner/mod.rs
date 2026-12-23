@@ -605,9 +605,12 @@ impl Core {
     }
 }
 
-#[async_trait]
-impl SessionPort for Sessions {
-    async fn post(&self, mut message: InboundMessage, cancel: &CancellationToken) -> Result<()> {
+impl Sessions {
+    async fn post_message(
+        &self,
+        mut message: InboundMessage,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         validate_request_id(&message.context.request_id)?;
         if let Some(origin) = &message.origin_session_id
             && (!valid_id(origin) || origin.contains(['\u{85}', '\u{2028}', '\u{2029}']))
@@ -687,7 +690,7 @@ impl SessionPort for Sessions {
         .await
     }
 
-    async fn interrupt(&self, session_id: &str, cancel: &CancellationToken) -> Result<()> {
+    async fn interrupt_session(&self, session_id: &str, cancel: &CancellationToken) -> Result<()> {
         let id = session_id.to_owned();
         self.admit(cancel, true, move |core, cancel| async move {
             let live = core.require_live(&id, &cancel).await?;
@@ -750,7 +753,7 @@ impl SessionPort for Sessions {
         .await
     }
 
-    async fn subscribe(
+    async fn subscribe_session(
         &self,
         request: SessionSubscription,
         cancel: CancellationToken,
@@ -975,9 +978,8 @@ impl Core {
     }
 }
 
-#[async_trait]
-impl SessionAccess for Sessions {
-    async fn resources(
+impl Sessions {
+    async fn session_resources(
         &self,
         session_id: &str,
         cancel: &CancellationToken,
@@ -1005,9 +1007,8 @@ impl SessionAccess for Sessions {
     }
 }
 
-#[async_trait]
-impl WakeSessions for Sessions {
-    async fn state(
+impl Sessions {
+    async fn wake_state(
         &self,
         session_id: &str,
         cancel: &CancellationToken,
@@ -1037,7 +1038,7 @@ impl WakeSessions for Sessions {
         })
     }
 
-    async fn deliver(&self, wake: WakeDelivery, cancel: &CancellationToken) -> Result<()> {
+    async fn deliver_wake(&self, wake: WakeDelivery, cancel: &CancellationToken) -> Result<()> {
         self.post(
             InboundMessage {
                 context: RequestContext {
@@ -1057,9 +1058,8 @@ impl WakeSessions for Sessions {
     }
 }
 
-#[async_trait]
-impl Shutdown for Sessions {
-    async fn shutdown(&self) -> Result<()> {
+impl Sessions {
+    async fn stop_sessions(&self) -> Result<()> {
         let _guard = self.core.shutdown.lock().await;
         {
             let _admission = self.core.admission.lock().unwrap();
@@ -1088,5 +1088,54 @@ impl Shutdown for Sessions {
             result = result.and(closed);
         }
         result
+    }
+}
+
+#[async_trait]
+impl SessionPort for Sessions {
+    async fn post(&self, message: InboundMessage, cancel: &CancellationToken) -> Result<()> {
+        self.post_message(message, cancel).await
+    }
+    async fn interrupt(&self, session_id: &str, cancel: &CancellationToken) -> Result<()> {
+        self.interrupt_session(session_id, cancel).await
+    }
+    async fn subscribe(
+        &self,
+        request: SessionSubscription,
+        cancel: CancellationToken,
+    ) -> Result<EventSubscription> {
+        self.subscribe_session(request, cancel).await
+    }
+}
+
+#[async_trait]
+impl SessionAccess for Sessions {
+    async fn resources(
+        &self,
+        session_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<SessionResources> {
+        self.session_resources(session_id, cancel).await
+    }
+}
+
+#[async_trait]
+impl WakeSessions for Sessions {
+    async fn state(
+        &self,
+        session_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<WakeSessionState> {
+        self.wake_state(session_id, cancel).await
+    }
+    async fn deliver(&self, wake: WakeDelivery, cancel: &CancellationToken) -> Result<()> {
+        self.deliver_wake(wake, cancel).await
+    }
+}
+
+#[async_trait]
+impl Shutdown for Sessions {
+    async fn shutdown(&self) -> Result<()> {
+        self.stop_sessions().await
     }
 }

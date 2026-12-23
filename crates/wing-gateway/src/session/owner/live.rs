@@ -333,12 +333,8 @@ struct Batch {
     settled: bool,
 }
 
-#[async_trait]
-impl TurnInbox for Inbox {
-    async fn try_reserve(
-        &mut self,
-        cancel: &CancellationToken,
-    ) -> Result<Option<Box<dyn SteerBatch>>> {
+impl Inbox {
+    fn reserve(&mut self, cancel: &CancellationToken) -> Result<Option<Box<dyn SteerBatch>>> {
         let mut state = self.0.lock().unwrap();
         if cancel.is_cancelled() {
             return Err(error(ErrorKind::Cancelled, "steer cancelled"));
@@ -361,12 +357,8 @@ impl TurnInbox for Inbox {
     }
 }
 
-#[async_trait]
-impl SteerBatch for Batch {
-    fn messages(&self) -> &[InboundMessage] {
-        &self.messages
-    }
-    async fn settle(mut self: Box<Self>, disposition: SteerDisposition) -> Result<()> {
+impl Batch {
+    fn finish(&mut self, disposition: SteerDisposition) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         let committed = self
             .messages
@@ -414,6 +406,26 @@ impl SteerBatch for Batch {
         }
         self.settled = true;
         Ok(())
+    }
+}
+
+#[async_trait]
+impl TurnInbox for Inbox {
+    async fn try_reserve(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Box<dyn SteerBatch>>> {
+        self.reserve(cancel)
+    }
+}
+
+#[async_trait]
+impl SteerBatch for Batch {
+    fn messages(&self) -> &[InboundMessage] {
+        &self.messages
+    }
+    async fn settle(mut self: Box<Self>, disposition: SteerDisposition) -> Result<()> {
+        self.finish(disposition)
     }
 }
 

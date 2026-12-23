@@ -539,6 +539,30 @@ async fn owner_admission_checks_precede_side_effects_and_idle_interrupt_is_order
     assert_eq!(result.unwrap_err().kind, ErrorKind::Internal);
     drop(watch);
     assert!(sessions.release(id, &f.cancel).await.unwrap().0);
+    use crate::boundary::session::SessionAccess;
+    let cold = sessions.resources(id, &f.cancel).await.unwrap();
+    assert_eq!(cold.session_id, id);
+    assert!(sessions.core.live(id).is_none());
+    assert_eq!(
+        WakeSessions::state(sessions.as_ref(), id, &f.cancel)
+            .await
+            .unwrap(),
+        WakeSessionState::Live {
+            will_run_again: false
+        }
+    );
+    assert_eq!(
+        WakeSessions::state(sessions.as_ref(), "nonexistent", &f.cancel)
+            .await
+            .unwrap(),
+        WakeSessionState::Missing
+    );
+    let mut bad_origin = input(id, "bad-origin", "text");
+    bad_origin.origin_session_id = Some("/invalid".into());
+    assert_eq!(
+        sessions.post(bad_origin, &f.cancel).await.unwrap_err().kind,
+        ErrorKind::InvalidInput
+    );
     let mut reply = input(id, "cold-ask", "");
     reply.tool_call_id = Some("stale".into());
     assert_eq!(
@@ -572,6 +596,37 @@ async fn owner_admission_checks_precede_side_effects_and_idle_interrupt_is_order
             .kind,
         ErrorKind::SessionArchived
     );
+    assert_eq!(
+        WakeSessions::state(sessions.as_ref(), id, &f.cancel)
+            .await
+            .unwrap(),
+        WakeSessionState::Archived
+    );
+    let gate = sessions.core.gate(id);
+    let held = gate.requests.acquire_many(16).await.unwrap();
+    assert_eq!(
+        gate.lock(&f.cancel).await.unwrap_err().kind,
+        ErrorKind::Overloaded
+    );
+    drop(held);
+    let agent_owned = input("agent", "source", "from peer");
+    f.create(&sessions, "agent").await;
+    let mut watch = f.sub(&sessions, "agent", false).await;
+    sessions
+        .post(
+            InboundMessage {
+                origin_session_id: Some("peer".into()),
+                ..agent_owned
+            },
+            &f.cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        take(&mut watch, "user_message_queued").await.fields["sender"],
+        "agent"
+    );
+    take(&mut watch, "done").await;
     let permits = sessions
         .core
         .requests

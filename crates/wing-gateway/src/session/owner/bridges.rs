@@ -75,9 +75,12 @@ impl Core {
     }
 }
 
-#[async_trait]
-impl crate::tools::SessionYolo for Sessions {
-    async fn enable(&self, context: &RequestContext, cancel: &CancellationToken) -> Result<()> {
+impl Sessions {
+    async fn grant_session_yolo(
+        &self,
+        context: &RequestContext,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         let context = context.clone();
         self.admit(cancel, true, move |core, cancel| async move {
             let live = core.require_live(&context.session_id, &cancel).await?;
@@ -112,5 +115,12 @@ impl crate::tools::SessionYolo for Sessions {
             Ok(())
         })
         .await
+    }
+}
+
+#[async_trait]
+impl crate::tools::SessionYolo for Sessions {
+    async fn enable(&self, context: &RequestContext, cancel: &CancellationToken) -> Result<()> {
+        self.grant_session_yolo(context, cancel).await
     }
 }

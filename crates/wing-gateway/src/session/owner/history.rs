@@ -278,9 +278,8 @@ fn is_input(record: &Document) -> bool {
         && !matches!(str_field(record, "sender"), Some("compaction" | "system"))
 }
 
-#[async_trait]
-impl HistoryLog for ObservedLog {
-    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+impl ObservedLog {
+    async fn confirmed_records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
         let cutoff = self.state()?.lock().unwrap().history_cut.clone();
         let Some(cutoff) = cutoff else {
             return self.storage.records(cancel).await;
@@ -300,50 +299,41 @@ impl HistoryLog for ObservedLog {
         }))
     }
 
+    fn validate_aux_write(&self, key: &str) -> Result<()> {
+        if self.state()?.lock().unwrap().fenced {
+            return Err(error(
+                ErrorKind::WriteUncertain,
+                "session history requires recovery",
+            ));
+        }
+        if matches!(key, HISTORY_FENCE | METADATA_FENCE) {
+            return Err(error(
+                ErrorKind::InvalidInput,
+                "reserved session recovery key",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl HistoryLog for ObservedLog {
+    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+        self.confirmed_records(cancel).await
+    }
     async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
         let _writer = self.writer.lock().await;
         self.append_locked(&*self.state()?, records, cancel).await
     }
-
     async fn read_aux(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Document>> {
         self.storage.read_aux(key, cancel).await
     }
     async fn write_aux(&self, key: &str, data: Document, cancel: &CancellationToken) -> Result<()> {
-        if self
-            .state
-            .upgrade()
-            .is_none_or(|state| state.lock().unwrap().fenced)
-        {
-            return Err(error(
-                ErrorKind::WriteUncertain,
-                "session history requires recovery",
-            ));
-        }
-        if matches!(key, HISTORY_FENCE | METADATA_FENCE) {
-            return Err(error(
-                ErrorKind::InvalidInput,
-                "reserved session recovery key",
-            ));
-        }
+        self.validate_aux_write(key)?;
         self.storage.write_aux(key, data, cancel).await
     }
     async fn delete_aux(&self, key: &str, cancel: &CancellationToken) -> Result<()> {
-        if self
-            .state
-            .upgrade()
-            .is_none_or(|state| state.lock().unwrap().fenced)
-        {
-            return Err(error(
-                ErrorKind::WriteUncertain,
-                "session history requires recovery",
-            ));
-        }
-        if matches!(key, HISTORY_FENCE | METADATA_FENCE) {
-            return Err(error(
-                ErrorKind::InvalidInput,
-                "reserved session recovery key",
-            ));
-        }
+        self.validate_aux_write(key)?;
         self.storage.delete_aux(key, cancel).await
     }
     async fn seal(&self) -> Result<()> {
