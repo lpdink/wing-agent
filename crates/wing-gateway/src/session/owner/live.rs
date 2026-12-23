@@ -35,7 +35,8 @@ use super::{
 use crate::session::api::SessionListChange;
 
 const INBOX_ITEMS: usize = 64;
-const INBOX_BYTES: usize = 4 * 1024 * 1024;
+// A valid 16 MiB HTTP envelope can contain nearly that much ordinary input.
+const INBOX_BYTES: usize = 16 * 1024 * 1024;
 const RECENT_IDS: usize = 1024;
 const SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 
@@ -405,17 +406,27 @@ impl EventSink for Bus {
         let mut state = self.state.lock().unwrap();
         state.touched = Instant::now();
         let status = state.status();
-        let mut handoff = Ok(());
-        match event.kind.as_str() {
-            "ask" => {
-                if let Some(id) = str_field(&event.fields, "tool_call_id") {
-                    state.asks.insert(id.into());
+        let ask = if event.kind == "ask" {
+            let id = str_field(&event.fields, "tool_call_id")
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| error(ErrorKind::Internal, "Ask event missing tool_call_id"))?;
+            let slot = match self.wake.try_reserve() {
+                Ok(slot) => slot,
+                Err(err) => {
+                    let kind = match err {
+                        mpsc::error::TrySendError::Full(()) => ErrorKind::Overloaded,
+                        mpsc::error::TrySendError::Closed(()) => ErrorKind::Unavailable,
+                    };
+                    tracing::error!(session_id = self.id, request_id = %event.request_id, tool_call_id = id, ?kind, "Ask rejected before publication: wake handoff unavailable");
+                    return Err(error(kind, "Ask wake handoff unavailable"));
                 }
-                handoff = self
-                    .wake
-                    .try_send(WakeSignal::Ask(event.clone()))
-                    .map_err(|_| error(ErrorKind::Overloaded, "Ask wake handoff is full"));
-            }
+            };
+            state.asks.insert(id.into());
+            Some((slot, WakeSignal::Ask(event.clone())))
+        } else {
+            None
+        };
+        match event.kind.as_str() {
             "ask_settled" => {
                 if let Some(id) = str_field(&event.fields, "tool_call_id") {
                     state.asks.shift_remove(id);
@@ -532,10 +543,10 @@ impl EventSink for Bus {
         if event.kind != "llm_call_finished" {
             self.send(&audience, event);
         }
-        if let Err(err) = &handoff {
-            tracing::error!(session_id = self.id, %err, "Ask wake handoff failed");
+        if let Some((slot, signal)) = ask {
+            slot.send(signal);
         }
-        handoff
+        Ok(())
     }
 }
 
@@ -693,10 +704,11 @@ impl Live {
                 }
             };
             drop(agent_guard);
-            if let Some(signal) = self.finish_turn(&request_id, outcome).await
-                && self.bus.wake.try_send(signal).is_err()
-            {
-                self.wake_failure("turn wake handoff is full");
+            if let Some(signal) = self.finish_turn(&request_id, outcome).await {
+                // Both the agent guard and the session gate have been released here.
+                if self.bus.wake.send(signal).await.is_err() {
+                    self.wake_failure("turn wake handoff closed before admission");
+                }
             }
         }
     }
@@ -737,16 +749,20 @@ impl Live {
 
     async fn handoff(&self, wake: &dyn WakeEvents, signal: WakeSignal) {
         let cancel = CancellationToken::new();
-        match tokio::time::timeout(Duration::from_secs(5), wake.accept(signal, &cancel)).await {
-            Ok(Ok(())) => {}
-            result => {
-                cancel.cancel();
-                let detail = match result {
-                    Ok(Err(e)) => e.to_string(),
-                    _ => "wake handoff timed out".into(),
-                };
-                self.wake_failure(&detail);
+        let handoff = wake.accept(signal, &cancel);
+        tokio::pin!(handoff);
+        let result = match tokio::time::timeout(Duration::from_secs(5), &mut handoff).await {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::warn!(
+                    session_id = self.id(),
+                    "S8 has not settled the wake handoff after five seconds"
+                );
+                handoff.await
             }
+        };
+        if let Err(err) = result {
+            self.wake_failure(&err.to_string());
         }
     }
 

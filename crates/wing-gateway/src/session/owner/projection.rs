@@ -198,10 +198,10 @@ impl Snapshot {
                     return None;
                 }
                 let content = str_field(record, "content").filter(|s| !s.is_empty())?;
-                Some(json!({"uuid":record.get("uuid"),"content":content.chars().take(100).collect::<String>()}))
+                Some(json!({"uuid":record.get("uuid"),"role":"user","content":content.chars().take(100).collect::<String>()}))
             })
             .collect();
-        targets.push(json!({"uuid":"current","content":"(current)"}));
+        targets.push(json!({"uuid":"current","content":"(current)","role":"user"}));
         object(json!({"targets":targets}))
     }
 

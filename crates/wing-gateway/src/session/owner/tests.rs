@@ -663,6 +663,10 @@ impl Fixture {
         }
     }
     fn sessions(&self) -> Arc<Sessions> {
+        self.sessions_with_wake(self.wake.clone())
+    }
+
+    fn sessions_with_wake(&self, wake: Arc<dyn WakeEvents>) -> Arc<Sessions> {
         new(SessionDependencies {
             file_store: self.store.clone(),
             memory_store: Arc::new(Store {
@@ -673,7 +677,7 @@ impl Fixture {
             agents: self.factory.clone(),
             memory: None,
             cache: Arc::new(Cache),
-            wake: self.wake.clone(),
+            wake,
         })
         .unwrap()
     }
@@ -1538,3 +1542,5 @@ fn metadata_and_history_cover_legacy_projection_and_pending_values() {
     assert_eq!(projected["content"], "reply");
     assert_eq!(default_usage()["turns"], 0);
 }
+
+mod composed;

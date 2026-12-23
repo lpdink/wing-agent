@@ -66,16 +66,18 @@ pub(super) fn validate_title(title: &str) -> Result<()> {
 }
 
 pub(super) fn title_line(text: &str) -> Option<String> {
-    text.lines()
-        .find(|line| !line.trim().is_empty())
-        .map(|line| {
-            line.split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(100)
-                .collect()
-        })
+    let mut words = text
+        .lines()
+        .map(str::split_whitespace)
+        .find(|words| words.clone().next().is_some())?;
+    let first = words.next()?;
+    Some(
+        first
+            .chars()
+            .chain(words.flat_map(|word| std::iter::once(' ').chain(word.chars())))
+            .take(100)
+            .collect(),
+    )
 }
 
 pub(super) fn str_field<'a>(data: &'a Document, key: &str) -> Option<&'a str> {

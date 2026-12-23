@@ -159,11 +159,25 @@ impl SessionHttp for Sessions {
                 .report(&canonical, limit, cancel)
                 .await?
         } else {
-            object(
-                json!({"summary":{"calls":0,"prompt_tokens":0,"cached_tokens":0,"expected_tokens":0,
-                "theory_rate":null,"actual_rate":null,"provider_debt_rate":null},"calls":[],"forks":[]}),
-            )
+            Document::new()
         };
+        let mut summary = object(
+            json!({"calls":0,"prompt_tokens":0,"cached_tokens":0,"expected_tokens":0,
+            "theory_rate":null,"actual_rate":null,"provider_debt_rate":null}),
+        );
+        if let Some(value) = report.shift_remove("summary") {
+            let Value::Object(fields) = value else {
+                return Err(error(
+                    ErrorKind::Internal,
+                    "cache ledger returned an invalid summary",
+                ));
+            };
+            summary.extend(fields);
+        }
+        report.insert("summary".into(), Value::Object(summary));
+        for key in ["calls", "forks"] {
+            report.entry(key.to_owned()).or_insert_with(|| json!([]));
+        }
         report.insert("session_id".into(), id.into());
         Ok(report)
     }
