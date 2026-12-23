@@ -527,7 +527,7 @@ fn resolve(
         .map(ToolDefinition::effective_llm_name)
         .collect::<Vec<_>>();
     names.sort_unstable();
-    let resources = resources::load(
+    let resources = resources::preview(
         &template.skill_patterns,
         &template.rule_patterns,
         body.workspace.as_deref().map(Path::new),

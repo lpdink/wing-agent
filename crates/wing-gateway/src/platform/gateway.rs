@@ -285,13 +285,21 @@ impl RuntimeAssembler for Assembler {
                 GatewayError::new(ErrorKind::Unavailable, "staged runtime is unavailable")
             })?;
         let services = runtime.services.clone();
-        let maintenance = services.operational()?.maintenance.clone();
+        let operational = services.operational()?;
+        operational.ops.audit.verify_start()?;
+        let maintenance = operational.maintenance.clone();
+        let wake = services.wake().clone();
+        let preflight_stop = scope.stop().child_token();
+        let startup = await_preflight(wake.prepare_start(&preflight_stop), &preflight_stop).await?;
         let failed = self.context.background_failed.clone();
-        scope.register_drain(Worker::gated(
+        let wake_stop = CancellationToken::new();
+        let work_stop = wake_stop.clone();
+        scope.register_drain(Worker::spawn(
             "wake",
-            services.wake().clone(),
-            scope.gate(),
+            wake_stop,
             failed.clone(),
+            Some(scope.gate()),
+            async move { wake.run_prepared(work_stop, startup).await },
         ))?;
         scope.register(Arc::new(ArchiveDrain(runtime.sessions.clone())))?;
         let ready = runtime.ready.ready.clone();
@@ -304,15 +312,29 @@ impl RuntimeAssembler for Assembler {
             failed,
             Some(gate),
             async move {
-                tokio::time::timeout(READY_TIMEOUT, services.wait_ready(&work_stop))
-                    .await
-                    .map_err(|_| {
-                        GatewayError::new(ErrorKind::TimedOut, "background readiness timed out")
-                    })??;
+                services.wait_ready(&work_stop).await?;
                 ready.cancel();
                 maintenance.run(work_stop).await
             },
         ))
+    }
+}
+
+async fn await_preflight<T>(
+    work: impl Future<Output = Result<T>>,
+    stop: &CancellationToken,
+) -> Result<T> {
+    tokio::pin!(work);
+    match tokio::time::timeout(READY_TIMEOUT, &mut work).await {
+        Ok(result) => result,
+        Err(_) => {
+            stop.cancel();
+            let _ = work.await;
+            Err(GatewayError::new(
+                ErrorKind::TimedOut,
+                "wake readiness timed out",
+            ))
+        }
     }
 }
 
@@ -630,5 +652,22 @@ mod tests {
         );
         assert!(!failed.is_cancelled());
         worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn timed_out_preflight_cancels_and_joins_without_opening_a_consumer() {
+        let stop = CancellationToken::new();
+        let finished = CancellationToken::new();
+        let result = await_preflight(
+            async {
+                stop.cancelled().await;
+                finished.cancel();
+                Ok(())
+            },
+            &stop,
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind, ErrorKind::TimedOut);
+        assert!(finished.is_cancelled());
     }
 }

@@ -105,6 +105,13 @@ pub trait AgentControl: Send + Sync {
     async fn answer(&self, answer: FeedbackAnswer, cancel: &CancellationToken) -> Result<()>;
     fn live_snapshot(&self) -> StreamSnapshot;
     fn request_snapshot(&self) -> Result<AgentRequestSnapshot>;
+    /// Prepare prompt resources against the current settings for the next turn boundary.
+    async fn refresh_resources(&self, _cancel: &CancellationToken) -> Result<()> {
+        Err(super::GatewayError::new(
+            super::ErrorKind::Unavailable,
+            "resource refresh is unavailable",
+        ))
+    }
 }
 
 pub enum TurnOutcome {

@@ -1622,6 +1622,97 @@ async fn configured_prompt_is_frozen_and_resource_facts_are_projected() {
 }
 
 #[tokio::test]
+async fn resource_refresh_prepares_the_prompt_before_the_next_turn() {
+    struct Resources(AtomicUsize);
+
+    #[async_trait]
+    impl ResourceSource for Resources {
+        type Resources = crate::config::Resources;
+
+        async fn load_resources(
+            self: Arc<Self>,
+            _: Option<std::path::PathBuf>,
+            _: Vec<String>,
+            _: Vec<String>,
+        ) -> Result<Self::Resources> {
+            let sample = self.0.load(Ordering::Relaxed);
+            if sample == 1 {
+                return Err(GatewayError::new(
+                    ErrorKind::Overloaded,
+                    "resource file exceeded the byte limit",
+                ));
+            }
+            let text = format!("rule generation {sample}");
+            let source = crate::boundary::model::CacheSource {
+                path: "rules.md".into(),
+                mtime: None,
+                size: None,
+            };
+            Ok(crate::config::Resources {
+                rules: vec![crate::config::RuleFile {
+                    source: source.clone(),
+                    content: text.clone(),
+                }],
+                skills: vec![crate::config::Skill {
+                    source,
+                    name: "test skill".into(),
+                    description: "one skill".into(),
+                }],
+                rules_prompt: text,
+                skills_prompt: "available skills".into(),
+                skills_info: String::new(),
+            })
+        }
+    }
+
+    let mut fixture = Fixture::new(vec![text("finished")]);
+    let ports = Arc::new(OptionalPorts {
+        path: fixture.temp.path().join("spill.txt"),
+        fail_spill: false,
+    });
+    let resources = Arc::new(Resources(AtomicUsize::new(0)));
+    fixture.factory = with_resources(
+        AgentDependencies {
+            config: Arc::new(Config(object(json!({"steer": true, "retries": 1})))),
+            provider: fixture.provider.clone(),
+            tools: fixture.tools.clone(),
+            cache: ports.clone(),
+            spills: ports,
+        },
+        resources.clone(),
+    );
+    let mut agent = fixture.open(settings()).await;
+    let control = agent.control();
+    let stop = CancellationToken::new();
+    let initial = control.request_snapshot().unwrap();
+    assert!(
+        matches!(&initial.prefix.messages[0].content, ModelContent::System(text) if text.contains("rule generation 0"))
+    );
+    resources.0.store(1, Ordering::Relaxed);
+    assert_eq!(
+        control.refresh_resources(&stop).await.unwrap_err().kind,
+        ErrorKind::Overloaded
+    );
+    resources.0.store(2, Ordering::Relaxed);
+    control.refresh_resources(&stop).await.unwrap();
+    assert_eq!(
+        initial.prefix.cache_parts[2].sha,
+        control.request_snapshot().unwrap().prefix.cache_parts[2].sha
+    );
+    let payload = settled(agent.run_turn(fixture.input("changed"), stop).await);
+    assert_eq!(payload["result"], "finished");
+    let updated = control.request_snapshot().unwrap();
+    assert!(
+        matches!(&updated.prefix.messages[0].content, ModelContent::System(text) if text.contains("rule generation 2"))
+    );
+    assert_ne!(
+        initial.prefix.cache_parts[2].sha,
+        updated.prefix.cache_parts[2].sha
+    );
+    assert_eq!(updated.prefix.cache_parts[3].label, "skills:test skill");
+}
+
+#[tokio::test]
 async fn final_write_failure_does_not_return_settled_payload() {
     let fixture = Fixture::new(vec![text("finished")]);
     *fixture.log.fault.lock().unwrap() = Some(("turn_result", Fault::Rollback));

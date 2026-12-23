@@ -1,9 +1,6 @@
 use std::{
     collections::{BTreeSet, VecDeque},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -616,7 +613,6 @@ pub(super) struct Live {
     pub(super) bus: Arc<Bus>,
     pub(super) stop: CancellationToken,
     pub(super) ready: Notify,
-    pub(super) resources_pending: AtomicBool,
     pub(super) settled: watch::Sender<u64>,
     pub(super) worker: Mutex<Option<JoinHandle<()>>>,
     pub(super) wake_worker: Mutex<Option<JoinHandle<Result<()>>>>,
@@ -669,31 +665,6 @@ impl Live {
         self.log.append_event(event).await
     }
 
-    pub(super) async fn refresh_resources(&self, cancel: &CancellationToken) -> Result<()> {
-        self.resources_pending.store(true, Ordering::Release);
-        if let Ok(mut guard) = self.agent.try_lock() {
-            self.refresh_if_pending(&mut guard, cancel).await
-        } else {
-            self.ready.notify_one();
-            Ok(())
-        }
-    }
-
-    async fn refresh_if_pending(
-        &self,
-        agent: &mut Option<Box<dyn Agent>>,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        if self.resources_pending.swap(false, Ordering::AcqRel)
-            && let Some(agent) = agent
-        {
-            let settings = self.state.lock().unwrap().settings.clone();
-            agent.configure(settings, cancel).await?;
-            *self.control.lock().unwrap() = agent.control();
-        }
-        Ok(())
-    }
-
     pub(super) async fn run(self: Arc<Self>) {
         loop {
             if self.stop.is_cancelled() {
@@ -701,9 +672,6 @@ impl Live {
             }
             let notified = self.ready.notified();
             let mut agent_guard = self.agent.lock().await;
-            if let Err(error) = self.refresh_if_pending(&mut agent_guard, &self.stop).await {
-                tracing::warn!(sid = self.id(), kind = ?error.kind, "deferred prompt resource refresh failed");
-            }
             let batch = {
                 let mut state = self.state.lock().unwrap();
                 if state.fenced

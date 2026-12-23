@@ -416,6 +416,16 @@ impl Audit {
         Ok(AuditReceipt(receive))
     }
 
+    pub(crate) fn verify_start(&self) -> Result<()> {
+        if self.progress.borrow().phase != Phase::New {
+            return Err(GatewayError::new(
+                ErrorKind::Conflict,
+                "audit writer already started or closed",
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn wait_ready(&self, cancel: &CancellationToken) -> Result<()> {
         let mut receiver = self.progress.subscribe();
         tokio::select! {

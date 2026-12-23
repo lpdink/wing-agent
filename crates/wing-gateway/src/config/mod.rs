@@ -312,7 +312,7 @@ impl ConfigService {
         let path = problem.path.as_deref().unwrap_or_default();
         let message = match (problem.kind, path) {
             ("unknown_reference", _) => "引用的模型未配置",
-            ("duplicate", _) => "配置项重复",
+            ("duplicate", _) => problem.public_message.as_deref().unwrap_or("配置项重复"),
             (_, "commands.paths") => "无法加载命令，请检查匹配规则和文件权限",
             _ if path.ends_with(".keep_recent_tokens") => "保留的 token 数必须小于上下文窗口",
             _ => &problem.message,

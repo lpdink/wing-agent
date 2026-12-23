@@ -137,7 +137,8 @@ impl Sessions {
             if cancel.is_cancelled() {
                 return Err(error(ErrorKind::Cancelled, "resource refresh cancelled"));
             }
-            let refreshed = live.refresh_resources(cancel).await;
+            let control = live.control.lock().unwrap().clone();
+            let refreshed = control.refresh_resources(cancel).await;
             result = result.and(refreshed);
         }
         result.map_err(|error| {
@@ -371,7 +372,6 @@ impl Core {
             bus,
             stop: self.stop.child_token(),
             ready: Notify::new(),
-            resources_pending: Default::default(),
             settled: watch::channel(0).0,
             worker: Mutex::default(),
             wake_worker: Mutex::default(),

@@ -49,7 +49,7 @@ impl Commands {
                     continue;
                 };
                 let Ok((header, body)) = frontmatter(&input) else {
-                    resource_warning(&path, "missing or invalid command front matter");
+                    budget.warning(&path, "missing or invalid command front matter");
                     continue;
                 };
                 let Some(name) = header
@@ -57,16 +57,16 @@ impl Commands {
                     .filter(|value| nonempty(value))
                     .map(scalar_text)
                 else {
-                    resource_warning(&path, "missing command name");
+                    budget.warning(&path, "missing command name");
                     continue;
                 };
                 let name = name.replace(' ', "");
                 if name.is_empty() {
-                    resource_warning(&path, "empty command name");
+                    budget.warning(&path, "empty command name");
                     continue;
                 }
                 if !header["aliases"].is_null() && !header["aliases"].is_array() {
-                    resource_warning(&path, "command aliases must be a list");
+                    budget.warning(&path, "command aliases must be a list");
                 }
                 let command = Command {
                     name: name.clone(),
@@ -137,11 +137,12 @@ impl Commands {
         let Some(command) = self.command(name) else {
             return Ok(None);
         };
-        let Some((input, _)) = Budget::default().read(cwd, &command.path)? else {
+        let mut budget = Budget::default();
+        let Some((input, _)) = budget.read(cwd, &command.path)? else {
             return Ok(None);
         };
         let Ok((_, body)) = frontmatter(&input) else {
-            resource_warning(&command.path, "invalid command front matter");
+            budget.warning(&command.path, "invalid command front matter");
             return Ok(None);
         };
         Ok(Some(expand_body(body, arguments)?))
@@ -241,6 +242,45 @@ pub(super) fn load(
     cwd: &Path,
     home: &Path,
 ) -> Result<Resources> {
+    load_with_budget(
+        skills_patterns,
+        rules_patterns,
+        workspace,
+        cwd,
+        home,
+        Budget::default(),
+    )
+}
+
+pub(super) fn preview(
+    skills_patterns: &[String],
+    rules_patterns: &[String],
+    workspace: Option<&Path>,
+    cwd: &Path,
+    home: &Path,
+) -> Result<Resources> {
+    let budget = Budget {
+        warns: false,
+        ..Budget::default()
+    };
+    load_with_budget(
+        skills_patterns,
+        rules_patterns,
+        workspace,
+        cwd,
+        home,
+        budget,
+    )
+}
+
+fn load_with_budget(
+    skills_patterns: &[String],
+    rules_patterns: &[String],
+    workspace: Option<&Path>,
+    cwd: &Path,
+    home: &Path,
+    mut budget: Budget,
+) -> Result<Resources> {
     let workspace = workspace
         .filter(|p| !p.as_os_str().is_empty())
         .map(|path| resolve_workspace(&cwd.join(path)))
@@ -249,7 +289,6 @@ pub(super) fn load(
             GatewayError::new(ErrorKind::InvalidInput, "workspace could not be resolved")
         })?;
     let base = workspace.as_deref().unwrap_or(cwd);
-    let mut budget = Budget::default();
     let mut rules = Vec::new();
     for pattern in rules_patterns {
         for path in budget.paths(pattern, base, home, ResourceKind::Rule)? {
@@ -275,7 +314,7 @@ pub(super) fn load(
                 continue;
             };
             let Ok((header, _)) = frontmatter(&input) else {
-                resource_warning(&path, "missing or invalid skill front matter");
+                budget.warning(&path, "missing or invalid skill front matter");
                 continue;
             };
             let (Some(name), Some(description)) = (
@@ -288,11 +327,11 @@ pub(super) fn load(
                     .filter(|value| nonempty(value))
                     .map(scalar_text),
             ) else {
-                resource_warning(&path, "skill requires name and description");
+                budget.warning(&path, "skill requires name and description");
                 continue;
             };
             if !seen.insert(name.clone()) {
-                resource_warning(&path, "duplicate skill declaration");
+                budget.warning(&path, "duplicate skill declaration");
                 continue;
             }
             let directory = path
@@ -563,13 +602,10 @@ enum ResourceKind {
     Command,
 }
 
-fn resource_warning(path: &Path, message: &str) {
-    tracing::warn!(path = %path.display(), "{message}");
-}
-
 struct Budget {
     bytes: usize,
     steps: usize,
+    warns: bool,
 }
 
 impl Default for Budget {
@@ -577,11 +613,18 @@ impl Default for Budget {
         Self {
             bytes: TOTAL_BYTES,
             steps: SCAN_STEPS,
+            warns: true,
         }
     }
 }
 
 impl Budget {
+    fn warning(&self, path: &Path, message: &str) {
+        if self.warns {
+            tracing::warn!(path = %path.display(), "{message}");
+        }
+    }
+
     fn step(&mut self) -> Result<()> {
         self.steps = self.steps.checked_sub(1).ok_or_else(|| {
             GatewayError::new(
@@ -603,7 +646,7 @@ impl Budget {
                         "resource file exceeded the byte limit",
                     ));
                 }
-                resource_warning(path, &format!("resource read failed ({:?})", error.kind()));
+                self.warning(path, &format!("resource read failed ({:?})", error.kind()));
                 return Ok(None);
             }
         };
@@ -619,7 +662,7 @@ impl Budget {
                 metadata,
             ))),
             Err(_) => {
-                resource_warning(path, "resource must be UTF-8");
+                self.warning(path, "resource must be UTF-8");
                 Ok(None)
             }
         }
@@ -712,7 +755,7 @@ impl Budget {
             match fs::symlink_metadata(scan.cwd.join(prefix)) {
                 Ok(_) => scan.found.push(prefix.to_owned()),
                 Err(error) if absent(&error) => {}
-                Err(error) => resource_warning(
+                Err(error) => self.warning(
                     prefix,
                     &format!("resource search failed ({:?})", error.kind()),
                 ),
@@ -727,7 +770,7 @@ impl Budget {
                     Ok(path) => path,
                     Err(error) if absent(&error) => return Ok(()),
                     Err(error) => {
-                        resource_warning(
+                        self.warning(
                             prefix,
                             &format!(
                                 "recursive resource path could not be resolved ({:?})",
@@ -738,7 +781,7 @@ impl Budget {
                     }
                 };
                 if scan.ancestors.contains(&real_path) {
-                    resource_warning(
+                    self.warning(
                         prefix,
                         "recursive resource discovery skipped a directory link cycle",
                     );
@@ -765,7 +808,7 @@ impl Budget {
             Ok(entries) => entries,
             Err(error) if absent(&error) => return Ok(()),
             Err(error) => {
-                resource_warning(
+                self.warning(
                     prefix,
                     &format!("resource directory search failed ({:?})", error.kind()),
                 );
@@ -806,7 +849,7 @@ impl Budget {
                     }
                     Ok(_) if tail.is_empty() => scan.found.push(path),
                     Ok(_) => {}
-                    Err(error) => resource_warning(
+                    Err(error) => self.warning(
                         &path,
                         &format!("resource entry could not be read ({:?})", error.kind()),
                     ),

@@ -38,12 +38,15 @@ pub struct Problem {
     pub kind: &'static str,
     pub message: String,
     pub hint: Option<&'static str>,
+    #[serde(skip)]
+    pub(super) public_message: Option<String>,
 }
 
 impl Problem {
     pub(super) fn document(message: impl Into<String>) -> Self {
         Self {
             path: None,
+            public_message: None,
             kind: "invalid_value",
             message: clamp(&message.into(), 4096).into_owned(),
             hint: Some("修复 config.yaml（或从 config.yaml.bak 恢复）后重试"),
@@ -53,6 +56,7 @@ impl Problem {
     pub(super) fn field(path: &str, kind: &'static str, message: impl Into<String>) -> Self {
         Self {
             path: Some(clamp(path, 512).into_owned()),
+            public_message: None,
             kind,
             message: clamp(&message.into(), 4096).into_owned(),
             hint: match kind {

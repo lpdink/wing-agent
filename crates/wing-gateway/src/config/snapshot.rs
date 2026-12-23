@@ -480,6 +480,18 @@ fn validate_provider<'a>(
                     "{message}\nGive one an explicit id, e.g.:\n  - id: {shown_name}-{shown_call}\n    name: {shown_call}"
                 ),
             );
+            problem.public_message = Some(
+                message
+                    .chars()
+                    .map(|character| {
+                        if character.is_control() {
+                            '�'
+                        } else {
+                            character
+                        }
+                    })
+                    .collect(),
+            );
             problem.hint = Some("给其中一个声明显式 id（id 是全局唯一引用词）");
             problems.push(problem);
         } else {
