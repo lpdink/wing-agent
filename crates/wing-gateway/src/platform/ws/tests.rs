@@ -976,18 +976,273 @@ async fn stalled_remote_socket_write_times_out_and_releases_its_host() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated BASE Python environment"]
-async fn base_origin_probe() {
-    let gateway = Harness::start(Limits::default(), None, None).await;
-    let driver = std::env::var_os("WING_WS_ORIGIN_PROBE").expect("path to isolated probe runner");
-    let mut child = tokio::process::Command::new("/bin/bash");
-    child
-        .arg(driver)
-        .arg(gateway.address.to_string())
-        .kill_on_drop(true);
-    let result = timeout(WAIT, child.status()).await;
-    gateway.end().await;
-    assert!(result.unwrap().unwrap().success());
+async fn base_origin_policy_rejects_foreign_and_accepts_loopback_over_tcp() {
+    use crate::platform::{AccessMode, AuthPolicy, RequestPolicy, app_router, serve};
+
+    let auth = Arc::new(AuthPolicy::default());
+    let policy = RequestPolicy::new(
+        "127.0.0.1".into(),
+        Vec::new(),
+        Arc::new(move || Ok(AccessMode::Operational(auth.clone()))),
+    );
+    let (ws, registry) = new(Dependencies {
+        authenticate: policy.ws_authorizer(),
+        sessions: None,
+        tool_hosts: None,
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop = CancellationToken::new();
+    let router = app_router(policy, stop.clone(), vec![ws]);
+    let server = tokio::spawn(serve(listener, router, stop.clone()));
+    let request = |origin: &'static str| {
+        let mut request = format!("ws://{address}/ws").into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("origin", origin.parse().unwrap());
+        timeout(WAIT, connect_async(request))
+    };
+    assert_denied(
+        request("https://foreign.example")
+            .await
+            .unwrap()
+            .unwrap_err(),
+    );
+    let (mut peer, _) = request("http://127.0.0.1:5199").await.unwrap().unwrap();
+    let hello = value(&mut peer).await;
+    assert_eq!(hello["type"], "connected");
+    assert!(!hello["client_id"].as_str().unwrap().is_empty());
+    stop.cancel();
+    timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+    registry.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_gateway_shares_http_and_websocket_policy_and_cleanup() {
+    use crate::boundary::config::Paths;
+    use crate::platform::{
+        AccessMode, AuthPolicy, BindAddress, DEFAULT_HOST, InstanceLock, PlatformBoot,
+        PlatformRoutes, WebSocketServices, run_gateway,
+    };
+    use tokio::sync::oneshot;
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        core: sandbox.path().join("core"),
+        sessions: sandbox.path().join("sessions"),
+    };
+    let effective = json!({"gateway": {"auth": {"enabled": true, "keys": [
+        {"key":"combined-admin"}, {"key":"combined-tool", "role":"tool_runtime"}
+    ]}}});
+    let auth = Arc::new(AuthPolicy::from_effective(effective.as_object().unwrap()).unwrap());
+    let boot = PlatformBoot {
+        paths: paths.clone(),
+        endpoint: None,
+        origins: vec!["https://allowed.example".into()],
+        access: Arc::new(move || Ok(AccessMode::Operational(auth.clone()))),
+    };
+    let (posted, mut messages) = mpsc::unbounded_channel();
+    let hosts = Arc::new(Hosts::default());
+    let services = WebSocketServices {
+        sessions: Some(Arc::new(Sessions { posted, gate: None })),
+        tool_hosts: Some(hosts.clone()),
+    };
+    let (bound, listening) = oneshot::channel();
+    let server = tokio::spawn(run_gateway(
+        BindAddress {
+            host: None,
+            port: Some(0),
+        },
+        boot,
+        |context| async move {
+            let mut routes = PlatformRoutes::default();
+            let registry = routes.mount_websocket(&context, services);
+            bound
+                .send((context.listen_addr, registry))
+                .map_err(|_| GatewayError::new(ErrorKind::Cancelled, "test receiver closed"))?;
+            Ok(routes)
+        },
+    ));
+    let (address, registry) = timeout(WAIT, listening).await.unwrap().unwrap();
+    let connect = |query: &str, origin: &'static str, key: Option<&'static str>| {
+        let mut request = format!("ws://{address}/ws?{query}")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("origin", origin.parse().unwrap());
+        request
+            .headers_mut()
+            .insert("x-forwarded-host", "foreign.example".parse().unwrap());
+        if let Some(key) = key {
+            request
+                .headers_mut()
+                .insert("x-api-key", key.parse().unwrap());
+        }
+        async move {
+            timeout(WAIT, connect_async(request))
+                .await
+                .unwrap()
+                .map(|(peer, _)| peer)
+        }
+    };
+    let loopback = "http://127.0.0.1:5199";
+    let shared_id = "client_id=healthy&api_key=combined-admin";
+    assert_denied(
+        connect(shared_id, "https://foreign.example", None)
+            .await
+            .unwrap_err(),
+    );
+    assert_denied(
+        connect(shared_id, loopback, Some("wrong-key"))
+            .await
+            .unwrap_err(),
+    );
+    assert_denied(
+        connect("client_id=healthy", loopback, None)
+            .await
+            .unwrap_err(),
+    );
+    let mut healthy = connect(shared_id, loopback, None).await.unwrap();
+    let hello = value(&mut healthy).await;
+    assert_eq!(hello["type"], "connected");
+    assert_eq!(hello["client_id"], "healthy");
+    assert_eq!(hello["session_list_watch"], 1);
+    let live = registry.lookup("healthy").unwrap();
+    send(
+        &mut healthy,
+        json!({"session_id":"sample","request_id":"combined","content":"test"}),
+    )
+    .await;
+    let message = timeout(WAIT, messages.recv()).await.unwrap().unwrap();
+    assert_eq!(message.context.client_id.as_deref(), Some("healthy"));
+    assert_eq!(message.context.request_id, "combined");
+
+    assert_denied(
+        connect("api_key=combined-tool", loopback, None)
+            .await
+            .unwrap_err(),
+    );
+    let mut tool = connect("client_id=tool-peer", loopback, Some("combined-tool"))
+        .await
+        .unwrap();
+    let hello = value(&mut tool).await;
+    assert_eq!(hello["type"], "connected");
+    assert!(hello.get("session_list_token").is_none());
+    assert!(hosts.attached.lock().unwrap().contains_key("tool-peer"));
+    assert!(registry.lookup("tool-peer").is_err());
+    send(&mut tool, json!({"session_id":"sample","content":"denied"})).await;
+    assert_eq!(
+        value(&mut tool).await["message"],
+        "tool_runtime role cannot send user messages"
+    );
+    assert!(messages.try_recv().is_err());
+
+    let mut slow = connect(
+        "client_id=slow",
+        "https://allowed.example",
+        Some("combined-admin"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(value(&mut slow).await["client_id"], "slow");
+    registry
+        .publish(
+            Audience::Client("slow".into()),
+            record("text", None, "a".repeat(12 * 1024 * 1024)),
+        )
+        .unwrap();
+    let MaybeTlsStream::Plain(socket) = slow.get_ref() else {
+        unreachable!()
+    };
+    assert_eq!(
+        timeout(WAIT, socket.peek(&mut [0])).await.unwrap().unwrap(),
+        1
+    );
+    for _ in 0..Limits::default().outbound_slots - 2 {
+        registry
+            .publish(
+                Audience::Client("slow".into()),
+                record("text", None, "queued"),
+            )
+            .unwrap();
+    }
+    let error = registry
+        .publish(
+            Audience::Client("slow".into()),
+            record("text", None, "overflow"),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Overloaded);
+    assert_eq!(registry.metrics().backlog_exceeded, 1);
+    assert!(registry.lookup("slow").is_err());
+    registry
+        .publish(Audience::Global, record("text", None, "healthy"))
+        .unwrap();
+    assert_eq!(value(&mut healthy).await["content"], "healthy");
+    loop {
+        if let Message::Close(Some(close)) = next(&mut slow).await {
+            assert_eq!(u16::from(close.code), 1013);
+            assert_eq!(close.reason, "slow consumer");
+            break;
+        }
+    }
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(WAIT)
+        .build()
+        .unwrap();
+    let health = client
+        .get(format!("http://{address}/api/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+    assert_eq!(
+        health.json::<Value>().await.unwrap()["service"],
+        "wing-gateway"
+    );
+    let shutdown = || client.post(format!("http://{address}/api/shutdown"));
+    assert_eq!(
+        shutdown().send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        shutdown()
+            .bearer_auth("combined-tool")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let stopped = shutdown()
+        .bearer_auth("combined-admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stopped.status(), StatusCode::OK);
+    assert_eq!(
+        stopped.json::<Value>().await.unwrap()["status"],
+        "shutting_down"
+    );
+    for peer in [&mut healthy, &mut tool] {
+        let Message::Close(Some(close)) = next(peer).await else {
+            panic!("expected shutdown close");
+        };
+        assert_eq!(u16::from(close.code), 1001);
+    }
+    timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+    assert!(live.closed.is_cancelled());
+    assert!(hosts.attached.lock().unwrap().is_empty());
+    assert!(matches!(
+        registry.reserve(None, false),
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    ));
+    assert!(TcpListener::bind(address).await.is_ok());
+    assert!(InstanceLock::acquire(&paths, DEFAULT_HOST, 0).is_ok());
 }
 
 #[tokio::test]

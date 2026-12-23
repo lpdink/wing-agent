@@ -20,6 +20,7 @@ const HEALTH: &str = "/api/health";
 const TOOL_REGISTER: &str = "/api/tools/register";
 const SETUP_PATHS: &[&str] = &[
     HEALTH,
+    "/api/health/",
     "/metrics",
     "/api/settings/schema",
     "/api/settings/get",

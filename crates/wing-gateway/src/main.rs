@@ -2,7 +2,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use wing_gateway::platform::{
-    BindAddress, PlatformBoot, PlatformRoutes, StartupError, run_gateway,
+    BindAddress, PlatformBoot, PlatformRoutes, StartupError, WebSocketServices, run_gateway,
 };
 
 #[tokio::main]
@@ -20,5 +20,10 @@ async fn main() -> ExitCode {
 async fn run(address: BindAddress) -> Result<(), StartupError> {
     let boot = PlatformBoot::unconfigured().await?;
     eprintln!("wing-gateway: 配置服务尚未装配，修复访问要求可信的本机连接");
-    run_gateway(address, boot, |_| async { Ok(PlatformRoutes::default()) }).await
+    run_gateway(address, boot, |context| async move {
+        let mut routes = PlatformRoutes::default();
+        routes.mount_websocket(&context, WebSocketServices::default());
+        Ok(routes)
+    })
+    .await
 }

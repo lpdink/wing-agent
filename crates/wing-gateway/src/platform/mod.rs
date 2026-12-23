@@ -45,8 +45,8 @@ pub use error::{error_response, gateway_error};
 pub use instance::{INSTANCE_LOCKED, InstanceLock, LockError};
 pub use policy::{AccessMode, AuthPolicy, PolicySource, RequestPolicy, SetupProblem, WsAuthorizer};
 pub use startup::{
-    Endpoint, PlatformBoot, PlatformContext, PlatformRoutes, StartupError, app_router,
-    resolve_paths, run_gateway,
+    Endpoint, PlatformBoot, PlatformContext, PlatformRoutes, StartupError, WebSocketServices,
+    app_router, resolve_paths, run_gateway,
 };
 
 #[cfg(test)]

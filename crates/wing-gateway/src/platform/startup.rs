@@ -12,13 +12,13 @@ use serde::Serialize;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-use crate::boundary::{self, Shutdown, config::Paths};
+use crate::boundary::{self, Shutdown, config::Paths, session::SessionPort, tools::ToolHosts};
 
 use super::{
     BindAddress, DEFAULT_HOST, DEFAULT_PORT, ShutdownSignal, cors, error, gzip, health_router,
     instance::{INSTANCE_LOCKED, InstanceLock, LockError},
     policy::{self, AccessMode, PolicySource, RequestPolicy, SetupProblem},
-    serve,
+    serve, ws,
 };
 
 #[derive(Clone)]
@@ -121,6 +121,31 @@ pub struct PlatformRoutes {
     pub access: Option<PolicySource>,
     /// Handles in dependency order. Shutdown joins them in reverse order.
     pub shutdown: Vec<Arc<dyn Shutdown>>,
+}
+
+#[derive(Default)]
+pub struct WebSocketServices {
+    pub sessions: Option<Arc<dyn SessionPort>>,
+    pub tool_hosts: Option<Arc<dyn ToolHosts>>,
+}
+
+impl PlatformRoutes {
+    /// Mount the WebSocket route once and return the registry used by domain routes.
+    /// Add the domain shutdown handles first so the registry closes before its dependencies.
+    pub fn mount_websocket(
+        &mut self,
+        context: &PlatformContext,
+        services: WebSocketServices,
+    ) -> Arc<ws::Registry> {
+        let (router, registry) = ws::new(ws::Dependencies {
+            authenticate: context.policy.ws_authorizer(),
+            sessions: services.sessions,
+            tool_hosts: services.tool_hosts,
+        });
+        self.routers.push(router);
+        self.shutdown.push(registry.clone());
+        registry
+    }
 }
 
 #[derive(Debug, Error)]
