@@ -245,6 +245,16 @@ impl Sessions {
         (counts, asks)
     }
 
+    /// Counts active subscriptions at their actual session and list queues for the runtime scrape.
+    pub fn event_subscribers(&self) -> u64 {
+        let live: Vec<_> = self.core.live.lock().unwrap().values().cloned().collect();
+        let sessions: usize = live
+            .iter()
+            .map(|live| live.bus.subscribers.subscriber_count())
+            .sum();
+        (sessions + self.core.list.subscriber_count()) as u64
+    }
+
     pub(crate) async fn drain_archives(&self) {
         {
             let _admission = self.core.admission.lock().unwrap();
@@ -1138,7 +1148,7 @@ impl Sessions {
         projection::validate_kinds(request.kinds.as_ref())?;
         self.job(&cancel, move |core, cancel| async move {
             let (live, _gate) = core.load_locked(&request.session_id, &cancel).await?;
-            let (cut, stream) = {
+            let (cut, agent, stream) = {
                 let state = live.state.lock().unwrap();
                 if state.closing {
                     return Err(error(ErrorKind::Conflict, "session is closing"));
@@ -1156,15 +1166,18 @@ impl Sessions {
                     },
                     cancel.clone(),
                 )?;
-                (projection::Snapshot::capture(&state), stream)
+                (
+                    projection::Snapshot::capture(&state),
+                    projection::tools(&live, &state.settings),
+                    stream,
+                )
             };
             drop(_gate);
             let session_id = live.id().to_owned();
-            let tools = projection::tools(&live, &cut.settings);
             let id = session_id.clone();
             let replay = request.replay;
             let events = core
-                .project(&cancel, move || cut.initial(&id, tools, replay))
+                .project(&cancel, move || cut.initial(&id, agent, replay))
                 .await?;
             if cancel.is_cancelled() {
                 return Err(error(ErrorKind::Cancelled, "subscription cancelled"));
@@ -1191,7 +1204,7 @@ impl Sessions {
                                             .unwrap_or_default();
                                         let mut snapshot = captured
                                             .snapshot
-                                            .initial(id, captured.tools.clone(), true)
+                                            .initial(id, captured.agent.clone(), true)
                                             .remove(0);
                                         snapshot.kind.clone_from(&captured.event.kind);
                                         snapshot.request_id.clone_from(&captured.event.request_id);

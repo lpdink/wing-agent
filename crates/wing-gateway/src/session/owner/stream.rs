@@ -127,6 +127,15 @@ impl<T: Clone + Send + Sync + 'static, F: Send + 'static> Hub<T, F> {
             .any(|member| !member.cancel.is_cancelled())
     }
 
+    pub(super) fn subscriber_count(&self) -> usize {
+        self.members
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|member| !member.cancel.is_cancelled())
+            .count()
+    }
+
     pub(super) fn publish(
         &self,
         value: T,

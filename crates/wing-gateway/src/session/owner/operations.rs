@@ -235,15 +235,33 @@ impl SessionHttp for Sessions {
         self.job(cancel, move |core, cancel| async move {
             let found = core.lifecycle_live(&id, &cancel).await?;
             let gate = core.gate(&found.entry.id);
-            let _guard = gate.lock(&cancel).await?;
+            let mut guard = gate.lock(&cancel).await?;
             if let Some(live) = core.live(&found.entry.id) {
+                let finishing = {
+                    let state = live.state.lock().unwrap();
+                    state.active.as_ref().filter(|active| active.finishing
+                        && state.queue.is_empty() && state.asks.is_empty()
+                        && state.asides.is_empty() && !live.bus.subscribers.has_subscribers())
+                        .map(|active| active.finished.clone())
+                };
+                if let Some(finished) = finishing {
+                    drop(guard);
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => check_cancel(&cancel)?,
+                        result = tokio::time::timeout(super::CONTROL_TIMEOUT, finished.cancelled()) => {
+                            result.map_err(|_| error(ErrorKind::TimedOut, "session turn did not settle before release"))?;
+                        }
+                    }
+                    guard = gate.lock(&cancel).await?;
+                    if core.live(live.id()).is_none() {
+                        return Ok((false, "not loaded".into()));
+                    }
+                }
                 check_cancel(&cancel)?;
                 core.evict(live, "released").await?;
-                tracing::info!(
-                    session_id = found.entry.id,
-                    "Session released: {}",
-                    found.entry.id
-                );
+                drop(guard);
+                tracing::info!(session_id = found.entry.id, "Session released: {}", found.entry.id);
                 return Ok((true, "released".into()));
             }
             core.lifecycle_live(&found.entry.id, &cancel).await?;
@@ -329,7 +347,7 @@ impl Sessions {
             let _gate = live.gate.lock(cancel).await?;
             let mut snapshot = Snapshot::capture(&live.state.lock().unwrap());
             metadata::refresh_display_name(&*config, &mut snapshot.settings.model)?;
-            let tools = executable_tool_names(&live, &snapshot.settings);
+            let tools = projection::tools(&live, &snapshot.settings);
             (snapshot, tools)
         };
         self.core
@@ -348,7 +366,7 @@ impl Sessions {
             let _gate = live.gate.lock(cancel).await?;
             let mut snapshot = Snapshot::capture(&live.state.lock().unwrap());
             metadata::refresh_display_name(&*config, &mut snapshot.settings.model)?;
-            let tools = executable_tool_names(&live, &snapshot.settings);
+            let tools = projection::tools(&live, &snapshot.settings);
             (snapshot, tools)
         };
         let provider = config.provider(&snapshot.settings.model.provider_name)?;
@@ -556,9 +574,7 @@ impl Sessions {
     }
 
     pub fn invalidate_session_list(&self) {
-        self.core
-            .list
-            .publish(SessionListChange::Reset, |_| 16, |_| true);
+        self.reset_list_watchers();
     }
 }
 
@@ -847,7 +863,7 @@ impl Core {
 
     async fn update(
         &self,
-        live: &Live,
+        live: &Arc<Live>,
         context: RequestContext,
         update: SessionUpdate,
         compact_update: bool,
@@ -896,6 +912,7 @@ impl Core {
                     close_replaced(live, replacement.agent).await;
                     return Err(err);
                 }
+                live.close_dream().await;
                 install_agent(live, &mut owner, replacement)
             } else {
                 let agent = owner.as_mut().ok_or_else(missing)?;
@@ -909,9 +926,13 @@ impl Core {
                 state.meta = Arc::new(meta);
                 state.settings = settings;
                 state.apply_permission = false;
+                state.dream_source = None;
             }
             if let Some(retired) = retired {
                 close_replaced(live, retired).await;
+                live.attach_dream(self.dream.get());
+            } else if let Some(dream) = live.dream_session() {
+                dream.leave_idle();
             }
             live.notify_list();
         } else {
@@ -932,7 +953,7 @@ impl Core {
 
     pub(super) async fn recover_history(
         &self,
-        live: &Live,
+        live: &Arc<Live>,
         cancel: &CancellationToken,
     ) -> Result<()> {
         let Some(tracked) = &live.log.tracked else {
@@ -968,9 +989,11 @@ impl Core {
         {
             Ok(replacement) => {
                 live.state.lock().unwrap().history_marker = false;
+                live.close_dream().await;
                 if let Some(previous) = install_agent(live, &mut owner, replacement) {
                     close_replaced(live, previous).await;
                 }
+                live.attach_dream(self.dream.get());
                 Ok(())
             }
             Err(err) => {
@@ -1013,7 +1036,7 @@ impl Core {
         }
         live.gate.check_generation(live.stored.generation())?;
         {
-            let mut state = live.state.lock().unwrap();
+            let state = live.state.lock().unwrap();
             if state.metadata_fenced {
                 return Err(error(
                     ErrorKind::WriteUncertain,
@@ -1048,8 +1071,13 @@ impl Core {
                     "session cannot be released while pinned",
                 ));
             }
-            state.closing = true;
         }
+        let dream = live.dream_session();
+        let guard = dream
+            .as_ref()
+            .map(|dream| dream.try_release())
+            .transpose()?;
+        live.state.lock().unwrap().closing = true;
         let fenced = live.state.lock().unwrap().fenced;
         if !fenced && let Err(err) = flush(&live).await {
             live.state.lock().unwrap().closing = false;
@@ -1061,6 +1089,9 @@ impl Core {
                 session_id = live.id(),
                 "usage flush skipped while releasing a fenced session"
             );
+        }
+        if let Some(guard) = guard {
+            guard.commit();
         }
         let closed = live.close(!fenced).await;
         self.live.lock().unwrap().remove(live.id());
@@ -1501,7 +1532,7 @@ impl Core {
 
     async fn rewind(
         &self,
-        live: &Live,
+        live: &Arc<Live>,
         context: RequestContext,
         target: String,
         cancel: &CancellationToken,
@@ -1562,13 +1593,40 @@ impl Core {
             let replacement = self
                 .open_replacement(live, settings, prepared.clone(), cancel)
                 .await?;
-            let committed = match check_cancel(cancel) {
-                Ok(()) => prepared.commit().await,
-                Err(err) => Err(err),
-            };
-            let cleanup = match committed {
-                Ok(cleanup) => cleanup,
+            let dream = live.dream_session();
+            let mut guard = match dream.as_ref().map(|dream| dream.begin_rewind()).transpose() {
+                Ok(guard) => guard,
                 Err(err) => {
+                    close_replaced(live, replacement.agent).await;
+                    return Err(err);
+                }
+            };
+            let committed = async {
+                if let Some(guard) = &mut guard {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => check_cancel(cancel)?,
+                        () = guard.drain_writes() => {}
+                    }
+                }
+                check_cancel(cancel)?;
+                prepared.commit().await
+            }
+            .await;
+            let cleanup = match committed {
+                Ok(cleanup) => {
+                    if let Some(guard) = guard {
+                        guard.commit();
+                    }
+                    live.close_dream().await;
+                    cleanup
+                }
+                Err(err) => {
+                    if let Some(guard) = guard
+                        && err.kind == ErrorKind::WriteUncertain
+                    {
+                        guard.fence();
+                    }
                     if let Err(close) = replacement.agent.close().await {
                         tracing::error!(session_id=live.id(), %close, "uncommitted rewind agent did not close cleanly");
                     }
@@ -1595,6 +1653,7 @@ impl Core {
             if let Some(previous) = install_agent(live, &mut agent, replacement) {
                 close_replaced(live, previous).await;
             }
+            live.attach_dream(self.dream.get());
             Some(draft)
         };
         let durable = CancellationToken::new();
@@ -1668,6 +1727,10 @@ impl Core {
             }
             state.compact = Some(operation.clone());
             state.compact_invalidated = false;
+        }
+        let dream = live.dream_session();
+        if let Some(dream) = &dream {
+            dream.pause_idle_for_compaction();
         }
         drop(gate);
         context.session_id = live.id().into();
@@ -1747,6 +1810,12 @@ impl Core {
             let mut state = live.state.lock().unwrap();
             state.compact = None;
             state.compact_invalidated = false;
+        }
+        if let Some(dream) = dream {
+            if response.is_ok() {
+                live.refresh_dream_source();
+            }
+            dream.resume_idle_after_compaction();
         }
         operation.finished.cancel();
         live.ready.notify_one();
@@ -1911,18 +1980,6 @@ fn archive_move_error(mut err: GatewayError) -> GatewayError {
         err.kind = ErrorKind::Conflict;
     }
     err
-}
-
-pub(super) fn executable_tool_names(live: &Live, settings: &AgentSettings) -> Vec<String> {
-    let control = live.control.lock().unwrap().native.clone();
-    if let Some(config) = control.and_then(|control| control.installed_configuration().ok()) {
-        return config
-            .executable_tools
-            .iter()
-            .map(|tool| tool.effective_llm_name().to_owned())
-            .collect();
-    }
-    projection::tools(live, settings)
 }
 
 fn effective_options(
@@ -2096,7 +2153,8 @@ pub(super) fn install_agent(
     owner: &mut Option<Box<dyn Agent>>,
     replacement: super::native::OpenedAgent,
 ) -> Option<Box<dyn Agent>> {
-    replacement.install_projection(&mut live.state.lock().unwrap());
+    let mut state = live.state.lock().unwrap();
+    replacement.install_projection(&mut state);
     *live.control.lock().unwrap() = replacement.control;
     owner.replace(replacement.agent)
 }

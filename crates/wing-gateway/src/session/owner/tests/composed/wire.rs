@@ -901,13 +901,35 @@ async fn native_resources_and_list_io_recovery(root: PathBuf) {
     );
     std::fs::write(&rule, "A change outside the installed request.").unwrap();
     std::fs::remove_file(root.join("SKILL.md")).unwrap();
-    gateway.bind(client, "resources", true, json!([])).await;
+    gateway
+        .bind(
+            client,
+            "resources",
+            true,
+            json!(["session_history_refreshed"]),
+        )
+        .await;
     let sync = frame(&mut peer, "sync_session").await;
     assert_eq!(sync["agent"]["system_prompt"], info["system_prompt"]);
     assert_eq!(sync["agent"]["skills"], info["skills"]);
     assert_eq!(sync["agent"]["rules"], info["rules"]);
     frame(&mut peer, "session_init").await;
     frame(&mut peer, "context_stats").await;
+    let live = owner.core.live("resources").unwrap();
+    live.bus
+        .publish(
+            Audience::Session,
+            event(
+                "resources",
+                "refresh",
+                "session_history_refreshed",
+                Document::new(),
+                false,
+            ),
+        )
+        .unwrap();
+    let refresh = frame(&mut peer, "session_history_refreshed").await;
+    assert_eq!(refresh["agent"], sync["agent"]);
     gateway
         .post("release", json!({"session_id":"resources"}), client)
         .await;

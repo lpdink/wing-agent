@@ -39,6 +39,7 @@ pub trait DreamGuard: Send {
 
 #[async_trait]
 pub trait SessionDream: Send + Sync {
+    /// Withdraws the idle candidate at admission without calling the session event sink.
     fn leave_idle(&self);
     fn start_turn(&self);
     fn main_call_committed(&self);
@@ -112,7 +113,13 @@ impl Live {
         let Some(bridge) = bridge.filter(|_| self.stored.backend == "file") else {
             return;
         };
-        let generation = self.state.lock().unwrap().dream_generation;
+        let generation = {
+            let state = self.state.lock().unwrap();
+            if state.require_open().is_err() {
+                return;
+            }
+            state.dream_generation
+        };
         let live = Arc::downgrade(self);
         if let Some(session) = bridge.attach(
             self.id().to_owned(),
@@ -149,6 +156,28 @@ impl Live {
         };
         if let Some(dream) = attachment {
             dream.session.close().await;
+        }
+    }
+
+    pub(super) fn refresh_dream_source(&self) {
+        let mut state = self.state.lock().unwrap();
+        let Some(source) = &mut state.dream_source else {
+            return;
+        };
+        match self.control.lock().unwrap().port.request_snapshot() {
+            Ok(request) => {
+                source.snapshot.message_uuid = request
+                    .prefix
+                    .messages
+                    .iter()
+                    .rev()
+                    .find_map(|message| message.uuid.clone());
+                source.snapshot.request = request;
+            }
+            Err(err) => {
+                state.dream_source = None;
+                tracing::warn!(session_id = self.id(), %err, "could not refresh Dream snapshot after compact");
+            }
         }
     }
 

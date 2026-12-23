@@ -29,7 +29,7 @@ use super::{
     Gate, Resolved, error,
     history::{History, ObservedLog},
     metadata::{default_usage, now, object, str_field},
-    projection::Snapshot,
+    projection::{AgentView, Snapshot},
     stream::Hub,
 };
 use crate::session::api::SessionListChange;
@@ -115,6 +115,7 @@ pub(super) struct Active {
     pub(super) request: String,
     pub(super) dropped: Vec<String>,
     pub(super) interrupted: bool,
+    pub(super) finishing: bool,
 }
 
 impl State {
@@ -544,7 +545,7 @@ impl Delivery {
 pub(super) struct Refresh {
     pub(super) event: Event,
     pub(super) snapshot: Arc<Snapshot>,
-    pub(super) tools: Vec<String>,
+    pub(super) agent: AgentView,
     pub(super) frame: OnceCell<Event>,
     bytes: usize,
 }
@@ -591,30 +592,21 @@ impl Bus {
         if !self.subscribers.has_subscribers() {
             return;
         }
-        let tools = self
-            .control
-            .get()
-            .and_then(|control| control.lock().unwrap().port.request_snapshot().ok())
-            .map_or_else(
-                || state.settings.tool_refs.clone(),
-                |snapshot| {
-                    snapshot
-                        .prefix
-                        .tools
-                        .iter()
-                        .map(|tool| tool.effective_llm_name().to_owned())
-                        .collect()
-                },
-            );
+        let agent = self.control.get().map_or_else(
+            || AgentView::from(state.settings.tool_refs.clone()),
+            |control| AgentView::capture(&control.lock().unwrap(), &state.settings),
+        );
+        let bytes = state
+            .pending_bytes
+            .saturating_add(state.live_bytes)
+            .saturating_add(agent.wire_bytes())
+            .saturating_add(1024);
         let refresh = Arc::new(Refresh {
             event,
             snapshot: Arc::new(Snapshot::capture(state)),
-            tools,
+            agent,
             frame: OnceCell::new(),
-            bytes: state
-                .pending_bytes
-                .saturating_add(state.live_bytes)
-                .saturating_add(1024),
+            bytes,
         });
         self.send_delivery(
             audience,
@@ -624,6 +616,9 @@ impl Bus {
     }
 
     fn send_delivery(&self, audience: &Audience, kind: &str, delivery: Delivery) {
+        if let Some(ops) = &self.ops {
+            ops.metrics.event_published(kind);
+        }
         self.subscribers
             .publish(delivery, Delivery::size, |filter| match audience {
                 Audience::Session => filter
@@ -724,6 +719,11 @@ impl EventSink for Bus {
         }
         match event.kind.as_str() {
             "ask_settled" => {
+                if let Some(ops) = &self.ops
+                    && let Some(settlement) = str_field(&event.fields, "state")
+                {
+                    ops.metrics.ask_settled(settlement);
+                }
                 if let Some(id) = str_field(&event.fields, "tool_call_id") {
                     state.asks.shift_remove(id);
                 }
@@ -740,7 +740,27 @@ impl EventSink for Bus {
                     text.push_str(delta);
                 }
             }
-            "assistant_turn" => state.clear_stream(),
+            "assistant_turn" => {
+                let terminal_text = matches!(
+                    str_field(&event.fields, "stop_reason"),
+                    Some("stop" | "end_turn" | "stop_sequence")
+                ) && event
+                    .fields
+                    .get("content_blocks")
+                    .and_then(Value::as_array)
+                    .is_some_and(|blocks| {
+                        !blocks.iter().any(|block| {
+                            block.get("type").and_then(Value::as_str) == Some("tool_use")
+                        })
+                    });
+                if terminal_text
+                    && let Some(active) = &mut state.active
+                    && active.request == event.request_id
+                {
+                    active.finishing = true;
+                }
+                state.clear_stream();
+            }
             "tool_call_stream" | "tool_call" => state.observe_tool(&event),
             "tool_execution_timing" if state.reserve_snapshot(document_size(&event.fields)) => {
                 if let (Some(id), Some(timing)) = (
@@ -997,6 +1017,7 @@ impl Live {
                         request: context.request_id.clone(),
                         dropped: Vec::new(),
                         interrupted: false,
+                        finishing: false,
                     });
                     Some((
                         TurnInput {
@@ -1054,6 +1075,9 @@ impl Live {
                         ))
                     }
                 };
+            if let Some(active) = &mut self.state.lock().unwrap().active {
+                active.finishing = true;
+            }
             drop(agent_guard);
             let signal = self.finish_turn(&request_id, outcome).await;
             finished.cancel();

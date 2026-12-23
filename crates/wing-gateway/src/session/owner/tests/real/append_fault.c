@@ -19,8 +19,18 @@ static int fail(int fd, const char *flag, const char *marker, int once) {
     return 1;
 }
 
+static void hold_sync(int fd) {
+    if (!target(fd) || access("append-sync-hold", F_OK) != 0) return;
+    int mark = open("append-sync-entered", O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+    if (mark < 0) return;
+    close(mark);
+    for (int attempt = 0; attempt < 5000 && access("append-sync-hold", F_OK) == 0; ++attempt)
+        usleep(2000);
+}
+
 #define INTERPOSE_SYNC(name) \
     int name(int fd) { \
+        hold_sync(fd); \
         if (fail(fd, "append-sync-error", "append-sync-hit", 1)) return -1; \
         int (*next)(int) = dlsym(RTLD_NEXT, #name); \
         return next(fd); \

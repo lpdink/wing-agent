@@ -117,6 +117,21 @@ impl AgentView {
         Self::from(tools)
     }
 
+    pub(super) fn wire_bytes(&self) -> usize {
+        fn strings(values: &[String]) -> usize {
+            values.iter().map(|value| value.len() + 4).sum()
+        }
+        let resources = self.resources.as_ref().map_or(0, |resources| {
+            resources.system_prompt.len()
+                + resources.skills_info.len()
+                + strings(&resources.skills)
+                + strings(&resources.rules)
+        });
+        strings(&self.tools)
+            .saturating_add(resources)
+            .saturating_mul(6)
+    }
+
     fn skills(&self) -> &[String] {
         self.resources
             .as_ref()
