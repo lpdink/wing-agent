@@ -2622,6 +2622,9 @@ providers:
   - id: one
     name: model-one
     display_name: First
+  - id: two
+    name: model-two
+    display_name: Second
 agents:
 - name: default
   model: one
@@ -2950,6 +2953,18 @@ sessions:
     );
     drop(sub);
 
+    native_active_settings_and_template_switch(&sessions, &provider, &cancel).await;
+    native_tool_intent_recovers_confirmed_reminder(
+        &sessions,
+        &storage,
+        &boot.paths.sessions,
+        &cancel,
+    )
+    .await;
+    native_fork_ignores_torn_compaction_branches(&sessions, &storage, &provider, &cancel).await;
+    native_fork_streams_long_physical_history(&sessions, &storage, &boot.paths.sessions, &cancel)
+        .await;
+
     sessions.shutdown().await.unwrap();
     tools.shutdown().await.unwrap();
     storage.shutdown.shutdown().await.unwrap();
@@ -3060,6 +3075,15 @@ fn lifecycle_validates_base_fork_and_title_shapes_without_rewriting_payloads() {
     ] {
         assert!(!fork_readable(&node));
     }
+    let large = object(
+        json!({"role":"event","type":"compact_done","uuid":"large-count",
+        "original_tokens": u64::MAX, "compressed_tokens": 4}),
+    );
+    assert!(fork_readable(&large));
+    assert_eq!(
+        remap(vec![large]).0[0]["original_tokens"].as_u64(),
+        Some(u64::MAX)
+    );
     let kept = remap(vec![assistant]).0;
     assert!(kept[0]["content_blocks"][2]["input"]["nullable"].is_null());
     for (title, expected) in [
@@ -3252,4 +3276,621 @@ async fn rewind_cleanup_failure_reports_the_confirmed_tip_and_fences_further_wri
     );
     assert_eq!(std::fs::read(&history).unwrap(), committed);
     f.finish(sessions).await;
+}
+
+async fn send_native(sessions: &Sessions, id: &str, rid: &str, cancel: &CancellationToken) {
+    sessions
+        .post(
+            InboundMessage {
+                context: context(id, &rid.replace(' ', "-")),
+                content: rid.into(),
+                media: Vec::new(),
+                tool_call_id: None,
+                origin_session_id: None,
+                sender: None,
+            },
+            cancel,
+        )
+        .await
+        .unwrap();
+}
+
+async fn native_subscribe(
+    sessions: &Sessions,
+    id: &str,
+    replay: bool,
+    cancel: &CancellationToken,
+) -> EventSubscription {
+    sessions
+        .subscribe(
+            SessionSubscription {
+                session_id: id.into(),
+                client_id: "native-repair".into(),
+                replay,
+                kinds: None,
+            },
+            cancel.child_token(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn create_native(sessions: &Sessions, id: &str, cancel: &CancellationToken) {
+    sessions
+        .create(
+            CreateSession {
+                session_id: Some(id.into()),
+                title: Some(id.into()),
+                ..Default::default()
+            },
+            cancel,
+        )
+        .await
+        .unwrap();
+}
+
+async fn native_active_settings_and_template_switch(
+    sessions: &Arc<Sessions>,
+    provider: &Capture,
+    cancel: &CancellationToken,
+) {
+    let id = "active-settings";
+    create_native(sessions, id, cancel).await;
+    let mut sub = native_subscribe(sessions, id, false, cancel).await;
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    *provider.3.lock().unwrap() = Some(wait);
+    provider.1.store(true, Ordering::Release);
+    send_native(sessions, id, "frozen first request", cancel).await;
+    tokio::time::timeout(Duration::from_secs(5), provider.2.notified())
+        .await
+        .unwrap();
+    let original = provider.0.lock().unwrap().last().unwrap().model.clone();
+    let update = tokio::spawn({
+        let sessions = sessions.clone();
+        let cancel = cancel.child_token();
+        async move {
+            sessions
+                .update(
+                    context(id, "active-update"),
+                    SessionUpdate {
+                        model_id: Some("two".into()),
+                        thinking: Some(true),
+                        ..Default::default()
+                    },
+                    &cancel,
+                )
+                .await
+        }
+    });
+    let live = sessions.core.live(id).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !live.state.lock().unwrap().compact_tool_update {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(original.model_name, "model-one");
+    assert!(!update.is_finished());
+    drop(
+        tokio::time::timeout(Duration::from_secs(5), live.gate.lock(cancel))
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    send_native(sessions, id, "queued after update", cancel).await;
+    provider.1.store(false, Ordering::Release);
+    resume.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), update)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    event_of(&mut sub, "done").await;
+    event_of(&mut sub, "done").await;
+    assert_eq!(
+        provider.0.lock().unwrap().last().unwrap().model.model_name,
+        "model-two"
+    );
+    assert_eq!(sessions.info(id, cancel).await.unwrap()["model_id"], "two");
+
+    let (finish, wait) = tokio::sync::oneshot::channel();
+    *provider.3.lock().unwrap() = Some(wait);
+    provider.1.store(true, Ordering::Release);
+    send_native(sessions, id, "resume is active", cancel).await;
+    tokio::time::timeout(Duration::from_secs(5), provider.2.notified())
+        .await
+        .unwrap();
+    let resume = tokio::spawn({
+        let sessions = sessions.clone();
+        let cancel = cancel.child_token();
+        async move {
+            sessions
+                .resume(
+                    id,
+                    Some(crate::boundary::config::AgentOverrides {
+                        model_id: Some("one".into()),
+                        ..Default::default()
+                    }),
+                    &cancel,
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !live.state.lock().unwrap().compact_tool_update {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(
+        tokio::time::timeout(Duration::from_secs(5), live.gate.lock(cancel))
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    provider.1.store(false, Ordering::Release);
+    finish.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), resume)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    event_of(&mut sub, "done").await;
+    assert_eq!(sessions.info(id, cancel).await.unwrap()["model_id"], "one");
+
+    provider.1.store(true, Ordering::Release);
+    send_native(sessions, id, "stop the old generation", cancel).await;
+    tokio::time::timeout(Duration::from_secs(5), provider.2.notified())
+        .await
+        .unwrap();
+    send_native(sessions, id, "discard this queued input", cancel).await;
+    let switch = |rid| {
+        sessions.update(
+            context(id, rid),
+            SessionUpdate {
+                agent: Some("alternate".into()),
+                ..Default::default()
+            },
+            cancel,
+        )
+    };
+    let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(switch("first switch"), switch("second switch"))
+    })
+    .await
+    .unwrap();
+    first.unwrap();
+    second.unwrap();
+    let interrupted = event_of(&mut sub, "interrupted").await;
+    assert_eq!(
+        interrupted.fields["dropped_request_ids"],
+        json!(["discard-this-queued-input"])
+    );
+    assert_eq!(
+        sessions.info(id, cancel).await.unwrap()["tools"],
+        json!(["Read"])
+    );
+    provider.1.store(false, Ordering::Release);
+    send_native(sessions, id, "new generation input", cancel).await;
+    let result = event_of(&mut sub, "turn_result").await;
+    assert_eq!(result.request_id, "new-generation-input");
+    assert_eq!(result.fields["is_error"], false);
+    event_of(&mut sub, "done").await;
+    drop(sub);
+    assert!(sessions.release(id, cancel).await.unwrap().0);
+    sessions.resume(id, None, cancel).await.unwrap();
+    let restored = sessions.get(id, cancel).await.unwrap();
+    assert_eq!(restored["template_name"], "alternate");
+    assert!(
+        !restored["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["content"] == "discard this queued input")
+    );
+}
+
+async fn native_tool_intent_recovers_confirmed_reminder(
+    sessions: &Sessions,
+    storage: &storage::Storage,
+    root: &Path,
+    cancel: &CancellationToken,
+) {
+    let id = "recover-tool-settings";
+    create_native(sessions, id, cancel).await;
+    sessions
+        .update(
+            context(id, "activate alternate"),
+            SessionUpdate {
+                agent: Some("alternate".into()),
+                ..Default::default()
+            },
+            cancel,
+        )
+        .await
+        .unwrap();
+    let mut sub = native_subscribe(sessions, id, false, cancel).await;
+    send_native(sessions, id, "keep this prefix", cancel).await;
+    event_of(&mut sub, "done").await;
+    let entry = storage.file.resolve(id, cancel).await.unwrap().unwrap();
+    let log = storage.file.open_log(&entry, cancel).await.unwrap();
+    let dir = root.join(id);
+    let metadata = dir.join("metadata.json");
+    let saved = dir.join("saved-metadata.json");
+    std::fs::rename(&metadata, &saved).unwrap();
+    std::fs::create_dir(&metadata).unwrap();
+    let patch = || SessionUpdate {
+        tools: Some(Vec::new()),
+        ..Default::default()
+    };
+    assert!(
+        sessions
+            .update(context(id, "remove tools"), patch(), cancel)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        sessions
+            .update(context(id, "retry while fenced"), patch(), cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    let pending = log
+        .read_aux("owner_tool_settings", cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let reminder = pending["reminder_uuid"].as_str().unwrap();
+    assert_eq!(pending["old_tools"], json!(["Read"]));
+    assert_eq!(pending["new_tools"], json!([]));
+    let bytes = std::fs::read_to_string(dir.join("history.jsonl")).unwrap();
+    assert_eq!(
+        bytes
+            .lines()
+            .filter(|line| line.contains(reminder)
+                && line.contains("Your available tools have changed"))
+            .count(),
+        1
+    );
+    std::fs::remove_dir(&metadata).unwrap();
+    std::fs::rename(&saved, &metadata).unwrap();
+    assert_eq!(
+        storage
+            .file
+            .metadata(&entry, cancel)
+            .await
+            .unwrap()
+            .unwrap()
+            .get("tools"),
+        None
+    );
+    drop(sub);
+    assert!(sessions.release(id, cancel).await.unwrap().0);
+    sessions.resume(id, None, cancel).await.unwrap();
+    assert_eq!(sessions.info(id, cancel).await.unwrap()["tools"], json!([]));
+    assert!(
+        log.read_aux("owner_tool_settings", cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("history.jsonl")).unwrap(),
+        bytes
+    );
+}
+
+async fn native_fork_ignores_torn_compaction_branches(
+    sessions: &Sessions,
+    storage: &storage::Storage,
+    provider: &Capture,
+    cancel: &CancellationToken,
+) {
+    for keep in [1, 2, 5] {
+        let sid = format!("torn-{keep}");
+        let entry = storage.file.claim(&sid, cancel).await.unwrap();
+        storage
+            .file
+            .save_metadata(
+                &entry,
+                object(json!({"session_name":sid,"template_name":"template no longer present"})),
+                cancel,
+            )
+            .await
+            .unwrap();
+        let log = storage.file.open_log(&entry, cancel).await.unwrap();
+        let compact = "2cf28319-1736-5dcc-8d30-73548df48c5f";
+        let mut rows = vec![object(
+            json!({"uuid":"committed","role":"user","content":"authoritative prefix"}),
+        )];
+        let rejected = [
+            json!({"uuid":compact,"role":"user","sender":"compaction","content":"rejected root","usage_boundary_uuid":"committed"}),
+            json!({"uuid":"partial-call","role":"assistant","parent_uuid":compact,"content_blocks":[{"type":"tool_use","id":"half-tool","name":"Read","input":{}}]}),
+            json!({"uuid":"partial-result","role":"tool","parent_uuid":"partial-call","tool_call_id":"half-tool","content":"rejected result"}),
+            json!({"uuid":"partial-assistant","role":"assistant","parent_uuid":"partial-result","content_blocks":[{"type":"text","text":"rejected assistant"}]}),
+            json!({"uuid":"partial-input","role":"user","parent_uuid":"partial-assistant","content":"rejected input"}),
+        ];
+        rows.extend(rejected.into_iter().take(keep).map(object));
+        log.append(rows, cancel).await.unwrap();
+        log.write_aux(
+            "pending_compact_apply",
+            object(json!({"candidate_uuid":compact,"final_uuid":"missing final row"})),
+            cancel,
+        )
+        .await
+        .unwrap();
+        sessions.resume(&sid, None, cancel).await.unwrap();
+        assert_eq!(
+            sessions.get(&sid, cancel).await.unwrap()["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            sessions.fork(&sid, compact, cancel).await.unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+        let mut source = native_subscribe(sessions, &sid, false, cancel).await;
+        send_native(sessions, &sid, "new confirmed branch", cancel).await;
+        event_of(&mut source, "done").await;
+        let (child, _) = sessions.fork(&sid, "current", cancel).await.unwrap();
+        let child_entry = storage.file.resolve(&child, cancel).await.unwrap().unwrap();
+        let child_log = storage.file.open_log(&child_entry, cancel).await.unwrap();
+        let mut records = child_log.records(cancel.child_token()).await.unwrap();
+        while let Some(row) = records.next().await {
+            assert!(!row.unwrap().values().any(|value| {
+                value
+                    .as_str()
+                    .is_some_and(|content| content.starts_with("rejected"))
+            }));
+        }
+        let inherited = sessions.get(&child, cancel).await.unwrap();
+        assert_eq!(inherited["template_name"], "default");
+        let source_view = sessions.get(&sid, cancel).await.unwrap();
+        let contents = |view: &Document| {
+            view["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| (row["role"].clone(), row["content"].clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(contents(&inherited), contents(&source_view));
+        for (child, source) in inherited["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(source_view["messages"].as_array().unwrap())
+        {
+            assert_ne!(child["uuid"], source["uuid"]);
+        }
+        assert!(sessions.release(&child, cancel).await.unwrap().0);
+        sessions.resume(&child, None, cancel).await.unwrap();
+        let mut sub = native_subscribe(sessions, &child, true, cancel).await;
+        assert!(
+            event_of(&mut sub, "sync_session").await.fields["messages"]
+                .as_array()
+                .is_some()
+        );
+        send_native(sessions, &child, "continue child", cancel).await;
+        event_of(&mut sub, "done").await;
+        let requests = provider.0.lock().unwrap();
+        let last = requests.last().unwrap();
+        assert!(last.snapshot.messages.iter().any(|message| matches!(&message.content, ModelContent::User { text, .. } if text == "authoritative prefix")));
+        assert!(!last.snapshot.messages.iter().any(|message| matches!(&message.content, ModelContent::User { text, .. } if text.starts_with("rejected"))));
+    }
+}
+
+#[tokio::test]
+async fn session_reads_fail_before_snapshot_when_projection_pool_is_full() {
+    let f = Fixture::open(json!({})).await;
+    let sessions = f.sessions();
+    f.create(&sessions, "read-budget", Some("Read budget"), None)
+        .await;
+    let slots = sessions
+        .core
+        .projection
+        .clone()
+        .acquire_many_owned(2)
+        .await
+        .unwrap();
+    for result in [
+        sessions.get("read-budget", &f.stop).await,
+        sessions.info("read-budget", &f.stop).await,
+        sessions.branches("read-budget", &f.stop).await,
+    ] {
+        assert_eq!(result.unwrap_err().kind, ErrorKind::Overloaded);
+    }
+    assert_eq!(
+        sessions
+            .status("read-budget", &f.stop)
+            .await
+            .unwrap()
+            .status,
+        SessionStatus::Idle
+    );
+    drop(slots);
+    assert_eq!(
+        sessions.info("read-budget", &f.stop).await.unwrap()["session_name"],
+        "Read budget"
+    );
+    f.finish(sessions).await;
+}
+
+#[tokio::test]
+async fn fork_rejects_an_over_budget_physical_prefix_without_hiding_the_active_chain() {
+    let f = Fixture::open(json!({})).await;
+    let sessions = f.sessions();
+    let id = "long-physical-fork";
+    let entry = f
+        .claim(id, json!({"session_name":"Long physical fork"}))
+        .await;
+    let log = f.storage.file.open_log(&entry, &f.stop).await.unwrap();
+    for index in 0..9 {
+        log.append(vec![object(json!({"uuid":format!("prior-{index}"),"role":"system","content":"x".repeat(8 * 1024 * 1024)}))], &f.stop).await.unwrap();
+    }
+    log.append(
+        vec![object(
+            json!({"uuid":"active","role":"user","content":"short active chain"}),
+        )],
+        &f.stop,
+    )
+    .await
+    .unwrap();
+    sessions.resume(id, None, &f.stop).await.unwrap();
+    let physical = std::fs::metadata(f.dir(id).join("history.jsonl"))
+        .unwrap()
+        .len();
+    let source = sessions.get(id, &f.stop).await.unwrap();
+    assert_eq!(source["messages"].as_array().unwrap().len(), 1);
+    let issue = sessions.fork(id, "current", &f.stop).await.unwrap_err();
+    assert_eq!(issue.kind, ErrorKind::Overloaded);
+    assert!(
+        issue
+            .detail
+            .contains("fork history exceeds its copy budget")
+    );
+    assert_eq!(
+        std::fs::metadata(f.dir(id).join("history.jsonl"))
+            .unwrap()
+            .len(),
+        physical
+    );
+    assert_eq!(sessions.core.fork_slots.available_permits(), 16);
+    assert_eq!(
+        sessions.get(id, &f.stop).await.unwrap()["messages"],
+        source["messages"]
+    );
+    f.finish(sessions).await;
+}
+
+#[tokio::test]
+async fn tool_intent_recovery_requires_confirmed_bound_history_and_is_idempotent() {
+    let f = Fixture::open(json!({})).await;
+    let id = "tool-intent-recovery";
+    let disk = object(json!({"session_name":"unchanged","tools":[],"tags":["concurrent"]}));
+    let entry = f.claim(id, Value::Object(disk.clone())).await;
+    let log = f.storage.file.open_log(&entry, &f.stop).await.unwrap();
+    let intent = object(json!({
+        "old_tools":[],"new_tools":["Read"],"change":{"tools":["Read"]},
+        "previous_tip":"before-change","reminder_uuid":"not-written",
+    }));
+    log.append(
+        vec![object(
+            json!({"uuid":"before-change","role":"user","content":"old record"}),
+        )],
+        &f.stop,
+    )
+    .await
+    .unwrap();
+    log.write_aux("owner_tool_settings", intent.clone(), &f.stop)
+        .await
+        .unwrap();
+    let recover = |unsettled| {
+        configuration::recover_tool_settings(
+            f.storage.file.as_ref(),
+            &entry,
+            log.as_ref(),
+            log.as_ref(),
+            disk.clone(),
+            unsettled,
+            &f.stop,
+        )
+    };
+    assert_eq!(
+        recover(true).await.unwrap_err().kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(
+        log.read_aux("owner_tool_settings", &f.stop).await.unwrap(),
+        Some(intent.clone())
+    );
+    assert_eq!(recover(false).await.unwrap(), disk);
+    assert_eq!(recover(false).await.unwrap(), disk);
+    assert!(
+        log.read_aux("owner_tool_settings", &f.stop)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    log.append(vec![object(json!({"uuid":"not-written","parent_uuid":"before-change","role":"user","sender":"user","content":"unexpected record"}))], &f.stop).await.unwrap();
+    log.write_aux("owner_tool_settings", intent.clone(), &f.stop)
+        .await
+        .unwrap();
+    assert_eq!(
+        recover(false).await.unwrap_err().kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(
+        f.storage.file.metadata(&entry, &f.stop).await.unwrap(),
+        Some(disk.clone())
+    );
+    assert_eq!(
+        log.read_aux("owner_tool_settings", &f.stop).await.unwrap(),
+        Some(intent)
+    );
+    f.storage.shutdown.shutdown().await.unwrap();
+}
+
+async fn native_fork_streams_long_physical_history(
+    sessions: &Sessions,
+    storage: &storage::Storage,
+    root: &Path,
+    cancel: &CancellationToken,
+) {
+    let id = "fork-long-native";
+    let entry = storage.file.claim(id, cancel).await.unwrap();
+    storage
+        .file
+        .save_metadata(&entry, object(json!({"session_name":id})), cancel)
+        .await
+        .unwrap();
+    let log = storage.file.open_log(&entry, cancel).await.unwrap();
+    for index in 0..9 {
+        log.append(vec![object(json!({"uuid":format!("old-{index}"),"role":"system","content":"x".repeat(8 * 1024 * 1024)}))], cancel).await.unwrap();
+    }
+    log.append(
+        vec![object(
+            json!({"uuid":"short-active","role":"user","content":"confirmed active message"}),
+        )],
+        cancel,
+    )
+    .await
+    .unwrap();
+    sessions.resume(id, None, cancel).await.unwrap();
+    let (child, _) = sessions.fork(id, "current", cancel).await.unwrap();
+    assert!(
+        std::fs::metadata(root.join(&child).join("history.jsonl"))
+            .unwrap()
+            .len()
+            > 70 * 1024 * 1024
+    );
+    let messages = sessions.get(&child, cancel).await.unwrap();
+    assert_eq!(messages["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        messages["messages"][0]["content"],
+        "confirmed active message"
+    );
+    let (old_child, _) = sessions.fork(id, "old-1", cancel).await.unwrap();
+    let entry = storage
+        .file
+        .resolve(&old_child, cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let old = storage.file.open_log(&entry, cancel).await.unwrap();
+    assert_eq!(
+        old.records(cancel.child_token())
+            .await
+            .unwrap()
+            .count()
+            .await,
+        1
+    );
 }

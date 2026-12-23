@@ -1,4 +1,8 @@
+pub(super) mod configuration;
+mod fork;
 mod rewind;
+
+pub(super) use configuration::{Change as SettingsChange, track_tool_reminders};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -71,17 +75,10 @@ impl SessionHttp for Sessions {
     ) -> Result<SessionIdentity> {
         let id = session_id.to_owned();
         self.job(cancel, move |core, cancel| async move {
-            let (live, _gate) = core.load_locked(&id, &cancel).await?;
+            let (live, gate) = core.load_locked(&id, &cancel).await?;
             if let Some(agent) = agent {
-                core.adopt(
-                    &live,
-                    CreateSession {
-                        agent: Some(agent),
-                        ..CreateSession::default()
-                    },
-                    &cancel,
-                )
-                .await?;
+                core.adopt_settings(&live, gate, Vec::new(), agent, &cancel)
+                    .await?;
             }
             Ok(projection::identity(&live))
         })
@@ -96,7 +93,14 @@ impl SessionHttp for Sessions {
     ) -> Result<(String, Option<String>)> {
         let (source, target) = (source.to_owned(), target.to_owned());
         self.job(cancel, move |core, cancel| async move {
-            core.fork(&source, &target, &cancel).await
+            core.fork(&source, &target, &cancel)
+                .await
+                .map_err(|mut err| {
+                    if err.kind == ErrorKind::HistoryTooLarge {
+                        err.kind = ErrorKind::Overloaded;
+                    }
+                    err
+                })
         })
         .await
     }
@@ -162,29 +166,7 @@ impl SessionHttp for Sessions {
         self.job(cancel, move |core, cancel| async move {
             let live = core.require_live(&context.session_id, &cancel).await?;
             let gate = live.gate.lock(&cancel).await?;
-            if let Some(native) = &core.native
-                && let Some(refs) = &update.tools
-            {
-                let compact = {
-                    let state = live.state.lock().unwrap();
-                    state.compact.as_ref().filter(|_| &state.settings.tool_refs != refs).cloned()
-                };
-                if let Some(compact) = compact {
-                    crate::config::resolve_tools(native.tools.as_ref(), refs)?;
-                    let _reservation = CompactToolUpdate::reserve(&live)?;
-                    drop(gate);
-                    tokio::select! {
-                        biased;
-                        () = cancel.cancelled() => return Err(error(ErrorKind::Cancelled, "configuration update cancelled")),
-                        result = tokio::time::timeout(super::CONTROL_TIMEOUT, compact.finished.cancelled()) => {
-                            result.map_err(|_| error(ErrorKind::TimedOut, "compaction did not settle for tool update"))?;
-                        }
-                    }
-                    let _gate = live.gate.lock(&cancel).await?;
-                    return core.update(&live, context, update, true, &cancel).await;
-                }
-            }
-            core.update(&live, context, update, false, &cancel).await
+            core.update(&live, gate, context, update, &cancel).await
         })
         .await
     }
@@ -337,45 +319,45 @@ impl Sessions {
     }
 
     async fn session_history(&self, id: &str, cancel: &CancellationToken) -> Result<Document> {
-        let live = self
-            .core
-            .require_live(id, cancel)
-            .await
-            .map_err(read_owner_error)?;
         let config = self.core.deps.config.snapshot()?;
-        let (snapshot, tools) = {
-            let _gate = live.gate.lock(cancel).await?;
-            let mut snapshot = Snapshot::capture(&live.state.lock().unwrap());
-            metadata::refresh_display_name(&*config, &mut snapshot.settings.model)?;
-            let tools = projection::tools(&live, &snapshot.settings);
-            (snapshot, tools)
-        };
-        self.core
-            .project(cancel, move || snapshot.get(live.id(), &tools))
-            .await
+        let (live, permit, snapshot, tools) = self.read_snapshot(id, &*config, cancel).await?;
+        project_with_permit(permit, move || snapshot.get(live.id(), &tools)).await
     }
 
     async fn session_info(&self, id: &str, cancel: &CancellationToken) -> Result<Document> {
+        let config = self.core.deps.config.snapshot()?;
+        let (_, permit, snapshot, tools) = self.read_snapshot(id, &*config, cancel).await?;
+        let provider = config.provider(&snapshot.settings.model.provider_name)?;
+        let (thinking, effort) = effective_options(&snapshot.settings, &provider);
+        project_with_permit(permit, move || {
+            snapshot.info(&tools, &provider.base_url, thinking, effort.as_deref())
+        })
+        .await
+    }
+
+    async fn read_snapshot(
+        &self,
+        id: &str,
+        config: &dyn ConfigSnapshot,
+        cancel: &CancellationToken,
+    ) -> Result<(
+        Arc<Live>,
+        tokio::sync::OwnedSemaphorePermit,
+        Snapshot,
+        projection::AgentView,
+    )> {
         let live = self
             .core
             .require_live(id, cancel)
             .await
             .map_err(read_owner_error)?;
-        let config = self.core.deps.config.snapshot()?;
-        let (snapshot, tools) = {
-            let _gate = live.gate.lock(cancel).await?;
-            let mut snapshot = Snapshot::capture(&live.state.lock().unwrap());
-            metadata::refresh_display_name(&*config, &mut snapshot.settings.model)?;
-            let tools = projection::tools(&live, &snapshot.settings);
-            (snapshot, tools)
-        };
-        let provider = config.provider(&snapshot.settings.model.provider_name)?;
-        let (thinking, effort) = effective_options(&snapshot.settings, &provider);
-        self.core
-            .project(cancel, move || {
-                snapshot.info(&tools, &provider.base_url, thinking, effort.as_deref())
-            })
-            .await
+        let gate = live.gate.lock(cancel).await?;
+        let permit = self.core.try_projection(cancel)?;
+        let mut snapshot = bounded_snapshot(&live)?;
+        metadata::refresh_display_name(config, &mut snapshot.settings.model)?;
+        let tools = projection::tools(&live, &snapshot.settings);
+        drop(gate);
+        Ok((live, permit, snapshot, tools))
     }
 
     async fn session_status(
@@ -403,8 +385,9 @@ impl Sessions {
             .require_live(id, cancel)
             .await
             .map_err(read_owner_error)?;
-        let snapshot = Snapshot::capture(&live.state.lock().unwrap());
-        self.core.project(cancel, move || snapshot.branches()).await
+        let permit = self.core.try_projection(cancel)?;
+        let snapshot = bounded_snapshot(&live)?;
+        project_with_permit(permit, move || snapshot.branches()).await
     }
 
     async fn cache_report(
@@ -578,29 +561,30 @@ impl Sessions {
     }
 }
 
-struct CompactToolUpdate<'a>(&'a Live);
+struct ConfigurationChange<'a>(&'a Live);
 
-impl<'a> CompactToolUpdate<'a> {
-    fn reserve(live: &'a Live) -> Result<Self> {
+impl<'a> ConfigurationChange<'a> {
+    fn reserve(live: &'a Live, invalidate_compaction: bool) -> Result<Self> {
         let mut state = live.state.lock().unwrap();
         if state.compact_tool_update {
             return Err(error(
                 ErrorKind::Conflict,
-                "session already has a tool update waiting for compaction",
+                "session already has a settings change in progress",
             ));
         }
         state.compact_tool_update = true;
-        state.compact_invalidated = true;
+        state.compact_invalidated = invalidate_compaction;
         Ok(Self(live))
     }
 }
 
-impl Drop for CompactToolUpdate<'_> {
+impl Drop for ConfigurationChange<'_> {
     fn drop(&mut self) {
         let mut state = self.0.state.lock().unwrap();
         state.compact_tool_update = false;
         state.compact_invalidated = false;
         self.0.ready.notify_one();
+        self.0.wake_changed.send_replace(());
     }
 }
 
@@ -861,86 +845,147 @@ impl Core {
         .await
     }
 
+    fn try_projection(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        check_cancel(cancel)?;
+        self.projection.clone().try_acquire_owned().map_err(|_| {
+            error(
+                ErrorKind::Overloaded,
+                "session read projection is saturated",
+            )
+        })
+    }
+
+    async fn wait_for_settings_slot(
+        &self,
+        live: &Live,
+        mut gate: tokio::sync::OwnedMutexGuard<()>,
+        cancel: &CancellationToken,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let mut changed = live.wake_changed.subscribe();
+        if !live.state.lock().unwrap().compact_tool_update {
+            return Ok(gate);
+        }
+        let _waiter = live.gate.requests.try_acquire().map_err(|_| {
+            error(
+                ErrorKind::Overloaded,
+                "too many settings updates for this session",
+            )
+        })?;
+        while live.state.lock().unwrap().compact_tool_update {
+            drop(gate);
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(error(ErrorKind::Cancelled, "configuration update cancelled")),
+                result = changed.changed() => result.map_err(|_| error(ErrorKind::Unavailable, "configuration writer closed"))?,
+            }
+            gate = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(error(ErrorKind::Cancelled, "configuration update cancelled")),
+                gate = live.gate.serial.clone().lock_owned() => gate,
+            };
+        }
+        Ok(gate)
+    }
+
+    pub(super) async fn adopt_settings(
+        &self,
+        live: &Arc<Live>,
+        gate: tokio::sync::OwnedMutexGuard<()>,
+        tags: Vec<String>,
+        overrides: crate::boundary::config::AgentOverrides,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let gate = self.wait_for_settings_slot(live, gate, cancel).await?;
+        let (before, mut settings) = {
+            let state = live.state.lock().unwrap();
+            state.require_open()?;
+            (state.meta.clone(), state.settings.clone())
+        };
+        let mut meta = (*before).clone();
+        let (_, tagged) = metadata::apply_tags(live.id(), &mut meta, tags, Vec::new())?;
+        if overrides.model_id.is_none() && overrides.effort.is_none() && overrides.tools.is_none() {
+            return if tagged {
+                live.save(meta).await
+            } else {
+                Ok(())
+            };
+        }
+        if let Some(id) = overrides.model_id {
+            settings.model = self.deps.config.snapshot()?.model(&id)?;
+            metadata::record_model(&mut meta, &settings.model);
+        }
+        if let Some(effort) = overrides.effort {
+            put(&mut meta, "reasoning_effort", json!(effort));
+            settings.reasoning_effort = Some(effort);
+        }
+        if let Some(tools) = overrides.tools {
+            if let Some(native) = &self.native {
+                crate::config::resolve_tools(native.tools.as_ref(), &tools)?;
+            }
+            put(&mut meta, "tools", json!(tools));
+            settings.tool_refs = tools;
+        }
+        let replacing = self.native.is_none()
+            && settings.tool_refs != live.state.lock().unwrap().settings.tool_refs;
+        let change = SettingsChange {
+            context: RequestContext {
+                session_id: live.id().into(),
+                request_id: uuid::Uuid::new_v4().simple().to_string(),
+                client_id: None,
+            },
+            before,
+            meta,
+            settings,
+            replacing,
+            yolo_changed: false,
+        };
+        self.apply_settings(live, gate, change, cancel).await
+    }
+
     async fn update(
         &self,
         live: &Arc<Live>,
-        context: RequestContext,
+        gate: tokio::sync::OwnedMutexGuard<()>,
+        mut context: RequestContext,
         update: SessionUpdate,
-        compact_update: bool,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let (meta, previous) = {
+        let gate = self.wait_for_settings_slot(live, gate, cancel).await?;
+        let (before, previous) = {
             let state = live.state.lock().unwrap();
             state.require_open()?;
-            ((*state.meta).clone(), state.settings.clone())
+            (state.meta.clone(), state.settings.clone())
         };
         let config = self.deps.config.snapshot()?;
         let (meta, mut settings, fields, settings_changed) =
-            prepare_update(&*config, meta, previous.clone(), &update).await?;
-        if update.agent.is_some()
-            && update.tools.is_none()
-            && let Some(native) = &self.native
-        {
-            settings.tool_refs =
-                metadata::recovered_tool_refs(native.tools.as_ref(), None, &settings.tool_refs)?;
+            prepare_update(&*config, (*before).clone(), previous.clone(), &update).await?;
+        let replacing = update.agent.is_some();
+        if let Some(native) = &self.native {
+            if replacing && update.tools.is_none() {
+                settings.tool_refs = metadata::recovered_tool_refs(
+                    native.tools.as_ref(),
+                    None,
+                    &settings.tool_refs,
+                )?;
+            } else if update.tools.is_some() {
+                crate::config::resolve_tools(native.tools.as_ref(), &settings.tool_refs)?;
+            }
         }
         check_cancel(cancel)?;
+        context.session_id = live.id().to_owned();
         if settings_changed {
-            let mut owner = if compact_update {
-                live.agent.lock().await
-            } else {
-                live.agent
-                    .try_lock()
-                    .map_err(|_| error(ErrorKind::Conflict, "session agent is in use"))?
+            let change = SettingsChange {
+                context: context.clone(),
+                before,
+                meta,
+                settings,
+                replacing,
+                yolo_changed: update.yolo.is_some(),
             };
-            {
-                let state = live.state.lock().unwrap();
-                state.require_open()?;
-                if state.active.is_some()
-                    || state.compact.is_some()
-                    || state.idle_interrupts != 0
-                    || (state.compact_tool_update && !compact_update)
-                {
-                    return Err(error(ErrorKind::Conflict, "session agent is in use"));
-                }
-            }
-            let replacing = update.agent.is_some();
-            let (retired, configured_control) = if replacing {
-                let replacement = self
-                    .open_replacement(live, settings.clone(), live.log.clone(), cancel)
-                    .await?;
-                if let Err(err) = commit_settings(live, &meta, cancel).await {
-                    close_replaced(live, replacement.agent).await;
-                    return Err(err);
-                }
-                live.close_dream().await;
-                (install_agent(live, &mut owner, replacement), None)
-            } else {
-                let agent = owner.as_mut().ok_or_else(missing)?;
-                configure_installed(live, agent.as_mut(), &settings, previous, &meta, cancel)
-                    .await?;
-                (None, Some(agent.control()))
-            };
-            {
-                let mut state = live.state.lock().unwrap();
-                if let Some(control) = configured_control {
-                    if let Some(dream) = live.dream_session_at(state.dream_generation) {
-                        dream.leave_idle();
-                    }
-                    live.control.lock().unwrap().port = control;
-                }
-                state.meta = Arc::new(meta);
-                state.settings = settings;
-                state.apply_permission = false;
-                state.dream_source = None;
-            }
-            if let Some(retired) = retired {
-                close_replaced(live, retired).await;
-            }
-            if replacing {
-                live.attach_dream(self.dream.get());
-            }
-            live.notify_list();
+            self.apply_settings(live, gate, change, cancel).await?;
         } else {
             live.save(meta).await?;
         }
@@ -954,6 +999,213 @@ impl Core {
                 false,
             ),
         );
+        Ok(())
+    }
+
+    pub(super) async fn apply_settings(
+        &self,
+        live: &Arc<Live>,
+        mut gate: tokio::sync::OwnedMutexGuard<()>,
+        change: SettingsChange,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let SettingsChange {
+            context,
+            before,
+            meta,
+            mut settings,
+            replacing,
+            yolo_changed,
+        } = change;
+        let (previous, active, compact, asides) = {
+            let state = live.state.lock().unwrap();
+            state.require_open()?;
+            if state.idle_interrupts != 0 {
+                return Err(error(ErrorKind::Conflict, "session is interrupting"));
+            }
+            let active = state
+                .active
+                .as_ref()
+                .map(|active| (active.finished.clone(), active.finishing));
+            let asides = state.asides.values().cloned().collect::<Vec<_>>();
+            (
+                state.settings.clone(),
+                active,
+                state.compact.clone(),
+                asides,
+            )
+        };
+        if self.native.is_none() && active.is_some() && !replacing {
+            return Err(error(ErrorKind::Conflict, "session agent is in use"));
+        }
+        let tools_changed = settings.tool_refs != previous.tool_refs;
+        if compact.is_some() && !tools_changed && !replacing {
+            return Err(error(ErrorKind::Conflict, "session is compacting"));
+        }
+        let _reservation = ConfigurationChange::reserve(live, tools_changed || replacing)?;
+        if replacing {
+            let dropped = {
+                let mut state = live.state.lock().unwrap();
+                let dropped = state.drop_queue();
+                if let Some(active) = &mut state.active {
+                    active.dropped.extend(dropped);
+                    active.interrupted = true;
+                    active.cancel.cancel();
+                    Vec::new()
+                } else {
+                    dropped
+                }
+            };
+            if !dropped.is_empty() {
+                live.bus.send(
+                    &Audience::Session,
+                    event(
+                        live.id(),
+                        &context.request_id,
+                        "user_messages_dropped",
+                        object(json!({"origin_request_ids":dropped})),
+                        false,
+                    ),
+                );
+            }
+            for aside in &asides {
+                aside.cancel.cancel();
+            }
+            if let Some(compact) = &compact {
+                compact.cancel.cancel();
+            }
+        }
+        let native = live.control.lock().unwrap().native.clone();
+        let mut intent = if !replacing && native.is_some() {
+            Some(
+                configuration::ToolSettingsIntent::prepare(
+                    live, &before, &meta, &previous, &settings, cancel,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let mut applied = None;
+        if let Some((finished, finishing)) = &active
+            && !replacing
+            && !finishing
+            && let Some(control) = native
+        {
+            let apply_cancel = cancel.child_token();
+            let request = crate::agent::ConfigurationUpdate::Settings {
+                settings: Box::new(settings.clone()),
+                rebind_tools: false,
+            };
+            let receipt = match control.queue_configuration(context, request, apply_cancel.clone())
+            {
+                Ok(receipt) => receipt,
+                Err(err) => {
+                    configuration::clear_unstarted(live, intent.take()).await?;
+                    return Err(err);
+                }
+            };
+            drop(gate);
+            tokio::select! {
+                biased;
+                result = receipt.confirmed() => applied = Some(result),
+                () = finished.cancelled() => apply_cancel.cancel(),
+            }
+            gate = live.gate.serial.clone().lock_owned().await;
+        } else if active.is_some() || compact.is_some() || replacing && !asides.is_empty() {
+            drop(gate);
+            let settle = async {
+                if let Some((finished, _)) = active {
+                    finished.cancelled().await;
+                }
+                if let Some(compact) = compact {
+                    compact.finished.cancelled().await;
+                }
+                if replacing {
+                    for aside in asides {
+                        aside.finished.cancelled().await;
+                    }
+                }
+            };
+            // A requested replacement owns cancellation once the old generation was interrupted.
+            let result = if replacing {
+                tokio::time::timeout(super::CONTROL_TIMEOUT, settle)
+                    .await
+                    .map_err(|_| error(ErrorKind::TimedOut, "old session agent did not settle"))
+            } else {
+                tokio::select! {
+                    () = cancel.cancelled() => Err(error(ErrorKind::Cancelled, "configuration update cancelled")),
+                    result = tokio::time::timeout(super::CONTROL_TIMEOUT, settle) => result.map_err(|_| error(ErrorKind::TimedOut, "session agent did not settle for update")),
+                }
+            };
+            gate = live.gate.serial.clone().lock_owned().await;
+            if let Err(err) = result {
+                configuration::clear_unstarted(live, intent.take()).await?;
+                return Err(err);
+            }
+        }
+        let _gate = gate;
+        let open = live.state.lock().unwrap().require_open();
+        if applied.is_none()
+            && let Err(err) = open
+        {
+            configuration::clear_unstarted(live, intent.take()).await?;
+            return Err(err);
+        }
+        let meta = {
+            let state = live.state.lock().unwrap();
+            if !replacing && !yolo_changed {
+                settings.yolo = state.settings.yolo;
+            }
+            configuration::merge_metadata(&state.meta, &before, &meta)
+        };
+        if replacing {
+            let mut owner = live.agent.lock().await;
+            let replacement = self
+                .open_replacement(live, settings.clone(), live.log.clone(), cancel)
+                .await?;
+            if let Err(err) = commit_settings(live, &meta, cancel).await {
+                close_replaced(live, replacement.agent).await;
+                return Err(err);
+            }
+            live.close_dream().await;
+            if let Some(retired) = install_agent(live, &mut owner, replacement) {
+                close_replaced(live, retired).await;
+            }
+        } else if let Some(applied) = applied {
+            configuration::settle(live, intent, applied, &meta, &settings, None).await?;
+        } else {
+            let mut owner = live.agent.lock().await;
+            let agent = owner.as_mut().ok_or_else(missing)?;
+            let applied =
+                super::native::with_owner(live, agent.configure(settings.clone(), cancel)).await;
+            configuration::settle(
+                live,
+                intent,
+                applied,
+                &meta,
+                &settings,
+                Some((agent.as_mut(), previous)),
+            )
+            .await?;
+            live.control.lock().unwrap().port = agent.control();
+        }
+        {
+            let mut state = live.state.lock().unwrap();
+            if !replacing && let Some(dream) = live.dream_session_at(state.dream_generation) {
+                dream.leave_idle();
+            }
+            if replacing || yolo_changed {
+                state.apply_permission = false;
+            }
+            state.meta = Arc::new(meta);
+            state.settings = settings;
+            state.dream_source = None;
+        }
+        if replacing {
+            live.attach_dream(self.dream.get());
+        }
+        live.notify_list();
         Ok(())
     }
 
@@ -973,6 +1225,7 @@ impl Core {
                 || state.closing
                 || state.active.is_some()
                 || state.compact.is_some()
+                || state.compact_tool_update
             {
                 return Ok(());
             }
@@ -1020,7 +1273,7 @@ impl Core {
             AgentSession {
                 session_id: live.id().into(),
                 settings,
-                history,
+                history: track_tool_reminders(history),
                 files: live.files.clone(),
                 events: live.bus.clone(),
                 memory: self.deps.memory.clone(),
@@ -1041,6 +1294,7 @@ impl Core {
             ));
         }
         live.gate.check_generation(live.stored.generation())?;
+        configuration::recover_before_release(&live).await?;
         check_evictable(&live, &live.state.lock().unwrap())?;
         let dream = live.dream_session();
         let guard = dream
@@ -1319,55 +1573,61 @@ impl Core {
     ) -> Result<(String, Option<String>)> {
         let live = self.require_live(id, cancel).await?;
         let _gate = live.gate.lock(cancel).await?;
-        live.state.lock().unwrap().require_open()?;
-        let mut source = live.log.records(cancel.child_token()).await?;
-        let mut records = Vec::new();
-        let mut draft = (target == "current").then(String::new);
-        while let Some(record) = source.next().await {
-            let record = record?;
-            if target != "current" && str_field(&record, "uuid") == Some(target) {
-                if str_field(&record, "role") == Some("event") {
-                    return Err(missing());
+        let slot = self
+            .fork_slots
+            .clone()
+            .try_acquire_many_owned(fork::PERMITS)
+            .map_err(|_| error(ErrorKind::Overloaded, "too many forks awaiting publication"))?;
+        let (tip, parent, mut settings, guard, source, copying) = {
+            let _writer = live.log.writer.lock().await;
+            let (tip, parent, settings) = {
+                let state = live.state.lock().unwrap();
+                state.require_open()?;
+                if state.compact_tool_update {
+                    return Err(error(ErrorKind::Conflict, "session settings are changing"));
                 }
-                draft = Some(if fork_readable(&record) {
-                    str_field(&history::message(&record), "content")
-                        .unwrap_or_default()
-                        .into()
-                } else {
-                    String::new()
-                });
-                break;
-            }
-            records.push(record);
-        }
-        if draft.is_none() {
-            return Err(missing());
-        }
-        let (parent, mut settings) = {
-            let state = live.state.lock().unwrap();
-            (state.meta.clone(), state.settings.clone())
+                (
+                    state.tip.clone(),
+                    state.meta.clone(),
+                    state.settings.clone(),
+                )
+            };
+            let guard = live.log.read_aux("pending_compact_apply", cancel).await?;
+            let source = live.log.records(cancel.child_token()).await?;
+            let copying = live.log.records(cancel.child_token()).await?;
+            (tip, parent, settings, guard, source, copying)
         };
-        let (records, media) = self.project(cancel, move || remap(records)).await?;
+        let indexed = fork::index_source(source, target).await?;
+        let target = target.to_owned();
+        let plan = self
+            .project(cancel, move || {
+                fork::plan(
+                    indexed,
+                    tip.as_deref(),
+                    &target,
+                    guard.as_ref(),
+                    &HashSet::new(),
+                )
+            })
+            .await??;
         if let Some(native) = &self.native {
             settings.tool_refs =
                 metadata::recovered_tool_refs(native.tools.as_ref(), None, &settings.tool_refs)?;
         }
+        let config = self.deps.config.snapshot()?;
+        let template =
+            metadata::resolve_template(&*config, str_field(&parent, "template_name"), true)?.name;
         let mut meta = object(
-            json!({"forked_from":live.id(),"last_interaction":now(),"workspace":settings.workspace,"template_name":parent.get("template_name"),
+            json!({"forked_from":live.id(),"last_interaction":now(),"workspace":settings.workspace,"template_name":template,
             "system_prompt":settings.system_prompt,"append_system_prompt":settings.append_system_prompt,"tools":settings.tool_refs,"max_turns":settings.max_turns,
             "yolo":settings.yolo,"thinking":settings.thinking,"reasoning_effort":settings.reasoning_effort}),
         );
         meta.retain(|_, value| !value.is_null());
         metadata::record_model(&mut meta, &settings.model);
-        let config = self.deps.config.snapshot()?;
         if let Some(model) = metadata::recorded_model(&*config, &meta)? {
             settings.model = model;
             metadata::record_model(&mut meta, &settings.model);
         }
-        let template = str_field(&parent, "template_name").map_or_else(
-            || config.template(None).map(|template| template.name),
-            |name| Ok(name.to_owned()),
-        )?;
         let child = new_id();
         let gate = self.gate(&child);
         let _child = gate.lock(cancel).await?;
@@ -1378,15 +1638,12 @@ impl Core {
             ));
         }
         if let Some(native) = &self.native {
-            let slot =
-                self.fork_slots.clone().try_acquire_owned().map_err(|_| {
-                    error(ErrorKind::Overloaded, "too many forks awaiting publication")
-                })?;
             let stage = native
                 .storage
                 .begin_fork(live.stored.backend(), &child, cancel)
                 .await?;
             let staged = async {
+                let (_, media) = fork::copy(copying, &plan, Some(&*stage.history), cancel).await?;
                 for id in media {
                     check_cancel(cancel)?;
                     let copied = async {
@@ -1411,8 +1668,11 @@ impl Core {
                         tracing::warn!(media_id = id, %err, "fork could not copy media object");
                     }
                 }
-                live.state.lock().unwrap().require_open()?;
-                stage.history.append(records, cancel).await
+                if let Some(tracked) = &live.log.tracked {
+                    let _writer = live.log.writer.lock().await;
+                    tracked.verify_physical(cancel).await?;
+                }
+                live.state.lock().unwrap().require_open()
             }
             .await;
             if let Err(err) = staged {
@@ -1445,8 +1705,9 @@ impl Core {
                     cancel,
                 )
                 .await?;
-            return Ok((live.id().into(), draft));
+            return Ok((live.id().into(), plan.draft));
         }
+        let (records, media) = fork::copy(copying, &plan, None, cancel).await?;
         let entry = live.stored.store.claim(&child, cancel).await?;
         if entry.id != child || self.resolve(&child, cancel).await?.is_some() {
             return Err(error(
@@ -1507,7 +1768,7 @@ impl Core {
                 &commit,
             )
             .await?;
-        Ok((live.id().into(), draft))
+        Ok((live.id().into(), plan.draft))
     }
 
     async fn rewind(
@@ -1527,6 +1788,9 @@ impl Core {
                 ));
             }
             if target != "current" {
+                if state.compact_tool_update {
+                    return Err(error(ErrorKind::Conflict, "session settings are changing"));
+                }
                 if !state.preparing.is_empty() {
                     return Err(error(
                         ErrorKind::Conflict,
@@ -1830,6 +2094,9 @@ impl Core {
         {
             let state = live.state.lock().unwrap();
             state.require_open()?;
+            if state.compact_tool_update {
+                return Err(error(ErrorKind::Conflict, "session settings are changing"));
+            }
             if state.asides.contains_key(&context.request_id) {
                 return Err(invalid("aside request_id already in use"));
             }
@@ -1935,6 +2202,29 @@ impl Resolved {
         }
         outcome
     }
+}
+
+fn bounded_snapshot(live: &Live) -> Result<Snapshot> {
+    let state = live.state.lock().unwrap();
+    if state.snapshot_overflow {
+        return Err(error(
+            ErrorKind::Overloaded,
+            "live session snapshot is too large",
+        ));
+    }
+    Ok(Snapshot::capture(&state))
+}
+
+async fn project_with_permit<T: Send + 'static>(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    compute: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        compute()
+    })
+    .await
+    .map_err(|cause| error(ErrorKind::Internal, format!("projection failed: {cause}")))
 }
 
 fn check_cancel(cancel: &CancellationToken) -> Result<()> {
@@ -2313,9 +2603,11 @@ fn fork_readable(record: &Document) -> bool {
                 return false;
             }
             match kind {
-                "compact_done" => ["original_tokens", "compressed_tokens"]
-                    .iter()
-                    .all(|key| record.get(*key).and_then(Value::as_i64).is_some()),
+                "compact_done" => ["original_tokens", "compressed_tokens"].iter().all(|key| {
+                    record
+                        .get(*key)
+                        .is_some_and(|value| value.is_i64() || value.is_u64())
+                }),
                 "interrupted" => record
                     .get("dropped_request_ids")
                     .and_then(Value::as_array)
@@ -2331,23 +2623,10 @@ fn fork_readable(record: &Document) -> bool {
     }
 }
 
+#[cfg(test)]
 fn remap(mut records: Vec<Document>) -> (Vec<Document>, HashSet<String>) {
     let mut bad_calls = HashSet::new();
-    records.retain_mut(|record| {
-        let role = str_field(record, "role");
-        let readable = fork_readable(record) && (role != Some("tool")
-            || str_field(record, "tool_call_id").is_none_or(|id| !bad_calls.contains(id)));
-        if !readable && role == Some("assistant") {
-            bad_calls.extend(record.get("tool_calls").and_then(Value::as_array)
-                .into_iter().flatten().filter_map(|call| call.get("id")?.as_str().map(str::to_owned)));
-        }
-        if readable {
-            canonical_record(record);
-        } else {
-            tracing::warn!(role=?str_field(record, "role"), uuid=?str_field(record, "uuid"), "unreadable history record skipped during fork");
-        }
-        readable
-    });
+    records.retain(|record| fork::readable_record(record, &mut bad_calls));
     let ids: HashMap<_, _> = records
         .iter()
         .filter_map(|record| {
@@ -2357,32 +2636,10 @@ fn remap(mut records: Vec<Document>) -> (Vec<Document>, HashSet<String>) {
     let head = records
         .iter()
         .rev()
-        .find_map(|record| ids.get(str_field(record, "uuid")?))
-        .cloned();
+        .find_map(|record| ids.get(str_field(record, "uuid")?));
     let mut media = HashSet::new();
-    for record in &mut records {
-        for key in [
-            "uuid",
-            "parent_uuid",
-            "unzip_last_uuid",
-            "usage_boundary_uuid",
-        ] {
-            if let Some(uuid) = str_field(record, key) {
-                let value = ids.get(uuid).or(if key == "usage_boundary_uuid" {
-                    head.as_ref()
-                } else {
-                    None
-                });
-                put(record, key, json!(value));
-            }
-        }
-        if let Some(refs) = record.get("media").and_then(Value::as_array) {
-            media.extend(
-                refs.iter()
-                    .filter_map(|v| v.get("id").and_then(Value::as_str))
-                    .map(str::to_owned),
-            );
-        }
+    for row in &mut records {
+        fork::remap_row(row, &ids, head, &mut media);
     }
     (records, media)
 }
