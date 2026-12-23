@@ -67,6 +67,7 @@ pub struct SessionListRow {
     pub fields: Document,
 }
 
+#[derive(Clone)]
 pub enum SessionListChange {
     Changed(String),
     ArchiveChanged,
