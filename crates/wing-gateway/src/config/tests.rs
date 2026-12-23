@@ -127,7 +127,7 @@ async fn http(router: &Router, method: &str, path: &str, body: Value) -> (Status
 fn path_resolution_uses_the_outer_home_and_session_override() {
     let cwd = Path::new("/project");
     let home = Path::new("/private/home");
-    let paths = resolve_paths(cwd, home, None, Some(OsStr::new("")));
+    let paths = resolve_paths(cwd, home, None, Some(OsStr::new(""))).unwrap();
     assert_eq!(paths.core, home.join(".wing/core"));
     assert_eq!(paths.sessions, home.join(".wing/core/sessions"));
     let paths = resolve_paths(
@@ -135,11 +135,14 @@ fn path_resolution_uses_the_outer_home_and_session_override() {
         home,
         Some(OsStr::new("~/outer")),
         Some(OsStr::new("sessions")),
-    );
+    )
+    .unwrap();
     assert_eq!(paths.core, home.join("outer/core"));
     assert_eq!(paths.sessions, cwd.join("sessions"));
     assert_eq!(
-        resolve_paths(cwd, home, Some(OsStr::new("relative")), None).core,
+        resolve_paths(cwd, home, Some(OsStr::new("relative")), None)
+            .unwrap()
+            .core,
         cwd.join("relative/core")
     );
 }
@@ -233,6 +236,20 @@ async fn actual_python_wire_matches_axum_routes() {
     let alternate = snapshot.model(" preview-alt ").unwrap();
     assert_eq!(alternate.model_name, "upstream-alt");
     assert_eq!(alternate.provider_name, "alt");
+    assert_eq!(
+        boot.service
+            .current()
+            .unwrap()
+            .identify_model("alt", "upstream-alt"),
+        Some("preview-alt")
+    );
+    assert_eq!(
+        boot.service
+            .current()
+            .unwrap()
+            .identify_model("probe", "upstream-alt"),
+        None
+    );
     assert_eq!(alternate.display_name.as_deref(), Some("Alternate"));
     assert!(alternate.vision);
     let unknown = snapshot.model("upstream-alt").unwrap_err();
@@ -415,7 +432,10 @@ fn yaml_merges_and_expansion_limits() {
     )
     .unwrap();
     assert!(!bad);
-    assert_eq!(doc["gateway"], json!({"port": 45, "host": "localhost"}));
+    assert_eq!(
+        doc.json()["gateway"],
+        json!({"port": 45, "host": "localhost"})
+    );
     let (_, bad) = yaml(b"0: value\nvalid: 1\n").unwrap();
     assert!(bad);
     assert!(yaml(b"first: 1\n---\nsecond: 2").is_err());
@@ -446,7 +466,7 @@ fn invalid_config_collects_precise_field_and_cross_field_problems() {
         ("providers[0].api_key", "invalid_value"),
         ("providers[0].image_max_bytes", "invalid_value"),
         ("providers[0].models[0].keep_recent_tokens", "invalid_value"),
-        ("providers[0].models[1]", "duplicate"),
+        ("providers[0].models[1].name", "duplicate"),
         ("providers[0].models[1].id", "duplicate"),
         ("providers[1].models[0].id", "duplicate"),
         ("providers[2].name", "duplicate"),
@@ -841,4 +861,361 @@ async fn dropping_a_request_does_not_release_its_worker_while_it_is_running() {
     assert_eq!(status["valid"], true);
     release_tx.send(()).unwrap();
     settled_rx.await.unwrap();
+}
+
+const REVIEW_BASE: &str = include_str!("fixtures/review-base.json");
+
+#[tokio::test]
+async fn legacy_yaml_and_agent_coercion_match_actual_base_responses() {
+    let expected: Value = serde_json::from_str(REVIEW_BASE).unwrap();
+    let sandbox = Sandbox::new();
+    let yaml = expected["yaml"].as_str().unwrap();
+    sandbox.config(yaml);
+    let boot = sandbox.boot().await;
+    assert_eq!(boot.mode, BootMode::Normal);
+    assert_eq!(
+        boot.source.snapshot().unwrap().effective(),
+        expected["effective"].as_object().unwrap()
+    );
+    let router = routes(boot.service.clone(), Arc::new(Registry));
+    for (key, request) in [
+        ("default", json!({})),
+        (
+            "lax",
+            json!({"thinking":"false","agent":{"tools":[],"max_turns":"3","yolo":"true"}}),
+        ),
+    ] {
+        let (status, response) = http(&router, "POST", "/api/agent/resolve", request).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response, expected[key]);
+    }
+    sandbox.config(yaml.replace("enable_thinking: off", "enable_thinking: 'off'"));
+    assert!(boot.service.reload().await.unwrap().ok);
+    let (_, response) = http(&router, "POST", "/api/agent/resolve", json!({})).await;
+    assert_eq!(response["thinking"], true);
+    sandbox.config(expected["invalid_yaml"].as_str().unwrap());
+    let (_, settings) = http(&router, "GET", "/api/settings/get", Value::Null).await;
+    for baseline in expected["invalid_settings"].as_array().unwrap() {
+        let actual = settings["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["path"] == baseline["path"] && p["kind"] == baseline["kind"])
+            .unwrap_or_else(|| panic!("missing {baseline} in {}", settings["problems"]));
+        if baseline["hint"]
+            .as_str()
+            .is_some_and(|hint| hint.contains("name:"))
+        {
+            assert_eq!(actual["hint"], baseline["hint"]);
+        }
+    }
+    sandbox.config(format!("2030-12-01: date key\n{yaml}"));
+    let denied = sandbox.boot().await;
+    assert!(matches!(
+        denied.mode,
+        BootMode::Setup {
+            reason: BootFailure::Invalid,
+            ..
+        }
+    ));
+    assert_eq!(
+        serde_json::to_value(BootFailure::Invalid).unwrap(),
+        expected["date_reason"]
+    );
+    assert_eq!(
+        json!([denied.endpoint.host, denied.endpoint.port]),
+        expected["date_endpoint"]
+    );
+    sandbox.config(format!("'2030-12-01': string key\n{yaml}"));
+    assert_eq!(sandbox.boot().await.mode, BootMode::Normal);
+    sandbox.config(yaml.replace("enable_thinking: off", "enable_thinking: .nan"));
+    let denied = sandbox.boot().await;
+    assert!(
+        matches!(denied.mode, BootMode::Setup { problems, .. } if problems.iter().any(|p| p.path.as_deref() == Some("providers[0].extra_body")))
+    );
+}
+
+#[tokio::test]
+async fn send_expansion_uses_current_bytes_with_frozen_names() {
+    let expected: Value = serde_json::from_str(REVIEW_BASE).unwrap();
+    let sandbox = Sandbox::new();
+    sandbox.config(MINIMAL.to_owned() + "commands: {paths: ['command.md']}\n");
+    sandbox.write(
+        "command.md",
+        "---\nname: plan\naliases: [pl]\n---\nOld $ARGUMENTS\n",
+    );
+    let boot = sandbox.boot().await;
+    let service = &boot.service;
+    let expand = |name: &str| service.expand_prompt(name.to_owned(), "draft".into());
+    assert_eq!(
+        json!(expand("pl").await.unwrap()),
+        expected["command_initial"]
+    );
+    sandbox.write("command.md", "---\nname: renamed\n---\nNew $ARGUMENTS\n");
+    assert_eq!(
+        json!(expand("pl").await.unwrap()),
+        expected["command_edited"]
+    );
+    assert!(expand("renamed").await.unwrap().is_none());
+    let path = sandbox.root.path().join("command.md");
+    fs::remove_file(&path).unwrap();
+    assert_eq!(
+        json!(expand("pl").await.unwrap()),
+        expected["command_deleted"]
+    );
+    sandbox.write("command.md", "Recreated without front matter\n");
+    assert_eq!(
+        json!(expand("pl").await.unwrap()),
+        expected["command_recreated"]
+    );
+    sandbox.write("command.md", "---\nname: renamed\n---\n$ARGUMENTS");
+    assert!(
+        matches!(service.expand_prompt("pl".into(), "x".repeat(4 * 1024 * 1024)).await, Err(error) if error.kind == ErrorKind::Overloaded)
+    );
+    assert!(service.reload().await.unwrap().ok);
+    assert!(expand("pl").await.unwrap().is_none());
+    assert!(
+        expand("renamed")
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("<user_input>draft</user_input>")
+    );
+    assert_eq!(service.current().unwrap().generation(), 2);
+}
+
+#[tokio::test]
+async fn bind_override_is_independent_from_setup_discovery_fallback() {
+    let sandbox = Sandbox::new();
+    sandbox.config(MINIMAL.to_owned() + "gateway: {host: '::1', port: -1}\n");
+    let boot = sandbox.boot().await;
+    assert_eq!(boot.mode, BootMode::Normal);
+    assert!(boot.bind_endpoint(None, None).is_err());
+    assert!(boot.bind_endpoint(Some("localhost".into()), None).is_err());
+    assert_eq!(
+        boot.bind_endpoint(None, Some(0)).unwrap(),
+        Endpoint {
+            host: "::1".into(),
+            port: 0
+        }
+    );
+    sandbox.config(MINIMAL.to_owned() + "gateway: {host: '', port: 32534}\n");
+    let boot = sandbox.boot().await;
+    assert_eq!(
+        boot.bind_endpoint(Some("localhost".into()), None).unwrap(),
+        Endpoint {
+            host: "localhost".into(),
+            port: 32534
+        }
+    );
+    sandbox.config("gateway: {host: '::1', port: 22999}\nproviders: []\nagents: []\n");
+    let boot = sandbox.boot().await;
+    assert!(matches!(boot.mode, BootMode::Setup { .. }));
+    assert_eq!(
+        boot.bind_endpoint(None, None).unwrap(),
+        Endpoint {
+            host: "::1".into(),
+            port: 22999
+        }
+    );
+    assert_eq!(
+        boot.bind_endpoint(Some("localhost".into()), None)
+            .unwrap()
+            .port,
+        22999
+    );
+}
+
+#[tokio::test]
+async fn unknown_account_path_does_not_publish_a_new_generation() {
+    let sandbox = Sandbox::new();
+    let command = "---\nname: plan\n---\nExisting";
+    sandbox.write("command.md", command);
+    sandbox.config(MINIMAL.to_owned() + "commands: {paths: ['command.md']}\n");
+    let boot = sandbox.boot().await;
+    let old = boot.service.current().unwrap();
+    let missing = "~wing-s7-nonexistent-7c491791";
+    sandbox.config(format!(
+        "{MINIMAL}commands: {{paths: ['{missing}/*.md']}}\n"
+    ));
+    let status = boot.service.reload().await.unwrap();
+    assert!(!status.ok);
+    assert_eq!(status.results[0].name, "prompt commands");
+    assert!(
+        status.results[0]
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("expand resource pattern home")
+    );
+    assert!(Arc::ptr_eq(&old, &boot.service.current().unwrap()));
+    assert_eq!(
+        boot.service
+            .expand_prompt("plan".into(), String::new())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("Existing")
+    );
+    assert!(matches!(
+        sandbox.boot().await.mode,
+        BootMode::Setup {
+            reason: BootFailure::Invalid,
+            ..
+        }
+    ));
+    assert!(
+        resolve_paths(
+            sandbox.root.path(),
+            &sandbox.home,
+            None,
+            Some(OsStr::new(missing))
+        )
+        .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn recursive_links_are_followed_and_cycles_are_bounded() {
+    use std::os::unix::fs::symlink;
+    let sandbox = Sandbox::new();
+    sandbox.config(MINIMAL.to_owned() + "commands: {paths: ['commands/**/*.md']}\n");
+    sandbox.write("real/actual.md", "---\nname: linked\n---\nLinked body");
+    sandbox.write(
+        "real/SKILL.md",
+        "---\nname: via-link\ndescription: readable\n---\n",
+    );
+    fs::create_dir_all(sandbox.root.path().join("commands")).unwrap();
+    fs::create_dir_all(sandbox.root.path().join("skills")).unwrap();
+    symlink("../real", sandbox.root.path().join("commands/link")).unwrap();
+    symlink("../real", sandbox.root.path().join("skills/link")).unwrap();
+    symlink(".", sandbox.root.path().join("real/loop")).unwrap();
+    let boot = sandbox.boot().await;
+    assert_eq!(boot.mode, BootMode::Normal);
+    assert_eq!(
+        boot.service
+            .expand_prompt("linked".into(), String::new())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("Linked body")
+    );
+    let resources = boot
+        .service
+        .load_resources(None, vec!["skills/**/SKILL.md".into()], vec![])
+        .await
+        .unwrap();
+    assert_eq!(resources.skills.len(), 1);
+    assert_eq!(resources.skills[0].source.path, "skills/link");
+    sandbox.write(
+        "real/custom.md",
+        "---\nname: alias\ndescription: named differently\n---\n",
+    );
+    let resources = boot
+        .service
+        .load_resources(None, vec!["real/custom.md".into()], vec![])
+        .await
+        .unwrap();
+    assert_eq!(
+        resources.skills[0].source.size,
+        Some(
+            fs::metadata(sandbox.root.path().join("real/SKILL.md"))
+                .unwrap()
+                .len()
+        )
+    );
+    fs::remove_file(sandbox.root.path().join("real/SKILL.md")).unwrap();
+    let resources = boot
+        .service
+        .load_resources(None, vec!["real/custom.md".into()], vec![])
+        .await
+        .unwrap();
+    assert_eq!(
+        resources.skills[0].source.size,
+        Some(
+            fs::metadata(sandbox.root.path().join("real"))
+                .unwrap()
+                .len()
+        )
+    );
+}
+
+#[tokio::test]
+async fn extension_credentials_never_roundtrip_through_public_settings() {
+    let sandbox = Sandbox::new();
+    let yaml = MINIMAL.replace("api_key: probe-key", "api_key: synthetic-secret\n  extra_body:\n    client_secret: unrelated-private-value\n    arbitrary_auth: [{access_material: list-member-private}]\n    'secret-as-an-extension-key': true\n    thinking: {type: enabled, budget_tokens: 42, vendor_data: {pass: nested-private}}\n    enable_thinking: false\n    temperature: 0.2");
+    sandbox.config(&yaml);
+    let boot = sandbox.boot().await;
+    let snapshot = boot.source.snapshot().unwrap();
+    assert_eq!(
+        snapshot.provider("probe").unwrap().options["extra_body"]["client_secret"],
+        "unrelated-private-value"
+    );
+    let normal = routes(boot.service, Arc::new(Registry));
+    sandbox.config(
+        yaml.replace(
+            "secret-as-an-extension-key': true",
+            "secret-as-an-extension-key': .nan",
+        ) + "log: not-a-map\n",
+    );
+    let setup = routes(sandbox.boot().await.service, Arc::new(Registry));
+    for router in [normal, setup] {
+        let (_, response) = http(&router, "GET", "/api/settings/get", Value::Null).await;
+        assert_eq!(
+            response["values"]["providers"][0]["extra_body"],
+            json!({"thinking":{"type":"enabled","budget_tokens":42},"enable_thinking":false,"temperature":0.2})
+        );
+        assert_eq!(
+            response["secrets"]["providers[0].extra_body"],
+            json!({"state":"set","hint":null})
+        );
+        for secret in [
+            "unrelated-private-value",
+            "list-member-private",
+            "secret-as-an-extension-key",
+            "nested-private",
+            "synthetic-secret",
+        ] {
+            assert!(!response.to_string().contains(secret));
+        }
+    }
+}
+
+#[tokio::test]
+async fn unknown_model_diagnostics_are_bounded_for_many_matching_call_names() {
+    let sandbox = Sandbox::new();
+    sandbox.config(MINIMAL);
+    let boot = sandbox.boot().await;
+    let original = boot.service.current().unwrap();
+    let mut input = "providers:\n".to_owned();
+    for i in 0..160 {
+        input.push_str(&format!("- {{name: p{i}, base_url: 'http://127.0.0.1:1', api_key: '', models: [{{name: shared, id: model-{i}}}]}}\n"));
+    }
+    input.push_str("agents:\n");
+    for i in 0..220 {
+        input.push_str(&format!("- {{name: a{i}, model: shared}}\n"));
+    }
+    sandbox.config(&input);
+    let router = routes(boot.service.clone(), Arc::new(Registry));
+    let (_, settings) = http(&router, "GET", "/api/settings/status", Value::Null).await;
+    let problems = settings["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 129);
+    assert!(
+        problems[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("model-9, …")
+    );
+    assert!(problems[0]["message"].as_str().unwrap().contains("and …"));
+    assert!(
+        !problems[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("model-159")
+    );
+    assert!(problems[128]["message"].as_str().unwrap().contains("92"));
+    assert!(settings.to_string().len() < 100_000);
+    assert!(!boot.service.reload().await.unwrap().ok);
+    assert!(Arc::ptr_eq(&original, &boot.service.current().unwrap()));
 }

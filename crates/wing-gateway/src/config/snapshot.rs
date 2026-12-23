@@ -1,9 +1,15 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use indexmap::IndexMap;
 use serde_json::{Value, json};
 
-use super::{catalog::Problem, resources::Commands};
+use super::{
+    catalog::{Problem, Problems, clamp},
+    resources::Commands,
+};
 use crate::boundary::{
     Document, ErrorKind, GatewayError, Result,
     config::{AgentTemplate, ConfigSnapshot, ModelBinding, ProviderConfig, ProviderProtocol},
@@ -15,6 +21,7 @@ pub struct Snapshot {
     pub(super) commands: Commands,
     providers: IndexMap<String, Arc<ProviderConfig>>,
     models: IndexMap<String, ModelBinding>,
+    hints: ModelHints,
     templates: IndexMap<String, StoredTemplate>,
     default: String,
 }
@@ -63,7 +70,14 @@ impl Snapshot {
                     (id.to_owned(), binding)
                 })
             })
-            .collect();
+            .collect::<IndexMap<_, _>>();
+        let hints = ModelHints::new(models.iter().map(|(id, binding)| {
+            (
+                id.as_str(),
+                binding.model_name.as_str(),
+                binding.provider_name.as_str(),
+            )
+        }));
         let templates = items(effective.get("agents"))
             .map(|agent| {
                 let name = text(agent, "name").to_owned();
@@ -91,6 +105,7 @@ impl Snapshot {
             commands,
             providers,
             models,
+            hints,
             templates,
             default,
         }
@@ -98,6 +113,13 @@ impl Snapshot {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub fn identify_model(&self, provider_name: &str, model_name: &str) -> Option<&str> {
+        let provider = self.providers.get(provider_name)?;
+        let spec = items(provider.options.get("models"))
+            .find(|model| text(model, "name") == model_name)?;
+        Some(model_id(spec))
     }
 
     pub(super) fn models_document(&self) -> Value {
@@ -131,18 +153,10 @@ impl Snapshot {
 
 impl ConfigSnapshot for Snapshot {
     fn model(&self, id: &str) -> Result<ModelBinding> {
-        self.models.get(id.trim()).cloned().ok_or_else(|| {
-            invalid(unknown_model(
-                self.models.values().map(|model| {
-                    (
-                        model.model_id.as_deref().expect("catalog model ID"),
-                        model.model_name.as_str(),
-                        model.provider_name.as_str(),
-                    )
-                }),
-                id,
-            ))
-        })
+        self.models
+            .get(id.trim())
+            .cloned()
+            .ok_or_else(|| invalid(self.hints.unknown(id)))
     }
 
     fn provider(&self, name: &str) -> Result<Arc<ProviderConfig>> {
@@ -160,7 +174,11 @@ impl ConfigSnapshot for Snapshot {
         let template = self.templates.get(name).ok_or_else(|| {
             invalid(format!(
                 "Agent 模板 '{name}' 不存在。可用模板: {:?}",
-                self.templates.keys().collect::<Vec<_>>()
+                self.templates
+                    .keys()
+                    .take(11)
+                    .map(|key| clamp(key, 128))
+                    .collect::<Vec<_>>()
             ))
         })?;
         Ok(AgentTemplate {
@@ -204,13 +222,18 @@ fn token_count(model: &Value, key: &str) -> Option<usize> {
     usize::try_from(model[key].as_u64()?).ok()
 }
 
-pub(super) fn validate(config: &Value, problems: &mut Vec<Problem>) {
+pub(super) fn validate(config: &Value, problems: &mut Problems) {
     let mut providers = HashSet::new();
     let mut models = IndexMap::new();
     for (i, provider) in items(config.get("providers")).enumerate() {
         let path = format!("providers[{i}]");
         validate_provider(provider, &path, &mut providers, &mut models, problems);
     }
+    let hints = ModelHints::new(
+        models
+            .iter()
+            .map(|(id, (name, provider))| (*id, *name, *provider)),
+    );
     let mut agents = HashSet::new();
     for (i, agent) in items(config.get("agents")).enumerate() {
         if let Some(name) = agent["name"].as_str()
@@ -225,12 +248,7 @@ pub(super) fn validate(config: &Value, problems: &mut Vec<Problem>) {
         if let Some(id) = agent["model"].as_str()
             && !models.contains_key(id.trim())
         {
-            let message = unknown_model(
-                models
-                    .iter()
-                    .map(|(id, (name, provider))| (*id, *name, *provider)),
-                id,
-            );
+            let message = hints.unknown(id);
             problems.push(Problem::field(
                 &format!("agents[{i}].model"),
                 "unknown_reference",
@@ -279,7 +297,7 @@ fn validate_provider<'a>(
     path: &str,
     providers: &mut HashSet<&'a str>,
     models: &mut IndexMap<&'a str, (&'a str, &'a str)>,
-    problems: &mut Vec<Problem>,
+    problems: &mut Problems,
 ) {
     let name = text(provider, "name");
     if provider["name"].is_string() {
@@ -323,9 +341,9 @@ fn validate_provider<'a>(
             ));
         } else if !call_names.insert(call_name) {
             problems.push(Problem::field(
-                &path,
+                &format!("{path}.name"),
                 "duplicate",
-                format!("duplicate model name: '{call_name}'"),
+                format!("duplicate model name: '{}'", clamp(call_name, 128)),
             ));
         }
         let explicit = spec["id"].as_str();
@@ -340,11 +358,16 @@ fn validate_provider<'a>(
             problems.push(Problem::field(&id_path, "invalid_value", "model id must be non-empty, at most 128 characters, and contain no control characters or surrounding whitespace"));
         }
         if let Some((_, owner)) = models.get(id) {
+            let shown_id = clamp(id, 128);
+            let shown_name = clamp(name, 128);
+            let shown_owner = clamp(owner, 128);
             let message = if *owner == name {
-                format!("duplicate model id '{id}' declared twice by provider '{name}'.")
+                format!(
+                    "duplicate model id '{shown_id}' declared twice by provider '{shown_name}'."
+                )
             } else {
                 format!(
-                    "duplicate model id '{id}': declared by provider '{owner}' and provider '{name}'."
+                    "duplicate model id '{shown_id}': declared by provider '{shown_owner}' and provider '{shown_name}'."
                 )
             };
             problems.push(Problem::field(&id_path, "duplicate", message));
@@ -356,45 +379,73 @@ fn validate_provider<'a>(
         if let (Some(window), Some(keep)) = (window, keep)
             && keep >= window
         {
-            problems.push(Problem::field(&format!("{path}.keep_recent_tokens"), "invalid_value", format!("model '{call_name}': keep_recent_tokens ({keep}) must be less than context_window_tokens ({window})")));
+            problems.push(Problem::field(&format!("{path}.keep_recent_tokens"), "invalid_value", format!("model '{}': keep_recent_tokens ({keep}) must be less than context_window_tokens ({window})", clamp(call_name, 128))));
         }
     }
 }
 
-fn unknown_model<'a>(refs: impl Iterator<Item = (&'a str, &'a str, &'a str)>, id: &str) -> String {
-    let mut ids = Vec::new();
-    let mut hints = Vec::new();
-    for (model_id, name, provider) in refs {
-        if ids.len() < 11 {
-            ids.push(model_id);
+struct ModelHints {
+    available: String,
+    calls: HashMap<String, CallHints>,
+}
+
+#[derive(Default)]
+struct CallHints {
+    entries: Vec<(String, String)>,
+    more: bool,
+}
+
+impl ModelHints {
+    fn new<'a>(refs: impl Iterator<Item = (&'a str, &'a str, &'a str)>) -> Self {
+        let mut ids = Vec::new();
+        let mut calls: HashMap<String, CallHints> = HashMap::new();
+        for (id, name, provider) in refs {
+            if ids.len() < 10 {
+                ids.push(clamp(id, 96));
+            } else if ids.len() == 10 {
+                ids.push("…".into());
+            }
+            let call = calls.entry(name.to_owned()).or_default();
+            if call.entries.len() < 8 {
+                call.entries
+                    .push((clamp(id, 96).into_owned(), clamp(provider, 64).into_owned()));
+            } else {
+                call.more = true;
+            }
         }
-        if name == id.trim() {
-            hints.push((model_id, provider));
+        Self {
+            available: ids.join(", "),
+            calls,
         }
     }
-    if ids.len() == 11 {
-        ids[10] = "…";
+
+    fn unknown(&self, id: &str) -> String {
+        let shown = clamp(id, 128);
+        let mut message = format!(
+            "unknown model id '{shown}'; available ids: {}",
+            self.available
+        );
+        if let Some(call) = self.calls.get(id.trim()) {
+            let single = call.entries.len() == 1;
+            let noun = if single { "model id" } else { "model ids" };
+            let target = if single {
+                format!("send '{}'", call.entries[0].0)
+            } else {
+                "send one of those ids".into()
+            };
+            let mut described = call
+                .entries
+                .iter()
+                .map(|(id, provider)| format!("'{id}' (provider '{provider}')"))
+                .collect::<Vec<_>>()
+                .join(" and ");
+            if call.more {
+                described.push_str(" and …");
+            }
+            message.push_str(&format!("; note: '{shown}' is the call name of {noun} {described} — declare an explicit id or {target}"));
+        }
+        message
     }
-    let mut message = format!("unknown model id '{id}'; available ids: {}", ids.join(", "));
-    if let Some((first, _)) = hints.first() {
-        let noun = if hints.len() == 1 {
-            "model id"
-        } else {
-            "model ids"
-        };
-        let target = if hints.len() == 1 {
-            format!("send '{first}'")
-        } else {
-            "send one of those ids".into()
-        };
-        let described = hints
-            .iter()
-            .map(|(id, provider)| format!("'{id}' (provider '{provider}')"))
-            .collect::<Vec<_>>()
-            .join(" and ");
-        message.push_str(&format!("; note: '{id}' is the call name of {noun} {described} — declare an explicit id or {target}"));
-    }
-    message
 }
 
 fn printable_ascii(key: &str) -> bool {

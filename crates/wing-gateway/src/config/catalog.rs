@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::public_url;
+use super::{input::YamlValue, public_url};
 use crate::boundary::Document;
 
 // Serialized from the BASE settings catalog. Metadata drives both API projection and normalization.
@@ -42,18 +42,113 @@ impl Problem {
         Self {
             path: None,
             kind: "invalid_value",
-            message: message.into(),
+            message: clamp(&message.into(), 4096).into_owned(),
             hint: Some("修复 config.yaml（或从 config.yaml.bak 恢复）后重试"),
         }
     }
 
     pub(super) fn field(path: &str, kind: &'static str, message: impl Into<String>) -> Self {
         Self {
-            path: Some(path.to_owned()),
+            path: Some(clamp(path, 512).into_owned()),
             kind,
-            message: message.into(),
+            message: clamp(&message.into(), 4096).into_owned(),
             hint: None,
         }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Problems {
+    items: Vec<Problem>,
+    omitted: usize,
+}
+
+impl Problems {
+    pub(super) fn push(&mut self, problem: Problem) {
+        if self.items.len() >= 128 {
+            self.omitted += 1;
+        } else if !self
+            .items
+            .iter()
+            .any(|item| item.path == problem.path && item.kind == problem.kind)
+        {
+            self.items.push(problem);
+        }
+    }
+
+    pub(super) fn into_items(mut self) -> Vec<Problem> {
+        if self.omitted != 0 {
+            self.items.push(Problem::document(format!(
+                "另有 {} 条配置问题，诊断已截断",
+                self.omitted
+            )));
+        }
+        self.items
+    }
+}
+
+pub(super) fn clamp(text: &str, chars: usize) -> std::borrow::Cow<'_, str> {
+    match text.char_indices().nth(chars) {
+        Some((end, _)) => format!("{}…", &text[..end]).into(),
+        None => text.into(),
+    }
+}
+
+pub(super) fn project_yaml(
+    value: YamlValue,
+    schema: Option<&Node>,
+    path: &str,
+    problems: &mut Problems,
+) -> Value {
+    match value {
+        YamlValue::Unsupported | YamlValue::Merge => {
+            problems.push(Problem::field(
+                path,
+                "invalid_value",
+                "YAML value cannot be represented as a configuration JSON value",
+            ));
+            Value::Null
+        }
+        YamlValue::Scalar(value) => value,
+        YamlValue::List(items) => {
+            let element = schema.and_then(|schema| schema.element.as_deref());
+            Value::Array(
+                items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, value)| {
+                        project_yaml(
+                            value,
+                            element,
+                            &if schema.is_some() {
+                                format!("{}[{i}]", clamp(path, 512))
+                            } else {
+                                path.to_owned()
+                            },
+                            problems,
+                        )
+                    })
+                    .collect(),
+            )
+        }
+        YamlValue::Mapping(map) => Value::Object(
+            map.into_iter()
+                .filter_map(|(key, value)| {
+                    let (node, child) = match schema {
+                        Some(schema) if schema.kind == Kind::Object => {
+                            let child = schema.children.iter().find(|child| child.key == key)?;
+                            (Some(child), child_path(path, &key))
+                        }
+                        Some(schema) if schema.kind == Kind::Map && schema.element.is_some() => (
+                            schema.element.as_deref(),
+                            map_path(&clamp(path, 512), &clamp(&key, 128)),
+                        ),
+                        _ => (None, path.to_owned()),
+                    };
+                    Some((key, project_yaml(value, node, &child, problems)))
+                })
+                .collect(),
+        ),
     }
 }
 
@@ -98,7 +193,7 @@ impl Node {
         &self,
         value: Option<&Value>,
         path: &str,
-        problems: &mut Vec<Problem>,
+        problems: &mut Problems,
     ) -> Value {
         let Some(value) = value else {
             if self.required {
@@ -124,13 +219,24 @@ impl Node {
         match self.normalize(value, path, problems) {
             Some(normalized) => normalized,
             None => {
-                problems.push(Problem::field(path, "invalid_value", self.expected()));
+                let mut problem = Problem::field(path, "invalid_value", self.expected());
+                if self.kind == Kind::Object
+                    && value.is_string()
+                    && path.starts_with("providers[")
+                    && path.contains("].models[")
+                    && path.bytes().filter(|&c| c == b'.').count() == 1
+                {
+                    problem.hint = Some(
+                        "模型声明只接受对象形态：把 `- dfmodel` 写成 `- name: dfmodel`（id 缺省 = 调用名）",
+                    );
+                }
+                problems.push(problem);
                 Value::Null
             }
         }
     }
 
-    fn normalize(&self, value: &Value, path: &str, problems: &mut Vec<Problem>) -> Option<Value> {
+    fn normalize(&self, value: &Value, path: &str, problems: &mut Problems) -> Option<Value> {
         let normalized = match self.kind {
             Kind::Object => {
                 let input = value.as_object()?;
@@ -155,17 +261,12 @@ impl Node {
                     } else {
                         "empty_list"
                     };
-                    if !problems
-                        .iter()
-                        .any(|p| p.path.as_deref() == Some(path) && p.kind == kind)
-                    {
-                        let message = if kind == "missing_required" {
-                            "providers[].models must declare at least one model (the model catalog comes from configuration only)".into()
-                        } else {
-                            format!("{path} list cannot be empty")
-                        };
-                        problems.push(Problem::field(path, kind, message));
-                    }
+                    let message = if kind == "missing_required" {
+                        "providers[].models must declare at least one model (the model catalog comes from configuration only)".into()
+                    } else {
+                        format!("{path} list cannot be empty")
+                    };
+                    problems.push(Problem::field(path, kind, message));
                 }
                 let element = self.element.as_ref().expect("list element in catalog");
                 Value::Array(
@@ -300,7 +401,7 @@ impl Node {
                             })
                             .collect(),
                     ),
-                    None => redact_map(value),
+                    None => mask_extensions(map, path, secrets),
                 }),
             Kind::List => value.as_array().map_or(Value::Null, |items| {
                 let element = self.element.as_ref().expect("list element in catalog");
@@ -361,7 +462,7 @@ fn number(value: &Value, strict: bool) -> Option<f64> {
         .filter(|f| f.is_finite())
 }
 
-fn integer(value: &Value) -> Option<i64> {
+pub(super) fn integer(value: &Value) -> Option<i64> {
     value
         .as_i64()
         .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
@@ -371,7 +472,7 @@ fn integer(value: &Value) -> Option<i64> {
         })
 }
 
-fn boolean(value: &Value, strict: bool) -> Option<bool> {
+pub(super) fn boolean(value: &Value, strict: bool) -> Option<bool> {
     value.as_bool().or_else(|| {
         if strict {
             return None;
@@ -388,34 +489,46 @@ fn boolean(value: &Value, strict: bool) -> Option<bool> {
     })
 }
 
-fn redact_map(value: &Value) -> Value {
-    match value {
-        Value::Array(items) => Value::Array(items.iter().map(redact_map).collect()),
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(key, value)| {
-                    let secret = matches!(
-                        key.to_ascii_lowercase().replace('-', "_").as_str(),
-                        "key"
-                            | "api_key"
-                            | "x_api_key"
-                            | "authorization"
-                            | "password"
-                            | "token"
-                            | "access_token"
-                            | "secret"
-                    );
-                    (
-                        key.clone(),
-                        if secret {
-                            Value::Null
-                        } else {
-                            redact_map(value)
-                        },
-                    )
-                })
-                .collect(),
-        ),
-        _ => value.clone(),
+fn mask_extensions(map: &Document, path: &str, secrets: &mut Document) -> Value {
+    let mut visible = Document::new();
+    let mut hidden = false;
+    for (key, value) in map {
+        let safe = match key.as_str() {
+            "enable_thinking" | "preserve_thinking" if value.is_boolean() => Some(value.clone()),
+            "temperature" | "top_p" | "top_k" | "max_tokens" if value.is_number() => {
+                Some(value.clone())
+            }
+            "thinking" if value.is_object() => {
+                let mut thinking = Document::new();
+                for (key, value) in value.as_object().expect("checked object") {
+                    match key.as_str() {
+                        "type"
+                            if matches!(
+                                value.as_str(),
+                                Some("enabled" | "disabled" | "adaptive")
+                            ) =>
+                        {
+                            thinking.insert(key.clone(), value.clone());
+                        }
+                        "budget_tokens" if value.is_u64() => {
+                            thinking.insert(key.clone(), value.clone());
+                        }
+                        _ => hidden = true,
+                    }
+                }
+                Some(Value::Object(thinking))
+            }
+            _ => {
+                hidden = true;
+                None
+            }
+        };
+        if let Some(value) = safe {
+            visible.insert(key.clone(), value);
+        }
     }
+    if hidden {
+        secrets.insert(path.to_owned(), json!({"state":"set", "hint":null}));
+    }
+    Value::Object(visible)
 }

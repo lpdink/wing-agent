@@ -28,10 +28,10 @@ use crate::{
 
 pub use catalog::Problem;
 pub use resources::{Resources, RuleFile, Skill};
-pub use routes::{configured_thinking, resolve_tools, routes};
+pub use routes::{configured_thinking, resolve_template_tools, resolve_tools, routes};
 pub use snapshot::Snapshot;
 
-use input::{MAX_CONFIG_BYTES, expand_home, read_file, yaml};
+use input::{MAX_CONFIG_BYTES, YamlValue, expand_home, read_file, yaml};
 use resources::Commands;
 use snapshot::texts;
 
@@ -78,6 +78,31 @@ pub struct Boot {
     pub source: Arc<dyn ConfigSource>,
     pub mode: BootMode,
     pub warnings: Vec<String>,
+    configured_binding: Option<(String, i64)>,
+}
+
+impl Boot {
+    /// Resolves the initial listener after applying independent CLI field overrides.
+    pub fn bind_endpoint(&self, host: Option<String>, port: Option<u16>) -> Result<Endpoint> {
+        let Some((configured_host, configured_port)) = &self.configured_binding else {
+            return Ok(Endpoint {
+                host: host.unwrap_or_else(|| self.endpoint.host.clone()),
+                port: port.unwrap_or(self.endpoint.port),
+            });
+        };
+        let host = host.unwrap_or_else(|| configured_host.clone());
+        let host = if host.is_empty() {
+            "0.0.0.0".into()
+        } else {
+            host
+        };
+        let port = match port {
+            Some(port) => port,
+            None => u16::try_from(*configured_port)
+                .map_err(|_| snapshot::invalid("gateway.port must be in 0..=65535 to bind"))?,
+        };
+        Ok(Endpoint { host, port })
+    }
 }
 
 pub struct ConfigService {
@@ -128,7 +153,7 @@ pub async fn boot() -> Result<Boot> {
             &home,
             env::var_os("WING_HOME").as_deref(),
             env::var_os("WING_SESSIONS_PATH").as_deref(),
-        );
+        )?;
         Ok(boot_with(paths, cwd, home))
     })
     .await
@@ -139,18 +164,24 @@ fn resolve_paths(
     home: &Path,
     wing_home: Option<&std::ffi::OsStr>,
     sessions: Option<&std::ffi::OsStr>,
-) -> Paths {
-    let expand = |value: &std::ffi::OsStr| cwd.join(expand_home(Path::new(value), home));
+) -> Result<Paths> {
+    let expand = |value: &std::ffi::OsStr, variable| {
+        expand_home(Path::new(value), home)
+            .map(|path| cwd.join(path))
+            .map_err(|error| io_failure(variable, &error))
+    };
     let core = wing_home
         .filter(|s| !s.is_empty())
-        .map(expand)
+        .map(|p| expand(p, "expand WING_HOME"))
+        .transpose()?
         .unwrap_or_else(|| home.join(".wing"))
         .join("core");
     let sessions = sessions
         .filter(|s| !s.is_empty())
-        .map(expand)
+        .map(|p| expand(p, "expand WING_SESSIONS_PATH"))
+        .transpose()?
         .unwrap_or_else(|| core.join("sessions"));
-    Paths { core, sessions }
+    Ok(Paths { core, sessions })
 }
 
 fn boot_with(paths: Paths, cwd: PathBuf, home: PathBuf) -> Boot {
@@ -188,6 +219,13 @@ fn boot_with(paths: Paths, cwd: PathBuf, home: PathBuf) -> Boot {
             Vec::new(),
         ),
     };
+    let configured_binding = current.as_ref().map(|snapshot| {
+        let gateway = &snapshot.effective["gateway"];
+        (
+            snapshot::text(gateway, "host").to_owned(),
+            gateway["port"].as_i64().expect("validated gateway port"),
+        )
+    });
     let service = Arc::new(ConfigService {
         config_path,
         cwd,
@@ -204,6 +242,7 @@ fn boot_with(paths: Paths, cwd: PathBuf, home: PathBuf) -> Boot {
         service,
         mode,
         warnings,
+        configured_binding,
     }
 }
 
@@ -285,11 +324,7 @@ impl ConfigService {
                 }
             }
             let generation = previous.generation.checked_add(1).ok_or_else(state_error)?;
-            let empty = disk
-                .raw
-                .as_ref()
-                .and_then(Value::as_object)
-                .is_some_and(Document::is_empty);
+            let empty = disk.empty;
             let snapshot = match disk.build(&service.cwd, &service.home, generation) {
                 Ok(snapshot) => snapshot,
                 Err((reason, problems)) => {
@@ -326,6 +361,17 @@ impl ConfigService {
             })
         })
         .await
+    }
+
+    /// Expands a registered prompt from the current file before send admission.
+    pub async fn expand_prompt(&self, name: String, arguments: String) -> Result<Option<String>> {
+        let snapshot = self.current()?;
+        if !snapshot.commands.contains(&name) {
+            return Ok(None);
+        }
+        let cwd = self.cwd.clone();
+        self.work(move || snapshot.commands.expand_current(&name, &arguments, &cwd))
+            .await
     }
 
     pub async fn load_resources(
@@ -375,6 +421,7 @@ async fn blocking<T: Send + 'static>(
 
 struct Disk {
     raw: Option<Value>,
+    empty: bool,
     effective: Option<Document>,
     fingerprint: String,
     endpoint: Endpoint,
@@ -406,8 +453,10 @@ impl Disk {
 
     fn parse(bytes: &[u8], fingerprint: String) -> Self {
         let (raw, non_string_top_key) = match yaml(bytes) {
-            Ok((Value::Null, _)) => (Value::Object(Document::new()), false),
-            Ok((raw @ Value::Object(_), non_string_top_key)) => (raw, non_string_top_key),
+            Ok((YamlValue::Scalar(Value::Null), _)) => {
+                (YamlValue::Mapping(Default::default()), false)
+            }
+            Ok((raw @ YamlValue::Mapping(_), non_string_top_key)) => (raw, non_string_top_key),
             Ok(_) => {
                 return Self::failed(
                     BootFailure::ParseError,
@@ -427,12 +476,16 @@ impl Disk {
                 );
             }
         };
-        let mut problems = Vec::new();
+        let empty =
+            matches!(&raw, YamlValue::Mapping(map) if map.is_empty()) && !non_string_top_key;
+        let mut problems = catalog::Problems::default();
         if non_string_top_key {
             problems.push(Problem::document("config.yaml 顶层键必须是字符串"));
         }
+        let raw = catalog::project_yaml(raw, Some(catalog::root()), "", &mut problems);
         let effective = catalog::root().effective(Some(&raw), "", &mut problems);
         snapshot::validate(&effective, &mut problems);
+        let problems = problems.into_items();
         let endpoint = if problems.is_empty() {
             endpoint(&effective)
         } else {
@@ -445,6 +498,7 @@ impl Disk {
         };
         Self {
             raw: Some(raw),
+            empty,
             effective,
             fingerprint,
             endpoint,
@@ -460,6 +514,7 @@ impl Disk {
     ) -> Self {
         Self {
             raw: None,
+            empty: false,
             effective: None,
             fingerprint: fingerprint.into(),
             endpoint: Endpoint::default(),

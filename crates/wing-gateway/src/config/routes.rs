@@ -7,12 +7,12 @@ use std::{
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
-    http::StatusCode,
+    http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, json};
 
 use super::{
@@ -67,7 +67,7 @@ async fn require_normal(
 
 struct ApiError(GatewayError);
 
-type ApiResult = std::result::Result<Json<Value>, ApiError>;
+type ApiResult = std::result::Result<Response, ApiError>;
 
 impl From<GatewayError> for ApiError {
     fn from(error: GatewayError) -> Self {
@@ -92,33 +92,42 @@ fn failure(status: StatusCode, code: &str, detail: String) -> Response {
     (status, Json(json!({"error": code, "detail": detail}))).into_response()
 }
 
+fn encode(value: &impl Serialize) -> Result<Response> {
+    let bytes = serde_json::to_vec(value).map_err(|_| {
+        GatewayError::new(
+            ErrorKind::Internal,
+            "configuration response could not be serialized",
+        )
+    })?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
+}
+
 async fn models(State(state): State<RouteState>) -> ApiResult {
     let snapshot = state.config.current()?;
-    Ok(Json(
-        state
-            .config
-            .work(move || Ok(snapshot.models_document()))
-            .await?,
-    ))
+    Ok(state
+        .config
+        .work(move || encode(&snapshot.models_document()))
+        .await?)
 }
 
 async fn agents(State(state): State<RouteState>) -> ApiResult {
     let snapshot = state.config.current()?;
-    Ok(Json(snapshot.agents_document()))
+    Ok(state
+        .config
+        .work(move || encode(&snapshot.agents_document()))
+        .await?)
 }
 
 async fn commands(State(state): State<RouteState>) -> ApiResult {
     let snapshot = state.config.current()?;
-    Ok(Json(
-        state
-            .config
-            .work(move || Ok(json!({"commands": snapshot.commands.list().collect::<Vec<_>>() })))
-            .await?,
-    ))
+    Ok(state
+        .config
+        .work(move || encode(&json!({"commands": snapshot.commands.list().collect::<Vec<_>>() })))
+        .await?)
 }
 
 async fn reload(State(state): State<RouteState>) -> ApiResult {
-    Ok(Json(json!(state.config.reload().await?)))
+    Ok(encode(&state.config.reload().await?)?)
 }
 
 async fn settings_schema(State(state): State<RouteState>) -> ApiResult {
@@ -129,16 +138,16 @@ async fn settings_schema(State(state): State<RouteState>) -> ApiResult {
             "0.0.0" => "dev",
             version => version,
         });
-    let schema = state
+    let response = state
         .config
         .work(move || {
             let mut schema = catalog::schema();
             schema.insert("config_path".into(), path.into());
             schema.insert("version".into(), version.into());
-            Ok(schema)
+            encode(&schema)
         })
         .await?;
-    Ok(Json(Value::Object(schema)))
+    Ok(response)
 }
 
 async fn settings_get(State(state): State<RouteState>) -> ApiResult {
@@ -160,14 +169,14 @@ async fn settings_read(config: Arc<ConfigService>, include_values: bool) -> ApiR
         if include_values {
             let mut secrets = Document::new();
             let values = catalog::root().masked(raw.as_ref(), "", &mut secrets).unwrap_or_else(|| json!({}));
-            Ok(json!({"values": values, "secrets": secrets, "problems": problems, "setup_mode": setup_mode,
+            encode(&json!({"values": values, "secrets": secrets, "problems": problems, "setup_mode": setup_mode,
                 "fingerprint": fingerprint, "config_path": service.config_path().to_string_lossy()}))
         } else {
-            Ok(json!({"valid": !setup_mode && problems.is_empty(), "setup_mode": setup_mode,
+            encode(&json!({"valid": !setup_mode && problems.is_empty(), "setup_mode": setup_mode,
                 "problems": problems, "fingerprint": fingerprint}))
         }
     }).await?;
-    Ok(Json(response))
+    Ok(response)
 }
 
 fn merge_problems(current: &mut Vec<Problem>, boot: &[Problem]) {
@@ -189,8 +198,9 @@ struct AgentOverride {
     append_system_prompt: Option<String>,
     tools: Option<Vec<String>>,
     effort: Option<String>,
+    #[serde(default, deserialize_with = "optional_bool")]
     yolo: Option<bool>,
-    #[serde(rename = "max_turns")]
+    #[serde(default, rename = "max_turns", deserialize_with = "optional_integer")]
     _max_turns: Option<i64>,
 }
 
@@ -198,8 +208,29 @@ struct AgentOverride {
 struct ResolveAgent {
     template: Option<String>,
     agent: Option<AgentOverride>,
+    #[serde(default, deserialize_with = "optional_bool")]
     thinking: Option<bool>,
     workspace: Option<String>,
+}
+
+fn optional_bool<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<bool>, D::Error> {
+    Option::<Value>::deserialize(deserializer)?
+        .map(|value| {
+            catalog::boolean(&value, false).ok_or_else(|| de::Error::custom("expected a boolean"))
+        })
+        .transpose()
+}
+
+fn optional_integer<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<i64>, D::Error> {
+    Option::<Value>::deserialize(deserializer)?
+        .map(|value| {
+            catalog::integer(&value).ok_or_else(|| de::Error::custom("expected an integer"))
+        })
+        .transpose()
 }
 
 async fn resolve_agent(
@@ -232,10 +263,10 @@ async fn resolve_agent(
     let service = state.config.clone();
     match state
         .config
-        .work(move || resolve(&service, state.tools.as_ref(), body))
+        .work(move || encode(&resolve(&service, state.tools.as_ref(), body)?))
         .await
     {
-        Ok(result) => Json(result).into_response(),
+        Ok(result) => result,
         Err(error) => ApiError(error).into_response(),
     }
 }
@@ -256,7 +287,7 @@ fn resolve(service: &ConfigService, tools: &dyn ToolExecutor, body: ResolveAgent
         None => template.model,
     };
     let provider = snapshot.provider(&model.provider_name)?;
-    let template_tools = resolve_tools(tools, &template.tool_refs)?;
+    let template_tools = resolve_template_tools(tools, &template.tool_refs)?;
     let tools = match overrides.tools {
         Some(refs) => resolve_tools(tools, &refs)?,
         None => template_tools,
@@ -337,17 +368,37 @@ pub fn resolve_tools(
     executor: &dyn ToolExecutor,
     references: &[String],
 ) -> Result<Vec<ToolDefinition>> {
+    resolve_references(executor, references, true)
+}
+
+pub fn resolve_template_tools(
+    executor: &dyn ToolExecutor,
+    references: &[String],
+) -> Result<Vec<ToolDefinition>> {
+    resolve_references(executor, references, false)
+}
+
+fn resolve_references(
+    executor: &dyn ToolExecutor,
+    references: &[String],
+    strict: bool,
+) -> Result<Vec<ToolDefinition>> {
     let mut names = HashMap::new();
     let mut tools = Vec::with_capacity(references.len());
     for reference in references {
-        let tool = executor
-            .resolve(reference)
-            .map_err(|error| match error.kind {
-                ErrorKind::NotFound | ErrorKind::InvalidInput => {
-                    invalid(format!("cannot resolve tool reference '{reference}'"))
+        let tool = match executor.resolve(reference) {
+            Ok(tool) => tool,
+            Err(error) if matches!(error.kind, ErrorKind::NotFound | ErrorKind::InvalidInput) => {
+                if strict {
+                    return Err(invalid(format!(
+                        "cannot resolve tool reference: '{reference}'"
+                    )));
                 }
-                _ => error,
-            })?;
+                tracing::warn!("template tool reference unavailable: {reference}");
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let name = tool.effective_llm_name().to_owned();
         if let Some(existing) = names.insert(name.clone(), reference) {
             return Err(invalid(format!(

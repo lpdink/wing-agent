@@ -38,6 +38,8 @@ pub(super) struct Command {
     params: &'static str,
     #[serde(skip)]
     body: String,
+    #[serde(skip)]
+    path: PathBuf,
 }
 
 impl Commands {
@@ -74,6 +76,7 @@ impl Commands {
                         .to_owned(),
                     params: "[args]",
                     body: body.to_owned(),
+                    path,
                 };
                 entries.shift_remove(&name);
                 entries.insert(name, command);
@@ -100,28 +103,93 @@ impl Commands {
         self.entries.values()
     }
 
-    pub(super) fn expand(&self, name: &str, arguments: &str) -> Option<String> {
-        let name = self.aliases.get(name).map_or(name, String::as_str);
-        let command = self.entries.get(name)?;
-        let copies = command.body.matches("$ARGUMENTS").count().saturating_add(1);
-        if arguments
-            .len()
-            .saturating_mul(copies)
-            .saturating_add(command.body.len())
-            > TOTAL_BYTES
-        {
-            tracing::warn!("prompt command expansion exceeded the byte limit");
-            return None;
-        }
-        let mut prompt = command.body.replace("$ARGUMENTS", arguments);
-        if prompt.trim_start().starts_with('/') {
-            prompt.insert(0, ' ');
-        }
-        if !arguments.is_empty() {
-            prompt.push_str(&format!(" <user_input>{arguments}</user_input>"));
-        }
-        Some(prompt)
+    pub(super) fn contains(&self, name: &str) -> bool {
+        self.command(name).is_some()
     }
+
+    fn command(&self, name: &str) -> Option<&Command> {
+        let name = self.aliases.get(name).map_or(name, String::as_str);
+        self.entries.get(name)
+    }
+
+    pub(super) fn expand(&self, name: &str, arguments: &str) -> Option<String> {
+        let command = self.command(name)?;
+        match expand_body(&command.body, arguments) {
+            Ok(prompt) => Some(prompt),
+            Err(error) => {
+                tracing::warn!(detail = %error.detail, "prompt command expansion failed");
+                None
+            }
+        }
+    }
+
+    pub(super) fn expand_current(
+        &self,
+        name: &str,
+        arguments: &str,
+        cwd: &Path,
+    ) -> Result<Option<String>> {
+        let Some(command) = self.command(name) else {
+            return Ok(None);
+        };
+        let Some((input, _)) = Budget::default().read(cwd, &command.path)? else {
+            return Ok(None);
+        };
+        let body = if input
+            .trim_start_matches('\u{feff}')
+            .trim_start()
+            .starts_with("---\n")
+        {
+            let Some((_, body)) = frontmatter(&input) else {
+                resource_warning(&command.path, "invalid command front matter");
+                return Ok(None);
+            };
+            body
+        } else {
+            input.trim()
+        };
+        Ok(Some(expand_body(body, arguments)?))
+    }
+}
+
+fn expand_body(body: &str, arguments: &str) -> Result<String> {
+    const MARKER: &str = "$ARGUMENTS";
+    const OPEN: &str = " <user_input>";
+    const CLOSE: &str = "</user_input>";
+    const LIMIT: usize = TOTAL_BYTES;
+    let copies = body.matches(MARKER).count();
+    let literal_bytes = body.len() - copies * MARKER.len();
+    let payload_bytes = literal_bytes.saturating_add(copies.saturating_mul(arguments.len()));
+    let suffix_bytes = if arguments.is_empty() {
+        0
+    } else {
+        OPEN.len()
+            .saturating_add(arguments.len())
+            .saturating_add(CLOSE.len())
+    };
+    let bytes = payload_bytes.saturating_add(suffix_bytes);
+    let too_large = || {
+        GatewayError::new(
+            ErrorKind::Overloaded,
+            "prompt command expansion exceeded the byte limit",
+        )
+    };
+    if bytes > LIMIT {
+        return Err(too_large());
+    }
+    let mut prompt = body.replace(MARKER, arguments);
+    if prompt.trim_start().starts_with('/') {
+        if bytes == LIMIT {
+            return Err(too_large());
+        }
+        prompt.insert(0, ' ');
+    }
+    if !arguments.is_empty() {
+        prompt.push_str(OPEN);
+        prompt.push_str(arguments);
+        prompt.push_str(CLOSE);
+    }
+    Ok(prompt)
 }
 
 pub struct RuleFile {
@@ -236,10 +304,27 @@ pub(super) fn load(
                 .parent()
                 .filter(|dir| !dir.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
+            let facts = if path.file_name() == Some(std::ffi::OsStr::new("SKILL.md")) {
+                Some(metadata)
+            } else {
+                budget.step()?;
+                fs::metadata(cwd.join(directory).join("SKILL.md"))
+                    .ok()
+                    .filter(fs::Metadata::is_file)
+                    .or_else(|| fs::metadata(cwd.join(directory)).ok())
+            };
+            let source = facts.as_ref().map_or_else(
+                || CacheSource {
+                    path: directory.to_string_lossy().into_owned(),
+                    mtime: None,
+                    size: None,
+                },
+                |facts| source(directory, facts),
+            );
             skills.push(Skill {
                 name: name.to_owned(),
                 description: description.to_owned(),
-                source: source(directory, &metadata),
+                source,
             });
         }
     }
@@ -332,6 +417,7 @@ fn frontmatter(input: &str) -> Option<(Value, &str)> {
     for line in rest.split_inclusive('\n') {
         if line.trim_end() == "---" {
             let (header, _) = yaml(&rest.as_bytes()[..offset]).ok()?;
+            let header = header.json();
             return header
                 .is_object()
                 .then_some((header, rest[offset + line.len()..].trim()));
@@ -410,7 +496,15 @@ impl Budget {
         home: &Path,
         recursive: bool,
     ) -> Result<Vec<PathBuf>> {
-        let pattern = expand_home(Path::new(pattern), home);
+        let pattern = expand_home(Path::new(pattern), home).map_err(|error| {
+            GatewayError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "could not expand resource pattern home ({:?})",
+                    error.kind()
+                ),
+            )
+        })?;
         let start = if pattern.is_absolute() {
             Path::new("/")
         } else {
@@ -437,21 +531,24 @@ impl Budget {
             };
             segments.push(segment);
         }
-        let mut found = Vec::new();
+        let mut scan = Scan {
+            cwd,
+            found: Vec::new(),
+            ancestors: Vec::new(),
+        };
         if !segments.is_empty() {
-            self.walk(cwd, start, &segments, 0, &mut found)?;
+            self.walk(start, &segments, 0, &mut scan)?;
         }
-        found.sort_unstable();
-        Ok(found)
+        scan.found.sort_unstable();
+        Ok(scan.found)
     }
 
     fn walk(
         &mut self,
-        cwd: &Path,
         prefix: &Path,
         rest: &[Segment<'_>],
         depth: usize,
-        found: &mut Vec<PathBuf>,
+        scan: &mut Scan<'_>,
     ) -> Result<()> {
         self.step()?;
         if depth > MAX_DEPTH {
@@ -461,13 +558,9 @@ impl Budget {
             ));
         }
         let Some((segment, tail)) = rest.split_first() else {
-            match fs::symlink_metadata(cwd.join(prefix)) {
-                Ok(_) => found.push(prefix.to_owned()),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                    ) => {}
+            match fs::symlink_metadata(scan.cwd.join(prefix)) {
+                Ok(_) => scan.found.push(prefix.to_owned()),
+                Err(error) if absent(&error) => {}
                 Err(error) => resource_warning(
                     prefix,
                     &format!("resource search failed ({:?})", error.kind()),
@@ -475,22 +568,51 @@ impl Budget {
             }
             return Ok(());
         };
-        if let Segment::Literal(part) = segment {
-            return self.walk(cwd, &prefix.join(part), tail, depth + 1, found);
-        }
-        if let Segment::Recursive = segment {
-            self.walk(cwd, prefix, tail, depth + 1, found)?;
-        }
-        let entries = match fs::read_dir(cwd.join(prefix)) {
-            Ok(entries) => entries,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(());
+        match segment {
+            Segment::Literal(part) => self.walk(&prefix.join(part), tail, depth + 1, scan),
+            Segment::Glob(pattern) => self.scan_dir(prefix, rest, depth, scan, Some(pattern)),
+            Segment::Recursive => {
+                let real_path = match fs::canonicalize(scan.cwd.join(prefix)) {
+                    Ok(path) => path,
+                    Err(error) if absent(&error) => return Ok(()),
+                    Err(error) => {
+                        resource_warning(
+                            prefix,
+                            &format!(
+                                "recursive resource path could not be resolved ({:?})",
+                                error.kind()
+                            ),
+                        );
+                        return Ok(());
+                    }
+                };
+                if scan.ancestors.contains(&real_path) {
+                    resource_warning(
+                        prefix,
+                        "recursive resource discovery skipped a directory link cycle",
+                    );
+                    return Ok(());
+                }
+                self.walk(prefix, tail, depth + 1, scan)?;
+                scan.ancestors.push(real_path);
+                let result = self.scan_dir(prefix, rest, depth, scan, None);
+                scan.ancestors.pop();
+                result
             }
+        }
+    }
+
+    fn scan_dir(
+        &mut self,
+        prefix: &Path,
+        rest: &[Segment<'_>],
+        depth: usize,
+        scan: &mut Scan<'_>,
+        pattern: Option<&Pattern>,
+    ) -> Result<()> {
+        let entries = match fs::read_dir(scan.cwd.join(prefix)) {
+            Ok(entries) => entries,
+            Err(error) if absent(&error) => return Ok(()),
             Err(error) => {
                 resource_warning(
                     prefix,
@@ -499,6 +621,7 @@ impl Budget {
                 return Ok(());
             }
         };
+        let tail = &rest[1..];
         for entry in entries {
             self.step()?;
             let entry = entry.map_err(|error| {
@@ -515,39 +638,45 @@ impl Budget {
                 continue;
             };
             let path = prefix.join(name);
-            match segment {
-                Segment::Glob(pattern)
-                    if pattern.matches_with(
-                        name,
-                        MatchOptions {
-                            require_literal_leading_dot: true,
-                            ..MatchOptions::new()
-                        },
-                    ) =>
-                {
-                    self.walk(cwd, &path, tail, depth + 1, found)?
+            if let Some(pattern) = pattern {
+                if pattern.matches_with(
+                    name,
+                    MatchOptions {
+                        require_literal_leading_dot: true,
+                        ..MatchOptions::new()
+                    },
+                ) {
+                    self.walk(&path, tail, depth + 1, scan)?;
                 }
-                Segment::Recursive if !name.starts_with('.') => {
-                    let directory = entry
-                        .file_type()
-                        .map_err(|_| {
-                            GatewayError::new(
-                                ErrorKind::Unavailable,
-                                "resource entry type could not be read",
-                            )
-                        })?
-                        .is_dir();
-                    if directory {
-                        self.walk(cwd, &path, rest, depth + 1, found)?;
-                    } else if tail.is_empty() {
-                        found.push(path);
+            } else if !name.starts_with('.') {
+                match fs::metadata(entry.path()) {
+                    Ok(metadata) if metadata.is_dir() => {
+                        self.walk(&path, rest, depth + 1, scan)?;
                     }
+                    Ok(_) if tail.is_empty() => scan.found.push(path),
+                    Ok(_) => {}
+                    Err(error) => resource_warning(
+                        &path,
+                        &format!("resource entry could not be read ({:?})", error.kind()),
+                    ),
                 }
-                _ => {}
             }
         }
         Ok(())
     }
+}
+
+fn absent(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+struct Scan<'a> {
+    cwd: &'a Path,
+    found: Vec<PathBuf>,
+    ancestors: Vec<PathBuf>,
 }
 
 enum Segment<'a> {
