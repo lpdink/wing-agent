@@ -28,7 +28,7 @@ use super::{
 
 const MAX_DIR_ENTRIES: usize = 100_000;
 const CHUNK: usize = 64 * 1024;
-const MAX_RANGES: usize = 16;
+const MAX_RANGES: usize = 100;
 const FILENAME_ESCAPE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')
@@ -129,21 +129,6 @@ enum Operation {
     Read,
 }
 
-fn mime_type(name: &str) -> Option<&'static str> {
-    // Python's mimetypes unwraps common compression suffixes before inferring the media type.
-    let path = Path::new(name);
-    match path.extension().and_then(|ext| ext.to_str()) {
-        Some("gz" | "bz2" | "xz" | "Z" | "br") => path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .and_then(mime_type),
-        Some("svgz") => Some("image/svg+xml"),
-        Some("tgz" | "tbz2" | "txz" | "tz") => Some("application/x-tar"),
-        Some("xml" | "XML") => Some("application/xml"),
-        _ => mime_guess::from_path(path).first_raw(),
-    }
-}
-
 fn describe(path: &Path, name: &str, meta: &Metadata) -> Value {
     let (kind, target, broken) = if meta.is_symlink() {
         (
@@ -163,7 +148,7 @@ fn describe(path: &Path, name: &str, meta: &Metadata) -> Value {
     json!({"name": name, "path": path, "type": kind,
         "size": meta.is_file().then_some(meta.len()),
         "mtime": stat_timestamp(meta.modified().unwrap_or(UNIX_EPOCH).into()),
-        "mime": meta.is_file().then(|| mime_type(name)).flatten(),
+        "mime": meta.is_file().then(|| super::mime::guess(name)).flatten(),
         "symlink_target": target, "broken": broken,
     })
 }
@@ -301,18 +286,18 @@ pub(super) async fn read(
 ) -> HttpResult<Response> {
     let path = normalize(&required_query(&query, "path")?)?;
     let permit = permit(&state.workspace_reads, "workspace read")?;
-    let name = basename(&path).to_owned();
-    let (file, meta, permit) = state
+    let (file, meta, permit, name, mime) = state
         .blocking(move || {
             let (file, meta) = open_file(&path)?;
-            Ok((file, meta, permit))
+            let name = basename(&path).to_owned();
+            let mime = super::mime::guess(&name).unwrap_or("application/octet-stream");
+            Ok((file, meta, permit, name, mime))
         })
         .await?;
     let size = meta.len();
     let time: DateTime<Utc> = meta.modified().unwrap_or(UNIX_EPOCH).into();
     let last_modified = time.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
     let etag = workspace_etag(time, size);
-    let mime = mime_type(&name).unwrap_or("application/octet-stream");
     let content_type = if mime.starts_with("text/") {
         format!("{mime}; charset=utf-8")
     } else {
@@ -341,9 +326,10 @@ pub(super) async fn read(
         .get(header::IF_RANGE)
         .is_none_or(|value| value == &last_modified || value == &etag);
     let range = headers.get(header::RANGE).filter(|_| use_range);
-    let (sections, tail, length) = if let Some(range) = range {
-        let ranges = match parse_ranges(range.to_str().unwrap_or(""), size) {
-            Ok(ranges) => ranges,
+    let ranges = if let Some(range) = range {
+        match parse_ranges(range.to_str().unwrap_or(""), size) {
+            Ok(ranges) if ranges.is_empty() => None,
+            Ok(ranges) => Some(ranges),
             Err(RangeError::Malformed(message)) => {
                 return Ok(range_error(StatusCode::BAD_REQUEST, message, method, None));
             }
@@ -355,7 +341,11 @@ pub(super) async fn read(
                     Some(size),
                 ));
             }
-        };
+        }
+    } else {
+        None
+    };
+    let (sections, tail, length) = if let Some(ranges) = ranges {
         response = response.status(StatusCode::PARTIAL_CONTENT);
         if let [(start, end)] = ranges.as_slice() {
             response = response.header(header::CONTENT_RANGE, content_range(*start, *end, size));
@@ -498,14 +488,18 @@ fn content_range(start: u64, end: u64, size: u64) -> String {
 }
 
 fn parse_ranges(header: &str, size: u64) -> Result<Vec<(u64, u64)>, RangeError> {
-    if header.len() > 4096 {
-        return Err(RangeError::Malformed("Range header: too large"));
-    }
     let (unit, ranges) = header
         .split_once('=')
         .ok_or(RangeError::Malformed("Malformed range header."))?;
     if !unit.trim().eq_ignore_ascii_case("bytes") {
         return Err(RangeError::Malformed("Only support bytes range"));
+    }
+    // Starlette ignores a Range with more than 100 raw members, before parsing or merging them.
+    if memchr::memchr_iter(b',', ranges.as_bytes())
+        .nth(MAX_RANGES - 1)
+        .is_some()
+    {
+        return Ok(Vec::new());
     }
     let mut parsed = Vec::new();
     for part in ranges.split(',') {
@@ -554,9 +548,6 @@ fn parse_ranges(header: &str, size: u64) -> Result<Vec<(u64, u64)>, RangeError> 
         if let Some((_, previous_end)) = merged.last_mut().filter(|(_, end)| start <= *end) {
             *previous_end = (*previous_end).max(end);
         } else {
-            if merged.len() >= MAX_RANGES {
-                return Err(RangeError::Malformed("Range header: too many ranges"));
-            }
             merged.push((start, end));
         }
     }

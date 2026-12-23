@@ -26,9 +26,10 @@ use crate::boundary::{
 
 pub mod builtin;
 pub mod host;
+pub mod terminal;
 
 pub use builtin::SessionYolo;
-pub use host::{HostConnection, validate_selection};
+pub use host::{HostConnection, MediaUploadCounts, validate_selection};
 
 #[cfg(test)]
 mod tests;
@@ -37,20 +38,36 @@ pub struct Tools {
     builtins: builtin::Builtins,
     builtin_definitions: Arc<[ToolDefinition]>,
     host: Arc<host::Host>,
+    terminals: Arc<terminal::Terminals>,
     config: Arc<dyn ConfigSource>,
     closed: AtomicBool,
 }
 
 pub fn new(config: Arc<dyn ConfigSource>, spills: Arc<dyn SpillStore>) -> Result<Arc<Tools>> {
     let builtins = builtin::Builtins::new(config.clone(), spills);
+    Ok(assemble(config, builtins))
+}
+
+/// Install when the agent forwards `tool_execution_timing` from `ToolEvents`
+/// and delegates Bash timing to the process owner.
+pub fn new_with_bash_timing(
+    config: Arc<dyn ConfigSource>,
+    spills: Arc<dyn SpillStore>,
+) -> Result<Arc<Tools>> {
+    let builtins = builtin::Builtins::new_with_bash_timing(config.clone(), spills);
+    Ok(assemble(config, builtins))
+}
+
+fn assemble(config: Arc<dyn ConfigSource>, builtins: builtin::Builtins) -> Arc<Tools> {
     let builtin_definitions = builtins.definitions().cloned().collect();
-    Ok(Arc::new(Tools {
+    Arc::new(Tools {
         builtins,
         builtin_definitions,
         host: host::Host::new(config.clone()),
+        terminals: terminal::Terminals::new(),
         config,
         closed: AtomicBool::new(false),
-    }))
+    })
 }
 
 /// Mount under the gateway's authentication, setup-mode and connection-role middleware.
@@ -58,10 +75,19 @@ pub fn routes(tools: Arc<Tools>, sessions: Arc<dyn SessionAccess>) -> Router {
     host::routes(
         tools.host.clone(),
         tools.builtin_definitions.clone(),
-        sessions,
+        sessions.clone(),
         tools.config.clone(),
     )
+    .merge(terminal::http_routes(tools.terminals.clone(), sessions))
     .layer(middleware::from_fn_with_state(tools, admit_http))
+}
+
+/// Mount under S0 with its real WS policy and per-request `terminal::UpgradeOwner` capability.
+pub fn terminal_websocket(
+    tools: Arc<Tools>,
+    authorize: crate::platform::ws::HandshakeAuth,
+) -> Router {
+    terminal::ws_routes(tools.terminals.clone(), authorize)
 }
 
 async fn admit_http(State(tools): State<Arc<Tools>>, request: Request, next: Next) -> Response {
@@ -76,6 +102,18 @@ async fn admit_http(State(tools): State<Arc<Tools>>, request: Request, next: Nex
 }
 
 impl Tools {
+    pub fn terminals(&self) -> Arc<terminal::Terminals> {
+        self.terminals.clone()
+    }
+
+    pub fn remote_tool_host_count(&self) -> usize {
+        self.host.count()
+    }
+
+    pub fn media_upload_counts(&self) -> MediaUploadCounts {
+        self.host.media_upload_counts()
+    }
+
     /// The WS connection owner retains this lease for generation-bound completion and cleanup.
     pub fn attach_connection(
         &self,
@@ -204,7 +242,11 @@ impl ToolHosts for Tools {
 impl Shutdown for Tools {
     async fn shutdown(&self) -> Result<()> {
         self.closed.store(true, Ordering::Release);
-        let (builtins, hosts) = tokio::join!(self.builtins.shutdown(), self.host.shutdown());
-        builtins.and(hosts)
+        let (builtins, hosts, terminals) = tokio::join!(
+            self.builtins.shutdown(),
+            self.host.shutdown(),
+            self.terminals.shutdown()
+        );
+        builtins.and(hosts).and(terminals)
     }
 }

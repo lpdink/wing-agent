@@ -79,6 +79,8 @@ struct Ports {
     pending: AtomicUsize,
     reject_fact: usize,
     reject_notice: bool,
+    timing_lag_start: Option<Duration>,
+    reject_timing_end: bool,
     gate: Option<Semaphore>,
 }
 
@@ -137,7 +139,18 @@ impl ToolEvents for Ports {
                 }
             }
             ToolEvent::Notice { kind, fields } => {
+                let timing_ends =
+                    kind == "tool_execution_timing" && fields["timing"]["running"] == false;
+                if kind == "tool_execution_timing"
+                    && !timing_ends
+                    && let Some(delay) = self.timing_lag_start
+                {
+                    time::sleep(delay).await;
+                }
                 self.notices.lock().unwrap().push((kind, fields));
+                if timing_ends && self.reject_timing_end {
+                    return Err(failure(ErrorKind::Lagged, "injected final timing failure"));
+                }
                 if self.reject_notice {
                     return Err(failure(ErrorKind::Unavailable, "injected notice failure"));
                 }
@@ -309,7 +322,7 @@ impl Rig {
             stall: Arc::new(Stall::default()),
         });
         Self {
-            tools: Arc::new(Builtins::new(
+            tools: Arc::new(Builtins::new_with_bash_timing(
                 Arc::new(Settings(doc(config))),
                 spills.clone(),
             )),
@@ -394,6 +407,8 @@ async fn registry_and_argument_and_permission_short_circuits() {
             "Edit",
             "Glob",
             "Grep",
+            "MemoryQuery",
+            "MemoryWrite",
             "Read",
             "ReadImage",
             "TodoWrite",
@@ -405,7 +420,7 @@ async fn registry_and_argument_and_permission_short_circuits() {
     assert_eq!(def.effective_llm_name(), "Bash");
     assert_eq!(def.params[1]["default"], 120);
     assert_eq!(def.params[2]["name"], "description");
-    for name in ["", "default.", ".Bash", "remote.Write", "MemoryWrite"] {
+    for name in ["", "default.", ".Bash", "remote.Write", "default.Unknown"] {
         assert!(port.resolve(name).is_err());
     }
     let args = json!({"path":"late", "content":"wrong"});
@@ -995,7 +1010,7 @@ async fn bash_confirmation_options_reprompt_and_never_run_rejected_calls() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn bash_missing_cwd_invalid_budget_and_pre_spawn_event_failure() {
+async fn bash_missing_cwd_invalid_budget_and_closed_timing_channel() {
     let rig = Rig::new(json!({}), Ports::default());
     let mut request = rig.request("Bash", json!({"command":"printf unexpected > late"}), true);
     request.workspace = Some(rig.file("missing"));
@@ -1025,12 +1040,14 @@ async fn bash_missing_cwd_invalid_budget_and_pre_spawn_event_failure() {
             ..Ports::default()
         },
     );
-    let request = deny.request("Bash", json!({"command":"printf unexpected > late"}), true);
-    expect_error(
-        deny.tools.execute(request, CancellationToken::new()).await,
-        ErrorKind::Unavailable,
-    );
-    assert!(!rig.file("late").exists() && !deny.file("late").exists());
+    let request = deny.request("Bash", json!({"command":"printf known-output"}), true);
+    let out = deny
+        .tools
+        .execute(request, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(out.success && out.content.ends_with("known-output"));
+    assert!(!rig.file("late").exists());
     let busy = rig
         .tools
         .state
@@ -2032,4 +2049,796 @@ fn workspace_default_uses_base_abspath_shape() {
         path_for(Some(&cwd), "./file").ok().unwrap(),
         cwd.join("file")
     );
+}
+
+async fn memory_storage(root: &Path) -> crate::storage::Storage {
+    crate::storage::open(
+        crate::boundary::config::Paths {
+            core: root.join("core"),
+            sessions: root.join("sessions"),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap()
+}
+
+type MemoryHandle = crate::boundary::Managed<dyn crate::boundary::services::MemoryAccess>;
+
+async fn memory_handle(
+    db: Arc<dyn crate::boundary::storage::Database>,
+    history: bool,
+) -> MemoryHandle {
+    crate::services::open_memory(
+        Arc::new(Settings(doc(json!({"memory":{"index_history": history}})))),
+        db,
+    )
+    .await
+    .unwrap()
+}
+
+fn with_memory(rig: &Rig, handle: &MemoryHandle, name: &str, args: Value) -> ToolRequest {
+    let mut request = rig.request(name, args, false);
+    request.memory = Some(handle.port.clone());
+    request.workspace = Some(PathBuf::from("/fixture/attributed workspace"));
+    request
+}
+
+async fn use_memory(rig: &Rig, handle: &MemoryHandle, name: &str, args: Value) -> ToolOutput {
+    rig.tools
+        .execute(
+            with_memory(rig, handle, name, args),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn memory_tools_use_real_s2_and_s8_and_reopen_with_origin() {
+    let rig = Rig::new(json!({}), Ports::default());
+    let root = rig.file("storage");
+    let storage = memory_storage(&root).await;
+    let memory = memory_handle(storage.memory_db.clone(), true).await;
+    let first = use_memory(&rig, &memory, "MemoryWrite", json!({"action":"create", "summary":"Street   Quartz 北京", "content":"Keep this line.\n  Keep formatting."})).await;
+    assert!(
+        first.success && first.content == "Created 1",
+        "{}",
+        first.content
+    );
+    assert_eq!(
+        use_memory(
+            &rig,
+            &memory,
+            "MemoryWrite",
+            json!({"action":"create", "summary":"Temporary record", "content":"Delete me."})
+        )
+        .await
+        .content,
+        "Created 2"
+    );
+    let page = use_memory(
+        &rig,
+        &memory,
+        "MemoryQuery",
+        json!({"limit":1,"session_id":"s6-isolated"}),
+    )
+    .await;
+    assert!(
+        page.success
+            && page.content.starts_with("Warning · ")
+            && page.content.contains("1 条 · next_offset=1"),
+        "{}",
+        page.content
+    );
+    assert!(page.content.contains("[2] explicit") && page.content.contains("Temporary record"));
+    let page = use_memory(&rig, &memory, "MemoryQuery", json!({"text":"Quartz", "sources":["explicit"],"workspace":"/fixture/attributed workspace"})).await;
+    assert!(
+        page.success
+            && page.content.contains("Street Quartz 北京")
+            && !page.content.contains("Temporary record")
+    );
+    let detail = use_memory(&rig, &memory, "MemoryQuery", json!({"id":1})).await;
+    for expected in [
+        "[1] explicit",
+        "session_id=s6-isolated",
+        "workspace=/fixture/attributed workspace",
+        "model_name=model-test",
+        "Street   Quartz 北京",
+        "Keep this line.\n  Keep formatting.",
+    ] {
+        assert!(detail.content.contains(expected), "{}", detail.content);
+    }
+    for args in [
+        json!({"id":1,"offset":0}),
+        json!({"id":null,"text":"Quartz"}),
+        json!({"limit":null}),
+        json!({"text":false}),
+    ] {
+        let result = use_memory(&rig, &memory, "MemoryQuery", args).await;
+        assert!(!result.success, "{}", result.content);
+    }
+    let unknown = use_memory(&rig, &memory, "MemoryWrite", json!({"action":"create", "summary":"bad", "content":"bad", "origin":{"session_id":"spoof"}})).await;
+    assert_eq!(
+        unknown.content,
+        "Unknown argument 'origin' for MemoryWrite. Use only action, id, summary, content."
+    );
+    assert!(
+        !use_memory(
+            &rig,
+            &memory,
+            "MemoryWrite",
+            json!({"action":"delete", "id":1, "content":null})
+        )
+        .await
+        .success
+    );
+    assert!(
+        !use_memory(
+            &rig,
+            &memory,
+            "MemoryWrite",
+            json!({"summary":"missing action"})
+        )
+        .await
+        .success
+    );
+    assert_eq!(
+        use_memory(
+            &rig,
+            &memory,
+            "MemoryWrite",
+            json!({"action":"update","id":1,"content":"Changed body."})
+        )
+        .await
+        .content,
+        "Updated 1"
+    );
+    assert_eq!(
+        use_memory(
+            &rig,
+            &memory,
+            "MemoryWrite",
+            json!({"action":"delete","id":2})
+        )
+        .await
+        .content,
+        "Deleted 2"
+    );
+    assert_eq!(
+        use_memory(&rig, &memory, "MemoryQuery", json!({"id":2}))
+            .await
+            .content,
+        "Memory not found."
+    );
+    assert!(
+        rig.ports
+            .notices
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(event, fields)| event == "notice" && fields["level"] == "warning")
+    );
+    memory.shutdown.shutdown().await.unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+    drop((memory, storage));
+
+    let storage = memory_storage(&root).await;
+    let memory = memory_handle(storage.memory_db.clone(), false).await;
+    let detail = use_memory(&rig, &memory, "MemoryQuery", json!({"id":1})).await;
+    assert!(
+        detail.success
+            && detail.content.contains("updated_at=")
+            && detail.content.ends_with("Changed body.")
+    );
+    let page = use_memory(&rig, &memory, "MemoryQuery", json!({})).await;
+    assert!(
+        page.success
+            && page.content.starts_with("1 条\n[1] explicit ")
+            && page.content.ends_with("Street Quartz 北京 · 已编辑")
+    );
+    println!(
+        "S6_MEMORY_TRACE {}",
+        json!({"detail":detail.content, "page":page.content})
+    );
+    memory.shutdown.shutdown().await.unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+    if let Some(path) = std::env::var_os("S6_MEMORY_DB_CAPTURE") {
+        tokio::fs::copy(root.join("core/memory/memory.db"), path)
+            .await
+            .unwrap();
+    }
+}
+
+struct CommitGate {
+    actual: Arc<dyn crate::boundary::storage::Database>,
+    fault: AtomicUsize,
+    stall: Stall,
+}
+
+#[async_trait]
+impl crate::boundary::storage::Database for CommitGate {
+    async fn execute(
+        &self,
+        job: crate::boundary::storage::SqliteJob,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.actual.execute(job, cancel).await?;
+        match self.fault.swap(0, Ordering::SeqCst) {
+            1 => Err(failure(
+                ErrorKind::WriteUncertain,
+                "injected loss of real commit receipt",
+            )),
+            2 => {
+                self.stall.wait().await;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn memory_uncertain_confirmation_and_cancelled_receipt_can_be_read_back() {
+    let rig = Rig::new(json!({}), Ports::default());
+    let storage = memory_storage(&rig.file("storage")).await;
+    let port = Arc::new(CommitGate {
+        actual: storage.memory_db.clone(),
+        fault: AtomicUsize::new(0),
+        stall: Stall::default(),
+    });
+    let memory = memory_handle(port.clone(), false).await;
+    assert!(
+        use_memory(&rig, &memory, "MemoryQuery", json!({}))
+            .await
+            .success
+    );
+    port.fault.store(1, Ordering::SeqCst);
+    let uncertain = use_memory(
+        &rig,
+        &memory,
+        "MemoryWrite",
+        json!({"action":"create", "summary":"Uncertain quartz", "content":"Verify."}),
+    )
+    .await;
+    assert!(
+        !uncertain.success
+            && uncertain
+                .content
+                .contains("Check by ID or search before retrying")
+    );
+    assert_eq!(
+        rig.ports.notices.lock().unwrap()[0].1["message"],
+        uncertain.content
+    );
+    assert!(
+        use_memory(&rig, &memory, "MemoryQuery", json!({"id":1}))
+            .await
+            .content
+            .contains("Uncertain quartz")
+    );
+
+    port.fault.store(2, Ordering::SeqCst);
+    let active = CancellationToken::new();
+    let task = rig.launch(with_memory(&rig, &memory, "MemoryWrite", json!({"action":"create","summary":"Cancelled receipt quartz","content":"Actual commit."})), active.clone()).await;
+    time::timeout(Duration::from_secs(4), port.stall.entered.notified())
+        .await
+        .unwrap();
+    active.cancel();
+    let err = expect_error(
+        time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap(),
+        ErrorKind::Cancelled,
+    );
+    assert!(err.detail.contains("Check by ID or search before retrying"));
+    assert!(
+        rig.ports
+            .hints
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, hint)| hint.contains("may have committed"))
+    );
+    port.stall.release.add_permits(1);
+    assert!(
+        use_memory(&rig, &memory, "MemoryQuery", json!({"id":2}))
+            .await
+            .content
+            .contains("Actual commit.")
+    );
+    memory.shutdown.shutdown().await.unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn memory_cancel_before_sql_start_does_not_write() {
+    use crate::boundary::storage::Database;
+    let rig = Rig::new(json!({}), Ports::default());
+    let storage = memory_storage(&rig.file("storage")).await;
+    let memory = memory_handle(storage.memory_db.clone(), false).await;
+    assert_eq!(
+        use_memory(&rig, &memory, "MemoryQuery", json!({}))
+            .await
+            .content,
+        "0 条"
+    );
+    let (entered, parked) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let database = storage.memory_db.clone();
+    let blocked = tokio::spawn(async move {
+        Database::execute(
+            database.as_ref(),
+            Box::new(move |_| {
+                entered.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            }),
+            &CancellationToken::new(),
+        )
+        .await
+    });
+    parked.await.unwrap();
+    let cancel = CancellationToken::new();
+    let task = rig.launch(with_memory(&rig, &memory, "MemoryWrite", json!({"action":"create","summary":"never written", "content":"cancel during queue"})), cancel.clone()).await;
+    time::timeout(Duration::from_secs(3), async {
+        while rig.ports.hints.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    cancel.cancel();
+    expect_error(task.await.unwrap(), ErrorKind::Cancelled);
+    release.send(()).unwrap();
+    blocked.await.unwrap().unwrap();
+    assert_eq!(
+        use_memory(&rig, &memory, "MemoryQuery", json!({}))
+            .await
+            .content,
+        "0 条"
+    );
+    memory.shutdown.shutdown().await.unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_runs_with_current_s4_notice_contract_and_real_s2_spill() {
+    struct NoTiming;
+
+    #[async_trait]
+    impl ToolEvents for NoTiming {
+        async fn emit(&self, _: ToolEvent) -> Result<()> {
+            Err(failure(
+                ErrorKind::InvalidInput,
+                "unexpected event on this S4 channel",
+            ))
+        }
+    }
+
+    let rig = Rig::new(json!({}), Ports::default());
+    let storage = memory_storage(&rig.file("storage")).await;
+    let tools = Builtins::new(
+        Arc::new(Settings(doc(
+            json!({"tool_result_truncate":{"max_length":1024,"keep_chars":4}}),
+        ))),
+        storage.spills.clone(),
+    );
+    let mut request = rig.request(
+        "Bash",
+        json!({"command":"head -c 524288 /dev/zero | tr '\\000' z"}),
+        true,
+    );
+    request.events = Arc::new(NoTiming);
+    let result = time::timeout(
+        Duration::from_secs(6),
+        tools.execute(request, CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        result.success
+            && result.content.contains("original length: 524288 chars")
+            && result.content.ends_with("zzzz")
+    );
+    let path = result
+        .content
+        .split_once("full result saved to: ")
+        .unwrap()
+        .1
+        .split_once(". Use Read tool")
+        .unwrap()
+        .0;
+    assert_eq!(tokio::fs::read(path).await.unwrap(), vec![b'z'; 524288]);
+    tools.shutdown().await.unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn write_preserves_special_inodes_and_reports_actual_partial_fifo_bytes() {
+    use nix::{sys::stat::Mode, unistd::mkfifo};
+    use std::io::Read;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+    let rig = Rig::new(json!({}), Ports::default());
+    let sink = rig.file("sink-link");
+    std::os::unix::fs::symlink("/dev/null", &sink).unwrap();
+    let before = std::fs::metadata(&sink).unwrap();
+    let result = rig
+        .call("Write", json!({"path":sink,"content":"discarded"}))
+        .await;
+    assert!(result.success && result.content == "write: ok (overwritten)\n  0 → 1 lines, 9 bytes");
+    let after = std::fs::metadata(&sink).unwrap();
+    assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+    assert!(sink.is_symlink() && after.file_type().is_char_device());
+
+    let fifo = rig.file("fifo");
+    mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+    let mut reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo)
+        .unwrap();
+    let text = "€".repeat(400_000);
+    let result = rig.call("Write", json!({"path":fifo,"content":text})).await;
+    let mut accepted = Vec::new();
+    reader.read_to_end(&mut accepted).unwrap();
+    let valid = std::str::from_utf8(&accepted).unwrap_err().valid_up_to();
+    assert!(
+        !result.success
+            && result
+                .content
+                .contains(&format!("{}/{} bytes", accepted.len(), text.len()))
+            && result.content.contains("incomplete UTF-8 character")
+    );
+    assert!(!accepted.is_empty() && accepted.len() < text.len());
+    assert_eq!(accepted.as_slice(), &text.as_bytes()[..accepted.len()]);
+    assert!(fifo.metadata().unwrap().file_type().is_fifo());
+    {
+        let facts = rig.ports.facts.lock().unwrap();
+        assert_eq!(facts[0].1["old_text"], "");
+        assert_eq!(facts[1].1["new_text"], &text[..valid]);
+    }
+    drop(reader);
+    let denied = rig
+        .call("Write", json!({"path":fifo,"content":"no reader"}))
+        .await;
+    assert!(!denied.success && rig.ports.facts.lock().unwrap().len() == 2);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_uses_verified_python_regex_flags_and_unicode_literals() {
+    let cases = [
+        ("(?aim)^printf[ ]YES", "printf yes > proof"),
+        ("真实内容", "printf 真实内容 > proof"),
+        ("(?s)^printf .+$", "printf yes > proof\ntrue"),
+        ("(?i:^printf hello$)", "printf HELLO"),
+        (r"^printf \w+\Z", "printf hello"),
+        ("^printf café$", "printf café"),
+    ];
+    for (pattern, command) in cases {
+        let rig = Rig::new(json!({"safe_command_patterns":[pattern]}), Ports::default());
+        let request = rig.request("Bash", json!({"command":command}), false);
+        let result = rig
+            .tools
+            .execute(request, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(result.success, "{}", result.content);
+        if command.contains('>') {
+            assert!(rig.file("proof").exists());
+        }
+        assert!(rig.ports.asks.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn base_memory_disk_import_preserves_trusted_source_and_trace_permissions() {
+    let snapshot = include_bytes!("../../services/memory/fixtures/base.db");
+    let rig = Rig::new(json!({}), Ports::default());
+    let root = rig.file("base-import");
+    let memory_dir = root.join("core/memory");
+    tokio::fs::create_dir_all(&memory_dir).await.unwrap();
+    tokio::fs::write(memory_dir.join("memory.db"), snapshot)
+        .await
+        .unwrap();
+    let storage = memory_storage(&root).await;
+    let memory = memory_handle(storage.memory_db.clone(), false).await;
+    let trace = use_memory(&rig, &memory, "MemoryQuery", json!({"id":4})).await;
+    assert!(
+        trace.success && trace.content.contains("[4] trace") && trace.content.contains("segment=1")
+    );
+    assert!(trace.content.contains("message_uuid=trace-u1"));
+    let denied = use_memory(
+        &rig,
+        &memory,
+        "MemoryWrite",
+        json!({"action":"delete","id":4}),
+    )
+    .await;
+    assert!(!denied.success && denied.content.contains("read-only"));
+    assert_eq!(
+        rig.ports.notices.lock().unwrap().last().unwrap().1["message"],
+        denied.content
+    );
+    let query = use_memory(
+        &rig,
+        &memory,
+        "MemoryQuery",
+        json!({"text":"STRASSEN", "sources":["explicit"]}),
+    )
+    .await;
+    assert!(query.success && query.content.contains("BASE stored Straßen"));
+    println!(
+        "S6_MEMORY_BASE_IMPORT real Python bytes, FTS source, trace detail and read-only notice verified"
+    );
+    memory.shutdown.shutdown().await.unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn read_image_uses_generation_bound_s2_file_store() {
+    let rig = Rig::new(json!({}), Ports::default());
+    let storage = memory_storage(&rig.file("media-store")).await;
+    let cancel = CancellationToken::new();
+    let stored = storage.file.claim("media-tools", &cancel).await.unwrap();
+    storage
+        .file
+        .save_metadata(&stored, doc(json!({})), &cancel)
+        .await
+        .unwrap();
+    let files = storage.file.files(&stored, &cancel).await.unwrap();
+    let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x02\x00\x00\x00\x03";
+    tokio::fs::write(rig.file("image.dat"), png).await.unwrap();
+    let mut request = rig.request("ReadImage", json!({"path":"image.dat"}), false);
+    request.model.vision = true;
+    request.files = Some(files.clone());
+    let out = rig.tools.execute(request, cancel.clone()).await.unwrap();
+    assert!(out.success && out.media.len() == 1);
+    let media = &out.media[0];
+    assert_eq!(
+        (media.mime.as_str(), media.width, media.height),
+        ("image/png", 2, 3)
+    );
+    assert_eq!(
+        files.read(&media.id, &cancel).await.unwrap().unwrap(),
+        &png[..]
+    );
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ask_handles_base_scalar_labels_and_non_ascii_line_delimiters() {
+    let rig = Rig::new(
+        json!({}),
+        Ports {
+            replies: Mutex::new(VecDeque::from([Reply::Value("First: 123\u{2028}2: True")])),
+            ..Ports::default()
+        },
+    );
+    let result = rig
+        .call(
+            "AskUserQuestion",
+            json!({"questions":[
+                {"id":1,"header":"First","question":"Choose","options":[{"label":123}]},
+                {"id":2,"question":true,"multiSelect":1,"options":false}
+            ]}),
+        )
+        .await;
+    assert!(result.success && result.content == "123\nTrue");
+    let asks = rig.ports.asks.lock().unwrap();
+    assert_eq!(asks[0].questions[1]["question"], "True");
+    assert_eq!(asks[0].questions[1]["options"], json!([]));
+    assert_eq!(asks[0].questions[1]["multiSelect"], true);
+}
+
+#[tokio::test]
+async fn memory_unavailable_and_malformed_replies_are_distinct() {
+    use crate::boundary::services::MemoryAccess;
+
+    struct Malformed;
+    #[async_trait]
+    impl MemoryAccess for Malformed {
+        async fn write(&self, _: &str, _: Document, _: &CancellationToken) -> Result<Value> {
+            Ok(json!({"id":0}))
+        }
+        async fn query(&self, _: Document, _: &CancellationToken) -> Result<Document> {
+            Ok(doc(json!({"items":[1]})))
+        }
+    }
+
+    let rig = Rig::new(json!({}), Ports::default());
+    let absent = rig.call("MemoryQuery", json!({})).await;
+    assert!(!absent.success && absent.content == "Memory storage is unavailable.");
+    assert_eq!(
+        rig.ports.notices.lock().unwrap()[0].1["message"],
+        absent.content
+    );
+    for (name, args) in [
+        ("MemoryQuery", json!({})),
+        (
+            "MemoryWrite",
+            json!({"action":"create", "summary":"one", "content":"note"}),
+        ),
+        ("MemoryWrite", json!({"action":"delete", "id":1})),
+    ] {
+        let mut request = rig.request(name, args, false);
+        request.memory = Some(Arc::new(Malformed));
+        expect_error(
+            rig.tools.execute(request, CancellationToken::new()).await,
+            ErrorKind::Internal,
+        );
+    }
+    assert_eq!(rig.ports.notices.lock().unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_slow_and_failed_timing_notices_preserve_output_spill_and_side_effect() {
+    for ports in [
+        Ports {
+            timing_lag_start: Some(Duration::from_millis(1300)),
+            ..Ports::default()
+        },
+        Ports {
+            reject_timing_end: true,
+            ..Ports::default()
+        },
+    ] {
+        let rig = Rig::new(
+            json!({"tool_result_truncate":{"max_length":128,"keep_chars":8}}),
+            ports,
+        );
+        let out = rig.call("Bash", json!({"command":"head -c 200000 /dev/zero | tr '\\000' x; printf known-output; printf committed > marker"})).await;
+        assert!(
+            out.success
+                && out.content.starts_with("[exit code: 0 | ")
+                && out.content.ends_with("n-output")
+        );
+        assert_eq!(std::fs::read(rig.file("marker")).unwrap(), b"committed");
+        let path = out
+            .content
+            .split_once("full result saved to: ")
+            .unwrap()
+            .1
+            .split_once(". Use Read tool")
+            .unwrap()
+            .0;
+        assert!(std::fs::read(path).unwrap().ends_with(b"known-output"));
+        assert!(
+            rig.ports
+                .notices
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(kind, fields)| kind == "notice"
+                    && fields["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Bash timing could not be published"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn memory_uncertain_still_returns_recovery_hint_if_notice_is_lost() {
+    let rig = Rig::new(
+        json!({}),
+        Ports {
+            reject_notice: true,
+            ..Ports::default()
+        },
+    );
+    let storage = memory_storage(&rig.file("storage")).await;
+    let port = Arc::new(CommitGate {
+        actual: storage.memory_db.clone(),
+        fault: AtomicUsize::new(0),
+        stall: Stall::default(),
+    });
+    let memory = memory_handle(port.clone(), false).await;
+    assert!(
+        use_memory(&rig, &memory, "MemoryQuery", json!({}))
+            .await
+            .success
+    );
+    port.fault.store(1, Ordering::SeqCst);
+    let result = use_memory(
+        &rig,
+        &memory,
+        "MemoryWrite",
+        json!({"action":"create","summary":"committed reality","content":"actual stored note"}),
+    )
+    .await;
+    assert!(
+        !result.success
+            && result
+                .content
+                .contains("Check by ID or search before retrying.")
+    );
+    assert_eq!(
+        rig.ports.notices.lock().unwrap()[0].1["message"],
+        result.content
+    );
+    assert!(
+        use_memory(&rig, &memory, "MemoryQuery", json!({"id":1}))
+            .await
+            .content
+            .contains("actual stored note")
+    );
+    memory.shutdown.shutdown().await.unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+    let no_port = rig.call("MemoryWrite", json!({"action":null})).await;
+    assert!(!no_port.success && no_port.content == "Memory storage is unavailable.");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grep_and_todo_preserve_narrow_base_value_coercions() {
+    let rig = Rig::new(json!({}), Ports::default());
+    std::fs::write(rig.file("alpha"), "needle").unwrap();
+    std::fs::write(rig.file("beta"), "needle").unwrap();
+    let grep = rig
+        .call("Grep", json!({"pattern":"needle","head_limit":true}))
+        .await;
+    assert!(grep.success && grep.content.ends_with("[... truncated at 1 results]"));
+    let todo = rig
+        .call(
+            "TodoWrite",
+            json!({"todos":[{"content":"fallback","activeForm":42,"status":"in_progress"}]}),
+        )
+        .await;
+    assert!(todo.success && todo.content.contains("Currently 42"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn whitelist_avoids_unproven_unicode_character_classes_and_case_folding() {
+    for (pattern, command) in [
+        (r"^printf \w+\Z", "printf café"),
+        ("(?i:^printf Café$)", "printf café"),
+        ("^printf café$", "printf cafe"),
+    ] {
+        let rig = Rig::new(
+            json!({"safe_command_patterns":[pattern]}),
+            Ports {
+                replies: Mutex::new(VecDeque::from([Reply::Value("Dangerous command: n")])),
+                ..Ports::default()
+            },
+        );
+        let result = rig
+            .tools
+            .execute(
+                rig.request("Bash", json!({"command": command}), false),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(!result.success && rig.ports.asks.lock().unwrap().len() == 1);
+    }
+}
+
+#[tokio::test]
+async fn memory_warning_wait_has_a_bound_without_losing_model_result() {
+    struct Stalled;
+    #[async_trait]
+    impl ToolEvents for Stalled {
+        async fn emit(&self, _: ToolEvent) -> Result<()> {
+            std::future::pending().await
+        }
+    }
+    let rig = Rig::new(json!({}), Ports::default());
+    let mut request = rig.request("MemoryQuery", json!({}), false);
+    request.events = Arc::new(Stalled);
+    let result = time::timeout(
+        Duration::from_secs(3),
+        rig.tools.execute(request, CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!result.success && result.content == "Memory storage is unavailable.");
 }

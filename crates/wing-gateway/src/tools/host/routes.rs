@@ -215,7 +215,7 @@ pub(super) fn required_query(query: &RawQuery, name: &str) -> HttpResult<String>
 }
 
 // Match Python's choice of quoting for the names echoed by BASE.
-pub(super) fn quoted(name: &str) -> String {
+pub(in crate::tools) fn quoted(name: &str) -> String {
     let quote = if name.contains('\'') && !name.contains('"') {
         '"'
     } else {
@@ -241,13 +241,17 @@ pub(super) fn quoted(name: &str) -> String {
 }
 
 async fn register(State(state): State<RouteState>, request: Request) -> HttpResult<Json<Value>> {
-    let client_id = request
-        .headers()
-        .get("x-client-id")
-        .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| RouteError::bad("missing X-Client-Id header"))?
-        .to_owned();
-    let generation = state.host.registration_generation(&client_id);
+    let client_id = request.headers().get("x-client-id").map(|value| {
+        value
+            .as_bytes()
+            .iter()
+            .copied()
+            .map(char::from)
+            .collect::<String>()
+    });
+    let generation = client_id
+        .as_deref()
+        .and_then(|id| state.host.registration_generation(id));
     let _permit = permit(&state.uploads, "tool registration")?;
     let json_content = request
         .headers()
@@ -273,10 +277,9 @@ async fn register(State(state): State<RouteState>, request: Request) -> HttpResu
     })
     .await?;
     let payload_bytes = body.len();
-    let definitions = state
+    let (client_id, definitions) = state
         .blocking(move || parse_definitions(client_id, body, json_content))
         .await?;
-    let client_id = definitions.0;
     let generation = generation.ok_or_else(|| {
         RouteError::bad(format!(
             "client '{client_id}' has no active WebSocket connection"
@@ -284,25 +287,32 @@ async fn register(State(state): State<RouteState>, request: Request) -> HttpResu
     })?;
     let registered = state
         .host
-        .register(&client_id, generation, definitions.1, payload_bytes)?;
+        .register(&client_id, generation, definitions, payload_bytes)?;
     Ok(Json(json!({"ok": true, "registered": registered})))
 }
 
 fn parse_definitions(
-    client_id: String,
+    client_id: Option<String>,
     body: Bytes,
     json_content: bool,
 ) -> HttpResult<(String, Vec<ToolDefinition>)> {
+    let decoded: Option<Value> = if !body.is_empty() && json_content {
+        Some(
+            serde_json::from_slice(&body)
+                .map_err(|_| RouteError::validation("JSON decode error"))?,
+        )
+    } else {
+        None
+    };
+    let client_id = client_id.ok_or_else(|| RouteError::bad("missing X-Client-Id header"))?;
     if body.is_empty() {
         return Err(RouteError::validation("Field required"));
     }
-    if !json_content {
-        return Err(RouteError::validation(
+    let body = decoded.ok_or_else(|| {
+        RouteError::validation(
             "Input should be a valid dictionary or object to extract fields from",
-        ));
-    }
-    let body: Value =
-        serde_json::from_slice(&body).map_err(|_| RouteError::validation("JSON decode error"))?;
+        )
+    })?;
     let specs = object(&body)?
         .get("tools")
         .ok_or_else(|| RouteError::validation("Field required"))?
@@ -314,11 +324,36 @@ fn parse_definitions(
             "tool host registration limit reached",
         ));
     }
+    let mut errors = Validation::default();
     let definitions = specs
         .iter()
-        .map(|spec| parse_definition(&client_id, spec))
-        .collect::<HttpResult<_>>()?;
+        .filter_map(|spec| parse_definition(&client_id, spec, &mut errors))
+        .collect();
+    errors.finish()?;
     Ok((client_id, definitions))
+}
+
+#[derive(Default)]
+struct Validation(Vec<String>);
+
+impl Validation {
+    fn record<T>(&mut self, field: HttpResult<T>) -> Option<T> {
+        match field {
+            Ok(value) => Some(value),
+            Err(error) => {
+                self.0.push(error.detail);
+                None
+            }
+        }
+    }
+
+    fn finish(self) -> HttpResult<()> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(RouteError::validation(self.0.join("; ")))
+        }
+    }
 }
 
 fn object(value: &Value) -> HttpResult<&crate::boundary::Document> {
@@ -348,51 +383,69 @@ fn provider_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
 }
 
-fn parse_definition(namespace: &str, value: &Value) -> HttpResult<ToolDefinition> {
-    let spec = object(value)?;
-    let name = text(spec.get("name"), None)?;
-    let invalid = |msg| RouteError::validation(format!("Value error, {msg}"));
-    if name.trim().is_empty() {
-        return Err(invalid("tool name must not be empty"));
+fn parse_definition(
+    namespace: &str,
+    value: &Value,
+    errors: &mut Validation,
+) -> Option<ToolDefinition> {
+    let spec = errors.record(object(value))?;
+    let error_count = errors.0.len();
+    let name = errors.record(text(spec.get("name"), None).and_then(|name| {
+        let invalid = |msg| RouteError::validation(format!("Value error, {msg}"));
+        if name.trim().is_empty() {
+            return Err(invalid("tool name must not be empty"));
+        }
+        if name.trim() != name {
+            return Err(invalid(
+                "tool name must not have leading/trailing whitespace",
+            ));
+        }
+        if name.contains('.') {
+            return Err(invalid("tool name must not contain '.'"));
+        }
+        Ok(name)
+    }));
+    let description = errors.record(text(spec.get("description"), Some("")));
+    let llm_name = errors.record(
+        spec.get("llm_name")
+            .filter(|name| !name.is_null())
+            .map(|name| {
+                let name = text(Some(name), None)?;
+                if !provider_name(&name) {
+                    return Err(RouteError::validation(concat!(
+                        "Value error, llm_name must match ",
+                        "^[a-zA-Z0-9_-]{1,64}$ (provider function-name grammar)"
+                    )));
+                }
+                Ok(name)
+            })
+            .transpose(),
+    );
+    let mut params = Vec::new();
+    if let Some(input) = spec.get("params")
+        && let Some(items) = errors.record(
+            input
+                .as_array()
+                .ok_or_else(|| RouteError::validation("Input should be a valid list")),
+        )
+    {
+        params.extend(items.iter().filter_map(|param| parse_param(param, errors)));
     }
-    if name.trim() != name {
-        return Err(invalid(
-            "tool name must not have leading/trailing whitespace",
-        ));
+    if errors.0.len() != error_count {
+        return None;
     }
-    if name.contains('.') {
-        return Err(invalid("tool name must not contain '.'"));
-    }
-    let llm_name = spec
-        .get("llm_name")
-        .filter(|name| !name.is_null())
-        .map(|name| text(Some(name), None))
-        .transpose()?;
-    if llm_name.as_deref().is_some_and(|name| !provider_name(name)) {
-        return Err(invalid(
-            "llm_name must match ^[a-zA-Z0-9_-]{1,64}$ (provider function-name grammar)",
-        ));
-    }
+    let (name, description, llm_name) = (name?, description?, llm_name?);
     if !provider_name(llm_name.as_deref().unwrap_or(&name)) {
-        return Err(invalid(concat!(
-            "effective LLM-visible name (llm_name or name) must match ",
-            "^[a-zA-Z0-9_-]{1,64}$ (provider function-name grammar)"
-        )));
+        return errors.record(Err(RouteError::validation(concat!(
+            "Value error, effective LLM-visible name ",
+            "(llm_name or name) must match ^[a-zA-Z0-9_-]{1,64}$ (provider function-name grammar)"
+        ))));
     }
-    let params = match spec.get("params") {
-        None => Vec::new(),
-        Some(params) => params
-            .as_array()
-            .ok_or_else(|| RouteError::validation("Input should be a valid list"))?
-            .iter()
-            .map(parse_param)
-            .collect::<HttpResult<_>>()?,
-    };
-    Ok(ToolDefinition {
+    Some(ToolDefinition {
         name,
         namespace: namespace.into(),
         llm_name,
-        description: text(spec.get("description"), Some(""))?,
+        description,
         params,
         strict_args: false,
     })
@@ -405,43 +458,51 @@ fn schema_type(value: &str) -> bool {
     )
 }
 
-fn parse_param(value: &Value) -> HttpResult<crate::boundary::Document> {
-    let param = object(value)?;
-    let name = text(param.get("name"), None)?;
-    let kind = param
-        .get("type")
-        .ok_or_else(|| RouteError::validation("Field required"))?;
+fn parse_param(value: &Value, errors: &mut Validation) -> Option<crate::boundary::Document> {
+    let param = errors.record(object(value))?;
+    let error_count = errors.0.len();
+    let name = errors.record(text(param.get("name"), None));
     let types = "Input should be 'string', 'integer', 'number', 'boolean', 'array' or 'object'";
-    if !kind.as_str().is_some_and(schema_type) {
-        return Err(RouteError::validation(types));
-    }
-    let description = text(param.get("description"), Some(""))?;
+    let kind = errors.record(
+        param
+            .get("type")
+            .ok_or_else(|| RouteError::validation("Field required"))
+            .and_then(|kind| {
+                if kind.as_str().is_some_and(schema_type) {
+                    Ok(kind)
+                } else {
+                    Err(RouteError::validation(types))
+                }
+            }),
+    );
+    let description = errors.record(text(param.get("description"), Some("")));
     let default = param.get("default").cloned().unwrap_or(Value::Null);
-    let required = parse_required(param.get("required").unwrap_or(&Value::Null))?;
+    let required = errors.record(parse_required(
+        param.get("required").unwrap_or(&Value::Null),
+    ));
     let choices = param.get("enum").cloned().unwrap_or(Value::Null);
-    if !choices.is_null()
-        && !choices
-            .as_array()
-            .is_some_and(|items| items.iter().all(Value::is_string))
-    {
-        return Err(RouteError::validation(if choices.is_array() {
-            "Input should be a valid string"
-        } else {
-            "Input should be a valid list"
-        }));
+    if let Some(items) = choices.as_array() {
+        for choice in items {
+            errors.record(text(Some(choice), None));
+        }
+    } else if !choices.is_null() {
+        errors.0.push("Input should be a valid list".into());
     }
     let items = param.get("items").cloned().unwrap_or(Value::Null);
     if !(items.is_null() || items.is_object() || items.as_str().is_some_and(schema_type)) {
-        return Err(RouteError::validation(format!(
-            "Input should be a valid dictionary; {types}"
-        )));
+        errors
+            .0
+            .push(format!("Input should be a valid dictionary; {types}"));
     }
-    Ok(crate::boundary::Document::from_iter([
-        ("name".into(), json!(name)),
-        ("type".into(), kind.clone()),
-        ("description".into(), json!(description)),
+    if errors.0.len() != error_count {
+        return None;
+    }
+    Some(crate::boundary::Document::from_iter([
+        ("name".into(), json!(name?)),
+        ("type".into(), kind?.clone()),
+        ("description".into(), json!(description?)),
         ("default".into(), default),
-        ("required".into(), required),
+        ("required".into(), required?),
         ("enum".into(), choices),
         ("items".into(), items),
     ]))
@@ -455,9 +516,10 @@ fn parse_required(value: &Value) -> HttpResult<Value> {
     match (value.as_f64(), normalized.as_deref()) {
         (Some(0.0), _) | (_, Some("0" | "off" | "f" | "false" | "n" | "no")) => Ok(json!(false)),
         (Some(1.0), _) | (_, Some("1" | "on" | "t" | "true" | "y" | "yes")) => Ok(json!(true)),
-        _ => Err(RouteError::validation(
-            "Input should be a valid boolean, unable to interpret input",
-        )),
+        (number, text) if text.is_some() || number.is_some_and(|x| x.fract() == 0.0) => Err(
+            RouteError::validation("Input should be a valid boolean, unable to interpret input"),
+        ),
+        _ => Err(RouteError::validation("Input should be a valid boolean")),
     }
 }
 
@@ -689,11 +751,13 @@ async fn upload_media(
             Ok((media, data, permit))
         })
         .await?;
+    let bytes = data.len();
     initial
         .files
         .write_media(&media.id, data, &cancel)
         .await
         .map_err(upload_write_error)?;
+    state.host.record_media_upload(bytes);
     Ok(Json(json!({"ok": true, "media": media})))
 }
 

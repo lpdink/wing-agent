@@ -132,6 +132,8 @@ async fn shared_registry_routes_and_real_workspace_tools() {
             "Edit",
             "Glob",
             "Grep",
+            "MemoryQuery",
+            "MemoryWrite",
             "Read",
             "ReadImage",
             "TodoWrite",
@@ -518,4 +520,381 @@ async fn session_yolo_requires_owner_confirmation_through_same_dispatch_checks()
             .unwrap(),
         b"authorized"
     );
+}
+
+#[cfg(unix)]
+struct BashPorts {
+    supports_timing: bool,
+    answer: &'static str,
+    entered_ask: Notify,
+    approval: Semaphore,
+    notices: Mutex<Vec<Document>>,
+    started: Notify,
+}
+
+#[cfg(unix)]
+impl BashPorts {
+    fn new(supports_timing: bool, answer: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            supports_timing,
+            answer,
+            entered_ask: Notify::new(),
+            approval: Semaphore::new(0),
+            notices: Mutex::default(),
+            started: Notify::new(),
+        })
+    }
+}
+
+#[cfg(unix)]
+#[async_trait]
+impl ToolFeedback for BashPorts {
+    async fn ask(&self, ask: Ask, cancel: &CancellationToken) -> Result<String> {
+        assert_eq!(ask.tool_call_id, "model-call");
+        self.entered_ask.notify_one();
+        tokio::select! {
+            () = cancel.cancelled() => Err(GatewayError::new(ErrorKind::Cancelled, "feedback cancelled")),
+            permit = self.approval.acquire() => {
+                permit.unwrap().forget();
+                Ok(self.answer.into())
+            }
+        }
+    }
+
+    fn interruption_hint(&self, _: &str, _: String) {}
+}
+
+#[cfg(unix)]
+#[async_trait]
+impl ToolEvents for BashPorts {
+    async fn emit(&self, event: ToolEvent) -> Result<()> {
+        let ToolEvent::Notice { kind, fields } = event else {
+            panic!("unexpected Bash fact");
+        };
+        if kind == "notice" {
+            return Ok(());
+        }
+        assert_eq!(kind, "tool_execution_timing");
+        let running = fields["timing"]["running"] == true;
+        self.notices.lock().unwrap().push(fields);
+        if !self.supports_timing {
+            return Err(GatewayError::new(
+                ErrorKind::InvalidInput,
+                "unsupported tool event",
+            ));
+        }
+        if running {
+            self.started.notify_one();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn timed_bash(tools: &Tools, f: &Fixture, ports: &Arc<BashPorts>, command: &str) -> ToolRequest {
+    let mut request = bound_request(tools, "Bash", json!({"command": command, "timeout": 30}));
+    request.workspace = Some(f.workspace().into());
+    request.yolo = false;
+    request.feedback = ports.clone();
+    request.events = ports.clone();
+    request
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_timing_constructor_preserves_approval_and_process_results() {
+    for enabled in [false, true] {
+        let (f, tools) = Fixture::integrated_with(if enabled { new_with_bash_timing } else { new });
+        let deny = BashPorts::new(enabled, "Dangerous command: n");
+        let blocked = timed_bash(&tools, &f, &deny, "printf denied > rejected.txt");
+        let denied = launch(&tools, blocked, CancellationToken::new());
+        timeout(WAIT, deny.entered_ask.notified()).await.unwrap();
+        assert!(deny.notices.lock().unwrap().is_empty());
+        deny.approval.add_permits(1);
+        let denied = finish(denied).await.unwrap();
+        assert!(!denied.success && denied.content.contains("rejected by user"));
+        assert!(!f.workspace().join("rejected.txt").exists());
+        assert!(deny.notices.lock().unwrap().is_empty());
+
+        let allow = BashPorts::new(enabled, "Dangerous command: y");
+        let approved = timed_bash(
+            &tools,
+            &f,
+            &allow,
+            "printf spawned > approved.txt; sleep 0.06; printf actual-output; exit 7",
+        );
+        let run = launch(&tools, approved, CancellationToken::new());
+        timeout(WAIT, allow.entered_ask.notified()).await.unwrap();
+        assert!(!f.workspace().join("approved.txt").exists());
+        assert!(allow.notices.lock().unwrap().is_empty());
+        if enabled {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert!(!f.workspace().join("approved.txt").exists());
+            assert!(allow.notices.lock().unwrap().is_empty());
+        }
+        let released = std::time::Instant::now();
+        allow.approval.add_permits(1);
+        let output = finish(run).await.unwrap();
+        let since_approval = released.elapsed().as_millis();
+        assert!(!output.success && output.content.contains("[exit code: 7 |"));
+        assert!(output.content.contains("actual-output"));
+        assert_eq!(
+            std::fs::read(f.workspace().join("approved.txt")).unwrap(),
+            b"spawned"
+        );
+        {
+            let notices = allow.notices.lock().unwrap();
+            if enabled {
+                let [started, ended] = notices.as_slice() else {
+                    panic!("expected start and settlement")
+                };
+                assert_eq!(started["tool_call_id"], "model-call");
+                assert_eq!(ended["tool_call_id"], started["tool_call_id"]);
+                assert_eq!(
+                    started["timing"],
+                    json!({"running":true,"elapsed_ms":0,"timeout_secs":30.0})
+                );
+                assert_eq!(ended["timing"]["running"], false);
+                assert_eq!(ended["timing"]["timeout_secs"], 30.0);
+                let elapsed = u128::from(ended["timing"]["elapsed_ms"].as_u64().unwrap());
+                assert!(elapsed >= 50);
+                assert!(
+                    elapsed <= since_approval + 1,
+                    "reported {elapsed} ms after approval {since_approval} ms ago"
+                );
+            } else {
+                assert!(notices.is_empty());
+            }
+        }
+        tools.shutdown().await.unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_timing_cancellation_waits_for_real_process_cleanup() {
+    let (f, tools) = Fixture::integrated_with(new_with_bash_timing);
+    let ports = BashPorts::new(true, "Dangerous command: y");
+    let request = timed_bash(
+        &tools,
+        &f,
+        &ports,
+        "printf '%s\\n' \"$$\" > shell.pid; exec sleep 20",
+    );
+    let cancel = CancellationToken::new();
+    let run = launch(&tools, request, cancel.clone());
+    timeout(WAIT, ports.entered_ask.notified()).await.unwrap();
+    ports.approval.add_permits(1);
+    timeout(WAIT, ports.started.notified()).await.unwrap();
+    let pid = timeout(WAIT, async {
+        loop {
+            if let Ok(text) = tokio::fs::read_to_string(f.workspace().join("shell.pid")).await
+                && let Some(record) = text.strip_suffix('\n')
+                && let Ok(pid) = record.parse::<i32>()
+                && pid > 0
+            {
+                break pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    cancel.cancel();
+    assert_eq!(finish(run).await.err().unwrap().kind, ErrorKind::Cancelled);
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    assert_eq!(ports.notices.lock().unwrap().len(), 1);
+    tools.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_timing_respects_safe_pattern_fallback_and_preserves_signal_failure() {
+    let (f, tools) = Fixture::integrated_with(new_with_bash_timing);
+    let deny = BashPorts::new(true, "Dangerous command: n");
+    let request = timed_bash(&tools, &f, &deny, "printf blocked > blocked.txt");
+    f.configure(json!({"safe_command_patterns": [
+        r"\bnever", r"^[[]", r"^[\b]", "^[abc", "^printf{,2}", "^printf{3,1}$", "^printf]"
+    ]}));
+    let pending = launch(&tools, request, CancellationToken::new());
+    timeout(WAIT, deny.entered_ask.notified()).await.unwrap();
+    deny.approval.add_permits(1);
+    let output = finish(pending).await.unwrap();
+    assert!(!output.success && output.content.contains("rejected by user"));
+    assert!(!f.workspace().join("blocked.txt").exists());
+    assert!(deny.notices.lock().unwrap().is_empty());
+
+    f.configure(json!({"safe_command_patterns": [r"\bprintf"]}));
+    let ports = BashPorts::new(true, "Dangerous command: n");
+    let request = timed_bash(&tools, &f, &ports, "printf '\\342\\202'; kill -TERM \"$$\"");
+    let output = finish(launch(&tools, request, CancellationToken::new()))
+        .await
+        .unwrap();
+    assert!(!output.success && output.content.contains("[exit code: -15 |"));
+    assert!(output.content.contains('\u{fffd}'));
+    let notices = ports.notices.lock().unwrap();
+    let [start, end] = notices.as_slice() else {
+        panic!("expected real process start and settlement for a signalled process");
+    };
+    assert_eq!(start["timing"]["running"], true);
+    assert_eq!(end["timing"]["running"], false);
+}
+
+#[tokio::test]
+async fn selected_tools_report_invalid_arguments_and_leave_rejected_edits_untouched() {
+    let (f, tools) = Fixture::integrated();
+    let grep = bound_request(
+        &tools,
+        "Grep",
+        json!({"pattern":"needle", "head_limit": {"only'": ["\r\t\\\u{1}\u{2028}\"", null]}}),
+    );
+    let output = tools.execute(grep, CancellationToken::new()).await.unwrap();
+    assert!(!output.success);
+    assert_eq!(
+        output.content,
+        r#"grep: head_limit must be an integer, got {"only'": ['\r\t\\\x01\u2028"', None]}"#
+    );
+
+    const MIB: usize = 1024 * 1024;
+    let budget = "a".repeat(10 * MIB);
+    for (original, needle, replacement, reason) in [
+        (String::new(), "a", "b", "file is empty"),
+        ("a".repeat(4097), "a", "b", "too many replacements"),
+        (
+            "aaaa".into(),
+            "a",
+            budget.as_str(),
+            "resulting file exceeds",
+        ),
+        (format!("xx{budget}"), "x", "X", "total diff windows exceed"),
+    ] {
+        let path = f.workspace().join("edit-budget.txt");
+        std::fs::write(&path, &original).unwrap();
+        let edit = bound_request(
+            &tools,
+            "Edit",
+            json!({"path":path,"old_string":needle,"new_string":replacement,"replace_all":true}),
+        );
+        let output = tools.execute(edit, CancellationToken::new()).await.unwrap();
+        assert!(
+            !output.success && output.content.contains(reason),
+            "{}",
+            output.content
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    }
+    let path = f.workspace().join("too-large.txt");
+    let write = bound_request(
+        &tools,
+        "Write",
+        json!({"path":path,"content":"x".repeat(16 * MIB + 1)}),
+    );
+    let output = tools
+        .execute(write, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!output.success && output.content.contains("content exceeds 16 MiB"));
+    assert!(!path.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn selected_search_preserves_ripgrep_errors_and_bounded_output() {
+    let (f, tools) = Fixture::integrated();
+    let file = f.workspace().join("sample.txt");
+    std::fs::write(&file, "needle\n").unwrap();
+    let invalid_glob = bound_request(
+        &tools,
+        "Grep",
+        json!({"path":f.workspace(), "pattern":"needle", "glob":"["}),
+    );
+    let output = tools
+        .execute(invalid_glob, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!output.success && output.content.starts_with("grep: error:"));
+
+    let loop_path = f.workspace().join("loop");
+    std::os::unix::fs::symlink(&loop_path, &loop_path).unwrap();
+    let invalid_path = bound_request(&tools, "Grep", json!({"path":loop_path,"pattern":"needle"}));
+    let output = tools
+        .execute(invalid_path, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!output.success && output.content.starts_with("grep: "));
+    assert!(output.content.contains(loop_path.to_str().unwrap()));
+
+    const MIB: usize = 1024 * 1024;
+    let raw_search = || {
+        bound_request(
+            &tools,
+            "Grep",
+            json!({"path":file,"pattern":"needle","output_mode":"raw","head_limit":100}),
+        )
+    };
+    std::fs::write(&file, format!("needle{}\n", "x".repeat(MIB))).unwrap();
+    let output = tools
+        .execute(raw_search(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!output.success && output.content.contains("ripgrep output line exceeded"));
+
+    let line = format!("needle{}\n", "x".repeat(MIB - 16));
+    std::fs::write(&file, line.repeat(9)).unwrap();
+    let output = tools
+        .execute(raw_search(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(
+        output.success
+            && output
+                .content
+                .ends_with("[... truncated at 8 results (output byte limit)]")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn selected_file_tools_preserve_split_utf8_and_refuse_special_file_replacement() {
+    let (f, tools) = Fixture::integrated();
+    let path = f.workspace().join("split.txt");
+    let mut bytes = vec![b'x'; 65_539];
+    bytes.extend_from_slice("é\n".as_bytes());
+    std::fs::write(&path, bytes).unwrap();
+    let read = || bound_request(&tools, "Read", json!({"path":path,"limit":1}));
+    let output = tools
+        .execute(read(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(output.success && output.content.contains("utf-8"));
+    std::fs::write(&path, b"end\xc3").unwrap();
+    let output = tools
+        .execute(read(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(
+        output.success && output.content.contains("latin-1") && output.content.contains("endÃ")
+    );
+
+    let socket = f.workspace().join("in-use.sock");
+    let endpoint = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let write = bound_request(
+        &tools,
+        "Write",
+        json!({"path":socket,"content":"leave listener in place"}),
+    );
+    let output = tools
+        .execute(write, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!output.success && output.content.contains("Not a supported special file"));
+    assert_eq!(
+        endpoint.local_addr().unwrap().as_pathname(),
+        Some(socket.as_path())
+    );
+    std::os::unix::net::UnixStream::connect(socket).unwrap();
 }

@@ -6,7 +6,8 @@ use crate::boundary::tools::Ask;
 
 use super::{
     Arguments, CancellationToken, Document, ErrorKind, Result, ToolOutput, ToolRequest, ToolResult,
-    check_cancel, output, python_repr, rejected,
+    check_cancel, output, python_lines, python_repr, python_space, python_text, python_truthy,
+    rejected,
 };
 
 pub(super) const CANCEL_TOKEN: &str = "__wing_ask_cancelled__";
@@ -63,15 +64,13 @@ pub(super) async fn execute(
         }
         Err(error) => return Err(error.into()),
     };
-    if answer.trim() == CANCEL_TOKEN {
+    if answer.trim_matches(python_space) == CANCEL_TOKEN {
         return Ok(output(
             "User cancelled the questions. Proceed with your best judgment.",
             true,
         ));
     }
-    let answers = answer
-        .trim()
-        .lines()
+    let answers = python_lines(answer.trim_matches(python_space))
         .enumerate()
         .map(|(i, line)| {
             let header = questions[i.min(questions.len() - 1)]["header"]
@@ -81,7 +80,7 @@ pub(super) async fn execute(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let answer = answers.trim();
+    let answer = answers.trim_matches(python_space);
     Ok(output(
         if answer.is_empty() { NO_ANSWER } else { answer },
         true,
@@ -110,15 +109,15 @@ fn normalize(questions: &[Value]) -> ToolResult<Vec<Document>> {
                     python_repr(raw)
                 ))
             })?;
-            let default_id = format!("q{}", i + 1);
             let id = obj
                 .get("id")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-                .unwrap_or(&default_id)
-                .trim();
+                .filter(|value| python_truthy(value))
+                .map_or_else(
+                    || format!("q{}", i + 1),
+                    |value| python_text(value).trim_matches(python_space).to_owned(),
+                );
             let header = str_field(obj, "header");
-            let header = if header.is_empty() { id } else { header };
+            let header = if header.is_empty() { &id } else { &header };
             let text = str_field(obj, "question");
             if text.is_empty() {
                 return Err(rejected(format!(
@@ -127,29 +126,31 @@ fn normalize(questions: &[Value]) -> ToolResult<Vec<Document>> {
             }
             let multi = ["multiSelect", "multi_select"]
                 .iter()
-                .any(|key| obj.get(*key).and_then(Value::as_bool) == Some(true));
-            let options = normalize_options(obj.get("options"), id)?;
+                .any(|key| obj.get(*key).is_some_and(python_truthy));
+            let options = normalize_options(obj.get("options"), &id)?;
             if !seen.insert(id.to_owned()) {
                 return Err(rejected(format!(
                     "Duplicate question id: '{id}'. Each question must have a unique id."
                 )));
             }
-            Ok(question(id, header, text, multi, options))
+            Ok(question(&id, header, &text, multi, options))
         })
         .collect()
 }
 
-fn str_field<'a>(object: &'a Document, field: &str) -> &'a str {
+fn str_field(object: &Document, field: &str) -> String {
     object
         .get(field)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
+        .filter(|value| python_truthy(value))
+        .map_or_else(String::new, |value| {
+            python_text(value).trim_matches(python_space).to_owned()
+        })
 }
 
 fn normalize_options(options: Option<&Value>, id: &str) -> ToolResult<Vec<Value>> {
     let raw = match options {
-        None | Some(Value::Null) => return Ok(Vec::new()),
+        None => return Ok(Vec::new()),
+        Some(value) if !python_truthy(value) => return Ok(Vec::new()),
         Some(Value::Array(raw)) => raw,
         Some(_) => {
             return Err(rejected(format!(
@@ -167,7 +168,9 @@ fn normalize_options(options: Option<&Value>, id: &str) -> ToolResult<Vec<Value>
     raw.iter()
         .map(|value| {
             let (label, description) = match value {
-                Value::String(label) => (label.trim(), ""),
+                Value::String(label) => {
+                    (label.trim_matches(python_space).to_owned(), String::new())
+                }
                 Value::Object(option) => {
                     (str_field(option, "label"), str_field(option, "description"))
                 }
@@ -183,7 +186,7 @@ fn normalize_options(options: Option<&Value>, id: &str) -> ToolResult<Vec<Value>
                     "Question '{id}' has an option with an empty label."
                 )));
             }
-            if !seen.insert(label) {
+            if !seen.insert(label.clone()) {
                 return Err(rejected(format!(
                     "Question '{id}' has duplicate option labels."
                 )));
