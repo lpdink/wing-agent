@@ -1,18 +1,44 @@
 use std::{io, net::SocketAddr, time::Duration};
 
-use axum::{Extension, Router, extract::ConnectInfo};
+use axum::{
+    Extension, Router,
+    body::Body,
+    extract::{ConnectInfo, Request},
+    middleware,
+};
 use hyper::server::conn::http1;
-use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    service::TowerToHyperService,
+};
 use tokio::{
     net::{TcpListener, TcpStream},
     task::JoinSet,
     time::{Instant, timeout_at},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tower_http::timeout::TimeoutBody;
 
 use super::ws::UpgradeOwner;
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy)]
+struct ConnectionLimits {
+    http: usize,
+    head: Duration,
+    body_idle: Duration,
+}
+
+impl Default for ConnectionLimits {
+    fn default() -> Self {
+        Self {
+            http: 512,
+            head: Duration::from_secs(30),
+            body_idle: Duration::from_secs(30),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct ListenerAddress(pub SocketAddr);
@@ -22,7 +48,7 @@ pub async fn serve(
     router: Router,
     stop: CancellationToken,
 ) -> io::Result<()> {
-    serve_owned(listener, router, stop, SHUTDOWN_TIMEOUT, || {}).await
+    serve_with_shutdown(listener, router, stop, || {}).await
 }
 
 pub(super) async fn serve_with_shutdown(
@@ -31,7 +57,15 @@ pub(super) async fn serve_with_shutdown(
     stop: CancellationToken,
     begin_shutdown: impl FnOnce(),
 ) -> io::Result<()> {
-    serve_owned(listener, router, stop, SHUTDOWN_TIMEOUT, begin_shutdown).await
+    serve_owned(
+        listener,
+        router,
+        stop,
+        SHUTDOWN_TIMEOUT,
+        ConnectionLimits::default(),
+        begin_shutdown,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -41,7 +75,15 @@ async fn serve_with_timeout(
     stop: CancellationToken,
     grace: Duration,
 ) -> io::Result<()> {
-    serve_owned(listener, router, stop, grace, || {}).await
+    serve_owned(
+        listener,
+        router,
+        stop,
+        grace,
+        ConnectionLimits::default(),
+        || {},
+    )
+    .await
 }
 
 async fn serve_owned(
@@ -49,9 +91,16 @@ async fn serve_owned(
     router: Router,
     stop: CancellationToken,
     grace: Duration,
+    limits: ConnectionLimits,
     begin_shutdown: impl FnOnce(),
 ) -> io::Result<()> {
-    let router = router.layer(Extension(ListenerAddress(listener.local_addr()?)));
+    let router = router
+        .layer(Extension(ListenerAddress(listener.local_addr()?)))
+        .layer(middleware::map_request(
+            move |request: Request| async move {
+                request.map(|body| Body::new(TimeoutBody::new(limits.body_idle, body)))
+            },
+        ));
     let mut connections = JoinSet::new();
     let upgrades = TaskTracker::new();
     let accepting = loop {
@@ -63,8 +112,10 @@ async fn serve_owned(
                     break Err(io::Error::other(error));
                 }
             }
-            result = listener.accept() => match result {
-                Ok((socket, peer)) => { connections.spawn(serve_connection(socket, peer, router.clone(), stop.clone(), upgrades.clone())); }
+            result = listener.accept(), if connections.len() < limits.http => match result {
+                Ok((socket, peer)) => {
+                    connections.spawn(serve_connection(socket, peer, router.clone(), stop.clone(), upgrades.clone(), limits.head));
+                }
                 Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset) => {},
                 Err(error) => break Err(error),
             }
@@ -97,9 +148,9 @@ async fn serve_owned(
     };
     upgrades.close();
     if timeout_at(deadline, upgrades.wait()).await.is_err() {
-        eprintln!(
-            "wing-gateway: WebSocket shutdown timed out; waiting for active upgrades to finish cleanup"
-        );
+        super::logging::report(format_args!(
+            "WebSocket shutdown timed out; waiting for active upgrades to finish cleanup"
+        ));
         upgrades.wait().await;
         return result.and(Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -115,12 +166,15 @@ async fn serve_connection(
     router: Router,
     stop: CancellationToken,
     upgrades: TaskTracker,
+    head_timeout: Duration,
 ) {
     let upgrade = UpgradeOwner::new(stop.clone(), upgrades.clone());
     let router = router
         .layer(Extension(ConnectInfo(peer)))
         .layer(Extension(upgrade.clone()));
     let connection = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(head_timeout)
         .serve_connection(TokioIo::new(socket), TowerToHyperService::new(router))
         .with_upgrades();
     tokio::pin!(connection);
@@ -145,7 +199,10 @@ async fn serve_connection(
 mod tests {
     use std::net::SocketAddr;
 
-    use axum::routing::get;
+    use axum::{
+        body::Bytes,
+        routing::{get, post},
+    };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         sync::oneshot,
@@ -248,6 +305,107 @@ mod tests {
         assert!(release.send(()).is_err());
         assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
         assert!(TcpListener::bind(address).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn incomplete_headers_and_keepalive_idle_release_the_only_http_slot() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let server = tokio::spawn(serve_owned(
+            listener,
+            Router::new().route("/", get(|| async { "ready" })),
+            stop.clone(),
+            SHUTDOWN_TIMEOUT,
+            ConnectionLimits {
+                http: 1,
+                head: Duration::from_millis(400),
+                ..Default::default()
+            },
+            || {},
+        ));
+        let mut partial = TcpStream::connect(address).await.unwrap();
+        partial.write_all(b"GET / HTTP/1.1\r\nHost:").await.unwrap();
+        let mut queued = TcpStream::connect(address).await.unwrap();
+        queued
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), queued.read(&mut [0]))
+                .await
+                .is_err(),
+            "an HTTP task was accepted above capacity"
+        );
+        let mut result = String::new();
+        tokio::time::timeout(Duration::from_secs(5), queued.read_to_string(&mut result))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.starts_with("HTTP/1.1 200") && result.ends_with("ready"));
+        assert_eq!(partial.read(&mut [0]).await.unwrap(), 0);
+        stop.cancel();
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_request_body_expires_and_an_active_handler_stays_open() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let (entered, inside) = oneshot::channel();
+        let (release, proceed) = oneshot::channel();
+        let hold = std::sync::Mutex::new(Some((entered, proceed)));
+        let hold = std::sync::Arc::new(hold);
+        let router = Router::new()
+            .route("/upload", post(|body: Bytes| async move { body }))
+            .route(
+                "/work",
+                get(move || async move {
+                    let (entered, proceed) = hold.lock().unwrap().take().unwrap();
+                    entered.send(()).unwrap();
+                    proceed.await.unwrap();
+                    "finished"
+                }),
+            );
+        let server = tokio::spawn(serve_owned(
+            listener,
+            router,
+            stop.clone(),
+            SHUTDOWN_TIMEOUT,
+            ConnectionLimits {
+                http: 2,
+                head: Duration::from_millis(100),
+                body_idle: Duration::from_millis(200),
+            },
+            || {},
+        ));
+        let mut active = TcpStream::connect(address).await.unwrap();
+        active
+            .write_all(b"GET /work HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), inside)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut upload = TcpStream::connect(address).await.unwrap();
+        upload.write_all(b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\nConnection: close\r\n\r\nx").await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(5), upload.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 400") && response.contains("designated timeout"),
+            "{response}"
+        );
+        release.send(()).unwrap();
+        response.clear();
+        active.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200") && response.ends_with("finished"));
+        stop.cancel();
+        server.await.unwrap().unwrap();
     }
 
     #[cfg(unix)]

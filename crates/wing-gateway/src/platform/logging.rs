@@ -1,13 +1,15 @@
 use std::{
+    fmt,
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
     thread,
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -26,7 +28,99 @@ use crate::{
 use super::PlatformContext;
 
 const LOG_QUEUE: usize = 1024;
+const CONSOLE_QUEUE: usize = 32;
 const LINE_LIMIT: usize = 64 * 1024;
+
+static CONSOLE: OnceLock<Option<Console>> = OnceLock::new();
+
+struct Console {
+    pending: mpsc::SyncSender<ConsoleMessage>,
+    dropped: Arc<AtomicU64>,
+}
+
+enum ConsoleMessage {
+    Line(Vec<u8>),
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+impl Console {
+    fn start(mut output: impl Write + Send + 'static, capacity: usize) -> io::Result<Self> {
+        let (pending, incoming) = mpsc::sync_channel(capacity);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let lost = dropped.clone();
+        thread::Builder::new()
+            .name("gateway stderr".into())
+            .spawn(move || {
+                while let Ok(message) = incoming.recv() {
+                    match message {
+                        ConsoleMessage::Line(bytes) => {
+                            let count = lost.swap(0, Ordering::Relaxed);
+                            if count != 0 {
+                                let _ = writeln!(
+                                    output,
+                                    "wing-gateway: dropped {count} console log lines"
+                                );
+                            }
+                            let _ = output.write_all(&bytes);
+                        }
+                        ConsoleMessage::Flush(reply) => {
+                            let _ = output.flush();
+                            let _ = reply.send(());
+                        }
+                    }
+                }
+            })?;
+        Ok(Self { pending, dropped })
+    }
+
+    fn flush(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        self.pending.try_send(ConsoleMessage::Flush(send)).ok()?;
+        Some(receive)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ConsoleWriter<'a>(Option<&'a Console>);
+
+impl Write for ConsoleWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Some(console) = self.0 {
+            let line = bytes[..bytes.len().min(LINE_LIMIT)].to_vec();
+            if console
+                .pending
+                .try_send(ConsoleMessage::Line(line))
+                .is_err()
+            {
+                console.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn console_writer() -> ConsoleWriter<'static> {
+    ConsoleWriter(
+        CONSOLE
+            .get_or_init(|| Console::start(io::stderr(), CONSOLE_QUEUE).ok())
+            .as_ref(),
+    )
+}
+
+pub(super) fn report(message: fmt::Arguments<'_>) {
+    let _ = console_writer().write_all(format!("wing-gateway: {message}\n").as_bytes());
+}
+
+pub(super) async fn flush_console() {
+    if let Some(flushed) = console_writer().0.and_then(Console::flush) {
+        // A blocked terminal cannot delay releasing gateway resources or exiting.
+        let _ = tokio::time::timeout(Duration::from_millis(100), flushed).await;
+    }
+}
 
 pub(super) struct ConsoleLevel(Arc<RwLock<Option<Level>>>);
 
@@ -42,7 +136,7 @@ pub(super) fn install(context: &PlatformContext) -> Result<ConsoleLevel> {
     let console = tracing_subscriber::fmt::layer()
         .event_format(CorrelationFormat)
         .with_ansi(false)
-        .with_writer(std::io::stderr)
+        .with_writer(console_writer)
         .with_filter(dynamic_filter_fn(move |meta, _| {
             match *filter_level.read().unwrap() {
                 Some(level) => keep_correlation(meta, level),
@@ -61,7 +155,7 @@ pub(super) fn install(context: &PlatformContext) -> Result<ConsoleLevel> {
             let _ = tracing::subscriber::set_global_default(subscriber.with(file_output));
         }
         Err(error) => {
-            eprintln!("wing-gateway: cannot start daily log writer: {error}");
+            report(format_args!("cannot start daily log writer: {error}"));
             let _ = tracing::subscriber::set_global_default(subscriber);
         }
     }
@@ -97,7 +191,7 @@ impl LogWriter {
                 while let Ok(bytes) = incoming.recv() {
                     if let Err(error) = daily.append(&bytes) {
                         if !failed {
-                            eprintln!("wing-gateway: daily log write failed: {error}");
+                            report(format_args!("daily log write failed: {error}"));
                         }
                         failed = true;
                     } else {
@@ -121,7 +215,9 @@ impl Write for &LogWriter {
             if sender.try_send(bytes.to_vec()).is_err()
                 && self.dropped.fetch_add(1, Ordering::Relaxed) == 0
             {
-                eprintln!("wing-gateway: daily log buffer full or unavailable; dropping log lines");
+                report(format_args!(
+                    "daily log buffer full or unavailable; dropping log lines"
+                ));
             }
         }
         Ok(bytes.len())
@@ -200,6 +296,60 @@ mod tests {
         assert_eq!(console_level(Some("DEBUG")), Some(Level::DEBUG));
         assert_eq!(console_level(Some("unknown")), Some(Level::INFO));
         assert_eq!(console_level(None), Some(Level::INFO));
+    }
+
+    #[tokio::test]
+    async fn a_stalled_console_drops_lines_and_recovers_after_the_reader_returns() {
+        struct Stalled {
+            release: Option<mpsc::Receiver<()>>,
+            entered: mpsc::Sender<()>,
+            output: Arc<Mutex<Vec<u8>>>,
+        }
+
+        impl Write for Stalled {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if let Some(release) = self.release.take() {
+                    self.entered.send(()).unwrap();
+                    release.recv().unwrap();
+                }
+                self.output.lock().unwrap().write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (entered, inside) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let console = Console::start(
+            Stalled {
+                release: Some(blocked),
+                entered,
+                output: output.clone(),
+            },
+            2,
+        )
+        .unwrap();
+        let mut writer = ConsoleWriter(Some(&console));
+        writer.write_all(b"first\n").unwrap();
+        inside.recv_timeout(Duration::from_secs(5)).unwrap();
+        writer.write_all(b"accepted while blocked\n").unwrap();
+        let flushed = console.flush().unwrap();
+        writer.write_all(b"dropped while blocked\n").unwrap();
+        assert_eq!(console.dropped.load(Ordering::Relaxed), 1);
+        assert!(console.flush().is_none());
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), flushed)
+            .await
+            .unwrap()
+            .unwrap();
+        let contents = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            contents,
+            "first\nwing-gateway: dropped 1 console log lines\naccepted while blocked\n"
+        );
     }
 
     #[tokio::test]

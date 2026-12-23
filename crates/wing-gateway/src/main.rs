@@ -15,10 +15,7 @@ fn entry(args: impl IntoIterator<Item = impl Into<OsString> + Clone>) -> ExitCod
 async fn start(address: BindAddress) -> ExitCode {
     match run(address).await {
         Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("wing-gateway: {error}");
-            ExitCode::from(error.exit_code())
-        }
+        Err(error) => ExitCode::from(error.exit_code()),
     }
 }
 
@@ -125,10 +122,7 @@ mod tests {
             ("sigint", MINIMAL.into()),
             ("sigterm", MINIMAL.into()),
             ("database-unavailable", MINIMAL.into()),
-            (
-                "runtime-failure",
-                format!("{MINIMAL}\nsessions: {{archive: {{startup_delay_seconds: 1.0e30}}}}"),
-            ),
+            ("runtime-failure", "providers: [".into()),
             ("repair", "providers: [".into()),
             ("missing", String::new()),
         ] {
@@ -219,8 +213,6 @@ mod tests {
                 "{metrics}"
             );
             if case == "runtime-failure" {
-                assert!(settings.contains("runtime: operations"), "{settings}");
-                assert!(status.contains("runtime: operations"), "{status}");
                 let paths = wing_gateway::platform::resolve_paths().unwrap();
                 assert!(!paths.core.join("wing.db-wal").exists());
                 assert!(!paths.core.join("wing.db-shm").exists());
@@ -231,15 +223,37 @@ mod tests {
                 let status: serde_json::Value =
                     serde_json::from_str(status.split_once("\r\n\r\n").unwrap().1).unwrap();
                 let document: serde_json::Value = serde_yaml_ng::from_str(MINIMAL).unwrap();
-                let receipt = send_http(
-                    port,
-                    "POST",
-                    "/api/settings/set",
-                    &serde_json::json!({
-                        "base": status["fingerprint"], "document": document,
-                    })
-                    .to_string(),
+                let save = |fingerprint: &serde_json::Value| {
+                    send_http(
+                        port,
+                        "POST",
+                        "/api/settings/set",
+                        &serde_json::json!({
+                            "base": fingerprint, "document": document,
+                        })
+                        .to_string(),
+                    )
+                };
+                let held = paths.sessions.with_extension("held");
+                std::fs::rename(&paths.sessions, &held).unwrap();
+                std::fs::write(&paths.sessions, "isolated regular file").unwrap();
+                let failed = save(&status["fingerprint"]);
+                assert!(failed.starts_with("HTTP/1.1 200"), "{failed}");
+                assert!(failed.contains("storage: Unavailable"), "{failed}");
+                let status = http_request(port, "GET", "/api/settings/status");
+                let status: serde_json::Value =
+                    serde_json::from_str(status.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(status["setup_mode"], true);
+                assert_eq!(status["problems"][0]["path"], serde_json::Value::Null);
+                assert_eq!(
+                    status["problems"][0]["message"],
+                    "runtime: storage: Unavailable"
                 );
+                assert!(http_request(port, "GET", "/api/tools").starts_with("HTTP/1.1 503"));
+                assert!(http_request(port, "GET", "/api/health").starts_with("HTTP/1.1 200"));
+                std::fs::remove_file(&paths.sessions).unwrap();
+                std::fs::rename(held, &paths.sessions).unwrap();
+                let receipt = save(&status["fingerprint"]);
                 assert!(
                     receipt.starts_with("HTTP/1.1 200")
                         && receipt.contains("\"setup_mode_exited\":true"),

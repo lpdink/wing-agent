@@ -12,7 +12,10 @@ use axum::{
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 
-use crate::boundary::{self, Document, ErrorKind, GatewayError};
+use crate::{
+    boundary::{self, Document, ErrorKind, GatewayError},
+    services::ops::Metrics,
+};
 
 use super::{cors, error::error_response, http::ListenerAddress};
 
@@ -100,6 +103,7 @@ impl AuthPolicy {
 pub struct RequestPolicy {
     installed: Arc<OnceLock<InstalledPolicy>>,
     host: Arc<str>,
+    pub(super) http_metrics: Arc<OnceLock<Arc<Metrics>>>,
 }
 
 struct InstalledPolicy {
@@ -157,6 +161,7 @@ impl RequestPolicy {
         Self {
             installed: Arc::new(OnceLock::new()),
             host: host.into(),
+            http_metrics: Arc::default(),
         }
     }
 
@@ -184,6 +189,13 @@ impl RequestPolicy {
 
     fn access(&self) -> boundary::Result<AccessMode> {
         (self.installed.get().ok_or_else(config_unavailable)?.source)()
+    }
+
+    fn reject_http(&self, reason: &str, status: StatusCode, detail: &str) -> Response {
+        if let Some(metrics) = self.http_metrics.get() {
+            metrics.auth_rejected(reason);
+        }
+        error_response(status, None, Some(detail))
     }
 
     pub(super) fn origins(&self) -> &[String] {
@@ -339,19 +351,21 @@ pub(super) async fn guard(
                         | std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
                 )
             }) {
-                return error_response(
+                return policy.reject_http(
+                    "setup_non_loopback",
                     StatusCode::FORBIDDEN,
-                    None,
-                    Some(
-                        "gateway is in setup mode: only loopback clients may read or repair the configuration",
-                    ),
+                    "gateway is in setup mode: only loopback clients may read or repair the configuration",
                 );
             }
             if !policy.bound_loopback(&request) {
                 let detail = "gateway is in setup mode: it is bound to a non-loopback address \
                     — keyless repair access is not offered; set gateway.host back to 127.0.0.1 \
                     and restart, or edit config.yaml directly";
-                return error_response(StatusCode::FORBIDDEN, None, Some(detail));
+                return policy.reject_http(
+                    "setup_non_loopback_bind",
+                    StatusCode::FORBIDDEN,
+                    detail,
+                );
             }
             if !SETUP_PATHS.contains(&path) {
                 return error_response(
@@ -369,17 +383,22 @@ pub(super) async fn guard(
             });
             match auth.tool_runtime(key.as_deref()) {
                 None => {
-                    return error_response(
+                    let reason = if key.is_some() {
+                        "invalid_key"
+                    } else {
+                        "missing_key"
+                    };
+                    return policy.reject_http(
+                        reason,
                         StatusCode::UNAUTHORIZED,
-                        None,
-                        Some("Invalid or missing API key"),
+                        "Invalid or missing API key",
                     );
                 }
                 Some(true) if path != TOOL_REGISTER => {
-                    return error_response(
+                    return policy.reject_http(
+                        "role_forbidden",
                         StatusCode::FORBIDDEN,
-                        None,
-                        Some("Role not permitted to access this endpoint"),
+                        "Role not permitted to access this endpoint",
                     );
                 }
                 Some(_) => {}

@@ -36,6 +36,7 @@ use super::{
     BindAddress, DEFAULT_HOST, DEFAULT_PORT, ShutdownSignal, cors, error, gzip,
     health::health_router_since,
     instance::{INSTANCE_LOCKED, InstanceLock, LockError},
+    logging::report,
     policy::{self, AccessMode, PolicySource, RequestPolicy, SetupProblem},
     ws,
 };
@@ -69,7 +70,9 @@ impl PlatformBoot {
             .bind_endpoint(address.host, address.port)
             .map_err(|_| StartupError::InvalidEndpoint)?;
         for warning in &boot.warnings {
-            eprintln!("wing-gateway: {warning}. Edit config.yaml and restart to fix.");
+            report(format_args!(
+                "{warning}. Edit config.yaml and restart to fix."
+            ));
         }
         let origins = match &boot.mode {
             BootMode::Normal => boot.source.snapshot()?.effective()["gateway"]["cors"]["origins"]
@@ -79,10 +82,10 @@ impl PlatformBoot {
                 .filter_map(|value| value.as_str().map(str::to_owned))
                 .collect(),
             BootMode::Setup { reason, .. } => {
-                eprintln!(
-                    "wing-gateway: 配置不可用（{}），进入修复模式",
+                report(format_args!(
+                    "配置不可用（{}），进入修复模式",
                     boot_reason(*reason)
-                );
+                ));
                 Vec::new()
             }
         };
@@ -675,7 +678,7 @@ where
     let attempt_cleanup = Arc::new(StartupCleanup::new());
     let process_cleanup = Arc::new(StartupCleanup::new());
     let background_failed = CancellationToken::new();
-    let http_metrics = Arc::new(OnceLock::new());
+    let http_metrics = policy.http_metrics.clone();
     let context = PlatformContext {
         paths: boot.paths,
         listen_addr,
@@ -696,7 +699,7 @@ where
             () = stop.cancelled() => match tokio::time::timeout(startup_grace, &mut future).await {
                 Ok(outcome) => outcome.map_err(StartupError::from),
                 Err(_) => {
-                    eprintln!("wing-gateway: startup shutdown timed out; waiting for assembly cleanup");
+                    report(format_args!("startup shutdown timed out; waiting for assembly cleanup"));
                     if let Ok(routes) = future.await {
                         for handle in routes.shutdown {
                             attempt_cleanup.register(handle)?;
@@ -718,7 +721,7 @@ where
                 if selected_access && let Ok(AccessMode::Setup(problems)) = &startup_access {
                     attempt_stop.cancel();
                     let outcome = close_services(std::mem::take(&mut attempt), Ok(())).await;
-                    eprintln!("wing-gateway: {}", policy::setup_detail(problems));
+                    report(format_args!("{}", policy::setup_detail(problems)));
                     outcome
                 } else {
                     Ok(())
@@ -739,7 +742,7 @@ where
                     ));
                     router = config.pin_transport(router);
                 }
-                eprintln!("wing-gateway: listening on {listen_addr}");
+                report(format_args!("listening on {listen_addr}"));
                 let on_stop = intent.clone();
                 let serving =
                     super::http::serve_with_shutdown(listener, router, stop.clone(), move || {
@@ -821,9 +824,9 @@ async fn close_services(
         let outcome = match tokio::time::timeout(Duration::from_secs(5), &mut shutdown).await {
             Ok(result) => result,
             Err(_) => {
-                eprintln!(
-                    "wing-gateway: {name} shutdown exceeded five seconds; waiting for cleanup"
-                );
+                report(format_args!(
+                    "{name} shutdown exceeded five seconds; waiting for cleanup"
+                ));
                 shutdown.await
             }
         };
@@ -848,10 +851,10 @@ fn raise_nofile() {
     };
     // These calls use an initialized rlimit and affect only this process.
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) } != 0 {
-        eprintln!(
-            "wing-gateway: cannot read the fd limit: {}",
+        report(format_args!(
+            "cannot read the fd limit: {}",
             io::Error::last_os_error()
-        );
+        ));
         return;
     }
     let target = NOFILE_FLOOR.min(limits.rlim_max);
@@ -866,17 +869,17 @@ fn raise_nofile() {
                 limits = new;
             }
         } else {
-            eprintln!(
-                "wing-gateway: cannot change the fd limit: {}",
+            report(format_args!(
+                "cannot change the fd limit: {}",
                 io::Error::last_os_error()
-            );
+            ));
         }
     }
     if limits.rlim_cur < NOFILE_FLOOR {
-        eprintln!(
-            "wing-gateway: fd soft limit {} is below {NOFILE_FLOOR} (hard limit {}); check ulimit -Hn",
+        report(format_args!(
+            "fd soft limit {} is below {NOFILE_FLOOR} (hard limit {}); check ulimit -Hn",
             limits.rlim_cur, limits.rlim_max
-        );
+        ));
     }
 }
 

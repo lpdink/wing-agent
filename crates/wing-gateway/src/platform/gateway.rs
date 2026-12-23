@@ -52,6 +52,15 @@ use super::{
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub async fn run(address: BindAddress) -> std::result::Result<(), StartupError> {
+    let result = run_native(address).await;
+    if let Err(error) = &result {
+        logging::report(format_args!("{error}"));
+    }
+    logging::flush_console().await;
+    result
+}
+
+async fn run_native(address: BindAddress) -> std::result::Result<(), StartupError> {
     let boot = config::boot().await.map_err(StartupError::Configuration)?;
     let platform = PlatformBoot::from_config(&boot, address)?;
     run_gateway_with_config(
@@ -92,7 +101,7 @@ async fn assemble(boot: Boot, context: PlatformContext) -> Result<PlatformRoutes
         )
         .await?;
     if let super::AccessMode::Setup(problems) = config.access_mode()? {
-        eprintln!("wing-gateway: {}", super::policy::setup_detail(&problems));
+        logging::report(format_args!("{}", super::policy::setup_detail(&problems)));
     }
     let metrics = Router::new().route(
         "/metrics",

@@ -716,6 +716,56 @@ async fn tcp_chunking_matches_base_and_finishes_before_the_next_event() {
 }
 
 #[tokio::test]
+async fn initial_replay_uses_the_default_wire_chunk_limit() {
+    let limits = Limits::default();
+    let gateway = Harness::start(limits, None, None).await;
+    let (mut peer, _) = gateway.peer("?client_id=large-replay", "user").await;
+    let key = gateway.registry.lookup("large-replay").unwrap().key;
+    let mut content = "x".repeat(limits.frame_bytes + 512 * 1024);
+    content.push_str("末尾\n<\"path\\tail\"> ");
+    let sync = record("sync_session", Some("s1"), content.clone());
+    let (send, events) = items();
+    gateway
+        .registry
+        .bind_session_with_initial(
+            &key,
+            EventSubscription {
+                session_id: "s1".into(),
+                events,
+            },
+            vec![sync, record("session_init", Some("s1"), "next")],
+        )
+        .unwrap();
+    let mut assembled = String::new();
+    let mut id = None;
+    let mut count = 0;
+    loop {
+        let frame = next(&mut peer).await;
+        let text = frame.to_text().unwrap();
+        assert!(text.len() <= limits.frame_bytes);
+        let part: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(part["type"], "_chunk");
+        assert_eq!(part["of_type"], "sync_session");
+        assert_eq!(&part["id"], id.get_or_insert_with(|| part["id"].clone()));
+        assert_eq!(part["index"], count);
+        assembled.push_str(part["data"].as_str().unwrap());
+        count += 1;
+        if part["count"] == count {
+            break;
+        }
+    }
+    assert!(count > 1);
+    let event: Value = serde_json::from_str(&assembled).unwrap();
+    assert_eq!(event["content"].as_str().unwrap(), content);
+    assert_eq!(value(&mut peer).await["type"], "session_init");
+    send.send(Ok(record("text", Some("s1"), "continued")))
+        .await
+        .unwrap();
+    assert_eq!(value(&mut peer).await["content"], "continued");
+    gateway.end().await;
+}
+
+#[tokio::test]
 async fn no_recipient_does_not_project_and_queue_counters_include_inflight() {
     let limits = Limits {
         outbound_bytes: 1024,
