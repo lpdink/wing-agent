@@ -3356,9 +3356,13 @@ async fn bash_reports_lossy_output_and_rejects_an_unrepresentable_deadline() {
     let result = rig
         .call(
             "Bash",
-            json!({"command":"printf unexpected > output", "timeout":1e19}),
+            json!({"command":"printf unexpected > output", "timeout":i64::MAX}),
         )
         .await;
-    assert!(!result.success && result.content.contains("timeout is out of range"));
+    assert!(
+        !result.success && result.content.contains("timeout is out of range"),
+        "{}",
+        result.content
+    );
     assert!(!rig.file("output").exists());
 }
