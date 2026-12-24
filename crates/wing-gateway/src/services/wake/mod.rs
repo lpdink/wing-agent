@@ -143,6 +143,7 @@ struct PendingCreate {
 }
 
 struct InFlight {
+    write: Option<Arc<crate::session::wake_write::WakeWrite>>,
     source: Option<String>,
     target: String,
     events: String,
@@ -316,6 +317,7 @@ pub struct WakeService {
     losses_changed: Notify,
     activity: Arc<Activity>,
     listing: Arc<Semaphore>,
+    list_waiters: Semaphore,
     metrics: Metrics,
 }
 
@@ -348,6 +350,7 @@ pub fn new_wake(_config: Arc<dyn ConfigSource>, db: Arc<dyn Database>) -> Result
         losses_changed: Notify::new(),
         activity: Arc::default(),
         listing: Arc::new(Semaphore::new(4)),
+        list_waiters: Semaphore::new(32),
         metrics: Metrics::default(),
     }))
 }

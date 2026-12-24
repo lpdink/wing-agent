@@ -180,6 +180,7 @@ impl StorageHistory {
         &self,
         records: Vec<Document>,
         cancel: &CancellationToken,
+        begin_wake_writes: impl FnOnce(),
     ) -> (Result<()>, bool) {
         let result = self
             .log
@@ -212,6 +213,7 @@ impl StorageHistory {
                 }
                 Err(err) => return (Err(err), false),
             }
+            begin_wake_writes();
             if let Err(err) = log.history.append(records, cancel).await {
                 if err.kind == ErrorKind::WriteUncertain {
                     return self.settle_pending(err, None, &settle).await;
@@ -225,6 +227,7 @@ impl StorageHistory {
             Err(err) => return (Err(err), false),
         };
         let ticket = attempt.ticket();
+        begin_wake_writes();
         let Err(failure) = attempt.commit(cancel).await else {
             return (Ok(()), false);
         };
@@ -514,10 +517,29 @@ impl ObservedLog {
         {
             active.finishing = true;
         }
+        let has_input = mirror.iter().any(is_input);
+        let input_ids: Vec<_> = mirror
+            .iter()
+            .filter(|row| has_input && str_field(row, "type") == Some("user_message_accepted"))
+            .filter_map(|row| str_field(row, "origin_request_id").map(str::to_owned))
+            .collect();
+        let mut wake_writes = Vec::new();
+        let mut begin_wake_writes = || {
+            let state = state.lock().unwrap();
+            let ids: &[String] = if self.tracked.is_some() {
+                input_ids.as_slice()
+            } else if has_input {
+                &state.preparing
+            } else {
+                &[]
+            };
+            wake_writes = state.begin_wake_writes(ids);
+        };
         let (outcome, storage_fenced) = if let Some(tracked) = &self.tracked {
             match tracked.verify_physical(cancel).await {
                 Ok(()) => {
-                    let (outcome, storage_fenced) = tracked.append(storage, cancel).await;
+                    let (outcome, storage_fenced) =
+                        tracked.append(storage, cancel, begin_wake_writes).await;
                     if outcome
                         .as_ref()
                         .is_err_and(|err| err.kind == ErrorKind::WriteUncertain)
@@ -533,10 +555,17 @@ impl ObservedLog {
                 Err(err) => (Err(err), false),
             }
         } else {
+            begin_wake_writes();
             (self.storage.append(storage, cancel).await, false)
         };
         if let Err(err) = outcome {
             note_rejection(&err);
+            // A rejected steer may requeue these inputs for a later physical attempt.
+            if !steer || err.kind == ErrorKind::WriteUncertain {
+                for write in wake_writes {
+                    write.retain();
+                }
+            }
             if err.kind == ErrorKind::WriteUncertain {
                 {
                     let mut state = state.lock().unwrap();
@@ -557,14 +586,10 @@ impl ObservedLog {
         let mut state = state.lock().unwrap();
         let mut stream_committed = false;
         let mut input_committed = false;
-        let mut input_ids = Vec::new();
+        for write in wake_writes {
+            write.retain();
+        }
         for record in &mirror {
-            if self.tracked.is_some()
-                && str_field(record, "type") == Some("user_message_accepted")
-                && let Some(id) = str_field(record, "origin_request_id")
-            {
-                input_ids.push(id.to_owned());
-            }
             match str_field(record, "role") {
                 Some("assistant" | "tool") => stream_committed = true,
                 _ if is_input(record) => input_committed = true,

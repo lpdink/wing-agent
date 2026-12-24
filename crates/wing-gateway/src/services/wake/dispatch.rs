@@ -18,6 +18,8 @@ use crate::boundary::{
     services::{WakeDelivery, WakeSessionState},
 };
 
+use crate::session::wake_write::WakeWrite;
+
 use super::{
     InFlight, PORT_DEADLINE, Resource, Scope, Signal, SignalKind, WakeService, envelope,
     receipt::{self, DoneReceipt},
@@ -54,10 +56,14 @@ struct Claim<'a> {
     service: &'a WakeService,
     trigger: Trigger,
     cancel: CancellationToken,
+    write: Option<Arc<WakeWrite>>,
 }
 
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
+        if let Some(write) = &self.write {
+            write.close();
+        }
         self.service.local().in_flight.remove(&self.trigger.id);
     }
 }
@@ -362,7 +368,7 @@ impl WakeService {
                                     .clone()
                                     .unwrap_or_else(|| content.to_string());
                                 let done = scope.kind == SignalKind::Done;
-                                let admission = self.admit_delivery(&claim, message, done).await;
+                                let admission = self.admit_delivery(&claim, message).await;
                                 drop(worker);
                                 drop(target_worker);
                                 if !self
@@ -581,9 +587,13 @@ impl WakeService {
             return Err(ClaimUnavailable::Frozen);
         }
         let cancel = stop.child_token();
+        let write = signal
+            .filter(|(scope, ..)| scope.kind == SignalKind::Done)
+            .map(|_| Arc::default());
         local.in_flight.insert(
             id,
             InFlight {
+                write: write.clone(),
                 source: trigger.source.clone(),
                 target: trigger.target.clone(),
                 events: trigger.events.clone(),
@@ -594,6 +604,7 @@ impl WakeService {
             service: self,
             trigger,
             cancel,
+            write,
         })
     }
 
@@ -601,7 +612,6 @@ impl WakeService {
         &self,
         claim: &Claim<'_>,
         content: String,
-        confirm_done: bool,
     ) -> Result<Option<DoneReceipt>> {
         if claim.cancel.is_cancelled() {
             return Err(GatewayError::new(
@@ -635,7 +645,7 @@ impl WakeService {
                 }
             }
         };
-        receipt::receive(delivery, confirm_done).await
+        receipt::receive(delivery, claim.write.clone()).await
     }
 
     async fn settle_delivery(
@@ -838,7 +848,7 @@ impl WakeService {
                 .await;
         match content {
             Ok(content) => {
-                let admission = self.admit_delivery(claim, content, false).await;
+                let admission = self.admit_delivery(claim, content).await;
                 self.settle_delivery(claim, admission, 1, next).await;
             }
             Err(error) => {

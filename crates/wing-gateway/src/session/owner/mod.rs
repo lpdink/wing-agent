@@ -1155,6 +1155,7 @@ impl Sessions {
         cancel: &CancellationToken,
         confirm_done: bool,
     ) -> Result<Option<live::WakeCommit>> {
+        let wake_write = crate::services::WakeService::done_write();
         validate_request_id(&message.context.request_id)?;
         static MULTILINE_ORIGIN: std::sync::LazyLock<regex::Regex> =
             std::sync::LazyLock::new(|| {
@@ -1232,7 +1233,7 @@ impl Sessions {
                         live.bus.send(&Audience::Session, event(live.id(), &request_id, "delivered", Document::new(), false));
                         if let Some(dream) = live.dream_session_at(state.dream_generation) { dream.leave_idle(); }
                         let queued = state.enqueue_prepared(message, view);
-                        let receipt = confirm_done.then(|| live.wake_commit_receipt(&mut state, &request_id, cancel.clone()));
+                        let receipt = confirm_done.then(|| live.wake_commit_receipt(&mut state, &request_id, cancel.clone(), wake_write));
                         state.touched = std::time::Instant::now();
                         if let Some(queued) = queued {
                             live.bus.send_prepared(&Audience::Session, queued);

@@ -4,6 +4,7 @@ pub mod api;
 pub mod http;
 
 mod owner;
+pub(crate) mod wake_write;
 
 pub use owner::{
     DreamBridge, DreamGuard, DreamSnapshot, DreamSnapshotSource, FeedbackDelivery,

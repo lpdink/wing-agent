@@ -35,6 +35,7 @@ use super::{
 use crate::session::{
     api::SessionListChange,
     http::budget::{MAX_RESIDENT_EVENT_BYTES, event_resident_bytes, event_resident_bytes_bounded},
+    wake_write::{Attempt, WakeWrite},
 };
 
 const INBOX_ITEMS: usize = 64;
@@ -447,6 +448,20 @@ impl State {
         self.remember(ids);
     }
 
+    pub(super) fn begin_wake_writes(&self, ids: &[String]) -> Vec<Attempt> {
+        ids.iter()
+            .filter_map(|id| {
+                self.pending_charges
+                    .get(id)?
+                    .wake
+                    .as_ref()?
+                    .write
+                    .as_ref()?
+                    .begin()
+            })
+            .collect()
+    }
+
     pub(super) fn commit_confirmed_inputs(&mut self, ids: Vec<String>) {
         for id in &ids {
             self.settle_pending(id, Ok(()));
@@ -714,6 +729,7 @@ pub(super) struct InputCharge {
 }
 
 struct WakeInput {
+    write: Option<Arc<WakeWrite>>,
     cancel: CancellationToken,
     reply: oneshot::Sender<Result<()>>,
 }
@@ -1921,6 +1937,7 @@ impl Live {
         state: &mut State,
         request: &str,
         cancel: CancellationToken,
+        write: Option<Arc<WakeWrite>>,
     ) -> WakeCommit {
         let (reply, mut receipt) = oneshot::channel();
         state
@@ -1928,6 +1945,7 @@ impl Live {
             .get_mut(request)
             .expect("Wake was queued before receipt installation")
             .wake = Some(WakeInput {
+            write,
             cancel: cancel.clone(),
             reply,
         });

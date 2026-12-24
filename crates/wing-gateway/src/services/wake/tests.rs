@@ -3776,3 +3776,77 @@ async fn waiting_for_target_history_releases_workers_and_keeps_unconfirmed_count
     assert_eq!(sessions.contents().len(), delayed.len() + 2);
     run.stop().await;
 }
+
+#[tokio::test]
+async fn wake_list_waits_only_for_a_matching_history_write_and_releases_admission() {
+    use crate::session::wake_write::WakeWrite;
+
+    let (_root, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    let run = Running::launch(db.clone(), &sessions).await;
+    let service = &run.service;
+    let watched = id(&create(service, session("source", "target")).await);
+    let write = Arc::<WakeWrite>::default();
+    service.local().in_flight.insert(
+        watched,
+        InFlight {
+            write: Some(write.clone()),
+            source: Some("source".into()),
+            target: "target".into(),
+            events: "done".into(),
+            cancel: CancellationToken::new(),
+        },
+    );
+    assert_eq!(row(service, watched).await["fire_count"], 0);
+    let failed = write.begin().unwrap();
+    let first = write.pending().unwrap();
+    drop(failed);
+    assert!(first.is_cancelled() && write.pending().is_none());
+    write.begin().unwrap().retain();
+    db.offline.store(true, Ordering::Release);
+    assert_eq!(
+        request(service, "/api/wake/list?all=true", None).await,
+        (StatusCode::OK, json!({"wakes": []}))
+    );
+    db.offline.store(false, Ordering::Release);
+
+    let mut abandoned = Box::pin(request(service, "/api/wake/list?all=true", None));
+    let entered = std::future::poll_fn(|cx| {
+        assert!(abandoned.as_mut().poll(cx).is_pending());
+        if service.list_waiters.available_permits() < 32 {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    });
+    tokio::time::timeout(TIMEOUT, entered).await.unwrap();
+    assert_eq!(service.requests.available_permits(), CONTROL_LIMIT);
+    assert_eq!(service.listing.available_permits(), 4);
+    assert_eq!(service.list_waiters.available_permits(), 31);
+    drop(abandoned);
+    assert_eq!(service.list_waiters.available_permits(), 32);
+
+    let mut reading = Box::pin(row(service, watched));
+    assert!(futures_util::poll!(&mut reading).is_pending());
+    let unrelated = id(&create(service, session("other", "leaf")).await);
+    let (code, canceled) = request(service, "/api/wake/cancel", Some(json!({"id":watched}))).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(canceled["canceled"], true);
+    let (code, active) = request(service, "/api/wake/list", None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(active["wakes"].as_array().unwrap().len(), 1);
+    assert_eq!(active["wakes"][0]["id"], unrelated);
+    assert!(futures_util::poll!(&mut reading).is_pending());
+    service
+        .store
+        .fired(watched, spec::now_ms(), 1, None)
+        .await
+        .unwrap();
+    write.close();
+    assert!(write.begin().is_none());
+    let confirmed = tokio::time::timeout(TIMEOUT, reading).await.unwrap();
+    assert_eq!(confirmed["fire_count"], 1);
+    assert_eq!(confirmed["state"], "canceled");
+    service.local().in_flight.remove(&watched);
+    run.stop().await;
+}
