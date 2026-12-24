@@ -16,7 +16,7 @@ use tokio::{
 use crate::boundary::{
     BackgroundService, CancellationToken, ErrorKind, GatewayError, Result,
     services::{ServiceDependencies, SessionMaintenance},
-    storage::{Database, HistorySource, SessionStore},
+    storage::{Database, SessionStore},
 };
 
 use crate::storage::{Storage, database::reclaim_main};
@@ -45,7 +45,6 @@ pub struct Maintenance {
     storage: OnceLock<Arc<Storage>>,
     terminals: OnceLock<Arc<dyn TerminalReaper>>,
     stores: Vec<Arc<dyn SessionStore>>,
-    history: Arc<dyn HistorySource>,
     eviction_interval: f64,
     archive_interval: f64,
     archive_start: f64,
@@ -82,7 +81,6 @@ impl Maintenance {
             database: deps.database.clone(),
             storage: OnceLock::new(),
             terminals: OnceLock::new(),
-            history: deps.history.clone(),
             stores,
             eviction_interval: seconds("eviction", "sweep_interval_seconds", 300., false)?,
             archive_interval: seconds(
@@ -178,12 +176,14 @@ impl Maintenance {
         let catalog = &self.ops.catalog;
         if let Some(storage) = self.storage.get() {
             return catalog
-                .backfill_from(Some(storage.as_ref()), &[], self.history.as_ref(), stop)
+                .backfill_from(
+                    Some(storage.as_ref()),
+                    &[storage.file.clone(), storage.memory.clone()],
+                    stop,
+                )
                 .await;
         }
-        catalog
-            .backfill(&self.stores, self.history.as_ref(), stop)
-            .await
+        catalog.backfill(&self.stores, stop).await
     }
 
     async fn advance_rollup(&self, cancel: &CancellationToken) -> Result<()> {

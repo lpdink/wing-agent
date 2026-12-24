@@ -649,6 +649,330 @@ impl HistoryReader for GatedReader {
     }
 }
 
+#[derive(Debug)]
+enum ReaderEvent {
+    Read(String, usize, usize),
+    Dropped(String),
+}
+
+struct ObservedHistory {
+    source: Arc<dyn HistorySource>,
+    events: tokio::sync::mpsc::UnboundedSender<ReaderEvent>,
+    gates: HashMap<String, Arc<Semaphore>>,
+}
+
+#[async_trait]
+impl HistorySource for ObservedHistory {
+    async fn directory_version(
+        &self,
+        area: StorageArea,
+        cancel: &CancellationToken,
+    ) -> Result<Option<String>> {
+        self.source.directory_version(area, cancel).await
+    }
+
+    async fn sessions(
+        &self,
+        area: StorageArea,
+        cancel: CancellationToken,
+    ) -> Result<ResultStream<String>> {
+        self.source.sessions(area, cancel).await
+    }
+
+    async fn open_reader(
+        &self,
+        id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Box<dyn HistoryReader>>> {
+        Ok(self.source.open_reader(id, cancel).await?.map(|inner| {
+            Box::new(ObservedReader {
+                id: id.to_owned(),
+                inner,
+                events: self.events.clone(),
+                gate: self.gates.get(id).cloned(),
+            }) as Box<dyn HistoryReader>
+        }))
+    }
+}
+
+struct ObservedReader {
+    id: String,
+    inner: Box<dyn HistoryReader>,
+    events: tokio::sync::mpsc::UnboundedSender<ReaderEvent>,
+    gate: Option<Arc<Semaphore>>,
+}
+
+impl Drop for ObservedReader {
+    fn drop(&mut self) {
+        let _ = self.events.send(ReaderEvent::Dropped(self.id.clone()));
+    }
+}
+
+#[async_trait]
+impl HistoryReader for ObservedReader {
+    fn version(&self) -> &HistoryVersion {
+        self.inner.version()
+    }
+    fn resume(&mut self, checkpoint: HistoryCheckpoint) {
+        self.inner.resume(checkpoint);
+    }
+    fn at_offset(&self, offset: u64) -> bool {
+        self.inner.at_offset(offset)
+    }
+    async fn read(
+        &mut self,
+        bytes: usize,
+        lines: usize,
+        cancel: &CancellationToken,
+    ) -> Result<HistoryBatch> {
+        let _ = self
+            .events
+            .send(ReaderEvent::Read(self.id.clone(), bytes, lines));
+        if let Some(gate) = self.gate.take() {
+            tokio::select! {
+                () = cancel.cancelled() => return Err(cancelled()),
+                permit = gate.acquire() => permit.unwrap().forget(),
+            }
+        }
+        self.inner.read(bytes, lines, cancel).await
+    }
+}
+
+#[tokio::test]
+async fn real_gzip_readers_hold_four_slots_without_blocking_plain_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = Fixture::open(directory.path(), true).await;
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let mut gates = HashMap::new();
+    for i in 0..4 {
+        let id = format!("archive-{i}");
+        let history = wire([user(&id, "stored aragonite")]);
+        gzip(
+            &fixture.write(&id, StorageArea::Archived, &history),
+            &history,
+        );
+        gates.insert(id, Arc::new(Semaphore::new(0)));
+    }
+    let source = Arc::new(ObservedHistory {
+        source: fixture.storage.history.clone(),
+        events,
+        gates,
+    });
+    let index = fixture
+        .handle
+        .history_index(source.clone(), fixture.paths.sessions.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let stop = CancellationToken::new();
+    let runner = tokio::spawn({
+        let stop = stop.clone();
+        let index = index.clone();
+        async move { index.run_every(stop, Duration::from_millis(15)).await }
+    });
+    let mut opened = HashSet::new();
+    timeout(Duration::from_secs(3), async {
+        while opened.len() < 4 {
+            if let Some(ReaderEvent::Read(id, _, _)) = received.recv().await {
+                opened.insert(id);
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(index.worker.gzip.available_permits(), 0);
+    let after = wire([user("fifth", "stored aragonite")]);
+    gzip(
+        &fixture.write("fifth", StorageArea::Archived, &after),
+        &after,
+    );
+    fixture.write(
+        "plain",
+        StorageArea::Live,
+        &wire([user("plain", "independent celestine")]),
+    );
+    timeout(Duration::from_secs(3), async {
+        let mut plain = false;
+        let mut deferred = false;
+        while !plain || !deferred {
+            match received.recv().await.unwrap() {
+                ReaderEvent::Read(id, _, _) if id == "fifth" => {
+                    panic!("fifth gzip reader bypassed its format slots")
+                }
+                ReaderEvent::Read(id, _, _) if id == "plain" => plain = true,
+                ReaderEvent::Dropped(id) if id == "fifth" => deferred = true,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(index.worker.gzip.available_permits(), 0);
+    source.gates["archive-0"].add_permits(1);
+    timeout(Duration::from_secs(3), async {
+        while let Some(event) = received.recv().await {
+            if matches!(event, ReaderEvent::Read(id, _, _) if id == "fifth") {
+                return;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    for gate in source.gates.values() {
+        gate.add_permits(1);
+    }
+    timeout(Duration::from_secs(3), async {
+        while items(&fixture.search("aragonite").await).len() != 5 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(items(&fixture.search("celestine").await).len(), 1);
+    stop.cancel();
+    runner.await.unwrap().unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn a_trace_visit_reads_at_most_512_kibibytes_or_32_records() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = Fixture::open(directory.path(), true).await;
+    fixture.write(
+        "by-bytes",
+        StorageArea::Live,
+        &wire([user("large", &"chunk sapphire\n".repeat(42_000))]),
+    );
+    fixture.write(
+        "by-lines",
+        StorageArea::Live,
+        &wire((0..40).map(|number| user(&format!("line-{number}"), "record moonstone"))),
+    );
+    let (events, mut reads) = tokio::sync::mpsc::unbounded_channel();
+    let source = Arc::new(ObservedHistory {
+        source: fixture.storage.history.clone(),
+        events,
+        gates: HashMap::new(),
+    });
+    let index = fixture
+        .handle
+        .history_index(source, fixture.paths.sessions.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut state = State::default();
+    round(&index, &mut state).await;
+    let mut physical = HashMap::<String, Vec<(usize, usize)>>::new();
+    while let Ok(event) = reads.try_recv() {
+        if let ReaderEvent::Read(id, bytes, lines) = event {
+            physical.entry(id).or_default().push((bytes, lines));
+        }
+    }
+    assert_eq!(physical["by-bytes"], vec![(128 * 1024, 32); 4]);
+    assert_eq!(physical["by-lines"], [(128 * 1024, 32)]);
+    assert_eq!(items(&fixture.search("moonstone").await).len(), 32);
+    assert!(items(&fixture.search("sapphire").await).is_empty());
+    rounds(&index, &mut state, 5).await;
+    assert_eq!(items(&fixture.search("moonstone").await).len(), 40);
+    assert!(!items(&fixture.search("sapphire").await).is_empty());
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn overlapping_discovery_shares_the_live_trace_content_budget() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = Fixture::open(directory.path(), true).await;
+    fixture.write(
+        "slow",
+        StorageArea::Live,
+        &wire([user("slow", &"trace quartz\n".repeat(17_000))]),
+    );
+    let slow_open = Arc::new(Semaphore::new(0));
+    let (events, mut reads) = tokio::sync::mpsc::unbounded_channel();
+    let source = Arc::new(ObservedHistory {
+        source: fixture.storage.history.clone(),
+        events,
+        gates: HashMap::from([("slow".into(), slow_open.clone())]),
+    });
+    let index = fixture
+        .handle
+        .history_index(source, fixture.paths.sessions.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let stop = CancellationToken::new();
+    let mut state = State::default();
+    let mut jobs = Jobs::new();
+    state
+        .tick(&index.worker, &stop, &mut jobs, &None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            tokio::select! {
+                event = reads.recv() => {
+                    if let Some(ReaderEvent::Read(id, bytes, lines)) = event {
+                        assert_eq!(id, "slow");
+                        assert_eq!((bytes, lines), (128 * 1024, 32));
+                        break;
+                    }
+                }
+                Some(result) = jobs.next() => {
+                    state.receive(result, &stop);
+                    state.dispatch(&index.worker, &stop, &mut jobs, &None);
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    fixture.write(
+        "fast",
+        StorageArea::Live,
+        &wire([user("fast", &"trace calcite\n".repeat(16_000))]),
+    );
+    state
+        .tick(&index.worker, &stop, &mut jobs, &None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(3), async {
+        while let Some(result) = jobs.next().await {
+            let fast =
+                matches!(&result, Completion::Visit(outcome) if outcome.id.as_ref() == "fast");
+            state.receive(result, &stop);
+            state.dispatch(&index.worker, &stop, &mut jobs, &None);
+            if fast {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!items(&fixture.search("calcite").await).is_empty());
+    assert!(items(&fixture.search("quartz").await).is_empty());
+    slow_open.add_permits(1);
+    while let Some(result) = jobs.next().await {
+        state.receive(result, &stop);
+        state.dispatch(&index.worker, &stop, &mut jobs, &None);
+    }
+    let conn = Connection::open(fixture.db_path()).unwrap();
+    let bytes = |conn: &Connection| {
+        conn.query_row(
+            "SELECT COALESCE(SUM(length(CAST(content AS BLOB))), 0) FROM memory_documents",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert!((224_000..=256 * 1024).contains(&bytes(&conn)));
+    assert!(state.active.contains_key("slow"));
+    drop(jobs);
+    rounds(&index, &mut state, 3).await;
+    assert!(bytes(&conn) > 440_000);
+    drop(conn);
+    fixture.stop().await;
+}
+
 #[tokio::test]
 async fn truncated_first_snapshot_is_retried_without_creating_a_cursor() {
     let dir = tempfile::tempdir().unwrap();
@@ -937,9 +1261,15 @@ impl Database for ReceiptGate {
         self.delegate
             .execute(
                 Box::new(move |db| {
-                    let before = db.total_changes();
+                    let notes = |db: &Connection| {
+                        db.query_row("SELECT count(*) FROM memory_documents", [], |row| {
+                            row.get::<_, i64>(0)
+                        })
+                        .ok()
+                    };
+                    let before = notes(db);
                     job(db)?;
-                    if db.total_changes() > before {
+                    if notes(db) > before {
                         writes.fetch_add(1, Ordering::Relaxed);
                         committed.store(true, Ordering::Release);
                     }
@@ -1626,10 +1956,11 @@ async fn partially_committed_batch_retries_or_reports_real_drain_failure() {
                 if cursor
                     .as_ref()
                     .is_ok_and(|cursor| cursor.pending.offset > 0)
+                    && !items(&fixture.search("shattuckite").await).is_empty()
                 {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::task::yield_now().await;
             }
         })
         .await
@@ -1852,6 +2183,65 @@ fn oversized_after_prefix() -> Vec<u8> {
         .read_to_end(&mut history)
         .unwrap();
     history
+}
+
+#[tokio::test]
+async fn failed_later_trace_segment_keeps_the_confirmed_prefix_and_recovers_on_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::open(dir.path(), true).await;
+    fixture.handle.0.ensure_ready(&fixture.token).await.unwrap();
+    let history = wire([
+        user("first-evidence", "committed smithsonite"),
+        user("second-evidence", "later willemite"),
+    ]);
+    fixture.write("trace-partial", StorageArea::Live, &history);
+    let path = fixture.db_path();
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_later_trace BEFORE INSERT ON memory_documents
+         WHEN NEW.message_uuid = 'second-evidence' BEGIN SELECT RAISE(ABORT, 'later write fails'); END;"
+    ).unwrap();
+    drop(conn);
+    let index = fixture.index().await;
+    let mut state = State::default();
+    round(&index, &mut state).await;
+    let id: Arc<str> = "trace-partial".into();
+    let pending = index
+        .worker
+        .store
+        .load(id.clone(), &fixture.token)
+        .await
+        .unwrap();
+    assert_eq!(pending.pending.offset, history.len() as u64);
+    assert_eq!(pending.point.offset, 0);
+    assert!(pending.pending.prefix.is_some());
+    assert_eq!(index.metrics().retrying_sources, 1);
+    let before = fixture.search("smithsonite").await;
+    assert_eq!(items(&before).len(), 1);
+    assert!(items(&fixture.search("willemite").await).is_empty());
+    state.drain(&index.worker).await.unwrap();
+    fixture.stop().await;
+
+    let conn = Connection::open(&path).unwrap();
+    let committed: i64 = conn
+        .query_row("SELECT count(*) FROM memory_documents", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(committed, 1);
+    conn.execute_batch("DROP TRIGGER fail_later_trace").unwrap();
+    drop(conn);
+    let fixture = Fixture::open(dir.path(), true).await;
+    let index = fixture.index().await;
+    let mut state = State::default();
+    rounds(&index, &mut state, 3).await;
+    assert_eq!(items(&fixture.search("smithsonite").await), items(&before));
+    assert_eq!(items(&fixture.search("willemite").await).len(), 1);
+    let settled = index.worker.store.load(id, &fixture.token).await.unwrap();
+    assert!(settled.settled);
+    assert_eq!(settled.pending.offset, 0);
+    assert_eq!(settled.counts.workspace_total, 2);
+    fixture.stop().await;
 }
 
 #[tokio::test]

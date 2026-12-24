@@ -608,7 +608,10 @@ impl State {
             self.failed = false;
         }
         self.seen.clear();
-        self.budget = Arc::new(store::SaveBudget::new());
+        // Discovery may overlap a visit, but its unspent save budget belongs to that visit.
+        if self.running.is_empty() {
+            self.budget = Arc::new(store::SaveBudget::new());
+        }
         self.waiting_left = WAITING_PER_TICK;
         for (index, area) in [StorageArea::Live, StorageArea::Archived]
             .into_iter()

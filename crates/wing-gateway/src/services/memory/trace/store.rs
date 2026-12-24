@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
 
 use chrono::{Local, NaiveDate, TimeDelta, TimeZone};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -19,7 +22,7 @@ const CURSOR: &str = "offset, prefix, version, lineage, settled, paused, rejecte
     pending_offset, pending_prefix, bad, unmatched, model_known, model_total, workspace_known, workspace_total";
 const COUNTS: &str = "bad, unmatched, model_known, model_total, workspace_known, workspace_total";
 const PAGE: i64 = 16;
-const SAVE_LINES: usize = 32;
+pub(super) const SAVE_LINES: usize = 32;
 const SAVE_BYTES: usize = 256 * 1024;
 
 pub(super) struct SaveBudget(Mutex<usize>);
@@ -85,19 +88,20 @@ impl Store {
         id: Arc<str>,
         previous: Cursor,
         next: Option<Cursor>,
-        segments: Arc<[Segment]>,
+        segment: Option<Arc<Segment>>,
         cancel: &CancellationToken,
     ) -> Result<bool> {
         self.execute(cancel, false, move |db, root| {
             let actual = load(db, root, &id)?;
-            let all = segments.iter().try_fold(true, |all, segment| {
-                match segment.matches(db, root, &id)? {
-                    Some(true) => Ok(all),
-                    None => Ok(false),
-                    Some(false) => Err(conflict()),
-                }
-            })?;
-            if all && actual == *next.as_ref().unwrap_or(&previous) {
+            let installed = match segment {
+                Some(segment) => match segment.matches(db, root, &id)? {
+                    Some(true) => true,
+                    Some(false) => return Err(conflict()),
+                    None => false,
+                },
+                None => true,
+            };
+            if installed && actual == *next.as_ref().unwrap_or(&previous) {
                 return Ok(true);
             }
             if actual == previous {
@@ -155,11 +159,11 @@ impl Store {
         &self,
         id: Arc<str>,
         cursor: Option<Cursor>,
-        segments: Arc<[Segment]>,
+        segment: Option<Arc<Segment>>,
         cancel: &CancellationToken,
     ) -> Result<()> {
         self.execute(cancel, true, move |db, root| {
-            for segment in segments.iter() {
+            if let Some(segment) = segment {
                 segment.insert(db, root, &id)?;
             }
             if let Some(cursor) = cursor {
@@ -291,10 +295,10 @@ impl Segment {
 pub(super) fn prepare(
     output: &mut Output,
     cancel: &CancellationToken,
-    budget: Option<&SaveBudget>,
-) -> Result<Vec<Segment>> {
-    let mut segments = Vec::new();
-    while segments.len() < SAVE_LINES {
+    limit: usize,
+) -> Result<VecDeque<Arc<Segment>>> {
+    let mut segments = VecDeque::new();
+    while segments.len() < limit {
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
@@ -303,11 +307,8 @@ pub(super) fn prepare(
         };
         let (number, content, end) = evidence.segment();
         let bytes = content.len();
-        if budget.is_some_and(|budget| !budget.take(bytes)) {
-            break;
-        }
         let terms = index_text(None, &content);
-        segments.push(Segment {
+        segments.push_back(Arc::new(Segment {
             uuid: evidence.uuid.clone(),
             timestamp: evidence.timestamp.clone(),
             ts_us: evidence.timestamp.as_deref().and_then(historical_time),
@@ -316,7 +317,7 @@ pub(super) fn prepare(
             terms,
             content,
             bytes,
-        });
+        }));
         if evidence.advance(end) {
             output.evidence.pop_front();
         }

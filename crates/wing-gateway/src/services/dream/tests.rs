@@ -1478,29 +1478,23 @@ async fn unbounded_candidates_disabled_config_and_snapshot_failures_are_visible(
         ledger.clone(),
     )
     .unwrap();
-    let sessions: Vec<_> = (0..256)
+    let worker = Worker::start(queued.clone()).await;
+    let (files, _) = env.file(SID).await;
+    let first = worker.session(SID, &files, &log);
+    turn(&first, 6);
+    let blocked = next_call(&mut calls).await;
+    let sessions: Vec<_> = (0..255)
         .map(|index| {
-            let session = queued
-                .session(
-                    format!("session-{index}"),
-                    true,
-                    log.clone(),
-                    || unreachable!(),
-                )
-                .unwrap();
+            let session = worker.session(&format!("session-{index}"), &files, &log);
             turn(&session, 6);
             session
         })
         .collect();
-    let extra = queued
-        .session("extra-candidate".into(), true, log.clone(), || {
-            Err(GatewayError::new(ErrorKind::Unavailable, "snapshot failed"))
-        })
-        .unwrap();
+    let extra_log = Arc::new(EventLog::default());
+    let extra = worker.session("extra-candidate", &files, &extra_log);
     turn(&extra, 6);
     assert!(sessions.iter().all(|session| !session.has_active()));
     drop(sessions);
-    let worker = Worker::start(queued).await;
     assert_eq!(
         worker
             .service
@@ -1510,10 +1504,39 @@ async fn unbounded_candidates_disabled_config_and_snapshot_failures_are_visible(
             .kind,
         ErrorKind::Conflict
     );
-    let failure = log.notice("记忆整理失败，未保存记录。").await;
-    assert_eq!(failure.session_id.as_deref(), Some("extra-candidate"));
+    let interrupt = first.interrupting();
+    extra_log
+        .notice("记忆整理队列已暂停，正在等待前一批旁路退出。")
+        .await;
+    assert!(blocked.cancel.is_cancelled());
+    assert!(calls.try_recv().is_err());
+    blocked.reply.send(frames("[]", "stop")).ok().unwrap();
+    drop(interrupt);
+    let admitted = next_call(&mut calls).await;
+    assert_eq!(
+        admitted.request.session_id.as_deref(),
+        Some("extra-candidate")
+    );
+    admitted
+        .reply
+        .send(frames(
+            r#"[{"summary":"Beyond the previous Dream queue","content":"Accepted candidate"}]"#,
+            "stop",
+        ))
+        .ok()
+        .unwrap();
+    extra_log.notice("记忆整理已保存 1 条。").await;
     extra.close().await;
-    assert!(metrics(&worker.service).contains("wing_dream_started_total 1\n"));
+    let results = queued_memory
+        .port
+        .query(Document::new(), &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        results["items"][0]["summary"],
+        "Beyond the previous Dream queue"
+    );
+    assert!(metrics(&worker.service).contains("wing_dream_started_total 2\n"));
     worker.stop.cancel();
     worker.service.stop.cancelled().await;
     assert_eq!(

@@ -6,20 +6,18 @@ use std::{
 use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, SecondsFormat, Timelike};
 use futures_util::StreamExt;
-use rusqlite::{TransactionBehavior, params, params_from_iter};
+use rusqlite::{TransactionBehavior, params};
 use serde_json::Value;
 
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, Result, ResultStream,
-    storage::{Database, HistorySource, SessionStore, StorageArea, StoredSummary},
+    storage::{Database, SessionStore, StorageArea, StoredSession, StoredSummary},
 };
 
 use crate::storage::{SessionBackend, Storage};
 
 use super::{cancelled, query, sql, stamp};
 
-const BATCH: usize = 128;
-const HISTORY_PAGE_BYTES: usize = 128 * 1024;
 const INSERT: &str = "INSERT INTO session_catalog (session_id, created_at_ms, created_ts,
     created_source, parent_session_id, forked_from, workspace, template_name, model_id)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (session_id) DO NOTHING";
@@ -109,7 +107,7 @@ impl CatalogSource for Storage {
 }
 
 enum Source<'a> {
-    Confirmed(&'a dyn CatalogSource),
+    Confirmed(&'a dyn CatalogSource, &'a [Arc<dyn SessionStore>]),
     Store(&'a dyn SessionStore),
 }
 
@@ -120,9 +118,40 @@ impl Source<'_> {
         cancel: CancellationToken,
     ) -> Result<ResultStream<StoredSummary>> {
         match self {
-            Self::Confirmed(source) => source.confirmed_sessions(area, cancel).await,
+            Self::Confirmed(source, _) => source.confirmed_sessions(area, cancel).await,
             Self::Store(store) => store.summaries(area, cancel).await,
         }
+    }
+    async fn first_record(
+        &self,
+        session: &StoredSession,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Document>> {
+        let store = match self {
+            Self::Store(store) => *store,
+            Self::Confirmed(_, stores) => {
+                let mut selected = None;
+                for store in *stores {
+                    if let Some(current) = store.resolve(&session.id, cancel).await? {
+                        if current.generation != session.generation || current.area != session.area
+                        {
+                            return Err(GatewayError::new(
+                                ErrorKind::WriteUncertain,
+                                "Catalog history generation changed during discovery.",
+                            ));
+                        }
+                        selected = Some(store.as_ref());
+                        break;
+                    }
+                }
+                let Some(store) = selected else {
+                    return Ok(None);
+                };
+                store
+            }
+        };
+        let log = store.open_log(session, cancel).await?;
+        log.records(cancel.clone()).await?.next().await.transpose()
     }
 }
 
@@ -177,38 +206,32 @@ impl Catalog {
     pub async fn backfill(
         &self,
         stores: &[Arc<dyn SessionStore>],
-        history: &dyn HistorySource,
         cancel: &CancellationToken,
     ) -> Result<usize> {
-        self.backfill_from(
-            self.confirmed.get().map(Arc::as_ref),
-            stores,
-            history,
-            cancel,
-        )
-        .await
+        self.backfill_from(self.confirmed.get().map(Arc::as_ref), stores, cancel)
+            .await
     }
 
     pub(super) async fn backfill_from(
         &self,
         confirmed: Option<&dyn CatalogSource>,
         stores: &[Arc<dyn SessionStore>],
-        history: &dyn HistorySource,
         cancel: &CancellationToken,
     ) -> Result<usize> {
         let sources = match confirmed {
-            Some(source) => vec![Source::Confirmed(source)],
+            Some(source) => vec![Source::Confirmed(source, stores)],
             None => stores
                 .iter()
                 .map(|store| Source::Store(store.as_ref()))
                 .collect(),
         };
-        let mut added = 0;
+        let mut known = self.known(cancel).await?;
+        let mut entries = Vec::new();
         let mut failure = None;
         for area in [StorageArea::Live, StorageArea::Archived] {
             for source in &sources {
                 cancelled(cancel)?;
-                let summaries = match source.summaries(area, cancel.clone()).await {
+                let mut summaries = match source.summaries(area, cancel.clone()).await {
                     Ok(summaries) => summaries,
                     Err(error) => {
                         tracing::warn!(?area, ?error, "catalog could not list sessions");
@@ -216,71 +239,54 @@ impl Catalog {
                         continue;
                     }
                 };
-                let mut pages = summaries.ready_chunks(BATCH);
-                while let Some(page) = pages.next().await {
+                while let Some(summary) = summaries.next().await {
                     cancelled(cancel)?;
-                    let mut candidates = Vec::with_capacity(page.len());
-                    for summary in page {
-                        match summary {
-                            Ok(summary) => candidates.push(summary),
-                            Err(error) => {
-                                tracing::warn!(
-                                    ?area,
-                                    ?error,
-                                    "catalog could not read a session summary"
-                                );
-                                failure = Some(error);
-                            }
+                    let summary = match summary {
+                        Ok(summary) => summary,
+                        Err(error) => {
+                            tracing::warn!(
+                                ?area,
+                                ?error,
+                                "catalog could not read a session summary"
+                            );
+                            failure = Some(error);
+                            continue;
                         }
-                    }
-                    if candidates.is_empty() {
+                    };
+                    if known.contains(&summary.session.id) {
                         continue;
                     }
-                    let known = self
-                        .known(
-                            candidates.iter().map(|c| c.session.id.clone()).collect(),
-                            cancel,
-                        )
-                        .await?;
-                    let mut entries = Vec::with_capacity(candidates.len());
-                    for summary in candidates {
-                        if known.contains(&summary.session.id) {
-                            continue;
+                    // An ordinary summary can see a fork after rename but before directory sync.
+                    if matches!(source, Source::Store(_))
+                        && summary
+                            .metadata
+                            .get("forked_from")
+                            .is_some_and(Value::is_string)
+                    {
+                        failure.get_or_insert_with(|| {
+                            GatewayError::new(
+                                ErrorKind::Unavailable,
+                                "catalog fork backfill requires confirmed storage enumeration",
+                            )
+                        });
+                        continue;
+                    }
+                    match candidate(summary, source, cancel).await {
+                        Ok(Some(entry)) => {
+                            known.insert(entry.entry.session_id.clone());
+                            entries.push(entry);
                         }
-                        // The ordinary summary can see a fork after rename but before directory sync.
-                        if matches!(source, Source::Store(_))
-                            && summary
-                                .metadata
-                                .get("forked_from")
-                                .is_some_and(Value::is_string)
-                        {
-                            failure.get_or_insert_with(|| {
-                                GatewayError::new(
-                                    ErrorKind::Unavailable,
-                                    "catalog fork backfill requires confirmed storage enumeration",
-                                )
-                            });
-                            continue;
-                        }
-                        match candidate(summary, history, cancel).await {
-                            Ok(Some(entry)) => entries.push(entry),
-                            Ok(None) => {}
-                            Err(error) => {
-                                cancelled(cancel)?;
-                                tracing::warn!(
-                                    ?error,
-                                    "catalog could not resolve creation evidence"
-                                );
-                                failure = Some(error);
-                            }
+                        Ok(None) => {}
+                        Err(error) => {
+                            cancelled(cancel)?;
+                            tracing::warn!(?error, "catalog could not resolve creation evidence");
+                            failure = Some(error);
                         }
                     }
-                    added += self.write(entries, cancel).await?;
-                    tokio::task::yield_now().await;
                 }
             }
         }
-        cancelled(cancel)?;
+        let added = self.write(entries, cancel).await?;
         if let Some(error) = failure {
             return Err(error);
         }
@@ -290,17 +296,13 @@ impl Catalog {
         Ok(added)
     }
 
-    async fn known(&self, ids: Vec<String>, cancel: &CancellationToken) -> Result<HashSet<String>> {
+    async fn known(&self, cancel: &CancellationToken) -> Result<HashSet<String>> {
         query(self.database.as_ref(), cancel, move |conn| {
-            let placeholders = vec!["?"; ids.len()].join(",");
             let mut statement = conn
-                .prepare_cached(&format!(
-                    "SELECT session_id FROM session_catalog
-                WHERE session_id IN ({placeholders})"
-                ))
+                .prepare_cached("SELECT session_id FROM session_catalog")
                 .map_err(sql)?;
             statement
-                .query_map(params_from_iter(ids), |row| row.get(0))
+                .query_map([], |row| row.get(0))
                 .map_err(sql)?
                 .collect::<rusqlite::Result<_>>()
                 .map_err(sql)
@@ -382,7 +384,7 @@ fn parse_time(value: &Value) -> Option<CatalogTime> {
 
 async fn candidate(
     summary: StoredSummary,
-    history: &dyn HistorySource,
+    source: &Source<'_>,
     cancel: &CancellationToken,
 ) -> Result<Option<CatalogRow>> {
     let metadata = summary.metadata;
@@ -395,7 +397,7 @@ async fn candidate(
     };
     let mut created = created.or_else(from_id);
     if created.is_none() && summary.session.area == StorageArea::Live {
-        match log_time(history, id, cancel).await {
+        match log_time(source, &summary.session, cancel).await {
             Ok(time) => created = time.map(|at| (at, "log")),
             Err(error)
                 if matches!(
@@ -460,25 +462,16 @@ fn catalog_row(
 }
 
 async fn log_time(
-    history: &dyn HistorySource,
-    id: &str,
+    source: &Source<'_>,
+    session: &StoredSession,
     cancel: &CancellationToken,
 ) -> Result<Option<CatalogTime>> {
-    let Some(mut reader) = history.open_reader(id, cancel).await? else {
-        return Ok(None);
-    };
-    loop {
-        cancelled(cancel)?;
-        let batch = reader.read(HISTORY_PAGE_BYTES, BATCH, cancel).await?;
-        if let Some(record) = batch.lines.into_iter().find_map(|line| line.record) {
-            return Ok(["ts", "created_at"]
-                .into_iter()
-                .find_map(|key| parse_time(record.get(key)?)));
-        }
-        if batch.eof {
-            return Ok(None);
-        }
-    }
+    let record = source.first_record(session, cancel).await?;
+    Ok(record.and_then(|record| {
+        ["ts", "created_at"]
+            .into_iter()
+            .find_map(|key| parse_time(record.get(key)?))
+    }))
 }
 
 #[cfg(test)]
@@ -486,26 +479,156 @@ mod tests {
     use super::*;
     use crate::boundary::config::Paths;
 
+    async fn storage(root: &std::path::Path, stop: &CancellationToken) -> Storage {
+        crate::storage::open(
+            Paths {
+                core: root.join("core"),
+                sessions: root.join("sessions"),
+            },
+            stop.clone(),
+        )
+        .await
+        .unwrap()
+    }
+
     #[tokio::test]
-    async fn catalog_timestamp_follows_more_than_256_pages_of_empty_history_lines() {
+    async fn catalog_uses_ordinary_history_beyond_trace_limits_and_at_unterminated_eof() {
         let temp = tempfile::tempdir().unwrap();
-        let paths = Paths {
-            core: temp.path().join("core"),
-            sessions: temp.path().join("sessions"),
-        };
         let stop = CancellationToken::new();
-        let session = paths.sessions.join("undated-legacy");
-        let storage = crate::storage::open(paths, stop.clone()).await.unwrap();
-        std::fs::create_dir_all(&session).unwrap();
-        std::fs::write(session.join("metadata.json"), "{}").unwrap();
-        let mut history = "\n".repeat(256 * BATCH + 1);
-        history.push_str("{\"ts\":\"2026-01-02T03:04:05\"}\n");
-        std::fs::write(session.join("history.jsonl"), history).unwrap();
-        let found = log_time(storage.history.as_ref(), "undated-legacy", &stop)
-            .await
-            .unwrap()
+        let storage = storage(temp.path(), &stop).await;
+        for (id, prefix, suffix) in [
+            (
+                "undated-legacy",
+                "\n".repeat(256 * 128 + 1) + &" ".repeat(32 * 1024 * 1024),
+                "\n",
+            ),
+            ("unterminated-legacy", String::new(), ""),
+        ] {
+            let session = temp.path().join("sessions").join(id);
+            std::fs::create_dir_all(&session).unwrap();
+            std::fs::write(
+                session.join("metadata.json"),
+                r#"{"last_interaction":"2026-02-01T01:00:00"}"#,
+            )
             .unwrap();
-        assert_eq!(found.local().to_string(), "2026-01-02 03:04:05");
+            std::fs::write(
+                session.join("history.jsonl"),
+                format!("{prefix}{{\"ts\":\"2026-01-02T03:04:05\"}}{suffix}"),
+            )
+            .unwrap();
+        }
+        let catalog = Catalog::new(storage.db.clone());
+        let stores = [storage.file.clone(), storage.memory.clone()];
+        assert_eq!(
+            catalog
+                .backfill_from(Some(&storage), &stores, &stop)
+                .await
+                .unwrap(),
+            2
+        );
+        let conn = rusqlite::Connection::open(temp.path().join("core/wing.db")).unwrap();
+        for id in ["undated-legacy", "unterminated-legacy"] {
+            let row: (String, String) = conn
+                .query_row(
+                    "SELECT created_source, created_ts FROM session_catalog WHERE session_id = ?",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(row, ("log".into(), "2026-01-02T03:04:05".into()));
+        }
+        drop(conn);
+        storage.shutdown.shutdown().await.unwrap();
+    }
+
+    struct BulkCatalog;
+
+    #[async_trait]
+    impl CatalogSource for BulkCatalog {
+        async fn confirmed_sessions(
+            &self,
+            area: StorageArea,
+            cancel: CancellationToken,
+        ) -> Result<ResultStream<StoredSummary>> {
+            cancelled(&cancel)?;
+            let count = if area == StorageArea::Live { 129 } else { 0 };
+            Ok(Box::pin(futures_util::stream::iter((0..count).map(
+                move |index| {
+                    Ok(StoredSummary {
+                        session: StoredSession {
+                            id: format!("child-{index:03}"),
+                            area,
+                            generation: 1,
+                        },
+                        metadata: serde_json::from_value(serde_json::json!({
+                            "creation":{"created_at":"2026-02-01T01:00:00"},
+                            "parent_session_id":"parent"
+                        }))
+                        .unwrap(),
+                        first_user_message: None,
+                    })
+                },
+            ))))
+        }
+    }
+
+    #[tokio::test]
+    async fn later_database_failure_rolls_back_the_entire_catalog_backfill() {
+        use crate::services::ops::usage;
+
+        let temp = tempfile::tempdir().unwrap();
+        let stop = CancellationToken::new();
+        let storage = storage(temp.path(), &stop).await;
+        let catalog = Catalog::new(storage.db.clone());
+        let mut conn = rusqlite::Connection::open(temp.path().join("core/wing.db")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO audit_user_message(ts_ms, ts, session_id, sender_kind)
+             VALUES (1769918706654,'2026-02-01T04:05:06.654321','child-000','user');
+             CREATE TRIGGER reject_later_catalog BEFORE INSERT ON session_catalog
+             WHEN NEW.session_id = 'child-128' BEGIN SELECT RAISE(ABORT, 'late failure'); END;",
+        )
+        .unwrap();
+        assert!(
+            catalog
+                .backfill_from(Some(&BulkCatalog), &[], &stop)
+                .await
+                .is_err()
+        );
+        let count = |conn: &rusqlite::Connection| {
+            conn.query_row("SELECT COUNT(*) FROM session_catalog", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        let agent_messages = |conn: &mut rusqlite::Connection| {
+            let request = usage::Request::parse(Some("since=all&group_by=origin".into()))
+                .ok()
+                .unwrap();
+            let report =
+                serde_json::to_value(usage::report(conn, request, &Document::new()).unwrap())
+                    .unwrap();
+            report["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["key"] == "agents")
+                .unwrap()["user_messages"]
+                .clone()
+        };
+        assert_eq!(count(&conn), 0);
+        assert_eq!(agent_messages(&mut conn), 0);
+        conn.execute_batch("DROP TRIGGER reject_later_catalog")
+            .unwrap();
+        assert_eq!(
+            catalog
+                .backfill_from(Some(&BulkCatalog), &[], &stop)
+                .await
+                .unwrap(),
+            129
+        );
+        assert_eq!(count(&conn), 129);
+        assert_eq!(agent_messages(&mut conn), 1);
+        drop(conn);
         storage.shutdown.shutdown().await.unwrap();
     }
 }

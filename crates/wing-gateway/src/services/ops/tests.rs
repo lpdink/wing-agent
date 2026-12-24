@@ -1028,10 +1028,13 @@ impl SessionStore for Store {
     }
     async fn open_log(
         &self,
-        _: &StoredSession,
-        _: &CancellationToken,
+        session: &StoredSession,
+        cancel: &CancellationToken,
     ) -> Result<Arc<dyn HistoryLog>> {
-        unreachable!()
+        cancelled(cancel)?;
+        Ok(Arc::new(FixtureLog(
+            offset_fixture()[&session.id]["record"].as_object().cloned(),
+        )))
     }
     async fn files(
         &self,
@@ -1059,41 +1062,30 @@ fn offset_fixture() -> Value {
     serde_json::from_str(include_str!("fixtures/base-offset-times.json")).unwrap()
 }
 
-struct FixtureLog {
-    version: crate::boundary::storage::HistoryVersion,
-    record: Option<Document>,
-}
+struct FixtureLog(Option<Document>);
 
 #[async_trait]
-impl HistoryReader for FixtureLog {
-    fn version(&self) -> &crate::boundary::storage::HistoryVersion {
-        &self.version
+impl HistoryLog for FixtureLog {
+    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+        cancelled(&cancel)?;
+        Ok(Box::pin(futures_util::stream::iter(
+            self.0.clone().into_iter().map(Ok),
+        )))
     }
-    fn resume(&mut self, _: crate::boundary::storage::HistoryCheckpoint) {
+    async fn append(&self, _: Vec<Document>, _: &CancellationToken) -> Result<()> {
         unreachable!()
     }
-    fn at_offset(&self, _: u64) -> bool {
+    async fn read_aux(&self, _: &str, _: &CancellationToken) -> Result<Option<Document>> {
         unreachable!()
     }
-    async fn read(
-        &mut self,
-        _: usize,
-        _: usize,
-        cancel: &CancellationToken,
-    ) -> Result<crate::boundary::storage::HistoryBatch> {
-        cancelled(cancel)?;
-        use crate::boundary::storage::{HistoryBatch, HistoryLine};
-        Ok(HistoryBatch {
-            lines: vec![HistoryLine {
-                end: 32,
-                prefix: Vec::new(),
-                record: self.record.take(),
-                blank: false,
-            }],
-            eof: true,
-            partial: false,
-            damaged_tail: false,
-        })
+    async fn write_aux(&self, _: &str, _: Document, _: &CancellationToken) -> Result<()> {
+        unreachable!()
+    }
+    async fn delete_aux(&self, _: &str, _: &CancellationToken) -> Result<()> {
+        unreachable!()
+    }
+    async fn seal(&self) -> Result<()> {
+        unreachable!()
     }
 }
 
@@ -1113,20 +1105,10 @@ impl HistorySource for History {
     }
     async fn open_reader(
         &self,
-        id: &str,
+        _: &str,
         _: &CancellationToken,
     ) -> Result<Option<Box<dyn HistoryReader>>> {
-        Ok(offset_fixture()[id]["record"].as_object().map(|record| {
-            Box::new(FixtureLog {
-                version: crate::boundary::storage::HistoryVersion {
-                    key: "fixture".into(),
-                    lineage: None,
-                    upper: None,
-                    compressed: false,
-                },
-                record: Some(record.clone()),
-            }) as Box<dyn HistoryReader>
-        }))
+        Ok(None)
     }
 }
 
@@ -1140,11 +1122,7 @@ async fn catalog_backfill_keeps_base_rows_and_creation_sources() {
     })];
     let cancel = CancellationToken::new();
     for _ in 0..2 {
-        let error = ops
-            .catalog
-            .backfill(&stores, &History, &cancel)
-            .await
-            .unwrap_err();
+        let error = ops.catalog.backfill(&stores, &cancel).await.unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unavailable);
         assert!(
             error
@@ -1189,7 +1167,7 @@ async fn catalog_backfill_keeps_base_rows_and_creation_sources() {
     cancel.cancel();
     assert_eq!(
         ops.catalog
-            .backfill(&stores, &History, &cancel)
+            .backfill(&stores, &cancel)
             .await
             .unwrap_err()
             .kind,
@@ -1817,6 +1795,143 @@ fn sqlite_commit_constraint_definitively_rolls_back() {
             .unwrap(),
         0
     );
+}
+
+#[tokio::test]
+async fn http_disconnect_interrupts_an_entered_usage_query_and_reuses_the_real_reader() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use tokio::io::AsyncWriteExt;
+    use tokio::sync::oneshot;
+
+    struct QueryGate {
+        entered: oneshot::Sender<CancellationToken>,
+        release: std::sync::mpsc::Receiver<()>,
+        settled: oneshot::Sender<Option<ErrorKind>>,
+    }
+
+    struct GatedReads {
+        inner: Arc<dyn Database>,
+        gate: Mutex<Option<QueryGate>>,
+    }
+
+    #[async_trait]
+    impl Database for GatedReads {
+        async fn execute(&self, job: SqliteJob, cancel: &CancellationToken) -> Result<()> {
+            let gate = self.gate.lock().unwrap().take();
+            let Some(QueryGate {
+                entered,
+                release,
+                settled,
+            }) = gate
+            else {
+                return self.inner.execute(job, cancel).await;
+            };
+            let active = cancel.clone();
+            self.inner
+                .execute(
+                    Box::new(move |conn| {
+                        let mut entered = Some(entered);
+                        conn.authorizer(Some(move |context: AuthContext<'_>| {
+                            if matches!(
+                                context.action,
+                                AuthAction::Read {
+                                    table_name: "audit_user_message",
+                                    ..
+                                }
+                            ) && let Some(entered) = entered.take()
+                            {
+                                let _ = entered.send(active.clone());
+                                release.recv_timeout(Duration::from_secs(3)).unwrap();
+                            }
+                            Authorization::Allow
+                        }))
+                        .map_err(sql)?;
+                        let result = job(conn);
+                        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+                            .map_err(sql)?;
+                        let _ = settled.send(result.as_ref().err().map(|error| error.kind));
+                        result
+                    }),
+                    cancel,
+                )
+                .await
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let storage =
+        crate::storage::database::open(temp.path().to_path_buf(), CancellationToken::new())
+            .await
+            .unwrap();
+    let (entered, started) = oneshot::channel();
+    let (release, ready) = std::sync::mpsc::channel();
+    let (settled, finished) = oneshot::channel();
+    let reads = Arc::new(GatedReads {
+        inner: storage.usage_reads.clone(),
+        gate: Mutex::new(None),
+    });
+    let ops = Ops::new(config(true), storage.main.clone(), reads.clone()).unwrap();
+    let (stop, audit) = start(&ops.audit).await;
+    ops.audit
+        .submit(message("retained", None), &stop)
+        .unwrap()
+        .committed()
+        .await
+        .unwrap();
+    *reads.gate.lock().unwrap() = Some(QueryGate {
+        entered,
+        release: ready,
+        settled,
+    });
+    let router = routes(ops.clone(), live());
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = tcp.local_addr().unwrap();
+    let listen_stop = CancellationToken::new();
+    let server = tokio::spawn(
+        axum::serve(tcp, router)
+            .with_graceful_shutdown(listen_stop.clone().cancelled_owned())
+            .into_future(),
+    );
+    let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(b"GET /api/usage?since=all HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let active = tokio::time::timeout(Duration::from_secs(3), started)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(client);
+    let cancelled_in_http = tokio::time::timeout(Duration::from_secs(2), active.cancelled()).await;
+    release.send(()).unwrap();
+    cancelled_in_http.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), finished)
+            .await
+            .unwrap()
+            .unwrap(),
+        Some(ErrorKind::Cancelled)
+    );
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!("http://{address}/api/usage?since=all"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let data: Value = serde_json::from_slice(&response).unwrap();
+    assert_eq!(data["totals"]["user_messages"], 1);
+    listen_stop.cancel();
+    server.await.unwrap().unwrap();
+    ops.audit.shutdown().await.unwrap();
+    audit.await.unwrap().unwrap();
+    storage.shutdown.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -2725,12 +2840,7 @@ async fn catalog_replays_only_confirmed_creations_and_preserves_initial_attribut
          BEGIN SELECT RAISE(ROLLBACK, 'catalog write failed'); END;",
         )
         .unwrap();
-    assert!(
-        ops.catalog
-            .backfill(&stores, &History, &cancel)
-            .await
-            .is_err()
-    );
+    assert!(ops.catalog.backfill(&stores, &cancel).await.is_err());
     assert_eq!(db.count("session_catalog"), 0);
     db.open()
         .execute_batch("DROP TRIGGER fail_catalog")
@@ -2738,20 +2848,8 @@ async fn catalog_replays_only_confirmed_creations_and_preserves_initial_attribut
     drop(ops);
     let ops = new_ops(db.clone());
     ops.catalog.bind_source(Arc::new(PublishedCatalog)).unwrap();
-    assert_eq!(
-        ops.catalog
-            .backfill(&stores, &History, &cancel)
-            .await
-            .unwrap(),
-        2
-    );
-    assert_eq!(
-        ops.catalog
-            .backfill(&stores, &History, &cancel)
-            .await
-            .unwrap(),
-        0
-    );
+    assert_eq!(ops.catalog.backfill(&stores, &cancel).await.unwrap(), 2);
+    assert_eq!(ops.catalog.backfill(&stores, &cancel).await.unwrap(), 0);
     assert!(
         !ops.catalog
             .record_confirmed_creation("fork".into(), &initial_fork(), &cancel)
@@ -3002,11 +3100,7 @@ async fn catalog_checks_cancellation_when_the_last_stream_ends() {
     ops.catalog.bind_source(Arc::new(CancelledCatalog)).unwrap();
     let stop = CancellationToken::new();
     assert_eq!(
-        ops.catalog
-            .backfill(&[], &History, &stop)
-            .await
-            .unwrap_err()
-            .kind,
+        ops.catalog.backfill(&[], &stop).await.unwrap_err().kind,
         ErrorKind::Cancelled
     );
     assert_eq!(db.count("session_catalog"), 0);
@@ -3207,7 +3301,7 @@ async fn catalog_maintenance_retries_and_keeps_confirmed_initial_fields() {
         )
         .unwrap();
     assert_eq!(fork, ("/initial".into(), "initial-model".into()));
-    assert_eq!(ops.catalog.backfill(&[], &History, &stop).await.unwrap(), 0);
+    assert_eq!(ops.catalog.backfill(&[], &stop).await.unwrap(), 0);
     stop.cancel();
     task.await.unwrap().unwrap();
 }
@@ -3264,7 +3358,7 @@ async fn catalog_storage_source_covers_all_areas_and_ignores_unpublished_forks()
     std::fs::write(legacy_path.join("history.jsonl"), format!("{content}\n")).unwrap();
     assert_eq!(
         ops.catalog
-            .backfill(&[], storage.history.as_ref(), &stop)
+            .backfill(&[storage.file.clone(), storage.memory.clone()], &stop)
             .await
             .unwrap(),
         4
@@ -3281,14 +3375,14 @@ async fn catalog_storage_source_covers_all_areas_and_ignores_unpublished_forks()
         .unwrap();
     assert_eq!(
         ops.catalog
-            .backfill(&[], storage.history.as_ref(), &stop)
+            .backfill(&[storage.file.clone(), storage.memory.clone()], &stop)
             .await
             .unwrap(),
         1
     );
     assert_eq!(
         ops.catalog
-            .backfill(&[], storage.history.as_ref(), &stop)
+            .backfill(&[storage.file.clone(), storage.memory.clone()], &stop)
             .await
             .unwrap(),
         0
@@ -3327,7 +3421,7 @@ async fn catalog_storage_source_covers_all_areas_and_ignores_unpublished_forks()
     std::fs::write(&paths.sessions, "file area cannot be scanned").unwrap();
     assert!(
         ops.catalog
-            .backfill(&[], storage.history.as_ref(), &stop)
+            .backfill(&[storage.file.clone(), storage.memory.clone()], &stop)
             .await
             .is_err()
     );
