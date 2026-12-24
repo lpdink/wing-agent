@@ -200,7 +200,11 @@ fn inspect_area(root: &Path, archived: bool) -> Result<HashSet<String>> {
             .with_context(|| format!("invalid storage entry name at {path:?}"))?;
         match (archived, name) {
             (false, ".archive" | ".wing-moves") | (true, "index.json") => continue,
-            (false, ".fork-staging") | (true, ".compress") => {
+            (false, ".fork-staging") => {
+                inspect_fork_staging(&path)?;
+                continue;
+            }
+            (true, ".compress") => {
                 ensure_empty(&path)?;
                 continue;
             }
@@ -214,6 +218,20 @@ fn inspect_area(root: &Path, archived: bool) -> Result<HashSet<String>> {
         ids.insert(name.to_owned());
     }
     Ok(ids)
+}
+
+fn inspect_fork_staging(path: &Path) -> Result<()> {
+    disk::directory(path)?.context("fork staging disappeared")?;
+    for child in fs::read_dir(path)? {
+        let child = child?;
+        ensure!(
+            child.file_name() == "names",
+            "unsettled storage staging at {:?}",
+            child.path()
+        );
+        ensure_empty(&child.path())?;
+    }
+    Ok(())
 }
 
 fn ensure_empty(path: &Path) -> Result<()> {

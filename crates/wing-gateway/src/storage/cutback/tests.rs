@@ -150,6 +150,12 @@ async fn cutback_handles_committed_and_pending_session_proofs() {
     fs::create_dir(&staging).unwrap();
     refused(&paths, "unsettled storage staging");
     fs::remove_dir(&staging).unwrap();
+    let names = staging.with_file_name("names");
+    fs::create_dir(&names).unwrap();
+    assert!(check(&paths).is_ok());
+    fs::create_dir(names.join("reserved")).unwrap();
+    refused(&paths, "unsettled storage staging");
+    fs::remove_dir(names.join("reserved")).unwrap();
     assert!(check(&paths).is_ok());
 }
 
