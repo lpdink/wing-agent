@@ -940,7 +940,12 @@ impl Core {
                 }
             }
         } else {
-            for live in live {
+            for live in live.filter(|row| {
+                filter
+                    .statuses
+                    .as_ref()
+                    .is_none_or(|states| states.contains(&row.status))
+            }) {
                 keep(live.read(self, &*config, cancel).await?)?;
             }
         }
