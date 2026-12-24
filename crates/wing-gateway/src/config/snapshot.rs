@@ -435,7 +435,9 @@ fn validate_provider<'a>(
             ));
         }
     }
-    if provider["image_max_bytes"].as_i64().is_some_and(|n| n <= 0) {
+    if provider["image_max_bytes"].is_number()
+        && !provider["image_max_bytes"].as_u64().is_some_and(|n| n > 0)
+    {
         problems.push(Problem::field(
             &format!("{path}.image_max_bytes"),
             "invalid_value",

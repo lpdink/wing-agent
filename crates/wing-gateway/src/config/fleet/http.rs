@@ -38,6 +38,7 @@ struct Wire {
     sender: http1::SendRequest<Body>,
     driver: Driver,
     next_response: Arc<AtomicBool>,
+    upload: Arc<headers::UploadOrder>,
     slot: Option<ConnectionSlot>,
 }
 
@@ -239,6 +240,7 @@ pub(super) async fn dial(port: u16, deadline: Duration) -> io::Result<TcpStream>
 async fn connect(port: u16, wait: Duration) -> Result<Wire, TransferError> {
     let socket = dial(port, wait).await?;
     let (socket, next_response) = headers::TunnelStream::new(socket, headers::Rules::Http);
+    let upload = socket.upload.clone();
     let (sender, driver) = http1::Builder::new()
         .max_headers(headers::HTTP_HEADER_MAP_ENTRIES)
         .read_buf_exact_size(Some(headers::HTTP_READ_BYTES))
@@ -248,13 +250,57 @@ async fn connect(port: u16, wait: Duration) -> Result<Wire, TransferError> {
         sender,
         driver,
         next_response,
+        upload,
         slot: None,
     })
+}
+
+struct UploadBody {
+    body: Body,
+    upload: Arc<headers::UploadOrder>,
+}
+
+impl HttpBody for UploadBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let frame = std::task::ready!(Pin::new(&mut self.body).poll_frame(cx));
+        if self.body.is_end_stream()
+            || frame
+                .as_ref()
+                .is_none_or(|result| result.as_ref().is_ok_and(hyper::body::Frame::is_trailers))
+        {
+            self.upload.end_body();
+        }
+        std::task::Poll::Ready(frame)
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
 }
 
 async fn send(request: Request, mut lease: Lease) -> Result<Exchange, TransferError> {
     let wire = lease.wire.as_mut().expect("leased HTTP connection");
     wire.next_response.store(true, Ordering::Relaxed);
+    let request = request.map(|body| {
+        if body.is_end_stream() {
+            body
+        } else {
+            wire.upload.begin();
+            Body::new(UploadBody {
+                body,
+                upload: wire.upload.clone(),
+            })
+        }
+    });
     let mut sent = std::pin::pin!(wire.sender.send_request(request));
     let response = tokio::select! {
         biased;

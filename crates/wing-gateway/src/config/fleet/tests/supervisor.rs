@@ -129,7 +129,7 @@ async fn refresh_uses_published_settings_and_skips_cancelled_waiters() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("config");
     std::fs::write(&path, "Host old new\n HostName synthetic.test\n").unwrap();
-    let snapshot = Arc::new(Mutex::new(json!({"fleet":{"include":["old"]}})));
+    let snapshot = Arc::new(Mutex::new((1, json!({"fleet":{"include":["old"]}}))));
     let reads = Arc::new(AtomicUsize::new(0));
     let fleet = Fleet::assemble(
         Some(path),
@@ -140,21 +140,26 @@ async fn refresh_uses_published_settings_and_skips_cancelled_waiters() {
             let reads = reads.clone();
             move || {
                 reads.fetch_add(1, Ordering::SeqCst);
-                settings_from(snapshot.lock().unwrap().as_object())
+                let current = snapshot.lock().unwrap();
+                Ok(Publication {
+                    generation: Some(current.0),
+                    settings: settings_from(current.1.as_object())?,
+                })
             }
         })),
     );
-    let old = snapshot.lock().unwrap().clone();
-    fleet.reconcile(old.as_object()).await.unwrap();
+    fleet.reconcile_generation(Some(1)).await.unwrap();
     assert_eq!(fleet.hosts()[0].alias, "old");
     let mut cancelled = Box::pin(fleet.refresh());
     assert!(futures_util::poll!(&mut cancelled).is_pending());
     drop(cancelled);
     let mut refresh = Box::pin(fleet.refresh());
     assert!(futures_util::poll!(&mut refresh).is_pending());
-    *snapshot.lock().unwrap() = json!({"fleet":{"include":["new"]}});
+    *snapshot.lock().unwrap() = (2, json!({"fleet":{"include":["new"]}}));
     refresh.await.unwrap();
     assert_eq!(fleet.hosts()[0].alias, "new");
-    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    fleet.reconcile_generation(Some(1)).await.unwrap();
+    assert_eq!(fleet.hosts()[0].alias, "new");
     fleet.shutdown().await.unwrap();
 }

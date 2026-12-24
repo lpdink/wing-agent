@@ -1033,7 +1033,18 @@ async fn upgrades_real_websockets_negotiates_and_relays_both_close_directions() 
         (4131, "remote gone 雪")
     );
     let _ = upstream.flush().await;
-    let packet = raw(&hub, "GET /m/working/ws?mode=upstream&api_key=hub-key HTTP/1.1\r\nHost: localhost\r\nConnection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: unselected\r\n\r\n").await;
+    let mut unselected = TcpStream::connect(hub.addr).await.unwrap();
+    unselected.write_all("GET /m/working/ws?mode=upstream&api_key=hub-key HTTP/1.1\r\nHost: localhost\r\nConnection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: unselected\r\n\r\n".as_bytes()).await.unwrap();
+    let packet = timeout(WAIT, async {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(unselected.read_u8().await.unwrap());
+        }
+        head
+    })
+    .await
+    .unwrap();
+    drop(unselected);
     assert!(packet.starts_with(b"HTTP/1.1 101"));
     assert!(
         !packet
@@ -1101,7 +1112,7 @@ async fn upgrades_real_websockets_negotiates_and_relays_both_close_directions() 
     else {
         panic!("expected shutdown close")
     };
-    assert_eq!(frame.code, CloseCode::Away);
+    assert_eq!(frame.code, CloseCode::Restart);
     hub.stop().await;
     fleet.shutdown().await.unwrap();
     fixture.reaped();

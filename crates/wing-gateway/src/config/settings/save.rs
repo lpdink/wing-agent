@@ -4,8 +4,9 @@ use std::{
     path::Path,
 };
 
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
+use serde_json::{Value, value::RawValue};
 use tempfile::NamedTempFile;
 
 use super::{
@@ -42,8 +43,9 @@ impl SetRequest {
         }
         let envelope: Envelope<'_> = serde_json::from_slice(body).ok()?;
         let raw = envelope.document.get();
-        let document = match serde_json::from_str(raw) {
-            Ok(document) => Some(document),
+        let document = match decode_known(catalog::root(), envelope.document) {
+            Ok(Value::Object(document)) => Some(document),
+            Ok(_) => return None,
             Err(error) if raw.starts_with('{') && error.is_syntax() => None,
             Err(_) => return None,
         };
@@ -51,6 +53,37 @@ impl SetRequest {
             base: envelope.base,
             document,
         })
+    }
+}
+
+fn decode_known(node: &catalog::Node, raw: &RawValue) -> serde_json::Result<Value> {
+    match (node.kind, raw.get().as_bytes().first()) {
+        (catalog::Kind::Object | catalog::Kind::Map, Some(b'{'))
+            if node.kind == catalog::Kind::Object || node.element.is_some() =>
+        {
+            let fields: IndexMap<String, &RawValue> = serde_json::from_str(raw.get())?;
+            fields
+                .into_iter()
+                .filter_map(|(name, value)| {
+                    let child = if node.kind == catalog::Kind::Object {
+                        node.children.iter().find(|child| child.key == name)
+                    } else {
+                        node.element.as_deref()
+                    }?;
+                    Some(decode_known(child, value).map(|value| (name, value)))
+                })
+                .collect::<serde_json::Result<Document>>()
+                .map(Value::Object)
+        }
+        (catalog::Kind::List, Some(b'[')) => {
+            let element = node.element.as_deref().expect("catalog list element");
+            serde_json::from_str::<Vec<&RawValue>>(raw.get())?
+                .into_iter()
+                .map(|item| decode_known(element, item))
+                .collect::<serde_json::Result<Vec<_>>>()
+                .map(Value::Array)
+        }
+        _ => serde_json::from_str(raw.get()),
     }
 }
 

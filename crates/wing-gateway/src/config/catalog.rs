@@ -382,7 +382,12 @@ impl Node {
                 }
             }
             Kind::Bool => boolean(value, path == "memory.index_history")?.into(),
-            Kind::Int if matches!(self.key.as_str(), "max_connections" | "max_tokens") => {
+            Kind::Int
+                if matches!(
+                    self.key.as_str(),
+                    "max_connections" | "max_tokens" | "image_max_bytes"
+                ) =>
+            {
                 Value::Number(wide_provider_integer(value)?)
             }
             Kind::Int => integer(value)?.into(),
