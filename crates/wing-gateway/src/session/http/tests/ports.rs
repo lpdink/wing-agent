@@ -81,6 +81,7 @@ pub(super) struct Owner {
     pub(super) io_failure: AtomicBool,
     pub(super) row_failure: AtomicBool,
     pub(super) rows: Mutex<HashMap<String, f64>>,
+    pub(super) row_names: Mutex<HashMap<String, String>>,
     pub(super) list_changes: broadcast::Sender<Notice>,
     events: Mutex<HashMap<String, broadcast::Sender<Event>>>,
 }
@@ -118,6 +119,7 @@ impl Default for Owner {
             io_failure: AtomicBool::new(false),
             row_failure: AtomicBool::new(false),
             rows: Mutex::default(),
+            row_names: Mutex::default(),
             list_changes: broadcast::channel(8).0,
             events: Mutex::default(),
         }
@@ -469,12 +471,13 @@ impl SessionHttp for Owner {
         if self.row_failure.load(Ordering::SeqCst) {
             return Err(error(ErrorKind::Unavailable, "row disk I/O failed"));
         }
-        Ok(self
-            .rows
-            .lock()
-            .unwrap()
-            .get(id)
-            .map(|time| row(id.to_owned(), *time)))
+        Ok(self.rows.lock().unwrap().get(id).map(|time| {
+            let mut row = row(id.to_owned(), *time);
+            if let Some(name) = self.row_names.lock().unwrap().get(id) {
+                row.fields.insert("name".to_owned(), json!(name));
+            }
+            row
+        }))
     }
     async fn list_archived(&self, _: &CancellationToken) -> Result<Vec<Document>> {
         Ok(Vec::new())
