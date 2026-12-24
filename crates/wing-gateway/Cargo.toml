@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+async-compression = { version = "0.4", features = ["gzip", "tokio"] }
 async-stream = "0.3"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["multipart", "ws"] }
@@ -24,8 +25,9 @@ futures-util.workspace = true
 glob = "0.3"
 http = "1"
 http-body-util = "0.1"
+httparse = "1"
 hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["service", "tokio"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "service", "tokio"] }
 image.workspace = true
 indexmap = { version = "2", features = ["serde"] }
 memchr = "2"
@@ -35,15 +37,19 @@ percent-encoding = "2.3"
 regex = "1"
 reqwest = { workspace = true, features = ["rustls", "stream", "http2", "multipart"] }
 rusqlite = { version = "0.38", features = ["bundled", "hooks", "modern_sqlite"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
 serde_yaml_ng.workspace = true
 sha2.workspace = true
 shell-words = "1"
+socket2 = "0.6"
 subtle = "2"
 tempfile = "3"
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-tungstenite.workspace = true
 tokio-util = { version = "0.7", features = ["io", "rt"] }

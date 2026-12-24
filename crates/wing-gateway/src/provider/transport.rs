@@ -1,22 +1,17 @@
 use std::{
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
 use bytes::{Bytes, BytesMut};
-use reqwest::{
-    Client, Response, Url,
-    header::{HeaderMap, HeaderValue},
-};
+use http::{HeaderMap, HeaderValue};
 use serde_json::Value;
 use tokio::{
-    sync::{Mutex, Notify, mpsc, oneshot},
+    sync::{mpsc, oneshot},
     time::{Instant as Deadline, timeout, timeout_at},
 };
 use tokio_util::task::TaskTracker;
+use url::Url;
 
 use crate::boundary::{
     ErrorKind, GatewayError, Result,
@@ -33,6 +28,11 @@ use super::{
     wire::Payload,
 };
 
+mod http1;
+mod http_client;
+
+use http_client::{Client, Clocks, Response};
+
 const STREAM_IDLE: Duration = Duration::from_secs(120);
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(1200);
 const INLINE_EVENT_BYTES: usize = 32 << 10;
@@ -43,47 +43,11 @@ pub(super) struct Transport {
     endpoint: Url,
     headers: HeaderMap,
     client: OnceLock<Option<Client>>,
-    connections: Connections,
-    keepalive: usize,
+    max_connections: u64,
     pub(super) image_max_bytes: Option<u64>,
     first_chunk: Duration,
     total: Duration,
     pub(super) retry_policy: RetryPolicy,
-}
-
-struct Connections {
-    available: AtomicU64,
-    first_waiter: Mutex<()>,
-    released: Notify,
-}
-
-impl Connections {
-    fn new(max: u64) -> Self {
-        Self {
-            available: AtomicU64::new(max),
-            first_waiter: Mutex::new(()),
-            released: Notify::new(),
-        }
-    }
-
-    async fn acquire(&self) -> Connection<'_> {
-        // A cancelled head waiter releases its place so the next request can claim the slot.
-        let _head = self.first_waiter.lock().await;
-        while self.available.load(Ordering::Relaxed) == 0 {
-            self.released.notified().await;
-        }
-        self.available.fetch_sub(1, Ordering::Relaxed);
-        Connection(self)
-    }
-}
-
-struct Connection<'a>(&'a Connections);
-
-impl Drop for Connection<'_> {
-    fn drop(&mut self) {
-        self.0.available.fetch_add(1, Ordering::Relaxed);
-        self.0.released.notify_one();
-    }
 }
 
 fn config_error(field: &'static str) -> GatewayError {
@@ -184,8 +148,7 @@ impl Transport {
             endpoint,
             headers,
             client: OnceLock::new(),
-            connections: Connections::new(connections),
-            keepalive: connections.min(20) as usize,
+            max_connections: connections,
             image_max_bytes,
             first_chunk: seconds(&config, "timeout_first_chunk", 300.0)?,
             total: seconds(&config, "timeout_total", 600.0)?,
@@ -207,17 +170,17 @@ impl Transport {
     pub(super) fn prepare(&self) -> Result<()> {
         self.client
             .get_or_init(|| {
-                Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .retry(reqwest::retry::never())
-                    .http1_only()
-                    .connect_timeout(Duration::from_secs(5))
-                    .read_timeout(HTTP_IO_TIMEOUT)
-                    .pool_max_idle_per_host(self.keepalive)
-                    .pool_idle_timeout(Duration::from_secs(5))
-                    .default_headers(self.headers.clone())
-                    .build()
-                    .ok()
+                Client::new(
+                    &self.endpoint,
+                    self.max_connections,
+                    Clocks {
+                        connect: Duration::from_secs(5),
+                        read: HTTP_IO_TIMEOUT,
+                        write: HTTP_IO_TIMEOUT,
+                        pool: HTTP_IO_TIMEOUT,
+                    },
+                )
+                .ok()
             })
             .as_ref()
             .map(|_| ())
@@ -317,34 +280,28 @@ impl Transport {
         } else {
             "request total"
         };
-        let permit = timeout_at(
-            deadline,
-            timeout(HTTP_IO_TIMEOUT, self.connections.acquire()),
-        )
-        .await
-        .map_err(|_| Failure::timeout(stage))?
-        .map_err(|_| Failure::timeout("HTTP pool"))?;
         let client = self
             .client
             .get()
             .and_then(Option::as_ref)
             .expect("prepared HTTP transport");
-        let mut request = client
-            .post(self.endpoint.clone())
-            .body(call.payload.body.clone());
+        let mut headers = self.headers.clone();
         if call.payload.thinking_beta {
-            request = request.header("anthropic-beta", "interleaved-thinking-2025-05-14");
+            headers.insert(
+                "anthropic-beta",
+                HeaderValue::from_static("interleaved-thinking-2025-05-14"),
+            );
         }
-        let response = timeout_at(deadline, request.send())
+        let response = timeout_at(deadline, client.post(&headers, &call.payload.body))
             .await
             .map_err(|_| Failure::timeout(stage))?
             .map_err(|error| {
-                *verified = error.is_connect();
+                *verified = error.before_request();
                 Failure::transport(error)
             })?;
         let headers_arrived = Instant::now();
-        if response.status().is_client_error() || response.status().is_server_error() {
-            let status = response.status().as_u16();
+        if response.head.status.is_client_error() || response.head.status.is_server_error() {
+            let status = response.head.status.as_u16();
             let body = if call.streaming {
                 response.bytes().await.map_err(Failure::transport)?
             } else {
@@ -353,7 +310,6 @@ impl Transport {
                     .map_err(|_| Failure::timeout(stage))?
                     .map_err(Failure::transport)?
             };
-            drop(permit);
             let config = self.config.clone();
             return Err(call
                 .offload(move || status_failure(status, &model, &body, &config))
@@ -363,16 +319,15 @@ impl Transport {
         if call.streaming {
             tracing::info!("[DONE] {protocol} response header received");
         }
-        let header = if anthropic {
-            "request-id"
+        let id = if anthropic {
+            &response.head.request_id
         } else {
-            "x-request-id"
+            &response.head.x_request_id
         };
         {
             let mut state = call.progress.0.lock().expect("model progress lock");
-            state.usage.request_id = response
-                .headers()
-                .get(header)
+            state.usage.request_id = id
+                .as_ref()
                 .and_then(|value| value.to_str().ok())
                 .filter(|value| {
                     self.config.api_key.is_empty() || !value.contains(&self.config.api_key)
@@ -392,7 +347,6 @@ impl Transport {
                 .await
                 .map_err(|_| Failure::timeout(stage))?
                 .map_err(Failure::transport)?;
-            drop(permit);
             let decode = call.offload(move || {
                 let raw = std::str::from_utf8(&data)
                     .map_err(|_| Failure::protocol("invalid upstream JSON response"))?;
@@ -439,7 +393,6 @@ impl Transport {
                 true,
             ));
         };
-        drop(permit);
         complete(call, sent, headers_arrived, finished, anthropic).await
     }
 }
@@ -719,11 +672,11 @@ impl Failure {
         )
     }
 
-    fn transport(error: reqwest::Error) -> Self {
-        if error.is_timeout() {
-            return Self::timeout("HTTP transport");
+    fn transport(error: http_client::Error) -> Self {
+        if let Some(stage) = error.timeout_stage() {
+            return Self::timeout(stage);
         }
-        let detail = if error.is_connect() {
+        let detail = if error.before_request() {
             "could not connect to upstream provider"
         } else {
             "upstream HTTP transport interrupted"
@@ -903,16 +856,16 @@ struct Event {
     lines: usize,
 }
 
-struct Lines {
-    response: Response,
+struct Lines<'a> {
+    response: Response<'a>,
     chunk: Bytes,
     partial: BytesMut,
     skip_lf: bool,
     first: bool,
 }
 
-impl Lines {
-    fn new(response: Response) -> Self {
+impl<'a> Lines<'a> {
+    fn new(response: Response<'a>) -> Self {
         Self {
             response,
             chunk: Bytes::new(),
@@ -1023,7 +976,7 @@ fn tool_facts_verifiable(anthropic: bool, kind: &str, data: &Value) -> bool {
 }
 
 async fn stream_response(
-    response: Response,
+    response: Response<'_>,
     call: &Call<'_>,
     anthropic: bool,
     timing: ResponseTiming,
@@ -1287,18 +1240,17 @@ fn kernel_release() -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::pin::pin;
-
     use super::*;
     use serde_json::json;
 
-    #[tokio::test]
-    async fn configured_connection_slots_queue_and_release_independently_by_client() {
-        for (options, max, keepalive) in [
-            (json!({}), 2000, 20),
-            (json!({"max_connections":null}), 100, 20),
-            (json!({"max_connections":1}), 1, 1),
-            (json!({"max_connections":23}), 23, 20),
+    #[test]
+    fn connection_limits_follow_default_null_and_explicit_values() {
+        for (options, max) in [
+            (json!({}), 2000),
+            (json!({"max_connections":null}), 100),
+            (json!({"max_connections":1}), 1),
+            (json!({"max_connections":23}), 23),
+            (json!({"max_connections":u64::MAX}), u64::MAX),
         ] {
             let config = Arc::new(ProviderConfig {
                 name: "fixture".into(),
@@ -1307,29 +1259,8 @@ mod tests {
                 api_key: "fixture".into(),
                 options: options.as_object().unwrap().clone(),
             });
-            let transport = Transport::new(config.clone(), "qwen-code", Some(1)).unwrap();
-            let replacement = Transport::new(config, "qwen-code", Some(2)).unwrap();
-            assert_eq!(transport.keepalive, keepalive);
-            let mut held = Vec::new();
-            for _ in 0..max {
-                held.push(
-                    timeout(Duration::from_secs(2), transport.connections.acquire())
-                        .await
-                        .unwrap_or_else(|_| {
-                            panic!("pooled connection queued before reaching {max}")
-                        }),
-                );
-            }
-            assert_eq!(transport.connections.available.load(Ordering::Relaxed), 0);
-            let mut cancelled = Box::pin(transport.connections.acquire());
-            assert!(futures_util::poll!(&mut cancelled).is_pending());
-            let mut waiting = pin!(transport.connections.acquire());
-            assert!(futures_util::poll!(&mut waiting).is_pending());
-            assert!(futures_util::poll!(pin!(replacement.connections.acquire())).is_ready());
-            drop(cancelled);
-            assert!(futures_util::poll!(&mut waiting).is_pending());
-            drop(held.pop().unwrap());
-            timeout(Duration::from_secs(2), waiting).await.unwrap();
+            let transport = Transport::new(config, "qwen-code", Some(1)).unwrap();
+            assert_eq!(transport.max_connections, max);
         }
     }
 }

@@ -1073,10 +1073,7 @@ async fn sync_http_connection_reuses_then_expires_and_closes_on_shutdown() {
     ));
     for expected in ["first", "second", "after expiry"] {
         if expected == "after expiry" {
-            timeout(Duration::from_secs(12), &mut expiry)
-                .await
-                .unwrap()
-                .unwrap();
+            assert!(timeout(Duration::from_secs(6), &mut expiry).await.is_err());
         }
         let mut req = request(expected, vec![]);
         req.stream = false;
@@ -1085,6 +1082,9 @@ async fn sync_http_connection_reuses_then_expires_and_closes_on_shutdown() {
             matches!(completed(&mut call).await.0.as_slice(), [ContentBlock::Text(text)] if text == expected)
         );
     }
+    expiry
+        .try_recv()
+        .expect("checkout closes the expired socket");
     provider.shutdown.shutdown().await.unwrap();
     timeout(WAIT, upstream).await.unwrap().unwrap();
 }
