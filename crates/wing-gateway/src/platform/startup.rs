@@ -1226,20 +1226,138 @@ mod boot_tests {
             check_config_reload_and_ports(Path::new(&root)).await;
             return;
         }
+        isolated_boot_test("config_generations_drive_requests_and_commands_with_startup_cors");
+    }
+
+    fn isolated_boot_test(name: &str) {
         let root = tempfile::tempdir().unwrap();
         let result = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "platform::startup::boot_tests::config_generations_drive_requests_and_commands_with_startup_cors", "--nocapture"])
+            .args([
+                "--exact",
+                &format!("platform::startup::boot_tests::{name}"),
+                "--nocapture",
+            ])
             .env(CHILD, root.path())
             .env("HOME", root.path())
             .env("WING_HOME", root.path().join("wing"))
             .env("WING_SESSIONS_PATH", root.path().join("sessions"))
-            .output().unwrap();
+            .output()
+            .unwrap();
         assert!(
             result.status.success(),
             "{} {}",
             String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
         );
+    }
+
+    #[tokio::test]
+    async fn session_info_retains_accepted_metadata_across_reload() {
+        let Some(root) = std::env::var_os(CHILD) else {
+            isolated_boot_test("session_info_retains_accepted_metadata_across_reload");
+            return;
+        };
+        let file = Path::new(&root).join("wing/core/config.yaml");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let initial = MINIMAL.replace(
+            "  - name: probe/default",
+            "  - name: probe/default\n    display_name: Original",
+        );
+        std::fs::write(&file, &initial).unwrap();
+        let reserved = std::net::TcpListener::bind((DEFAULT_HOST, 0)).unwrap();
+        let address = reserved.local_addr().unwrap();
+        drop(reserved);
+        let serving = tokio::spawn(super::super::run_with_shutdown_reason(BindAddress {
+            host: Some(DEFAULT_HOST.into()),
+            port: Some(address.port()),
+        }));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = |path: &str| format!("http://{address}{path}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if client
+                    .get(url("/api/tools"))
+                    .send()
+                    .await
+                    .is_ok_and(|res| res.status().is_success())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let post = |path: &str| client.post(url(path)).json(&serde_json::json!({}));
+        let opened: serde_json::Value = post("/api/session/create")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id = opened["session_id"].as_str().unwrap();
+        let info = || async {
+            client
+                .get(url("/api/session/info"))
+                .query(&[("session_id", id)])
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        };
+        let reload = |document: String| async {
+            std::fs::write(&file, document).unwrap();
+            post("/api/system/reload")
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        };
+        let original = info().await;
+        assert_eq!(original["model_display_name"], "Original");
+        assert_eq!(original["api_url"], "http://127.0.0.1:38441/v1");
+        let next = initial
+            .replace("Original", "Accepted")
+            .replace("38441/v1", "38441/v2?key=synthetic#private");
+        assert_eq!(reload(next.clone()).await["ok"], true);
+        let accepted = info().await;
+        assert_eq!(accepted["model_display_name"], "Accepted");
+        assert_eq!(accepted["api_url"], "http://127.0.0.1:38441/v2");
+        let invalid = next
+            .replace("Accepted", "Rejected")
+            .replace("http://127.0.0.1:38441/v2?key=synthetic#private", "':::'");
+        assert_eq!(reload(invalid).await["ok"], false);
+        let retained = info().await;
+        assert_eq!(
+            retained["model_display_name"],
+            accepted["model_display_name"]
+        );
+        assert_eq!(retained["api_url"], accepted["api_url"]);
+        let replacement = initial
+            .replace("name: probe\n", "name: replacement\n")
+            .replace("probe/default", "other/model");
+        assert_eq!(reload(replacement).await["ok"], true);
+        let removed = info().await;
+        assert_eq!(removed["provider_name"], "probe");
+        assert_eq!(removed["api_url"], accepted["api_url"]);
+        post("/api/shutdown")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(serving.await.unwrap().unwrap(), ShutdownReason::Http);
     }
 
     async fn check_config_reload_and_ports(root: &Path) {
