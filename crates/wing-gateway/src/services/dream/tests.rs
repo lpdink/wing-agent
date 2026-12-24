@@ -5,8 +5,10 @@ use std::sync::{
 
 use axum::{
     Json, Router,
-    extract::State,
+    body::{Body, Bytes},
+    extract::{OriginalUri, State},
     http::{StatusCode, header},
+    response::{IntoResponse, Response},
     routing::post,
 };
 use futures_util::StreamExt;
@@ -31,8 +33,8 @@ use crate::{
             ToolDefinition,
         },
         provider::{
-            CacheObservation, ModelCall, ModelFrame, ModelProgress, ModelRequest, StreamSnapshot,
-            ToolDelta, Usage,
+            CacheObservation, FailureClass, ModelCall, ModelFrame, ModelLease, ModelProgress,
+            ModelRequest, ProviderCall, ProviderFrame, StreamSnapshot, ToolDelta, Usage,
         },
         services::MemoryAccess,
         storage::{Database, HistoryLog, SqliteJob},
@@ -109,11 +111,20 @@ fn config(idle: Value, address: String) -> Arc<Source> {
 }
 
 fn config_options(idle: Value, address: String, options: Value) -> Arc<Source> {
+    protocol_config(idle, address, options, ProviderProtocol::OpenAi)
+}
+
+fn protocol_config(
+    idle: Value,
+    address: String,
+    options: Value,
+    protocol: ProviderProtocol,
+) -> Arc<Source> {
     Arc::new(Source(Arc::new(Config {
         effective: doc(json!({"memory":{"dream_idle_seconds":idle}})),
         provider: Arc::new(ProviderConfig {
             name: "dream-test".into(),
-            protocol: ProviderProtocol::OpenAi,
+            protocol,
             base_url: address,
             api_key: "synthetic-dream-test-key".into(),
             options: doc(options),
@@ -470,9 +481,76 @@ async fn script_worker_with(
     (memory, Worker::start(service).await, calls)
 }
 
+enum FirstReply {
+    Complete(StatusCode, String),
+    Truncate {
+        prefix: String,
+        after_delta: oneshot::Receiver<()>,
+    },
+}
+
+impl FirstReply {
+    fn response(self) -> Response {
+        match self {
+            Self::Complete(status, body) => {
+                (status, [(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+            }
+            Self::Truncate {
+                prefix,
+                after_delta,
+            } => {
+                let length = prefix.len() + 1;
+                let body = Body::from_stream(async_stream::stream! {
+                    yield Ok(Bytes::from(prefix));
+                    after_delta.await.expect("client must observe the tool delta");
+                    yield Err(std::io::Error::other("fixture truncated the HTTP body"));
+                });
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .header(header::CONTENT_LENGTH, length)
+                    .body(body)
+                    .unwrap()
+            }
+        }
+    }
+}
+
+fn anthropic_event(kind: &str, fields: Value) -> String {
+    format!("event: {kind}\ndata: {fields}\n\n")
+}
+
+fn anthropic_start() -> String {
+    anthropic_event(
+        "message_start",
+        json!({"type":"message_start","message":{
+            "id":"fixture","role":"assistant","model":MODEL,"content":[],
+            "usage":{"input_tokens":1000,"output_tokens":0}
+        }}),
+    )
+}
+
+fn anthropic_text(text: &str) -> String {
+    anthropic_event(
+        "content_block_start",
+        json!({"type":"content_block_start","index":0,
+        "content_block":{"type":"text","text":text}}),
+    ) + &anthropic_event(
+        "content_block_stop",
+        json!({"type":"content_block_stop","index":0}),
+    )
+}
+
+fn anthropic_stop() -> String {
+    anthropic_event(
+        "message_delta",
+        json!({"type":"message_delta",
+        "delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10}}),
+    ) + &anthropic_event("message_stop", json!({"type":"message_stop"}))
+}
+
 async fn start_endpoints(
     response: String,
-    first_body: Option<(StatusCode, String)>,
+    first_body: Option<FirstReply>,
 ) -> (
     String,
     mpsc::UnboundedReceiver<Value>,
@@ -483,18 +561,25 @@ async fn start_endpoints(
     struct Replies {
         requests: mpsc::UnboundedSender<Value>,
         response: String,
-        first: Arc<Mutex<Option<(StatusCode, String)>>>,
+        first: Arc<Mutex<Option<FirstReply>>>,
     }
     async fn chat(
         State(state): State<Replies>,
+        OriginalUri(uri): OriginalUri,
         Json(request): Json<Value>,
-    ) -> (StatusCode, [(header::HeaderName, &'static str); 1], String) {
-        let is_dream = request["messages"].as_array().unwrap().len() == 4;
+    ) -> Response {
+        let is_dream = request["messages"]
+            .to_string()
+            .contains("请整理这段会话最近新增的工作");
         state.requests.send(request).unwrap();
-        if let Some((status, body)) = state.first.lock().unwrap().take() {
-            return (status, [(header::CONTENT_TYPE, "text/event-stream")], body);
+        if let Some(reply) = state.first.lock().unwrap().take() {
+            return reply.response();
         }
         let content = if is_dream { &state.response } else { "main 6" };
+        if uri.path() == "/v1/messages" {
+            let body = anthropic_start() + &anthropic_text(content) + &anthropic_stop();
+            return ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response();
+        }
         let events = [
             json!({"id":"test-id","model":MODEL,"choices":[{"index":0,"delta":{"reasoning_content":"one thought"}}]}),
             json!({"id":"test-id","model":MODEL,"choices":[{"index":0,"delta":{"content":content}}]}),
@@ -506,15 +591,12 @@ async fn start_endpoints(
             body.push_str(&format!("data: {event}\n\n"));
         }
         body.push_str("data: [DONE]\n\n");
-        (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "text/event-stream")],
-            body,
-        )
+        ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
     }
     let (requests, received) = mpsc::unbounded_channel();
     let router = Router::new()
         .route("/v1/chat/completions", post(chat))
+        .route("/v1/messages", post(chat))
         .with_state(Replies {
             requests,
             response,
@@ -1568,7 +1650,10 @@ async fn queue_freezes_origin_and_model_at_admission_and_worker_surfaces_a_panic
 async fn leased_dream_saves_actual_model_after_pre_generation_http_retry() {
     let (url, mut requests, http_stop, server) = start_endpoints(
         fixture()["response"].as_str().unwrap().into(),
-        Some((StatusCode::SERVICE_UNAVAILABLE, String::new())),
+        Some(FirstReply::Complete(
+            StatusCode::SERVICE_UNAVAILABLE,
+            String::new(),
+        )),
     )
     .await;
     let env = Env::new(config_options(
@@ -1621,16 +1706,79 @@ async fn leased_dream_saves_actual_model_after_pre_generation_http_retry() {
     timeout(WAIT, server).await.unwrap().unwrap().unwrap();
 }
 
+enum ObservedFrame {
+    Tool(ToolDelta),
+    Retry(FailureClass),
+}
+
+struct ObservingProvider(Arc<dyn ModelProvider>, mpsc::UnboundedSender<ObservedFrame>);
+struct ObservingLease(Arc<dyn ModelLease>, mpsc::UnboundedSender<ObservedFrame>);
+
+#[async_trait]
+impl ModelProvider for ObservingProvider {
+    async fn prepare_model(
+        self: Arc<Self>,
+        installed: &ModelBinding,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<dyn ModelLease>> {
+        let lease = self.0.clone().prepare_model(installed, cancel).await?;
+        Ok(Arc::new(ObservingLease(lease, self.1.clone())))
+    }
+
+    async fn generate(
+        &self,
+        request: ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<ModelCall> {
+        self.0.generate(request, cancel).await
+    }
+}
+
+#[async_trait]
+impl ModelLease for ObservingLease {
+    fn model(&self) -> &ModelBinding {
+        self.0.model()
+    }
+
+    async fn generate_observed(
+        &self,
+        request: ModelRequest,
+        request_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<ProviderCall> {
+        let mut call = self
+            .0
+            .generate_observed(request, request_id, cancel)
+            .await?;
+        let observer = self.1.clone();
+        call.frames = Box::pin(call.frames.inspect(move |frame| {
+            let observation = match frame {
+                Ok(ProviderFrame::Model(ModelFrame::ToolDelta(delta))) => {
+                    ObservedFrame::Tool(delta.clone())
+                }
+                Ok(ProviderFrame::Retry(delivery)) => ObservedFrame::Retry(delivery.notice.class),
+                _ => return,
+            };
+            observer.send(observation).unwrap();
+        }));
+        Ok(call)
+    }
+}
+
 #[tokio::test]
 async fn real_sse_retry_keeps_tool_attempt_even_when_final_answer_is_plain_text() {
     let attempted = json!({"id":"first","model":MODEL,"choices":[{"index":0,"delta":{"tool_calls":[
         {"index":0,"id":"call-1","type":"function","function":{"name":"Read","arguments":"{"}}
     ]}}]});
-    let retry = json!({"error":{"type":"overloaded_error"}});
-    let first = format!("data: {attempted}\n\ndata: {retry}\n\n");
+    let (truncate, after_delta) = oneshot::channel();
+    let prefix = format!("data: {attempted}\n\n");
+    let response = fixture()["response"].as_str().unwrap().to_owned();
     let (url, mut requests, http_stop, server) = start_endpoints(
-        fixture()["response"].as_str().unwrap().into(),
-        Some((StatusCode::OK, first)),
+        response.clone(),
+        Some(FirstReply::Truncate {
+            prefix,
+            after_delta,
+        }),
     )
     .await;
     let env = Env::new(config_options(
@@ -1644,21 +1792,42 @@ async fn real_sse_retry_keeps_tool_attempt_even_when_final_answer_is_plain_text(
     let provider = provider::new(env.config.clone()).unwrap();
     let (memory, dream) = env.memory(env.store.memory_db.clone()).await;
     let ledger = provider::cache_ledger(env.store.db.clone());
-    let worker = Worker::start(
-        DreamService::new(env.config.as_ref(), dream, provider.port.clone(), ledger).unwrap(),
-    )
-    .await;
+    let (observed, mut observations) = mpsc::unbounded_channel();
+    let tapped = Arc::new(ObservingProvider(provider.port.clone(), observed));
+    let worker =
+        Worker::start(DreamService::new(env.config.as_ref(), dream, tapped, ledger).unwrap()).await;
     let (files, _) = env.file(SID).await;
     let events = Arc::new(EventLog::default());
     let session = worker.session(SID, &files, &events);
     turn(&session, 6);
     let first = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    let Some(ObservedFrame::Tool(delta)) = timeout(WAIT, observations.recv()).await.unwrap() else {
+        panic!("expected a real tool delta before the truncated body");
+    };
+    assert_eq!(
+        (
+            delta.id.as_str(),
+            delta.name.as_str(),
+            delta.args_fragment.as_str()
+        ),
+        ("call-1", "Read", "{")
+    );
+    assert!(!delta.is_final);
+    assert!(requests.try_recv().is_err());
+    truncate.send(()).unwrap();
+    assert!(matches!(
+        timeout(WAIT, observations.recv()).await.unwrap(),
+        Some(ObservedFrame::Retry(FailureClass::Connect))
+    ));
     let second = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
     assert_eq!(first, second);
     assert_eq!(
         events.kind("aside_done").await.fields["tools_ignored"],
         json!([])
     );
+    let done = events.kind("aside_done").await;
+    assert_eq!(done.fields["content"], response);
+    assert_eq!(done.fields["stop_reason"], "stop");
     events.notice("记忆整理失败，未保存记录。").await;
     wait_for_metric(
         &worker.service,
@@ -1676,11 +1845,223 @@ async fn real_sse_retry_keeps_tool_attempt_even_when_final_answer_is_plain_text(
         json!([])
     );
     worker.finish().await;
+    assert!(requests.try_recv().is_err());
     provider.shutdown.shutdown().await.unwrap();
     memory.shutdown.shutdown().await.unwrap();
     env.store.shutdown.shutdown().await.unwrap();
     http_stop.cancel();
     timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn real_dream_distinguishes_clean_eof_and_verified_retries_from_tool_or_invalid_wire() {
+    let response = fixture()["response"].as_str().unwrap().to_owned();
+    let openai_text = |text: &str| {
+        let body = json!({"choices":[{"index":0,"delta":{"content":text}}]});
+        format!("data: {body}\n\n")
+    };
+    let stop = "data: {\"choices\":[{\"index\":0,\"finish_reason\":\"stop\"}]}\n\n";
+    let data_error = "data: {\"error\":{\"type\":\"overloaded_error\"}}\n\n";
+    let openai_eof =
+        |error: &str| openai_text(&response[..1]) + error + &openai_text(&response[1..]) + stop;
+    let anth_error = anthropic_event(
+        "error",
+        json!({"type":"error","error":{"type":"overloaded_error"}}),
+    );
+    let confirmed = anthropic_event(
+        "content_block_start",
+        json!({"type":"content_block_start","index":0,
+        "content_block":{"type":"tool_use","id":"call-r8","name":"Read","input":{"path":"fixture"}}}),
+    ) + &anthropic_event(
+        "content_block_stop",
+        json!({"type":"content_block_stop","index":0}),
+    );
+    let opaque = anthropic_event(
+        "content_block_start",
+        json!({"type":"content_block_start","index":0,
+        "content_block":{"type":"server_tool_use","id":"srvtoolu_fixture","name":"web_search","input":{}}}),
+    );
+    let cases = [
+        (
+            "openai-data-error-eof",
+            ProviderProtocol::OpenAi,
+            openai_eof(data_error),
+            1,
+            true,
+        ),
+        (
+            "openai-named-error-eof",
+            ProviderProtocol::OpenAi,
+            openai_eof(&format!("event: error\n{data_error}")),
+            1,
+            true,
+        ),
+        (
+            "openai-malformed-error",
+            ProviderProtocol::OpenAi,
+            "event: error\ndata: {\n\n".into(),
+            2,
+            false,
+        ),
+        (
+            "openai-malformed-data-eof",
+            ProviderProtocol::OpenAi,
+            openai_eof("data: {\n\n"),
+            1,
+            false,
+        ),
+        (
+            "anthropic-verified-error",
+            ProviderProtocol::Anthropic,
+            anthropic_start() + &anth_error,
+            2,
+            true,
+        ),
+        (
+            "anthropic-confirmed-tool-retry",
+            ProviderProtocol::Anthropic,
+            anthropic_start() + &confirmed + &anth_error,
+            2,
+            false,
+        ),
+        (
+            "anthropic-opaque-tool-retry",
+            ProviderProtocol::Anthropic,
+            anthropic_start() + &opaque + &anth_error,
+            2,
+            false,
+        ),
+    ];
+    for (case, protocol, first, attempts, save) in cases {
+        let (url, mut requests, http_stop, server) = start_endpoints(
+            response.clone(),
+            Some(FirstReply::Complete(StatusCode::OK, first)),
+        )
+        .await;
+        let url = if protocol == ProviderProtocol::Anthropic {
+            url.strip_suffix("/v1").unwrap().to_owned()
+        } else {
+            url
+        };
+        let env = Env::new(protocol_config(
+            json!(IDLE.as_secs_f64()),
+            url,
+            json!({"max_retries":1,"max_retry_delay":0,"timeout_first_chunk":2}),
+            protocol,
+        ))
+        .await;
+        let provider = provider::new(env.config.clone()).unwrap();
+        let (memory, dream) = env.memory(env.store.memory_db.clone()).await;
+        let (observed, mut observations) = mpsc::unbounded_channel();
+        let tapped = Arc::new(ObservingProvider(provider.port.clone(), observed));
+        let worker = Worker::start(
+            DreamService::new(
+                env.config.as_ref(),
+                dream,
+                tapped,
+                provider::cache_ledger(env.store.db.clone()),
+            )
+            .unwrap(),
+        )
+        .await;
+        let (files, _) = env.file(SID).await;
+        let events = Arc::new(EventLog::default());
+        let session = worker.session(SID, &files, &events);
+        turn(&session, 6);
+        let first = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        if attempts == 2 {
+            assert_eq!(
+                first,
+                timeout(WAIT, requests.recv()).await.unwrap().unwrap(),
+                "{case}"
+            );
+        }
+        let done = events.kind("aside_done").await;
+        assert_eq!(done.fields["content"], response, "{case}");
+        let reason = if protocol == ProviderProtocol::OpenAi {
+            "stop"
+        } else {
+            "end_turn"
+        };
+        assert_eq!(done.fields["stop_reason"], reason, "{case}");
+        assert_eq!(done.fields["tools_ignored"], json!([]), "{case}");
+        let (notice, outcome) = if save {
+            ("记忆整理已保存 2 条。", "saved")
+        } else {
+            ("记忆整理失败，未保存记录。", "invalid")
+        };
+        events.notice(notice).await;
+        wait_for_metric(
+            &worker.service,
+            &format!("wing_dream_finished_total{{outcome=\"{outcome}\"}} 1"),
+        )
+        .await;
+        let found = memory
+            .port
+            .query(Document::new(), &CancellationToken::new())
+            .await
+            .unwrap();
+        let items = found["items"].as_array().unwrap();
+        assert_eq!(items.len(), if save { 2 } else { 0 }, "{case}");
+        if save {
+            let mut texts = Vec::new();
+            for note in items {
+                let detail = memory
+                    .port
+                    .query(doc(json!({"id": note["id"]})), &CancellationToken::new())
+                    .await
+                    .unwrap();
+                assert_eq!(detail["model_name"], MODEL, "{case}");
+                assert_eq!(detail["message_uuid"], "final-assistant", "{case}");
+                texts.push((
+                    detail["summary"].as_str().unwrap().to_owned(),
+                    detail["content"].as_str().unwrap().to_owned(),
+                ));
+            }
+            texts.sort_unstable();
+            assert_eq!(
+                texts,
+                [
+                    ("opal setup".into(), "Instructions for opal setup".into()),
+                    (
+                        "zeolite policy".into(),
+                        "Instructions for zeolite policy".into()
+                    )
+                ],
+                "{case}"
+            );
+        }
+        worker.finish().await;
+        assert_eq!(events.count("aside_done"), 1, "{case}");
+        assert_eq!(events.count("aside_failed"), 0, "{case}");
+        assert!(requests.try_recv().is_err(), "{case}");
+        let mut retries = 0;
+        let mut final_tools = 0;
+        while let Ok(frame) = observations.try_recv() {
+            match frame {
+                ObservedFrame::Retry(class) => {
+                    assert_eq!(class, FailureClass::StreamError, "{case}");
+                    retries += 1;
+                }
+                ObservedFrame::Tool(delta) => {
+                    assert_eq!(delta.id, "call-r8", "{case}");
+                    assert!(delta.is_final, "{case}");
+                    final_tools += 1;
+                }
+            }
+        }
+        assert_eq!(retries, attempts - 1, "{case}");
+        assert_eq!(
+            final_tools,
+            usize::from(case == "anthropic-confirmed-tool-retry"),
+            "{case}"
+        );
+        provider.shutdown.shutdown().await.unwrap();
+        memory.shutdown.shutdown().await.unwrap();
+        env.store.shutdown.shutdown().await.unwrap();
+        http_stop.cancel();
+        timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+    }
 }
 
 #[tokio::test]
