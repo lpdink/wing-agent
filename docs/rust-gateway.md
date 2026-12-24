@@ -32,13 +32,22 @@ sha256sum "$RUST_GATEWAY"
 
 ## 2. 停写、备份、审查试验副本
 
+**执行第 2–4 节前先确认来源。** 只接受由原 Python 网关留下且从未经 Rust 写入的停机冷备，或全新合成的空数据根。先查备份来源和实际使用记录；仅有新 `ROOT`、缺少 `rust-used` 标记或目录看起来正常，均不能证明安全。
+
+若数据已交给 Rust、可能含未决记录，或来源说不清，停止本节。复制、改名和换 `ROOT` 都不能让它进入初始化。按第 5 节在实际原配对下停写、保全完整现场，用同版 `--check-cutback` 核对退出码及两根回执；需要恢复则让 Rust 结清后重检，或还原已核验的完整备份。即使检查通过，也走回切流程。
+
 1. 先在原环境结束正在执行的轮次，关闭客户端及自动启动任务，用原管理方式停止原网关。根据原环境实际端口确认监听已消失、对应进程已退出。停止对同一目录写入的其他工具。确认停写前不要复制。`wing stop` 返回或健康检查失败时，仍要等进程退出。
 2. 确认原进程实际使用的目录。`${WING_HOME:-$HOME/.wing}` 下含 `core/config.yaml`、`core/wing.db`、其他数据库和客户端配置。会话根默认是其 `core/sessions`，也可能由 `WING_SESSIONS_PATH` 指到外部。保留整个会话根（含 `.archive`、元数据、历史、外部化内容和附件）与工作区；数据库与同目录存在的 `-wal`、`-shm`、`-journal` 一起复制。检查并另存所有外置资源。先查明符号链接、挂载点和外部依赖；以下命令用于一个已审计、无嵌套挂载的工作区，以及默认或位于 Wing 根之外的会话目录。
-3. 在停写窗口，从原数据制作私有离线备份。以下三个源路径换成已核实的绝对路径。备份目录放在源树之外的私有卷，并保留源路径与备份的对应关系。副本可能含历史、密钥和内网地址，按敏感数据保管。
+3. 在停写窗口制作私有离线备份。确认来源后，将 `SOURCE_KIND` 填为 `python-only-cold`（仅 Python 写过的停机数据）或 `new-synthetic`（全新合成空根，例如只含试验配置）。以下三个源路径换成已核实的绝对路径。备份目录放在源树之外的私有卷，并保留源路径与备份的对应关系。副本可能含历史、密钥和内网地址，按敏感数据保管。
 
 ```bash
 set -euo pipefail
 umask 077
+SOURCE_KIND=''
+case "$SOURCE_KIND" in
+  python-only-cold|new-synthetic) ;;
+  *) echo '未确认来源，停止备份初始化并按第 5 节处理' >&2; exit 1 ;;
+esac
 SRC_WING=$(realpath -e '/原始/Wing根')
 SRC_SESSIONS=$(realpath -e '/原始/会话根')
 SRC_WORK=$(realpath -e '/原始/工作区')
@@ -61,18 +70,28 @@ printf '%s\n' "$SESSIONS_REL" > "$BACKUP/sessions-relative"
 diff -qr --no-dereference -- "$SRC_WING" "$BACKUP/wing"
 diff -qr --no-dereference -- "$SRC_SESSIONS" "$BACKUP/$SESSIONS_REL"
 diff -qr --no-dereference -- "$SRC_WORK" "$BACKUP/workspace"
-printf '%s\n' "$BACKUP"
+printf '%s\n' "$SOURCE_KIND" > "$BACKUP/source-kind"
+tar --sort=name --format=gnu --numeric-owner -C "$BACKUP" -cf - . | sha256sum > "$BACKUP.sha256"
+printf '%s\n' "$BACKUP" "$BACKUP.sha256"
 ```
 
-保留这份原始备份离线，需要试验时只把一份副本导入试验机。先完成隔离，再启动任何客户端或网关。下面的 `BACKUP` 指导入副本的绝对路径。`ROOT` 是私有试验目录，留存结果时请避开会自动清理的临时卷。
-
+离线保管原始备份及外置摘要。复核被导入的副本确实满足本节开头的来源要求，再填 `IMPORT_KIND`。摘要只验证副本与备份一致，`source-kind` 只记录备份时确认的来源。将备份及对应的 `.sha256` 副本放在试验机同一目录；下例填写备份目录的绝对路径。`ROOT` 是私有试验目录，留存结果时请避开会自动清理的临时卷。
 ```bash
 set -euo pipefail
 umask 077
+IMPORT_KIND=''
+case "$IMPORT_KIND" in
+  python-only-cold|new-synthetic) ;;
+  *) echo '未确认来源，停止导入并按第 5 节处理' >&2; exit 1 ;;
+esac
 BACKUP=$(realpath -e '/试验机/导入的备份')
+test "$IMPORT_KIND" = "$(cat -- "$BACKUP/source-kind")"
+tar --sort=name --format=gnu --numeric-owner -C "$BACKUP" -cf - . | sha256sum -c "$BACKUP.sha256"
 ROOT=$(mktemp -d)
 TRIAL=$ROOT/trial
 cp -a -- "$BACKUP" "$TRIAL"
+tar --sort=name --format=gnu --numeric-owner -C "$TRIAL" -cf - . | sha256sum -c "$BACKUP.sha256"
+printf '%s\n' "$IMPORT_KIND" > "$ROOT/source-kind"
 SESSIONS_REL=$(cat -- "$TRIAL/sessions-relative")
 case "$SESSIONS_REL" in
   wing/core/sessions)
@@ -295,8 +314,7 @@ PYTHON
 
 snapshot_tar() {
   test -d "$1" && test ! -L "$1" || return 1
-  tar --sort=name --format=gnu --numeric-owner --anchored \
-    --exclude='./wing/core/gateway.lock' --exclude='./sessions/.gateway.lock' -C "$1" -cf - .
+  tar --sort=name --format=gnu --numeric-owner -C "$1" -cf - .
 }
 
 verify_snapshot() {
@@ -360,9 +378,23 @@ stop_trial() {
 
 ## 4. 验证会话、写入和重启
 
+**首次 Python 启动前重新确认这一份 `trial` 的来源。** 它必须来自已核对的仅 Python 写过的冷备，或全新合成空根，而且导入后从未交给 Rust。再填 `FIRST_SOURCE`，与本次导入记录对应。若曾交给 Rust、可能有未决记录、来源不清或换过副本，保持停写并按第 5 节处理。`rust-used` 只阻止在同一试验目录重跑首次启动。
+
 选择已审计工作区中的普通短会话，或把 `SID` 留空新建合成会话。已有会话应在最近 100 条中有一条成功助手消息，其完整正文等于 `BASELINE_MARKER`；选足够短的会话，使本次追加后仍能比较完整的已采样前缀。下面先启动并确认 Python 进程，随后才允许新建会话。`live_wing` 只连接已核对的监听 PID，禁止单条命令隐式启动网关。
 
 ```bash
+FIRST_SOURCE=''
+case "$FIRST_SOURCE" in
+  python-only-cold|new-synthetic) ;;
+  *) echo '未确认来源，禁止首次启动 Python；按第 5 节处理' >&2; exit 1 ;;
+esac
+test "$FIRST_SOURCE" = "$(cat -- "$ROOT/source-kind")"
+if [ "$FIRST_SOURCE" = new-synthetic ]; then
+  FIRST_ENTRY=$(find -P "$WING_SESSIONS_PATH" -mindepth 1 -print -quit)
+  test -z "$FIRST_ENTRY"
+  test ! -e "$WING_HOME/core/wing.db"
+  test ! -L "$WING_HOME/core/wing.db"
+fi
 test ! -e "$EVIDENCE/rust-used"
 test ! -L "$EVIDENCE/rust-used"
 export WING_GATEWAY_CMD="$PY_GATEWAY"
@@ -396,7 +428,7 @@ cp -a -- "$TRIAL" "$ROOT/baseline"
 verify_snapshot "$ROOT/baseline"
 ```
 
-`baseline` 是首次 Rust 启动前、由已退出的 Python 网关写成的完整试验备份。将它与摘要留作只读。摘要只排除两个会被实例锁重写的状态文件，完整备份仍保留两份锁文件。切换后先比较历史，再用明确的 `Write` 工具完成一次试验文件写入。目标须原先不存在，回执、历史和磁盘上的内容都应一致。
+`baseline` 是首次 Rust 启动前、由已退出的 Python 网关写成的完整试验备份。将它与摘要留作只读。基线摘要覆盖完整快照，包括两份实例锁文件。切换后先比较历史，再用明确的 `Write` 工具完成一次试验文件写入。目标须原先不存在，回执、历史和磁盘上的内容都应一致。
 
 ```bash
 export WING_GATEWAY_CMD="$RUST_GATEWAY"
@@ -435,7 +467,7 @@ stop_trial
 
 ## 5. 回切 Python 或从备份还原
 
-Rust 使用过的数据，每次打开给 Python 前都要重新做离线原生检查。先结束旧轮次、退出 Rust 和 Python，关闭能自动重启的客户端和任务，并排除备份、SQLite 工具等其他直接写入者。用启动回执核对旧 PID 已退出，再确认端口空闲。空端口不代表数据已停写。检查、查看回执和启动 Python 之间保持独占，检查退出会释放实例锁。
+Rust 用过、可能有未决记录或来源不明的数据，每次交给 Python 前都要重新做离线原生检查。适用第 2 节限制时，保持实际原本配对的 `core` 和会话根，先在停写状态完整保全，再在这对根上按下文检查及恢复。试验函数只用于本例的路径。其他部署以原部署账号和真实绝对路径直接执行，例如 `WING_HOME=/实际/Wing根 WING_SESSIONS_PATH=/实际/会话根 "$RUST_GATEWAY" --check-cutback`。核对回执，使用同一配对交接。先结束旧轮次、退出 Rust 和 Python，关闭能自动重启的客户端和任务，并排除备份、SQLite 工具等其他直接写入者。用启动回执核对旧 PID 已退出，再确认端口空闲。空端口不代表数据已停写。检查、查看回执和启动 Python 之间保持独占，检查退出会释放实例锁。
 
 `check_cutback_trial` 直接执行同版 Rust ELF 的 `--check-cutback`，不启动网关、不监听、不修复业务数据，可能更新实例锁的占用元数据。两个根必须是本机真实目录且与切回启动使用的根相同。`WING_HOME` 指包含 `core` 的外层目录。实际部署未设置会话覆盖时，省略 `WING_SESSIONS_PATH` 的默认值是 `WING_HOME/core/sessions`；本例始终显式传入已审计的外置会话根。调用只带 `--check-cutback`，不要加端口等启动参数。
 
@@ -558,6 +590,21 @@ verify_python
 live_wing tail "$SID" -n 100 --json > "$EVIDENCE/python-restored.history.json"
 check_history anchor "$EVIDENCE/python-restored.history.json" "$BASELINE_MARKER" "$EVIDENCE/python-before.history.json"
 stop_trial
+```
+
+如果在最后一段的离线检查期间或之后中断，锁登记可能已变化。旧回执不能用于启动，完整摘要也不能忽略锁文件。保持停写，核对旧 PID 已退出，按下段保存整个中断副本，再从本节的换入备份步骤重新做完整验证和离线检查。可信 `baseline` 和已保全的 `result` 都应留在原处。
+
+```bash
+cd "$ROOT"
+require_free
+test -d "$ROOT/result" && test ! -L "$ROOT/result" || exit 1
+verify_snapshot "$ROOT/baseline"
+test -d "$TRIAL" && test ! -L "$TRIAL" || exit 1
+ATTEMPT=$(mktemp -d "$ROOT/restore-attempt.XXXXXXXX")
+snapshot_tar "$TRIAL" | sha256sum > "$ATTEMPT/snapshot.sha256"
+mv -T -- "$TRIAL" "$ATTEMPT/trial"
+snapshot_tar "$ATTEMPT/trial" | sha256sum -c "$ATTEMPT/snapshot.sha256"
+printf '中断副本保存在 %s\n' "$ATTEMPT"
 ```
 
 核对还原后的会话、文件与快照时点一致。保留原始离线备份、`result`、`baseline` 和私有证据。原环境需要灾难恢复时，先停所有写入者，保留当时的数据，再按原路径对应关系恢复整套停机备份，保持停写，用同版原生检查核对恢复后的实际根，只有匹配的成功回执才允许用原 Python 网关复开。检查拒绝的备份也保持停机。试验目录不用于覆盖原环境。
