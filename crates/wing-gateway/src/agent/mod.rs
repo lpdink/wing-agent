@@ -589,18 +589,28 @@ impl Runtime {
             self.report_unwritten_input(input, &error, cancel);
             return Err(error);
         }
-        let initial = match self
-            .commit_input(&input.context, &input.messages, true, cancel)
-            .await
-        {
+        let messages = Arc::new(std::mem::take(&mut input.messages));
+        let preparing = messages.clone();
+        let workspace = self.settings.workspace.clone();
+        let context = input.context.clone();
+        let prepared = compute(cancel, move || {
+            prepare_input(&context, &preparing, workspace.as_deref(), true)
+        })
+        .await;
+        let initial = match prepared {
+            Ok(prepared) => self.commit_input(&input.context, prepared, cancel).await,
+            Err(error) => Err(error),
+        };
+        let initial = match initial {
             Ok(initial) => initial,
             Err(error) => {
+                input.messages = Arc::into_inner(messages).expect("input preparation completed");
                 self.report_unwritten_input(input, &error, cancel);
                 return Err(error);
             }
         };
+        drop(messages);
         let mut just_compacted = self.publish_input(&input.context, initial).await?;
-        input.messages.clear();
         let context = input.context.clone();
         let mut overflow_recovered = false;
         loop {
@@ -670,7 +680,7 @@ impl Runtime {
                         let mut assistant = self
                             .prepare_assistant(&context, partial, &generation_settings)
                             .await?;
-                        let calls = std::mem::take(&mut assistant.calls);
+                        let calls: Arc<[_]> = std::mem::take(&mut assistant.calls).into();
                         let executions =
                             calls.iter().map(|_| Execution::interrupted(None)).collect();
                         self.commit_assistant(
@@ -694,7 +704,7 @@ impl Runtime {
             let mut assistant = self
                 .prepare_assistant(&context, generated, &generation_settings)
                 .await?;
-            let calls = std::mem::take(&mut assistant.calls);
+            let calls: Arc<[_]> = std::mem::take(&mut assistant.calls).into();
             if !assistant.text.is_empty() {
                 turn.result = std::mem::take(&mut assistant.text);
             }
@@ -710,7 +720,7 @@ impl Runtime {
                 }
             }
             let executions = self
-                .execute_batch(&context, &calls, &generation_settings, cancel)
+                .execute_batch(&context, calls.clone(), &generation_settings, cancel)
                 .await;
             let stopped = cancel.is_cancelled();
             if stopped {
@@ -768,9 +778,26 @@ impl Runtime {
         else {
             return Ok(false);
         };
-        let result = self
-            .commit_input(&input.context, batch.messages(), false, cancel)
-            .await;
+        let context = input.context.clone();
+        let workspace = self.settings.workspace.clone();
+        let stop = cancel.clone();
+        let (batch, prepared) = compute(&CancellationToken::new(), move || {
+            let prepared = check_cancel(&stop).and_then(|()| {
+                prepare_input(&context, batch.messages(), workspace.as_deref(), false)
+            });
+            Ok((batch, prepared))
+        })
+        .await
+        .map_err(|error| {
+            GatewayError::new(
+                ErrorKind::WriteUncertain,
+                format!("steer reservation could not be recovered: {error}"),
+            )
+        })?;
+        let result = match prepared {
+            Ok(prepared) => self.commit_input(&input.context, prepared, cancel).await,
+            Err(error) => Err(error),
+        };
         let disposition = match &result {
             Ok(_) => SteerDisposition::Committed,
             Err(error) if error.kind == ErrorKind::WriteUncertain => SteerDisposition::Uncertain,
@@ -798,48 +825,15 @@ impl Runtime {
     async fn commit_input(
         &mut self,
         context: &RequestContext,
-        messages: &[InboundMessage],
-        initial: bool,
+        prepared: PreparedInput,
         cancel: &CancellationToken,
     ) -> Result<InputEvents> {
         check_cancel(cancel)?;
-        if messages.is_empty() {
-            return Err(GatewayError::new(
-                ErrorKind::InvalidInput,
-                "invalid turn input batch size",
-            ));
-        }
-        for message in messages {
-            if message.context.session_id != context.session_id
-                || message.context.request_id.is_empty()
-                || message.tool_call_id.is_some()
-            {
-                return Err(GatewayError::new(
-                    ErrorKind::InvalidInput,
-                    "invalid ordinary input in turn batch",
-                ));
-            }
-        }
-        let owned = messages
-            .iter()
-            .map(|message| InboundMessage {
-                context: message.context.clone(),
-                content: message.content.clone(),
-                media: message.media.clone(),
-                tool_call_id: None,
-                origin_session_id: message.origin_session_id.clone(),
-                sender: message.sender,
-            })
-            .collect::<Vec<_>>();
-        let workspace = self.settings.workspace.clone();
-        let context_for_input = context.clone();
-        let (mut events, mut records, input_tokens) = compute(cancel, move || {
-            let (events, records) =
-                prepare_input(&context_for_input, &owned, workspace.as_deref(), initial)?;
-            let (_, tokens) = compact::project(&[Arc::new(records[0].clone())], None)?;
-            Ok((events, records, tokens))
-        })
-        .await?;
+        let PreparedInput {
+            mut events,
+            mut records,
+            tokens: input_tokens,
+        } = prepared;
         let cut = if self.can_call(0) {
             self.pending_cut(context, input_tokens, false, cancel)
                 .await?
@@ -1042,7 +1036,7 @@ impl Runtime {
         &mut self,
         context: &RequestContext,
         assistant: AssistantOutput,
-        calls: Vec<ToolCall>,
+        calls: Arc<[ToolCall]>,
         executions: Vec<Execution>,
         model: &ModelBinding,
         turn_cancel: &CancellationToken,
@@ -1328,12 +1322,34 @@ struct InputEvents {
     compacted: bool,
 }
 
+struct PreparedInput {
+    events: InputEvents,
+    records: Vec<Document>,
+    tokens: u64,
+}
+
 fn prepare_input(
     context: &RequestContext,
     messages: &[InboundMessage],
     workspace: Option<&Path>,
     initial: bool,
-) -> Result<(InputEvents, Vec<Document>)> {
+) -> Result<PreparedInput> {
+    if messages.is_empty() {
+        return Err(GatewayError::new(
+            ErrorKind::InvalidInput,
+            "invalid turn input batch size",
+        ));
+    }
+    if messages.iter().any(|message| {
+        message.context.session_id != context.session_id
+            || message.context.request_id.is_empty()
+            || message.tool_call_id.is_some()
+    }) {
+        return Err(GatewayError::new(
+            ErrorKind::InvalidInput,
+            "invalid ordinary input in turn batch",
+        ));
+    }
     let content = messages
         .iter()
         .map(|message| message.content.as_str())
@@ -1398,18 +1414,20 @@ fn prepare_input(
         })
         .collect();
     let started = initial.then(|| identified(event(context, "turn_started", Document::new())));
-    let records = std::iter::once(user)
+    let records: Vec<_> = std::iter::once(user)
         .chain(facts.iter().map(event_record))
         .collect();
-    Ok((
-        InputEvents {
+    let (_, tokens) = compact::project(&[Arc::new(records[0].clone())], None)?;
+    Ok(PreparedInput {
+        events: InputEvents {
             committed,
             facts,
             started,
             compacted: false,
         },
         records,
-    ))
+        tokens,
+    })
 }
 
 fn sender(input: &InboundMessage) -> &'static str {

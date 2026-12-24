@@ -25,7 +25,9 @@ use super::{
     Runtime, cancelled, check_cancel,
     control::{SessionControl, Waiter},
     elapsed_ms,
-    history::{Journal, event, identified, media_value, message_record, object, retryable_write},
+    history::{
+        Journal, compute, event, identified, media_value, message_record, object, retryable_write,
+    },
 };
 
 const INTERRUPTED: &str = "Tool call interrupted by user.";
@@ -428,6 +430,14 @@ impl Execution {
         }
     }
 
+    fn failed_preparation(error: GatewayError) -> Self {
+        let content = format!("Tool event could not be prepared: {error}");
+        Self {
+            failure: Some(error),
+            ..Self::rejected(content)
+        }
+    }
+
     pub(super) fn interrupted(hint: Option<String>) -> Self {
         let content = hint.map_or_else(
             || INTERRUPTED.to_owned(),
@@ -487,14 +497,13 @@ impl Runtime {
     pub(super) async fn execute_batch(
         &self,
         context: &RequestContext,
-        calls: &[ToolCall],
+        calls: Arc<[ToolCall]>,
         generation: &AgentSettings,
         cancel: &CancellationToken,
     ) -> Vec<Execution> {
         join_all(
-            calls
-                .iter()
-                .map(|call| self.execute_tool(context, call, generation, cancel)),
+            (0..calls.len())
+                .map(|index| self.execute_tool(context, calls.clone(), index, generation, cancel)),
         )
         .await
     }
@@ -502,7 +511,8 @@ impl Runtime {
     async fn execute_tool(
         &self,
         context: &RequestContext,
-        call: &ToolCall,
+        calls: Arc<[ToolCall]>,
+        index: usize,
         generation: &AgentSettings,
         cancel: &CancellationToken,
     ) -> Execution {
@@ -518,21 +528,70 @@ impl Runtime {
                 }
             };
         }
-        let _ = self.journal.publish(event(
-            context,
-            "tool_call",
-            object(json!({
-                "tool_call_id": call.id, "tool_name": call.name, "tool_args": call.arguments,
-            })),
-        ));
-        let model = &generation.model.model_name;
-        let mut execution = match self.prepare_tool(call) {
+        let call = &calls[index];
+        let event_context = context.clone();
+        let preparation_calls = calls.clone();
+        let tools = self.tools.clone();
+        let settle = CancellationToken::new();
+        let prepared = compute(&settle, move || {
+            let call = &preparation_calls[index];
+            let started = event(
+                &event_context,
+                "tool_call",
+                object(json!({
+                    "tool_call_id": call.id, "tool_name": call.name, "tool_args": call.arguments,
+                })),
+            );
+            Ok((started, Self::prepare_tool(&tools, call)))
+        })
+        .await;
+        let (started, prepared) = match prepared {
+            Ok(value) => value,
+            Err(error) => return Execution::failed_preparation(error),
+        };
+        let _ = self.journal.publish(started);
+        let execution = match prepared {
             Ok((definition, prepared)) => {
                 self.invoke(context, definition, prepared, generation, cancel)
                     .await
             }
             Err(reason) => Execution::rejected(reason),
         };
+        let event_context = context.clone();
+        let model = generation.model.model_name.clone();
+        let event_calls = calls.clone();
+        let execution = Arc::new(execution);
+        let result = execution.clone();
+        let events = compute(&settle, move || {
+            let call = &event_calls[index];
+            Ok([
+                result.result_event(&event_context, &model, call),
+                result.turn_event(&event_context, call),
+            ])
+        })
+        .await;
+        let mut execution = Arc::into_inner(execution).expect("tool event preparation completed");
+        match events {
+            Ok(events) => {
+                for event in events {
+                    if let Err(error) = self.journal.publish(event) {
+                        execution.failure.get_or_insert_with(|| {
+                            GatewayError::new(
+                                ErrorKind::Lagged,
+                                format!(
+                                    "tool {} result publication failed: {}",
+                                    call.id, error.detail
+                                ),
+                            )
+                        });
+                    }
+                }
+                execution.notified = true;
+            }
+            Err(error) => {
+                execution.failure.get_or_insert(error);
+            }
+        }
         let content = std::mem::take(&mut execution.output.content);
         match self.prepare_tool_result(context, content).await {
             Ok((live, record)) => {
@@ -544,28 +603,11 @@ impl Runtime {
                 execution.failure.get_or_insert(error);
             }
         }
-        for event in [
-            execution.result_event(context, model, call),
-            execution.turn_event(context, call),
-        ] {
-            if let Err(error) = self.journal.publish(event) {
-                execution.failure.get_or_insert_with(|| {
-                    GatewayError::new(
-                        ErrorKind::Lagged,
-                        format!(
-                            "tool {} result publication failed: {}",
-                            call.id, error.detail
-                        ),
-                    )
-                });
-            }
-        }
-        execution.notified = true;
         execution
     }
 
     fn prepare_tool(
-        &self,
+        tools: &[ToolDefinition],
         call: &ToolCall,
     ) -> std::result::Result<(ToolDefinition, ToolCall), String> {
         if let Some(error) = call
@@ -578,8 +620,7 @@ impl Runtime {
                 call.name
             ));
         }
-        let definition = self
-            .tools
+        let definition = tools
             .iter()
             .find(|tool| tool.effective_llm_name() == call.name)
             .ok_or_else(|| {

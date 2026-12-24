@@ -466,11 +466,11 @@ impl ToolExecutor for TestTools {
                     media: Vec::new(),
                 });
             }
-            "ask" | "ask_expire" => {
-                let time = if request.call.arguments["mode"] == "ask" {
-                    Duration::from_secs(10)
-                } else {
-                    Duration::ZERO
+            "ask" | "ask_expire" | "ask_long" => {
+                let time = match request.call.arguments["mode"].as_str() {
+                    Some("ask_long") => Duration::from_secs(86_401),
+                    Some("ask") => Duration::from_secs(10),
+                    _ => Duration::ZERO,
                 };
                 match request.feedback.ask(Ask {
                     tool_call_id: request.call.id.clone(), questions: vec![object(json!({"id":"answer", "header":"Answer", "question":"Continue?", "multiSelect":false, "options":[]}))], timeout: time,
@@ -497,6 +497,39 @@ impl ToolExecutor for TestTools {
                     _ = self.release.notified() => {},
                 }
                 "tool abandoned its own feedback wait".into()
+            }
+            "callback_fanout" => {
+                let callbacks = futures_util::future::join_all((0..17).map(|index| {
+                    request.events.emit(ToolEvent::Fact {
+                        kind: "diff_content".into(),
+                        fields: object(json!({
+                            "path": format!("file-{index}"), "new_text": index.to_string(),
+                            "old_start_line": 1, "new_start_line": 1,
+                        })),
+                    })
+                }))
+                .await;
+                for result in callbacks {
+                    result?;
+                }
+                "all callbacks confirmed".into()
+            }
+            "large_media" => {
+                let media = (0..17)
+                    .map(|index| MediaRef {
+                        id: format!("{index}-{}", "i".repeat(256)),
+                        mime: "m".repeat(257),
+                        bytes: 1,
+                        width: 1,
+                        height: 1,
+                        name: Some("n".repeat(1025)),
+                    })
+                    .collect();
+                return Ok(ToolOutput {
+                    content: "all media".into(),
+                    success: true,
+                    media,
+                });
             }
             "batch_gate" => {
                 self.entered.notify_one();

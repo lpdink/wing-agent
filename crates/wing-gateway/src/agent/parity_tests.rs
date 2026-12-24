@@ -385,3 +385,6 @@ async fn fallback_tail_beyond_the_old_row_and_byte_limits_is_confirmed() {
     assert_chain(&rows);
     assert_eq!(rows.last().unwrap()["parent_uuid"], tip);
 }
+
+#[path = "parity_bounds.rs"]
+mod bounds;

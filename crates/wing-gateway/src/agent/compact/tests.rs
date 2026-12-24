@@ -4258,3 +4258,230 @@ async fn configured_tool_spill_uses_character_threshold_and_unclamped_preview() 
         }
     }
 }
+
+#[tokio::test]
+async fn owner_settings_supersede_queued_changes_after_an_inflight_receipt() {
+    let fixture = Fixture::new(vec![]);
+    let stop = CancellationToken::new();
+    seed(&fixture.log, vec![storage_user("existing history", None)]).await;
+    let log = Arc::new(ObservedDisk::new(fixture.log.clone()));
+    let gate = Arc::new(Gate::default());
+    *log.reminder_gate.lock().unwrap() = Some(gate.clone());
+    let factory = factory_for(&fixture);
+    let mut agent = factory
+        .open_runtime(session(&fixture, log, settings()), None, &stop)
+        .await
+        .unwrap();
+    let control = agent.session_control();
+    let mut first = settings();
+    first.tool_refs.clear();
+    let a = control
+        .queue_configuration(
+            context("a"),
+            ConfigurationUpdate::Settings {
+                settings: Box::new(first.clone()),
+                rebind_tools: true,
+            },
+            stop.clone(),
+        )
+        .unwrap();
+    let writer = tokio::spawn(async move {
+        let result = agent.take_up_configuration().await;
+        (agent, result)
+    });
+    gate.wait().await;
+    let b = control
+        .queue_configuration(context("b"), ConfigurationUpdate::Resources, stop.clone())
+        .unwrap();
+    let c = control
+        .queue_configuration(context("c"), ConfigurationUpdate::Resources, stop.clone())
+        .unwrap();
+    let mut owner = settings();
+    owner.tool_refs = vec!["Edit".into()];
+    owner.system_prompt = "confirmed owner generation".into();
+    let prepared = control
+        .prepare_restriction(&first, owner, &stop)
+        .await
+        .unwrap();
+    let mut waiting = Box::pin(control.lock_owner_settings(&stop));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    gate.allow();
+    let (mut agent, result) = writer.await.unwrap();
+    result.unwrap();
+    a.confirmed().await.unwrap();
+    let serial = waiting.await.unwrap();
+    control.commit_owner_settings(context("owner"), prepared);
+    drop(serial);
+    for receipt in [b, c] {
+        assert_eq!(
+            receipt.confirmed().await.unwrap_err().kind,
+            ErrorKind::Conflict
+        );
+    }
+    agent.take_up_configuration().await.unwrap();
+    let installed = control.installed_configuration().unwrap();
+    assert_eq!(installed.executable_tools[0].effective_llm_name(), "Edit");
+    assert!(
+        installed
+            .resources
+            .system_prompt
+            .starts_with("confirmed owner generation")
+    );
+    let pending = control
+        .queue_configuration(
+            context("pending-close"),
+            ConfigurationUpdate::Resources,
+            stop,
+        )
+        .unwrap();
+    Box::new(agent).close().await.unwrap();
+    assert_eq!(
+        pending.confirmed().await.unwrap_err().kind,
+        ErrorKind::Unavailable
+    );
+    assert!(control.request_snapshot().is_err());
+}
+
+#[tokio::test]
+async fn compact_node_and_json_aux_can_independently_exceed_old_byte_limits() {
+    for (body, min_aux, max_node) in [
+        ("n".repeat(16 * 1024 * 1024 + 1), 0, usize::MAX),
+        (
+            "\u{1}".repeat(6 * 1024 * 1024),
+            32 * 1024 * 1024 + 1,
+            16 * 1024 * 1024,
+        ),
+    ] {
+        let fixture = Fixture::new(vec![text("<summary>ready</summary>")]);
+        let stop = CancellationToken::new();
+        let source = seed(
+            &fixture.log,
+            vec![
+                storage_user(&body, Some("user")),
+                storage_assistant("measurement", vec![], 100),
+            ],
+        )
+        .await;
+        let log = Arc::new(ObservedDisk::new(fixture.log.clone()));
+        let mut agent = factory_for(&fixture)
+            .open_runtime(session(&fixture, log.clone(), tiny_window()), None, &stop)
+            .await
+            .unwrap();
+        let context = context("compact-long-shape");
+        agent.prepare_window(&context, false, &stop).await.unwrap();
+        let pending = log.pending().await;
+        let content = pending["compact_content"].as_str().unwrap();
+        assert!(content.contains(&body));
+        assert!(content.len() <= max_node);
+        let encoded = tokio::fs::metadata(fixture.log.path.with_file_name("pending_compact.json"))
+            .await
+            .unwrap()
+            .len();
+        assert!(encoded >= min_aux as u64);
+        let cut = agent
+            .pending_cut(&context, 0, true, &stop)
+            .await
+            .unwrap()
+            .unwrap();
+        agent
+            .apply_pending(&context, cut, Vec::new(), &stop)
+            .await
+            .unwrap();
+        assert!(fixture.log.read_aux(AUX, &stop).await.unwrap().is_none());
+        let rows = fixture.log.all().await;
+        assert_eq!(&rows[..source.len()], source.as_slice());
+        assert!(
+            rows[source.len()]["content"]
+                .as_str()
+                .unwrap()
+                .contains(&body)
+        );
+        Box::new(agent).close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cold_pending_candidate_accepts_long_history_id_and_persists_the_cut() {
+    let fixture = Fixture::new(vec![]);
+    let stop = CancellationToken::new();
+    let mut first = storage_user("the original query", None);
+    first["uuid"] = json!("i".repeat(1025));
+    let rows = seed(
+        &fixture.log,
+        vec![first, storage_assistant("old flow", vec![], 100)],
+    )
+    .await;
+    fixture
+        .log
+        .write_aux(AUX, aux_for(&rows[..1], "candidate loaded"), &stop)
+        .await
+        .unwrap();
+    let mut agent = factory_for(&fixture)
+        .open_runtime(
+            session(&fixture, fixture.log.clone(), tiny_window()),
+            None,
+            &stop,
+        )
+        .await
+        .unwrap();
+    let context = context("accept-long-uuid");
+    let cut = agent
+        .pending_cut(&context, 0, true, &stop)
+        .await
+        .unwrap()
+        .unwrap();
+    agent
+        .apply_pending(&context, cut, Vec::new(), &stop)
+        .await
+        .unwrap();
+    assert!(fixture.log.read_aux(AUX, &stop).await.unwrap().is_none());
+    let physical = fixture.log.all().await;
+    assert!(physical.iter().any(|row| {
+        row.get("content")
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.contains("candidate loaded"))
+    }));
+    Box::new(agent).close().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "loads seventeen independent 16 MiB pending candidates; run with --ignored"]
+async fn resident_pending_compaction_candidates_cross_the_old_global_budget() {
+    let stop = CancellationToken::new();
+    let mut agents = Vec::new();
+    for index in 0..17 {
+        let fixture = Fixture::new(vec![]);
+        let rows = seed(&fixture.log, vec![storage_user("before compact", None)]).await;
+        let summary = "c".repeat(16 * 1024 * 1024 - 64);
+        fixture
+            .log
+            .write_aux(AUX, aux_for(&rows, &summary), &stop)
+            .await
+            .unwrap();
+        let mut session = session(&fixture, fixture.log.clone(), tiny_window());
+        session.session_id = format!("resident-candidate-{index}");
+        let context = RequestContext {
+            session_id: session.session_id.clone(),
+            ..context("load-candidate")
+        };
+        let agent = factory_for(&fixture)
+            .open_runtime(session, None, &stop)
+            .await
+            .unwrap();
+        agents.push((agent, context, fixture));
+    }
+    for (agent, context, _) in &mut agents {
+        assert_eq!(
+            agent.pending_cut(context, 0, true, &stop).await.unwrap(),
+            Some(1)
+        );
+    }
+    for (mut agent, context, fixture) in agents {
+        agent
+            .apply_pending(&context, 1, Vec::new(), &stop)
+            .await
+            .unwrap();
+        assert!(fixture.log.read_aux(AUX, &stop).await.unwrap().is_none());
+        Box::new(agent).close().await.unwrap();
+    }
+}

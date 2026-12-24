@@ -202,10 +202,15 @@ pub(super) async fn run(
         events,
     } = input;
     let purpose = purpose.unwrap_or_else(|| BTW.into());
-    let question = question.trim_matches(python_space);
-    if question.is_empty() {
-        return Err(invalid("aside question must not be empty"));
-    }
+    let tail_purpose = purpose.clone();
+    let question = compute(&CancellationToken::new(), move || {
+        let question = question.trim_matches(python_space);
+        if question.is_empty() {
+            return Err(invalid("aside question must not be empty"));
+        }
+        Ok(tail(&tail_purpose, question))
+    })
+    .await?;
     if !valid_id(&context.request_id) {
         return Err(invalid(
             "request_id must be 1–64 ASCII letters, digits, underscores or hyphens",
@@ -244,7 +249,7 @@ pub(super) async fn run(
         tail: Some(ModelMessage {
             uuid: None,
             content: ModelContent::User {
-                text: tail(&events.purpose, question),
+                text: question,
                 media: Vec::new(),
                 origin_session_id: None,
             },
