@@ -1,4 +1,4 @@
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc};
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -12,7 +12,7 @@ use crate::boundary::{
     model::{CachePart, ContentBlock, ToolCall},
     provider::{
         CacheObservation, ModelFrame, ModelLease, ModelProgress, ModelRequest, ProviderCall,
-        ProviderFrame, RetryNotice, StreamSnapshot, Usage,
+        ProviderFrame, RetryNotice, StreamSnapshot, Usage, wait_retry,
     },
 };
 
@@ -198,6 +198,7 @@ impl Runtime {
                     policy
                 }
             };
+            policy.check_initial()?;
             self.prepare_leased_window(
                 context,
                 std::mem::take(&mut just_compacted),
@@ -249,7 +250,7 @@ impl Runtime {
                 ),
                 Generation::MaxTurns => unreachable!("only the retry loop checks the turn limit"),
             };
-            if attempt >= policy.max_retries {
+            if u64::from(attempt) >= policy.max_retries {
                 self.discard_terminal_draft(context, provider_attempt).await;
                 if let Some(owner) = &self.compaction.owner {
                     owner.generation_retry(true);
@@ -261,7 +262,7 @@ impl Runtime {
             }
             self.reset_provider_draft(context, provider_attempt).await?;
             check_cancel(cancel)?;
-            let delay = policy.delay_after(attempt + 1);
+            let delay = policy.delay_after(attempt + 1)?;
             self.publish_delta(event(
                 context,
                 "notice",
@@ -273,10 +274,10 @@ impl Runtime {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Ok(Generation::Interrupted { partial: Generated::default(), terminal_error: None }),
-                _ = tokio::time::sleep(delay) => {},
+                _ = wait_retry(delay) => {},
             }
         }
-        unreachable!("retry budget has at least one attempt")
+        unreachable!("retry policy stops at the budget or the Python float conversion boundary")
     }
 
     pub(super) async fn discard_terminal_draft(
@@ -692,8 +693,7 @@ pub(super) fn transport_retry_fields(notice: &RetryNotice) -> Document {
     )
 }
 
-fn retry_fields(problem: &str, attempt: u32, max_attempts: u32, delay: Duration) -> Document {
-    let retry_in_s = delay.as_secs_f64();
+fn retry_fields(problem: &str, attempt: u32, max_attempts: u64, retry_in_s: f64) -> Document {
     object(json!({
         "level": "warning", "message": format!("{problem} Retrying in {retry_in_s} seconds."),
         "attempt": attempt, "max_attempts": max_attempts, "retry_in_s": retry_in_s,

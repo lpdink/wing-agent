@@ -3,6 +3,7 @@
 mod catalog;
 pub mod fleet;
 mod input;
+pub(crate) mod provider_values;
 mod resources;
 mod routes;
 mod snapshot;
