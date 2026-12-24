@@ -1,6 +1,6 @@
-use std::{future::Future, path::PathBuf, sync::Arc, time::Duration};
+use std::{future::Future, path::PathBuf, result, sync::Arc, time::Duration};
 
-use regex::RegexBuilder;
+use regex_automata::{meta::Regex, util::syntax};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -48,10 +48,10 @@ pub(super) async fn execute(
         let config = config.clone();
         let safe = state
             .blocking(cancel, move || {
-                Ok(allowed(
+                allowed(
                     &command_for_check,
                     config.effective().get("safe_command_patterns"),
-                ))
+                )
             })
             .await?;
         if !safe {
@@ -177,40 +177,83 @@ pub(super) async fn execute(
     })
 }
 
-pub(super) fn allowed(command: &str, patterns: Option<&Value>) -> bool {
-    patterns.and_then(Value::as_array).into_iter().flatten().any(|value| {
-        let Some(pattern) = value.as_str() else { return false; };
-        if !pattern.contains(['.', '^', '$', '*', '+', '?', '{', '}', '[', ']', '\\', '|', '(', ')']) {
-            return command.contains(pattern);
+pub(super) fn allowed(command: &str, patterns: Option<&Value>) -> ToolResult<bool> {
+    let patterns = patterns.and_then(Value::as_array).into_iter().flatten();
+    for (index, value) in patterns.enumerate() {
+        let Some(pattern) = value.as_str() else {
+            continue;
+        };
+        if !pattern.contains([
+            '.', '^', '$', '*', '+', '?', '{', '}', '[', ']', '\\', '|', '(', ')',
+        ]) {
+            if command.contains(pattern) {
+                return Ok(true);
+            }
+            continue;
         }
         if command.bytes().any(|byte| (0x1c..=0x1f).contains(&byte)) {
-            return false;
+            continue;
         }
         let (flags, body) = global_flags(pattern);
-        if flags.is_empty() && command.is_ascii() && body.is_ascii()
+        if flags.is_empty()
+            && command.is_ascii()
+            && body.is_ascii()
             && let Some(matched) = literal_lookaround(command, body)
         {
-            return matched;
+            if matched {
+                return Ok(true);
+            }
+            continue;
         }
         let ascii = command.is_ascii() && body.is_ascii();
-        if (!ascii && flags.contains('i')) || !supported_pattern(body, ascii) {
-            tracing::warn!("safe_command_patterns entry is outside the supported Python regex subset");
-            return false;
-        }
-        let body = end_anchor(body);
-        match RegexBuilder::new(&body)
-            .case_insensitive(flags.contains('i'))
-            .multi_line(flags.contains('m'))
-            .dot_matches_new_line(flags.contains('s'))
-            .size_limit(256 * 1024)
-            .build()
-        {
-            Ok(regex) => regex.is_match(command),
-            Err(_) => {
-                tracing::warn!("unsupported safe_command_patterns entry, requiring confirmation unless another pattern matches");
-                false
+        let invalid = |error: &str| {
+            rejected(format!(
+                "Bash: safe_command_patterns entry {}: {error}",
+                index + 1
+            ))
+        };
+        let depth = match pattern_depth(body, ascii).map_err(invalid)? {
+            Some(depth) if ascii || !flags.contains('i') => depth,
+            _ => {
+                tracing::warn!(
+                    "safe_command_patterns entry is outside the supported Python regex subset"
+                );
+                continue;
             }
+        };
+        let body = end_anchor(body);
+        if compile_pattern(&body, flags, depth)
+            .map_err(|reason| invalid(&reason))?
+            .is_match(command)
+        {
+            return Ok(true);
         }
+    }
+    Ok(false)
+}
+
+fn compile_pattern(body: &str, flags: &str, depth: usize) -> result::Result<Regex, String> {
+    let syntax = syntax::Config::new()
+        .case_insensitive(flags.contains('i'))
+        .multi_line(flags.contains('m'))
+        .dot_matches_new_line(flags.contains('s'))
+        // The pattern length bounds AST depth, so only the parser's representation can overflow.
+        .nest_limit(u32::try_from(body.len()).unwrap_or(u32::MAX));
+    // Thompson compilation recurses through groups, repetitions, concatenations and alternatives.
+    let stack_bytes = depth
+        .saturating_add(1)
+        .saturating_mul(16 * 1024)
+        .saturating_add(64 * 1024);
+    stacker::maybe_grow(stack_bytes, stack_bytes, || {
+        Regex::builder()
+            .configure(Regex::config().nfa_size_limit(None))
+            .syntax(syntax)
+            .build(body)
+            .map_err(|error| match error.syntax_error() {
+                Some(regex_syntax::Error::Parse(error)) => error.kind().to_string(),
+                Some(regex_syntax::Error::Translate(error)) => error.kind().to_string(),
+                _ => error.to_string(),
+            })
     })
 }
 
@@ -292,24 +335,43 @@ fn global_flags(pattern: &str) -> (&str, &str) {
     }
 }
 
-fn supported_pattern(pattern: &str, ascii: bool) -> bool {
+fn pattern_depth(pattern: &str, ascii: bool) -> result::Result<Option<usize>, &'static str> {
     let mut chars = pattern.bytes().peekable();
     let mut repeat = false;
+    let mut assertion = false;
+    let mut depth = 0usize;
+    let mut max_depth = 0;
     while let Some(ch) = chars.next() {
+        let previous_assertion = assertion;
+        assertion = matches!(ch, b'^' | b'$');
         match ch {
-            b'\\' if !valid_escape(chars.next(), false, ascii) => return false,
-            b'[' if !valid_class(&mut chars, ascii) => return false,
-            b'(' if chars.next_if_eq(&b'?').is_some() && !valid_group(&mut chars, ascii) => {
-                return false;
+            b'\\' => {
+                let escape = chars.next();
+                if !valid_escape(escape, false, ascii) {
+                    return Ok(None);
+                }
+                assertion = matches!(escape, Some(b'A' | b'Z' | b'b' | b'B'));
             }
-            b'*' | b'+' | b'?' | b'{' if repeat => return false,
-            b'{' if !valid_count(&mut chars) => return false,
-            b']' | b'}' => return false,
+            b'[' if !valid_class(&mut chars, ascii)? => return Ok(None),
+            b'(' => {
+                if chars.next_if_eq(&b'?').is_some() && !valid_group(&mut chars, ascii) {
+                    return Ok(None);
+                }
+                depth += 1;
+                max_depth = max_depth.max(depth);
+            }
+            b')' => depth = depth.saturating_sub(1),
+            b'*' | b'+' | b'?' | b'{' if repeat => return Ok(None),
+            b'{' if !valid_count(&mut chars)? => return Ok(None),
+            b'*' | b'+' | b'?' | b'{' if previous_assertion => {
+                return Err("nothing to repeat after a zero-width assertion");
+            }
+            b']' | b'}' => return Ok(None),
             _ => {}
         }
         repeat = matches!(ch, b'*' | b'+' | b'?' | b'{');
     }
-    true
+    Ok(Some(max_depth))
 }
 
 fn end_anchor(pattern: &str) -> std::borrow::Cow<'_, str> {
@@ -351,31 +413,51 @@ fn valid_escape(escaped: Option<u8>, in_class: bool, ascii: bool) -> bool {
     }
 }
 
-fn valid_class(chars: &mut std::iter::Peekable<impl Iterator<Item = u8>>, ascii: bool) -> bool {
+fn valid_class(
+    chars: &mut std::iter::Peekable<impl Iterator<Item = u8>>,
+    ascii: bool,
+) -> result::Result<bool, &'static str> {
     chars.next_if_eq(&b'^');
     let mut nonempty = false;
     while let Some(ch) = chars.next() {
         match ch {
-            b']' => return nonempty,
-            b'[' => return false,
-            b'\\' if !valid_escape(chars.next(), true, ascii) => return false,
-            b'&' | b'-' | b'~' if chars.peek() == Some(&ch) => return false,
+            b']' => return Ok(nonempty),
+            b'[' => return Ok(false),
+            b'\\' if !valid_escape(chars.next(), true, ascii) => return Ok(false),
+            b'&' | b'-' | b'~' if chars.peek() == Some(&ch) => return Ok(false),
             _ => {}
         }
         nonempty = true;
     }
-    false
+    Err("unterminated character set")
 }
 
-fn valid_count(chars: &mut std::iter::Peekable<impl Iterator<Item = u8>>) -> bool {
-    if chars.next_if(u8::is_ascii_digit).is_none() {
-        return false;
+fn valid_count(
+    chars: &mut std::iter::Peekable<impl Iterator<Item = u8>>,
+) -> result::Result<bool, &'static str> {
+    fn count_fits(chars: &mut std::iter::Peekable<impl Iterator<Item = u8>>) -> Option<bool> {
+        let first = chars.next_if(u8::is_ascii_digit)?;
+        let mut count = u32::from(first - b'0');
+        while let Some(digit) = chars.next_if(u8::is_ascii_digit) {
+            count = count
+                .saturating_mul(10)
+                .saturating_add(u32::from(digit - b'0'));
+        }
+        // CPython reserves MAXREPEAT (u32::MAX) for an unbounded upper end.
+        Some(count < u32::MAX)
     }
-    while chars.next_if(u8::is_ascii_digit).is_some() {}
-    if chars.next_if_eq(&b',').is_some() {
-        while chars.next_if(u8::is_ascii_digit).is_some() {}
+
+    let Some(min_fits) = count_fits(chars) else {
+        return Ok(false);
+    };
+    let max_fits = chars.next_if_eq(&b',').is_none() || count_fits(chars).unwrap_or(true);
+    if chars.next() != Some(b'}') {
+        return Ok(false);
     }
-    chars.next() == Some(b'}')
+    if !min_fits || !max_fits {
+        return Err("repetition count exceeds Python's MAXREPEAT");
+    }
+    Ok(true)
 }
 
 async fn confirm(

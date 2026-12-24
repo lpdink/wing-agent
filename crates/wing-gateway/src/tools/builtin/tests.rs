@@ -3224,10 +3224,13 @@ fn literal_lookaround_matches_base_without_permitting_uncertain_rules() {
     use super::bash::allowed;
     let long = "x".repeat(4097);
     let literal = json!([long]);
-    assert!(allowed(&format!("printf {long}"), Some(&literal)));
-    assert!(!allowed(
-        &format!("printf {}y", &long[..4096]),
-        Some(&literal)
+    assert!(matches!(
+        allowed(&format!("printf {long}"), Some(&literal)),
+        Ok(true)
+    ));
+    assert!(matches!(
+        allowed(&format!("printf {}y", &long[..4096]), Some(&literal)),
+        Ok(false)
     ));
     for (rule, yes, no) in [
         (r"^printf (?=yes$)yes$", "printf yes", "printf yes; :"),
@@ -3237,8 +3240,14 @@ fn literal_lookaround_matches_base_without_permitting_uncertain_rules() {
         (r"(?<=a)aba", "aaba", "aba"),
     ] {
         let rules = json!([rule]);
-        assert!(allowed(yes, Some(&rules)), "{rule} / {yes}");
-        assert!(!allowed(no, Some(&rules)), "{rule} / {no}");
+        assert!(
+            matches!(allowed(yes, Some(&rules)), Ok(true)),
+            "{rule} / {yes}"
+        );
+        assert!(
+            matches!(allowed(no, Some(&rules)), Ok(false)),
+            "{rule} / {no}"
+        );
     }
     for rule in [
         "^printf (?=yes.*)",
@@ -3246,7 +3255,10 @@ fn literal_lookaround_matches_base_without_permitting_uncertain_rules() {
         "(?<=yes|no)ok",
         "(?<=[a-z])ok",
     ] {
-        assert!(!allowed("printf yesok", Some(&json!([rule]))));
+        assert!(matches!(
+            allowed("printf yesok", Some(&json!([rule]))),
+            Ok(false)
+        ));
     }
 }
 
@@ -3707,12 +3719,61 @@ fn verified_bash_regex_branches_accept_long_patterns_and_inputs() {
     let repeated = "x".repeat(4097);
     let command = format!("printf {repeated}");
     let regex = json!([format!("^printf {repeated}$")]);
-    assert!(allowed(&command, Some(&regex)));
-    assert!(!allowed(&format!("{command}y"), Some(&regex)));
+    assert!(matches!(allowed(&command, Some(&regex)), Ok(true)));
+    assert!(matches!(
+        allowed(&format!("{command}y"), Some(&regex)),
+        Ok(false)
+    ));
     let lookaround = json!([r"^printf (?=yes)yes"]);
     let suffix = "x".repeat(64 * 1024);
-    assert!(allowed(&format!("printf yes{suffix}"), Some(&lookaround)));
-    assert!(!allowed(&format!("printf no{suffix}"), Some(&lookaround)));
+    assert!(matches!(
+        allowed(&format!("printf yes{suffix}"), Some(&lookaround)),
+        Ok(true)
+    ));
+    assert!(matches!(
+        allowed(&format!("printf no{suffix}"), Some(&lookaround)),
+        Ok(false)
+    ));
+}
+
+#[test]
+fn bash_whitelist_accepts_large_compiled_and_deep_patterns() {
+    use super::bash::allowed;
+
+    let repeated = json!([r"^printf yes(?:[xy]{500000})?$"]);
+    assert!(matches!(allowed("printf yes", Some(&repeated)), Ok(true)));
+    assert!(matches!(allowed("printf no", Some(&repeated)), Ok(false)));
+    assert!(matches!(allowed("printf yesx", Some(&repeated)), Ok(false)));
+
+    let nested = json!([format!(
+        "^printf {}yes{}$",
+        "(".repeat(300),
+        ")".repeat(300)
+    )]);
+    assert!(matches!(allowed("printf yes", Some(&nested)), Ok(true)));
+    assert!(matches!(allowed("printf no", Some(&nested)), Ok(false)));
+}
+
+#[test]
+fn malformed_bash_whitelist_rules_report_an_error_in_evaluation_order() {
+    use super::bash::allowed;
+
+    for (invalid, reason) in [
+        (r"^printf [", "unterminated character set"),
+        (r"^printf [z-a]", "range"),
+        (r"^printf y{3,2}", "range"),
+        (r"^printf y{4294967295}", "MAXREPEAT"),
+        (r"^printf yes(?:[xy]{500000})?$*", "nothing to repeat"),
+        (r"^printf yes\b{1,2}", "nothing to repeat"),
+    ] {
+        let patterns = json!([invalid, "printf yes"]);
+        let Err(Failure::Tool(error)) = allowed("printf yes", Some(&patterns)) else {
+            panic!("expected a tool error for {invalid}");
+        };
+        assert!(error.contains(reason), "{error}");
+        let patterns = json!(["printf yes", invalid]);
+        assert!(matches!(allowed("printf yes", Some(&patterns)), Ok(true)));
+    }
 }
 
 #[cfg(unix)]
