@@ -244,3 +244,19 @@ async fn session_media_projection_preserves_names_and_supplies_the_public_null()
     assert_eq!(get["messages"], refresh.fields["messages"]);
     assert!(!stored["media"][0].as_object().unwrap().contains_key("name"));
 }
+
+#[tokio::test]
+async fn branch_projection_keeps_all_targets_above_the_previous_byte_limit() {
+    let content = "🚀".repeat(100);
+    let state = state(vec![content.clone(); 50_000]).await;
+    let snapshot = Snapshot::capture_read(&state);
+    let branches = snapshot.branches(&CancellationToken::new()).unwrap();
+    assert!(serde_json::to_vec(&branches).unwrap().len() > 16 * 1024 * 1024);
+    let targets = branches["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 50_001);
+    for (index, target) in targets[..50_000].iter().enumerate() {
+        assert_eq!(target["uuid"], format!("message-{index}"));
+        assert_eq!(target["content"], content);
+    }
+    assert_eq!(targets[50_000]["uuid"], "current");
+}
