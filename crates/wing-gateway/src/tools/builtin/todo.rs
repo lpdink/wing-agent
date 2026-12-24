@@ -1,6 +1,5 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
-use indexmap::IndexMap;
 use serde_json::Value;
 
 use super::{
@@ -8,10 +7,7 @@ use super::{
     python_space, python_string, python_text, python_truthy, rejected,
 };
 
-pub(super) type Sessions = IndexMap<String, Vec<Item>>;
-const SESSION_CAPACITY: usize = 1024;
-const MAX_TODOS: usize = 256;
-const MAX_TEXT: usize = 1024;
+pub(super) type Sessions = HashMap<String, Arc<[Item]>>;
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Status {
@@ -33,9 +29,6 @@ pub(super) fn execute(
     cancel: &CancellationToken,
 ) -> ToolResult<ToolOutput> {
     let raw = args.array("todos");
-    if raw.len() > MAX_TODOS {
-        return Err(rejected("TodoWrite accepts at most 256 items"));
-    }
     let mut warnings = Vec::new();
     let mut items = Vec::new();
     for (i, item) in raw.iter().enumerate() {
@@ -67,9 +60,6 @@ pub(super) fn execute(
             .map(|text| text.trim_matches(python_space))
             .filter(|text| !text.is_empty())
             .unwrap_or(content);
-        if content.len() > MAX_TEXT || active.len() > MAX_TEXT {
-            return Err(rejected("TodoWrite item text exceeds 1024 bytes"));
-        }
         items.push(Item {
             content: content.into(),
             status,
@@ -113,32 +103,31 @@ pub(super) fn execute(
         "Todos have been updated successfully.".into()
     };
     let session = &request.context.session_id;
-    let batch = {
+    let items: Arc<[Item]> = items.into();
+    let previous = {
         let mut sessions = state.todos.lock().unwrap();
         check_cancel(cancel)?;
-        let old = sessions.shift_remove(session).unwrap_or_default();
-        let previous: HashMap<_, _> = old
-            .iter()
-            .map(|item| (item.content.as_str(), item.status))
-            .collect();
-        let batch = items
-            .iter()
-            .filter(|item| {
-                item.status == Status::Completed
-                    && matches!(
-                        previous.get(item.content.as_str()),
-                        Some(Status::Pending | Status::Active)
-                    )
-            })
-            .count();
-        if !all_done {
-            if sessions.len() >= SESSION_CAPACITY {
-                sessions.shift_remove_index(0);
-            }
-            sessions.insert(session.clone(), items);
+        if all_done {
+            sessions.remove(session)
+        } else {
+            sessions.insert(session.clone(), items.clone())
         }
-        batch
     };
+    let statuses: HashMap<_, _> = previous
+        .iter()
+        .flat_map(|items| items.iter())
+        .map(|item| (item.content.as_str(), item.status))
+        .collect();
+    let batch = items
+        .iter()
+        .filter(|item| {
+            item.status == Status::Completed
+                && matches!(
+                    statuses.get(item.content.as_str()),
+                    Some(Status::Pending | Status::Active)
+                )
+        })
+        .count();
     if !warnings.is_empty() {
         result.push_str(&format!(" {}", warnings.join("; ")));
     }

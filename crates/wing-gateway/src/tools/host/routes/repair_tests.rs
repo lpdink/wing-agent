@@ -1,13 +1,18 @@
-use std::{fs, path::PathBuf, time::Instant};
+use std::{
+    fs,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use axum::body::to_bytes;
+use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
 use crate::boundary::{config::Paths, storage::SessionStore, tools::ToolHosts};
 use crate::storage::Storage;
 
-use super::super::tests::{Settings, channel, json_response, request, response, uri};
+use super::super::tests::{Fixture, Settings, channel, json_response, request, response, uri};
 use super::*;
 
 const FILES: &str = "/api/session/files?session_id=fixture&name=data.bin";
@@ -162,7 +167,6 @@ async fn http_capacity_accepts_file_and_media_above_256_mib_with_real_storage() 
         .collect::<String>();
     assert_eq!(total, media_bytes);
     assert_eq!(actual, id);
-    assert_eq!(state.media_reads.available_permits(), MEDIA_READ_SLOTS);
     eprintln!(
         "http_capacity: GIF={media_bytes} bytes; write and verified download in {:?}",
         started.elapsed()
@@ -229,12 +233,12 @@ async fn http_capacity_workspace_pages_keep_exact_total_and_stable_deep_order() 
 }
 
 #[tokio::test]
-async fn http_capacity_leaves_sdk_control_available_while_uploads_and_listings_are_saturated() {
+async fn http_upload_and_listing_pass_old_caps_while_independent_work_is_held() {
     let (dir, storage, state) = setup().await;
     let router = router(state.clone());
     let limit = Duration::from_secs(3);
     let mut uploads = Vec::new();
-    for _ in 0..UPLOAD_SLOTS {
+    for _ in 0..5 {
         let (ready, polled) = tokio::sync::oneshot::channel();
         let body = Body::from_stream(futures_util::stream::once(async {
             let _ = ready.send(());
@@ -247,13 +251,13 @@ async fn http_capacity_leaves_sdk_control_available_while_uploads_and_listings_a
     }
     let mut releases = Vec::new();
     let mut listings = Vec::new();
-    for _ in 0..WORKSPACE_LIST_SLOTS {
+    for _ in 0..5 {
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let (ready, started) = tokio::sync::oneshot::channel();
         let dir = dir.path().to_owned();
         let work = state.clone();
         listings.push(tokio::spawn(async move {
-            work.blocking(&work.workspace_lists, "workspace listing", move || {
+            work.workspace_io(move || {
                 let mut entries = fs::read_dir(dir).unwrap();
                 assert!(entries.next().is_some());
                 ready.send(()).unwrap();
@@ -266,20 +270,27 @@ async fn http_capacity_leaves_sdk_control_available_while_uploads_and_listings_a
         releases.push(release);
         tokio::time::timeout(limit, started).await.unwrap().unwrap();
     }
-    let mut excess = request("POST", FILES, Body::empty());
-    excess
-        .headers_mut()
-        .insert(header::CONTENT_LENGTH, "268435457".parse().unwrap());
-    let error = json_response(&router, excess, 503).await;
-    assert_eq!(error["detail"], "session upload capacity exhausted");
+    let file = tokio::time::timeout(
+        limit,
+        json_response(&router, request("POST", FILES, "independent upload"), 200),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read(file["file"]["path"].as_str().unwrap()).unwrap(),
+        b"independent upload"
+    );
     let list = uri(
         "/api/workspace/list",
         &[("path", dir.path().to_str().unwrap())],
     );
-    assert_eq!(
-        json_response(&router, request("GET", &list, Body::empty()), 503).await["detail"],
-        "workspace listing capacity exhausted"
-    );
+    let listing = tokio::time::timeout(
+        limit,
+        json_response(&router, request("GET", &list, Body::empty()), 200),
+    )
+    .await
+    .unwrap();
+    assert!(listing["total"].as_u64().unwrap() > 0);
     let (writer, _queue) = channel(1);
     state.host.attach("sdk", writer).unwrap();
     let mut register = request(
@@ -303,7 +314,7 @@ async fn http_capacity_leaves_sdk_control_available_while_uploads_and_listings_a
     .unwrap();
     assert_eq!(list["tools"][0]["ref"], "sdk.Echo");
     eprintln!(
-        "http_capacity: control register + enumerate {:?}; held uploads={UPLOAD_SLOTS}; held listings={WORKSPACE_LIST_SLOTS}",
+        "http_capacity: control register + enumerate {:?}; held uploads=5, held listings=5",
         start.elapsed()
     );
     drop(releases);
@@ -314,7 +325,6 @@ async fn http_capacity_leaves_sdk_control_available_while_uploads_and_listings_a
         upload.abort();
         let _ = upload.await;
     }
-    assert_eq!(state.uploads.available_permits(), UPLOAD_SLOTS);
     storage.shutdown.shutdown().await.unwrap();
 }
 
@@ -369,7 +379,7 @@ async fn http_capacity_media_reads_the_open_inode_and_limits_length_after_growth
 }
 
 #[tokio::test]
-async fn http_capacity_cancelling_a_staged_body_releases_admission_without_committing() {
+async fn http_cancelling_a_staged_body_leaves_no_committed_file() {
     let (dir, storage, state) = setup().await;
     let router = router(state.clone());
     let (staged, observed) = tokio::sync::oneshot::channel();
@@ -381,10 +391,8 @@ async fn http_capacity_cancelling_a_staged_body_releases_admission_without_commi
     });
     let upload = tokio::spawn(router.clone().oneshot(request("POST", FILES, body)));
     observed.await.unwrap();
-    assert_eq!(state.uploads.available_permits(), UPLOAD_SLOTS - 1);
     upload.abort();
     assert!(upload.await.unwrap_err().is_cancelled());
-    assert_eq!(state.uploads.available_permits(), UPLOAD_SLOTS);
     assert!(!dir.path().join("sessions/fixture/files").exists());
     let file = json_response(&router, request("POST", FILES, "after-cancel"), 200).await;
     assert_eq!(
@@ -444,4 +452,39 @@ fn disk_media_probe_rejects_missing_directories_and_replaced_symlinks() {
     std::os::unix::fs::symlink(target, &missing).unwrap();
     let replaced = open_media(&missing).unwrap_err();
     assert_eq!(replaced.status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn shutdown_releases_a_tool_registration_still_receiving_its_body() {
+    use crate::boundary::Shutdown;
+
+    let (fixture, tools) = Fixture::integrated();
+    let (writer, _queue) = channel(1);
+    tools.attach("sdk", writer).unwrap();
+    let (ready, polled) = tokio::sync::oneshot::channel();
+    let body = Body::from_stream(futures_util::stream::once(async {
+        ready.send(()).unwrap();
+        std::future::pending::<io::Result<Bytes>>().await
+    }));
+    let mut registration = request("POST", "/api/tools/register", body);
+    registration
+        .headers_mut()
+        .insert("x-client-id", "sdk".parse().unwrap());
+    let task = tokio::spawn(fixture.router.clone().oneshot(registration));
+    tokio::time::timeout(Duration::from_secs(2), polled)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!task.is_finished());
+    tokio::time::timeout(Duration::from_secs(2), tools.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(tools.remote_tool_host_count(), 0);
 }

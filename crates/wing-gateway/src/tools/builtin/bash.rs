@@ -23,8 +23,8 @@ use super::{
 
 const HEADER: &str = "Dangerous command";
 const HARD_CAP: usize = 8 * 1024 * 1024;
-const DRAIN_GRACE: Duration = Duration::from_millis(500);
-const SPILL_BUDGET: Duration = Duration::from_secs(1);
+const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(1);
+const DRAIN_AFTER_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub(super) async fn execute(
     state: &Arc<State>,
@@ -59,7 +59,6 @@ pub(super) async fn execute(
         }
     }
     check_cancel(cancel)?;
-    let permit = state.process_permit(cancel).await?;
     let mut shell = Command::new("/bin/sh");
     shell
         .arg("-c")
@@ -91,7 +90,7 @@ pub(super) async fn execute(
         stdout,
         stderr,
         owner,
-    } = process::start(state, permit, shell, deadline, cancel, &stop, true)
+    } = process::start(state, shell, deadline, cancel, &stop, true)
         .await
         .map_err(|error| {
             if cancel.is_cancelled() {
@@ -100,11 +99,11 @@ pub(super) async fn execute(
                 rejected(format!("[exit code: -1]\nError executing command: {error}"))
             }
         })?;
-    let cut = cancel.child_token();
+    let drain_ended = CancellationToken::new();
     let drains = async {
         tokio::join!(
-            pump(stdout, limits, &*state.spills, &cut),
-            pump(stderr, limits, &*state.spills, &cut),
+            pump(stdout, limits, &*state.spills, cancel, &drain_ended),
+            pump(stderr, limits, &*state.spills, cancel, &drain_ended),
         )
     };
     let (finished, measured) = oneshot::channel();
@@ -120,10 +119,15 @@ pub(super) async fn execute(
         tokio::select! {
             first = &mut drains => (settle.await, first),
             settled = &mut settle => {
-                let drained = match time::timeout(DRAIN_GRACE, &mut drains).await {
+                let grace = if matches!(settled.0, Ok((End::Exited, _))) {
+                    DRAIN_AFTER_EXIT
+                } else {
+                    DRAIN_AFTER_TIMEOUT
+                };
+                let drained = match time::timeout(grace, &mut drains).await {
                     Ok(drained) => drained,
                     Err(_) => {
-                        cut.cancel();
+                        drain_ended.cancel();
                         drains.await
                     }
                 };
@@ -136,17 +140,17 @@ pub(super) async fn execute(
     let (end, status) = match settled {
         Ok(settled) => settled,
         Err(error) => {
-            out.discard().await;
-            err.discard().await;
+            out.discard(cancel).await;
+            err.discard(cancel).await;
             return Err(error.into());
         }
     };
     if matches!(end, End::Cancelled) || cancel.is_cancelled() {
-        out.discard().await;
-        err.discard().await;
+        out.discard(cancel).await;
+        err.discard(cancel).await;
         return Err(cancelled().into());
     }
-    let ((out, out_path), (err, err_path)) = tokio::join!(out.finish(), err.finish());
+    let ((out, out_path), (err, err_path)) = tokio::join!(out.finish(cancel), err.finish(cancel));
     let spills: Vec<_> = out_path.into_iter().chain(err_path).collect();
     if spills.is_empty() {
         check_cancel(cancel)?;
@@ -176,7 +180,6 @@ pub(super) async fn execute(
 pub(super) fn allowed(command: &str, patterns: Option<&Value>) -> bool {
     patterns.and_then(Value::as_array).into_iter().flatten().any(|value| {
         let Some(pattern) = value.as_str() else { return false; };
-        if pattern.len() > 4096 { return false; }
         if !pattern.contains(['.', '^', '$', '*', '+', '?', '{', '}', '[', ']', '\\', '|', '(', ')']) {
             return command.contains(pattern);
         }
@@ -184,7 +187,7 @@ pub(super) fn allowed(command: &str, patterns: Option<&Value>) -> bool {
             return false;
         }
         let (flags, body) = global_flags(pattern);
-        if flags.is_empty() && command.len() <= 64 * 1024 && command.is_ascii() && body.is_ascii()
+        if flags.is_empty() && command.is_ascii() && body.is_ascii()
             && let Some(matched) = literal_lookaround(command, body)
         {
             return matched;
@@ -460,23 +463,17 @@ async fn publish_timing(
     running: bool,
     cancel: &CancellationToken,
 ) -> bool {
-    let detail = match time::timeout(
-        SPILL_BUDGET,
-        timing(request, elapsed_ms, seconds, running, cancel),
-    )
-    .await
-    {
-        Ok(Ok(())) => return true,
-        Ok(Err(error)) if error.kind == ErrorKind::Cancelled => return false,
-        Ok(Err(error)) => error.to_string(),
-        Err(_) => "timing notice timed out".into(),
+    let detail = match timing(request, elapsed_ms, seconds, running, cancel).await {
+        Ok(()) => return true,
+        Err(error) if error.kind == ErrorKind::Cancelled => return false,
+        Err(error) => error.to_string(),
     };
     tracing::warn!(tool_call_id = %request.call.id, %detail, "Bash timing notice publication failed");
     let message = format!("Bash timing could not be published: {detail}");
     tokio::select! {
         biased;
         _ = cancel.cancelled() => {},
-        _ = time::timeout(SPILL_BUDGET, warning(request, &message)) => {},
+        _ = warning(request, &message) => {},
     }
     false
 }
@@ -522,8 +519,7 @@ impl Limits {
             None => 100_000,
             Some(value) => value
                 .as_u64()
-                .unwrap_or(HARD_CAP as u64)
-                .min(HARD_CAP as u64) as usize,
+                .map_or(HARD_CAP, |max| usize::try_from(max).unwrap_or(usize::MAX)),
         };
         let keep = value
             .and_then(|value| value.get("keep_chars"))
@@ -531,7 +527,7 @@ impl Limits {
             .unwrap_or(200);
         Self {
             max,
-            keep: keep.min((HARD_CAP / 2) as u64) as usize,
+            keep: usize::try_from(keep).unwrap_or(usize::MAX),
         }
     }
 }
@@ -548,6 +544,9 @@ struct Capture {
 
 impl Capture {
     async fn add(&mut self, text: &str, spills: &dyn SpillStore, cancel: &CancellationToken) {
+        if text.is_empty() {
+            return;
+        }
         let old = self.chars;
         self.chars = old.saturating_add(text.chars().count());
         if self.chars <= self.limits.max {
@@ -597,13 +596,14 @@ impl Capture {
             && let Err(error) = cancellable_spill(writer.write(text, cancel), cancel).await
         {
             self.spill_error = Some(error.to_string());
-            self.discard().await;
+            self.discard(cancel).await;
         }
     }
 
-    async fn discard(&mut self) {
+    async fn discard(&mut self, cancel: &CancellationToken) {
         if let Some(writer) = self.writer.take()
-            && let Err(error) = bounded_spill(writer.discard()).await
+            && let Err(error) = cancellable_spill(writer.discard(), cancel).await
+            && error.kind != ErrorKind::Cancelled
         {
             tracing::warn!(%error, "could not discard builtin Bash spill");
             let detail = format!("spill discard failed: {error}");
@@ -615,7 +615,7 @@ impl Capture {
         }
     }
 
-    async fn finish(mut self) -> (String, Option<PathBuf>) {
+    async fn finish(mut self, cancel: &CancellationToken) -> (String, Option<PathBuf>) {
         if self.chars <= self.limits.max {
             if let Some(error) = self.pipe_error {
                 self.head.push_str(&format!(
@@ -626,7 +626,7 @@ impl Capture {
             return (self.head, None);
         }
         let (note, path) = match self.writer.take() {
-            Some(writer) => match bounded_spill(writer.finish()).await {
+            Some(writer) => match cancellable_spill(writer.finish(), cancel).await {
                 Ok(report) => {
                     let suffix = if report.capped {
                         " but capped at the spill limit"
@@ -672,19 +672,13 @@ impl Capture {
     }
 }
 
-async fn bounded_spill<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
-    time::timeout(SPILL_BUDGET, work)
-        .await
-        .map_err(|_| GatewayError::new(ErrorKind::TimedOut, "Bash spill operation timed out"))?
-}
-
 async fn cancellable_spill<T>(
     work: impl Future<Output = Result<T>>,
     cancel: &CancellationToken,
 ) -> Result<T> {
     tokio::select! {
         biased;
-        result = bounded_spill(work) => result,
+        result = work => result,
         _ = cancel.cancelled() => Err(cancelled()),
     }
 }
@@ -711,6 +705,7 @@ async fn pump(
     limits: Limits,
     spills: &dyn SpillStore,
     cancel: &CancellationToken,
+    drain_ended: &CancellationToken,
 ) -> Capture {
     let mut capture = Capture {
         limits,
@@ -731,12 +726,21 @@ async fn pump(
                 break;
             }
             read = stream.read(&mut bytes[carried..]) => read,
+            _ = drain_ended.cancelled() => {
+                capture.pipe_error = Some("pipe drain cancelled or timed out".into());
+                break;
+            }
         };
         match read {
             Ok(0) => break,
+            Ok(_) if drain_ended.is_cancelled() => {
+                capture.pipe_error = Some("pipe drain cancelled or timed out".into());
+                break;
+            }
             Ok(read) => {
                 let total = carried + read;
                 let end = complete_utf8(&bytes[..total]);
+                // The drain deadline can end further reads while these bytes are being persisted.
                 capture
                     .add(&String::from_utf8_lossy(&bytes[..end]), spills, cancel)
                     .await;

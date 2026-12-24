@@ -1,6 +1,5 @@
 use std::{collections::HashMap, fs::OpenOptions, io::Read, path::Path, sync::OnceLock};
 
-const SITE_LIMIT: u64 = 2 * 1024 * 1024;
 const SITE_TABLES: &[&str] = &[
     "/etc/mime.types",
     "/etc/httpd/mime.types",
@@ -50,17 +49,14 @@ fn load_site(path: &str, types: &mut HashMap<String, String>) {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK);
     }
-    let Ok(file) = options.open(path) else {
+    let Ok(mut file) = options.open(path) else {
         return;
     };
-    if !file
-        .metadata()
-        .is_ok_and(|info| info.is_file() && info.len() <= SITE_LIMIT)
-    {
+    if !file.metadata().is_ok_and(|info| info.is_file()) {
         return;
     }
     let mut content = String::new();
-    if file.take(SITE_LIMIT).read_to_string(&mut content).is_err() {
+    if file.read_to_string(&mut content).is_err() {
         return;
     }
     for line in content.lines() {

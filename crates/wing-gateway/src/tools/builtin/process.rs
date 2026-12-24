@@ -7,7 +7,7 @@ use std::{
 
 use tokio::{
     process::{Child, ChildStderr, ChildStdout, Command},
-    sync::{OwnedSemaphorePermit, oneshot},
+    sync::oneshot,
     task::JoinHandle,
     time::{self, Instant},
 };
@@ -237,7 +237,6 @@ impl Process {
 
 pub(super) async fn start(
     state: &Arc<State>,
-    permit: OwnedSemaphorePermit,
     mut command: Command,
     deadline: Instant,
     cancel: &CancellationToken,
@@ -250,7 +249,6 @@ pub(super) async fn start(
     let cancel = cancel.clone();
     let stop = stop.clone();
     let owner = tasks.spawn(async move {
-        let _permit = permit;
         let blocked_cancel = cancel.clone();
         let blocked_stop = stop.clone();
         #[cfg(test)]

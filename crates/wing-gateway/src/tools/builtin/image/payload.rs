@@ -113,11 +113,6 @@ impl Drop for Mapping {
 fn mapped_bytes(mut file: File, len: usize) -> io::Result<Bytes> {
     use std::io::{Read, Seek, SeekFrom};
 
-    if len > 64 * 1024 * 1024 {
-        return Err(io::Error::other(
-            "large staged bytes require file mapping on this platform",
-        ));
-    }
     file.seek(SeekFrom::Start(0))?;
     let mut bytes = vec![0; len];
     file.read_exact(&mut bytes)?;

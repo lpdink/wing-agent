@@ -4,11 +4,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
-    task::JoinHandle,
-    time::Instant,
-};
+use tokio::{sync::oneshot, task::JoinHandle, time::Instant};
 use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 use uuid::Uuid;
 
@@ -21,19 +17,14 @@ use crate::boundary::{
 
 use super::MediaUploadCounts;
 
-pub(crate) const MAX_TOOLS: usize = 128;
-const MAX_HOSTS: usize = 128;
-const MAX_SCHEMA_BYTES_PER_HOST: usize = 256 * 1024;
-const MAX_CALLS: u32 = 256;
-const MAX_CALLS_PER_HOST: usize = 32;
 const DEFAULT_TIMEOUT: f64 = 1800.0;
 
 /// Stores remote definitions and pending calls. `Tools` can use the same handle for HTTP and WS.
 pub struct Host {
     config: Arc<dyn ConfigSource>,
     state: Mutex<State>,
-    calls: Arc<Semaphore>,
     tasks: TaskTracker,
+    closing: CancellationToken,
     media_uploads: Mutex<MediaUploadCounts>,
 }
 
@@ -48,7 +39,6 @@ struct Client {
     writer: Arc<dyn ToolHostWriter>,
     life: Arc<ConnectionLife>,
     tools: BTreeMap<String, Arc<ToolDefinition>>,
-    schema_bytes: usize,
     pending: HashMap<String, Pending>,
 }
 
@@ -62,7 +52,6 @@ struct Pending {
     deadline: Instant,
     cancel: CancellationToken,
     reply: Option<oneshot::Sender<RemoteResult>>,
-    _permit: OwnedSemaphorePermit,
 }
 
 /// Owned by a WS task. Late completion and cleanup are confined to this connection generation.
@@ -126,8 +115,8 @@ impl Host {
         Arc::new(Self {
             config,
             state: Mutex::new(State::default()),
-            calls: Arc::new(Semaphore::new(MAX_CALLS as usize)),
             tasks: TaskTracker::new(),
+            closing: CancellationToken::new(),
             media_uploads: Mutex::default(),
         })
     }
@@ -150,7 +139,7 @@ impl Host {
     }
 
     fn attach_client(&self, client_id: &str, writer: Arc<dyn ToolHostWriter>) -> Result<Uuid> {
-        if client_id.is_empty() || client_id == "default" || client_id.len() > 256 {
+        if client_id.is_empty() || client_id == "default" {
             return Err(error(
                 ErrorKind::InvalidInput,
                 format!("invalid tool host client_id '{client_id}'"),
@@ -169,12 +158,6 @@ impl Host {
                 format!("client_id '{client_id}' already in use"),
             ));
         }
-        if state.hosts.len() >= MAX_HOSTS {
-            return Err(error(
-                ErrorKind::Overloaded,
-                "tool host connection limit reached",
-            ));
-        }
         let generation = Uuid::new_v4();
         state.hosts.insert(
             client_id.into(),
@@ -183,7 +166,6 @@ impl Host {
                 writer,
                 life: Arc::new(ConnectionLife::default()),
                 tools: BTreeMap::new(),
-                schema_bytes: 0,
                 pending: HashMap::new(),
             },
         );
@@ -202,7 +184,6 @@ impl Host {
         client_id: &str,
         generation: Uuid,
         definitions: Vec<ToolDefinition>,
-        payload_bytes: usize,
     ) -> Result<Vec<String>> {
         let mut state = self.state();
         let client = state
@@ -241,20 +222,6 @@ impl Host {
                 ));
             }
         }
-        let schema_bytes = client.schema_bytes
-            + if definitions.is_empty() {
-                0
-            } else {
-                payload_bytes
-            };
-        if client.tools.len() + definitions.len() > MAX_TOOLS
-            || schema_bytes > MAX_SCHEMA_BYTES_PER_HOST
-        {
-            return Err(error(
-                ErrorKind::Overloaded,
-                "tool host registration limit reached",
-            ));
-        }
         let mut registered = Vec::with_capacity(definitions.len());
         for definition in definitions {
             registered.push(format!("{client_id}.{}", definition.name));
@@ -262,7 +229,6 @@ impl Host {
                 .tools
                 .insert(definition.name.clone(), Arc::new(definition));
         }
-        client.schema_bytes = schema_bytes;
         Ok(registered)
     }
 
@@ -385,12 +351,7 @@ impl Host {
                 Ok(output("remote tool error".into(), false))
             }
             Ok(result) => Ok(output(result.result, !result.is_error)),
-            Err(err)
-                if matches!(
-                    err.kind,
-                    ErrorKind::Unavailable | ErrorKind::TimedOut | ErrorKind::Overloaded
-                ) =>
-            {
+            Err(err) if matches!(err.kind, ErrorKind::Unavailable | ErrorKind::TimedOut) => {
                 Ok(output(err.detail, false))
             }
             Err(err) => Err(err),
@@ -463,27 +424,12 @@ impl Host {
                     ),
                 ));
             }
-            let overloaded = || {
-                error(
-                    ErrorKind::Overloaded,
-                    "remote tool pending call limit reached",
-                )
-            };
-            if client.pending.len() >= MAX_CALLS_PER_HOST {
-                return Err(overloaded());
-            }
-            let permit = self
-                .calls
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| overloaded())?;
             client.pending.insert(
                 id.clone(),
                 Pending {
                     deadline,
                     cancel: cancel_write.clone(),
                     reply: Some(reply),
-                    _permit: permit,
                 },
             );
             (
@@ -582,6 +528,10 @@ impl Host {
         Ok(self.tasks.token())
     }
 
+    pub(super) async fn closing(&self) {
+        self.closing.cancelled().await;
+    }
+
     pub(super) fn spawn_io<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> T + Send + 'static,
@@ -600,6 +550,7 @@ impl Host {
                 return;
             }
             state.closed = true;
+            self.closing.cancel();
             for client in state.hosts.values_mut() {
                 client.signal_close("gateway shutting down");
             }

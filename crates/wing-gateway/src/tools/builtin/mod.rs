@@ -5,6 +5,7 @@ mod bash;
 mod files;
 mod image;
 mod memory;
+mod mutation_order;
 mod process;
 mod search;
 mod todo;
@@ -21,7 +22,7 @@ use std::{
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot};
 use tokio_util::task::TaskTracker;
 use tracing::Instrument;
 
@@ -34,11 +35,7 @@ use crate::boundary::{
     tools::{ToolEvent, ToolExecutor, ToolOutput, ToolRequest},
 };
 
-const MAX_CALLS: usize = 32;
-const MAX_BLOCKING: usize = 4;
-const MAX_MEDIA_WRITES: usize = 4;
-const MAX_PROCESSES: usize = 8;
-const MAX_GLOB_SCANS: usize = 4;
+const READ_SCAN_WORKERS: usize = 4;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 enum Tool {
@@ -97,11 +94,10 @@ struct State {
     spills: Arc<dyn SpillStore>,
     tasks: TaskTracker,
     admission: Mutex<Option<HashMap<uuid::Uuid, CancellationToken>>>,
-    calls: Arc<Semaphore>,
-    blocking: Semaphore,
-    media_writes: Semaphore,
-    processes: Arc<Semaphore>,
-    glob_scans: Arc<Semaphore>,
+    read_scans: Arc<Semaphore>,
+    mutation_order: mutation_order::Orders,
+    #[cfg(test)]
+    target_gate: Mutex<Option<files::TargetGate>>,
     #[cfg(test)]
     spawn_gate: Mutex<Option<process::SpawnGate>>,
     #[cfg(test)]
@@ -139,11 +135,10 @@ impl Builtins {
                 spills,
                 tasks: TaskTracker::new(),
                 admission: Mutex::new(Some(HashMap::new())),
-                calls: Arc::new(Semaphore::new(MAX_CALLS)),
-                blocking: Semaphore::new(MAX_BLOCKING),
-                media_writes: Semaphore::new(MAX_MEDIA_WRITES),
-                processes: Arc::new(Semaphore::new(MAX_PROCESSES)),
-                glob_scans: Arc::new(Semaphore::new(MAX_GLOB_SCANS)),
+                read_scans: Arc::new(Semaphore::new(READ_SCAN_WORKERS)),
+                mutation_order: mutation_order::Orders::default(),
+                #[cfg(test)]
+                target_gate: Mutex::default(),
                 #[cfg(test)]
                 spawn_gate: Mutex::default(),
                 #[cfg(test)]
@@ -207,26 +202,23 @@ impl Builtins {
             let calls = admission.as_mut().ok_or_else(|| {
                 GatewayError::new(ErrorKind::Unavailable, "builtin tools are shut down")
             })?;
-            let permit = self
-                .state
-                .calls
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| overloaded("builtin calls"))?;
             let id = uuid::Uuid::new_v4();
             calls.insert(id, active.clone());
             let invocation = Invocation {
                 id,
                 state: self.state.clone(),
-                _permit: permit,
             };
             let active = active.clone();
+            let turn = self
+                .state
+                .mutation_order
+                .reserve(&request.context, &request.definition.name);
             self.state.tasks.spawn(
                 async move {
                     let result = invocation
                         .state
                         .clone()
-                        .run(request, session.as_deref(), &active)
+                        .run(request, session.as_deref(), &active, turn)
                         .await;
                     deliver_result(result, deliver, &active).await;
                 }
@@ -284,7 +276,6 @@ pub trait SessionYolo: Send + Sync {
 struct Invocation {
     id: uuid::Uuid,
     state: Arc<State>,
-    _permit: OwnedSemaphorePermit,
 }
 
 impl Drop for Invocation {
@@ -418,19 +409,12 @@ fn resolve(reference: &str) -> Option<&'static (Tool, ToolDefinition)> {
 }
 
 impl State {
-    async fn process_permit(&self, cancel: &CancellationToken) -> Result<OwnedSemaphorePermit> {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(cancelled()),
-            permit = self.processes.clone().acquire_owned() => permit.map_err(|_| overloaded("builtin subprocesses")),
-        }
-    }
-
     async fn run(
         self: Arc<Self>,
         request: ToolRequest,
         session: Option<&dyn SessionYolo>,
         cancel: &CancellationToken,
+        turn: Option<mutation_order::Turn>,
     ) -> ToolResult<Completion> {
         check_cancel(cancel)?;
         if let Some(error) = &request.call.arguments_error {
@@ -467,11 +451,15 @@ impl State {
                 unreachable!("handled before argument normalization")
             }
             Tool::Edit | Tool::Read | Tool::Write => {
-                files::execute(self, *tool, request, args, cancel).await
+                files::execute(self, *tool, request, args, cancel, turn).await
             }
             Tool::Glob | Tool::Grep => search::execute(&self, *tool, &request, &args, cancel).await,
             Tool::ReadImage => image::execute(self, &request, &args, cancel).await,
-            Tool::TodoWrite => todo::execute(&self, &request, &args, cancel),
+            Tool::TodoWrite => {
+                let turn = turn.expect("TodoWrite reserves a mutation turn on admission");
+                turn.wait(cancel).await?;
+                todo::execute(&self, &request, &args, cancel)
+            }
         };
         result.map(Into::into)
     }
@@ -481,27 +469,15 @@ impl State {
         F: FnOnce() -> ToolResult<T> + Send + 'static,
         T: Send + 'static,
     {
-        let permit = admitted(&self.blocking, cancel).await?;
+        check_cancel(cancel)?;
         let span = tracing::Span::current();
         let result = self.tasks.spawn_blocking(move || span.in_scope(work)).await;
-        drop(permit);
         result.map_err(|error| {
             GatewayError::new(
                 ErrorKind::Internal,
                 format!("builtin blocking task failed: {error}"),
             )
         })?
-    }
-}
-
-async fn admitted<'a>(
-    semaphore: &'a Semaphore,
-    cancel: &CancellationToken,
-) -> Result<tokio::sync::SemaphorePermit<'a>> {
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Err(cancelled()),
-        permit = semaphore.acquire() => permit.map_err(|_| GatewayError::new(ErrorKind::Unavailable, "builtin execution capacity is closed")),
     }
 }
 
@@ -540,10 +516,6 @@ fn check_cancel(cancel: &CancellationToken) -> Result<()> {
     } else {
         Ok(())
     }
-}
-
-fn overloaded(resource: &str) -> GatewayError {
-    GatewayError::new(ErrorKind::Overloaded, format!("{resource} are at capacity"))
 }
 
 fn path_for(workspace: Option<&Path>, path: &str) -> ToolResult<PathBuf> {
@@ -731,11 +703,20 @@ impl Arguments {
                 continue;
             }
             let value = arguments.get(name).unwrap_or(&parameter["default"]);
-            if definition.name == "Grep"
-                && name == "head_limit"
-                && let Some(flag) = value.as_bool()
-            {
-                normal.insert(name.into(), i64::from(flag).into());
+            if definition.name == "Grep" && name == "head_limit" {
+                let limit = match value {
+                    Value::Bool(flag) => u64::from(*flag),
+                    Value::Number(number) if number.is_i64() || number.is_u64() => {
+                        number.as_u64().unwrap_or_default()
+                    }
+                    _ => {
+                        return Err(rejected(format!(
+                            "grep: head_limit must be an integer, got {}",
+                            python_repr(value)
+                        )));
+                    }
+                };
+                normal.insert(name.into(), limit.into());
                 continue;
             }
             let kind = parameter["type"].as_str().unwrap();
@@ -747,12 +728,6 @@ impl Arguments {
                 _ => false,
             };
             if !valid {
-                if definition.name == "Grep" && name == "head_limit" {
-                    return Err(rejected(format!(
-                        "grep: head_limit must be an integer, got {}",
-                        python_repr(value)
-                    )));
-                }
                 return Err(rejected(format!(
                     "Error executing tool '{}': argument '{name}' must be {kind}",
                     definition.name
@@ -768,6 +743,9 @@ impl Arguments {
     }
     fn integer(&self, name: &str) -> i64 {
         self.0[name].as_i64().unwrap()
+    }
+    fn head_limit(&self) -> usize {
+        usize::try_from(self.0["head_limit"].as_u64().unwrap()).unwrap_or(usize::MAX)
     }
     fn flag(&self, name: &str) -> bool {
         self.0[name].as_bool().unwrap()

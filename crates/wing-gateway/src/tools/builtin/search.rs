@@ -5,7 +5,6 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
     process::Command,
-    sync::{OwnedSemaphorePermit, mpsc},
     time::{self, Instant},
 };
 
@@ -18,10 +17,7 @@ use super::{
 
 const SEARCH_BUDGET: Duration = Duration::from_secs(60);
 const MAX_LINE: usize = 1 << 20;
-const MAX_BYTES: usize = 8 << 20;
-const GREP_LIMIT: usize = 50_000;
 const GLOB_RESULTS: usize = 100;
-const PENDING_PATHS: usize = 64;
 
 pub(super) async fn execute(
     state: &Arc<State>,
@@ -77,13 +73,13 @@ pub(super) async fn execute(
     if !args.flag("respect_gitignore") {
         command.arg("--no-ignore");
     }
-    let mut limit = GREP_LIMIT;
+    let mut limit = None;
     let mut mode = "";
     if tool == Tool::Glob {
         command.args(["--files", "--glob", args.text("pattern")]);
     } else {
         mode = args.text("output_mode");
-        limit = args.integer("head_limit").clamp(0, GREP_LIMIT as i64) as usize;
+        limit = Some(args.head_limit());
         if args.flag("i") {
             command.arg("-i");
         }
@@ -108,47 +104,9 @@ pub(super) async fn execute(
         }
         command.args(["-e", args.text("pattern"), "--"]).arg(target);
     }
-    let (run, glob) = if tool == Tool::Glob {
-        let scan_slot = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(cancelled().into()),
-            slot = state.glob_scans.clone().acquire_owned() => slot.map_err(|_| super::overloaded("Glob metadata"))?,
-        };
-        let permit = state.process_permit(cancel).await?;
-        let (paths, receive) = mpsc::channel(PENDING_PATHS);
-        let worker_cancel = cancel.clone();
-        let cwd = path.clone();
-        #[cfg(test)]
-        let gate = state.glob_gate.lock().unwrap().clone();
-        let scan = state.tasks.spawn_blocking(move || {
-            let _scan_slot = scan_slot;
-            glob_results(receive, &worker_cancel, |line| {
-                #[cfg(test)]
-                if let Some((started, release)) = &gate
-                    && !release.is_cancelled()
-                {
-                    let _ = started.try_send(());
-                    tokio::runtime::Handle::current().block_on(release.cancelled());
-                }
-                cwd.join(line).metadata()
-            })
-        });
-        let run = run(state, command, permit, Capture::Paths(&paths), cancel).await;
-        drop(paths);
-        let glob = scan
-            .await
-            .map_err(io::Error::other)
-            .map_err(process::io_failure)?;
-        (run?, Some(glob?))
-    } else {
-        let permit = state.process_permit(cancel).await?;
-        (
-            run(state, command, permit, Capture::Lines(limit), cancel).await?,
-            None,
-        )
-    };
+    let run = run(state, command, limit, cancel).await?;
     let RgResult {
-        mut lines,
+        lines,
         truncated,
         code,
         stderr,
@@ -166,41 +124,69 @@ pub(super) async fn execute(
         };
         return Err(rejected(format!("{command_name}: error: {diagnostic}")));
     }
-    if let Some((count, paths)) = glob {
+    if tool == Tool::Glob {
+        if code == Some(1) || lines.is_empty() {
+            return Ok(output(glob_text(0, Vec::new()), true));
+        }
+        let active = cancel.clone();
+        #[cfg(test)]
+        let gate = state.glob_gate.lock().unwrap().clone();
+        let (count, paths) = state
+            .blocking(cancel, move || {
+                glob_results(lines, &active, |line| {
+                    #[cfg(test)]
+                    if let Some((started, release)) = &gate
+                        && !release.is_cancelled()
+                    {
+                        let _ = started.try_send(());
+                        tokio::runtime::Handle::current().block_on(release.cancelled());
+                    }
+                    path.join(line).metadata()
+                })
+            })
+            .await?;
+        check_cancel(cancel)?;
         return Ok(output(glob_text(count, paths), true));
     }
     if code == Some(1) || (lines.is_empty() && !truncated) {
         return Ok(output("grep: no matches found", true));
     }
-    let basename = path.file_name().unwrap_or_default().to_string_lossy();
-    for line in &mut lines {
-        let relative = line.strip_prefix("./").unwrap_or(line);
-        *line = match (mode, single) {
-            ("count", true) => format!("{basename}: {line}"),
-            ("count", false) => relative.rsplit_once(':').map_or_else(
-                || relative.into(),
-                |(file, count)| format!("{file}: {count}"),
-            ),
-            ("files_with_matches", _) | (_, false) => relative.into(),
-            (_, true) => format!("{basename}:{line}"),
-        };
-    }
-    let mut result = lines.join("\n");
-    if truncated {
-        let kept = lines.len();
-        if kept == limit {
-            result.push_str(&format!("\n[... truncated at {limit} results]"));
-        } else {
-            result.push_str(&format!(
-                "\n[... truncated at {kept} results (output byte limit)]"
-            ));
-        }
-    }
+    let mode = mode.to_owned();
+    let active = cancel.clone();
+    let result = state
+        .blocking(cancel, move || {
+            use std::fmt::Write;
+
+            let basename = path.file_name().unwrap_or_default().to_string_lossy();
+            let mut result = String::new();
+            for (index, line) in lines.iter().enumerate() {
+                check_cancel(&active)?;
+                if index != 0 {
+                    result.push('\n');
+                }
+                let relative = line.strip_prefix("./").unwrap_or(line);
+                match (mode.as_str(), single) {
+                    ("count", true) => write!(result, "{basename}: {line}").unwrap(),
+                    ("count", false) => match relative.rsplit_once(':') {
+                        Some((file, count)) => write!(result, "{file}: {count}").unwrap(),
+                        None => result.push_str(relative),
+                    },
+                    ("files_with_matches", _) | (_, false) => result.push_str(relative),
+                    (_, true) => write!(result, "{basename}:{line}").unwrap(),
+                }
+            }
+            if truncated {
+                write!(result, "\n[... truncated at {} results]", lines.len()).unwrap();
+            }
+            Ok(result)
+        })
+        .await?;
+    check_cancel(cancel)?;
     Ok(output(result, true))
 }
 
 pub(super) fn glob_results(
-    mut receive: mpsc::Receiver<String>,
+    lines: Vec<String>,
     cancel: &CancellationToken,
     metadata: impl Fn(&str) -> io::Result<std::fs::Metadata>,
 ) -> ToolResult<(usize, Vec<String>)> {
@@ -209,7 +195,7 @@ pub(super) fn glob_results(
     let mut fallback = false;
     let mut first = Vec::new();
     let mut total = 0;
-    while let Some(line) = receive.blocking_recv() {
+    for line in lines {
         check_cancel(cancel)?;
         total += 1;
         if first.len() < GLOB_RESULTS {
@@ -260,11 +246,6 @@ fn glob_text(count: usize, matches: Vec<String>) -> String {
     text
 }
 
-enum Capture<'a> {
-    Lines(usize),
-    Paths(&'a mpsc::Sender<String>),
-}
-
 struct RgResult {
     lines: Vec<String>,
     truncated: bool,
@@ -275,41 +256,32 @@ struct RgResult {
 async fn run(
     state: &Arc<State>,
     command: Command,
-    permit: OwnedSemaphorePermit,
-    capture: Capture<'_>,
+    limit: Option<usize>,
     cancel: &CancellationToken,
 ) -> ToolResult<RgResult> {
     check_cancel(cancel)?;
+    let deadline = Instant::now() + SEARCH_BUDGET;
     let stop = CancellationToken::new();
     let _stop_on_drop = stop.clone().drop_guard();
     let Running {
         stdout,
         stderr,
         mut owner,
-    } = process::start(
-        state,
-        permit,
-        command,
-        Instant::now() + SEARCH_BUDGET,
-        cancel,
-        &stop,
-        false,
-    )
-    .await
-    .map_err(|error| {
-        if cancel.is_cancelled() {
-            cancelled().into()
-        } else if error.kind() == io::ErrorKind::NotFound {
-            rejected("ripgrep (rg) not found. Please install ripgrep.")
-        } else {
-            rejected(format!("ripgrep: {error}"))
-        }
-    })?;
-    let complete_paths = matches!(capture, Capture::Paths(_));
+    } = process::start(state, command, deadline, cancel, &stop, false)
+        .await
+        .map_err(|error| {
+            if cancel.is_cancelled() {
+                cancelled().into()
+            } else if error.kind() == io::ErrorKind::NotFound {
+                rejected("ripgrep (rg) not found. Please install ripgrep.")
+            } else {
+                rejected(format!("ripgrep: {error}"))
+            }
+        })?;
     let cut = cancel.child_token();
     let read = async {
         tokio::join!(
-            read_lines(stdout, capture, &stop, &cut),
+            read_lines(stdout, limit, &stop, &cut),
             read_tail(stderr, &cut)
         )
     };
@@ -318,12 +290,14 @@ async fn run(
         pipes = &mut read => (process::outcome(owner.await), pipes),
         joined = &mut owner => {
             let settled = process::outcome(joined);
-            let pipes = if complete_paths && matches!(settled, Ok((End::Exited, _))) {
-                read.await
-            } else {
-                match time::timeout(Duration::from_millis(500), &mut read).await {
+            let pipes = match settled {
+                Ok((End::Exited | End::Stopped, _)) => match time::timeout_at(deadline, &mut read).await {
                     Ok(pipes) => pipes,
-                    Err(_) => { cut.cancel(); read.await }
+                    Err(_) => return Err(rejected("ripgrep command timed out")),
+                },
+                _ => {
+                    cut.cancel();
+                    read.await
                 }
             };
             (settled, pipes)
@@ -348,17 +322,16 @@ async fn run(
 
 async fn read_lines(
     stream: impl AsyncRead + Unpin,
-    capture: Capture<'_>,
+    limit: Option<usize>,
     stop: &CancellationToken,
     cut: &CancellationToken,
 ) -> ToolResult<(Vec<String>, bool)> {
     let mut stream = BufReader::new(stream);
     let mut lines = Vec::new();
     let mut raw = Vec::new();
-    let mut bytes = 0;
     loop {
         raw.clear();
-        let mut capped = (&mut stream).take(MAX_LINE as u64 + 1);
+        let mut capped = (&mut stream).take(MAX_LINE as u64 + 2);
         let read = tokio::select! {
             biased;
             _ = cut.cancelled() => return Err(rejected("ripgrep stdout drain cut off")),
@@ -371,7 +344,8 @@ async fn read_lines(
         if read == 0 {
             return Ok((lines, false));
         }
-        if read > MAX_LINE {
+        let line_bytes = read - usize::from(raw.ends_with(b"\n"));
+        if line_bytes > MAX_LINE {
             stop.cancel();
             return Err(rejected(format!(
                 "ripgrep output line exceeded {MAX_LINE} bytes"
@@ -382,27 +356,11 @@ async fn read_lines(
         if line.is_empty() {
             continue;
         }
-        match capture {
-            Capture::Lines(limit) => {
-                if lines.len() >= limit || bytes + line.len() > MAX_BYTES {
-                    stop.cancel();
-                    return Ok((lines, true));
-                }
-                bytes += line.len();
-                lines.push(line.to_owned());
-            }
-            Capture::Paths(sender) => {
-                let sent = tokio::select! {
-                    biased;
-                    _ = cut.cancelled() => return Err(rejected("ripgrep path collection cut off")),
-                    sent = sender.send(line.to_owned()) => sent,
-                };
-                if sent.is_err() {
-                    stop.cancel();
-                    return Ok((lines, false));
-                }
-            }
+        if limit.is_some_and(|limit| lines.len() >= limit) {
+            stop.cancel();
+            return Ok((lines, true));
         }
+        lines.push(line.to_owned());
     }
 }
 
