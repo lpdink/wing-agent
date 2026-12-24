@@ -32,9 +32,14 @@ fn ws_wire_distinguishes_runtime_failures_from_earlier_json_syntax_errors() {
     ] {
         assert!(matches!(
             decode(&request("id", &data), false),
-            Inbound::IntegerLimit
+            Inbound::RuntimeLimit("WebSocket JSON integer conversion limit exceeded")
         ));
     }
+    let deep = format!("{}0{}", "[".repeat(9993), "]".repeat(9993));
+    assert!(matches!(
+        decode(&request("id", &deep), false),
+        Inbound::RuntimeLimit("WebSocket JSON nesting depth limit exceeded")
+    ));
     for data in [
         format!("[?,{over}]"),
         format!("0{over}"),

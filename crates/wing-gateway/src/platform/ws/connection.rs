@@ -1,7 +1,7 @@
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+#[cfg(test)]
+use std::sync::Mutex;
+
+use std::{sync::Arc, time::Duration};
 
 use futures_util::{
     FutureExt, SinkExt, StreamExt,
@@ -20,7 +20,7 @@ use tokio_tungstenite::{
         protocol::{CloseFrame, frame::coding::CloseCode},
     },
 };
-use tokio_util::task::{AbortOnDropHandle, TaskTracker};
+use tokio_util::task::TaskTracker;
 
 use crate::{
     boundary::{
@@ -83,31 +83,17 @@ struct Cpu<'a> {
     upgrades: &'a TaskTracker,
 }
 
-struct PendingCpu<T>(Arc<Mutex<Option<T>>>);
-
-impl<T> Drop for PendingCpu<T> {
-    fn drop(&mut self) {
-        let pending = self.0.lock().unwrap().take();
-        drop(pending);
-    }
-}
-
 impl Cpu<'_> {
     async fn run<T: Send + 'static>(self, job: impl FnOnce() -> T + Send + 'static) -> Result<T> {
         let tokens = (self.registry.cpu_job(), self.upgrades.token());
-        let pending = PendingCpu(Arc::new(Mutex::new(Some((job, tokens)))));
-        let worker = pending.0.clone();
-        // Cancellation releases a queued job's inputs and trackers. Running jobs own their trackers.
-        let handle = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
-            let (job, _tokens) = worker.lock().unwrap().take()?;
-            Some(job())
-        }));
+        let work = crate::platform::blocking::spawn(move || {
+            let _tokens = tokens;
+            job()
+        });
         #[cfg(test)]
         run_hook(&self.registry.connection_hooks.after_cpu_submission);
-        handle
-            .await
-            .map_err(|error| GatewayError::new(ErrorKind::Internal, error.to_string()))?
-            .ok_or_else(cancelled)
+        work.await
+            .map_err(|error| GatewayError::new(ErrorKind::Internal, error.to_string()))
     }
 
     async fn event(
@@ -746,14 +732,11 @@ async fn application(
                 client.stop(WRITE_FAILED);
                 return;
             }
-            Ok(Inbound::IntegerLimit) => {
+            Ok(Inbound::RuntimeLimit(reason)) => {
                 if let Some(metrics) = &state.metrics {
                     metrics.error(ErrorSignal::InvalidWsFrame);
                 }
-                client.stop(Close::new(
-                    1006,
-                    "WebSocket JSON integer conversion limit exceeded",
-                ));
+                client.stop(Close::new(1006, reason));
                 return;
             }
             Ok(Inbound::Malformed) => {

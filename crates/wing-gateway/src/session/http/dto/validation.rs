@@ -14,7 +14,7 @@ pub(in crate::session::http) trait Input: Sized {
 pub(in crate::session::http) fn decode<T: Input>(body: &[u8]) -> HttpResult<T> {
     let text = json::http_text(body).map_err(|error| match error {
         DecodeError::Syntax => HttpError::validation("JSON decode error"),
-        DecodeError::Encoding | DecodeError::RuntimeLimit => {
+        DecodeError::Encoding | DecodeError::IntegerLimit | DecodeError::DepthLimit => {
             HttpError::bad("There was an error parsing the body")
         }
     })?;

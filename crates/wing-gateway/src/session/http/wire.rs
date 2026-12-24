@@ -7,7 +7,7 @@ use axum::{
 use bytes::{Buf, Bytes};
 use http_body_util::BodyExt;
 use serde::Serialize;
-use tokio_util::{sync::DropGuard, task::AbortOnDropHandle};
+use tokio_util::sync::DropGuard;
 
 use crate::boundary::{CancellationToken, ErrorKind, GatewayError};
 
@@ -287,7 +287,7 @@ fn extract_json<T: super::dto::Input>(mut body: impl Buf, json: bool) -> HttpRes
 pub(super) async fn offload<T: Send + 'static>(
     task: impl FnOnce() -> T + Send + 'static,
 ) -> HttpResult<T> {
-    AbortOnDropHandle::new(tokio::task::spawn_blocking(task))
+    crate::platform::blocking::spawn(task)
         .await
         .map_err(|error| {
             tracing::error!(%error, "Session encoding task failed");

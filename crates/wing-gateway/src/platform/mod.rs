@@ -1,3 +1,4 @@
+pub(crate) mod blocking;
 use std::io;
 
 use clap::Parser;

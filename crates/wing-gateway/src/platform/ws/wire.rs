@@ -386,7 +386,7 @@ fn tool_error_flag<'de, D: serde::Deserializer<'de>>(
 
 pub(super) enum Inbound {
     Malformed,
-    IntegerLimit,
+    RuntimeLimit(&'static str),
     Invalid(String),
     ToolOnly,
     ToolResult(RemoteResult),
@@ -399,7 +399,12 @@ pub(super) enum Inbound {
 pub(super) fn decode(text: &str, tool_only: bool) -> Inbound {
     let text = match websocket_text(text) {
         Ok(text) => text,
-        Err(DecodeError::RuntimeLimit) => return Inbound::IntegerLimit,
+        Err(DecodeError::IntegerLimit) => {
+            return Inbound::RuntimeLimit("WebSocket JSON integer conversion limit exceeded");
+        }
+        Err(DecodeError::DepthLimit) => {
+            return Inbound::RuntimeLimit("WebSocket JSON nesting depth limit exceeded");
+        }
         Err(DecodeError::Syntax | DecodeError::Encoding) => return Inbound::Malformed,
     };
     let Ok(RawObject(fields)) = serde_json::from_str(&text) else {

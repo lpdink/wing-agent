@@ -10,7 +10,8 @@ const MAX_INTEGER_DIGITS: usize = 4_300;
 pub(crate) enum DecodeError {
     Syntax,
     Encoding,
-    RuntimeLimit,
+    IntegerLimit,
+    DepthLimit,
 }
 
 type Result<T> = std::result::Result<T, DecodeError>;
@@ -214,7 +215,7 @@ impl Scanner<'_> {
         match self.remaining {
             [open @ (b'{' | b'['), rest @ ..] => {
                 if self.stack.len() == self.max_depth {
-                    return Err(DecodeError::RuntimeLimit);
+                    return Err(DecodeError::DepthLimit);
                 }
                 self.stack.push(Container {
                     end: if *open == b'{' { b'}' } else { b']' },
@@ -290,7 +291,7 @@ impl Scanner<'_> {
             }
         }
         if !float && digits > MAX_INTEGER_DIGITS {
-            return Err(DecodeError::RuntimeLimit);
+            return Err(DecodeError::IntegerLimit);
         }
         Ok(())
     }
