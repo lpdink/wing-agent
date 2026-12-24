@@ -450,17 +450,7 @@ mod unix {
         }
     }
 
-    pub(in crate::tools::terminal) async fn read(master: &AsyncFd<OwnedFd>) -> io::Result<Bytes> {
-        loop {
-            let mut ready = master.readable().await?;
-            match ready.try_io(|io| read_once(io.as_raw_fd())) {
-                Ok(result) => return result,
-                Err(_would_block) => continue,
-            }
-        }
-    }
-
-    pub(in crate::tools::terminal) fn drain(master: &AsyncFd<OwnedFd>) -> io::Result<Bytes> {
+    pub(in crate::tools::terminal) fn drain(master: &OwnedFd) -> io::Result<Bytes> {
         read_once(master.as_raw_fd())
     }
 
@@ -483,4 +473,4 @@ mod unix {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) use unix::{Pty, drain, read, write};
+pub(super) use unix::{Pty, drain, write};

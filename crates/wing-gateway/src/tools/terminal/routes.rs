@@ -46,7 +46,7 @@ pub(in crate::tools) fn routes(
         .route("/api/terminal/create", post(create))
         .route("/api/terminal/list", get(list))
         .route("/api/terminal/close", post(close))
-        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(DefaultBodyLimit::disable())
         .with_state(HttpState {
             terminals: terminals.clone(),
             sessions,
@@ -179,7 +179,11 @@ fn user_home(user: &str) -> Option<PathBuf> {
                 let dir = unsafe { CStr::from_ptr((*found).pw_dir) };
                 return Some(PathBuf::from(OsStr::from_bytes(dir.to_bytes())));
             }
-            libc::ERANGE if buffer.len() < 1024 * 1024 => buffer.resize(buffer.len() * 2, 0),
+            libc::ERANGE => {
+                let additional = buffer.len();
+                buffer.try_reserve_exact(additional).ok()?;
+                buffer.resize(buffer.len() + additional, 0);
+            }
             _ => return None,
         }
     }
@@ -210,9 +214,6 @@ async fn upgrade(
     let Ok(response) = create_response_with_body(&request, Body::empty) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let Ok(slot) = terminals.viewers.clone().try_acquire_owned() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
     let query: std::collections::HashMap<_, _> =
         url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
             .into_owned()
@@ -226,10 +227,8 @@ async fn upgrade(
         .zip(query_dimension(query.get("rows")))
         .map(|(cols, rows)| Size { cols, rows });
     let registered = owner.register(&mut request, move |io, stop| async move {
-        let _slot = slot;
         let config = WebSocketConfig::default()
             .read_buffer_size(16 * 1024)
-            .max_write_buffer_size(9 * 1024 * 1024)
             .max_frame_size(Some(16 * 1024 * 1024))
             .max_message_size(Some(16 * 1024 * 1024));
         let socket =

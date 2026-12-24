@@ -1,6 +1,6 @@
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures_util::{
     SinkExt, StreamExt,
     stream::{SplitSink, SplitStream},
@@ -8,7 +8,6 @@ use futures_util::{
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use tokio::time::{Instant, timeout, timeout_at};
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
@@ -20,17 +19,12 @@ use tokio_tungstenite::{
 use crate::boundary::CancellationToken;
 
 use super::{
-    output::{Output, ViewerOutput},
     process::Size,
-    service::{Attachment, Close, Terminals, Viewer},
+    service::{Attachment, Close, Output, Terminals, Viewer},
 };
 
 type Socket = WebSocketStream<TokioIo<Upgraded>>;
 type Writer = SplitSink<Socket, Message>;
-const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
-const OUTPUT_WINDOW: Duration = Duration::from_millis(4);
-const OUTPUT_CHUNK: usize = 64 * 1024;
 
 pub(super) async fn serve(
     socket: Socket,
@@ -50,115 +44,96 @@ pub(super) async fn serve(
         info,
         replay,
         truncated,
-        output,
+        initial_resize,
+        mut output,
     } = match attachment {
         Ok(attachment) => attachment,
         Err(reason) => {
-            close(&mut send, reason).await;
+            close(&mut send, Some(reason), &stop).await;
             return;
         }
     };
     let attached = json!({"type":"attached", "id":info.id, "cols":info.cols, "rows":info.rows,
         "pid":info.pid, "replayed":truncated});
-    let prepared = tokio::select! {
-        biased;
-        reason = viewer.lease.closed() => Err(reason),
-        () = stop.cancelled() => Err(Close(1001, "gateway shutting down")),
-        result = timeout(WRITE_TIMEOUT, async {
-            let replay = replay.await.map_err(|error| {
-                tracing::error!(%error, "terminal replay failed");
-                Close(1011, "terminal replay failed")
-            })?;
-            if !frame(&mut send, Message::Text(attached.to_string().into())).await
-                || !frame(&mut send, Message::Binary(replay)).await
-            {
-                return Err(Close(1013, "slow consumer"));
-            }
-            Ok(())
-        }) => result.unwrap_or(Err(Close(1013, "slow consumer"))),
-    };
-    if let Err(reason) = prepared {
-        let reason = viewer.lease.close(reason);
-        drop(viewer);
-        close(&mut send, reason).await;
-        return;
-    }
     let mut peer_closed = false;
     let reason = tokio::select! {
         biased;
         reason = viewer.lease.closed() => reason,
         () = stop.cancelled() => Close(1001, "gateway shutting down"),
-        result = receive_frames(&terminals, &viewer, &mut receive) => match result {
+        result = receive_frames(&viewer, &mut receive) => match result {
             Some(reason) => reason,
             None => { peer_closed = true; Close(1000, "") }
         },
-        reason = async {
-            let mut next = info.exit.map(Output::Exit);
-            loop {
-                let item = match next.take() { Some(item) => item, None => output.recv().await };
-                let sent = match item {
+        result = async {
+            let replay = replay.await.map_err(|error| {
+                tracing::error!(%error, "terminal replay failed");
+                Close(1011, "terminal replay failed")
+            })?;
+            let _ = initial_resize.await;
+            frame(&mut send, Message::Text(attached.to_string().into())).await?;
+            frame(&mut send, Message::Binary(replay)).await?;
+            viewer.redraw().await;
+            viewer.sent();
+            while let Some(item) = output.recv().await {
+                match item {
                     Output::Data(data) => {
-                        let (data, following) = coalesce(data, &output).await;
-                        next = following;
-                        frame(&mut send, Message::Binary(data)).await
+                        frame(&mut send, Message::Binary(data)).await?;
+                        viewer.sent();
                     },
                     Output::Exit(exit) => {
-                        let sent = frame(&mut send, Message::Text(json!({"type":"exit", "code":exit.code, "signal":exit.signal}).to_string().into())).await;
-                        tracing::debug!(terminal_id = %id, ?exit, sent, "terminal viewer exit frame");
-                        return if sent { Close(1000, "") } else { Close(1013, "slow consumer") };
+                        let message = json!({"type":"exit", "code":exit.code, "signal":exit.signal});
+                        frame(&mut send, Message::Text(message.to_string().into())).await?;
+                        tracing::debug!(terminal_id = %id, ?exit, "terminal viewer exit frame");
+                        break;
                     }
-                };
-                if !sent { return Close(1013, "slow consumer"); }
+                }
             }
-        } => reason,
+            Ok(())
+        } => result.err().unwrap_or(Close(1000, "")),
     };
     let reason = viewer.lease.close(reason);
     tracing::debug!(terminal_id = %id, code = reason.0, reason = reason.1, "terminal viewer closed");
     drop(viewer);
-    if peer_closed {
-        let _ = timeout(CLOSE_TIMEOUT, send.flush()).await;
-    } else {
-        close(&mut send, reason).await;
-    }
+    close(&mut send, (!peer_closed).then_some(reason), &stop).await;
 }
 
-async fn coalesce(first: Bytes, output: &ViewerOutput) -> (Bytes, Option<Output>) {
-    if first.len() >= OUTPUT_CHUNK {
-        return (first, None);
-    }
-    let deadline = Instant::now() + OUTPUT_WINDOW;
-    let mut combined = BytesMut::from(first.as_ref());
-    while combined.len() < OUTPUT_CHUNK {
-        match timeout_at(deadline, output.recv()).await {
-            Ok(Output::Data(more)) => combined.extend_from_slice(&more),
-            Ok(exit @ Output::Exit(_)) => return (combined.freeze(), Some(exit)),
-            _ => break,
+async fn frame(writer: &mut Writer, frame: Message) -> std::result::Result<(), Close> {
+    writer.send(frame).await.map_err(|error| {
+        tracing::debug!(%error, "terminal websocket send failed");
+        Close(1011, "terminal websocket send failed")
+    })
+}
+
+async fn close(writer: &mut Writer, reason: Option<Close>, stop: &CancellationToken) {
+    let write = async {
+        match reason {
+            Some(Close(code, reason)) => {
+                writer
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::from(code),
+                        reason: reason.into(),
+                    })))
+                    .await
+            }
+            // Tungstenite already queued the close reply while reading.
+            None => writer.flush().await,
         }
-    }
-    // A short burst is one WS message, so prompt fragments cannot strand a peer's close behind its receive queue.
-    (combined.freeze(), None)
-}
-
-async fn frame(writer: &mut Writer, frame: Message) -> bool {
-    matches!(timeout(WRITE_TIMEOUT, writer.send(frame)).await, Ok(Ok(())))
-}
-
-async fn close(writer: &mut Writer, Close(code, reason): Close) {
-    let close = CloseFrame {
-        code: CloseCode::from(code),
-        reason: reason.into(),
     };
-    let _ = timeout(CLOSE_TIMEOUT, writer.send(Message::Close(Some(close)))).await;
+    tokio::select! {
+        biased;
+        _ = write => {},
+        () = stop.cancelled() => {},
+    }
 }
 
 enum Incoming {
     Input(Bytes),
     Resize(Size),
+    InvalidResize,
     Ignore,
 }
 
 async fn next_input(
-    terminals: &Terminals,
     receiver: &mut SplitStream<Socket>,
 ) -> std::result::Result<Option<Incoming>, Close> {
     let message = match receiver.next().await {
@@ -176,7 +151,7 @@ async fn next_input(
     };
     match message {
         Message::Close(_) => Ok(None),
-        Message::Binary(data) => Ok(Some(Incoming::Input(terminals.charge_input(data)?))),
+        Message::Binary(data) => Ok(Some(Incoming::Input(data))),
         Message::Text(text) => {
             let Ok(value) = serde_json::from_str::<Value>(&text) else {
                 return Ok(Some(Incoming::Ignore));
@@ -187,7 +162,7 @@ async fn next_input(
             let (Some(cols), Some(rows)) =
                 (dimension(value.get("cols")), dimension(value.get("rows")))
             else {
-                return Err(Close(4008, "invalid terminal size"));
+                return Ok(Some(Incoming::InvalidResize));
             };
             Ok(Some(Incoming::Resize(Size { cols, rows })))
         }
@@ -195,33 +170,27 @@ async fn next_input(
     }
 }
 
-async fn receive_frames(
-    terminals: &Terminals,
-    viewer: &Viewer,
-    receiver: &mut SplitStream<Socket>,
-) -> Option<Close> {
+async fn receive_frames(viewer: &Viewer, receiver: &mut SplitStream<Socket>) -> Option<Close> {
     let mut queued = None;
     loop {
         let message = match queued.take() {
             Some(message) => message,
-            None => match next_input(terminals, receiver).await {
+            None => match next_input(receiver).await {
                 Ok(Some(message)) => message,
                 Ok(None) => return None,
                 Err(reason) => return Some(reason),
             },
         };
         match message {
-            Incoming::Resize(size) => viewer.resize(size),
+            Incoming::Resize(size) => viewer.resize(size).await,
+            Incoming::InvalidResize => return Some(Close(4008, "invalid terminal size")),
             Incoming::Input(data) => {
-                let write = timeout(WRITE_TIMEOUT, viewer.input(data));
+                let write = viewer.input(data);
                 tokio::pin!(write);
                 loop {
                     tokio::select! {
-                        result = &mut write => {
-                            if result.is_err() { return Some(Close(1013, "terminal input stalled")); }
-                            break;
-                        }
-                        next = next_input(terminals, receiver), if queued.is_none() => {
+                        () = &mut write => break,
+                        next = next_input(receiver), if queued.is_none() => {
                             match next {
                                 Ok(Some(Incoming::Ignore)) => {},
                                 Ok(Some(message)) => queued = Some(message),

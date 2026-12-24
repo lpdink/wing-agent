@@ -261,8 +261,9 @@ async fn read_until(ws: &mut Socket, needle: &[u8]) -> Vec<u8> {
                     output.len()
                 )
             };
+            let start = output.len().saturating_sub(needle.len().saturating_sub(1));
             output.extend_from_slice(&bytes);
-            if memchr::memmem::find(&output, needle).is_some() {
+            if memchr::memmem::find(&output[start..], needle).is_some() {
                 return output;
             }
         }
@@ -825,7 +826,7 @@ async fn live_storage_cold_media_files_and_workspace_headers() {
 }
 
 #[tokio::test]
-async fn paused_socket_never_backpressures_the_pty_or_another_terminal() {
+async fn paused_viewer_keeps_full_ordered_output_and_other_terminal_progresses() {
     let rig = Rig::start(false).await;
     let terminal = rig.create().await;
     let mut slow = rig
@@ -833,31 +834,39 @@ async fn paused_socket_never_backpressures_the_pty_or_another_terminal() {
         .await
         .unwrap();
     attached(&mut slow).await;
+    shell(&mut slow, "stty -echo; printf 'stream-%s\\n' start\r").await;
+    read_until(&mut slow, b"stream-start\r\n").await;
     shell(
         &mut slow,
-        "head -c 12582912 /dev/zero; printf '\\nstream-drained\\n'; echo ok > drained.txt\r",
+        "head -c 12582912 /dev/zero; printf '\\nstream-%s\\n' done; printf ok > drained.txt; exit 7\r",
     )
     .await;
+
     let other = rig.create().await;
     let mut healthy = rig.open(id(&other), "80", "24", None, None).await.unwrap();
     attached(&mut healthy).await;
     shell(&mut healthy, "printf 'other-%s\\n' verified\r").await;
     read_until(&mut healthy, b"other-verified\r\n").await;
-    timeout(WAIT, async {
-        while !rig.workspace.join("drained.txt").exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the PTY drains without its old socket consuming bytes");
+    assert!(!rig.workspace.join("drained.txt").exists());
+
+    let seen = read_until(&mut slow, b"stream-done\r\n").await;
+    assert_eq!(
+        seen.iter().filter(|&&byte| byte == 0).count(),
+        12 * 1024 * 1024
+    );
+    expect_exit(&mut slow).await;
+    assert_eq!(
+        std::fs::read(rig.workspace.join("drained.txt")).unwrap(),
+        b"ok"
+    );
     let mut replacement = rig
         .open(id(&terminal), "80", "24", None, None)
         .await
         .unwrap();
     let (info, replay) = attached(&mut replacement).await;
     assert_eq!(info["replayed"], true);
-    assert!(memchr::memmem::find(&replay, b"stream-drained\r\n").is_some());
-    closed(&mut slow, 1013, "slow consumer").await;
+    assert!(memchr::memmem::find(&replay, b"stream-done\r\n").is_some());
+    expect_exit(&mut replacement).await;
     rig.finish().await;
 }
 
@@ -949,41 +958,53 @@ async fn terminal_formats_match_observed_python_base() {
 }
 
 #[tokio::test]
-async fn exhausted_replay_budget_keeps_current_viewer_size_and_input_rights() {
+async fn fifth_replay_attaches_and_owns_input_while_four_other_replays_are_blocked() {
     let rig = Rig::start(false).await;
     let terminal = rig.create().await;
     let tid = id(&terminal);
     let mut original = rig.open(tid, "80", "24", None, None).await.unwrap();
     attached(&mut original).await;
+    shell(&mut original, "printf 'old-%s\\n' history\r").await;
+    read_until(&mut original, b"old-history\r\n").await;
+
     let service = rig.tools.terminals();
-    let permits: Vec<_> = (0..4).map(|_| service.replay_slot().unwrap()).collect();
-    let mut over_budget = rig.open(tid, "101", "37", None, None).await.unwrap();
-    let _ = over_budget
-        .send(Message::Binary(Bytes::from_static(
-            b"touch unauthorized-input\r",
-        )))
-        .await;
-    let Message::Close(Some(close)) = message(&mut over_budget).await else {
-        panic!("over-budget viewer was admitted");
-    };
-    assert_eq!(close.code, CloseCode::from(1013));
-    assert_eq!(close.reason.as_str(), "terminal replay capacity exhausted");
-    let (_, listed) = rig.request("/api/terminal/list", None).await;
-    assert_eq!(
-        (
-            listed["terminals"][0]["cols"].as_u64(),
-            listed["terminals"][0]["rows"].as_u64()
-        ),
-        (Some(80), Some(24))
-    );
-    shell(&mut original, "stty size; printf 'viewer-%s\\n' retained\r").await;
-    let seen = read_until(&mut original, b"viewer-retained\r\n").await;
-    assert!(memchr::memmem::find(&seen, b"24 80\r\n").is_some());
-    assert!(!rig.workspace.join("unauthorized-input").exists());
-    drop(permits);
+    let (entered, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(gate);
+    *service.replay_gate.lock().unwrap() = Some(Arc::new(move || {
+        entered.send(()).unwrap();
+        let _ = gate.lock().unwrap().recv();
+    }));
+    let mut blocked = Vec::new();
+    for _ in 0..4 {
+        let term = rig.create().await;
+        blocked.push(rig.open(id(&term), "80", "24", None, None).await.unwrap());
+    }
+    for _ in 0..4 {
+        timeout(WAIT, started.recv()).await.unwrap().unwrap();
+    }
+    *service.replay_gate.lock().unwrap() = None;
     let mut replacement = rig.open(tid, "101", "37", None, None).await.unwrap();
-    assert_eq!(attached(&mut replacement).await.0["cols"], 101);
+    let (info, replay) = attached(&mut replacement).await;
+    assert_eq!(info["cols"], 101);
+    assert!(memchr::memmem::find(&replay, b"old-history\r\n").is_some());
     closed(&mut original, 4009, "superseded").await;
+    shell(
+        &mut replacement,
+        "stty size; printf 'viewer-%s\\n' current\r",
+    )
+    .await;
+    assert!(
+        memchr::memmem::find(
+            &read_until(&mut replacement, b"viewer-current\r\n").await,
+            b"37 101\r\n"
+        )
+        .is_some()
+    );
+    drop(release);
+    for mut viewer in blocked {
+        assert_eq!(attached(&mut viewer).await.0["type"], "attached");
+    }
     rig.finish().await;
 }
 
@@ -1107,7 +1128,7 @@ fn terminal_expands_home_without_following_a_named_users_workspace() {
 }
 
 #[tokio::test]
-async fn directory_probe_admission_is_bounded_and_drains_after_stop() {
+async fn ninth_directory_probe_finishes_while_eight_are_blocked_and_shutdown_drains() {
     let terminals = super::Terminals::new();
     let mut calls = Vec::new();
     let (entered, mut started) = tokio::sync::mpsc::unbounded_channel();
@@ -1131,16 +1152,17 @@ async fn directory_probe_admission_is_bounded_and_drains_after_stop() {
     for _ in 0..8 {
         timeout(WAIT, started.recv()).await.unwrap().unwrap();
     }
-    let full = terminals
-        .probe_directory(|| panic!("overloaded directory runner executed"))
-        .await;
-    assert_eq!(full.unwrap_err().kind, ErrorKind::Overloaded);
+    let ninth = timeout(WAIT, terminals.probe_directory(std::env::current_dir)).await;
+    let mut shutdown = Box::pin(terminals.shutdown());
+    let pending = futures_util::poll!(&mut shutdown).is_pending();
     *gate.0.lock().unwrap() = true;
     gate.1.notify_all();
     for call in calls {
         timeout(WAIT, call).await.unwrap().unwrap().unwrap();
     }
-    terminals.shutdown().await.unwrap();
+    assert_eq!(ninth.unwrap().unwrap(), std::env::current_dir().unwrap());
+    assert!(pending);
+    timeout(WAIT, shutdown).await.unwrap().unwrap();
     let stopped = terminals
         .attach("unused", super::process::Size { cols: 80, rows: 24 })
         .err()
@@ -1646,29 +1668,80 @@ async fn supervised_reaper_joins_the_cycle_already_started_by_create() {
     rig.finish().await;
 }
 
-#[test]
-fn pty_input_slices_hold_byte_credit_across_viewer_replacement() {
-    let terminals = super::Terminals::new();
-    let mut held = Vec::new();
-    let max_message = 16 * 1024 * 1024;
-    let reserve = super::service::INTERACTIVE_BYTES;
-    for size in [max_message, max_message, max_message, max_message - reserve] {
-        let mut message = terminals
-            .charge_input(Bytes::from(vec![7; size]))
-            .ok()
-            .unwrap();
-        held.push(message.split_to(64));
-        drop(message);
+#[tokio::test]
+async fn replacement_input_follows_the_staged_chunk_and_discards_unstaged_old_bytes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let rig = Rig::start(false).await;
+    let reader = rig.workspace.join("ordered-input");
+    std::fs::write(
+        &reader,
+        br#"#!/usr/bin/python3
+import os, termios, tty
+from pathlib import Path
+
+tty.setraw(0)
+os.write(1, b'raw-ready')
+first = os.read(0, 1)
+os.write(1, b'chunk-staged')
+with open('release', 'rb') as gate:
+    assert gate.read(1) == b'!'
+data = bytearray(first)
+while len(data) < 65536 + 4:
+    data.extend(os.read(0, 65536 + 4 - len(data)))
+assert data == b'A' * 65536 + b'next', (len(data), data[-16:])
+assert termios.tcgetwinsize(0) == (37, 101)
+Path('record').write_bytes(data)
+os.write(1, b'ordered-complete')
+raise SystemExit(7)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&reader, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let gate = rig.workspace.join("release");
+    nix::unistd::mkfifo(&gate, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let (status, body) = rig
+        .request(
+            "/api/terminal/create",
+            Some(json!({
+                "cols":80, "rows":24, "cwd":rig.workspace, "shell": reader,
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let terminal = &body["terminal"];
+    let tid = id(terminal);
+    let mut first = rig.open(tid, "80", "24", None, None).await.unwrap();
+    let (_, replay) = attached(&mut first).await;
+    if !replay.ends_with(b"raw-ready") {
+        read_until(&mut first, b"raw-ready").await;
     }
-    let paste = Bytes::from(vec![8; super::service::INPUT_CHUNK + 1]);
-    assert!(terminals.charge_input(paste.clone()).is_err());
-    let command = Bytes::from_static(b"next viewer");
+    shell(&mut first, vec![b'A'; 2 * 65536]).await;
+    read_until(&mut first, b"chunk-staged").await;
+
+    let mut next = rig.open(tid, "100", "36", None, None).await.unwrap();
+    let (_, replay) = attached(&mut next).await;
+    assert!(replay.ends_with(b"chunk-staged"));
+    closed(&mut first, 4009, "superseded").await;
+    next.send(Message::Text(
+        json!({"type":"resize","cols":101,"rows":37})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    shell(&mut next, Bytes::from_static(b"next")).await;
+    let file = std::fs::OpenOptions::new().write(true).open(gate).unwrap();
+    std::io::Write::write_all(&mut &file, b"!").unwrap();
+    read_until(&mut next, b"ordered-complete").await;
+    expect_exit(&mut next).await;
     assert_eq!(
-        terminals.charge_input(command.clone()).ok().unwrap(),
-        command
+        std::fs::read(rig.workspace.join("record")).unwrap(),
+        [vec![b'A'; 65536], b"next".to_vec()].concat()
     );
-    drop(held.pop().unwrap());
-    assert_eq!(terminals.charge_input(paste.clone()).ok().unwrap(), paste);
+    assert_eq!(rig.close(tid).await, json!({"ok":true,"closed":true}));
+    assert!(!live_pid(terminal["pid"].as_i64().unwrap() as i32));
+    rig.finish().await;
 }
 
 #[cfg(target_os = "linux")]

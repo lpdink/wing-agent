@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use serde::Serialize;
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
+    sync::{Notify, Semaphore, mpsc, oneshot, watch},
     time::{Instant, MissedTickBehavior, interval, interval_at},
 };
 use tokio_util::task::TaskTracker;
@@ -29,15 +29,12 @@ use crate::tools::drain::Cleanup;
 use crate::tools::drain::{RETRY_INTERVAL, io_attempt};
 
 use super::{
-    history::{History, Replay},
-    output::{Output, ViewerOutput},
+    history::History,
     process::{self, Exit, Size},
 };
 
 const MAX_TERMINALS: usize = 8;
-const INPUT_BYTES: usize = 64 * 1024 * 1024;
-pub(super) const INTERACTIVE_BYTES: usize = 1024 * 1024;
-pub(super) const INPUT_CHUNK: usize = 64 * 1024;
+const INPUT_CHUNK: usize = 64 * 1024;
 const IDLE: Duration = Duration::from_secs(30 * 60);
 const REAP_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -65,12 +62,11 @@ pub(super) struct Create {
 pub struct Terminals {
     registry: Mutex<Registry>,
     slots: Arc<Semaphore>,
+    creating: tokio::sync::Mutex<()>,
     stop: CancellationToken,
     tasks: TaskTracker,
     reaper: Mutex<Option<watch::Receiver<ReaperStatus>>>,
     weak: Weak<Self>,
-    replay_slots: Arc<Semaphore>,
-    filesystem_slots: Arc<Semaphore>,
     reaped_exited: AtomicU64,
     reaped_idle: AtomicU64,
     cleanup: Arc<Cleanup>,
@@ -78,9 +74,8 @@ pub struct Terminals {
     cleanup_gate: Mutex<Option<CancellationToken>>,
     #[cfg(test)]
     io_panic: Mutex<Option<CancellationToken>>,
-    pub(super) viewers: Arc<Semaphore>,
-    input_bytes: Arc<Semaphore>,
-    interactive_bytes: Arc<Semaphore>,
+    #[cfg(test)]
+    pub(super) replay_gate: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 #[derive(Default)]
@@ -107,11 +102,18 @@ struct Screen {
     viewer: Option<Attached>,
     detached: Instant,
     closed: bool,
+    output_finished: bool,
 }
 
 struct Attached {
     lease: ViewerLease,
-    output: Arc<ViewerOutput>,
+    output: mpsc::UnboundedSender<Output>,
+    ready: bool,
+}
+
+pub(super) enum Output {
+    Data(Bytes),
+    Exit(Exit),
 }
 
 #[derive(Clone)]
@@ -143,7 +145,8 @@ pub(super) struct Attachment {
     pub info: Info,
     pub replay: tokio::task::JoinHandle<Bytes>,
     pub truncated: bool,
-    pub output: Arc<ViewerOutput>,
+    pub initial_resize: oneshot::Receiver<()>,
+    pub output: mpsc::UnboundedReceiver<Output>,
 }
 
 pub(super) struct Viewer {
@@ -161,6 +164,7 @@ impl Drop for Viewer {
         {
             screen.viewer = None;
             screen.detached = Instant::now();
+            self.terminal.output_ready.notify_one();
         }
     }
 }
@@ -171,7 +175,8 @@ pub(super) struct Terminal {
     reap_reason: Mutex<Option<ReapReason>>,
     close_result: watch::Sender<Option<CloseProgress>>,
     input: mpsc::Sender<Input>,
-    resize: watch::Sender<(Size, bool)>,
+    resize: mpsc::UnboundedSender<Resize>,
+    output_ready: Notify,
 }
 
 #[derive(Clone, Default)]
@@ -187,21 +192,16 @@ enum CloseProgress {
     Settled,
 }
 
-struct Input {
-    lease: ViewerLease,
-    chunk: Bytes,
+struct Resize {
+    size: Size,
+    redraw: bool,
     ack: oneshot::Sender<()>,
 }
 
-struct ViewerInput {
-    data: Box<[u8]>,
-    _permit: OwnedSemaphorePermit,
-}
-
-impl AsRef<[u8]> for ViewerInput {
-    fn as_ref(&self) -> &[u8] {
-        &self.data
-    }
+struct Input {
+    lease: ViewerLease,
+    chunk: Bytes,
+    ack: oneshot::Sender<bool>,
 }
 
 impl Terminals {
@@ -209,12 +209,11 @@ impl Terminals {
         Arc::new_cyclic(|weak| Self {
             registry: Mutex::default(),
             slots: Arc::new(Semaphore::new(MAX_TERMINALS)),
+            creating: tokio::sync::Mutex::new(()),
             stop: CancellationToken::new(),
             tasks: TaskTracker::new(),
             reaper: Mutex::default(),
             weak: weak.clone(),
-            replay_slots: Arc::new(Semaphore::new(4)),
-            filesystem_slots: Arc::new(Semaphore::new(8)),
             reaped_exited: AtomicU64::new(0),
             reaped_idle: AtomicU64::new(0),
             cleanup: Arc::default(),
@@ -222,33 +221,9 @@ impl Terminals {
             cleanup_gate: Mutex::default(),
             #[cfg(test)]
             io_panic: Mutex::default(),
-            viewers: Arc::new(Semaphore::new(32)),
-            input_bytes: Arc::new(Semaphore::new(INPUT_BYTES - INTERACTIVE_BYTES)),
-            interactive_bytes: Arc::new(Semaphore::new(INTERACTIVE_BYTES)),
+            #[cfg(test)]
+            replay_gate: Mutex::default(),
         })
-    }
-
-    pub(super) fn charge_input(&self, input: Bytes) -> std::result::Result<Bytes, Close> {
-        let exhausted = Close(1013, "terminal input capacity exhausted");
-        let size = u32::try_from(input.len()).map_err(|_| exhausted)?;
-        // Slow large pastes cannot spend the credit reserved for interactive input.
-        let interactive = (input.len() <= INPUT_CHUNK)
-            .then(|| {
-                self.interactive_bytes
-                    .clone()
-                    .try_acquire_many_owned(size)
-                    .ok()
-            })
-            .flatten();
-        let permit = interactive
-            .map(Ok)
-            .unwrap_or_else(|| self.input_bytes.clone().try_acquire_many_owned(size))
-            .map_err(|_| exhausted)?;
-        // Slices staged to the PTY retain this allocation and its charge across viewer changes.
-        Ok(Bytes::from_owner(ViewerInput {
-            data: Box::from(input.as_ref()),
-            _permit: permit,
-        }))
     }
 
     pub fn count(&self) -> usize {
@@ -257,10 +232,6 @@ impl Terminals {
 
     pub fn slots_in_use(&self) -> usize {
         MAX_TERMINALS - self.slots.available_permits()
-    }
-
-    pub(super) fn replay_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.replay_slots.clone().try_acquire_owned().ok()
     }
 
     pub(super) async fn probe_directory(
@@ -274,18 +245,7 @@ impl Terminals {
             if cancel.is_cancelled() {
                 return Err(not_running());
             }
-            let permit = self
-                .filesystem_slots
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| {
-                    GatewayError::new(
-                        ErrorKind::Overloaded,
-                        "terminal filesystem capacity exhausted",
-                    )
-                })?;
             self.tasks.spawn_blocking(move || {
-                let _permit = permit;
                 if cancel.is_cancelled() {
                     return Err(not_running());
                 }
@@ -327,22 +287,7 @@ impl Terminals {
         }
         let missing = || Close(4004, "terminal not found");
         let terminal = registry.live.get(id).ok_or_else(missing)?;
-        let permit = self
-            .replay_slot()
-            .ok_or(Close(1013, "terminal replay capacity exhausted"))?;
-        let (viewer, info, history, output) = terminal.attach(size).ok_or_else(missing)?;
-        let truncated = history.truncated;
-        let replay = self.tasks.spawn_blocking(move || {
-            let _permit = permit;
-            history.into_bytes()
-        });
-        Ok(Attachment {
-            viewer,
-            info,
-            truncated,
-            replay,
-            output,
-        })
+        terminal.attach(size, self).ok_or_else(missing)
     }
 
     pub(super) async fn create(self: &Arc<Self>, create: Create) -> Result<Info> {
@@ -356,7 +301,11 @@ impl Terminals {
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            if self.slots.available_permits() == 0 && !self.stop.is_cancelled() {
+            let full = {
+                let registry = self.registry.lock().unwrap();
+                registry.live.len() + registry.closing.len() >= MAX_TERMINALS
+            };
+            if full && !self.stop.is_cancelled() {
                 self.reap().await;
             }
             let (reply, response) = oneshot::channel();
@@ -365,13 +314,10 @@ impl Terminals {
                 if self.stop.is_cancelled() {
                     return Err(not_running());
                 }
-                let permit = self.slots.clone().try_acquire_owned().map_err(|_| {
-                    GatewayError::new(ErrorKind::Conflict, "terminal limit reached")
-                })?;
                 self.start_reaper();
                 let service = self.clone();
                 self.tasks.spawn(async move {
-                    service.start(create, reply, permit).await;
+                    service.start(create, reply).await;
                 });
             }
             response.await.map_err(|_| {
@@ -381,16 +327,29 @@ impl Terminals {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    async fn start(
-        self: Arc<Self>,
-        create: Create,
-        reply: oneshot::Sender<Result<Info>>,
-        slot: tokio::sync::OwnedSemaphorePermit,
-    ) {
-        if reply.is_closed() || self.stop.is_cancelled() {
-            let _ = reply.send(Err(not_running()));
-            return;
-        }
+    async fn start(self: Arc<Self>, create: Create, mut reply: oneshot::Sender<Result<Info>>) {
+        // Python serializes slot admission through PTY startup and publication.
+        let creating = tokio::select! {
+            biased;
+            () = self.stop.cancelled() => { let _ = reply.send(Err(not_running())); return; }
+            () = reply.closed() => return,
+            creating = self.creating.lock() => creating,
+        };
+        let slot = {
+            let _registry = self.registry.lock().unwrap();
+            if self.stop.is_cancelled() {
+                let _ = reply.send(Err(not_running()));
+                return;
+            }
+            let Ok(slot) = self.slots.clone().try_acquire_owned() else {
+                let _ = reply.send(Err(GatewayError::new(
+                    ErrorKind::Conflict,
+                    "terminal limit reached",
+                )));
+                return;
+            };
+            slot
+        };
         let started = tokio::task::spawn_blocking(move || {
             let pty = process::Pty::spawn(
                 &create.shell,
@@ -450,7 +409,7 @@ impl Terminals {
                 alive: true,
                 exit: None,
             };
-            let (term, workers) = Terminal::new(info.clone(), size);
+            let (term, workers) = Terminal::new(info.clone());
             if self.stop.is_cancelled() {
                 let _ = reply.send(Err(not_running()));
                 term.begin_close();
@@ -464,6 +423,7 @@ impl Terminals {
             }
             (id, term, workers)
         };
+        drop(creating);
         let stop = self.stop.clone();
         let service = Arc::downgrade(&self);
         let cleanup = self.cleanup.clone();
@@ -538,10 +498,12 @@ impl Terminals {
             }
         };
         cleanup.settled(owner, warning.as_deref());
-        term.exited(exit);
-        drop(slot);
+        term.finish_output(exit);
         if let Some(service) = service.upgrade() {
-            service.registry.lock().unwrap().closing.remove(&id);
+            let mut registry = service.registry.lock().unwrap();
+            registry.closing.remove(&id);
+            drop(slot);
+            drop(registry);
             if let Some(reason) = *term.reap_reason.lock().unwrap() {
                 let (counter, reason) = match reason {
                     ReapReason::Exited => (&service.reaped_exited, "exited"),
@@ -611,32 +573,41 @@ impl Terminals {
     }
 
     pub(super) async fn reap_at(&self, now: Instant) -> Vec<String> {
-        let candidates = {
-            let mut registry = self.registry.lock().unwrap();
-            let mut victims = Vec::new();
-            registry.live.retain(|id, terminal| {
-                let screen = terminal.screen();
-                if screen.viewer.is_some()
-                    || (screen.info.alive && now.saturating_duration_since(screen.detached) < IDLE)
+        let candidates: Vec<_> = self
+            .registry
+            .lock()
+            .unwrap()
+            .live
+            .iter()
+            .filter(|(_, terminal)| terminal.screen().reap_reason(now).is_some())
+            .map(|(id, terminal)| (id.clone(), terminal.clone()))
+            .collect();
+        let mut reaped = Vec::new();
+        for (id, terminal) in candidates {
+            {
+                let mut registry = self.registry.lock().unwrap();
+                if !registry
+                    .live
+                    .get(&id)
+                    .is_some_and(|live| Arc::ptr_eq(live, &terminal))
                 {
-                    return true;
+                    continue;
                 }
-                let why = if screen.info.alive {
+                let mut screen = terminal.screen();
+                if screen.viewer.is_some() {
+                    continue;
+                }
+                let reason = if screen.info.alive {
                     ReapReason::Idle
                 } else {
                     ReapReason::Exited
                 };
-                drop(screen);
-                *terminal.reap_reason.lock().unwrap() = Some(why);
-                terminal.begin_close();
-                victims.push((id.clone(), terminal.clone()));
-                false
-            });
-            registry.closing.extend(victims.iter().cloned());
-            victims
-        };
-        let mut reaped = Vec::new();
-        for (id, terminal) in candidates {
+                *terminal.reap_reason.lock().unwrap() = Some(reason);
+                screen.close_viewer(Close(1000, "terminal closed"));
+                terminal.close.cancel();
+                registry.live.shift_remove(&id);
+                registry.closing.insert(id.clone(), terminal.clone());
+            }
             match terminal.wait_for_close().await {
                 Ok(()) => reaped.push(id),
                 Err(error) => tracing::error!(terminal_id = %id, %error, "terminal reap failed"),
@@ -736,13 +707,13 @@ impl Drop for Terminals {
 
 struct WorkerPorts {
     input: mpsc::Receiver<Input>,
-    resize: watch::Receiver<(Size, bool)>,
+    resize: mpsc::UnboundedReceiver<Resize>,
 }
 
 impl Terminal {
-    fn new(info: Info, size: Size) -> (Arc<Self>, WorkerPorts) {
+    fn new(info: Info) -> (Arc<Self>, WorkerPorts) {
         let (input, incoming) = mpsc::channel(1);
-        let (resize, sizes) = watch::channel((size, false));
+        let (resize, sizes) = mpsc::unbounded_channel();
         (
             Arc::new(Self {
                 screen: Mutex::new(Screen {
@@ -751,12 +722,14 @@ impl Terminal {
                     viewer: None,
                     detached: Instant::now(),
                     closed: false,
+                    output_finished: false,
                 }),
                 close: CancellationToken::new(),
                 reap_reason: Mutex::new(None),
                 close_result: watch::channel(None).0,
                 input,
                 resize,
+                output_ready: Notify::new(),
             }),
             WorkerPorts {
                 input: incoming,
@@ -765,7 +738,7 @@ impl Terminal {
         )
     }
 
-    fn attach(self: &Arc<Self>, size: Size) -> Option<(Viewer, Info, Replay, Arc<ViewerOutput>)> {
+    fn attach(self: &Arc<Self>, size: Size, service: &Terminals) -> Option<Attachment> {
         let mut screen = self.screen();
         if screen.closed {
             return None;
@@ -775,29 +748,50 @@ impl Terminal {
             stop: CancellationToken::new(),
             reason: Arc::default(),
         };
-        let output = Arc::new(ViewerOutput::default());
+        let (output, receiver) = mpsc::unbounded_channel();
+        if screen.output_finished
+            && let Some(exit) = screen.info.exit
+        {
+            let _ = output.send(Output::Exit(exit));
+        }
         if let Some(previous) = screen.viewer.replace(Attached {
             lease: lease.clone(),
-            output: output.clone(),
+            output,
+            ready: false,
         }) {
             previous.lease.close(Close(4009, "superseded"));
         }
-        self.set_size(&mut screen, size, true);
-        Some((
-            Viewer {
+        let initial_resize = self.set_size(&mut screen, size, false);
+        let history = screen.history.snapshot();
+        let truncated = history.truncated;
+        #[cfg(test)]
+        let gate = service.replay_gate.lock().unwrap().clone();
+        let replay = service.tasks.spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                gate();
+            }
+            history.into_bytes()
+        });
+        Some(Attachment {
+            viewer: Viewer {
                 lease,
                 terminal: self.clone(),
             },
-            screen.info.clone(),
-            screen.history.snapshot(),
-            output,
-        ))
+            info: screen.info.clone(),
+            replay,
+            truncated,
+            initial_resize,
+            output: receiver,
+        })
     }
 
-    fn set_size(&self, screen: &mut Screen, size: Size, redraw: bool) {
+    fn set_size(&self, screen: &mut Screen, size: Size, redraw: bool) -> oneshot::Receiver<()> {
         screen.info.cols = size.cols;
         screen.info.rows = size.rows;
-        self.resize.send_replace((size, redraw));
+        let (ack, done) = oneshot::channel();
+        let _ = self.resize.send(Resize { size, redraw, ack });
+        done
     }
 
     fn screen(&self) -> MutexGuard<'_, Screen> {
@@ -816,20 +810,68 @@ impl Terminal {
         self.close.cancel();
     }
 
-    fn push(&self, data: Bytes) {
-        let mut screen = self.screen();
-        screen.history.append(data.clone());
-        screen.emit(Output::Data(data));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn read_output(
+        &self,
+        master: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+        exited: bool,
+    ) -> io::Result<bool> {
+        loop {
+            if !self.screen().can_read() {
+                self.output_ready.notified().await;
+                continue;
+            }
+            let mut ready = if exited {
+                None
+            } else {
+                Some(master.readable().await?)
+            };
+            {
+                let mut screen = self.screen();
+                if !screen.can_read() {
+                    continue;
+                }
+                let data = match ready.as_mut() {
+                    Some(ready) => match ready.try_io(|io| process::drain(io.get_ref())) {
+                        Ok(data) => data?,
+                        Err(_) => continue,
+                    },
+                    None => match process::drain(master.get_ref()) {
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            return Ok(false);
+                        }
+                        data => data?,
+                    },
+                };
+                if data.is_empty() {
+                    return Ok(false);
+                }
+                screen.history.append(data.clone());
+                if let Some(viewer) = &mut screen.viewer {
+                    viewer.ready = false;
+                    let _ = viewer.output.send(Output::Data(data));
+                }
+            }
+            tokio::task::yield_now().await;
+            return Ok(true);
+        }
     }
 
-    fn exited(&self, exit: Exit) {
+    fn record_exit(&self, exit: Exit) {
         let mut screen = self.screen();
-        if screen.info.exit.is_some() {
-            return;
-        }
         screen.info.alive = false;
         screen.info.exit = Some(exit);
-        screen.emit(Output::Exit(exit));
+    }
+
+    fn finish_output(&self, exit: Exit) {
+        let mut screen = self.screen();
+        screen.info.alive = false;
+        screen.info.exit.get_or_insert(exit);
+        if !std::mem::replace(&mut screen.output_finished, true)
+            && let Some(viewer) = &screen.viewer
+        {
+            let _ = viewer.output.send(Output::Exit(exit));
+        }
     }
 
     async fn wait_for_close(&self) -> Result<()> {
@@ -857,45 +899,41 @@ impl Terminal {
         status.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut staged: Option<Input> = None;
         let mut output_open = true;
+        let mut exit = None;
         loop {
+            if let Some(exit) = exit.filter(|_| !output_open) {
+                self.finish_output(exit);
+                pty.master.take();
+                drop(ports);
+                drop(staged);
+                tokio::select! { () = stop.cancelled() => {}, () = self.close.cancelled() => {} }
+                return Ok(());
+            }
             let master = pty.master.as_ref().expect("live PTY master");
             tokio::select! {
                 biased;
                 () = stop.cancelled() => return Ok(()),
                 () = self.close.cancelled() => return Ok(()),
-                Ok(()) = ports.resize.changed() => {
-                    let (size, redraw) = *ports.resize.borrow_and_update();
-                    pty.resize(size, redraw)?;
-                }
-                _ = status.tick() => {
-                    if let Some(exit) = pty.status()? {
-                        // Finish immediately available output before the exit frame.
-                        for _ in 0..128 {
-                            match process::drain(master) {
-                                Ok(data) if data.is_empty() => break,
-                                Ok(data) => { self.push(data); tokio::task::yield_now().await; },
-                                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                                Err(error) => return Err(error),
-                            }
-                        }
-                        self.exited(exit);
-                        pty.master.take();
-                        drop(ports);
-                        drop(staged);
-                        tokio::select! { () = stop.cancelled() => {}, () = self.close.cancelled() => {} }
-                        return Ok(());
+                _ = status.tick(), if exit.is_none() => {
+                    exit = pty.status()?;
+                    if let Some(exit) = exit {
+                        self.record_exit(exit);
+                        ports.input.close();
+                        staged = None;
                     }
+                }
+                Some(resize) = ports.resize.recv() => {
+                    if exit.is_none() {
+                        pty.resize(resize.size, resize.redraw)?;
+                    }
+                    let _ = resize.ack.send(());
                 }
                 result = async {
                     tokio::select! {
-                        data = process::read(master), if output_open => {
-                            let data = data?;
-                            if data.is_empty() { output_open = false; } else {
-                                self.push(data);
-                                tokio::task::yield_now().await;
-                            }
+                        read = self.read_output(master, exit.is_some()), if output_open => {
+                            output_open = read?;
                         }
-                        Some(input) = ports.input.recv(), if staged.is_none() => {
+                        Some(input) = ports.input.recv(), if staged.is_none() && exit.is_none() => {
                             if !input.lease.stop.is_cancelled() { staged = Some(input); }
                         }
                         written = write_chunk(master, staged.as_ref()), if staged.is_some() => {
@@ -903,10 +941,13 @@ impl Terminal {
                             match written {
                                 Ok(n) if n != 0 => { let _ = input.chunk.split_to(n); }
                                 Ok(_) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
-                                Err(error) if error.raw_os_error() == Some(libc::EIO) => input.chunk.clear(),
+                                Err(error) if error.raw_os_error() == Some(libc::EIO) => {
+                                    let _ = staged.take().unwrap().ack.send(false);
+                                    return Ok(());
+                                }
                                 Err(error) => return Err(error),
                             }
-                            if input.chunk.is_empty() { let _ = staged.take().unwrap().ack.send(()); }
+                            if input.chunk.is_empty() { let _ = staged.take().unwrap().ack.send(true); }
                         }
                         else => std::future::pending::<()>().await,
                     }
@@ -936,32 +977,68 @@ impl Screen {
         }
     }
 
-    fn emit(&mut self, output: Output) {
-        if let Some(viewer) = &self.viewer
-            && !viewer.output.send(output)
-        {
-            viewer.lease.close(Close(1013, "slow consumer"));
-            self.viewer = None;
-            self.detached = Instant::now();
+    // The attached pump resumes after replay or the preceding live write completes.
+    fn can_read(&self) -> bool {
+        !self.closed && self.viewer.as_ref().is_none_or(|viewer| viewer.ready)
+    }
+
+    fn reap_reason(&self, now: Instant) -> Option<ReapReason> {
+        if self.viewer.is_some() {
+            return None;
+        }
+        if !self.info.alive {
+            Some(ReapReason::Exited)
+        } else if now.saturating_duration_since(self.detached) >= IDLE {
+            Some(ReapReason::Idle)
+        } else {
+            None
         }
     }
 }
 
 impl Viewer {
-    pub fn resize(&self, size: Size) {
+    pub fn sent(&self) {
         let mut screen = self.terminal.screen();
-        if screen
-            .viewer
-            .as_ref()
-            .is_some_and(|current| current.lease.identity == self.lease.identity)
+        if let Some(viewer) = &mut screen.viewer
+            && viewer.lease.identity == self.lease.identity
         {
-            self.terminal.set_size(&mut screen, size, false);
+            viewer.ready = true;
+            self.terminal.output_ready.notify_one();
         }
+    }
+
+    pub async fn redraw(&self) {
+        self.update_size(None).await;
+    }
+
+    pub async fn resize(&self, size: Size) {
+        self.update_size(Some(size)).await;
+    }
+
+    async fn update_size(&self, size: Option<Size>) {
+        let ack = {
+            let mut screen = self.terminal.screen();
+            if !screen
+                .viewer
+                .as_ref()
+                .is_some_and(|current| current.lease.identity == self.lease.identity)
+            {
+                return;
+            }
+            let current = Size {
+                cols: screen.info.cols,
+                rows: screen.info.rows,
+            };
+            self.terminal
+                .set_size(&mut screen, size.unwrap_or(current), size.is_none())
+        };
+        let _ = ack.await;
     }
 
     pub async fn input(&self, mut bytes: Bytes) {
         while !bytes.is_empty() {
-            let chunk = bytes.split_to(bytes.len().min(INPUT_CHUNK));
+            // A staged write outlives its caller, but must only retain the staged bytes.
+            let chunk = Bytes::copy_from_slice(&bytes.split_to(bytes.len().min(INPUT_CHUNK)));
             let (ack, settled) = oneshot::channel();
             let input = Input {
                 lease: self.lease.clone(),
@@ -976,7 +1053,7 @@ impl Viewer {
             tokio::select! {
                 biased;
                 () = self.lease.stop.cancelled() => return,
-                result = settled => if result.is_err() { return; },
+                result = settled => if !matches!(result, Ok(true)) { return; },
             }
         }
     }
