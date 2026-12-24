@@ -515,6 +515,7 @@ struct Factory {
     closes: Arc<AtomicUsize>,
     panic_at_close: Mutex<Option<String>>,
     close_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    emit_aside_done: AtomicBool,
 }
 struct TestAgent {
     owned: AgentSession,
@@ -550,7 +551,20 @@ impl AgentFactory for Factory {
         if cancel.is_cancelled() {
             return Err(error(ErrorKind::Cancelled, "cancelled"));
         }
-        Ok(object(json!({"content":request.question})))
+        let result = object(json!({"content":request.question}));
+        if self.emit_aside_done.load(Ordering::Relaxed) {
+            request.events.publish(
+                Audience::Session,
+                event(
+                    &request.context.session_id,
+                    &request.context.request_id,
+                    "aside_done",
+                    result.clone(),
+                    false,
+                ),
+            )?;
+        }
+        Ok(result)
     }
 }
 #[async_trait]

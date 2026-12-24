@@ -1309,3 +1309,57 @@ async fn wire_inbox_accepts_past_64_and_commits_all_inputs_in_ack_order() {
     gateway.end().await;
     owner.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn wire_aside_keeps_its_answer_when_one_observer_generation_disappears() {
+    use crate::boundary::event::ConnectionRegistry;
+    let f = Fixture::new();
+    f.factory.emit_aside_done.store(true, Ordering::Relaxed);
+    let owner = f.sessions();
+    let gateway = Gateway::start(&owner).await;
+    let id = "aside-disconnect";
+    f.create(&owner, id).await;
+    let mut healthy = gateway.connect("healthy", ADMIN).await.unwrap();
+    let mut leaving = gateway.connect("leaving", ADMIN).await.unwrap();
+    for (client, peer) in [("healthy", &mut healthy), ("leaving", &mut leaving)] {
+        frame(peer, "connected").await;
+        gateway.bind(client, id, false, json!(["aside_done"])).await;
+        frame(peer, "session_init").await;
+        frame(peer, "context_stats").await;
+    }
+    let departing = gateway.registry.lookup("leaving").unwrap();
+    // Stage the stale cut that publication can see before transport detaches the old generation.
+    let (_cut, activate) = owner
+        .subscribe_session(
+            SessionSubscription {
+                session_id: id.into(),
+                client_id: "leaving".into(),
+                replay: false,
+                kinds: Some(["aside_done".into()].into_iter().collect()),
+            },
+            Some(departing.key),
+            f.cancel.child_token(),
+        )
+        .await
+        .unwrap();
+    activate();
+    leaving.close(None).await.unwrap();
+    timeout(WAIT, departing.closed.cancelled()).await.unwrap();
+    let content = "complete answer ✓";
+    let (status, response) = gateway
+        .post(
+            "aside",
+            json!({"session_id":id,"request_id":"answer","content":content}),
+            "writer",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["request_id"], "answer");
+    assert_eq!(response["content"], content);
+    let terminal = frame(&mut healthy, "aside_done").await;
+    assert_eq!(terminal["request_id"], "answer");
+    assert_eq!(terminal["content"], content);
+    healthy.close(None).await.unwrap();
+    gateway.end().await;
+    owner.shutdown().await.unwrap();
+}

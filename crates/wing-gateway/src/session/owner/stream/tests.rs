@@ -332,3 +332,49 @@ async fn aside_fence_selects_only_admitted_active_socket_generation() {
     drop(delayed);
     assert!(terminal(&hub, &registry).is_none());
 }
+
+#[tokio::test]
+async fn aside_transport_receipt_failure_preserves_the_completed_answer() {
+    use crate::boundary::Shutdown;
+
+    let f = super::super::tests::Fixture::new();
+    let owner = f.sessions();
+    f.create(&owner, "aside-receipt").await;
+    let bus = &owner.core.live("aside-receipt").unwrap().bus;
+    let registry = Arc::new(Receipts::default());
+    let binding = socket("watch");
+    let mut stream = watch(
+        &bus.subscribers,
+        Some(binding.clone()),
+        CancellationToken::new(),
+        None,
+    );
+    bus.subscribers.activate_socket(&binding);
+    let events = crate::session::owner::live::AsideEvents::new(bus.clone(), registry.clone());
+    for (id, kind) in [
+        ("disconnected", ErrorKind::Unavailable),
+        ("timeout", ErrorKind::TimedOut),
+    ] {
+        events
+            .publish(
+                Audience::Session,
+                event(
+                    "aside-receipt",
+                    id,
+                    "aside_done",
+                    object(json!({"content":"complete answer"})),
+                    false,
+                ),
+            )
+            .unwrap();
+        let terminal = next_event(&mut stream).await;
+        assert_eq!(terminal.request_id, id);
+        assert_eq!(terminal.fields["content"], "complete answer");
+        let (keys, sent) = registry.0.lock().unwrap().pop().unwrap();
+        assert_eq!(keys.as_slice(), std::slice::from_ref(&binding.key));
+        sent.send(Err(error(kind, "test observer transport failed")))
+            .unwrap();
+        events.take_fence().unwrap().await.unwrap();
+    }
+    owner.shutdown().await.unwrap();
+}

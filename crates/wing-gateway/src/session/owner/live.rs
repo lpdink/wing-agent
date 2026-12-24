@@ -1233,15 +1233,32 @@ impl AsideEvents {
 
 impl EventSink for AsideEvents {
     fn publish(&self, audience: Audience, event: Event) -> Result<()> {
-        if event.kind == "aside_done" {
-            let fence = self
-                .bus
-                .publish_event(audience, event, Some(&*self.connections))?;
-            *self.fence.lock().unwrap() = fence;
-            Ok(())
-        } else {
-            self.bus.publish(audience, event)
+        if event.kind != "aside_done" {
+            return self.bus.publish(audience, event);
         }
+        let request_id = event.request_id.clone();
+        let fence = match self
+            .bus
+            .publish_event(audience, event, Some(&*self.connections))
+        {
+            Ok(Some(fence)) => {
+                let session_id = self.bus.id.clone();
+                let receipt: DeliveryFence = Box::pin(async move {
+                    if let Err(err) = fence.await {
+                        tracing::warn!(%session_id, %request_id, %err, "Aside terminal delivery failed");
+                    }
+                    Ok(())
+                });
+                Some(receipt)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                tracing::warn!(session_id = %self.bus.id, %request_id, %err, "Aside terminal receipt unavailable");
+                None
+            }
+        };
+        *self.fence.lock().unwrap() = fence;
+        Ok(())
     }
 }
 
