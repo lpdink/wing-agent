@@ -44,11 +44,12 @@ impl Deliveries {
                 let (send, wait) = oneshot::channel::<Result<Option<Probe>>>();
                 senders.insert(client.key.clone(), send);
                 let closed = client.closed.clone();
+                let terminated = client.terminated.clone();
                 async move {
                     let written = tokio::select! {
                         biased;
                         result = wait => result.map_err(|_| lost())??,
-                        () = closed.cancelled() => return Err(lost()),
+                        () = terminated.cancelled() => return Err(lost()),
                     };
                     // Once the write is settled, closing the socket ends optional confirmation.
                     if let Some(probe) = written {

@@ -13,7 +13,7 @@ use futures_util::task::AtomicWaker;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{Notify, oneshot},
-    time::{Instant, sleep, timeout, timeout_at},
+    time::{Instant, sleep, timeout_at},
 };
 
 use crate::boundary::CancellationToken;
@@ -132,7 +132,8 @@ pub(super) struct Heartbeat {
 
 struct HeartbeatPing {
     token: uuid::Uuid,
-    pong: oneshot::Sender<()>,
+    sent: Option<oneshot::Sender<Instant>>,
+    pong: Option<oneshot::Sender<()>>,
 }
 
 impl Heartbeat {
@@ -140,37 +141,52 @@ impl Heartbeat {
         let mut delay = interval;
         loop {
             sleep(delay).await;
-            let sent = Instant::now();
+            let (sent, transmission) = oneshot::channel();
             let (pong, wait) = oneshot::channel();
             *self.pending.lock().unwrap() = Some(HeartbeatPing {
                 token: uuid::Uuid::new_v4(),
-                pong,
+                sent: Some(sent),
+                pong: Some(pong),
             });
             self.queued.notify_one();
-            if !matches!(timeout(deadline, wait).await, Ok(Ok(()))) {
+            let Ok(sent) = transmission.await else {
+                return;
+            };
+            if !matches!(timeout_at(sent + deadline, wait).await, Ok(Ok(()))) {
                 return;
             }
             delay = interval.saturating_sub(sent.elapsed());
         }
     }
 
-    pub(super) async fn next_ping(&self) -> Option<Vec<u8>> {
+    pub(super) async fn next_ping(&self) -> Option<uuid::Uuid> {
         self.queued.notified().await;
-        self.pending
+        self.pending.lock().unwrap().as_ref().map(|ping| ping.token)
+    }
+
+    pub(super) fn sent(&self, token: uuid::Uuid) {
+        if let Some(ping) = self
+            .pending
             .lock()
             .unwrap()
-            .as_ref()
-            .map(|ping| ping.token.as_bytes().to_vec())
+            .as_mut()
+            .filter(|ping| ping.token == token)
+            && let Some(sent) = ping.sent.take()
+        {
+            let _ = sent.send(Instant::now());
+        }
     }
 
     pub(super) fn pong(&self, data: &[u8]) {
-        let mut pending = self.pending.lock().unwrap();
-        if pending
-            .as_ref()
-            .is_some_and(|ping| ping.token.as_bytes() == data)
-            && let Some(ping) = pending.take()
+        if let Some(ping) = self
+            .pending
+            .lock()
+            .unwrap()
+            .as_mut()
+            .filter(|ping| ping.token.as_bytes() == data)
+            && let Some(pong) = ping.pong.take()
         {
-            let _ = ping.pong.send(());
+            let _ = pong.send(());
         }
     }
 }

@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     fmt::Write as _,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -25,7 +25,7 @@ use crate::boundary::{
 use super::{
     Limits,
     delivery::Deliveries,
-    queue::{AdmissionError, Outbox, Receipt, Write},
+    queue::{AdmissionError, Outbox, Receipt, ToolWrite, Write},
     wire::{Frames, Payload, direct_frame, event_frames, opaque_id},
 };
 
@@ -47,6 +47,15 @@ impl Close {
 
     pub(super) fn recycling(self) -> bool {
         self.recycle.is_some()
+    }
+
+    fn detach_reason(self) -> &'static str {
+        match self.recycle {
+            Some(Recycle::Backlog) => "event backlog exceeds byte limit",
+            Some(Recycle::WriteTimeout) => "WebSocket write timeout",
+            Some(Recycle::SendFailed) => "WebSocket socket write failed",
+            None => self.reason,
+        }
     }
 
     const fn recycle(code: u16, reason: &'static str, recycle: Recycle) -> Self {
@@ -138,7 +147,7 @@ impl Registry {
         if entries.clients.contains_key(&client_id) {
             return Err(StatusCode::FORBIDDEN);
         }
-        let (outbox, writes) = Outbox::new(self.limits.outbound_bytes);
+        let (outbox, writes, tools) = Outbox::new(self.limits.outbound_bytes);
         let (subscriptions, streams) = mpsc::unbounded_channel();
         let client = Arc::new(Client {
             key: ConnectionKey {
@@ -146,6 +155,7 @@ impl Registry {
                 instance: Uuid::new_v4(),
             },
             closed: CancellationToken::new(),
+            terminated: CancellationToken::new(),
             close: OnceLock::new(),
             recycled: self.recycled.clone(),
             ready: AtomicBool::new(false),
@@ -165,7 +175,11 @@ impl Registry {
                 hosts: None,
                 _token: self.jobs.token(),
             },
-            Channels { writes, streams },
+            Channels {
+                writes,
+                tools,
+                streams,
+            },
         ))
     }
 
@@ -244,7 +258,10 @@ impl Registry {
         {
             cancel.cancel();
             return Err(match error {
-                AdmissionError::Backlog => client.recycle_subscription(),
+                AdmissionError::Backlog => {
+                    client.stop_locked(&bindings, SLOW);
+                    GatewayError::new(ErrorKind::Conflict, "client not connected")
+                }
                 AdmissionError::Closed => {
                     GatewayError::new(ErrorKind::InvalidInput, "client not connected")
                 }
@@ -492,7 +509,7 @@ impl Lease {
         if let Some(hosts) = self.hosts.take() {
             hosts.detach(
                 &self.client.key.client_id,
-                self.client.close_reason().reason,
+                self.client.close_reason().detach_reason(),
             );
         }
         let mut entries = self.registry.entries.lock().unwrap();
@@ -510,11 +527,13 @@ impl Drop for Lease {
     fn drop(&mut self) {
         self.client.stop(PEER_CLOSE);
         self.detach();
+        self.client.terminated.cancel();
     }
 }
 
 pub(super) struct Channels {
     pub(super) writes: mpsc::UnboundedReceiver<Write>,
+    pub(super) tools: mpsc::UnboundedReceiver<ToolWrite>,
     pub(super) streams: mpsc::UnboundedReceiver<Subscription>,
 }
 
@@ -545,6 +564,7 @@ pub(super) struct Subscription {
 pub(super) struct Client {
     pub(super) key: ConnectionKey,
     pub(super) closed: CancellationToken,
+    pub(super) terminated: CancellationToken,
     close: OnceLock<Close>,
     recycled: Arc<Recycled>,
     ready: AtomicBool,
@@ -559,6 +579,11 @@ pub(super) struct Client {
 
 impl Client {
     pub(super) fn stop(&self, close: Close) {
+        let state = self.subscription_state.lock().unwrap();
+        self.stop_locked(&state, close);
+    }
+
+    fn stop_locked(&self, _state: &MutexGuard<'_, Bindings>, close: Close) {
         if self.close.set(close).is_ok()
             && let Some(reason) = close.recycle
         {
@@ -569,17 +594,15 @@ impl Client {
             };
             counter.fetch_add(1, Ordering::Relaxed);
         }
-        self.outbox.seal();
         self.closed.cancel();
-    }
-
-    fn recycle_subscription(&self) -> GatewayError {
-        self.stop(SLOW);
-        GatewayError::new(ErrorKind::Conflict, "client not connected")
     }
 
     pub(super) fn close_reason(&self) -> Close {
         self.close.get().copied().unwrap_or(PEER_CLOSE)
+    }
+
+    pub(super) fn draining_deliveries(&self) -> bool {
+        self.close_reason().code == SHUTDOWN.code && self.outbox.has_deliveries()
     }
 
     pub(super) fn activate(&self) {
@@ -587,11 +610,11 @@ impl Client {
     }
 
     fn visible(&self) -> bool {
-        self.ready.load(Ordering::Acquire) && !self.closed.is_cancelled()
+        self.ready.load(Ordering::Acquire) && self.close.get().is_none()
     }
 
     fn check_live(&self, kind: ErrorKind) -> Result<()> {
-        if self.closed.is_cancelled() {
+        if self.close.get().is_some() {
             return Err(GatewayError::new(kind, "client not connected"));
         }
         Ok(())
@@ -619,8 +642,10 @@ impl Client {
 
     pub(super) fn hello(&self, hello: Document) -> Result<()> {
         let frames = Frames::new(vec![direct_frame(&hello)?]);
+        let _state = self.subscription_state.lock().unwrap();
+        self.check_live(ErrorKind::Unavailable)?;
         self.outbox
-            .push_unmetered(Write::Hello(frames))
+            .push_hello(frames)
             .map_err(AdmissionError::gateway)
     }
 
@@ -637,13 +662,24 @@ impl Client {
         delivery: Option<&str>,
         reply: Option<oneshot::Sender<()>>,
     ) -> Result<()> {
+        let state = self.subscription_state.lock().unwrap();
+        self.push_locked(&state, frames, delivery, reply)
+    }
+
+    fn push_locked(
+        &self,
+        state: &MutexGuard<'_, Bindings>,
+        frames: Arc<Frames>,
+        delivery: Option<&str>,
+        reply: Option<oneshot::Sender<()>>,
+    ) -> Result<()> {
         self.check_live(ErrorKind::Unavailable)?;
         let delivery = delivery.and_then(|id| self.deliveries.take(id, &self.key));
         self.outbox
             .push_event(frames, delivery, reply)
             .map_err(|error| {
                 if matches!(error, AdmissionError::Backlog) {
-                    self.stop(SLOW);
+                    self.stop_locked(state, SLOW);
                 }
                 error.gateway()
             })
@@ -651,17 +687,17 @@ impl Client {
 
     pub(super) fn forward(&self, cancel: &CancellationToken, payload: Payload) -> Result<()> {
         let frames = event_frames(&payload, self.frame_bytes)?;
-        let _bindings = self.subscription_state.lock().unwrap();
+        let state = self.subscription_state.lock().unwrap();
         if cancel.is_cancelled() {
             return Ok(());
         }
-        self.push(frames, payload.delivery_id(), None)
+        self.push_locked(&state, frames, payload.delivery_id(), None)
     }
 
     pub(super) fn fail_subscription(&self, cancel: &CancellationToken, close: Close) {
-        let _bindings = self.subscription_state.lock().unwrap();
+        let state = self.subscription_state.lock().unwrap();
         if !cancel.is_cancelled() {
-            self.stop(close);
+            self.stop_locked(&state, close);
         }
     }
 
@@ -684,9 +720,118 @@ impl ToolHostWriter for Client {
             ("name".into(), write.call.name.into()),
             ("arguments".into(), write.call.arguments.into()),
         ]);
+        let _state = self.subscription_state.lock().unwrap();
+        self.check_live(ErrorKind::Unavailable)?;
         self.outbox
-            .push_unmetered(Write::Tool(payload, receipt))
+            .push_tool(payload, receipt)
             .map_err(AdmissionError::gateway)?;
         Ok(completed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+
+    use super::*;
+
+    #[test]
+    fn terminal_reason_and_subscription_commit_use_the_same_connection_order() {
+        let registry = Arc::new(Registry::new(Limits {
+            outbound_bytes: 2,
+            ..Limits::default()
+        }));
+        let (overflow, mut overflow_channels) = registry.reserve(None, false).unwrap();
+        let (shutdown, mut shutdown_channels) = registry.reserve(None, false).unwrap();
+        let (rebound, mut rebound_channels) = registry.reserve(None, false).unwrap();
+        for lease in [&overflow, &shutdown, &rebound] {
+            lease.client.activate();
+        }
+        let too_large = Frames::new(vec!["123".into()]);
+        let synchronize = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let state = overflow.client.subscription_state.lock().unwrap();
+            scope.spawn(|| {
+                synchronize.wait();
+                overflow.client.stop(SHUTDOWN);
+            });
+            synchronize.wait();
+            assert_eq!(
+                overflow
+                    .client
+                    .push_locked(&state, too_large.clone(), None, None)
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::Overloaded
+            );
+            drop(state);
+        });
+        assert_eq!(overflow.client.close_reason().code, SLOW.code);
+        assert!(
+            registry
+                .bind_list(
+                    &overflow.client.key,
+                    1,
+                    Box::pin(futures_util::stream::pending())
+                )
+                .is_err()
+        );
+        assert!(overflow_channels.streams.try_recv().is_err());
+
+        std::thread::scope(|scope| {
+            let state = shutdown.client.subscription_state.lock().unwrap();
+            scope.spawn(|| {
+                synchronize.wait();
+                assert_eq!(
+                    shutdown
+                        .client
+                        .push(too_large.clone(), None, None)
+                        .unwrap_err()
+                        .kind,
+                    ErrorKind::Unavailable
+                );
+            });
+            synchronize.wait();
+            shutdown.client.stop_locked(&state, SHUTDOWN);
+            drop(state);
+        });
+        assert_eq!(shutdown.client.close_reason().code, SHUTDOWN.code);
+        assert!(
+            registry
+                .bind_session(
+                    &shutdown.client.key,
+                    EventSubscription {
+                        session_id: "closed".into(),
+                        events: Box::pin(futures_util::stream::pending())
+                    }
+                )
+                .is_err()
+        );
+        assert!(shutdown_channels.streams.try_recv().is_err());
+
+        registry
+            .bind_list(
+                &rebound.client.key,
+                1,
+                Box::pin(futures_util::stream::pending()),
+            )
+            .unwrap();
+        let feed = rebound_channels.streams.try_recv().unwrap();
+        registry
+            .bind_list(
+                &rebound.client.key,
+                2,
+                Box::pin(futures_util::stream::pending()),
+            )
+            .unwrap();
+        assert!(feed.cancel.is_cancelled());
+        let replacement = rebound_channels.streams.try_recv().unwrap();
+        assert!(!replacement.cancel.is_cancelled());
+        assert_eq!(
+            rebound.client.push(too_large, None, None).unwrap_err().kind,
+            ErrorKind::Overloaded
+        );
+        assert!(replacement.cancel.is_cancelled());
+        assert_eq!(registry.metrics().backlog_exceeded, 2);
     }
 }

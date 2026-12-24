@@ -3,7 +3,7 @@ use std::{
     io::{self, Write},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -137,9 +137,11 @@ pub(super) fn coded_error_frame(
     })
 }
 
-struct EventJson;
+struct AsciiJson {
+    spaced: bool,
+}
 
-impl serde_json::ser::Formatter for EventJson {
+impl serde_json::ser::Formatter for AsciiJson {
     fn begin_array_value<W: Write + ?Sized>(
         &mut self,
         writer: &mut W,
@@ -147,8 +149,10 @@ impl serde_json::ser::Formatter for EventJson {
     ) -> io::Result<()> {
         if first {
             Ok(())
-        } else {
+        } else if self.spaced {
             writer.write_all(b", ")
+        } else {
+            writer.write_all(b",")
         }
     }
 
@@ -161,7 +165,7 @@ impl serde_json::ser::Formatter for EventJson {
     }
 
     fn begin_object_value<W: Write + ?Sized>(&mut self, writer: &mut W) -> io::Result<()> {
-        writer.write_all(b": ")
+        writer.write_all(if self.spaced { b": " } else { b":" })
     }
 
     fn write_string_fragment<W: Write + ?Sized>(
@@ -169,11 +173,12 @@ impl serde_json::ser::Formatter for EventJson {
         writer: &mut W,
         fragment: &str,
     ) -> io::Result<()> {
-        if fragment.is_ascii() && !fragment.as_bytes().contains(&127) {
+        if fragment.is_ascii() && (!self.spaced || !fragment.as_bytes().contains(&127)) {
             return writer.write_all(fragment.as_bytes());
         }
         let mut start = 0;
-        for (offset, ch) in fragment.char_indices().filter(|&(_, ch)| ch > '~') {
+        let last_literal = if self.spaced { '~' } else { '\u{7f}' };
+        for (offset, ch) in fragment.char_indices().filter(|&(_, ch)| ch > last_literal) {
             writer.write_all(&fragment.as_bytes()[start..offset])?;
             for unit in ch.encode_utf16(&mut [0; 2]) {
                 write!(writer, "\\u{unit:04x}")?;
@@ -243,38 +248,66 @@ struct Chunk<'a> {
 }
 
 pub(super) fn encode(payload: &Payload, frame_bytes: usize) -> Result<Vec<Utf8Bytes>> {
-    let text = match payload {
-        Payload::Event(_) => {
-            let mut buffer = Vec::new();
-            payload
-                .serialize(&mut serde_json::Serializer::with_formatter(
-                    &mut buffer,
-                    EventJson,
-                ))
-                .map_err(serialization)?;
-            String::from_utf8(buffer).expect("JSON serializer emits UTF-8")
-        }
-        Payload::Document(fields) => serde_json::to_string(fields).map_err(serialization)?,
-    };
+    let mut buffer = Vec::new();
+    payload
+        .serialize(&mut serde_json::Serializer::with_formatter(
+            &mut buffer,
+            AsciiJson {
+                spaced: matches!(payload, Payload::Event(_)),
+            },
+        ))
+        .map_err(serialization)?;
+    let text = String::from_utf8(buffer).expect("JSON serializer emits UTF-8");
     if text.len() <= frame_bytes {
         return Ok(vec![text.into()]);
     }
-    let id = opaque_id();
+    static CHUNK_IDS: AtomicU64 = AtomicU64::new(1);
+    let id = CHUNK_IDS.fetch_add(1, Ordering::Relaxed).to_string();
     let envelope = Chunk {
         kind: "_chunk",
         id: &id,
-        index: usize::MAX,
-        count: usize::MAX,
+        index: 0,
+        count: 0,
         of_type: payload.kind(),
         data: "",
     };
-    let overhead = serde_json::to_vec(&envelope).map_err(serialization)?.len();
-    let Some(budget) = frame_bytes
-        .checked_sub(overhead)
-        .filter(|&bytes| bytes >= 6)
-    else {
-        return Ok(vec![text.into()]);
+    let overhead = |count| {
+        serde_json::to_vec(&Chunk {
+            index: count - 1,
+            count,
+            ..envelope
+        })
+        .map(|head| head.len())
+        .map_err(serialization)
     };
+    let mut reserve = overhead(text.len() / frame_bytes.max(1) + 2)?;
+    let pieces = loop {
+        let Some(budget) = frame_bytes.checked_sub(reserve).filter(|&bytes| bytes >= 6) else {
+            return Ok(vec![text.into()]);
+        };
+        let pieces = split_text(&text, budget);
+        let needed = overhead(pieces.len())?;
+        if needed <= reserve {
+            break pieces;
+        }
+        reserve = needed;
+    };
+    let count = pieces.len();
+    let mut frames = Vec::with_capacity(count);
+    for (index, data) in pieces.into_iter().enumerate() {
+        let frame = serde_json::to_string(&Chunk {
+            index,
+            count,
+            data,
+            ..envelope
+        })
+        .map_err(serialization)?;
+        frames.push(frame.into());
+    }
+    Ok(frames)
+}
+
+fn split_text(text: &str, budget: usize) -> Vec<&str> {
     let mut pieces = Vec::new();
     let mut start = 0;
     while start < text.len() {
@@ -294,19 +327,7 @@ pub(super) fn encode(payload: &Payload, frame_bytes: usize) -> Result<Vec<Utf8By
         pieces.push(&text[start..end]);
         start = end;
     }
-    let count = pieces.len();
-    let mut frames = Vec::with_capacity(count);
-    for (index, data) in pieces.into_iter().enumerate() {
-        let frame = serde_json::to_string(&Chunk {
-            index,
-            count,
-            data,
-            ..envelope
-        })
-        .map_err(serialization)?;
-        frames.push(frame.into());
-    }
-    Ok(frames)
+    pieces
 }
 
 #[derive(Deserialize)]
@@ -416,6 +437,7 @@ fn tool_error_flag<'de, D: serde::Deserializer<'de>>(
 
 pub(super) enum Inbound {
     Malformed,
+    IntegerLimit,
     Invalid(String),
     ToolOnly,
     ToolResult(RemoteResult),
@@ -430,12 +452,17 @@ pub(super) fn decode(text: &str, tool_only: bool) -> Inbound {
         if serde_json::from_str::<&RawValue>(text).is_err() {
             return Inbound::Malformed;
         }
-        return if tool_only {
+        return if exceeds_integer_limit(text) {
+            Inbound::IntegerLimit
+        } else if tool_only {
             Inbound::ToolOnly
         } else {
             Inbound::Invalid("invalid client request frame".into())
         };
     };
+    if exceeds_integer_limit(text) {
+        return Inbound::IntegerLimit;
+    }
     if fields.contains_key("call_id") {
         let result = decode_fields(&fields, &["type", "call_id", "result", "is_error"])
             .and_then(|fields| serde_json::from_value::<ToolResult>(Value::Object(fields)));
@@ -511,6 +538,52 @@ pub(super) fn decode(text: &str, tool_only: bool) -> Inbound {
         None => true,
     };
     client_request(Value::Object(request), valid_content)
+}
+
+fn exceeds_integer_limit(text: &str) -> bool {
+    // CPython 3.12 json.loads uses the interpreter's decimal integer conversion limit.
+    const MAX_INTEGER_DIGITS: usize = 4300;
+    if text.len() <= MAX_INTEGER_DIGITS {
+        return false;
+    }
+    let mut remaining = text.as_bytes();
+    while let Some((&byte, rest)) = remaining.split_first() {
+        remaining = rest;
+        match byte {
+            b'"' => {
+                while let Some(index) = memchr::memchr2(b'"', b'\\', remaining) {
+                    if remaining[index] == b'"' {
+                        remaining = &remaining[index + 1..];
+                        break;
+                    }
+                    remaining = &remaining[index + 2..];
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let digits = remaining
+                    .iter()
+                    .take_while(|value| value.is_ascii_digit())
+                    .count();
+                remaining = &remaining[digits..];
+                if remaining
+                    .first()
+                    .is_some_and(|value| matches!(value, b'.' | b'e' | b'E'))
+                {
+                    let len = remaining
+                        .iter()
+                        .take_while(|value| {
+                            matches!(value, b'.' | b'e' | b'E' | b'+' | b'-' | b'0'..=b'9')
+                        })
+                        .count();
+                    remaining = &remaining[len..];
+                } else if digits + usize::from(byte != b'-') > MAX_INTEGER_DIGITS {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn decode_fields(

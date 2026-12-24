@@ -7,8 +7,8 @@ use futures_util::{
 use hyper_util::rt::TokioIo;
 use serde_json::json;
 use tokio::{
-    sync::{Notify, mpsc},
-    time::{Instant, sleep_until, timeout, timeout_at},
+    sync::{Notify, mpsc, oneshot},
+    time::{Instant, sleep_until, timeout},
 };
 use tokio_tungstenite::{
     WebSocketStream,
@@ -31,7 +31,7 @@ use crate::{
 use super::{
     Transport,
     io::{GuardedIo, QueuedRead, WriteGate},
-    queue::{EventWrite, PendingBytes, Receipt, Write, disconnected},
+    queue::{EventWrite, PendingCount, Receipt, ToolWrite, Write, disconnected},
     registry::{
         Channels, Client, Close, Feed, Lease, PEER_CLOSE, SEND_FAILED, SHUTDOWN, Subscription,
         WRITE_FAILED, WRITE_TIMEOUT,
@@ -42,10 +42,9 @@ use super::{
 };
 
 type Socket = WebSocketStream<GuardedIo<TokioIo<hyper::upgrade::Upgraded>>>;
-type InboundFrame = (Utf8Bytes, PendingBytes, QueuedRead);
-const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
+type InboundFrame = (Utf8Bytes, PendingCount, QueuedRead);
 const RECYCLE_TIMEOUT: Duration = Duration::from_secs(5);
-const SHUTDOWN_DRAIN: Duration = Duration::from_millis(500);
+const CLOSE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROGRESS_BURST_IDLE: Duration = Duration::from_millis(150);
 const PROGRESS_BURST_BYTES: usize = 64 * 1024;
 const PROGRESS_MAX_FRAME_BYTES: usize = 16 * 1024;
@@ -64,7 +63,7 @@ pub(super) async fn run(
 ) {
     let client = lease.client.clone();
     let client = client.as_ref();
-    let (mut sink, stream) = socket.split();
+    let (mut sink, mut stream) = socket.split();
     let mut hello = Document::from_iter([
         ("type".into(), "connected".into()),
         ("client_id".into(), client.key.client_id.clone().into()),
@@ -74,7 +73,7 @@ pub(super) async fn run(
         hello.insert("session_list_token".into(), token.clone().into());
     }
     if client.hello(hello).is_err() {
-        close_socket(&mut sink, client.close_reason(), CLOSE_TIMEOUT).await;
+        close_socket(&mut sink, client.close_reason()).await;
         return;
     }
     if client.declared
@@ -86,7 +85,6 @@ pub(super) async fn run(
             close_socket(
                 &mut sink,
                 Close::new(1011, "tool host attachment unavailable"),
-                CLOSE_TIMEOUT,
             )
             .await;
             return;
@@ -121,25 +119,44 @@ pub(super) async fn run(
             () = gate.heartbeat.run(state.limits.ping_interval, state.limits.ping_timeout) => client.stop(KEEPALIVE_FAILED),
         }
     };
-    tokio::join!(
-        shutdown,
-        keepalive,
+    let (close_sent, await_close) = oneshot::channel();
+    let receive = async {
         reader(
-            stream,
+            &mut stream,
             client,
             &state.registry.input_bytes,
             incoming,
             &control,
             &gate,
-            state.metrics.as_deref()
-        ),
-        writer(
+            state.metrics.as_deref(),
+        )
+        .await;
+        if matches!(await_close.await, Ok(true)) {
+            tokio::select! {
+                () = stop.cancelled() => {},
+                _ = timeout(CLOSE_HANDSHAKE_TIMEOUT, gate.read(stream.next())) => {},
+            }
+        }
+    };
+    let send = async {
+        let sent = Writer {
             sink,
             client,
-            &state,
-            channels.writes,
-            (&control, &cpu, &gate)
-        ),
+            state: &state,
+            control: &control,
+            cpu: &cpu,
+            gate: &gate,
+            clean: true,
+        }
+        .run(channels.writes, channels.tools)
+        .await;
+        let _ = close_sent.send(sent);
+    };
+    tokio::join!(
+        shutdown,
+        keepalive,
+        receive,
+        send,
         application(requests, client, &state, attached, &cpu),
         subscriptions(client, channels.streams),
     );
@@ -148,7 +165,7 @@ pub(super) async fn run(
 }
 
 async fn reader(
-    mut stream: SplitStream<Socket>,
+    stream: &mut SplitStream<Socket>,
     client: &Client,
     input_bytes: &Arc<std::sync::atomic::AtomicUsize>,
     incoming: mpsc::UnboundedSender<InboundFrame>,
@@ -164,7 +181,7 @@ async fn reader(
         };
         let close = match frame {
             Some(Ok(Message::Text(text))) => {
-                let charge = PendingBytes::add(input_bytes, text.len());
+                let charge = PendingCount::add(input_bytes, text.len());
                 if incoming
                     .send((text, charge, gate.read_flow.pause()))
                     .is_err()
@@ -201,8 +218,11 @@ async fn reader(
     }
 }
 
-async fn close_socket(sink: &mut SplitSink<Socket, Message>, close: Close, grace: Duration) {
-    let _ = timeout(grace, async {
+async fn close_socket(sink: &mut SplitSink<Socket, Message>, close: Close) -> bool {
+    if close.code == 1006 {
+        return false;
+    }
+    let send = async {
         if close.code == PEER_CLOSE.code {
             // Tungstenite queued the peer's close response during the read.
             sink.flush().await
@@ -213,184 +233,248 @@ async fn close_socket(sink: &mut SplitSink<Socket, Message>, close: Close, grace
             })))
             .await
         }
-    })
-    .await;
+    };
+    if close.recycling() {
+        matches!(timeout(RECYCLE_TIMEOUT, send).await, Ok(Ok(())))
+    } else {
+        let _ = send.await;
+        false
+    }
 }
 
-async fn writer(
-    mut sink: SplitSink<Socket, Message>,
-    client: &Client,
-    state: &Transport,
-    mut outgoing: mpsc::UnboundedReceiver<Write>,
-    (control, cpu, gate): (&Notify, &TaskTracker, &WriteGate),
-) {
-    let mut initial = Vec::<EventWrite>::new().into_iter();
-    let mut drain_until = None;
-    let mut last_write = Instant::now();
-    let mut burst_bytes = 0usize;
-    loop {
-        let entry = if let Some(deadline) = drain_until {
-            if Instant::now() >= deadline {
-                break;
-            }
-            initial
-                .next()
-                .map(Write::Event)
-                .or_else(|| outgoing.try_recv().ok())
-        } else {
-            tokio::select! {
-                biased;
-                () = client.closed.cancelled() => {
-                    if client.close_reason().code == SHUTDOWN.code {
-                        drain_until = Some(Instant::now() + SHUTDOWN_DRAIN);
-                        continue;
-                    }
+struct Writer<'a> {
+    sink: SplitSink<Socket, Message>,
+    client: &'a Client,
+    state: &'a Transport,
+    control: &'a Notify,
+    cpu: &'a TaskTracker,
+    gate: &'a WriteGate,
+    clean: bool,
+}
+
+impl Writer<'_> {
+    async fn run(
+        mut self,
+        mut outgoing: mpsc::UnboundedReceiver<Write>,
+        mut tools: mpsc::UnboundedReceiver<ToolWrite>,
+    ) -> bool {
+        let mut initial = Vec::<EventWrite>::new().into_iter();
+        let mut draining = false;
+        let mut last_write = Instant::now();
+        let mut burst_bytes = 0usize;
+        loop {
+            let entry = if draining {
+                // A fenced write still needs its FIFO prefix after admissions stop.
+                if !self.client.draining_deliveries() {
                     break;
-                },
-                Some(ping) = gate.heartbeat.next_ping() => {
-                    let send = flush_frame(state.limits.write_timeout, sink.send(Message::Ping(ping.into())));
-                    if let Err(error) = during_event_write(client, None, send).await {
-                        client.stop(write_close(&error));
-                        break;
-                    }
-                    continue;
-                },
-                () = control.notified() => {
-                    let flush = flush_frame(state.limits.write_timeout, sink.flush());
-                    if let Err(error) = during_event_write(client, None, flush).await {
-                        client.stop(write_close(&error));
-                        break;
-                    }
-                    continue;
-                },
-                entry = async {
-                    if let Some(event) = initial.next() { Some(Write::Event(event)) }
-                    else { outgoing.recv().await }
-                } => entry
-            }
-        };
-        let Some(entry) = entry else {
-            client.stop(WRITE_FAILED);
-            break;
-        };
-        let (frames, delivery, reply, queued, charge) = match entry {
-            Write::Event(event) => (
-                event.frames,
-                event.delivery,
-                event.reply,
-                Some(event.queued),
-                Some(event.charge),
-            ),
-            Write::Initial(batch) => {
-                initial = batch.into_iter();
-                continue;
-            }
-            Write::Hello(frames) => (frames, None, None, None, None),
-            Write::Tool(document, mut receipt) => {
-                if drain_until.is_none()
-                    && !write_tool(&mut sink, client, state, document, &mut receipt, cpu, gate)
-                        .await
-                {
-                    return;
                 }
-                continue;
-            }
-        };
-        let metrics = state.metrics.as_deref().filter(|_| queued.is_some());
-        if let Some(metrics) = metrics
-            && frames.first_split()
-        {
-            metrics.ws_event_chunked();
-        }
-        let write = async {
-            let mut complete = true;
-            for frame in &frames.texts {
-                let length = frame.len();
-                if queued.is_some() && length > HARD_FRAME_BYTES {
-                    if let Some(metrics) = metrics {
-                        metrics.error(ErrorSignal::OversizedWsFrame);
-                    }
-                    tracing::warn!(%length, "Dropping oversized WebSocket output frame");
-                    complete = false;
-                    continue;
-                }
-                flush_frame(
-                    state.limits.write_timeout,
-                    sink.send(Message::Text(frame.clone())),
-                )
-                .await?;
-                if let Some(metrics) = metrics {
-                    metrics.ws_frame_sent(length as u64);
-                }
-            }
-            Ok(complete)
-        };
-        let result = during_event_write(client, drain_until, write).await;
-        drop(charge);
-        if let Some(reply) = reply {
-            let _ = reply.send(());
-        }
-        let complete = matches!(result, Ok(true));
-        if let Some(metrics) = metrics
-            && let Some(queued) = queued
-            && complete
-        {
-            metrics.ws_event_delivered(queued.elapsed());
-        }
-        if let Err(error) = &result {
-            tracing::debug!(%error, "WebSocket event write failed");
-            client.stop(write_close(error));
-        }
-        let now = Instant::now();
-        if now.duration_since(last_write) >= PROGRESS_BURST_IDLE {
-            burst_bytes = 0;
-        }
-        if complete {
-            last_write = now;
-            burst_bytes = burst_bytes.saturating_add(frames.bytes);
-        }
-        if let Some(delivery) = delivery {
-            let probe = if complete
-                && drain_until.is_none()
-                && burst_bytes >= PROGRESS_BURST_BYTES
-                && frames.bytes <= PROGRESS_MAX_FRAME_BYTES
-                && !delivery.is_closed()
-            {
-                gate.progress.probe().filter(|probe| {
-                    sink.feed(Message::Ping(probe.payload().into()))
-                        .now_or_never()
-                        .is_some_and(|feed| feed.is_ok())
-                })
+                initial
+                    .next()
+                    .map(Write::Event)
+                    .or_else(|| outgoing.try_recv().ok())
             } else {
-                None
+                tokio::select! {
+                    biased;
+                    () = self.client.closed.cancelled() => {
+                        if self.client.draining_deliveries() {
+                            draining = true;
+                            tools.close();
+                            while let Ok(pending) = tools.try_recv() { drop(pending); }
+                            continue;
+                        }
+                        break;
+                    },
+                    Some(ping) = self.gate.heartbeat.next_ping() => {
+                        if self.ping(ping).await.is_err() { break; }
+                        continue;
+                    },
+                    () = self.control.notified() => {
+                        if self.frame(None).await.is_err() { break; }
+                        continue;
+                    },
+                    entry = async {
+                        if let Some(event) = initial.next() { Some(Write::Event(event)) }
+                        else { outgoing.recv().await }
+                    } => entry,
+                    Some(call) = tools.recv() => {
+                        if self.tool(call).await.is_err() { break; }
+                        continue;
+                    },
+                }
             };
-            if probe.is_some() {
-                // Flush the ordered Ping with the next write or on the control wake.
-                control.notify_one();
+            let Some(entry) = entry else {
+                break;
+            };
+            let (frames, delivery, reply, queued, charge) = match entry {
+                Write::Event(event) => (
+                    event.frames,
+                    event.delivery,
+                    event.reply,
+                    Some(event.queued),
+                    Some(event.charge),
+                ),
+                Write::Initial(batch) => {
+                    initial = batch.into_iter();
+                    continue;
+                }
+                Write::Hello(frames) => (frames, None, None, None, None),
+            };
+            let metrics = self.state.metrics.as_deref().filter(|_| queued.is_some());
+            if let Some(metrics) = metrics
+                && frames.first_split()
+            {
+                metrics.ws_event_chunked();
             }
-            let _ = delivery.send(result.map(|_| probe).and_then(|probe| {
-                if complete {
-                    Ok(probe)
+            let result = self
+                .event(&frames.texts, queued.is_some(), metrics, &mut tools)
+                .await;
+            drop(charge);
+            if let Some(reply) = reply {
+                let _ = reply.send(());
+            }
+            let complete = matches!(result, Ok(true));
+            if let Some(metrics) = metrics
+                && let Some(queued) = queued
+                && complete
+            {
+                metrics.ws_event_delivered(queued.elapsed());
+            }
+            let now = Instant::now();
+            if now.duration_since(last_write) >= PROGRESS_BURST_IDLE {
+                burst_bytes = 0;
+            }
+            if complete {
+                last_write = now;
+                burst_bytes = burst_bytes.saturating_add(frames.bytes);
+            }
+            let failed = result.is_err();
+            if let Some((delivery, _pending)) = delivery {
+                let probe = if complete
+                    && !self.client.closed.is_cancelled()
+                    && burst_bytes >= PROGRESS_BURST_BYTES
+                    && frames.bytes <= PROGRESS_MAX_FRAME_BYTES
+                    && !delivery.is_closed()
+                {
+                    self.gate.progress.probe().filter(|probe| {
+                        self.sink
+                            .feed(Message::Ping(probe.payload().into()))
+                            .now_or_never()
+                            .is_some_and(|feed| feed.is_ok())
+                    })
                 } else {
-                    Err(GatewayError::new(
+                    None
+                };
+                if probe.is_some() {
+                    self.control.notify_one();
+                }
+                let written = match result {
+                    Ok(true) => Ok(probe),
+                    Ok(false) => Err(GatewayError::new(
                         ErrorKind::Unavailable,
                         "WebSocket event had an oversized frame",
-                    ))
-                }
-            }));
+                    )),
+                    Err(error) => Err(error),
+                };
+                let _ = delivery.send(written);
+            }
+            if failed {
+                break;
+            }
         }
-        if client.closed.is_cancelled() && client.close_reason().code != SHUTDOWN.code {
-            break;
+        drop((initial, outgoing, tools));
+        self.clean && close_socket(&mut self.sink, self.client.close_reason()).await
+    }
+
+    async fn event(
+        &mut self,
+        texts: &[Utf8Bytes],
+        counted: bool,
+        metrics: Option<&Metrics>,
+        tools: &mut mpsc::UnboundedReceiver<ToolWrite>,
+    ) -> Result<bool> {
+        let mut complete = true;
+        for (index, frame) in texts.iter().enumerate() {
+            if index != 0 {
+                tokio::task::yield_now().await;
+            }
+            if counted && !self.client.closed.is_cancelled() {
+                if let Some(Some(ping)) = self.gate.heartbeat.next_ping().now_or_never() {
+                    self.ping(ping).await?;
+                }
+                if self.control.notified().now_or_never().is_some() {
+                    self.frame(None).await?;
+                }
+                if let Ok(call) = tools.try_recv() {
+                    self.tool(call).await?;
+                }
+            }
+            let length = frame.len();
+            if counted && length > HARD_FRAME_BYTES {
+                if let Some(metrics) = metrics {
+                    metrics.error(ErrorSignal::OversizedWsFrame);
+                }
+                tracing::warn!(%length, "Dropping oversized WebSocket output frame");
+                complete = false;
+                continue;
+            }
+            self.frame(Some(Message::Text(frame.clone()))).await?;
+            if let Some(metrics) = metrics {
+                metrics.ws_frame_sent(length as u64);
+            }
+        }
+        Ok(complete)
+    }
+
+    async fn ping(&mut self, token: uuid::Uuid) -> Result<()> {
+        self.frame(Some(Message::Ping(token.as_bytes().to_vec().into())))
+            .await?;
+        self.gate.heartbeat.sent(token);
+        Ok(())
+    }
+
+    async fn frame(&mut self, message: Option<Message>) -> Result<()> {
+        let mut started = false;
+        let write = async {
+            started = true;
+            let send = async {
+                match message {
+                    Some(message) => self.sink.send(message).await,
+                    None => self.sink.flush().await,
+                }
+            };
+            flush_frame(self.state.limits.write_timeout, send).await
+        };
+        let result = during_event_write(self.client, write).await;
+        if let Err(error) = &result {
+            tracing::debug!(%error, "WebSocket frame write failed");
+            if started {
+                // A control flush or Close would commit bytes left in the cancelled send.
+                self.gate.finish(false);
+                self.clean = false;
+            }
+            self.client.stop(write_close(error));
+        }
+        result
+    }
+
+    async fn tool(&mut self, ToolWrite(document, mut receipt): ToolWrite) -> Result<()> {
+        if write_tool(
+            &mut self.sink,
+            self.client,
+            self.state,
+            document,
+            &mut receipt,
+            self.cpu,
+            self.gate,
+        )
+        .await
+        {
+            Ok(())
+        } else {
+            self.clean = false;
+            Err(disconnected())
         }
     }
-    drop((initial, outgoing));
-    let close = client.close_reason();
-    let grace = if close.recycling() {
-        RECYCLE_TIMEOUT
-    } else {
-        CLOSE_TIMEOUT
-    };
-    close_socket(&mut sink, close, grace).await;
 }
 
 async fn write_tool(
@@ -513,21 +597,13 @@ async fn during_tool_write<T>(
 
 async fn during_event_write<T>(
     client: &Client,
-    draining: Option<Instant>,
     write: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    if let Some(deadline) = draining {
-        return timeout_at(deadline, write).await.map_err(|_| timed_out())?;
-    }
     let mut write = std::pin::pin!(write);
     tokio::select! {
         biased;
         () = client.closed.cancelled() => {
-            if client.close_reason().code == SHUTDOWN.code {
-                timeout(SHUTDOWN_DRAIN, &mut write).await.map_err(|_| timed_out())?
-            } else {
-                Err(disconnected())
-            }
+            if client.draining_deliveries() { write.await } else { Err(disconnected()) }
         },
         result = &mut write => result,
     }
@@ -563,6 +639,16 @@ async fn application(
             Err(error) => {
                 tracing::warn!(%error, "WebSocket decoder task failed");
                 client.stop(WRITE_FAILED);
+                return;
+            }
+            Ok(Inbound::IntegerLimit) => {
+                if let Some(metrics) = &state.metrics {
+                    metrics.error(ErrorSignal::InvalidWsFrame);
+                }
+                client.stop(Close::new(
+                    1006,
+                    "WebSocket JSON integer conversion limit exceeded",
+                ));
                 return;
             }
             Ok(Inbound::Malformed) => {
@@ -683,7 +769,6 @@ fn domain_error(context: Option<&RequestContext>, error: GatewayError) -> Payloa
     let status = match error.kind {
         ErrorKind::InvalidInput => 400,
         ErrorKind::Conflict => 409,
-        ErrorKind::Overloaded | ErrorKind::Unavailable => 503,
         _ => 500,
     };
     let code = error.code().filter(|_| status == 400);

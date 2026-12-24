@@ -1,5 +1,5 @@
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicUsize, Ordering},
 };
 
@@ -35,24 +35,24 @@ pub(super) fn disconnected() -> GatewayError {
     GatewayError::new(ErrorKind::Unavailable, "WebSocket disconnected")
 }
 
-pub(super) struct PendingBytes {
+pub(super) struct PendingCount {
     total: Arc<AtomicUsize>,
-    bytes: usize,
+    amount: usize,
 }
 
-impl PendingBytes {
-    pub(super) fn add(total: &Arc<AtomicUsize>, bytes: usize) -> Self {
-        total.fetch_add(bytes, Ordering::Relaxed);
+impl PendingCount {
+    pub(super) fn add(total: &Arc<AtomicUsize>, amount: usize) -> Self {
+        total.fetch_add(amount, Ordering::Relaxed);
         Self {
             total: total.clone(),
-            bytes,
+            amount,
         }
     }
 }
 
-impl Drop for PendingBytes {
+impl Drop for PendingCount {
     fn drop(&mut self) {
-        self.total.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.total.fetch_sub(self.amount, Ordering::Relaxed);
     }
 }
 
@@ -96,39 +96,51 @@ impl Drop for Receipt {
 
 pub(super) struct EventWrite {
     pub(super) frames: Arc<Frames>,
-    pub(super) delivery: Option<delivery::Sender>,
+    pub(super) delivery: Option<(delivery::Sender, PendingCount)>,
     pub(super) reply: Option<oneshot::Sender<()>>,
     pub(super) queued: Instant,
-    pub(super) charge: PendingBytes,
+    pub(super) charge: PendingCount,
 }
 
 pub(super) enum Write {
     Event(EventWrite),
     Initial(Vec<EventWrite>),
     Hello(Arc<Frames>),
-    Tool(Document, Receipt),
 }
 
+pub(super) struct ToolWrite(pub(super) Document, pub(super) Receipt);
+
+// The connection state lock serializes admissions with binding and close.
 pub(super) struct Outbox {
     pending: Arc<AtomicUsize>,
+    deliveries: Arc<AtomicUsize>,
     sender: mpsc::UnboundedSender<Write>,
-    recycling: Mutex<bool>,
+    tools: mpsc::UnboundedSender<ToolWrite>,
     max_bytes: usize,
 }
 
 type Admission<T> = std::result::Result<T, AdmissionError>;
 
 impl Outbox {
-    pub(super) fn new(max_bytes: usize) -> (Self, mpsc::UnboundedReceiver<Write>) {
+    pub(super) fn new(
+        max_bytes: usize,
+    ) -> (
+        Self,
+        mpsc::UnboundedReceiver<Write>,
+        mpsc::UnboundedReceiver<ToolWrite>,
+    ) {
         let (sender, receiver) = mpsc::unbounded_channel();
+        let (tools, tool_writes) = mpsc::unbounded_channel();
         (
             Self {
                 pending: Arc::default(),
+                deliveries: Arc::default(),
                 sender,
-                recycling: Mutex::default(),
+                tools,
                 max_bytes,
             },
             receiver,
+            tool_writes,
         )
     }
 
@@ -136,18 +148,15 @@ impl Outbox {
         self.pending.load(Ordering::Relaxed)
     }
 
-    pub(super) fn seal(&self) {
-        *self.recycling.lock().unwrap() = true;
+    pub(super) fn has_deliveries(&self) -> bool {
+        self.deliveries.load(Ordering::Relaxed) != 0
     }
 
     fn enqueue(&self, bytes: usize, build: impl FnOnce() -> Write) -> Admission<()> {
-        // The check and enqueue form one admission step, including on the first overflow.
-        let mut recycling = self.recycling.lock().unwrap();
-        if *recycling || self.sender.is_closed() {
+        if self.sender.is_closed() {
             return Err(AdmissionError::Closed);
         }
         if bytes > self.max_bytes - self.pending_bytes() {
-            *recycling = true;
             return Err(AdmissionError::Backlog);
         }
         self.sender
@@ -162,9 +171,9 @@ impl Outbox {
         reply: Option<oneshot::Sender<()>>,
     ) -> EventWrite {
         EventWrite {
-            charge: PendingBytes::add(&self.pending, frames.bytes),
+            charge: PendingCount::add(&self.pending, frames.bytes),
             frames,
-            delivery,
+            delivery: delivery.map(|send| (send, PendingCount::add(&self.deliveries, 1))),
             reply,
             queued: Instant::now(),
         }
@@ -192,8 +201,14 @@ impl Outbox {
         })
     }
 
-    pub(super) fn push_unmetered(&self, write: Write) -> Admission<()> {
-        self.enqueue(0, || write)
+    pub(super) fn push_hello(&self, frames: Arc<Frames>) -> Admission<()> {
+        self.enqueue(0, || Write::Hello(frames))
+    }
+
+    pub(super) fn push_tool(&self, document: Document, receipt: Receipt) -> Admission<()> {
+        self.tools
+            .send(ToolWrite(document, receipt))
+            .map_err(|_| AdmissionError::Closed)
     }
 }
 
@@ -204,7 +219,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_event_boundary_includes_inflight_frames_excludes_direct_writes() {
-        let (outbox, mut receiver) = Outbox::new(MAX_PENDING_EVENT_BYTES);
+        let (outbox, mut receiver, tools) = Outbox::new(MAX_PENDING_EVENT_BYTES);
         let frame = "x".repeat(SOFT_FRAME_BYTES).into();
         let event = Frames::new(vec![frame; 16]);
         assert_eq!(event.bytes, MAX_PENDING_EVENT_BYTES);
@@ -212,13 +227,9 @@ mod tests {
         let inflight = receiver.recv().await.unwrap();
         assert_eq!(outbox.pending_bytes(), MAX_PENDING_EVENT_BYTES);
         let hello = Frames::new(vec!["hello".into()]);
-        assert!(outbox.push_unmetered(Write::Hello(hello)).is_ok());
+        assert!(outbox.push_hello(hello).is_ok());
         let (receipt, settled) = Receipt::new(Instant::now(), CancellationToken::new());
-        assert!(
-            outbox
-                .push_unmetered(Write::Tool(Document::new(), receipt))
-                .is_ok()
-        );
+        assert!(outbox.push_tool(Document::new(), receipt).is_ok());
         assert_eq!(outbox.pending_bytes(), MAX_PENDING_EVENT_BYTES);
         let additional = Frames::new(vec!["x".into()]);
         assert!(matches!(
@@ -227,11 +238,7 @@ mod tests {
         ));
         drop(inflight);
         assert_eq!(outbox.pending_bytes(), 0);
-        assert!(matches!(
-            outbox.push_event(additional, None, None),
-            Err(AdmissionError::Closed)
-        ));
-        drop(receiver);
+        drop((receiver, tools));
         assert_eq!(
             settled.await.unwrap().unwrap_err().kind,
             ErrorKind::Unavailable

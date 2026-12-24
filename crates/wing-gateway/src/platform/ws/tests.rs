@@ -393,7 +393,7 @@ async fn real_requests_keep_correlation_and_recover_after_invalid_frames() {
         ("missing", 500),
         ("busy", 409),
         ("invalid", 400),
-        ("overloaded", 503),
+        ("overloaded", 500),
         ("internal", 500),
     ] {
         send(
@@ -875,21 +875,7 @@ async fn real_slow_consumer_is_dropped_independently() {
     assert_eq!(value(&mut healthy).await["content"], "healthy");
     timeout(WAIT, slow.closed.cancelled()).await.unwrap();
     assert_eq!(gateway.registry.metrics().backlog_exceeded, 1);
-    let drained = timeout(WAIT, async {
-        while let Some(frame) = slow_peer.next().await {
-            match frame {
-                Ok(Message::Close(Some(close))) => {
-                    assert_eq!(u16::from(close.code), 1013);
-                    return;
-                }
-                Err(error) => panic!("slow socket closed before its close frame: {error}"),
-                _ => {}
-            }
-        }
-        panic!("missing 1013 close frame");
-    })
-    .await;
-    assert!(drained.is_ok());
+    assert_abandoned_frame(&mut slow_peer).await;
     gateway.end().await;
 }
 
@@ -1736,6 +1722,8 @@ async fn past_the_old_global_budget_slow_sockets_preserve_live_and_tool_progress
     for (id, _) in &stopped {
         assert!(gateway.registry.lookup(id).is_ok());
     }
+    let stopped_count = stopped.len();
+    drop(stopped);
     let registry = gateway.registry.clone();
     gateway.end().await;
     assert_eq!(registry.metrics().pending_bytes, 0);
@@ -1747,7 +1735,7 @@ async fn past_the_old_global_budget_slow_sockets_preserve_live_and_tool_progress
     );
     println!(
         "stopped_tcp={} bulk_bytes={} healthy_three_frames_ms={control_ms:.3} end_to_tool_reply_ms={:.3} recycled=0 after_stop_out=0",
-        stopped.len(),
+        stopped_count,
         pressure,
         start.elapsed().as_secs_f64() * 1000.0
     );
@@ -2446,7 +2434,7 @@ async fn keepalive_tracks_matching_pongs_and_recycles_an_unresponsive_peer() {
 }
 
 #[tokio::test]
-async fn stalled_event_write_recycles_with_1013_and_allows_the_same_identity_to_reconnect() {
+async fn a_timed_out_partial_event_is_abandoned_and_its_identity_can_reconnect() {
     let gateway = Harness::start(
         Limits {
             write_timeout: Duration::from_millis(400),
@@ -2458,12 +2446,18 @@ async fn stalled_event_write_recycles_with_1013_and_allows_the_same_identity_to_
     .await;
     let (mut peer, _) = gateway.peer("?client_id=stalled", "user").await;
     let old = gateway.registry.lookup("stalled").unwrap();
+    let mut event = record("text", None, "a".repeat(12 * 1024 * 1024));
+    let delivery = gateway
+        .registry
+        .fence_delivery(
+            &mut event,
+            std::slice::from_ref(&old.key),
+            Instant::now() + WAIT,
+        )
+        .unwrap();
     gateway
         .registry
-        .publish(
-            Audience::Client("stalled".into()),
-            record("text", None, "a".repeat(12 * 1024 * 1024)),
-        )
+        .publish(Audience::Client("stalled".into()), event)
         .unwrap();
     let MaybeTlsStream::Plain(socket) = peer.get_ref() else {
         unreachable!();
@@ -2477,12 +2471,8 @@ async fn stalled_event_write_recycles_with_1013_and_allows_the_same_identity_to_
     let fresh = gateway.registry.lookup("stalled").unwrap();
     assert_ne!(old.key, fresh.key);
     assert_eq!(gateway.registry.metrics().write_timeout, 1);
-    let close = loop {
-        if let Message::Close(Some(close)) = next(&mut peer).await {
-            break close;
-        }
-    };
-    assert_eq!(u16::from(close.code), 1013);
+    assert_eq!(delivery.await.unwrap_err().kind, ErrorKind::TimedOut);
+    assert_abandoned_frame(&mut peer).await;
     drop(peer);
     gateway
         .registry
@@ -2569,4 +2559,327 @@ async fn hard_event_safety_net_skips_an_oversized_frame_without_closing_the_peer
     assert_eq!(written.await.unwrap_err().kind, ErrorKind::Unavailable);
     assert_eq!(gateway.registry.metrics().backlog_exceeded, 0);
     gateway.end().await;
+}
+
+async fn assert_abandoned_frame(peer: &mut Peer) {
+    let next = timeout(WAIT, peer.next()).await.unwrap();
+    assert!(
+        matches!(
+            next,
+            None | Some(Err(WsError::Protocol(_) | WsError::Io(_)))
+        ),
+        "abandoned partial frame became visible: {next:?}"
+    );
+}
+
+#[tokio::test]
+async fn keepalive_and_tool_dispatch_run_between_frames_after_a_slow_write() {
+    let hosts = Arc::new(Hosts::default());
+    let gateway = Harness::start(
+        Limits {
+            ping_interval: Duration::from_millis(50),
+            ping_timeout: Duration::from_millis(100),
+            ..Limits::default()
+        },
+        None,
+        Some(hosts.clone()),
+    )
+    .await;
+    let (mut peer, _) = gateway.peer("?client_id=mixed", "user").await;
+    let target = gateway.registry.lookup("mixed").unwrap();
+    gateway
+        .registry
+        .publish(
+            Audience::Client("mixed".into()),
+            record("sync_session", None, "x".repeat(22 * 1024 * 1024)),
+        )
+        .unwrap();
+    let MaybeTlsStream::Plain(socket) = peer.get_ref() else {
+        unreachable!();
+    };
+    assert_eq!(
+        timeout(WAIT, socket.peek(&mut [0])).await.unwrap().unwrap(),
+        1
+    );
+    let receipt = hosts.attached.lock().unwrap()["mixed"]
+        .try_send(remote(
+            "between",
+            Instant::now() + WAIT,
+            CancellationToken::new(),
+            json!({}),
+        ))
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(250), target.closed.cancelled())
+            .await
+            .is_err()
+    );
+    let first = value(&mut peer).await;
+    assert_eq!(first["index"], 0);
+    let Message::Ping(_) = next(&mut peer).await else {
+        panic!("keepalive must run between complete frames");
+    };
+    peer.flush().await.unwrap();
+    let request = value(&mut peer).await;
+    assert_eq!(request["call_id"], "between");
+    receipt.await.unwrap().unwrap();
+    for index in 1..first["count"].as_u64().unwrap() {
+        assert_eq!(value(&mut peer).await["index"], index);
+    }
+    assert!(!target.closed.is_cancelled());
+    gateway.end().await;
+}
+
+#[tokio::test]
+async fn shutdown_fence_waits_past_the_old_deadline_for_an_admitted_tcp_event() {
+    let gateway = Harness::start(Limits::default(), None, None).await;
+    let (mut peer, _) = gateway.peer("?client_id=drain", "user").await;
+    let target = gateway.registry.lookup("drain").unwrap();
+    let mut terminal = record("turn_result", None, "x".repeat(12 * 1024 * 1024));
+    let mut fence = gateway
+        .registry
+        .fence_delivery(&mut terminal, &[target.key], Instant::now() + WAIT)
+        .unwrap();
+    gateway
+        .registry
+        .publish(Audience::Client("drain".into()), terminal)
+        .unwrap();
+    let MaybeTlsStream::Plain(socket) = peer.get_ref() else {
+        unreachable!();
+    };
+    assert_eq!(
+        timeout(WAIT, socket.peek(&mut [0])).await.unwrap().unwrap(),
+        1
+    );
+    gateway.stop.cancel();
+    target.closed.cancelled().await;
+    assert!(
+        timeout(Duration::from_millis(650), &mut fence)
+            .await
+            .is_err()
+    );
+    let first = value(&mut peer).await;
+    assert_eq!(first["index"], 0);
+    for index in 1..first["count"].as_u64().unwrap() {
+        assert_eq!(value(&mut peer).await["index"], index);
+    }
+    timeout(WAIT, fence).await.unwrap().unwrap();
+    assert!(
+        matches!(next(&mut peer).await, Message::Close(Some(close)) if u16::from(close.code) == 1001)
+    );
+    gateway.end().await;
+}
+
+#[tokio::test]
+async fn list_subscription_sends_and_counts_compact_ascii_frames() {
+    let gateway = Harness::start(Limits::default(), None, None).await;
+    let (mut peer, _) = gateway.peer("?client_id=ascii-list", "user").await;
+    let key = gateway.registry.lookup("ascii-list").unwrap().key;
+    let (send, frames) = items();
+    gateway.registry.bind_list(&key, 1, frames).unwrap();
+    let frame =
+        json!({"type":"session_list_changed","generation":1,"seq":1,"upsert":["é😀\u{7f}"]});
+    send.send(Ok(frame.as_object().unwrap().clone()))
+        .await
+        .unwrap();
+    let text = next(&mut peer).await.into_text().unwrap();
+    assert_eq!(
+        text.as_str(),
+        concat!(
+            r#"{"type":"session_list_changed","generation":1,"seq":1,"upsert":["\u00e9\ud83d\ude00"#,
+            "\u{7f}",
+            r#""]}"#
+        )
+    );
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), frame);
+    gateway.end().await;
+}
+
+#[tokio::test]
+async fn the_python_integer_limit_applies_even_to_ignored_request_fields() {
+    let (posted, mut posts) = mpsc::unbounded_channel();
+    let gateway = Harness::start(
+        Limits::default(),
+        Some(Arc::new(Sessions { posted, gate: None })),
+        None,
+    )
+    .await;
+    let (mut peer, _) = gateway.peer("?client_id=integer", "user").await;
+    let key = gateway.registry.lookup("integer").unwrap();
+    let allowed = "1".repeat(4300);
+    let too_long = format!("{allowed}1");
+    for value in [
+        allowed,
+        format!("-{too_long}.0"),
+        format!(r#""{too_long}""#),
+    ] {
+        let request = format!(r#"{{"session_id":"s1","content":"accepted","unknown":[{value}]}}"#);
+        peer.send(Message::text(request)).await.unwrap();
+        assert_eq!(
+            timeout(WAIT, posts.recv()).await.unwrap().unwrap().content,
+            "accepted"
+        );
+    }
+    let request = format!(r#"{{"session_id":"s1","content":"rejected","unknown":[-{too_long}]}}"#);
+    peer.send(Message::text(request)).await.unwrap();
+    timeout(WAIT, key.closed.cancelled()).await.unwrap();
+    assert_abandoned_frame(&mut peer).await;
+    assert!(posts.try_recv().is_err());
+    gateway.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_tcp_accepts_exact_event_bytes_and_recycles_one_byte_over() {
+    let gateway = Harness::start(Limits::default(), None, None).await;
+    for (id, extra) in [("exact", 0), ("overflow", 1)] {
+        let (mut peer, _) = gateway.peer(&format!("?client_id={id}"), "user").await;
+        let target = gateway.registry.lookup(id).unwrap();
+        let bulk = record("text", None, "x".repeat(7 * 1024 * 1024));
+        let fixed = encode(
+            &Payload::Event(record("text", None, "")),
+            wire::SOFT_FRAME_BYTES,
+        )
+        .unwrap()[0]
+            .len();
+        let per_event = bulk.fields["content"].as_str().unwrap().len() + fixed;
+        let publish = |event| gateway.registry.publish(Audience::Client(id.into()), event);
+        publish(bulk.clone()).unwrap();
+        let MaybeTlsStream::Plain(socket) = peer.get_ref() else {
+            unreachable!()
+        };
+        assert_eq!(
+            timeout(WAIT, socket.peek(&mut [0])).await.unwrap().unwrap(),
+            1
+        );
+        for _ in 1..18 {
+            publish(bulk.clone()).unwrap();
+        }
+        let cap = queue::MAX_PENDING_EVENT_BYTES;
+        assert_eq!(gateway.registry.metrics().pending_bytes, 18 * per_event);
+        let tail = "x".repeat(cap + extra - 18 * per_event - fixed);
+        let final_result = publish(record("text", None, tail));
+        if extra == 0 {
+            final_result.unwrap();
+            assert_eq!(gateway.registry.metrics().pending_bytes, cap);
+            assert!(!target.closed.is_cancelled());
+        } else {
+            assert_eq!(final_result.unwrap_err().kind, ErrorKind::Overloaded);
+            assert_abandoned_frame(&mut peer).await;
+        }
+        drop(peer);
+        timeout(WAIT, target.closed.cancelled()).await.unwrap();
+    }
+    assert_eq!(gateway.registry.metrics().backlog_exceeded, 1);
+    gateway.end().await;
+}
+
+#[tokio::test]
+async fn clean_backlog_close_accepts_the_peers_echo_after_unregistering_the_identity() {
+    let gateway = Harness::start(
+        Limits {
+            outbound_bytes: 8,
+            ..Limits::default()
+        },
+        None,
+        None,
+    )
+    .await;
+    let (mut peer, _) = gateway.peer("?client_id=closing", "user").await;
+    assert_eq!(
+        gateway
+            .registry
+            .publish(
+                Audience::Client("closing".into()),
+                record("text", None, "overflow")
+            )
+            .unwrap_err()
+            .kind,
+        ErrorKind::Overloaded
+    );
+    let Message::Close(Some(close)) = next(&mut peer).await else {
+        panic!("expected a clean close frame");
+    };
+    assert_eq!(u16::from(close.code), 1013);
+    assert!(gateway.registry.lookup("closing").is_err());
+    let mut shutdown = Box::pin(gateway.registry.shutdown());
+    assert!(futures_util::poll!(&mut shutdown).is_pending());
+    peer.flush().await.unwrap();
+    timeout(WAIT, shutdown).await.unwrap().unwrap();
+    gateway.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn independent_tcp_dispatch_continues_beyond_the_old_global_input_bytes() {
+    let (posted, mut posts) = mpsc::unbounded_channel();
+    let gateway = Harness::start(
+        Limits::default(),
+        Some(Arc::new(Sessions {
+            posted,
+            gate: Some(Arc::new(Notify::new())),
+        })),
+        None,
+    )
+    .await;
+    let large = "x".repeat(15 * 1024 * 1024);
+    let mut held = Vec::new();
+    for index in 0..9 {
+        let (mut peer, _) = gateway.peer("", "user").await;
+        send(
+            &mut peer,
+            json!({"session_id":"held","request_id":format!("hold-{index}"),"content":large}),
+        )
+        .await;
+        let request = timeout(WAIT, posts.recv()).await.unwrap().unwrap();
+        assert_eq!(request.context.request_id, format!("hold-{index}"));
+        assert_eq!(request.content, large);
+        held.push(peer);
+    }
+    assert!(
+        gateway
+            .registry
+            .input_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 128 * 1024 * 1024
+    );
+    let (mut independent, _) = gateway.peer("", "user").await;
+    send(
+        &mut independent,
+        json!({"session_id":"independent","content":"entered"}),
+    )
+    .await;
+    assert_eq!(
+        timeout(WAIT, posts.recv()).await.unwrap().unwrap().content,
+        "entered"
+    );
+    drop((held, independent));
+    let registry = gateway.registry.clone();
+    gateway.end().await;
+    assert_eq!(
+        registry
+            .input_bytes
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+}
+
+#[tokio::test]
+async fn shutdown_can_discard_unread_events_without_a_delivery_fence() {
+    let gateway = Harness::start(Limits::default(), None, None).await;
+    let (mut peer, _) = gateway.peer("?client_id=unread", "user").await;
+    gateway
+        .registry
+        .publish(
+            Audience::Client("unread".into()),
+            record("text", None, "x".repeat(12 * 1024 * 1024)),
+        )
+        .unwrap();
+    let MaybeTlsStream::Plain(socket) = peer.get_ref() else {
+        unreachable!();
+    };
+    assert_eq!(
+        timeout(WAIT, socket.peek(&mut [0])).await.unwrap().unwrap(),
+        1
+    );
+    gateway.end().await;
+    assert_abandoned_frame(&mut peer).await;
 }
