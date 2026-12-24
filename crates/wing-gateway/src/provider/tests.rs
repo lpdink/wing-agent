@@ -1537,9 +1537,14 @@ async fn structured_overflow_is_terminal_and_does_not_expose_upstream_details() 
                 json!({"type":"invalid_request_error","message":format!("prompt is too long: {}", SECRET.repeat(500))})
             }
         };
+        let streaming_overflow = if protocol == Protocol::Anthropic {
+            Reply::sse([event(json!({"type":"error","error":overflow}))])
+        } else {
+            Reply::json(json!({"error":overflow}), 400)
+        };
         let mut server = Server::start([
             Reply::json(json!({"type":"error","error":overflow}), 400),
-            Reply::sse([event(json!({"type":"error","error":overflow}))]),
+            streaming_overflow,
             Reply::json(json!({"type":"error","error":long}), 400),
             Reply::json(json!({"error":{"type":"authentication_error","message":SECRET},"info":"context_length_exceeded"}), 400),
         ]).await;

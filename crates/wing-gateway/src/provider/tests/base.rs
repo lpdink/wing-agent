@@ -147,7 +147,17 @@ async fn provider_base_loopback_and_sqlite_interop() {
                         .as_array()
                         .unwrap()
                         .iter()
-                        .map(replay_response),
+                        .enumerate()
+                        .map(|(index, response)| {
+                            if index == 3 && protocol == Protocol::OpenAi {
+                                // Retain the frozen prefix and fail the HTTP body before [DONE].
+                                let sse = response["sse"].as_str().unwrap();
+                                let (prefix, _) = sse.split_once("data: [DONE]").unwrap();
+                                Reply::interrupted([prefix.into()])
+                            } else {
+                                replay_response(response)
+                            }
+                        }),
                 )
                 .await,
             )
@@ -275,7 +285,13 @@ async fn provider_base_loopback_and_sqlite_interop() {
                     assert_eq!(python["attempt"], notice.attempt);
                     assert_eq!(python["max_attempts"], notice.max_attempts);
                     assert_eq!(python["retry_in_s"], notice.delay.as_secs_f64());
-                    assert_eq!(notice.class, FailureClass::StreamError);
+                    assert_eq!(
+                        notice.class,
+                        match protocol {
+                            Protocol::OpenAi => FailureClass::Connect,
+                            Protocol::Anthropic => FailureClass::StreamError,
+                        }
+                    );
                     delivery.acknowledge();
                 }
                 ProviderFrame::Model(ModelFrame::Completed { blocks, .. }) => {

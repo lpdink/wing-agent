@@ -1086,15 +1086,14 @@ async fn public_call_paths_preserve_sid_rid_and_settle_once() {
 #[tokio::test]
 async fn retained_retry_delivery_and_full_queue_settle_without_retrying() {
     async fn check(hold_ack: bool) {
-        let mut packets = if hold_ack {
+        let packets = if hold_ack {
             Vec::new()
         } else {
             (1..FRAME_CAPACITY)
                 .map(|_| delta(json!({"content":"prefix"})))
                 .collect()
         };
-        packets.push(event(json!({"error":{"message":"overloaded"}})));
-        let mut server = Server::start([Reply::sse(packets)]).await;
+        let mut server = Server::start([Reply::interrupted(packets)]).await;
         let observations = Arc::new(ObservationLog::default());
         let cfg = config(
             &server.url("/v1"),

@@ -210,12 +210,16 @@ impl Transport {
             let mut verified = true;
             let result = self.attempt(&call, &budget, &mut verified).await;
             evidence.verified &= verified;
-            evidence.tool_attempted |= call
-                .progress
-                .0
-                .lock()
-                .expect("model progress lock")
-                .tool_attempted;
+            evidence.tool_attempted |= match &result {
+                Ok(completed) => completed.tool_attempted,
+                Err(_) => {
+                    call.progress
+                        .0
+                        .lock()
+                        .expect("model progress lock")
+                        .tool_attempted
+                }
+            };
             match result {
                 Ok(completed) => return Ok((completed, evidence)),
                 Err(failure) if failure.retry && attempt <= self.retry_policy.max_retries => {
