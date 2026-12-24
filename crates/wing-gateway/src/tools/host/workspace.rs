@@ -43,7 +43,7 @@ pub(super) async fn roots(State(state): State<RouteState>) -> HttpResult<Json<Va
             let mut roots = Vec::new();
             let mut last = None;
             for (kind, path) in [
-                ("home", dirs::home_dir()),
+                ("home", home_directory()),
                 ("cwd", std::env::current_dir().ok()),
             ] {
                 let Some(path) = path.as_deref().and_then(Path::to_str) else {
@@ -65,6 +65,19 @@ pub(super) async fn roots(State(state): State<RouteState>) -> HttpResult<Json<Va
             Ok(Json(json!({"roots": roots})))
         })
         .await
+}
+
+fn home_directory() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| crate::tools::terminal::account_home(None))
+            .filter(|home| !home.as_os_str().is_empty())
+    }
+    #[cfg(not(unix))]
+    dirs::home_dir()
 }
 
 fn normalize(raw: &str) -> HttpResult<PathBuf> {
