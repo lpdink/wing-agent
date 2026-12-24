@@ -113,6 +113,17 @@ pub(super) fn settled(
     Ok((result, report))
 }
 
+pub(super) fn unconfirmed(mut result: Event, detail: &str) -> Event {
+    result.uuid = None;
+    result
+        .fields
+        .insert("subtype".into(), UNCONFIRMED_TURN.into());
+    result.fields.insert("is_error".into(), true.into());
+    result.fields.insert("result".into(), detail.into());
+    result.fields.insert("errors".into(), json!([detail]));
+    result
+}
+
 pub(super) fn tool_draft(blocks: Vec<crate::boundary::model::ContentBlock>) -> Option<Document> {
     use crate::boundary::model::ContentBlock;
     if !blocks
