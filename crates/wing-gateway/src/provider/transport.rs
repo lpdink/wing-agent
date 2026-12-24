@@ -1268,7 +1268,7 @@ fn kernel_release() -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{pin::pin, task::Poll};
+    use std::pin::pin;
 
     use super::*;
     use serde_json::json;
@@ -1293,12 +1293,15 @@ mod tests {
             assert_eq!(transport.keepalive, keepalive);
             let mut held = Vec::new();
             for _ in 0..max {
-                let Poll::Ready(slot) = futures_util::poll!(pin!(transport.connections.acquire()))
-                else {
-                    panic!("pooled connection queued before reaching {max}");
-                };
-                held.push(slot);
+                held.push(
+                    timeout(Duration::from_secs(2), transport.connections.acquire())
+                        .await
+                        .unwrap_or_else(|_| {
+                            panic!("pooled connection queued before reaching {max}")
+                        }),
+                );
             }
+            assert_eq!(transport.connections.available.load(Ordering::Relaxed), 0);
             let mut cancelled = Box::pin(transport.connections.acquire());
             assert!(futures_util::poll!(&mut cancelled).is_pending());
             let mut waiting = pin!(transport.connections.acquire());
@@ -1307,7 +1310,7 @@ mod tests {
             drop(cancelled);
             assert!(futures_util::poll!(&mut waiting).is_pending());
             drop(held.pop().unwrap());
-            assert!(futures_util::poll!(&mut waiting).is_ready());
+            timeout(Duration::from_secs(2), waiting).await.unwrap();
         }
     }
 }

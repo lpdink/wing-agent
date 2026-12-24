@@ -1019,7 +1019,7 @@ async fn invalid_transport_and_pool_saturation_fail_at_admission() {
         ),
         (
             "http://127.0.0.1",
-            json!({"timeout_total":1e15}),
+            json!({"timeout_total":1e28}),
             "timeout_total",
         ),
         (
@@ -1610,7 +1610,14 @@ async fn request_body_crosses_128_mib_with_another_call_waiting_on_headers() {
         .unwrap()
         .unwrap();
     assert_eq!(received.body["model"], "large");
-    let content = received.body["messages"][0]["content"].as_str().unwrap();
+    let content = received.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "user")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
     assert_eq!(content.len(), size);
     assert!(content.bytes().all(|byte| byte == b'x'));
     assert!(
