@@ -2339,37 +2339,50 @@ async fn default_inbound_limit_applies_to_the_reassembled_message() {
     let prefix = r#"{"session_id":"s1","content":""#;
     let suffix = "\"}";
     let limit = super::wire::HARD_FRAME_BYTES;
-    for extra in [0, 1] {
-        let data = format!(
-            "{prefix}{}{suffix}",
-            "x".repeat(limit + extra - prefix.len() - suffix.len())
-        );
-        let (head, tail) = data.as_bytes().split_at(limit / 2);
-        for (code, data, fin) in [(Data::Text, head, false), (Data::Continue, tail, true)] {
-            timeout(
-                WAIT,
-                peer.send(Message::Frame(Frame::message(
-                    data.to_vec(),
-                    OpCode::Data(code),
-                    fin,
-                ))),
-            )
+    let data = format!(
+        "{prefix}{}{suffix}",
+        "x".repeat(limit - prefix.len() - suffix.len())
+    );
+    let (head, tail) = data.as_bytes().split_at(limit / 2);
+    for (code, data, fin) in [(Data::Text, head, false), (Data::Continue, tail, true)] {
+        timeout(
+            WAIT,
+            peer.send(Message::Frame(Frame::message(
+                data.to_vec(),
+                OpCode::Data(code),
+                fin,
+            ))),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    assert_eq!(
+        timeout(WAIT, posts.recv())
             .await
             .unwrap()
-            .unwrap();
-        }
-        if extra == 0 {
-            assert_eq!(
-                timeout(WAIT, posts.recv())
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .content
-                    .len(),
-                limit - prefix.len() - suffix.len()
-            );
-        }
-    }
+            .unwrap()
+            .content
+            .len(),
+        limit - prefix.len() - suffix.len()
+    );
+    peer.send(Message::Frame(Frame::message(
+        vec![b'x'; limit / 2],
+        OpCode::Data(Data::Text),
+        false,
+    )))
+    .await
+    .unwrap();
+    let MaybeTlsStream::Plain(socket) = peer.get_mut() else {
+        unreachable!()
+    };
+    use tokio::io::AsyncWriteExt as _;
+    // The oversized continuation has a complete length declaration and no mask or payload yet.
+    socket.write_all(&[0x80, 0xff]).await.unwrap();
+    socket
+        .write_all(&((limit / 2 + 1) as u64).to_be_bytes())
+        .await
+        .unwrap();
     let Message::Close(Some(close)) = next(&mut peer).await else {
         panic!("expected oversized message close");
     };
@@ -2733,7 +2746,21 @@ async fn the_python_integer_limit_applies_even_to_ignored_request_fields() {
 async fn real_tcp_accepts_exact_event_bytes_and_recycles_one_byte_over() {
     let gateway = Harness::start(Limits::default(), None, None).await;
     for (id, extra) in [("exact", 0), ("overflow", 1)] {
-        let (mut peer, _) = gateway.peer(&format!("?client_id={id}"), "user").await;
+        let mut request = format!("ws://{}/ws?client_id={id}", gateway.address)
+            .into_client_request()
+            .unwrap();
+        if extra != 0 {
+            request.headers_mut().insert(
+                "sec-websocket-extensions",
+                "permessage-deflate".parse().unwrap(),
+            );
+        }
+        let (mut peer, response) = connect_async(request).await.unwrap();
+        assert_eq!(
+            response.headers().contains_key("sec-websocket-extensions"),
+            extra != 0
+        );
+        assert_eq!(value(&mut peer).await["type"], "connected");
         let target = gateway.registry.lookup(id).unwrap();
         let bulk = record("text", None, "x".repeat(7 * 1024 * 1024));
         let fixed = encode(
@@ -3222,5 +3249,250 @@ async fn subscription_encoding_leaves_tcp_controls_live_and_running_work_remains
     assert!(futures_util::poll!(&mut shutdown).is_pending());
     release.send(()).unwrap();
     timeout(WAIT, shutdown).await.unwrap().unwrap();
+    gateway.end().await;
+}
+
+#[tokio::test]
+async fn compressed_fragments_use_decompressed_message_bytes_and_allow_control_frames() {
+    use flate2::{Compress, Compression, FlushCompress};
+    use tokio::io::AsyncWriteExt as _;
+    use tokio_tungstenite::tungstenite::protocol::frame::{
+        FrameHeader,
+        coding::{Data, OpCode},
+    };
+
+    let (posted, mut posts) = mpsc::unbounded_channel();
+    let gateway = Harness::start(
+        Limits::default(),
+        Some(Arc::new(Sessions { posted, gate: None })),
+        None,
+    )
+    .await;
+    let request = || {
+        let mut request = format!("ws://{}/ws", gateway.address)
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            "sec-websocket-extensions",
+            "permessage-deflate; client_max_window_bits; client_no_context_takeover"
+                .parse()
+                .unwrap(),
+        );
+        request
+    };
+    let (mut peer, response) = connect_async(request()).await.unwrap();
+    assert_eq!(
+        response.headers()["sec-websocket-extensions"],
+        "permessage-deflate; client_no_context_takeover; server_max_window_bits=12; client_max_window_bits=12"
+    );
+    assert_eq!(value(&mut peer).await["type"], "connected");
+
+    for extra in [0, 1] {
+        let mut compressor = Compress::new(Compression::fast(), false);
+        let prefix = r#"{"session_id":"s1","content":""#;
+        let suffix = "\"}";
+        let size = wire::HARD_FRAME_BYTES + extra;
+        let text = format!(
+            "{prefix}{}{suffix}",
+            "x".repeat(size - prefix.len() - suffix.len())
+        );
+        let (head, tail) = text.as_bytes().split_at(size / 2);
+        for (opcode, chunk, fin) in [(Data::Text, head, false), (Data::Continue, tail, true)] {
+            let mut compressed = Vec::with_capacity(chunk.len());
+            compressor
+                .compress_vec(chunk, &mut compressed, FlushCompress::Sync)
+                .unwrap();
+            if fin {
+                assert!(compressed.ends_with(&[0, 0, 0xff, 0xff]));
+                compressed.truncate(compressed.len() - 4);
+            }
+            let header = FrameHeader {
+                is_final: fin,
+                rsv1: !fin,
+                opcode: OpCode::Data(opcode),
+                mask: Some([0; 4]),
+                ..FrameHeader::default()
+            };
+            let mut wire = Vec::new();
+            header.format(compressed.len() as u64, &mut wire).unwrap();
+            let MaybeTlsStream::Plain(socket) = peer.get_mut() else {
+                unreachable!()
+            };
+            socket.write_all(&wire[..1]).await.unwrap();
+            socket.write_all(&wire[1..]).await.unwrap();
+            for part in compressed.chunks(4096) {
+                socket.write_all(part).await.unwrap();
+            }
+            if !fin {
+                peer.send(Message::Ping(vec![8].into())).await.unwrap();
+                assert_eq!(next(&mut peer).await, Message::Pong(vec![8].into()));
+            }
+        }
+        if extra == 0 {
+            let event = timeout(WAIT, posts.recv()).await.unwrap().unwrap();
+            assert_eq!(event.content.len(), size - prefix.len() - suffix.len());
+        } else {
+            assert!(
+                matches!(next(&mut peer).await, Message::Close(Some(close)) if u16::from(close.code) == 1009)
+            );
+            assert!(posts.try_recv().is_err());
+        }
+    }
+    let (mut healthy, _) = gateway.peer("", "user").await;
+    send(
+        &mut healthy,
+        json!({"session_id":"s1","content":"independent"}),
+    )
+    .await;
+    assert_eq!(
+        timeout(WAIT, posts.recv()).await.unwrap().unwrap().content,
+        "independent"
+    );
+    gateway.end().await;
+}
+
+#[tokio::test]
+async fn a_compression_error_closes_only_the_offending_connection() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let gateway = Harness::start(Limits::default(), None, None).await;
+    let mut request = format!("ws://{}/ws", gateway.address)
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        "sec-websocket-extensions",
+        "permessage-deflate".parse().unwrap(),
+    );
+    let (mut peer, _) = connect_async(request.clone()).await.unwrap();
+    assert_eq!(value(&mut peer).await["type"], "connected");
+    let MaybeTlsStream::Plain(socket) = peer.get_mut() else {
+        unreachable!()
+    };
+    socket
+        .write_all(&[0xc1, 0x81, 0, 0, 0, 0, 0xff])
+        .await
+        .unwrap();
+    assert!(
+        matches!(next(&mut peer).await, Message::Close(Some(close)) if u16::from(close.code) == 1002)
+    );
+    let (mut unmasked, _) = connect_async(request).await.unwrap();
+    assert_eq!(value(&mut unmasked).await["type"], "connected");
+    let MaybeTlsStream::Plain(socket) = unmasked.get_mut() else {
+        unreachable!()
+    };
+    socket.write_all(&[0x81, 0x01, b'x']).await.unwrap();
+    assert!(
+        matches!(next(&mut unmasked).await, Message::Close(Some(close)) if u16::from(close.code) == 1002)
+    );
+    let (mut healthy, _) = gateway.peer("", "user").await;
+    healthy.send(Message::Ping(vec![42].into())).await.unwrap();
+    assert_eq!(next(&mut healthy).await, Message::Pong(vec![42].into()));
+    gateway.end().await;
+}
+
+#[tokio::test]
+async fn shutdown_reclaims_a_compressed_frame_before_its_worker_starts() {
+    use flate2::{Compress, Compression, FlushCompress};
+    use tokio::io::AsyncWriteExt as _;
+    use tokio_tungstenite::tungstenite::protocol::frame::{
+        FrameHeader,
+        coding::{Data, OpCode},
+    };
+
+    let (posted, mut posts) = mpsc::unbounded_channel();
+    let gateway = Harness::start(
+        Limits::default(),
+        Some(Arc::new(Sessions { posted, gate: None })),
+        None,
+    )
+    .await;
+    let mut request = format!("ws://{}/ws", gateway.address)
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        "sec-websocket-extensions",
+        "permessage-deflate".parse().unwrap(),
+    );
+    let (mut peer, _) = connect_async(request).await.unwrap();
+    assert_eq!(value(&mut peer).await["type"], "connected");
+    let (entered, blocked) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    *gateway
+        .registry
+        .connection_hooks
+        .before_cpu_start
+        .lock()
+        .unwrap() = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        let _ = wait.recv();
+    }));
+    let text = json!({"session_id":"s1","content":"x".repeat(64 * 1024)}).to_string();
+    let mut compressed = Vec::with_capacity(text.len());
+    Compress::new(Compression::fast(), false)
+        .compress_vec(text.as_bytes(), &mut compressed, FlushCompress::Sync)
+        .unwrap();
+    assert!(compressed.ends_with(&[0, 0, 0xff, 0xff]));
+    compressed.truncate(compressed.len() - 4);
+    let mut wire = Vec::new();
+    FrameHeader {
+        rsv1: true,
+        opcode: OpCode::Data(Data::Text),
+        mask: Some([0; 4]),
+        ..FrameHeader::default()
+    }
+    .format(compressed.len() as u64, &mut wire)
+    .unwrap();
+    wire.extend_from_slice(&compressed);
+    let MaybeTlsStream::Plain(socket) = peer.get_mut() else {
+        unreachable!()
+    };
+    socket.write_all(&wire).await.unwrap();
+    timeout(WAIT, blocked).await.unwrap().unwrap();
+    gateway.stop.cancel();
+    assert!(
+        matches!(next(&mut peer).await, Message::Close(Some(close)) if u16::from(close.code) == 1001)
+    );
+    gateway.end().await;
+    assert!(posts.try_recv().is_err());
+    release.send(()).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reset_during_a_compressed_frame_frees_the_tcp_identity() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let gateway = Harness::start(Limits::default(), None, None).await;
+    let mut request = format!("ws://{}/ws?client_id=compressed-reset", gateway.address)
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        "sec-websocket-extensions",
+        "permessage-deflate".parse().unwrap(),
+    );
+    let (mut peer, _) = connect_async(request).await.unwrap();
+    assert_eq!(value(&mut peer).await["type"], "connected");
+    let original = gateway.registry.lookup("compressed-reset").unwrap();
+    let released = gateway.registry.termination(&original.key).unwrap();
+    let MaybeTlsStream::Plain(socket) = peer.get_mut() else {
+        unreachable!()
+    };
+    socket
+        .write_all(&[0xc1, 0xc0, 0, 0, 0, 0, 0x02])
+        .await
+        .unwrap();
+    socket.set_zero_linger().unwrap();
+    drop(peer);
+    timeout(WAIT, released.cancelled()).await.unwrap();
+    let (mut replacement, _) = gateway.peer("?client_id=compressed-reset", "user").await;
+    assert_ne!(
+        gateway.registry.lookup("compressed-reset").unwrap().key,
+        original.key
+    );
+    replacement
+        .send(Message::Ping(vec![31].into()))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut replacement).await, Message::Pong(vec![31].into()));
     gateway.end().await;
 }
