@@ -1,6 +1,5 @@
-use std::{future::Future, path::PathBuf, sync::Arc, time::Duration};
+use std::{future::Future, path::PathBuf, result, sync::Arc, time::Duration};
 
-use regex::RegexBuilder;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -20,6 +19,8 @@ use super::{
     process::{self, End, Running},
     python_lines, python_space, rejected, warning,
 };
+
+mod regex;
 
 const HEADER: &str = "Dangerous command";
 const HARD_CAP: usize = 8 * 1024 * 1024;
@@ -48,10 +49,10 @@ pub(super) async fn execute(
         let config = config.clone();
         let safe = state
             .blocking(cancel, move || {
-                Ok(allowed(
+                allowed(
                     &command_for_check,
                     config.effective().get("safe_command_patterns"),
-                ))
+                )
             })
             .await?;
         if !safe {
@@ -177,41 +178,59 @@ pub(super) async fn execute(
     })
 }
 
-pub(super) fn allowed(command: &str, patterns: Option<&Value>) -> bool {
-    patterns.and_then(Value::as_array).into_iter().flatten().any(|value| {
-        let Some(pattern) = value.as_str() else { return false; };
-        if !pattern.contains(['.', '^', '$', '*', '+', '?', '{', '}', '[', ']', '\\', '|', '(', ')']) {
-            return command.contains(pattern);
+pub(super) fn allowed(command: &str, patterns: Option<&Value>) -> ToolResult<bool> {
+    let patterns = patterns.and_then(Value::as_array).into_iter().flatten();
+    for (index, value) in patterns.enumerate() {
+        let Some(pattern) = value.as_str() else {
+            continue;
+        };
+        if !pattern.contains([
+            '.', '^', '$', '*', '+', '?', '{', '}', '[', ']', '\\', '|', '(', ')',
+        ]) {
+            if command.contains(pattern) {
+                return Ok(true);
+            }
+            continue;
         }
         if command.bytes().any(|byte| (0x1c..=0x1f).contains(&byte)) {
-            return false;
+            continue;
         }
         let (flags, body) = global_flags(pattern);
-        if flags.is_empty() && command.is_ascii() && body.is_ascii()
+        if flags.is_empty()
+            && command.is_ascii()
+            && body.is_ascii()
             && let Some(matched) = literal_lookaround(command, body)
         {
-            return matched;
+            if matched {
+                return Ok(true);
+            }
+            continue;
         }
         let ascii = command.is_ascii() && body.is_ascii();
-        if (!ascii && flags.contains('i')) || !supported_pattern(body, ascii) {
-            tracing::warn!("safe_command_patterns entry is outside the supported Python regex subset");
-            return false;
-        }
-        let body = end_anchor(body);
-        match RegexBuilder::new(&body)
-            .case_insensitive(flags.contains('i'))
-            .multi_line(flags.contains('m'))
-            .dot_matches_new_line(flags.contains('s'))
-            .size_limit(256 * 1024)
-            .build()
-        {
-            Ok(regex) => regex.is_match(command),
-            Err(_) => {
-                tracing::warn!("unsupported safe_command_patterns entry, requiring confirmation unless another pattern matches");
-                false
+        let invalid = |error: &str| {
+            rejected(format!(
+                "Bash: safe_command_patterns entry {}: {error}",
+                index + 1
+            ))
+        };
+        let depth = match pattern_depth(body, ascii).map_err(invalid)? {
+            Some(depth) if ascii || !flags.contains('i') => depth,
+            _ => {
+                tracing::warn!(
+                    "safe_command_patterns entry is outside the supported Python regex subset"
+                );
+                continue;
             }
+        };
+        let body = translate_pattern(body);
+        if regex::compile(&body, flags, depth, command.len())
+            .map_err(|reason| invalid(&reason))?
+            .is_match(command)
+        {
+            return Ok(true);
         }
-    })
+    }
+    Ok(false)
 }
 
 fn literal_lookaround(command: &str, rule: &str) -> Option<bool> {
@@ -292,38 +311,90 @@ fn global_flags(pattern: &str) -> (&str, &str) {
     }
 }
 
-fn supported_pattern(pattern: &str, ascii: bool) -> bool {
+fn pattern_depth(pattern: &str, ascii: bool) -> result::Result<Option<usize>, &'static str> {
+    // The pinned CPython 3.12 gateway fits 490 groups on the Bash tool entry stack.
+    const PYTHON_BASH_GROUP_DEPTH: usize = 490;
+
     let mut chars = pattern.bytes().peekable();
+    let mut supported = true;
     let mut repeat = false;
+    let mut repeat_suffix = false;
+    let mut assertion = false;
+    let mut depth = 0usize;
+    let mut max_depth = 0;
     while let Some(ch) = chars.next() {
+        let previous_assertion = assertion;
+        assertion = matches!(ch, b'^' | b'$');
         match ch {
-            b'\\' if !valid_escape(chars.next(), false, ascii) => return false,
-            b'[' if !valid_class(&mut chars, ascii) => return false,
-            b'(' if chars.next_if_eq(&b'?').is_some() && !valid_group(&mut chars, ascii) => {
-                return false;
+            b'\\' => {
+                let escape = chars.next();
+                supported &= valid_escape(escape, false, ascii)?;
+                assertion = matches!(escape, Some(b'A' | b'Z' | b'b' | b'B'));
             }
-            b'*' | b'+' | b'?' | b'{' if repeat => return false,
-            b'{' if !valid_count(&mut chars) => return false,
-            b']' | b'}' => return false,
+            b'[' if !valid_class(&mut chars, ascii)? => return Ok(None),
+            b'(' => {
+                if chars.next_if_eq(&b'?').is_some() && !valid_group(&mut chars, ascii) {
+                    return Ok(None);
+                }
+                depth += 1;
+                if depth > PYTHON_BASH_GROUP_DEPTH {
+                    return Err("maximum recursion depth exceeded");
+                }
+                max_depth = max_depth.max(depth);
+            }
+            b')' => depth = depth.saturating_sub(1),
+            b'*' | b'+' | b'?' | b'{' => {
+                if ch == b'{' && !valid_count(&mut chars)? {
+                    return Ok(None);
+                }
+                if repeat {
+                    if repeat_suffix || !matches!(ch, b'?' | b'+') {
+                        return Err("multiple repeat");
+                    }
+                    repeat_suffix = true;
+                    supported = false;
+                } else if previous_assertion {
+                    return Err("nothing to repeat after a zero-width assertion");
+                }
+                repeat = true;
+                continue;
+            }
+            b']' | b'}' => return Ok(None),
             _ => {}
         }
-        repeat = matches!(ch, b'*' | b'+' | b'?' | b'{');
+        repeat = false;
+        repeat_suffix = false;
     }
-    true
+    Ok(supported.then_some(max_depth))
 }
 
-fn end_anchor(pattern: &str) -> std::borrow::Cow<'_, str> {
-    if !pattern.contains(r"\Z") {
+fn translate_pattern(pattern: &str) -> std::borrow::Cow<'_, str> {
+    if !pattern.contains(r"\Z") && !pattern.contains("(?") {
         return pattern.into();
     }
     let mut translated = String::with_capacity(pattern.len());
-    let mut chars = pattern.chars();
+    let mut chars = pattern.chars().peekable();
+    let mut in_class = false;
     while let Some(ch) = chars.next() {
         translated.push(ch);
-        if ch == '\\'
-            && let Some(escape) = chars.next()
-        {
-            translated.push(if escape == 'Z' { 'z' } else { escape });
+        match ch {
+            '\\' => {
+                if let Some(escape) = chars.next() {
+                    translated.push(if escape == 'Z' { 'z' } else { escape });
+                }
+            }
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '(' if !in_class && chars.next_if_eq(&'?').is_some() => {
+                translated.push('?');
+                let start = translated.len();
+                while let Some(flag) = chars.next_if(|ch| matches!(ch, 'i' | 'm' | 's')) {
+                    if !translated[start..].contains(flag) {
+                        translated.push(flag);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     translated.into()
@@ -338,44 +409,87 @@ fn valid_group(chars: &mut std::iter::Peekable<impl Iterator<Item = u8>>, ascii:
     chars.next() == Some(b':')
 }
 
-fn valid_escape(escaped: Option<u8>, in_class: bool, ascii: bool) -> bool {
-    match escaped {
-        Some(b'b' | b'B') => ascii && !in_class,
-        Some(b'A' | b'Z') => !in_class,
-        Some(b'd' | b'D' | b's' | b'S' | b'w' | b'W') => ascii,
-        Some(
-            b'n' | b'r' | b't' | b'f' | b'v' | b'\\' | b'.' | b'^' | b'$' | b'*' | b'+' | b'?'
-            | b'{' | b'}' | b'[' | b']' | b'(' | b')' | b'|' | b'-',
-        ) => true,
-        _ => false,
+fn valid_escape(
+    escaped: Option<u8>,
+    in_class: bool,
+    ascii: bool,
+) -> result::Result<bool, &'static str> {
+    let Some(escaped) = escaped else {
+        return Err("bad escape at end of pattern");
+    };
+    let python_letters = if in_class {
+        &b"abfnrtvdDsSwWxuUN"[..]
+    } else {
+        &b"abfnrtvdDsSwWxuUNABZ"[..]
+    };
+    if escaped.is_ascii_alphabetic() && !python_letters.contains(&escaped) {
+        return Err("bad escape in Python regex");
     }
+    Ok(match escaped {
+        b'b' | b'B' => ascii && !in_class,
+        b'A' | b'Z' => !in_class,
+        b'd' | b'D' | b's' | b'S' | b'w' | b'W' => ascii,
+        b'n' | b'r' | b't' | b'f' | b'v' | b'\\' | b'.' | b'^' | b'$' | b'*' | b'+' | b'?'
+        | b'{' | b'}' | b'[' | b']' | b'(' | b')' | b'|' | b'-' => true,
+        _ => false,
+    })
 }
 
-fn valid_class(chars: &mut std::iter::Peekable<impl Iterator<Item = u8>>, ascii: bool) -> bool {
+fn valid_class(
+    chars: &mut std::iter::Peekable<impl Iterator<Item = u8>>,
+    ascii: bool,
+) -> result::Result<bool, &'static str> {
     chars.next_if_eq(&b'^');
-    let mut nonempty = false;
+    let leading_bracket = chars.next_if_eq(&b']').is_some();
     while let Some(ch) = chars.next() {
         match ch {
-            b']' => return nonempty,
-            b'[' => return false,
-            b'\\' if !valid_escape(chars.next(), true, ascii) => return false,
-            b'&' | b'-' | b'~' if chars.peek() == Some(&ch) => return false,
+            b']' => return Ok(!leading_bracket),
+            b'[' => return Ok(false),
+            b'\\' if !valid_escape(chars.next(), true, ascii)? => return Ok(false),
+            b'&' | b'-' | b'~' if chars.peek() == Some(&ch) => return Ok(false),
             _ => {}
         }
-        nonempty = true;
     }
-    false
+    Err("unterminated character set")
 }
 
-fn valid_count(chars: &mut std::iter::Peekable<impl Iterator<Item = u8>>) -> bool {
-    if chars.next_if(u8::is_ascii_digit).is_none() {
-        return false;
+fn valid_count(
+    chars: &mut std::iter::Peekable<impl Iterator<Item = u8>>,
+) -> result::Result<bool, &'static str> {
+    fn read_count(
+        chars: &mut std::iter::Peekable<impl Iterator<Item = u8>>,
+    ) -> Option<result::Result<(), &'static str>> {
+        let first = chars.next_if(u8::is_ascii_digit)?;
+        let mut count = u32::from(first - b'0');
+        let mut digits = 1usize;
+        while let Some(digit) = chars.next_if(u8::is_ascii_digit) {
+            digits += 1;
+            count = count
+                .saturating_mul(10)
+                .saturating_add(u32::from(digit - b'0'));
+        }
+        // CPython converts the decimal with int() before checking its reserved MAXREPEAT.
+        Some(if digits > 4300 {
+            Err("repetition count exceeds Python's integer string conversion limit (4300 digits)")
+        } else if count == u32::MAX {
+            Err("repetition count exceeds Python's MAXREPEAT")
+        } else {
+            Ok(())
+        })
     }
-    while chars.next_if(u8::is_ascii_digit).is_some() {}
-    if chars.next_if_eq(&b',').is_some() {
-        while chars.next_if(u8::is_ascii_digit).is_some() {}
+
+    let Some(min) = read_count(chars) else {
+        return Ok(false);
+    };
+    let max = chars.next_if_eq(&b',').and_then(|_| read_count(chars));
+    if chars.next() != Some(b'}') {
+        return Ok(false);
     }
-    chars.next() == Some(b'}')
+    min?;
+    if let Some(max) = max {
+        max?;
+    }
+    Ok(true)
 }
 
 async fn confirm(

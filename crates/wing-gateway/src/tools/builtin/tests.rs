@@ -2646,6 +2646,7 @@ async fn bash_uses_verified_python_regex_flags_and_unicode_literals() {
         ("真实内容", "printf 真实内容 > proof"),
         ("(?s)^printf .+$", "printf yes > proof\ntrue"),
         ("(?i:^printf hello$)", "printf HELLO"),
+        ("^printf (?ii:hello)$", "printf HELLO"),
         (r"^printf \w+\Z", "printf hello"),
         ("^printf café$", "printf café"),
     ];
@@ -3224,10 +3225,13 @@ fn literal_lookaround_matches_base_without_permitting_uncertain_rules() {
     use super::bash::allowed;
     let long = "x".repeat(4097);
     let literal = json!([long]);
-    assert!(allowed(&format!("printf {long}"), Some(&literal)));
-    assert!(!allowed(
-        &format!("printf {}y", &long[..4096]),
-        Some(&literal)
+    assert!(matches!(
+        allowed(&format!("printf {long}"), Some(&literal)),
+        Ok(true)
+    ));
+    assert!(matches!(
+        allowed(&format!("printf {}y", &long[..4096]), Some(&literal)),
+        Ok(false)
     ));
     for (rule, yes, no) in [
         (r"^printf (?=yes$)yes$", "printf yes", "printf yes; :"),
@@ -3237,8 +3241,14 @@ fn literal_lookaround_matches_base_without_permitting_uncertain_rules() {
         (r"(?<=a)aba", "aaba", "aba"),
     ] {
         let rules = json!([rule]);
-        assert!(allowed(yes, Some(&rules)), "{rule} / {yes}");
-        assert!(!allowed(no, Some(&rules)), "{rule} / {no}");
+        assert!(
+            matches!(allowed(yes, Some(&rules)), Ok(true)),
+            "{rule} / {yes}"
+        );
+        assert!(
+            matches!(allowed(no, Some(&rules)), Ok(false)),
+            "{rule} / {no}"
+        );
     }
     for rule in [
         "^printf (?=yes.*)",
@@ -3246,7 +3256,10 @@ fn literal_lookaround_matches_base_without_permitting_uncertain_rules() {
         "(?<=yes|no)ok",
         "(?<=[a-z])ok",
     ] {
-        assert!(!allowed("printf yesok", Some(&json!([rule]))));
+        assert!(matches!(
+            allowed("printf yesok", Some(&json!([rule]))),
+            Ok(false)
+        ));
     }
 }
 
@@ -3707,12 +3720,123 @@ fn verified_bash_regex_branches_accept_long_patterns_and_inputs() {
     let repeated = "x".repeat(4097);
     let command = format!("printf {repeated}");
     let regex = json!([format!("^printf {repeated}$")]);
-    assert!(allowed(&command, Some(&regex)));
-    assert!(!allowed(&format!("{command}y"), Some(&regex)));
+    assert!(matches!(allowed(&command, Some(&regex)), Ok(true)));
+    assert!(matches!(
+        allowed(&format!("{command}y"), Some(&regex)),
+        Ok(false)
+    ));
     let lookaround = json!([r"^printf (?=yes)yes"]);
     let suffix = "x".repeat(64 * 1024);
-    assert!(allowed(&format!("printf yes{suffix}"), Some(&lookaround)));
-    assert!(!allowed(&format!("printf no{suffix}"), Some(&lookaround)));
+    assert!(matches!(
+        allowed(&format!("printf yes{suffix}"), Some(&lookaround)),
+        Ok(true)
+    ));
+    assert!(matches!(
+        allowed(&format!("printf no{suffix}"), Some(&lookaround)),
+        Ok(false)
+    ));
+}
+
+#[test]
+fn bash_whitelist_accepts_large_compiled_and_deep_patterns() {
+    use super::bash::allowed;
+
+    let repeated = json!([r"^printf yes(?:[xy]{500000})?$"]);
+    assert!(matches!(allowed("printf yes", Some(&repeated)), Ok(true)));
+    assert!(matches!(allowed("printf no", Some(&repeated)), Ok(false)));
+    assert!(matches!(allowed("printf yesx", Some(&repeated)), Ok(false)));
+
+    for depth in [300, 490] {
+        let nested = json!([format!(
+            "^printf {}yes{}$",
+            "(".repeat(depth),
+            ")".repeat(depth)
+        )]);
+        assert!(matches!(allowed("printf yes", Some(&nested)), Ok(true)));
+        assert!(matches!(allowed("printf no", Some(&nested)), Ok(false)));
+    }
+    let nested = json!([
+        format!("^printf {}yes{}$", "(".repeat(491), ")".repeat(491)),
+        "printf yes"
+    ]);
+    assert!(
+        matches!(allowed("printf yes", Some(&nested)), Err(Failure::Tool(error)) if error.contains("maximum recursion depth"))
+    );
+}
+
+#[test]
+fn bash_whitelist_large_counted_repetitions_preserve_matches() {
+    use super::bash::allowed;
+
+    for (pattern, yes, no) in [
+        (
+            r"^printf yes(?:[xy]{2147483648})?$",
+            "printf yes",
+            "printf yesx",
+        ),
+        (
+            r"^printf (?:yes){2,4294967294}$",
+            "printf yesyes",
+            "printf yes",
+        ),
+        (r"^printf (?:x?){30}yes$", "printf xxyes", "printf no"),
+        (
+            r"^printf x(?:\b|x){30}-?yes$",
+            "printf x-yes",
+            "printf xyes",
+        ),
+        (r"^printf (?:\B|x){30}yes$", "printf xyes", "printf yes"),
+        (
+            r"^printf yes(?:$|xxxxxxxxxxxxxxxxxxxx){30}$",
+            "printf yes",
+            "printf yesx",
+        ),
+        (r"^printf x{0,2}yes$", "printf xxyes", "printf xxxyes"),
+    ] {
+        let patterns = json!([pattern]);
+        assert!(
+            matches!(allowed(yes, Some(&patterns)), Ok(true)),
+            "{pattern} / {yes}"
+        );
+        assert!(
+            matches!(allowed(no, Some(&patterns)), Ok(false)),
+            "{pattern} / {no}"
+        );
+    }
+}
+
+#[test]
+fn malformed_bash_whitelist_rules_report_an_error_in_evaluation_order() {
+    use super::bash::allowed;
+
+    let decimal = |digits| format!("^printf yesx{{{}}}$", "0".repeat(digits));
+    let patterns = json!([decimal(4300)]);
+    assert!(matches!(allowed("printf yes", Some(&patterns)), Ok(true)));
+    let oversized_decimal = decimal(4301);
+    for (invalid, reason) in [
+        (
+            oversized_decimal.as_str(),
+            "integer string conversion limit",
+        ),
+        (r"^printf [", "unterminated character set"),
+        (r"^printf [z-a]", "range"),
+        (r"^printf y{3,2}", "range"),
+        (r"^printf y{4294967295}", "MAXREPEAT"),
+        (r"^printf yes(?:[xy]{500000})?$*", "nothing to repeat"),
+        (r"^printf yes\b{1,2}", "nothing to repeat"),
+        (r"\q", "bad escape"),
+        (r"[\q]", "bad escape"),
+        (r"a**", "multiple repeat"),
+        (r"a+?*", "multiple repeat"),
+    ] {
+        let patterns = json!([invalid, "printf yes"]);
+        let Err(Failure::Tool(error)) = allowed("printf yes", Some(&patterns)) else {
+            panic!("expected a tool error for {invalid}");
+        };
+        assert!(error.contains(reason), "{error}");
+        let patterns = json!(["printf yes", invalid]);
+        assert!(matches!(allowed("printf yes", Some(&patterns)), Ok(true)));
+    }
 }
 
 #[cfg(unix)]

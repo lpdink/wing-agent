@@ -725,7 +725,7 @@ async fn bash_timing_respects_safe_pattern_fallback_and_preserves_signal_failure
     let deny = BashPorts::new(true, "Dangerous command: n");
     let request = timed_bash(&tools, &f, &deny, "printf blocked > blocked.txt");
     f.configure(json!({"safe_command_patterns": [
-        r"\bnever", r"^[[]", r"^[\b]", "^[abc", "^printf{,2}", "^printf{3,1}$", "^printf]"
+        r"\bnever", r"^[[]", r"^[\b]", "^printf{,2}", "^printf]"
     ]}));
     let pending = launch(&tools, request, CancellationToken::new());
     timeout(WAIT, deny.entered_ask.notified()).await.unwrap();
@@ -734,6 +734,18 @@ async fn bash_timing_respects_safe_pattern_fallback_and_preserves_signal_failure
     assert!(!output.success && output.content.contains("rejected by user"));
     assert!(!f.workspace().join("blocked.txt").exists());
     assert!(deny.notices.lock().unwrap().is_empty());
+
+    for pattern in ["^[abc", "^printf{3,1}$"] {
+        f.configure(json!({"safe_command_patterns": [pattern, "printf"]}));
+        let ports = BashPorts::new(true, "Dangerous command: y");
+        let request = timed_bash(&tools, &f, &ports, "printf invalid > invalid.txt");
+        let output = finish(launch(&tools, request, CancellationToken::new()))
+            .await
+            .unwrap();
+        assert!(!output.success && output.content.contains("safe_command_patterns entry 1:"));
+        assert!(!f.workspace().join("invalid.txt").exists());
+        assert!(ports.notices.lock().unwrap().is_empty());
+    }
 
     f.configure(json!({"safe_command_patterns": [r"\bprintf"]}));
     let ports = BashPorts::new(true, "Dangerous command: n");
