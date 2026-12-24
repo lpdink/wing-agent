@@ -834,7 +834,7 @@ fn shared_budget_counts_pending_and_resized_frames_and_releases_each_lease() {
 async fn recycling_initial_replay_returns_bad_request_in_the_same_http_exchange() {
     let gateway = Harness::start(
         Limits {
-            global_outbound_bytes: 2048,
+            outbound_bytes: 2048,
             ..Limits::default()
         },
         None,
@@ -1658,4 +1658,465 @@ async fn initial_batch_and_list_watermark_never_acknowledge_invalid_admission() 
     );
     assert!(port.lookup("client").is_err());
     assert_eq!(registry.metrics().backlog_exceeded, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_bulk_saturation_preserves_live_and_tool_progress() {
+    let hosts = Arc::new(Hosts::default());
+    let gateway = Harness::start(Limits::default(), None, Some(hosts.clone())).await;
+    let (mut healthy, _) = gateway.peer("?client_id=healthy", "user").await;
+    let (mut host, _) = gateway.peer("?client_id=tool-1", "tool_runtime").await;
+    let mut stopped = Vec::new();
+    for index in 0..10 {
+        let id = format!("stopped-{index}");
+        let (peer, _) = gateway.peer(&format!("?client_id={id}"), "user").await;
+        let mib = if index < 9 { 32 } else { 31 };
+        gateway
+            .registry
+            .publish(
+                Audience::Client(id.clone()),
+                record("sync_session", Some("old"), "x".repeat(mib * 1024 * 1024)),
+            )
+            .unwrap();
+        let MaybeTlsStream::Plain(socket) = peer.get_ref() else {
+            unreachable!()
+        };
+        assert_eq!(
+            timeout(WAIT, socket.peek(&mut [0])).await.unwrap().unwrap(),
+            1
+        );
+        stopped.push((id, peer));
+    }
+    let pressure = gateway.registry.output.bytes();
+    assert!(pressure >= 319 * 1024 * 1024, "{pressure}");
+    let (mut empty, _) = gateway.peer("?client_id=empty", "user").await;
+    let (feed, events) = items();
+    let connection = gateway.registry.lookup("empty").unwrap();
+    let error = gateway
+        .registry
+        .bind_session_with_initial(
+            &connection.key,
+            EventSubscription {
+                session_id: "old".into(),
+                events,
+            },
+            vec![record(
+                "sync_session",
+                Some("old"),
+                "x".repeat(2 * 1024 * 1024),
+            )],
+        )
+        .unwrap_err();
+    assert!(super::queue::Pressure::process(&error));
+    timeout(WAIT, feed.closed()).await.unwrap();
+    assert!(!connection.closed.is_cancelled());
+    let escaped = "\u{1}".repeat(512 * 1024);
+    gateway
+        .registry
+        .publish(
+            Audience::Client("empty".into()),
+            record("text", Some("old"), escaped.clone()),
+        )
+        .unwrap();
+    assert_eq!(value(&mut empty).await["content"], escaped);
+    let start = Instant::now();
+    for (kind, text) in [("text", "one"), ("text", "two"), ("turn_result", "settled")] {
+        gateway
+            .registry
+            .publish(
+                Audience::Client("healthy".into()),
+                record(kind, Some("live"), text),
+            )
+            .unwrap();
+        let received = value(&mut healthy).await;
+        assert_eq!(received["type"], kind);
+        assert_eq!(received["content"], text);
+    }
+    let control_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let writer = hosts.attached.lock().unwrap()["tool-1"].clone();
+    let receipt = writer
+        .try_send(remote(
+            "call-1",
+            Instant::now() + WAIT,
+            CancellationToken::new(),
+            json!({"text": "中"}),
+        ))
+        .unwrap();
+    assert_eq!(value(&mut host).await["call_id"], "call-1");
+    timeout(WAIT, receipt).await.unwrap().unwrap().unwrap();
+    send(&mut host, fixture()["tool_result"].clone()).await;
+    send(
+        &mut host,
+        json!({"session_id":"probe","content":"forbidden"}),
+    )
+    .await;
+    assert_eq!(value(&mut host).await["type"], "error");
+    assert_eq!(hosts.results.lock().unwrap()[0].1.call_id, "call-1");
+    assert!(!connection.closed.is_cancelled());
+    empty.send(Message::Ping(vec![4].into())).await.unwrap();
+    assert_eq!(next(&mut empty).await, Message::Pong(vec![4].into()));
+    assert_eq!(gateway.registry.metrics().backlog_exceeded, 0);
+    assert!(gateway.registry.output.bytes() >= pressure);
+    for (id, _) in &stopped {
+        assert!(gateway.registry.lookup(id).is_ok());
+    }
+    let registry = gateway.registry.clone();
+    gateway.end().await;
+    assert_eq!(registry.output.bytes(), 0);
+    assert_eq!(registry.input.bytes(), 0);
+    println!(
+        "stopped_tcp={} bulk_bytes={} healthy_three_frames_ms={control_ms:.3} end_to_tool_reply_ms={:.3} recycled=0 after_stop_out=0",
+        stopped.len(),
+        pressure,
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+}
+
+#[tokio::test]
+async fn fences_wait_for_socket_write_and_shutdown_sends_admitted_terminal() {
+    let gateway = Harness::start(Limits::default(), None, None).await;
+    let (mut peer, _) = gateway.peer("?client_id=target", "user").await;
+    let (mut other, _) = gateway.peer("?client_id=observer", "user").await;
+    let key = gateway.registry.lookup("target").unwrap().key;
+    let mut done = record("aside_done", Some("s1"), "answer");
+    let mut fence = gateway
+        .registry
+        .fence_delivery(&mut done, &[key], Instant::now() + WAIT)
+        .unwrap();
+    assert!(futures_util::poll!(&mut fence).is_pending());
+    gateway
+        .registry
+        .publish(Audience::Client("target".into()), done)
+        .unwrap();
+    let terminal = value(&mut peer).await;
+    assert_eq!(terminal["type"], "aside_done");
+    assert!(
+        !terminal
+            .as_object()
+            .unwrap()
+            .contains_key("_wing_delivery_fence")
+    );
+    timeout(WAIT, fence).await.unwrap().unwrap();
+
+    let key = gateway.registry.lookup("target").unwrap().key;
+    let mut final_turn = record("turn_result", Some("s1"), "last");
+    let fence = gateway
+        .registry
+        .fence_delivery(&mut final_turn, &[key], Instant::now() + WAIT)
+        .unwrap();
+    gateway
+        .registry
+        .publish(Audience::Client("target".into()), final_turn)
+        .unwrap();
+    gateway.stop.cancel();
+    assert_eq!(value(&mut peer).await["type"], "turn_result");
+    timeout(WAIT, fence).await.unwrap().unwrap();
+    for peer in [&mut peer, &mut other] {
+        let Message::Close(Some(close)) = next(peer).await else {
+            panic!("expected shutdown close");
+        };
+        assert_eq!(u16::from(close.code), 1001);
+        assert_eq!(close.reason, "gateway shutting down");
+    }
+    gateway.end().await;
+}
+
+#[tokio::test]
+async fn delivery_fences_are_scoped_bounded_and_cancellable() {
+    let gateway = Harness::start(Limits::default(), None, None).await;
+    let (_target, _) = gateway.peer("?client_id=target", "user").await;
+    let key = gateway.registry.lookup("target").unwrap().key;
+    let mut event = record("aside_done", Some("s1"), "same key");
+    let duplicate = gateway.registry.fence_delivery(
+        &mut event,
+        &[key.clone(), key.clone()],
+        Instant::now() + WAIT,
+    );
+    assert!(matches!(duplicate, Err(error) if error.kind == ErrorKind::InvalidInput));
+    let mut stale = key.clone();
+    stale.instance = uuid::Uuid::new_v4();
+    let stale = gateway
+        .registry
+        .fence_delivery(&mut event, &[stale], Instant::now() + WAIT);
+    assert!(matches!(stale, Err(error) if error.kind == ErrorKind::Unavailable));
+    let now = Instant::now();
+    gateway
+        .registry
+        .fence_delivery(&mut event, &[], now)
+        .unwrap()
+        .await
+        .unwrap();
+    let timeout = gateway
+        .registry
+        .fence_delivery(&mut event, std::slice::from_ref(&key), now)
+        .unwrap()
+        .await;
+    assert_eq!(timeout.unwrap_err().kind, ErrorKind::TimedOut);
+
+    let mut held = Vec::new();
+    loop {
+        match gateway.registry.fence_delivery(
+            &mut event,
+            std::slice::from_ref(&key),
+            Instant::now() + WAIT,
+        ) {
+            Ok(fence) => held.push(fence),
+            Err(error) => {
+                assert_eq!(error.kind, ErrorKind::Overloaded);
+                break;
+            }
+        }
+    }
+    assert_eq!(held.len(), 256);
+    held.pop();
+    let pending = gateway
+        .registry
+        .fence_delivery(&mut event, &[key], Instant::now() + WAIT)
+        .unwrap();
+    gateway.end().await;
+    assert_eq!(pending.await.unwrap_err().kind, ErrorKind::Unavailable);
+    drop(held);
+}
+
+#[tokio::test]
+async fn process_overflow_retires_only_the_lagging_feed() {
+    let gateway = Harness::start(
+        Limits {
+            global_outbound_bytes: 4 * 1024 * 1024,
+            ..Limits::default()
+        },
+        None,
+        None,
+    )
+    .await;
+    let (mut peer, _) = gateway.peer("?client_id=client", "user").await;
+    let connection = gateway.registry.lookup("client").unwrap();
+    let (send_a, a) = items();
+    let (send_b, b) = items();
+    for (id, events) in [("one", a), ("two", b)] {
+        gateway
+            .registry
+            .bind_session(
+                &connection.key,
+                EventSubscription {
+                    session_id: id.into(),
+                    events,
+                },
+            )
+            .unwrap();
+    }
+    send_a
+        .send(Ok(record("text", Some("one"), "x".repeat(3 * 1024 * 1024))))
+        .await
+        .unwrap();
+    let err = value(&mut peer).await;
+    assert_eq!(err["status_code"], 503);
+    assert_eq!(err["session_id"], "one");
+    timeout(WAIT, send_a.closed()).await.unwrap();
+    send_b.send(Ok(record("text", None, "kept"))).await.unwrap();
+    assert_eq!(value(&mut peer).await["content"], "kept");
+    let (list, frames) = items();
+    gateway
+        .registry
+        .bind_list(&connection.key, 1, frames)
+        .unwrap();
+    let delta = json!({"type":"session_list_changed","generation":1,"seq":1,"upsert":["x".repeat(3 * 1024 * 1024)]});
+    list.send(Ok(delta.as_object().unwrap().clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        value(&mut peer).await,
+        json!({"type":"session_list_reset","generation":1,"seq":1})
+    );
+    timeout(WAIT, list.closed()).await.unwrap();
+    let (list, frames) = items();
+    gateway
+        .registry
+        .bind_list(&connection.key, 2, frames)
+        .unwrap();
+    let reset = json!({"type":"session_list_reset","generation":2,"seq":1});
+    list.send(Ok(reset.as_object().unwrap().clone()))
+        .await
+        .unwrap();
+    assert_eq!(value(&mut peer).await, reset);
+    timeout(WAIT, list.closed()).await.unwrap();
+    assert!(!connection.closed.is_cancelled());
+    assert_eq!(gateway.registry.metrics().backlog_exceeded, 0);
+    gateway.end().await;
+}
+
+#[tokio::test]
+async fn reassembled_event_limit_is_distinct_from_connection_pressure() {
+    let gateway = Harness::start(Limits::default(), None, None).await;
+    let (mut peer, _) = gateway.peer("?client_id=too-large", "user").await;
+    gateway
+        .registry
+        .publish(
+            Audience::Client("too-large".into()),
+            record(
+                "sync_session",
+                Some("s1"),
+                "x".repeat(crate::boundary::event::WS_EVENT_BYTES),
+            ),
+        )
+        .unwrap();
+    let Message::Close(Some(close)) = next(&mut peer).await else {
+        panic!("expected event limit close");
+    };
+    assert_eq!(u16::from(close.code), 1009);
+    assert_eq!(close.reason, "WebSocket event exceeds transport limits");
+    assert_eq!(gateway.registry.metrics().backlog_exceeded, 0);
+    gateway.end().await;
+}
+
+#[tokio::test]
+async fn failed_subscription_is_visible_and_cancels_its_real_connection() {
+    let gateway = Harness::start(Limits::default(), None, None).await;
+    for wrong_session in [true, false] {
+        let (mut peer, hello) = gateway.peer("", "user").await;
+        let connection = gateway
+            .registry
+            .lookup(hello["client_id"].as_str().unwrap())
+            .unwrap();
+        let (sender, events) = items();
+        gateway
+            .registry
+            .bind_session(
+                &connection.key,
+                EventSubscription {
+                    session_id: "s1".into(),
+                    events,
+                },
+            )
+            .unwrap();
+        sender
+            .send(Ok(record("llm_call_finished", Some("s1"), "internal")))
+            .await
+            .unwrap();
+        let event = if wrong_session {
+            Ok(record("text", Some("s2"), "must not leak"))
+        } else {
+            Err(GatewayError::new(ErrorKind::Lagged, "producer fell behind"))
+        };
+        sender.send(event).await.unwrap();
+        let Message::Close(Some(close)) = next(&mut peer).await else {
+            panic!("expected failed subscription close");
+        };
+        assert_eq!(u16::from(close.code), 1011);
+        assert_eq!(close.reason, "session subscription ended");
+        assert!(connection.closed.is_cancelled());
+    }
+    gateway.end().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_runtime_route_records_frames_and_rejects_failed_host_attachment() {
+    use crate::boundary::config::{ConfigSnapshot, ConfigSource, Paths};
+    use crate::platform::{AccessMode, AuthPolicy, RequestPolicy, app_router, serve};
+
+    struct Config;
+    impl ConfigSource for Config {
+        fn snapshot(&self) -> Result<Arc<dyn ConfigSnapshot>> {
+            Err(GatewayError::new(
+                ErrorKind::Unavailable,
+                "no telemetry config needed",
+            ))
+        }
+    }
+    struct UnavailableHost;
+    impl ToolHosts for UnavailableHost {
+        fn attach(&self, _: &str, _: Arc<dyn ToolHostWriter>) -> Result<()> {
+            Err(GatewayError::new(
+                ErrorKind::Unavailable,
+                "host owner unavailable",
+            ))
+        }
+        fn complete(&self, _: &str, _: RemoteResult) -> Result<()> {
+            unreachable!()
+        }
+        fn detach(&self, _: &str, _: &str) {
+            unreachable!()
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        core: directory.path().join("core"),
+        sessions: directory.path().join("sessions"),
+    };
+    let stop = CancellationToken::new();
+    let storage = crate::storage::open(paths, stop.child_token())
+        .await
+        .unwrap();
+    let ops =
+        crate::services::ops::Ops::new(Arc::new(Config), storage.db, storage.usage_reads).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let auth = Arc::new(AuthPolicy::default());
+    let policy = RequestPolicy::new(
+        "127.0.0.1".into(),
+        vec![],
+        Arc::new(move || Ok(AccessMode::Operational(auth.clone()))),
+    );
+    let registry = process_registry();
+    let ws = runtime_route(
+        Dependencies {
+            authenticate: policy.ws_authorizer(),
+            sessions: None,
+            tool_hosts: Some(Arc::new(UnavailableHost)),
+        },
+        registry.clone(),
+        ops.metrics.clone(),
+    );
+    let server = tokio::spawn(serve(
+        listener,
+        app_router(policy, stop.clone(), vec![ws]),
+        stop.clone(),
+    ));
+    let address = format!("ws://{address}/ws");
+    let (mut rejected, _) = connect_async(format!("{address}?client_id=declared"))
+        .await
+        .unwrap();
+    let Message::Close(Some(close)) = next(&mut rejected).await else {
+        panic!("expected attachment failure");
+    };
+    assert_eq!(u16::from(close.code), 1011);
+    assert!(registry.lookup("declared").is_err());
+
+    let (mut client, _) = connect_async(&address).await.unwrap();
+    let hello = value(&mut client).await;
+    assert_eq!(hello["type"], "connected");
+    client.send(Message::text("{")).await.unwrap();
+    client.send(Message::text("[]")).await.unwrap();
+    assert_eq!(value(&mut client).await["type"], "error");
+    let mut stats = String::new();
+    registry.queue_samples(&mut stats);
+    assert!(stats.contains("wing_ws_queue_reserved_bytes"));
+    registry
+        .publish(
+            Audience::Client(hello["client_id"].as_str().unwrap().into()),
+            record("text", None, "x".repeat(9 * 1024 * 1024)),
+        )
+        .unwrap();
+    loop {
+        let part = value(&mut client).await;
+        assert_eq!(part["type"], "_chunk");
+        if part["index"].as_u64().unwrap() + 1 == part["count"].as_u64().unwrap() {
+            break;
+        }
+    }
+    client
+        .send(Message::Binary(vec![1, 2].into()))
+        .await
+        .unwrap();
+    let Message::Close(Some(close)) = next(&mut client).await else {
+        panic!("expected text-only close");
+    };
+    assert_eq!(u16::from(close.code), 1003);
+
+    stop.cancel();
+    timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+    registry.shutdown().await.unwrap();
+    storage.shutdown.shutdown().await.unwrap();
 }
