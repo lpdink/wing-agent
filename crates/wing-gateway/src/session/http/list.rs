@@ -19,7 +19,7 @@ use super::{
     HttpState,
     binding::{Bindings, ListScan},
     dto,
-    wire::{Body, ClientId, Encoder, HttpError, HttpResult, RequestCancel, ok},
+    wire::{self, Body, ClientId, HttpError, HttpResult, RequestCancel, ok},
 };
 use crate::{
     boundary::{
@@ -31,7 +31,6 @@ use crate::{
 
 const COALESCE: Duration = Duration::from_millis(25);
 const ROWS_PER_BATCH: usize = 8;
-const NOTICES_PER_BATCH: usize = 64;
 const FRAME_LIMIT: usize = 8 * 1024 * 1024;
 
 struct Reservation {
@@ -159,7 +158,6 @@ pub(super) async fn list(
     OriginalUri(uri): OriginalUri,
 ) -> HttpResult {
     let filter = dto::list_filter(&uri)?;
-    let response = state.encoder.reserve_read()?;
     let rows = state
         .sessions
         .list(filter, &request.token)
@@ -169,11 +167,13 @@ pub(super) async fn list(
     struct OrdinaryList {
         sessions: Vec<Document>,
     }
-    response
-        .encoded(move || OrdinaryList {
+    let bytes = wire::offload(move || {
+        wire::encode(&OrdinaryList {
             sessions: rows.into_iter().map(|row| project(row, false)).collect(),
         })
-        .await
+    })
+    .await??;
+    Ok(wire::respond(bytes))
 }
 
 fn authorize(state: &HttpState, client_id: &str, body: &dto::ListWatch) -> HttpResult<Connection> {
@@ -193,7 +193,6 @@ pub(super) async fn subscribe(
     Body(body): Body<dto::ListWatch>,
 ) -> HttpResult {
     let connection = authorize(&state, &client_id, &body)?;
-    let response = state.encoder.reserve_read()?;
     let reservation = Reservation::reserve(&state, &connection, body.generation)?;
     let cancel = reservation.scan.cancel.clone();
     let guard = cancel.clone().drop_guard();
@@ -205,7 +204,7 @@ pub(super) async fn subscribe(
         () = reservation.scan.reset.cancelled() => return Err(HttpError::invalidated()),
         result = state.sessions.watch_list(cancel.clone()) => result.map_err(HttpError::list_read)?,
     };
-    let prepare = response.work(move || {
+    let prepare = wire::offload(move || {
         #[derive(Serialize)]
         struct Snapshot {
             generation: u64,
@@ -215,18 +214,15 @@ pub(super) async fn subscribe(
         let visible = rows.iter().map(|row| row.id.clone()).collect();
         let sessions = rows.into_iter().map(|row| project(row, true)).collect();
         (
-            super::budget::encode(
-                &Snapshot {
-                    generation,
-                    seq: 0,
-                    sessions,
-                },
-                super::budget::MAX_SNAPSHOT_BYTES,
-            ),
+            wire::encode(&Snapshot {
+                generation,
+                seq: 0,
+                sessions,
+            }),
             visible,
         )
     });
-    let (response, (snapshot, visible)) = tokio::select! {
+    let (snapshot, visible) = tokio::select! {
         biased;
         () = request.token.cancelled() => return Err(HttpError::invalidated()),
         () = cancel.cancelled() => return Err(HttpError::invalidated()),
@@ -236,14 +232,13 @@ pub(super) async fn subscribe(
     let snapshot = snapshot?;
     let frames = frames(
         state.sessions.clone(),
-        state.encoder.clone(),
         reservation.scan.clone(),
         changes,
         visible,
         guard,
     );
     reservation.bind(&state, frames, &request.token)?;
-    Ok(response.respond(snapshot))
+    Ok(wire::respond(snapshot))
 }
 
 pub(super) async fn unsubscribe(
@@ -308,24 +303,29 @@ impl Dirty {
     }
 }
 
-async fn next_batch(changes: &mut ResultStream<SessionListChange>) -> Option<Dirty> {
-    let mut dirty = Dirty::default();
-    if !dirty.accept(changes.next().await) {
-        return None;
-    }
-    let wait = tokio::time::sleep(COALESCE);
-    tokio::pin!(wait);
-    for _ in 1..NOTICES_PER_BATCH {
-        if dirty.ids.len() >= ROWS_PER_BATCH {
-            break;
+async fn next_batch(
+    changes: &mut ResultStream<SessionListChange>,
+    pending: &mut Dirty,
+) -> Option<Dirty> {
+    if pending.ids.is_empty() && !pending.archive {
+        if !pending.accept(changes.next().await) {
+            return None;
         }
-        tokio::select! {
-            biased;
-            () = &mut wait => break,
-            change = changes.next() => if !dirty.accept(change) { return None; },
+        let wait = tokio::time::sleep(COALESCE);
+        tokio::pin!(wait);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut wait => break,
+                change = changes.next() => if !pending.accept(change) { return None; },
+            }
         }
     }
-    Some(dirty)
+    let count = pending.ids.len().min(ROWS_PER_BATCH);
+    Some(Dirty {
+        ids: pending.ids.drain(..count).collect(),
+        archive: std::mem::take(&mut pending.archive),
+    })
 }
 
 #[derive(Default)]
@@ -360,7 +360,6 @@ async fn resolve(
 
 fn frames(
     sessions: Arc<dyn SessionHttp>,
-    encoder: Encoder,
     scan: Arc<ListScan>,
     mut changes: ResultStream<SessionListChange>,
     mut visible: HashSet<String>,
@@ -371,12 +370,13 @@ fn frames(
         let generation = scan.generation;
         let cancel = &scan.cancel;
         let mut seq = 0;
+        let mut pending = Dirty::default();
         'delivery: loop {
             let dirty = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
                 () = scan.reset.cancelled() => break,
-                batch = next_batch(&mut changes) => batch,
+                batch = next_batch(&mut changes, &mut pending) => batch,
             };
             let Some(dirty) = dirty else { break; };
             let delta = tokio::select! {
@@ -393,22 +393,23 @@ fn frames(
                 }
             };
             if delta.upsert.is_empty() && delta.remove.is_empty() && !delta.archive { continue; }
-            let encoded = encoder.work(move || build_deltas(generation, seq, delta, FRAME_LIMIT));
+            let encoded = wire::offload(move || build_deltas(generation, seq, delta, FRAME_LIMIT));
             let result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
                 () = scan.reset.cancelled() => break,
                 result = encoded => result,
             };
-            let Ok(Some(batch)) = result else {
-                tracing::warn!(generation, "Session list delta exceeds its encoding budget");
-                break;
-            };
+            let Ok((batch, complete)) = result else { break; };
             for frame in batch {
                 if cancel.is_cancelled() { return; }
                 if scan.reset.is_cancelled() { break 'delivery; }
                 seq += 1;
                 yield Ok(frame);
+            }
+            if !complete {
+                tracing::warn!(generation, "Session list delta cannot be split at the wire frame limit");
+                break;
             }
         }
         drop(changes);
@@ -444,7 +445,7 @@ impl Write for AsciiSize {
     }
 }
 
-fn build_deltas(generation: u64, seq: u64, delta: Delta, limit: usize) -> Option<Vec<Document>> {
+fn build_deltas(generation: u64, seq: u64, delta: Delta, limit: usize) -> (Vec<Document>, bool) {
     let mut stack = vec![(
         delta
             .upsert
@@ -467,22 +468,24 @@ fn build_deltas(generation: u64, seq: u64, delta: Delta, limit: usize) -> Option
             frame.insert("archive_changed".to_owned(), Value::Bool(true));
         }
         let mut size = AsciiSize::default();
-        serde_json::to_writer(&mut size, &frame).ok()?;
+        if serde_json::to_writer(&mut size, &frame).is_err() {
+            return (batch, false);
+        }
         if size.0 <= limit {
             batch.push(frame);
             continue;
         }
-        let Value::Array(mut upsert) = frame.swap_remove("upsert")? else {
-            return None;
+        let Some(Value::Array(mut upsert)) = frame.swap_remove("upsert") else {
+            return (batch, false);
         };
         if upsert.len() < 2 {
-            return None;
+            return (batch, false);
         }
         let second = upsert.split_off(upsert.len() / 2);
         stack.push((second, remove, archive));
         stack.push((upsert, Vec::new(), false));
     }
-    Some(batch)
+    (batch, true)
 }
 
 #[cfg(test)]

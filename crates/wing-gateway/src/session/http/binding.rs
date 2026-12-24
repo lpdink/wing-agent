@@ -3,17 +3,13 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-use axum::http::StatusCode;
 use tokio_util::sync::DropGuard;
 
-use super::wire::{HttpError, HttpResult};
+use super::wire::HttpResult;
 use crate::boundary::{
     CancellationToken,
     event::{Connection, ConnectionKey},
 };
-
-const MAX_PENDING: usize = 64;
-const MAX_FENCES: usize = 256;
 
 type Table = Mutex<HashMap<ConnectionKey, Arc<Bindings>>>;
 
@@ -122,17 +118,11 @@ impl Bindings {
         requested_sid: &str,
         binding: bool,
         closed: &CancellationToken,
-    ) -> HttpResult<Change> {
+    ) -> Change {
         let mut state = self
             .ordinary
             .lock()
             .expect("session bindings lock poisoned");
-        if state.pending.len() >= MAX_PENDING {
-            return Err(HttpError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "too many pending session subscription changes",
-            ));
-        }
         state.order += 1;
         let order = state.order;
         let cancel = closed.child_token();
@@ -144,29 +134,18 @@ impl Bindings {
                 cancel: cancel.clone(),
             },
         );
-        Ok(Change {
+        Change {
             bindings: self.clone(),
             order,
             cancel,
-        })
+        }
     }
 }
 
 impl Ordinary {
     fn prune(&mut self) {
         self.active.retain(|_, stream| !stream.is_cancelled());
-        if self.applied.len() > MAX_FENCES {
-            // A stuck older request cannot retain an unbounded history of later binds and unbinds.
-            if let Some(oldest_fence) = self.applied.values().copied().min() {
-                self.pending.retain(|order, operation| {
-                    let keep = *order > oldest_fence;
-                    if !keep {
-                        operation.cancel.cancel();
-                    }
-                    keep
-                });
-            }
-        }
+        // An unresolved alias can still name any SID with a newer applied change.
         let oldest_pending = self.pending.keys().copied().min().unwrap_or(u64::MAX);
         self.applied.retain(|_, order| *order > oldest_pending);
     }

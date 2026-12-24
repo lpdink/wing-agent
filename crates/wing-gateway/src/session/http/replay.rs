@@ -4,8 +4,6 @@ use serde_json::Value;
 
 use crate::boundary::event::Event;
 
-const S4_TOOL_BATCH_LIMIT: usize = 64;
-
 pub(super) fn with_pair_marker(
     replay: bool,
     mut kinds: Option<BTreeSet<String>>,
@@ -27,9 +25,6 @@ pub(super) struct Cut {
 impl Cut {
     pub(super) fn observe(&mut self, event: &Event) -> bool {
         match event.kind.as_str() {
-            "sync_session" | "session_history_refreshed" => {
-                *self = Self::capture(event);
-            }
             "assistant_turn" => {
                 if self.assistant.take().is_some_and(|(stamp, built)| {
                     event.created_at <= built && event.fields.get("ts") == Some(&stamp)
@@ -54,17 +49,14 @@ impl Cut {
         false
     }
 
-    fn capture(event: &Event) -> Self {
+    pub(super) fn capture(event: &Event) -> Self {
         let Some(messages) = event.fields.get("messages").and_then(Value::as_array) else {
             return Self::default();
         };
         let mut tail = messages.iter().rev().peekable();
         let mut tools = BTreeSet::new();
-        for _ in 0..S4_TOOL_BATCH_LIMIT {
-            if tail.peek().is_none_or(|row| row["role"] != "tool") {
-                break;
-            }
-            if let Some(id) = tail.next().and_then(|row| row["tool_call_id"].as_str()) {
+        while let Some(row) = tail.next_if(|row| row["role"] == "tool") {
+            if let Some(id) = row["tool_call_id"].as_str() {
                 tools.insert(id.to_owned());
             }
         }

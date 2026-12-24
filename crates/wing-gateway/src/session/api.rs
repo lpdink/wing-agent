@@ -80,7 +80,7 @@ pub enum SessionListChange {
 pub struct SessionListWatch {
     /// Unfiltered, sorted live-area list, including cold sessions.
     pub rows: Vec<SessionListRow>,
-    /// Bounded invalidations starting at the snapshot cut. Drop unregisters the watch.
+    /// Invalidations starting at the snapshot cut. Drop unregisters the watch.
     pub changes: ResultStream<SessionListChange>,
 }
 

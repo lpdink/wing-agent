@@ -186,52 +186,5 @@ pub(crate) fn event_resident_bytes_bounded(
     }
 }
 
-pub(super) fn encode(
-    value: &impl Serialize,
-    limit: usize,
-) -> Result<Vec<u8>, super::wire::HttpError> {
-    struct Limited {
-        bytes: Vec<u8>,
-        budget: JsonBudget,
-        limit: usize,
-    }
-
-    impl Write for Limited {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.budget.spend(bytes.len())?;
-            let required = self.bytes.len() + bytes.len();
-            let capacity = self.bytes.capacity();
-            if required > capacity {
-                let target = required.max(capacity.saturating_mul(2)).min(self.limit);
-                self.bytes.reserve_exact(target - self.bytes.len());
-            }
-            self.bytes.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let mut output = Limited {
-        bytes: Vec::new(),
-        budget: JsonBudget::new(limit),
-        limit,
-    };
-    serde_json::to_writer(&mut output, value).map_err(|error| {
-        if error.is_io() {
-            super::wire::HttpError::snapshot_size()
-        } else {
-            tracing::error!(%error, "Session response could not be encoded");
-            super::wire::HttpError::new(
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "Internal Server Error",
-            )
-        }
-    })?;
-    Ok(output.bytes)
-}
-
 #[cfg(test)]
 mod tests;
