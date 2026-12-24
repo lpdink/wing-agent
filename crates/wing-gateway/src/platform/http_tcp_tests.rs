@@ -299,3 +299,87 @@ async fn default_body_extractor_accepts_large_data_but_route_limits_and_parse_er
     stop.cancel();
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn split_chunked_upload_preserves_headers_trailers_and_pipeline_auth() {
+    use http_body_util::BodyExt;
+    use tokio::sync::oneshot;
+
+    let (first_chunk, uploaded) = oneshot::channel();
+    let first_chunk = Arc::new(std::sync::Mutex::new(Some(first_chunk)));
+    let routes = Router::new().route(
+        "/probe",
+        post(move |request: Request| async move {
+            assert_eq!(request.uri().query(), Some("id=one"));
+            let headers = request.headers().get_all("x-probe");
+            assert_eq!(
+                headers
+                    .iter()
+                    .map(|value| value.to_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ["first", "second"]
+            );
+            let mut body = request.into_body();
+            let mut data = Vec::new();
+            let mut acknowledged = first_chunk.lock().unwrap().take();
+            let mut trailer = None;
+            while let Some(frame) = body.frame().await {
+                let frame = frame.unwrap();
+                if let Some(chunk) = frame.data_ref() {
+                    data.extend_from_slice(chunk);
+                    if data == b"first"
+                        && let Some(entered) = acknowledged.take()
+                    {
+                        entered.send(()).unwrap();
+                    }
+                }
+                if let Ok(trailers) = frame.into_trailers() {
+                    trailer = Some(trailers["x-proof"].to_str().unwrap().to_owned());
+                }
+            }
+            assert_eq!(data, b"first-last");
+            assert_eq!(trailer.as_deref(), Some("retained"));
+            "upload finalized"
+        })
+        .get(|| async { StatusCode::IM_A_TEAPOT }),
+    );
+    let settings =
+        serde_json::json!({"gateway": {"auth": {"enabled": true, "keys": [{"key": "fixture"}]}}});
+    let auth =
+        Arc::new(super::super::AuthPolicy::from_effective(settings.as_object().unwrap()).unwrap());
+    let policy = super::super::RequestPolicy::new(
+        "127.0.0.1".into(),
+        vec![],
+        Arc::new(move || Ok(super::super::AccessMode::Operational(auth.clone()))),
+    );
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop = CancellationToken::new();
+    let router = super::super::app_router(policy, stop.clone(), vec![routes]);
+    let server = tokio::spawn(serve(listener, router, stop.clone()));
+    let mut socket = open(
+        address,
+        b"POST /probe?id=one HTTP/1.1\r\nHost: localhost\r\nAuthoriz",
+    )
+    .await;
+    socket.write_all(b"ation: Bearer fixture\r\nX-Probe: first\r\nx-probe: second\r\nTransfer-Encoding: chunked\r\nTrailer: X-Proof\r\n\r\n5;name=val").await.unwrap();
+    socket.write_all(b"ue\r\nfirst\r\n").await.unwrap();
+    timeout(WAIT, uploaded).await.unwrap().unwrap();
+    socket
+        .write_all(b"5\r\n-last\r\n0\r\nX-Proof: reta")
+        .await
+        .unwrap();
+    socket
+        .write_all(
+            b"ined\r\n\r\nGET /probe HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let responses = String::from_utf8(receive(socket).await).unwrap();
+    let success = responses.find("HTTP/1.1 200").unwrap();
+    let body = responses.find("upload finalized").unwrap();
+    let denial = responses.find("HTTP/1.1 401").unwrap();
+    assert!(success < body && body < denial, "{responses}");
+    stop.cancel();
+    server.await.unwrap().unwrap();
+}
