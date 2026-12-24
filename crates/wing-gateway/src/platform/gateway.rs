@@ -6,7 +6,6 @@ use std::{
         Arc, Mutex as SyncMutex, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -53,8 +52,6 @@ use super::{
     startup::{dispatch_runtime, identify_http_route, report_nofile, run_gateway_with_config},
     ws,
 };
-
-const READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub async fn run(address: BindAddress) -> std::result::Result<(), StartupError> {
     run_with_shutdown_reason(address).await.map(drop)
@@ -440,7 +437,7 @@ impl RuntimeAssembler for Assembler {
         let maintenance = operational.maintenance.clone();
         let wake = services.wake().clone();
         let preflight_stop = scope.stop().child_token();
-        let startup = await_preflight(wake.prepare_start(&preflight_stop), &preflight_stop).await?;
+        let startup = wake.prepare_start(&preflight_stop).await?;
         runtime.sessions.recover_storage(&preflight_stop).await?;
         let failed = self.context.background_failed.clone();
         let wake_stop = CancellationToken::new();
@@ -471,7 +468,7 @@ impl RuntimeAssembler for Assembler {
             },
         ))?;
         scope.register(Arc::new(ArchiveDrain(runtime.sessions.clone(), wake)))?;
-        let ready = runtime.ready.ready.clone();
+        let readiness = runtime.ready.clone();
         let gate = scope.gate();
         let stop = scope.stop().child_token();
         let work_stop = stop.clone();
@@ -481,39 +478,15 @@ impl RuntimeAssembler for Assembler {
             failed,
             Some(gate),
             async move {
-                tokio::time::timeout(READY_TIMEOUT, services.wait_ready(&work_stop))
-                    .await
-                    .map_err(|_| {
-                        GatewayError::new(
-                            ErrorKind::TimedOut,
-                            "service workers did not become ready",
-                        )
-                    })??;
-                ready.cancel();
+                readiness
+                    .publish_when_ready(services.wait_ready(&work_stop))
+                    .await?;
                 maintenance.run(work_stop).await
             },
         ))?;
         // Request transport pins the published mode before the policy reads this collector.
         self.context.policy.stage_metrics(&runtime.metrics);
         Ok(())
-    }
-}
-
-async fn await_preflight<T>(
-    work: impl Future<Output = Result<T>>,
-    stop: &CancellationToken,
-) -> Result<T> {
-    tokio::pin!(work);
-    match tokio::time::timeout(READY_TIMEOUT, &mut work).await {
-        Ok(result) => result,
-        Err(_) => {
-            stop.cancel();
-            let _ = work.await;
-            Err(GatewayError::new(
-                ErrorKind::TimedOut,
-                "wake readiness timed out",
-            ))
-        }
     }
 }
 
@@ -577,6 +550,14 @@ impl OperationalReload for Runtime {
 struct Readiness {
     ready: CancellationToken,
     stop: CancellationToken,
+}
+
+impl Readiness {
+    async fn publish_when_ready(&self, startup: impl Future<Output = Result<()>>) -> Result<()> {
+        startup.await?;
+        self.ready.cancel();
+        Ok(())
+    }
 }
 
 async fn wait_for_workers(
@@ -912,6 +893,8 @@ fn cancelled() -> GatewayError {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     struct Exits(Option<ErrorKind>);
@@ -1030,19 +1013,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timed_out_preflight_cancels_and_joins_without_opening_a_consumer() {
-        let stop = CancellationToken::new();
-        let finished = CancellationToken::new();
-        let result = await_preflight(
-            async {
-                stop.cancelled().await;
-                finished.cancel();
-                Ok(())
-            },
-            &stop,
-        )
-        .await;
-        assert_eq!(result.unwrap_err().kind, ErrorKind::TimedOut);
-        assert!(finished.is_cancelled());
+    async fn slow_worker_readiness_stays_pending_and_then_publishes() {
+        let readiness = Readiness {
+            ready: CancellationToken::new(),
+            stop: CancellationToken::new(),
+        };
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        let mut startup = Box::pin(readiness.publish_when_ready(async {
+            blocked.await.unwrap();
+            Ok(())
+        }));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5100), &mut startup)
+                .await
+                .is_err()
+        );
+        assert!(!readiness.ready.is_cancelled());
+        release.send(()).unwrap();
+        startup.await.unwrap();
+        assert!(readiness.ready.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn failed_worker_readiness_does_not_publish() {
+        let readiness = Readiness {
+            ready: CancellationToken::new(),
+            stop: CancellationToken::new(),
+        };
+        let error = readiness
+            .publish_when_ready(async {
+                Err(GatewayError::new(ErrorKind::Unavailable, "worker failed"))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.detail, "worker failed");
+        assert!(!readiness.ready.is_cancelled());
     }
 }

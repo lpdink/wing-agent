@@ -1,7 +1,7 @@
 use std::io;
 
 use clap::Parser;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket, lookup_host};
 
 mod health;
 mod http;
@@ -12,6 +12,8 @@ pub use health::health_router;
 pub use http::serve;
 pub use signal::{ShutdownReason, ShutdownSignal};
 pub use ws::UpgradeOwner;
+
+const LISTEN_BACKLOG: u32 = 2048;
 
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 32523;
@@ -29,7 +31,33 @@ impl BindAddress {
     pub async fn bind(self) -> io::Result<TcpListener> {
         let host = self.host.as_deref().unwrap_or(DEFAULT_HOST);
         let port = self.port.unwrap_or(DEFAULT_PORT);
-        TcpListener::bind((host, port)).await.map_err(|error| {
+        let bind = async {
+            let mut last_error = None;
+            for addr in lookup_host((host, port)).await? {
+                let listen = || {
+                    let socket = if addr.is_ipv4() {
+                        TcpSocket::new_v4()?
+                    } else {
+                        TcpSocket::new_v6()?
+                    };
+                    #[cfg(not(windows))]
+                    socket.set_reuseaddr(true)?;
+                    socket.bind(addr)?;
+                    socket.listen(LISTEN_BACKLOG)
+                };
+                match listen() {
+                    Ok(listener) => return Ok(listener),
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            Err(last_error.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "could not resolve to any address",
+                )
+            }))
+        };
+        bind.await.map_err(|error| {
             let detail = if error.kind() == io::ErrorKind::AddrInUse {
                 format!("端口 {port} 已被占用，请指定其他端口或释放占用。 ({host}:{port}: {error})")
             } else {

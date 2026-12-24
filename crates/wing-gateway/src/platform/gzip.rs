@@ -1,4 +1,8 @@
-use std::{io::Write, sync::Arc};
+use std::{
+    io::{self, Write},
+    sync::Arc,
+    thread,
+};
 
 use axum::{
     BoxError,
@@ -12,51 +16,63 @@ use flate2::{Compression, write::GzEncoder};
 use futures_util::{Stream, StreamExt, stream};
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, oneshot};
+use tokio_util::task::TaskTracker;
 
 use super::cors::append_vary;
 
 const MINIMUM: usize = 1024;
 const INLINE_MAX: usize = 128 * 1024;
-const STREAM_CHUNK: usize = 32 * 1024;
+const WORKERS: usize = 40;
+
+#[derive(Clone)]
+pub(super) struct GzipJobs(pub(super) TaskTracker);
 
 #[derive(Clone)]
 pub(super) struct Workers {
-    admitting: Arc<Semaphore>,
-    running: Arc<Semaphore>,
+    active: Arc<Semaphore>,
+    #[cfg(test)]
+    fail_to_start: bool,
 }
 
 impl Workers {
-    pub(super) fn new(admitted: usize, workers: usize) -> Self {
-        Self {
-            admitting: Arc::new(Semaphore::new(admitted)),
-            running: Arc::new(Semaphore::new(workers)),
-        }
-    }
-
-    async fn compress(self, bytes: Bytes) -> Result<Vec<u8>, StatusCode> {
-        let admitted = self
-            .admitting
-            .try_acquire_owned()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let running = self
-            .running
+    async fn run<T: Send + 'static>(
+        &self,
+        jobs: Option<&GzipJobs>,
+        work: impl FnOnce() -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let permit = self
+            .active
+            .clone()
             .acquire_owned()
             .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        tokio::task::spawn_blocking(move || {
-            let (_admitted, _running) = (admitted, running);
-            compress(&bytes)
-        })
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+            .expect("gzip worker semaphore is open");
+        #[cfg(test)]
+        if self.fail_to_start {
+            return Err(io::Error::other("gzip test worker could not start"));
+        }
+        let job = jobs.map(|jobs| jobs.0.token());
+        let (send, receive) = oneshot::channel();
+        // Starlette's gzip workers are independent of the default blocking executor.
+        thread::Builder::new()
+            .name("gateway gzip".into())
+            .spawn(move || {
+                let _job = job;
+                let result = work();
+                drop(permit);
+                let _ = send.send(result);
+            })?;
+        receive.await.map_err(io::Error::other)?
     }
 }
 
 impl Default for Workers {
     fn default() -> Self {
-        Self::new(16, 8)
+        Self {
+            active: Arc::new(Semaphore::new(WORKERS)),
+            #[cfg(test)]
+            fail_to_start: false,
+        }
     }
 }
 
@@ -69,8 +85,8 @@ pub(super) async fn apply(
         .headers()
         .get(header::ACCEPT_ENCODING)
         .is_some_and(|value| value.as_bytes().windows(4).any(|token| token == b"gzip"));
-    let identity = identity_allowed(request.headers());
     let head = request.method() == Method::HEAD;
+    let jobs = request.extensions().get::<GzipJobs>().cloned();
     let response = next.run(request).await;
     if head
         || response.status().is_informational()
@@ -101,11 +117,10 @@ pub(super) async fn apply(
             return Response::from_parts(parts, Body::from(bytes));
         }
         let packed = if bytes.len() < INLINE_MAX {
-            compress(&bytes).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+            compress(&bytes)
         } else {
-            workers.compress(bytes.clone()).await
+            workers.run(jobs.as_ref(), move || compress(&bytes)).await
         };
-        append_vary(&mut parts.headers, "Accept-Encoding");
         return match packed {
             Ok(bytes) => {
                 prepare_gzip(&mut parts.headers);
@@ -114,59 +129,36 @@ pub(super) async fn apply(
                     .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
                 Response::from_parts(parts, Body::from(bytes))
             }
-            Err(_) if identity => {
-                parts
-                    .headers
-                    .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
-                Response::from_parts(parts, Body::from(bytes))
-            }
-            Err(_) => {
-                prepare_gzip(&mut parts.headers);
-                Response::from_parts(
-                    parts,
-                    Body::new(StreamBody::new(gzip_stream(
-                        Ok(Frame::data(bytes)),
-                        Body::empty(),
-                    ))),
-                )
-            }
+            Err(error) => compression_failed(error),
         };
     }
-    if first.is_err() || !gzip {
+    if !gzip {
         if first.is_ok() {
             append_vary(&mut parts.headers, "Accept-Encoding");
         }
         return Response::from_parts(parts, replay(first, body));
     }
+    let mut compressed = Box::pin(gzip_stream(first, body, workers, jobs));
+    let frame = match compressed
+        .next()
+        .await
+        .expect("gzip stream emits a frame or error")
+    {
+        Ok(frame) => frame,
+        Err(error) => return compression_failed(error),
+    };
     prepare_gzip(&mut parts.headers);
-    Response::from_parts(parts, Body::new(StreamBody::new(gzip_stream(first, body))))
+    let frames = stream::iter([Ok(frame)]).chain(compressed);
+    Response::from_parts(parts, Body::new(StreamBody::new(frames)))
 }
 
-fn identity_allowed(headers: &HeaderMap) -> bool {
-    let mut wildcard = true;
-    for coding in headers
-        .get_all(header::ACCEPT_ENCODING)
-        .iter()
-        .filter_map(|header| header.to_str().ok())
-        .flat_map(|value| value.split(','))
-    {
-        let mut parts = coding.split(';');
-        let name = parts.next().unwrap_or_default().trim();
-        let allowed = parts
-            .find_map(|param| {
-                let (key, value) = param.trim().split_once('=')?;
-                key.eq_ignore_ascii_case("q")
-                    .then(|| value.trim().parse::<f32>().unwrap_or(1.0) > 0.0)
-            })
-            .unwrap_or(true);
-        if name.eq_ignore_ascii_case("identity") {
-            return allowed;
-        }
-        if name == "*" {
-            wildcard = allowed;
-        }
-    }
-    wildcard
+fn compression_failed(error: impl std::fmt::Display) -> Response {
+    tracing::error!(%error, "gzip compression failed");
+    super::error_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        None,
+        Some("Internal Server Error"),
+    )
 }
 
 fn prepare_gzip(headers: &mut HeaderMap) {
@@ -232,6 +224,8 @@ fn frames(
 fn gzip_stream(
     first: Result<Frame<Bytes>, axum::Error>,
     body: Body,
+    workers: Workers,
+    jobs: Option<GzipJobs>,
 ) -> impl Stream<Item = Result<Frame<Bytes>, BoxError>> {
     async_stream::try_stream! {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::new(6));
@@ -240,11 +234,18 @@ fn gzip_stream(
         let mut trailers = None;
         while let Some(frame) = frames.next().await {
             match frame?.into_data() {
-                Ok(data) => for chunk in data.chunks(STREAM_CHUNK) {
-                    encoder.write_all(chunk)?;
-                    encoder.flush()?;
-                    yield Frame::data(Bytes::from(std::mem::take(encoder.get_mut())));
-                },
+                Ok(data) => {
+                    let offload = data.len() >= INLINE_MAX;
+                    let pack = move || {
+                        encoder.write_all(&data)?;
+                        encoder.flush()?;
+                        let packed = Bytes::from(std::mem::take(encoder.get_mut()));
+                        Ok((encoder, packed))
+                    };
+                    let packed;
+                    (encoder, packed) = if offload { workers.run(jobs.as_ref(), pack).await? } else { pack()? };
+                    yield Frame::data(packed);
+                }
                 Err(frame) => trailers = frame.into_trailers().ok(),
             }
         }
@@ -255,82 +256,202 @@ fn gzip_stream(
 
 #[cfg(test)]
 mod tests {
-    use std::task::Poll;
-
+    use super::*;
     use axum::{Router, middleware, routing::get};
+    use std::io::Read;
     use tower::ServiceExt;
 
-    use super::*;
+    fn request() -> Request {
+        Request::builder()
+            .uri("/large")
+            .header(header::ACCEPT_ENCODING, "gzip, identity;q=0")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    async fn decoded(response: Response) -> Vec<u8> {
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(response.headers()[header::VARY], "Accept-Encoding");
+        let size = response
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .map(|header| header.to_str().unwrap().parse::<usize>().unwrap());
+        let payload = response.into_body().collect().await.unwrap().to_bytes();
+        if let Some(size) = size {
+            assert_eq!(size, payload.len());
+        }
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(payload.as_ref())
+            .read_to_end(&mut bytes)
+            .unwrap();
+        bytes
+    }
 
     #[tokio::test]
-    async fn large_buffer_waits_in_bounded_queue_and_cancellation_frees_slot() {
-        let workers = Workers::new(1, 1);
-        let held = workers.running.clone().acquire_owned().await.unwrap();
+    async fn gzip_waiters_keep_negotiation_and_stream_encoding() {
+        let workers = Workers::default();
+        assert_eq!(workers.active.available_permits(), 40);
+        let held = workers.active.acquire_many(40).await.unwrap();
         let router = Router::new()
             .route("/large", get(|| async { "a".repeat(INLINE_MAX) }))
+            .route(
+                "/stream",
+                get(|| async {
+                    Body::from_stream(stream::iter([
+                        Ok::<_, io::Error>(Bytes::from(vec![b'b'; INLINE_MAX])),
+                        Ok(Bytes::from_static(b"tail")),
+                    ]))
+                }),
+            )
             .layer(middleware::from_fn_with_state(workers.clone(), apply));
-        let request = || {
-            Request::builder()
-                .uri("/large")
-                .header(header::ACCEPT_ENCODING, "gzip")
-                .body(Body::empty())
-                .unwrap()
-        };
-        let mut waiting = Box::pin(router.clone().oneshot(request()));
-        assert!(matches!(futures_util::poll!(&mut waiting), Poll::Pending));
-        assert_eq!(workers.admitting.available_permits(), 0);
-        let identity = router.clone().oneshot(request()).await.unwrap();
-        assert_eq!(identity.status(), StatusCode::OK);
-        assert!(!identity.headers().contains_key(header::CONTENT_ENCODING));
-        assert_eq!(identity.headers()[header::VARY], "Accept-Encoding");
-        assert_eq!(
-            identity
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .len(),
-            INLINE_MAX
-        );
-        let mut exclusive = request();
-        exclusive.headers_mut().insert(
-            header::ACCEPT_ENCODING,
-            HeaderValue::from_static("gzip, identity;q=0"),
-        );
-        let streamed = router.clone().oneshot(exclusive).await.unwrap();
-        assert_eq!(streamed.status(), StatusCode::OK);
-        assert_eq!(streamed.headers()[header::CONTENT_ENCODING], "gzip");
-        let payload = streamed.into_body().collect().await.unwrap().to_bytes();
-        let mut decoded = Vec::new();
-        std::io::Read::read_to_end(
-            &mut flate2::read::GzDecoder::new(payload.as_ref()),
-            &mut decoded,
-        )
-        .unwrap();
-        assert_eq!(decoded, vec![b'a'; INLINE_MAX]);
-        drop(waiting);
-        assert_eq!(workers.admitting.available_permits(), 1);
-        let mut waiting = Box::pin(router.oneshot(request()));
-        assert!(matches!(futures_util::poll!(&mut waiting), Poll::Pending));
+        let futures = (0..18).map(|_| router.clone().oneshot(request()));
+        let mut waiting = Box::pin(futures_util::future::join_all(futures));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        let mut abandoned = Box::pin(router.clone().oneshot(request()));
+        assert!(futures_util::poll!(&mut abandoned).is_pending());
+        drop(abandoned);
+        let mut stream = request();
+        *stream.uri_mut() = "/stream".parse().unwrap();
+        let mut streamed = Box::pin(router.oneshot(stream));
+        assert!(futures_util::poll!(&mut streamed).is_pending());
         drop(held);
-        let compressed = waiting.await.unwrap();
-        assert_eq!(compressed.status(), 200);
-        assert_eq!(compressed.headers()[header::CONTENT_ENCODING], "gzip");
-        let size = compressed.headers()[header::CONTENT_LENGTH]
-            .to_str()
-            .unwrap()
-            .parse::<usize>()
+        for response in waiting.await {
+            assert_eq!(decoded(response.unwrap()).await, vec![b'a'; INLINE_MAX]);
+        }
+        let response = streamed.await.unwrap();
+        assert!(!response.headers().contains_key(header::CONTENT_LENGTH));
+        let bytes = decoded(response).await;
+        assert_eq!(&bytes[..INLINE_MAX], vec![b'b'; INLINE_MAX]);
+        assert_eq!(&bytes[INLINE_MAX..], b"tail");
+        assert_eq!(workers.active.available_permits(), 40);
+    }
+
+    #[test]
+    fn tcp_gzip_awaits_its_first_frame_and_progresses_with_shared_pool_occupied() {
+        use std::time::Duration;
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::{TcpListener, TcpStream},
+            time::timeout,
+        };
+        use tokio_util::sync::CancellationToken;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
             .unwrap();
-        assert_eq!(
-            compressed
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .len(),
-            size
-        );
+        runtime.block_on(async {
+            let wait = Duration::from_secs(5);
+            let (pool_entered, inside_pool) = oneshot::channel();
+            let (release_pool, blocked_pool) = std::sync::mpsc::channel();
+            let blocking = tokio::task::spawn_blocking(move || {
+                pool_entered.send(()).unwrap();
+                blocked_pool.recv().ok();
+            });
+            timeout(wait, inside_pool).await.unwrap().unwrap();
+            let workers = Workers::default();
+            let permits = workers.active.acquire_many(40).await.unwrap();
+            let (body_entered, inside_body) = oneshot::channel();
+            let body_entered = Arc::new(std::sync::Mutex::new(Some(body_entered)));
+            let router = Router::new().route("/stream", get(move || async move {
+                let entered = body_entered.lock().unwrap().take().unwrap();
+                Body::from_stream(async_stream::stream! {
+                    entered.send(()).unwrap();
+                    yield Ok::<_, io::Error>(Bytes::from(vec![b'a'; INLINE_MAX]));
+                })
+            })).layer(middleware::from_fn_with_state(workers.clone(), apply));
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let stop = CancellationToken::new();
+            let server = tokio::spawn(crate::platform::serve(listener, router, stop.clone()));
+            let mut socket = TcpStream::connect(address).await.unwrap();
+            socket.write_all(b"GET /stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAccept-Encoding: gzip\r\n\r\n").await.unwrap();
+            timeout(wait, inside_body).await.unwrap().unwrap();
+            assert!(timeout(Duration::from_millis(50), socket.read_u8()).await.is_err());
+            drop(permits);
+            let mut response = Vec::new();
+            timeout(wait, socket.read_to_end(&mut response)).await.unwrap().unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 200"));
+            assert!(response.windows(b"content-encoding: gzip".len()).any(|part| part == b"content-encoding: gzip"));
+            assert!(response.ends_with(b"0\r\n\r\n"));
+            assert!(!blocking.is_finished());
+            release_pool.send(()).unwrap();
+            blocking.await.unwrap();
+            stop.cancel();
+            server.await.unwrap().unwrap();
+        });
+    }
+
+    #[tokio::test]
+    async fn first_gzip_job_failure_returns_500_and_a_later_failure_ends_the_body() {
+        let workers = Workers {
+            fail_to_start: true,
+            ..Workers::default()
+        };
+        let router = Router::new()
+            .route(
+                "/{first}",
+                get(
+                    |axum::extract::Path(first): axum::extract::Path<bool>| async move {
+                        let large = Ok::<_, io::Error>(Bytes::from(vec![b'a'; INLINE_MAX]));
+                        let frames = if first {
+                            vec![large]
+                        } else {
+                            vec![Ok(Bytes::from_static(b"first")), large]
+                        };
+                        Body::from_stream(stream::iter(frames))
+                    },
+                ),
+            )
+            .layer(middleware::from_fn_with_state(workers, apply));
+        for first in [true, false] {
+            let mut request = request();
+            *request.uri_mut() = format!("/{first}").parse().unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            if first {
+                assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+            } else {
+                assert_eq!(response.status(), StatusCode::OK);
+                let mut body = response.into_body();
+                assert!(body.frame().await.unwrap().unwrap().is_data());
+                assert!(body.frame().await.unwrap().is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_keeps_its_permit_until_running_compression_returns() {
+        let workers = Workers::default();
+        let held = workers.active.acquire_many(39).await.unwrap();
+        let (entered, inside) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let pool = workers.clone();
+        let jobs = GzipJobs(TaskTracker::new());
+        let tracked = jobs.clone();
+        let running = tokio::spawn(async move {
+            pool.run(Some(&tracked), move || {
+                entered.send(()).unwrap();
+                blocked.recv().unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        });
+        inside.await.unwrap();
+        running.abort();
+        assert!(running.await.unwrap_err().is_cancelled());
+        assert_eq!(workers.active.available_permits(), 0);
+        jobs.0.close();
+        let mut drained = Box::pin(jobs.0.wait());
+        assert!(futures_util::poll!(&mut drained).is_pending());
+        release.send(()).unwrap();
+        drained.await;
+        let next = workers.active.acquire().await.unwrap();
+        drop(next);
+        drop(held);
+        assert_eq!(workers.active.available_permits(), 40);
     }
 }
