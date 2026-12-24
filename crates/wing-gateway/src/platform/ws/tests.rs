@@ -1710,6 +1710,15 @@ async fn production_bulk_saturation_preserves_live_and_tool_progress() {
     assert!(super::queue::Pressure::process(&error));
     timeout(WAIT, feed.closed()).await.unwrap();
     assert!(!connection.closed.is_cancelled());
+    let escaped = "\u{1}".repeat(512 * 1024);
+    gateway
+        .registry
+        .publish(
+            Audience::Client("empty".into()),
+            record("text", Some("old"), escaped.clone()),
+        )
+        .unwrap();
+    assert_eq!(value(&mut empty).await["content"], escaped);
     let start = Instant::now();
     for (kind, text) in [("text", "one"), ("text", "two"), ("turn_result", "settled")] {
         gateway
@@ -1906,6 +1915,31 @@ async fn process_overflow_retires_only_the_lagging_feed() {
     timeout(WAIT, send_a.closed()).await.unwrap();
     send_b.send(Ok(record("text", None, "kept"))).await.unwrap();
     assert_eq!(value(&mut peer).await["content"], "kept");
+    let (list, frames) = items();
+    gateway
+        .registry
+        .bind_list(&connection.key, 1, frames)
+        .unwrap();
+    let delta = json!({"type":"session_list_changed","generation":1,"seq":1,"upsert":["x".repeat(3 * 1024 * 1024)]});
+    list.send(Ok(delta.as_object().unwrap().clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        value(&mut peer).await,
+        json!({"type":"session_list_reset","generation":1,"seq":1})
+    );
+    timeout(WAIT, list.closed()).await.unwrap();
+    let (list, frames) = items();
+    gateway
+        .registry
+        .bind_list(&connection.key, 2, frames)
+        .unwrap();
+    let reset = json!({"type":"session_list_reset","generation":2,"seq":1});
+    list.send(Ok(reset.as_object().unwrap().clone()))
+        .await
+        .unwrap();
+    assert_eq!(value(&mut peer).await, reset);
+    timeout(WAIT, list.closed()).await.unwrap();
     assert!(!connection.closed.is_cancelled());
     assert_eq!(gateway.registry.metrics().backlog_exceeded, 0);
     gateway.end().await;
@@ -1933,4 +1967,156 @@ async fn reassembled_event_limit_is_distinct_from_connection_pressure() {
     assert_eq!(close.reason, "WebSocket event exceeds transport limits");
     assert_eq!(gateway.registry.metrics().backlog_exceeded, 0);
     gateway.end().await;
+}
+
+#[tokio::test]
+async fn failed_subscription_is_visible_and_cancels_its_real_connection() {
+    let gateway = Harness::start(Limits::default(), None, None).await;
+    for wrong_session in [true, false] {
+        let (mut peer, hello) = gateway.peer("", "user").await;
+        let connection = gateway
+            .registry
+            .lookup(hello["client_id"].as_str().unwrap())
+            .unwrap();
+        let (sender, events) = items();
+        gateway
+            .registry
+            .bind_session(
+                &connection.key,
+                EventSubscription {
+                    session_id: "s1".into(),
+                    events,
+                },
+            )
+            .unwrap();
+        sender
+            .send(Ok(record("llm_call_finished", Some("s1"), "internal")))
+            .await
+            .unwrap();
+        let event = if wrong_session {
+            Ok(record("text", Some("s2"), "must not leak"))
+        } else {
+            Err(GatewayError::new(ErrorKind::Lagged, "producer fell behind"))
+        };
+        sender.send(event).await.unwrap();
+        let Message::Close(Some(close)) = next(&mut peer).await else {
+            panic!("expected failed subscription close");
+        };
+        assert_eq!(u16::from(close.code), 1011);
+        assert_eq!(close.reason, "session subscription ended");
+        assert!(connection.closed.is_cancelled());
+    }
+    gateway.end().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_runtime_route_records_frames_and_rejects_failed_host_attachment() {
+    use crate::boundary::config::{ConfigSnapshot, ConfigSource, Paths};
+    use crate::platform::{AccessMode, AuthPolicy, RequestPolicy, app_router, serve};
+
+    struct Config;
+    impl ConfigSource for Config {
+        fn snapshot(&self) -> Result<Arc<dyn ConfigSnapshot>> {
+            Err(GatewayError::new(
+                ErrorKind::Unavailable,
+                "no telemetry config needed",
+            ))
+        }
+    }
+    struct UnavailableHost;
+    impl ToolHosts for UnavailableHost {
+        fn attach(&self, _: &str, _: Arc<dyn ToolHostWriter>) -> Result<()> {
+            Err(GatewayError::new(
+                ErrorKind::Unavailable,
+                "host owner unavailable",
+            ))
+        }
+        fn complete(&self, _: &str, _: RemoteResult) -> Result<()> {
+            unreachable!()
+        }
+        fn detach(&self, _: &str, _: &str) {
+            unreachable!()
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        core: directory.path().join("core"),
+        sessions: directory.path().join("sessions"),
+    };
+    let stop = CancellationToken::new();
+    let storage = crate::storage::open(paths, stop.child_token())
+        .await
+        .unwrap();
+    let ops =
+        crate::services::ops::Ops::new(Arc::new(Config), storage.db, storage.usage_reads).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let auth = Arc::new(AuthPolicy::default());
+    let policy = RequestPolicy::new(
+        "127.0.0.1".into(),
+        vec![],
+        Arc::new(move || Ok(AccessMode::Operational(auth.clone()))),
+    );
+    let registry = process_registry();
+    let ws = runtime_route(
+        Dependencies {
+            authenticate: policy.ws_authorizer(),
+            sessions: None,
+            tool_hosts: Some(Arc::new(UnavailableHost)),
+        },
+        registry.clone(),
+        ops.metrics.clone(),
+    );
+    let server = tokio::spawn(serve(
+        listener,
+        app_router(policy, stop.clone(), vec![ws]),
+        stop.clone(),
+    ));
+    let address = format!("ws://{address}/ws");
+    let (mut rejected, _) = connect_async(format!("{address}?client_id=declared"))
+        .await
+        .unwrap();
+    let Message::Close(Some(close)) = next(&mut rejected).await else {
+        panic!("expected attachment failure");
+    };
+    assert_eq!(u16::from(close.code), 1011);
+    assert!(registry.lookup("declared").is_err());
+
+    let (mut client, _) = connect_async(&address).await.unwrap();
+    let hello = value(&mut client).await;
+    assert_eq!(hello["type"], "connected");
+    client.send(Message::text("{")).await.unwrap();
+    client.send(Message::text("[]")).await.unwrap();
+    assert_eq!(value(&mut client).await["type"], "error");
+    let mut stats = String::new();
+    registry.queue_samples(&mut stats);
+    assert!(stats.contains("wing_ws_queue_reserved_bytes"));
+    registry
+        .publish(
+            Audience::Client(hello["client_id"].as_str().unwrap().into()),
+            record("text", None, "x".repeat(9 * 1024 * 1024)),
+        )
+        .unwrap();
+    loop {
+        let part = value(&mut client).await;
+        assert_eq!(part["type"], "_chunk");
+        if part["index"].as_u64().unwrap() + 1 == part["count"].as_u64().unwrap() {
+            break;
+        }
+    }
+    client
+        .send(Message::Binary(vec![1, 2].into()))
+        .await
+        .unwrap();
+    let Message::Close(Some(close)) = next(&mut client).await else {
+        panic!("expected text-only close");
+    };
+    assert_eq!(u16::from(close.code), 1003);
+
+    stop.cancel();
+    timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+    registry.shutdown().await.unwrap();
+    storage.shutdown.shutdown().await.unwrap();
 }

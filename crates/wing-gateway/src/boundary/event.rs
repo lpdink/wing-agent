@@ -139,6 +139,33 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_empty_delivery_cut_has_no_transport_dependency() {
+        let registry: &dyn ConnectionRegistry = &LegacyRegistry;
+        let mut event = Event {
+            kind: "aside_done".into(),
+            session_id: None,
+            request_id: "request".into(),
+            created_at: chrono::NaiveDateTime::default(),
+            uuid: None,
+            fields: Document::new(),
+        };
+        let deadline = tokio::time::Instant::now();
+        registry
+            .fence_delivery(&mut event, &[], deadline)
+            .unwrap()
+            .await
+            .unwrap();
+        let key = ConnectionKey {
+            client_id: "client".into(),
+            instance: uuid::Uuid::nil(),
+        };
+        assert!(
+            matches!(registry.fence_delivery(&mut event, &[key], deadline), Err(error) if error.kind == ErrorKind::Unavailable)
+        );
+        assert!(!event.fields.contains_key(DELIVERY_FENCE));
+    }
+
     #[test]
     fn original_registries_explicitly_reject_unsupported_admission_guarantees() {
         let registry: &dyn ConnectionRegistry = &LegacyRegistry;
