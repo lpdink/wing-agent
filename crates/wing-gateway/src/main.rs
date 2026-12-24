@@ -63,26 +63,24 @@ async fn start(address: BindAddress) -> Result<ShutdownReason, StartupError> {
 fn process_exit(reason: ShutdownReason) -> ExitCode {
     match reason {
         #[cfg(unix)]
-        ShutdownReason::Http => terminate_after_http(),
+        ShutdownReason::Http => terminate_after_http(nix::sys::signal::raise),
         _ => ExitCode::SUCCESS,
     }
 }
 
 #[cfg(unix)]
-fn terminate_after_http() -> ExitCode {
-    use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, raise, sigaction};
+fn terminate_after_http(deliver: fn(nix::sys::signal::Signal) -> nix::Result<()>) -> ExitCode {
+    use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
 
     let signal = Signal::SIGTERM;
     let action = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
     // This process-only path runs after the gateway runtime has finished and been dropped.
     let result = unsafe { sigaction(signal, &action) }
         .and_then(|_| SigSet::from(signal).thread_unblock())
-        .and_then(|()| raise(signal));
-    if let Err(error) = result {
-        eprintln!("wing-gateway: could not terminate with SIGTERM after HTTP shutdown: {error}");
-    } else {
-        eprintln!("wing-gateway: SIGTERM did not terminate the process after HTTP shutdown");
-    }
+        .and_then(|()| deliver(signal));
+    eprintln!(
+        "wing-gateway: SIGTERM did not terminate the process after HTTP shutdown ({result:?})"
+    );
     ExitCode::FAILURE
 }
 
@@ -177,6 +175,45 @@ mod tests {
         }
         assert!(TcpListener::bind(("127.0.0.1", port)).is_ok());
         assert!(wing_gateway::platform::InstanceLock::acquire(&paths, "127.0.0.1", port).is_ok());
+    }
+
+    #[test]
+    fn undeliverable_sigterm_returns_a_reported_failure() {
+        use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, sigaction};
+
+        const CHILD: &str = "WING_EXIT_SIGNAL_FAILURE_TEST";
+        if std::env::var_os(CHILD).is_some() {
+            let signal = Signal::SIGTERM;
+            let ignored = SigAction::new(SigHandler::SigIgn, SaFlags::empty(), SigSet::empty());
+            unsafe { sigaction(signal, &ignored) }.unwrap();
+            SigSet::from(signal).thread_block().unwrap();
+            let outcome = terminate_after_http(|signal| {
+                assert_eq!(signal, Signal::SIGTERM);
+                assert!(!SigSet::thread_get_mask().unwrap().contains(signal));
+                let default = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
+                assert!(matches!(
+                    unsafe { sigaction(signal, &default) }.unwrap().handler(),
+                    SigHandler::SigDfl
+                ));
+                Err(nix::errno::Errno::EPERM)
+            });
+            assert_eq!(outcome, ExitCode::FAILURE);
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::undeliverable_sigterm_returns_a_reported_failure",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stderr.contains("EPERM"),
+            "{stderr}"
+        );
     }
 
     #[test]
