@@ -381,3 +381,44 @@ async fn memory_history_preserves_deep_values_in_plain_tracked_and_fork_writes()
     }
     storage.shutdown.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn auxiliary_keys_reach_the_filesystem_without_an_extra_length_limit() {
+    let (_root, paths, storage, cancel) = fixture().await;
+    let entry = storage.file.claim("aux-length", &cancel).await.unwrap();
+    let log = storage.file.open_log(&entry, &cancel).await.unwrap();
+    let key = "k".repeat(200);
+    let value = row("long auxiliary key");
+    log.write_aux(&key, value.clone(), &cancel).await.unwrap();
+    assert!(
+        paths
+            .sessions
+            .join("aux-length")
+            .join(format!("{key}.json"))
+            .is_file()
+    );
+    assert_eq!(
+        log.read_aux(&key, &cancel).await.unwrap(),
+        Some(value.clone())
+    );
+    log.delete_aux(&key, &cancel).await.unwrap();
+    assert!(log.read_aux(&key, &cancel).await.unwrap().is_none());
+    #[cfg(unix)]
+    {
+        let error = log
+            .write_aux(&"k".repeat(256), value, &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unavailable);
+        assert_eq!(
+            error
+                .source
+                .unwrap()
+                .downcast_ref::<io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(libc::ENAMETOOLONG)
+        );
+    }
+    storage.shutdown.shutdown().await.unwrap();
+}

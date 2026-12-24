@@ -366,7 +366,6 @@ fn valid_uuids<T: AsRef<str>>(uuids: &[T]) -> bool {
     uuids.iter().all(|value| {
         let id = value.as_ref();
         !id.is_empty()
-            && id.len() <= 128
             && id
                 .bytes()
                 .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'"' | b'\\'))

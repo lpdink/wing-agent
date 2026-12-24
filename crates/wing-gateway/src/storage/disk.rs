@@ -69,7 +69,6 @@ pub fn media_id(id: &str) -> Result<()> {
 
 pub fn aux_name(key: &str) -> Result<String> {
     if key.is_empty()
-        || key.len() > 100
         || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         || matches!(key, "metadata" | "history")
     {

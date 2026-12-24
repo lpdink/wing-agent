@@ -779,7 +779,7 @@ async fn large_append_proof_reopens_and_confirms_every_uuid() {
     let batch: Vec<_> = (0..8300)
         .map(|index| {
             let mut row = record("payload");
-            row.insert("uuid".into(), format!("{index:0128}").into());
+            row.insert("uuid".into(), format!("{index:0129}").into());
             row
         })
         .collect();
