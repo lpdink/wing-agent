@@ -143,14 +143,17 @@ pub(super) async fn subscribe(
         replay: body.replay,
         kinds,
     };
-    let EventSubscription {
-        session_id,
-        mut events,
-    } = tokio::select! {
+    let (
+        EventSubscription {
+            session_id,
+            mut events,
+        },
+        activate,
+    ) = tokio::select! {
         biased;
         () = request.token.cancelled() => return Err(HttpError::new(StatusCode::SERVICE_UNAVAILABLE, "request cancelled")),
         () = stream_cancel.cancelled() => return Err(subscription_cancelled(&connection.closed)),
-        result = state.sessions.subscribe(subscription, stream_cancel.clone()) => result.map_err(HttpError::missing_session)?,
+        result = state.sessions.subscribe_socket(subscription, connection.key.clone(), stream_cancel.clone()) => result.map_err(HttpError::missing_session)?,
     };
     let mut initial = Vec::with_capacity(if replay { 3 } else { 2 });
     let mut cut = super::replay::Cut::default();
@@ -248,7 +251,9 @@ pub(super) async fn subscribe(
                 EventSubscription { session_id, events },
                 initial,
             )
-            .map_err(HttpError::connection)
+            .map_err(HttpError::connection)?;
+        activate();
+        Ok(())
     })? {
         return Err(subscription_cancelled(&connection.closed));
     }
@@ -533,7 +538,12 @@ pub(super) async fn aside(
     let request_id = context.request_id.clone();
     let mut result = state
         .sessions
-        .aside(context, body.content, request.token.clone())
+        .aside_socket(
+            context,
+            body.content,
+            request.token.clone(),
+            state.connections.clone(),
+        )
         .await
         .map_err(|error| match error.kind {
             ErrorKind::Cancelled if !request.token.is_cancelled() => {

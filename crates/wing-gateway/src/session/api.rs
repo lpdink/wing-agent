@@ -1,12 +1,15 @@
 //! In-process contract between session ownership and its HTTP adapters.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 
 use crate::boundary::{
     CancellationToken, Document, Result, ResultStream,
     config::AgentOverrides,
+    event::{ConnectionKey, ConnectionRegistry, EventSubscription},
     message::RequestContext,
-    session::{SessionPort, SessionStatus},
+    session::{SessionPort, SessionStatus, SessionSubscription},
 };
 
 #[derive(Default)]
@@ -81,8 +84,19 @@ pub struct SessionListWatch {
     pub changes: ResultStream<SessionListChange>,
 }
 
+pub type ActivateSubscription = Box<dyn FnOnce() + Send>;
+
 #[async_trait]
 pub trait SessionHttp: SessionPort {
+    async fn subscribe_socket(
+        &self,
+        request: SessionSubscription,
+        _key: ConnectionKey,
+        cancel: CancellationToken,
+    ) -> Result<(EventSubscription, ActivateSubscription)> {
+        Ok((self.subscribe(request, cancel).await?, Box::new(|| {})))
+    }
+
     async fn create(
         &self,
         request: CreateSession,
@@ -182,4 +196,14 @@ pub trait SessionHttp: SessionPort {
         content: String,
         cancel: CancellationToken,
     ) -> Result<Document>;
+
+    async fn aside_socket(
+        &self,
+        context: RequestContext,
+        content: String,
+        cancel: CancellationToken,
+        _connections: Arc<dyn ConnectionRegistry>,
+    ) -> Result<Document> {
+        self.aside(context, content, cancel).await
+    }
 }

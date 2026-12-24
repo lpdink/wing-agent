@@ -6,10 +6,17 @@ use std::{
     },
 };
 
-use tokio::sync::{Semaphore, mpsc};
+use futures_util::{StreamExt, stream::FuturesUnordered};
+use tokio::{
+    sync::{Semaphore, mpsc},
+    time::Instant,
+};
 
 use crate::{
-    boundary::{CancellationToken, ErrorKind, Result, ResultStream, event::Event},
+    boundary::{
+        CancellationToken, ErrorKind, Result, ResultStream,
+        event::{ConnectionRegistry, DELIVERY_FENCE, DeliveryFence, Event},
+    },
     session::{
         api::SessionListChange,
         http::budget::{MAX_RESIDENT_EVENT_BYTES, event_resident_bytes_bounded},
@@ -18,7 +25,7 @@ use crate::{
 
 use super::{
     error,
-    live::{Delivery, Publication},
+    live::{Delivery, Filter, Publication, SocketFilter},
 };
 
 const QUEUE_BYTES: usize = 16 * 1024 * 1024;
@@ -43,7 +50,7 @@ impl Queued for Publication {
 
     fn owns_payload(&self) -> bool {
         match self {
-            Self::Event(event, _) => Arc::strong_count(event) == 1,
+            Self::Event(event, _) | Self::Fenced(event, _, _) => Arc::strong_count(event) == 1,
             Self::Refresh(_) => true,
         }
     }
@@ -51,6 +58,13 @@ impl Queued for Publication {
     fn into_output(self) -> Delivery {
         match self {
             Self::Event(event, _) => Delivery::Event(Arc::unwrap_or_clone(event)),
+            Self::Fenced(event, _, marker) => {
+                let mut event = Arc::unwrap_or_clone(event);
+                event
+                    .fields
+                    .insert(DELIVERY_FENCE.into(), marker.to_string().into());
+                Delivery::Event(event)
+            }
             Self::Refresh(refresh) => Delivery::Refresh(refresh),
         }
     }
@@ -167,6 +181,32 @@ struct Subscriber<T, F> {
     sender: mpsc::Sender<Item<T>>,
     cancel: CancellationToken,
     budget: Arc<Budget>,
+}
+
+struct Admission<T> {
+    permit: mpsc::OwnedPermit<Item<T>>,
+    charge: QueueReservation,
+}
+
+impl<T> Admission<T> {
+    fn send(self, value: Arc<T>, resident_bytes: usize) {
+        self.permit.send(Item {
+            value,
+            resident_bytes,
+            _charge: self.charge,
+        });
+    }
+}
+
+impl<T, F> Subscriber<T, F> {
+    fn admit(&self, bytes: usize) -> Option<Admission<T>> {
+        let charge = QueueReservation {
+            charge: self.budget.reserve(bytes)?,
+            budget: self.budget.clone(),
+        };
+        let permit = self.sender.clone().try_reserve_owned().ok()?;
+        Some(Admission { permit, charge })
+    }
 }
 
 type Subscribers<T, F> = Mutex<HashMap<uuid::Uuid, Subscriber<T, F>>>;
@@ -337,6 +377,89 @@ impl<T: Queued, F: Send + 'static> Hub<T, F> {
         for (_, member) in self.members.lock().unwrap().drain() {
             member.cancel.cancel();
         }
+    }
+}
+
+impl Hub<Publication, Filter> {
+    pub(super) fn activate_socket(&self, binding: &SocketFilter) {
+        let mut members = self.members.lock().unwrap();
+        for member in members.values_mut() {
+            if let Some(socket) = &mut member.filter.socket
+                && socket.key == binding.key
+            {
+                socket.active = socket.binding == binding.binding;
+            }
+        }
+    }
+
+    pub(super) fn publish_aside(
+        &self,
+        mut event: Event,
+        bytes: usize,
+        connections: &dyn ConnectionRegistry,
+        accepts: impl Fn(&Filter) -> bool,
+    ) -> (u64, Result<Option<DeliveryFence>>) {
+        let _publication = self.publishing.lock().unwrap();
+        let mut members = self.members.lock().unwrap();
+        let mut admitted = Vec::new();
+        let mut recipients = Vec::new();
+        let cancellations = FuturesUnordered::new();
+        let mut rejected = 0;
+        // Reserve the exact frame slots before assigning the one-shot socket receipt.
+        let bytes = bytes.saturating_add(128);
+        members.retain(|_, member| {
+            if member.cancel.is_cancelled() || member.sender.is_closed() {
+                return false;
+            }
+            if !accepts(&member.filter) {
+                return true;
+            }
+            let Some(admission) = member.admit(bytes) else {
+                member.budget.lagged.store(true, Ordering::Release);
+                rejected += 1;
+                return false;
+            };
+            let fenced = member.filter.socket.as_ref().filter(|socket| socket.active);
+            if let Some(socket) = fenced {
+                recipients.push(socket.key.clone());
+                cancellations.push(member.cancel.clone().cancelled_owned());
+            }
+            admitted.push((admission, fenced.is_some()));
+            true
+        });
+        let fence = if recipients.is_empty() {
+            Ok(None)
+        } else {
+            let deadline = Instant::now() + std::time::Duration::from_secs(2);
+            connections.fence_delivery(&mut event, &recipients, deadline).map(|fence| {
+                let mut cancellations = cancellations;
+                let wait: DeliveryFence = Box::pin(async move {
+                    tokio::select! {
+                        biased;
+                        result = fence => result,
+                        _ = cancellations.next() => Err(error(ErrorKind::Unavailable, "WebSocket delivery subscription ended")),
+                    }
+                });
+                Some(wait)
+            })
+        };
+        let marker = event.fields.shift_remove(DELIVERY_FENCE);
+        let event = Arc::new(event);
+        let marked = marker.and_then(|value| {
+            value.as_str().map(|marker| {
+                Arc::new(Publication::Fenced(event.clone(), bytes, Arc::from(marker)))
+            })
+        });
+        let plain = Arc::new(Publication::Event(event, bytes));
+        for (admission, fenced) in admitted {
+            let value = if fenced {
+                marked.as_ref().unwrap_or(&plain)
+            } else {
+                &plain
+            };
+            admission.send(value.clone(), bytes);
+        }
+        (rejected, fence)
     }
 }
 

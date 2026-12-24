@@ -24,15 +24,15 @@ use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, Result,
     agent::{Agent, AgentSession, AgentSettings, AsideRequest},
     config::{ConfigSnapshot, ProviderConfig},
-    event::Audience,
+    event::{Audience, ConnectionKey, ConnectionRegistry, EventSubscription},
     message::RequestContext,
     services::SessionMaintenance,
-    session::SessionStatus,
+    session::{SessionStatus, SessionSubscription},
     storage::{ArchiveBudget, HistoryLog, MediaRef, StorageArea, StoredSession, StoredSummary},
 };
 use crate::session::api::{
-    CreateSession, SessionHttp, SessionIdentity, SessionListChange, SessionListFilter,
-    SessionListRow, SessionListWatch, SessionStatusView, SessionUpdate,
+    ActivateSubscription, CreateSession, SessionHttp, SessionIdentity, SessionListChange,
+    SessionListFilter, SessionListRow, SessionListWatch, SessionStatusView, SessionUpdate,
 };
 use crate::session::http::budget::{JsonBudget, MAX_SNAPSHOT_BYTES};
 
@@ -48,6 +48,29 @@ use super::{
 
 #[async_trait]
 impl SessionHttp for Sessions {
+    async fn subscribe_socket(
+        &self,
+        request: SessionSubscription,
+        key: ConnectionKey,
+        cancel: CancellationToken,
+    ) -> Result<(EventSubscription, ActivateSubscription)> {
+        self.subscribe_session(request, Some(key), cancel).await
+    }
+
+    async fn aside_socket(
+        &self,
+        context: RequestContext,
+        content: String,
+        cancel: CancellationToken,
+        connections: Arc<dyn ConnectionRegistry>,
+    ) -> Result<Document> {
+        self.job(&cancel, move |core, cancel| async move {
+            core.aside(context, content, &cancel, Some(connections))
+                .await
+        })
+        .await
+    }
+
     async fn create(
         &self,
         request: CreateSession,
@@ -316,7 +339,7 @@ impl SessionHttp for Sessions {
         cancel: CancellationToken,
     ) -> Result<Document> {
         self.job(&cancel, move |core, cancel| async move {
-            core.aside(context, content, &cancel).await
+            core.aside(context, content, &cancel, None).await
         })
         .await
     }
@@ -2486,6 +2509,7 @@ impl Core {
         mut context: RequestContext,
         content: String,
         cancel: &CancellationToken,
+        connections: Option<Arc<dyn ConnectionRegistry>>,
     ) -> Result<Document> {
         if content.trim().is_empty() {
             return Err(invalid("empty aside question"));
@@ -2537,18 +2561,25 @@ impl Core {
         drop(gate);
         context.session_id = live.id().into();
         let request_id = context.request_id.clone();
+        let delivery = connections.map(|connections| {
+            Arc::new(super::live::AsideEvents::new(live.bus.clone(), connections))
+        });
+        let events: Arc<dyn crate::boundary::event::EventSink> = match &delivery {
+            Some(delivery) => delivery.clone(),
+            None => live.bus.clone(),
+        };
         let request = AsideRequest {
             context,
             question: content,
             purpose: Some("btw".into()),
             snapshot,
             files: live.files.clone(),
-            events: live.bus.clone(),
+            events,
         };
         if let Some(ops) = &self.bridges.ops {
             ops.metrics.aside_started("btw");
         }
-        let result = forward_cancel(
+        let mut result = forward_cancel(
             cancel,
             &token,
             self.deps.agents.aside(request, token.clone()).instrument(
@@ -2556,6 +2587,20 @@ impl Core {
             ),
         )
         .await;
+        if result.is_ok()
+            && let Some(delivery) = delivery
+            && let Some(fence) = delivery.take_fence()
+        {
+            let written = tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(error(ErrorKind::Cancelled, "aside request cancelled")),
+                () = token.cancelled() => Err(error(ErrorKind::Cancelled, "aside interrupted")),
+                written = fence => written,
+            };
+            if let Err(err) = written {
+                result = Err(err);
+            }
+        }
         if let Some(ops) = &self.bridges.ops {
             let outcome = match &result {
                 Ok(_) => "success",
