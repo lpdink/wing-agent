@@ -22,6 +22,7 @@ type Residents = HashMap<String, Arc<ProviderConfig>>;
 pub(super) type Published = Arc<std::sync::Mutex<Publications>>;
 
 struct View {
+    models: Weak<Snapshot>,
     configured: Residents,
     removed: Residents,
 }
@@ -52,6 +53,7 @@ pub(super) struct Publications {
 impl Publications {
     pub(super) fn new(snapshot: Arc<Snapshot>) -> Published {
         let accepted = Arc::new(View {
+            models: Arc::downgrade(&snapshot),
             configured: catalog(&snapshot),
             removed: HashMap::new(),
         });
@@ -86,6 +88,7 @@ impl Publications {
                 }
             }
             self.accepted = Arc::new(View {
+                models: Arc::downgrade(&snapshot),
                 configured,
                 removed,
             });
@@ -114,12 +117,25 @@ fn catalog(snapshot: &Snapshot) -> Residents {
         .collect()
 }
 
+struct ReadView {
+    models: Arc<Snapshot>,
+    providers: Arc<View>,
+}
+
 tokio::task_local! {
-    static SESSION_INFO: Arc<View>;
+    static SESSION_INFO: ReadView;
+}
+
+pub(super) fn pinned_models() -> Option<Arc<dyn ConfigSnapshot>> {
+    SESSION_INFO
+        .try_with(|view| view.models.clone() as Arc<dyn ConfigSnapshot>)
+        .ok()
 }
 
 pub(super) fn pinned_provider(name: &str) -> Option<Result<Arc<ProviderConfig>>> {
-    SESSION_INFO.try_with(|view| view.provider(name)).ok()
+    SESSION_INFO
+        .try_with(|view| view.providers.provider(name))
+        .ok()
 }
 
 pub(super) async fn pin_info(
@@ -141,7 +157,14 @@ pub(super) async fn pin_info(
                 .get(&runtime.snapshot.generation())
                 .map(|(_, view)| view.clone())
         });
-    match view {
+    let pinned = view.and_then(|providers| {
+        // ActiveRuntime holds the last accepted Provider snapshot even when a draft was rejected.
+        providers
+            .models
+            .upgrade()
+            .map(|models| ReadView { models, providers })
+    });
+    match pinned {
         Some(view) => SESSION_INFO.scope(view, next.run(request)).await,
         None => super::gateway_error(GatewayError::new(
             ErrorKind::Unavailable,

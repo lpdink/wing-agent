@@ -198,7 +198,7 @@ struct SessionConfig {
 
 impl crate::boundary::config::ConfigSource for SessionConfig {
     fn snapshot(&self) -> Result<Arc<dyn crate::boundary::config::ConfigSnapshot>> {
-        self.source.snapshot()
+        super::provider_metadata::pinned_models().map_or_else(|| self.source.snapshot(), Ok)
     }
 
     fn latest_snapshot(&self) -> Result<Arc<dyn crate::boundary::config::ConfigSnapshot>> {
