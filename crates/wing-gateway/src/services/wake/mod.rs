@@ -2,6 +2,7 @@ mod archive;
 mod dispatch;
 mod envelope;
 mod operations;
+mod receipt;
 mod routes;
 mod spec;
 mod store;

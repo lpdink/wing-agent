@@ -1,5 +1,7 @@
 use super::*;
-use crate::boundary::{event::Event, services::SessionMaintenance, storage::MediaRef};
+use crate::boundary::{
+    event::Event, message::MessageSender, services::SessionMaintenance, storage::MediaRef,
+};
 use crate::session::api::SessionUpdate;
 
 pub(super) async fn bounded<T>(future: impl Future<Output = T>) -> T {
@@ -1347,4 +1349,72 @@ async fn real_ws_long_plain_and_escaped_messages_keep_two_timely_subscriptions()
     drop(other);
     gateway.end().await;
     owner.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn wake_done_receipt_survives_cancellation_after_input_preparation() {
+    let f = Fixture::new();
+    let sessions = f.sessions();
+    let sid = "wake-preparing";
+    f.create(&sessions, sid).await;
+    *f.store.faults.slow_append.lock().unwrap() = Some("user".into());
+    let mut watch = f.sub(&sessions, sid, false).await;
+    let cancel = f.cancel.child_token();
+    let mut envelope = input(sid, "wake-receipt", "wake envelope");
+    envelope.sender = Some(MessageSender::Wake);
+    let mut committed = sessions
+        .post_message(envelope, &cancel, true)
+        .await
+        .unwrap()
+        .unwrap();
+    bounded(f.store.faults.entered.notified()).await;
+    assert!(futures_util::poll!(&mut committed).is_pending());
+    cancel.cancel();
+    assert!(futures_util::poll!(&mut committed).is_pending());
+    f.store.faults.release.notify_one();
+    bounded(committed).await.unwrap();
+    assert_eq!(take(&mut watch, "done").await.request_id, "wake-receipt");
+    assert_eq!(
+        sessions.get(sid, &f.cancel).await.unwrap()["messages"][0]["content"],
+        "wake envelope"
+    );
+    sessions.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn canceled_queued_wake_reports_drop_and_keeps_peer_input() {
+    let f = Fixture::new();
+    let sessions = f.sessions();
+    let sid = "wake-queued";
+    f.create(&sessions, sid).await;
+    let live = sessions.core.live(sid).unwrap();
+    let writer = live.agent.lock().await;
+    let mut watch = f.sub(&sessions, sid, false).await;
+    let cancel = f.cancel.child_token();
+    let mut envelope = input(sid, "wake-drop", "must not enter history");
+    envelope.sender = Some(MessageSender::Wake);
+    let mut committed = sessions
+        .post_message(envelope, &cancel, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(futures_util::poll!(&mut committed).is_pending());
+    f.send(&sessions, sid, "peer", "peer remains queued")
+        .await
+        .unwrap();
+    cancel.cancel();
+    assert_eq!(
+        bounded(committed).await.unwrap_err().kind,
+        ErrorKind::Cancelled
+    );
+    assert_eq!(
+        take(&mut watch, "user_messages_dropped").await.fields["origin_request_ids"],
+        json!(["wake-drop"])
+    );
+    drop(writer);
+    assert_eq!(take(&mut watch, "done").await.request_id, "peer");
+    let result = sessions.get(sid, &f.cancel).await.unwrap();
+    assert_eq!(result["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(result["messages"][0]["content"], "peer remains queued");
+    sessions.shutdown().await.unwrap();
 }

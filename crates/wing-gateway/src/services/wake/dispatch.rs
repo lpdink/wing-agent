@@ -10,7 +10,7 @@ use futures_util::{
     future::BoxFuture,
     stream::{self, FuturesUnordered},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use uuid::Uuid;
 
 use crate::boundary::{
@@ -20,6 +20,7 @@ use crate::boundary::{
 
 use super::{
     InFlight, PORT_DEADLINE, Resource, Scope, Signal, SignalKind, WakeService, envelope,
+    receipt::{self, DoneReceipt},
     spec::{Spec, now_ms},
     store::Trigger,
 };
@@ -69,6 +70,8 @@ impl WakeService {
     ) {
         let mut pending = VecDeque::<(Signal, Option<u64>)>::new();
         let mut active = HashSet::new();
+        // Each signal retains its existing slot and byte reservation while awaiting a receipt.
+        let workers = Semaphore::new(EVENT_WORKERS * FANOUT_WORKERS);
         let mut processing =
             FuturesUnordered::<BoxFuture<'_, (String, u64, Option<Signal>)>>::new();
         let mut closing = false;
@@ -86,7 +89,7 @@ impl WakeService {
                 }
             }
             let revision = self.activity.revision.load(Ordering::Acquire);
-            while !closing && processing.len() < EVENT_WORKERS {
+            while !closing {
                 let Some(position) = pending.iter().position(|(signal, deferred)| {
                     !active.contains(&signal.scope.source)
                         && *deferred != Some(revision)
@@ -105,8 +108,9 @@ impl WakeService {
                 let (signal, _) = pending.remove(position).unwrap();
                 let source = signal.scope.source.clone();
                 active.insert(source.clone());
+                let workers = &workers;
                 processing.push(Box::pin(async move {
-                    let deferred = self.dispatch_signal(signal, stop).await;
+                    let deferred = self.dispatch_signal(signal, stop, workers).await;
                     (source, revision, deferred)
                 }));
             }
@@ -155,6 +159,7 @@ impl WakeService {
         &self,
         mut signal: Signal,
         stop: &CancellationToken,
+        workers: &Semaphore,
     ) -> Option<Signal> {
         let scope = &signal.scope;
         let number = signal.sequence.number;
@@ -170,6 +175,10 @@ impl WakeService {
             return Some(signal);
         }
         if signal.delivery.is_none() {
+            let Some(_worker) = dispatch_worker(workers, stop).await else {
+                self.mark_loss_through(scope.clone(), STOPPED_SIGNAL, number);
+                return None;
+            };
             let Some(read_scope) = self.try_operation(&[Resource::ReadSession(&scope.source)])
             else {
                 return Some(signal);
@@ -284,6 +293,10 @@ impl WakeService {
                 .as_mut()
                 .expect("delivery progress is initialized");
             let subscribers = if progress.parked.is_empty() {
+                let Some(_worker) = dispatch_worker(workers, stop).await else {
+                    self.mark_loss_through(scope.clone(), STOPPED_SIGNAL, number);
+                    return None;
+                };
                 let subscribers = match self
                     .store
                     .subscribers(
@@ -323,56 +336,63 @@ impl WakeService {
             let content = &progress.content;
             let held = signal.held;
             let revoked = &signal.revoked;
-            let work = targets.into_iter().map(|(target, ids)| async move {
-                let mut ids = ids.into_iter();
-                while let Some(id) = ids.next() {
-                    if stop.is_cancelled() {
-                        return (false, Vec::new());
-                    }
-                    if revoked.load(Ordering::Acquire) {
-                        return (true, Vec::new());
-                    }
-                    match self
-                        .claim(id, &target, Some((scope, number, held)), stop)
-                        .await
-                    {
-                        Ok(claim) => {
-                            let message = claim
-                                .trigger
-                                .prompt
-                                .clone()
-                                .unwrap_or_else(|| content.to_string());
-                            if !self
-                                .deliver(
-                                    &claim,
-                                    message,
-                                    i64::from(scope.kind == SignalKind::Done),
-                                    None,
-                                )
-                                .await
-                                && stop.is_cancelled()
-                            {
+            let parallel = targets.len().max(1);
+            let fanout = Semaphore::new(FANOUT_WORKERS);
+            let work = targets.into_iter().map(|(target, ids)| {
+                let fanout = &fanout;
+                async move {
+                    let mut ids = ids.into_iter();
+                    while let Some(id) = ids.next() {
+                        if revoked.load(Ordering::Acquire) {
+                            return (true, Vec::new());
+                        }
+                        let Some(target_worker) = dispatch_worker(fanout, stop).await else {
+                            return (false, Vec::new());
+                        };
+                        let Some(worker) = dispatch_worker(workers, stop).await else {
+                            return (false, Vec::new());
+                        };
+                        match self
+                            .claim(id, &target, Some((scope, number, held)), stop)
+                            .await
+                        {
+                            Ok(claim) => {
+                                let message = claim
+                                    .trigger
+                                    .prompt
+                                    .clone()
+                                    .unwrap_or_else(|| content.to_string());
+                                let done = scope.kind == SignalKind::Done;
+                                let admission = self.admit_delivery(&claim, message, done).await;
+                                drop(worker);
+                                drop(target_worker);
+                                if !self
+                                    .settle_delivery(&claim, admission, i64::from(done), None)
+                                    .await
+                                    && stop.is_cancelled()
+                                {
+                                    return (false, Vec::new());
+                                }
+                            }
+                            Err(ClaimUnavailable::Frozen) => {
+                                // Keep only the undelivered suffix of this target's current page.
+                                let parked = std::iter::once(id)
+                                    .chain(ids)
+                                    .map(|id| (id, target.clone()))
+                                    .collect();
+                                return (true, parked);
+                            }
+                            Err(ClaimUnavailable::Skipped) if stop.is_cancelled() => {
                                 return (false, Vec::new());
                             }
+                            Err(ClaimUnavailable::Skipped) => {}
                         }
-                        Err(ClaimUnavailable::Frozen) => {
-                            // Keep only the undelivered suffix of this target's current page.
-                            let parked = std::iter::once(id)
-                                .chain(ids)
-                                .map(|id| (id, target.clone()))
-                                .collect();
-                            return (true, parked);
-                        }
-                        Err(ClaimUnavailable::Skipped) if stop.is_cancelled() => {
-                            return (false, Vec::new());
-                        }
-                        Err(ClaimUnavailable::Skipped) => {}
                     }
+                    (true, Vec::new())
                 }
-                (true, Vec::new())
             });
             let (settled, parked) = {
-                let mut work = stream::iter(work).buffer_unordered(FANOUT_WORKERS);
+                let mut work = stream::iter(work).buffer_unordered(parallel);
                 let mut parked = Vec::new();
                 let mut settled = true;
                 while let Some((complete, waiting)) = work.next().await {
@@ -578,42 +598,58 @@ impl WakeService {
         })
     }
 
-    async fn deliver(
+    async fn admit_delivery(
         &self,
         claim: &Claim<'_>,
         content: String,
+        confirm_done: bool,
+    ) -> Result<Option<DoneReceipt>> {
+        if claim.cancel.is_cancelled() {
+            return Err(GatewayError::new(
+                ErrorKind::Cancelled,
+                "Wake canceled before admission",
+            ));
+        }
+        let trigger = &claim.trigger;
+        let sessions = self.sessions()?;
+        let message = WakeDelivery {
+            session_id: trigger.target.clone(),
+            content,
+            request_id: Uuid::new_v4().simple().to_string(),
+            origin_session_id: trigger.source.clone(),
+        };
+        let delivery = async {
+            let admission = sessions.deliver(message, &claim.cancel);
+            tokio::pin!(admission);
+            tokio::select! {
+                result = &mut admission => result,
+                () = tokio::time::sleep(PORT_DEADLINE) => {
+                    tracing::warn!(trigger_id = trigger.id, "wake: session admission timed out; waiting for settlement");
+                    claim.cancel.cancel();
+                    admission.await.map_err(|error| {
+                        if error.kind == ErrorKind::Cancelled {
+                            GatewayError::new(ErrorKind::TimedOut, "wake session admission timed out")
+                        } else {
+                            error
+                        }
+                    })
+                }
+            }
+        };
+        receipt::receive(delivery, confirm_done).await
+    }
+
+    async fn settle_delivery(
+        &self,
+        claim: &Claim<'_>,
+        admission: Result<Option<DoneReceipt>>,
         charge: i64,
         next: Option<i64>,
     ) -> bool {
-        if claim.cancel.is_cancelled() {
-            return false;
-        }
         let trigger = &claim.trigger;
-        let result = match self.sessions() {
-            Ok(sessions) => {
-                let message = WakeDelivery {
-                    session_id: trigger.target.clone(),
-                    content,
-                    request_id: Uuid::new_v4().simple().to_string(),
-                    origin_session_id: trigger.source.clone(),
-                };
-                let delivery = sessions.deliver(message, &claim.cancel);
-                tokio::pin!(delivery);
-                tokio::select! {
-                    result = &mut delivery => result,
-                    () = tokio::time::sleep(PORT_DEADLINE) => {
-                        tracing::warn!(trigger_id = trigger.id, "wake: session admission timed out; waiting for settlement");
-                        claim.cancel.cancel();
-                        delivery.await.map_err(|error| {
-                            if error.kind == ErrorKind::Cancelled {
-                                GatewayError::new(ErrorKind::TimedOut, "wake session admission timed out")
-                            } else {
-                                error
-                            }
-                        })
-                    }
-                }
-            }
+        let result = match admission {
+            Ok(Some(receipt)) => receipt.await,
+            Ok(None) => Ok(()),
             Err(error) => Err(error),
         };
         if claim.cancel.is_cancelled()
@@ -797,7 +833,8 @@ impl WakeService {
                 .await;
         match content {
             Ok(content) => {
-                self.deliver(claim, content, 1, next).await;
+                let admission = self.admit_delivery(claim, content, false).await;
+                self.settle_delivery(claim, admission, 1, next).await;
             }
             Err(error) => {
                 self.fail(trigger.id, format!("wake timer renderer failed: {error}"))
@@ -849,6 +886,17 @@ impl WakeService {
                 wait(stop, DB_BACKOFF).await;
             }
         }
+    }
+}
+
+async fn dispatch_worker<'a>(
+    workers: &'a Semaphore,
+    stop: &CancellationToken,
+) -> Option<SemaphorePermit<'a>> {
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => None,
+        worker = workers.acquire() => worker.ok(),
     }
 }
 

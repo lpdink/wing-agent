@@ -3677,3 +3677,102 @@ async fn legacy_archive_isolation_releases_only_after_its_database_obligations_a
     assert!(id(&create(&run.service, session("source", "target")).await) > id(&fresh));
     run.stop().await;
 }
+
+#[tokio::test]
+async fn waiting_for_target_history_releases_workers_and_keeps_unconfirmed_counts() {
+    struct CommitSessions {
+        sessions: Arc<Sessions>,
+        entered: mpsc::Sender<String>,
+        finish: Arc<Semaphore>,
+    }
+
+    #[async_trait]
+    impl WakeSessions for CommitSessions {
+        async fn state(&self, sid: &str, cancel: &CancellationToken) -> Result<WakeSessionState> {
+            self.sessions.state(sid, cancel).await
+        }
+
+        async fn deliver(&self, wake: WakeDelivery, cancel: &CancellationToken) -> Result<()> {
+            let target = wake.session_id.clone();
+            self.sessions.deliver(wake, cancel).await?;
+            if target.starts_with("held-target-") {
+                assert!(WakeService::expects_done_receipt());
+                let finish = self.finish.clone();
+                let cancel = cancel.clone();
+                WakeService::install_done_receipt(Box::pin(async move {
+                    tokio::select! {
+                        permit = finish.acquire() => { permit.unwrap().forget(); Ok(()) }
+                        () = cancel.cancelled() => Err(GatewayError::new(ErrorKind::Cancelled, "target receipt canceled")),
+                    }
+                }));
+                self.entered.try_send(target).unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    let (_dir, db) = empty_db().await;
+    let (entered, mut waiting) = mpsc::channel(32);
+    let finish = Arc::new(Semaphore::new(0));
+    let sessions = Sessions::standard();
+    let port = Arc::new(CommitSessions {
+        sessions: sessions.clone(),
+        entered,
+        finish: finish.clone(),
+    });
+    let wake = new_wake(Arc::new(NoConfig), db).unwrap();
+    wake.attach_sessions(port.clone()).unwrap();
+    let run = Running::start(wake).await;
+    let mut delayed = Vec::new();
+    for n in 0..18 {
+        let target = format!("held-target-{n}");
+        let source = if n < 5 {
+            "shared-source".into()
+        } else {
+            format!("source-{n}")
+        };
+        sessions.set(
+            &source,
+            WakeSessionState::Live {
+                will_run_again: false,
+            },
+        );
+        sessions.set(
+            &target,
+            WakeSessionState::Live {
+                will_run_again: false,
+            },
+        );
+        delayed.push((
+            create(&run.service, session(&source, &target)).await,
+            source,
+        ));
+    }
+    let sibling = create(&run.service, session("shared-source", "other")).await;
+    emit(&run.service, "done", "shared-source").await;
+    for (_, source) in &delayed[5..] {
+        emit(&run.service, "done", source).await;
+    }
+    for _ in &delayed {
+        tokio::time::timeout(TIMEOUT, waiting.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let peer = create(&run.service, session("source", "leaf")).await;
+    emit(&run.service, "done", "source").await;
+    until_row(&run.service, id(&peer), |row| row["state"] == "done").await;
+    until_row(&run.service, id(&sibling), |row| row["state"] == "done").await;
+    for (wake, _) in &delayed {
+        assert_eq!(row(&run.service, id(wake)).await["fire_count"], 0);
+    }
+    finish.add_permits(delayed.len());
+    for (wake, _) in &delayed {
+        assert_eq!(
+            until_row(&run.service, id(wake), |row| row["state"] == "done").await["fire_count"],
+            1
+        );
+    }
+    assert_eq!(sessions.contents().len(), delayed.len() + 2);
+    run.stop().await;
+}
