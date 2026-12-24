@@ -31,6 +31,7 @@ use super::{
     process::Size,
     service::{Create, Terminals},
     viewer,
+    wire::{BatchIo, READ_CHUNK},
 };
 
 #[derive(Clone)]
@@ -256,11 +257,15 @@ async fn upgrade(
         .map(|(cols, rows)| Size { cols, rows });
     let registered = owner.register(&mut request, move |io, stop| async move {
         let config = WebSocketConfig::default()
-            .read_buffer_size(16 * 1024)
+            .read_buffer_size(READ_CHUNK)
             .max_frame_size(Some(16 * 1024 * 1024))
             .max_message_size(Some(16 * 1024 * 1024));
-        let socket =
-            WebSocketStream::from_raw_socket(TokioIo::new(io), Role::Server, Some(config)).await;
+        let socket = WebSocketStream::from_raw_socket(
+            BatchIo::new(TokioIo::new(io)),
+            Role::Server,
+            Some(config),
+        )
+        .await;
         viewer::serve(socket, terminals, id, size, stop).await;
     });
     registered.map_or_else(IntoResponse::into_response, |()| response)
