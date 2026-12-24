@@ -86,6 +86,15 @@ impl Core {
                         if storage.move_disposition(&ticket, cancel).await?
                             == MoveDisposition::Prepared
                         {
+                            if ticket.direction() == MoveDirection::Archive
+                                && wake
+                                    .rollback_archive_cutoff(&ticket, cancel)
+                                    .await?
+                                    .is_none()
+                            {
+                                self.cancel_prepared_move(storage, wake, &ticket, None, cancel)
+                                    .await?;
+                            }
                             return Ok(());
                         }
                         None
@@ -162,23 +171,30 @@ impl Core {
             } else {
                 None
             };
-            storage.retain_move_cancellation(receipt, cancel).await?;
-            if let Some(through) = through {
-                wake.release_rolled_back_archive(id, receipt.operation(), through)
-                    .await?;
-            }
-            wake.clear_archive_preparation(id, receipt.operation());
-            storage
-                .acknowledge_move_cancellation(receipt, cancel)
+            self.cancel_prepared_move(storage, wake, receipt, through, cancel)
                 .await?;
-            wake.release_archive_quarantine(id);
             return Ok(false);
         }
         if state != MoveDisposition::Acknowledging {
             let mut replay_wake = archive;
             if archive {
                 if state == MoveDisposition::Prepared {
-                    wake.prepare_archive_move(receipt, cancel).await?;
+                    if let Err(failure) = wake.prepare_archive_move(receipt, cancel).await {
+                        // The failure alone cannot distinguish a missing freeze from a lost receipt.
+                        let recovery = CancellationToken::new();
+                        match wake.rollback_archive_cutoff(receipt, &recovery).await {
+                            Ok(None) => {
+                                self.cancel_prepared_move(storage, wake, receipt, None, &recovery)
+                                    .await?
+                            }
+                            Ok(Some(_)) => (),
+                            Err(err) => {
+                                tracing::error!(session_id = id, operation = %receipt.operation(), %err,
+                                "could not verify Wake freeze after archive preparation failed")
+                            }
+                        }
+                        return Err(failure);
+                    }
                 } else if wake
                     .archive_operation_cutoff(id, receipt.operation(), cancel)
                     .await?
@@ -228,5 +244,29 @@ impl Core {
         }
         self.notify_archive(id);
         Ok(true)
+    }
+
+    async fn cancel_prepared_move(
+        &self,
+        storage: &Storage,
+        wake: &WakeService,
+        receipt: &MoveReceipt,
+        through: Option<i64>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let id = receipt.id();
+        let operation = receipt.operation();
+        storage.retain_move_cancellation(receipt, cancel).await?;
+        if let Some(through) = through {
+            wake.release_rolled_back_archive(id, operation, through)
+                .await?;
+        }
+        storage
+            .acknowledge_move_cancellation(receipt, cancel)
+            .await?;
+        wake.clear_archive_preparation(id, operation);
+        wake.release_archive_quarantine(id);
+        live::changed(&self.list, id);
+        Ok(())
     }
 }

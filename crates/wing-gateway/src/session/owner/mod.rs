@@ -629,6 +629,15 @@ impl Core {
                 !creating,
             )?;
             if !creating && let Some(native) = &self.native {
+                if let Some(model_id) = settings.model.model_id.as_deref() {
+                    let provider = self
+                        .deps
+                        .config
+                        .runtime_provider(&settings.model.provider_name)?;
+                    if let Some(installed) = crate::config::provider_model(&provider, model_id) {
+                        settings.model = installed;
+                    }
+                }
                 let selected = native.recover_tool_references(&id, &settings.tool_refs)?;
                 let recorded = meta.get("tools").is_some_and(Value::is_array);
                 let fallback = recorded
@@ -957,7 +966,23 @@ impl Core {
                 let backend: String = backend.chars().take(128).collect();
                 invalid(format!("Unknown storage backend '{backend}'"))
             })?;
-        config.template(request.template_name.as_deref())?;
+        let template = config.template(request.template_name.as_deref())?;
+        let tool_override = request
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.tools.as_deref());
+        let explicit_tools = tool_override.is_some();
+        let selected = self
+            .native
+            .as_ref()
+            .map(|native| {
+                crate::config::select_agent_tools(
+                    native.tools.as_ref(),
+                    &template.tool_refs,
+                    tool_override,
+                )
+            })
+            .transpose()?;
         if let Some(agent) = request.agent.clone() {
             overrides(&*config, &mut meta, agent, true)?;
         }
@@ -969,6 +994,24 @@ impl Core {
             ("thinking", json!(request.thinking)),
         ] {
             put(&mut meta, key, value);
+        }
+        let (template, mut settings) =
+            template_settings(&*config, Some(&template.name), &meta, false)?;
+        if let Some(selected) = selected {
+            settings.tool_refs = selected
+                .into_iter()
+                .map(|tool| {
+                    if tool.namespace == "default" {
+                        tool.name
+                    } else {
+                        format!("{}.{}", tool.namespace, tool.name)
+                    }
+                })
+                .collect();
+            if explicit_tools {
+                put(&mut meta, "tools", json!(settings.tool_refs));
+            }
+            self.check_new_model(&*config, &settings)?;
         }
         let entry = store.claim(&id, cancel).await?;
         let gate = self.gate(&entry.id);
@@ -994,10 +1037,45 @@ impl Core {
             meta,
             gate,
             true,
-            None,
+            Some(ForkOpening {
+                template,
+                settings,
+                stage: None,
+            }),
             cancel,
         )
         .await
+    }
+
+    fn check_new_model(
+        &self,
+        config: &dyn crate::boundary::config::ConfigSnapshot,
+        settings: &AgentSettings,
+    ) -> Result<()> {
+        let name = &settings.model.provider_name;
+        let declared = config.provider(name)?;
+        let installed = self.deps.config.runtime_provider(name).map_err(|err| {
+            if matches!(err.kind, ErrorKind::InvalidInput | ErrorKind::NotFound) {
+                error(
+                    ErrorKind::Conflict,
+                    "model binding is not installed in the Provider pool",
+                )
+            } else {
+                err
+            }
+        })?;
+        if declared.protocol != installed.protocol
+            || crate::config::public_url(&declared.base_url)
+                != crate::config::public_url(&installed.base_url)
+            || declared.api_key != installed.api_key
+            || declared.options != installed.options
+        {
+            return Err(error(
+                ErrorKind::Conflict,
+                "model binding is not installed in the Provider pool",
+            ));
+        }
+        Ok(())
     }
 
     async fn adopt(
@@ -1044,11 +1122,9 @@ impl Core {
                 }
             }
         }
-        if message.tool_call_id.is_none()
-            && message.content.trim().is_empty()
-            && message.media.is_empty()
+        if message.tool_call_id.is_none() && message.content.is_empty() && message.media.is_empty()
         {
-            return Err(invalid("message must provide content or media"));
+            return Err(invalid("message content or media is required"));
         }
         Ok(())
     }
@@ -1399,13 +1475,16 @@ async fn validate_media(
                 .id
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        if !valid_id
-            || !matches!(
-                media.mime.as_str(),
-                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-            )
-        {
+        if !valid_id {
             return Err(invalid("invalid media reference"));
+        }
+        const SUPPORTED_IMAGE_MIMES: [&str; 4] =
+            ["image/gif", "image/jpeg", "image/png", "image/webp"];
+        if !SUPPORTED_IMAGE_MIMES.contains(&media.mime.as_str()) {
+            return Err(invalid(format!(
+                "unsupported media reference mime {:?} for id={:?} (supported: {:?})",
+                media.mime, media.id, SUPPORTED_IMAGE_MIMES,
+            )));
         }
         for (field, value, maximum) in [
             ("width", media.width, i64::from(u32::MAX)),
