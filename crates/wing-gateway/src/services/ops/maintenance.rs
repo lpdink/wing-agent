@@ -16,7 +16,7 @@ use tokio::{
 use crate::boundary::{
     BackgroundService, CancellationToken, ErrorKind, GatewayError, Result,
     services::{ServiceDependencies, SessionMaintenance},
-    storage::{Database, HistorySource, SessionStore},
+    storage::{Database, SessionStore},
 };
 
 use crate::storage::{Storage, database::reclaim_main};
@@ -45,7 +45,6 @@ pub struct Maintenance {
     storage: OnceLock<Arc<Storage>>,
     terminals: OnceLock<Arc<dyn TerminalReaper>>,
     stores: Vec<Arc<dyn SessionStore>>,
-    history: Arc<dyn HistorySource>,
     eviction_interval: f64,
     archive_interval: f64,
     archive_start: f64,
@@ -82,7 +81,6 @@ impl Maintenance {
             database: deps.database.clone(),
             storage: OnceLock::new(),
             terminals: OnceLock::new(),
-            history: deps.history.clone(),
             stores,
             eviction_interval: seconds("eviction", "sweep_interval_seconds", 300., false)?,
             archive_interval: seconds(
@@ -178,12 +176,14 @@ impl Maintenance {
         let catalog = &self.ops.catalog;
         if let Some(storage) = self.storage.get() {
             return catalog
-                .backfill_from(Some(storage.as_ref()), &[], self.history.as_ref(), stop)
+                .backfill_from(
+                    Some(storage.as_ref()),
+                    &[storage.file.clone(), storage.memory.clone()],
+                    stop,
+                )
                 .await;
         }
-        catalog
-            .backfill(&self.stores, self.history.as_ref(), stop)
-            .await
+        catalog.backfill(&self.stores, stop).await
     }
 
     async fn advance_rollup(&self, cancel: &CancellationToken) -> Result<()> {
@@ -191,12 +191,7 @@ impl Maintenance {
             cancelled(cancel)?;
             match self.ops.rollup.advance(16, cancel).await {
                 Ok(true) => return Ok(()),
-                Ok(false) => {
-                    tokio::select! {
-                        _ = cancel.cancelled() => return cancelled(cancel),
-                        _ = tokio::time::sleep(Duration::from_millis(25)) => {},
-                    }
-                }
+                Ok(false) => tokio::task::yield_now().await,
                 Err(error) => {
                     if !cancel.is_cancelled() {
                         self.ops.metrics.error(ErrorSignal::UsageRollupFailed);
@@ -332,7 +327,6 @@ async fn periodic_job<T, F: Future<Output = Result<T>>>(
     let minimum = MIN_TICK.as_secs_f64();
     let mut scheduled = Instant::now();
     let mut delay = initial.max(minimum);
-    let mut request_after = scheduled;
     let mut failed_attempts = 0;
     loop {
         tokio::select! {
@@ -341,7 +335,6 @@ async fn periodic_job<T, F: Future<Output = Result<T>>>(
             _ = wait_delay(scheduled, delay) => {},
             _ = async {
                 if let FollowUp::Requested(request) = follow_up {
-                    sleep_until(request_after).await;
                     request.notified().await;
                 } else {
                     std::future::pending::<()>().await;
@@ -361,7 +354,6 @@ async fn periodic_job<T, F: Future<Output = Result<T>>>(
             }
         }
         scheduled = Instant::now();
-        request_after = scheduled + SECOND;
         if !succeeded
             && matches!(follow_up, FollowUp::CatalogRetry)
             && failed_attempts < CATALOG_RETRIES

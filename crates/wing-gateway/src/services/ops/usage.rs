@@ -381,14 +381,6 @@ impl Serialize for Rows {
     }
 }
 
-impl Report {
-    pub(super) fn needs_streaming(&self) -> bool {
-        self.rows
-            .days
-            .is_some_and(|(since, until)| (until - since).num_days() >= 1024)
-    }
-}
-
 pub(super) fn empty(request: Request) -> Report {
     let since = request.since.unwrap_or(request.until);
     let rows = match request.group {

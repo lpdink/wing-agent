@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
 
 use chrono::{Local, NaiveDate, TimeDelta, TimeZone};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -19,29 +22,23 @@ const CURSOR: &str = "offset, prefix, version, lineage, settled, paused, rejecte
     pending_offset, pending_prefix, bad, unmatched, model_known, model_total, workspace_known, workspace_total";
 const COUNTS: &str = "bad, unmatched, model_known, model_total, workspace_known, workspace_total";
 const PAGE: i64 = 16;
-const SAVE_LINES: usize = 32;
+pub(super) const SAVE_LINES: usize = 32;
 const SAVE_BYTES: usize = 256 * 1024;
 
-const VISIT_BYTES: usize = SAVE_BYTES / 4;
-const MAX_SEGMENT_BYTES: usize = 4 * 1024 * 1024;
-
-pub(super) struct SaveBudget(Mutex<(usize, bool)>);
+pub(super) struct SaveBudget(Mutex<usize>);
 
 impl SaveBudget {
     pub fn new() -> Self {
-        Self(Mutex::new((SAVE_BYTES, true)))
+        Self(Mutex::new(SAVE_BYTES))
     }
 
     pub fn take(&self, bytes: usize) -> bool {
         let mut left = self.0.lock().expect("trace budget lock");
-        if bytes <= VISIT_BYTES {
-            if let Some(remaining) = left.0.checked_sub(bytes) {
-                left.0 = remaining;
-                return true;
-            }
+        let Some(remaining) = left.checked_sub(bytes) else {
             return false;
-        }
-        std::mem::replace(&mut left.1, false)
+        };
+        *left = remaining;
+        true
     }
 }
 
@@ -91,19 +88,20 @@ impl Store {
         id: Arc<str>,
         previous: Cursor,
         next: Option<Cursor>,
-        segments: Arc<[Segment]>,
+        segment: Option<Arc<Segment>>,
         cancel: &CancellationToken,
     ) -> Result<bool> {
         self.execute(cancel, false, move |db, root| {
             let actual = load(db, root, &id)?;
-            let all = segments.iter().try_fold(true, |all, segment| {
-                match segment.matches(db, root, &id)? {
-                    Some(true) => Ok(all),
-                    None => Ok(false),
-                    Some(false) => Err(conflict()),
-                }
-            })?;
-            if all && actual == *next.as_ref().unwrap_or(&previous) {
+            let installed = match segment {
+                Some(segment) => match segment.matches(db, root, &id)? {
+                    Some(true) => true,
+                    Some(false) => return Err(conflict()),
+                    None => false,
+                },
+                None => true,
+            };
+            if installed && actual == *next.as_ref().unwrap_or(&previous) {
                 return Ok(true);
             }
             if actual == previous {
@@ -161,11 +159,11 @@ impl Store {
         &self,
         id: Arc<str>,
         cursor: Option<Cursor>,
-        segments: Arc<[Segment]>,
+        segment: Option<Arc<Segment>>,
         cancel: &CancellationToken,
     ) -> Result<()> {
         self.execute(cancel, true, move |db, root| {
-            for segment in segments.iter() {
+            if let Some(segment) = segment {
                 segment.insert(db, root, &id)?;
             }
             if let Some(cursor) = cursor {
@@ -297,12 +295,10 @@ impl Segment {
 pub(super) fn prepare(
     output: &mut Output,
     cancel: &CancellationToken,
-    budget: Option<&SaveBudget>,
-    scope_bytes: usize,
-) -> Result<Vec<Segment>> {
-    let mut written = 0;
-    let mut segments = Vec::new();
-    while segments.len() < SAVE_LINES {
+    limit: usize,
+) -> Result<VecDeque<Arc<Segment>>> {
+    let mut segments = VecDeque::new();
+    while segments.len() < limit {
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
@@ -310,36 +306,9 @@ pub(super) fn prepare(
             break;
         };
         let (number, content, end) = evidence.segment();
+        let bytes = content.len();
         let terms = index_text(None, &content);
-        // Allow for index keys as well as the document bindings and analyzed terms.
-        let bytes = 256
-            + scope_bytes * 3
-            + evidence.uuid.len() * 2
-            + evidence.timestamp.as_ref().map_or(0, |ts| ts.len())
-            + evidence.attribution.model.as_ref().map_or(0, String::len)
-            + evidence
-                .attribution
-                .workspace
-                .as_ref()
-                .map_or(0, |workspace| 3 * workspace.len())
-            + content.len()
-            + terms.0.len()
-            + terms.1.len();
-        if bytes > MAX_SEGMENT_BYTES {
-            if !segments.is_empty() {
-                break;
-            }
-            return Err(GatewayError::new(
-                ErrorKind::HistoryTooLarge,
-                "Trace segment exceeds the SQLite write capacity.",
-            ));
-        }
-        if written > 0 && written + bytes > VISIT_BYTES
-            || budget.is_some_and(|budget| !budget.take(bytes))
-        {
-            break;
-        }
-        segments.push(Segment {
+        segments.push_back(Arc::new(Segment {
             uuid: evidence.uuid.clone(),
             timestamp: evidence.timestamp.clone(),
             ts_us: evidence.timestamp.as_deref().and_then(historical_time),
@@ -348,8 +317,7 @@ pub(super) fn prepare(
             terms,
             content,
             bytes,
-        });
-        written += bytes;
+        }));
         if evidence.advance(end) {
             output.evidence.pop_front();
         }

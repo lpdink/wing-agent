@@ -165,7 +165,6 @@ struct Turn {
     ambiguous: i64,
     rows: usize,
     chars: usize,
-    bytes: usize,
     bad: i64,
     unpaired: i64,
 }
@@ -220,9 +219,6 @@ impl Turn {
                                 entry.insert(None);
                             }
                         }
-                    }
-                    if turn.calls.len() > MAX_TOOL_ROWS {
-                        return Err(too_large());
                     }
                 }
                 _ => return Ok(None),
@@ -301,8 +297,7 @@ impl Turn {
             body.push_str(result);
         }
         self.chars += body.chars().count();
-        self.bytes += uuid.len() + row.get("ts").and_then(Value::as_str).map_or(0, str::len);
-        if self.chars > MAX_TOOL_CHARS || self.bytes > MAX_TOOL_CHARS {
+        if self.chars > MAX_TOOL_CHARS {
             return Err(too_large());
         }
         let name = call

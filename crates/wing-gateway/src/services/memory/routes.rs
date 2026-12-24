@@ -3,14 +3,13 @@ use std::sync::Arc;
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{FromRequest, Path, Request, State, rejection::BytesRejection},
+    extract::{DefaultBodyLimit, FromRequest, Path, Request, State},
     http::{StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use indexmap::IndexMap;
 use serde_json::{Value, json, value::RawValue};
-use tokio::sync::Semaphore;
 
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, services::MemoryAccess,
@@ -30,7 +29,6 @@ pub fn routes(memory: Arc<dyn MemoryAccess>) -> Router<()> {
 struct MemoryRoutes {
     port: Arc<dyn MemoryAccess>,
     counters: Option<Arc<ReadCounters>>,
-    bodies: Arc<Semaphore>,
 }
 
 impl MemoryRoutes {
@@ -67,11 +65,8 @@ pub(in crate::services) fn observed_routes(
             "/api/memory/{id}",
             get(get_one).patch(update).delete(delete),
         )
-        .with_state(MemoryRoutes {
-            port,
-            counters,
-            bodies: Arc::new(Semaphore::new(BODY_CAPACITY)),
-        })
+        .layer(DefaultBodyLimit::disable())
+        .with_state(MemoryRoutes { port, counters })
 }
 
 struct HttpError(StatusCode, &'static str, String);
@@ -134,7 +129,6 @@ enum Body {
     Origin,
 }
 
-pub(super) const BODY_CAPACITY: usize = 8;
 const PYTHON_INTEGER_DIGITS: usize = 4300;
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -224,13 +218,7 @@ fn validate_body(body: &Document, shape: Body, page: &Pagination) -> Result<(), 
     }
 }
 
-async fn body(memory: &MemoryRoutes, request: Request, shape: Body) -> Result<Document, HttpError> {
-    let slot = memory.bodies.clone().try_acquire_owned().map_err(|_| {
-        HttpError::from(GatewayError::new(
-            ErrorKind::Overloaded,
-            "Memory request body capacity reached. Retry shortly.",
-        ))
-    })?;
+async fn body(request: Request, shape: Body) -> Result<Document, HttpError> {
     let content_type = request
         .headers()
         .get(CONTENT_TYPE)
@@ -247,25 +235,12 @@ async fn body(memory: &MemoryRoutes, request: Request, shape: Body) -> Result<Do
     }
     let bytes = Bytes::from_request(request, &())
         .await
-        .map_err(|err: BytesRejection| {
-            if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                HttpError(
-                    err.status(),
-                    "bad_request",
-                    "Memory request body is too large.".into(),
-                )
-            } else {
-                HttpError::validation("There was an error parsing the body")
-            }
-        })?;
+        .map_err(|_| HttpError::validation("There was an error parsing the body"))?;
     let cancel = CancellationToken::new();
     let _cancel_on_drop = cancel.clone().drop_guard();
-    tokio::task::spawn_blocking(move || {
-        let _slot = slot;
-        parse_body(&bytes, shape, &cancel)
-    })
-    .await
-    .map_err(|_| HttpError::from(super::unavailable()))?
+    tokio::task::spawn_blocking(move || parse_body(&bytes, shape, &cancel))
+        .await
+        .map_err(|_| HttpError::from(super::unavailable()))?
 }
 
 fn check_cancel(cancel: &CancellationToken) -> Result<(), HttpError> {
@@ -359,7 +334,7 @@ async fn create(
     State(memory): State<MemoryRoutes>,
     request: Request,
 ) -> Result<(StatusCode, Json<Value>), HttpError> {
-    let options = body(&memory, request, Body::Create).await?;
+    let options = body(request, Body::Create).await?;
     let created = memory
         .port
         .write("create", options, &CancellationToken::new())
@@ -371,7 +346,7 @@ async fn list(
     State(memory): State<MemoryRoutes>,
     request: Request,
 ) -> Result<Json<Document>, HttpError> {
-    let options = body(&memory, request, Body::List).await?;
+    let options = body(request, Body::List).await?;
     Ok(Json(memory.query(options, false).await?))
 }
 
@@ -379,7 +354,7 @@ async fn search(
     State(memory): State<MemoryRoutes>,
     request: Request,
 ) -> Result<Json<Document>, HttpError> {
-    let options = body(&memory, request, Body::Search).await?;
+    let options = body(request, Body::Search).await?;
     Ok(Json(memory.query(options, false).await?))
 }
 
@@ -391,10 +366,10 @@ async fn invalid_static_id() -> HttpError {
     invalid_decimal_id()
 }
 
-async fn invalid_static_patch(State(memory): State<MemoryRoutes>, request: Request) -> HttpError {
+async fn invalid_static_patch(request: Request) -> HttpError {
     patch_error(
         invalid_decimal_id(),
-        body(&memory, request, Body::Update).await.err(),
+        body(request, Body::Update).await.err(),
     )
 }
 
@@ -424,7 +399,7 @@ async fn update(
     Path(id): Path<String>,
     request: Request,
 ) -> Result<Json<Value>, HttpError> {
-    let options = body(&memory, request, Body::Update).await;
+    let options = body(request, Body::Update).await;
     let options = match id_field(&id) {
         Ok(id) => {
             let mut options = options?;

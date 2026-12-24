@@ -289,20 +289,11 @@ impl Batch<'_> {
         if observation.parts.is_empty() || self.job.cancel().is_cancelled() {
             return;
         }
-        let Ok(slot) = self.execution.cache_slots.clone().try_acquire_owned() else {
-            tracing::warn!(
-                session = self.job.session_id(),
-                request = self.request,
-                "Dream cache observation capacity reached"
-            );
-            return;
-        };
         let ledger = self.execution.ledger.clone();
         let cancel = self.job.cancel().child_token();
         let _cancel_on_drop = cancel.clone().drop_guard();
         let request = self.request.clone();
         let mut task = self.execution.cache_jobs.spawn(async move {
-            let _slot = slot;
             let session = observation.session_id.clone();
             match ledger.record(observation, &cancel).await {
                 Ok(cache) => cache,
