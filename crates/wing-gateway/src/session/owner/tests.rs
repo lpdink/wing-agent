@@ -2031,6 +2031,11 @@ async fn archive_recovery_preserves_the_original_freeze_if_reads_are_unavailable
     let db = rusqlite::Connection::open(paths.core.join("wing.db")).unwrap();
     db.execute_batch("ALTER TABLE wake_archive_freezes RENAME COLUMN through_id TO hidden_cutoff")
         .unwrap();
+    owner
+        .core
+        .recover_pending_moves(&disk, true, &cancel)
+        .await
+        .unwrap();
     assert!(
         owner
             .core
@@ -2074,5 +2079,92 @@ async fn archive_recovery_preserves_the_original_freeze_if_reads_are_unavailable
         Some(cutoff)
     );
     assert!(wake.prepare_archive_move(&ticket, &cancel).await.is_err());
+    disk.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn archive_sweep_only_reopens_manual_prepared_moves_without_a_freeze() {
+    use crate::storage::{MoveDirection, MoveDisposition};
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        sessions: root.path().join("sessions"),
+        core: root.path().join("core"),
+    };
+    let cancel = CancellationToken::new();
+    let (owner, disk, wake) = physical_archive_owner(paths, &cancel).await;
+    let mut tickets = Vec::new();
+    for id in ["not-frozen", "already-frozen"] {
+        let live = disk.file.claim(id, &cancel).await.unwrap();
+        disk.file
+            .save_metadata(&live, object(json!({"session_name": id})), &cancel)
+            .await
+            .unwrap();
+        let ticket = disk
+            .begin_move(&live, MoveDirection::Archive, &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        tickets.push(ticket);
+    }
+    let [missing, frozen] = tickets.as_slice() else {
+        unreachable!()
+    };
+    let through = wake.prepare_archive_move(frozen, &cancel).await.unwrap();
+    let gate = owner.core.gate(missing.id());
+    let held = gate.lock(&cancel).await.unwrap();
+    owner
+        .core
+        .recover_pending_moves(&disk, false, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        disk.pending_move(missing.id(), &cancel)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(missing)
+    );
+    drop(held);
+    owner
+        .core
+        .recover_pending_moves(&disk, false, &cancel)
+        .await
+        .unwrap();
+    assert!(
+        disk.pending_move(missing.id(), &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        disk.file
+            .resolve(missing.id(), &cancel)
+            .await
+            .unwrap()
+            .unwrap()
+            .area,
+        StorageArea::Live
+    );
+    assert_eq!(
+        disk.move_disposition(frozen, &cancel).await.unwrap(),
+        MoveDisposition::Prepared
+    );
+    assert_eq!(
+        wake.archive_operation_cutoff(frozen.id(), frozen.operation(), &cancel)
+            .await
+            .unwrap(),
+        Some(through)
+    );
+    owner
+        .core
+        .recover_pending_moves(&disk, true, &cancel)
+        .await
+        .unwrap();
+    assert!(
+        disk.pending_move(frozen.id(), &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
     disk.shutdown.shutdown().await.unwrap();
 }
