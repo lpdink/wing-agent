@@ -46,6 +46,12 @@ impl Sessions {
                 ));
             }
         }
+        if let Err(err) = storage.archive_entries(cancel).await {
+            if cancel.is_cancelled() {
+                return Err(err);
+            }
+            tracing::error!(%err, "archive index startup reconciliation failed");
+        }
         Ok(())
     }
 }
