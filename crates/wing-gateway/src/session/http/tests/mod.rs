@@ -83,10 +83,30 @@ pub(super) struct LiveServer {
 
 impl LiveServer {
     pub(super) async fn start(router: Router) -> Self {
+        Self::start_with(|_| router).await
+    }
+
+    async fn start_app(router: Router) -> Self {
+        Self::start_with(|stop| {
+            let policy = crate::platform::RequestPolicy::new(
+                "127.0.0.1".into(),
+                vec![],
+                Arc::new(|| Ok(crate::platform::AccessMode::Operational(Arc::default()))),
+            );
+            crate::platform::app_router(policy, stop, vec![router])
+        })
+        .await
+    }
+
+    async fn start_with(build: impl FnOnce(CancellationToken) -> Router) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let stop = CancellationToken::new();
-        let task = tokio::spawn(crate::platform::serve(listener, router, stop.clone()));
+        let task = tokio::spawn(crate::platform::serve(
+            listener,
+            build(stop.clone()),
+            stop.clone(),
+        ));
         Self {
             address,
             stop,

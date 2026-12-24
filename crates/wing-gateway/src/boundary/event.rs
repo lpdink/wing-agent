@@ -1,4 +1,4 @@
-use std::{future::Future, pin::Pin};
+use std::{future::Future, pin::Pin, sync::Arc};
 
 use super::{CancellationToken, Document, ErrorKind, GatewayError, Result, ResultStream};
 
@@ -40,18 +40,27 @@ pub struct EventSubscription {
     pub events: ResultStream<Event>,
 }
 
+/// Encoding is complete. Commit rechecks the connection and installs the ordered prefix and feed.
+pub type PreparedSessionBinding =
+    Box<dyn FnOnce(ResultStream<Event>) -> Result<SessionBinding> + Send>;
+
+pub enum SessionBinding {
+    Bound,
+    Recycled,
+}
+
 /// A bounded wait for the selected connection instances to flush an event to their sockets.
 pub type DeliveryFence = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 
 /// Internal routing metadata excluded from the WebSocket projection.
 pub(crate) const DELIVERY_FENCE: &str = "_wing_delivery_fence";
 
-pub trait ConnectionRegistry: EventSink {
+pub trait ConnectionRegistry: EventSink + 'static {
     fn lookup(&self, client_id: &str) -> Result<Connection>;
     fn authorize_list(&self, client_id: &str, token: &str) -> Result<Connection>;
     /// Atomically binds against this live instance and replaces its previous session stream.
     fn bind_session(&self, key: &ConnectionKey, subscription: EventSubscription) -> Result<()>;
-    /// Acknowledges the whole initial prefix before the live stream can publish.
+    /// Queues the initial prefix before the live stream can publish.
     fn bind_session_with_initial(
         &self,
         key: &ConnectionKey,
@@ -65,6 +74,24 @@ pub trait ConnectionRegistry: EventSink {
             ErrorKind::Unavailable,
             "initial session frame admission is unavailable",
         ))
+    }
+
+    /// Prepare initial events outside subscription locks, without changing the connection.
+    /// Registries that encode initial events override this. The default inserts existing events.
+    fn prepare_session_binding(
+        self: Arc<Self>,
+        key: ConnectionKey,
+        session_id: String,
+        initial: Vec<Event>,
+    ) -> Result<PreparedSessionBinding> {
+        Ok(Box::new(move |events| {
+            self.bind_session_with_initial(
+                &key,
+                EventSubscription { session_id, events },
+                initial,
+            )?;
+            Ok(SessionBinding::Bound)
+        }))
     }
 
     /// Register against the exact filtered recipients before publishing this event.

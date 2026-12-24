@@ -70,7 +70,6 @@ pub(super) struct Owner {
     pub(super) interrupt: Mutex<Vec<String>>,
     pub(super) subscribe_inputs: Mutex<Vec<(SessionSubscription, CancellationToken)>>,
     pub(super) subscribe_gate: Mutex<Option<Arc<Gate>>>,
-    pub(super) refresh_taken: Arc<Notify>,
     pub(super) resolve_gate: Mutex<Option<Arc<Gate>>>,
     pub(super) get_gates: Mutex<VecDeque<Arc<Gate>>>,
     pub(super) get_calls: AtomicUsize,
@@ -108,7 +107,6 @@ impl Default for Owner {
             interrupt: Mutex::default(),
             subscribe_inputs: Mutex::default(),
             subscribe_gate: Mutex::default(),
-            refresh_taken: Arc::default(),
             resolve_gate: Mutex::default(),
             get_gates: Mutex::default(),
             get_calls: AtomicUsize::new(0),
@@ -166,12 +164,11 @@ fn row(id: String, sort_time: f64) -> SessionListRow {
 }
 
 pub(super) const LARGE_HISTORY_BYTES: usize = 65 * 1024 * 1024;
-pub(super) const WIRE_HISTORY_BYTES: usize = 17 * 1024 * 1024;
 
 fn large_snapshot(sid: &str, kind: &str) -> Event {
     let mut snapshot = event(sid, kind);
-    let size = if sid == "wire-replay" {
-        WIRE_HISTORY_BYTES
+    let size = if sid == "oversized-replay" {
+        128 * 1024 * 1024
     } else {
         LARGE_HISTORY_BYTES
     };
@@ -276,7 +273,10 @@ impl SessionPort for Owner {
             Ok(event(&sid, "context_stats")),
         ];
         if request.replay {
-            let sync = if matches!(sid.as_str(), "large-replay" | "wire-replay") {
+            let sync = if matches!(
+                sid.as_str(),
+                "large-replay" | "wire-replay" | "oversized-replay"
+            ) {
                 large_snapshot(&sid, "sync_session")
             } else {
                 event(&sid, "sync_session")
@@ -293,7 +293,6 @@ impl SessionPort for Owner {
         if let Some(gate) = gate {
             gate.hold().await;
         }
-        let refresh_taken = self.refresh_taken.clone();
         let live = BroadcastStream::new(receiver).filter_map(move |item| {
             let selected = match item {
                 Ok(event)
@@ -301,9 +300,6 @@ impl SessionPort for Owner {
                         .as_ref()
                         .is_none_or(|kinds| kinds.contains(&event.kind)) =>
                 {
-                    if event.kind == "session_history_refreshed" {
-                        refresh_taken.notify_one();
-                    }
                     Some(Ok(event))
                 }
                 Ok(_) => None,

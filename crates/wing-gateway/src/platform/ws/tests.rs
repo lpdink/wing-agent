@@ -803,7 +803,7 @@ async fn no_recipient_skips_event_admission() {
 }
 
 #[tokio::test]
-async fn recycling_initial_replay_returns_bad_request_in_the_same_http_exchange() {
+async fn recycling_initial_replay_still_acknowledges_the_http_exchange() {
     let gateway = Harness::start(
         Limits {
             outbound_bytes: 2048,
@@ -821,7 +821,7 @@ async fn recycling_initial_replay_returns_bad_request_in_the_same_http_exchange(
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::OK);
     let Message::Close(Some(close)) = next(&mut peer).await else {
         panic!("expected slow-consumer close");
     };
@@ -1544,7 +1544,7 @@ async fn a_ping_during_a_cancelled_tcp_tool_write_cannot_deliver_the_call() {
 }
 
 #[tokio::test]
-async fn initial_batch_and_list_watermark_never_acknowledge_invalid_admission() {
+async fn invalid_initial_events_fail_and_initial_backlog_recycles_the_accepted_peer() {
     let registry = Arc::new(Registry::new(Limits {
         outbound_bytes: 2048,
         ..Limits::default()
@@ -1590,12 +1590,13 @@ async fn initial_batch_and_list_watermark_never_acknowledge_invalid_admission() 
         record("context_stats", None, "test"),
         record("sync_session", None, "x".repeat(2048)),
     ];
-    assert_eq!(
-        port.bind_session_with_initial(&key, subscription(), initial)
-            .unwrap_err()
-            .kind,
-        ErrorKind::Conflict
-    );
+    assert!(matches!(
+        registry
+            .clone()
+            .prepare_session_binding(key.clone(), "session".into(), initial)
+            .unwrap()(subscription().events),
+        Ok(crate::boundary::event::SessionBinding::Recycled)
+    ));
     assert!(channels.writes.try_recv().is_err());
     assert!(channels.streams.try_recv().unwrap().cancel.is_cancelled());
     assert!(port.lookup("client").is_err());
