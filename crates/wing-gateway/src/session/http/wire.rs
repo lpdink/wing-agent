@@ -242,20 +242,32 @@ fn is_json(headers: &HeaderMap) -> bool {
     })
 }
 
+pub(super) struct BodyRejection(Box<Response>);
+
+impl From<HttpError> for BodyRejection {
+    fn from(error: HttpError) -> Self {
+        Self(Box::new(error.into_response()))
+    }
+}
+
+impl IntoResponse for BodyRejection {
+    fn into_response(self) -> Response {
+        *self.0
+    }
+}
+
 impl<T: super::dto::Input + Send + 'static, S: Sync> FromRequest<S> for Body<T> {
-    type Rejection = Response;
+    type Rejection = BodyRejection;
 
     async fn from_request(request: Request, _: &S) -> Result<Self, Self::Rejection> {
         let json = is_json(request.headers());
-        let collected =
-            request.into_body().collect().await.map_err(|_| {
-                HttpError::bad("There was an error parsing the body").into_response()
-            })?;
-        offload(move || {
-            extract_json(collected.aggregate(), json).map_err(IntoResponse::into_response)
-        })
-        .await
-        .map_err(IntoResponse::into_response)?
+        let collected = request
+            .into_body()
+            .collect()
+            .await
+            .map_err(|_| HttpError::bad("There was an error parsing the body"))?;
+        offload(move || extract_json(collected.aggregate(), json).map_err(BodyRejection::from))
+            .await?
     }
 }
 
