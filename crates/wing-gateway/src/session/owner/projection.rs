@@ -621,7 +621,7 @@ impl Snapshot {
     }
 }
 
-fn check_projection_cancel(cancel: &CancellationToken) -> Result<()> {
+pub(super) fn check_projection_cancel(cancel: &CancellationToken) -> Result<()> {
     if cancel.is_cancelled() {
         return Err(error(ErrorKind::Cancelled, "projection cancelled"));
     }

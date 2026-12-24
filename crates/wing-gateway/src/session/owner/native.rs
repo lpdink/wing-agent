@@ -621,19 +621,31 @@ impl Owner {
             .store
             .open_log(&live.stored.entry, cancel)
             .await?;
-        let state = live.state.lock().unwrap();
-        if state.fenced {
-            return Err(error(
-                ErrorKind::WriteUncertain,
-                "session history requires recovery",
-            ));
+        let (history, cut, current) = {
+            let state = live.state.lock().unwrap();
+            if state.fenced {
+                return Err(error(
+                    ErrorKind::WriteUncertain,
+                    "session history requires recovery",
+                ));
+            }
+            if state.sanitize_history {
+                return Ok(TailUpdate::Reopen);
+            }
+            (
+                state.history.clone(),
+                state.history.cut(),
+                state.tip.clone(),
+            )
+        };
+        if rows >= cut.rows {
+            return history.confirmed_tail(cut, rows, tip, current.as_deref(), cancel);
         }
-        if state.sanitize_history {
-            return Ok(TailUpdate::Reopen);
-        }
-        Ok(state
-            .history
-            .confirmed_tail(rows, tip, state.tip.as_deref()))
+        let tip = tip.map(str::to_owned);
+        super::projection::run(cancel, move |token| {
+            history.confirmed_tail(cut, rows, tip.as_deref(), current.as_deref(), token)
+        })
+        .await
     }
 
     async fn record_compaction_recovery(
@@ -674,11 +686,9 @@ impl Owner {
                 .iter()
                 .any(|id| state.pending.contains_key(id))
         {
-            live.bus.subscribers.retire_lagged();
-            return Err(error(
-                ErrorKind::HistoryChanged,
-                "session refresh cut does not match confirmed history",
-            ));
+            let detail = "session refresh cut does not match confirmed history";
+            live.bus.subscribers.fail(ErrorKind::HistoryChanged, detail);
+            return Err(error(ErrorKind::HistoryChanged, detail));
         }
         if let RefreshCause::ProviderRetry { reset, .. } = cut.cause {
             if state
@@ -686,11 +696,9 @@ impl Owner {
                 .as_ref()
                 .is_none_or(|active| active.request != cut.context.request_id)
             {
-                live.bus.subscribers.retire_lagged();
-                return Err(error(
-                    ErrorKind::HistoryChanged,
-                    "session refresh does not match the active turn",
-                ));
+                let detail = "session refresh does not match the active turn";
+                live.bus.subscribers.fail(ErrorKind::HistoryChanged, detail);
+                return Err(error(ErrorKind::HistoryChanged, detail));
             }
             if reset <= state.draft_reset {
                 return Ok(());

@@ -101,7 +101,7 @@ struct Subscriber<T, F> {
     filter: F,
     sender: mpsc::UnboundedSender<Arc<T>>,
     cancel: CancellationToken,
-    lagged: Arc<AtomicBool>,
+    failure: Arc<OnceLock<(ErrorKind, String)>>,
 }
 
 type Subscribers<T, F> = Mutex<HashMap<uuid::Uuid, Subscriber<T, F>>>;
@@ -156,39 +156,39 @@ impl<T: Queued, F: Send + 'static> Hub<T, F> {
             members: Arc::downgrade(&self.members),
         };
         let (sender, mut receiver) = mpsc::unbounded_channel();
-        let retired = Arc::new(AtomicBool::default());
+        let failure = Arc::new(OnceLock::new());
         members.insert(
             id,
             Subscriber {
                 filter,
                 sender,
                 cancel: cancel.clone(),
-                lagged: retired.clone(),
+                failure: failure.clone(),
             },
         );
         Ok(Box::pin(async_stream::stream! {
             let _lifetime = lifetime;
-            let lagged = loop {
-                if retired.load(Ordering::Acquire) { break true; }
+            loop {
+                if failure.get().is_some() { break; }
                 let item = tokio::select! {
                     biased;
-                    () = cancel.cancelled() => break false,
+                    () = cancel.cancelled() => break,
                     item = receiver.recv() => item,
                 };
-                if retired.load(Ordering::Acquire) { break true; }
-                let Some(item) = item else { break false; };
+                if failure.get().is_some() { break; }
+                let Some(item) = item else { break; };
                 let value = tokio::select! {
                     biased;
-                    () = cancel.cancelled() => break false,
+                    () = cancel.cancelled() => break,
                     value = take_item(item) => value,
                 };
-                if retired.load(Ordering::Acquire) { break true; }
+                if failure.get().is_some() { break; }
                 yield value;
-            };
+            }
             drop(registration);
             drop(receiver);
-            if lagged {
-                yield Err(error(ErrorKind::Lagged, "session subscription backlog exceeded"));
+            if let Some((kind, detail)) = failure.get() {
+                yield Err(error(*kind, detail.clone()));
             }
         }))
     }
@@ -206,27 +206,37 @@ impl<T: Queued, F: Send + 'static> Hub<T, F> {
     }
 
     pub(super) fn publish(&self, value: T, accepts: impl Fn(&F) -> bool) {
-        let value = Arc::new(value);
+        self.publish_group([value], |filter, _| accepts(filter));
+    }
+
+    pub(super) fn publish_group<const N: usize>(
+        &self,
+        values: [T; N],
+        accepts: impl Fn(&F, &T) -> bool,
+    ) {
+        let values = values.map(Arc::new);
         self.members.lock().unwrap().retain(|_, member| {
             !member.cancel.is_cancelled()
                 && !member.sender.is_closed()
-                && (!accepts(&member.filter) || member.sender.send(value.clone()).is_ok())
+                && values.iter().all(|value| {
+                    !accepts(&member.filter, value) || member.sender.send(value.clone()).is_ok()
+                })
         });
     }
 
-    pub(super) fn retire_matching(&self, accepts: impl Fn(&F) -> bool) {
+    pub(super) fn fail(&self, kind: ErrorKind, detail: &str) {
+        self.fail_matching(kind, detail, |_| true);
+    }
+
+    fn fail_matching(&self, kind: ErrorKind, detail: &str, accepts: impl Fn(&F) -> bool) {
         self.members.lock().unwrap().retain(|_, member| {
             if accepts(&member.filter) {
-                member.lagged.store(true, Ordering::Release);
+                let _ = member.failure.set((kind, detail.into()));
                 false
             } else {
                 true
             }
         });
-    }
-
-    pub(super) fn retire_lagged(&self) {
-        self.retire_matching(|_| true);
     }
 
     pub(super) fn finish(&self) {

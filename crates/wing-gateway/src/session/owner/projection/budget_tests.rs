@@ -57,7 +57,7 @@ async fn session_projection_keeps_three_large_refreshes_complete() {
     let mut state = state(vec![body.clone(), body.clone()]).await;
     state.pending.insert(
         "pending".into(),
-        (Arc::new(object(json!({"content":"unsent"}))), 6),
+        Arc::new(object(json!({"content":"unsent"}))),
     );
     let mut read = Snapshot::capture_read(&state);
     assert!(read.pending.is_empty());

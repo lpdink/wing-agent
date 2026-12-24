@@ -932,8 +932,15 @@ async fn refresh_shares_a_complete_cut_with_large_pending_across_old_subscribers
     }
     f.send(&sessions, sid, "asking", "ask").await.unwrap();
     take(&mut all, "ask").await;
-    let large = "x".repeat(3 * 1024 * 1024);
-    f.send(&sessions, sid, "large", &large).await.unwrap();
+    let data = "x".repeat(3 * 1024 * 1024);
+    let inputs: Vec<_> = (0..6)
+        .map(|i| (format!("pending-{i}"), format!("{i} {data} ✓")))
+        .collect();
+    for (request, content) in &inputs {
+        f.send(&sessions, sid, request, content).await.unwrap();
+    }
+    let mut current = f.sub(&sessions, sid, false).await;
+    take(&mut current, "context_stats").await;
     let live = sessions.core.live(sid).unwrap();
     live.bus
         .publish(
@@ -947,20 +954,68 @@ async fn refresh_shares_a_complete_cut_with_large_pending_across_old_subscribers
             ),
         )
         .unwrap();
+    take(&mut current, "session_history_refreshed").await;
+    sessions
+        .rewind(context(sid, "current-cut"), "current", &f.cancel)
+        .await
+        .unwrap();
+    live.bus
+        .publish(
+            Audience::Session,
+            event(
+                sid,
+                "asking",
+                "text",
+                object(json!({"content":"live after cut"})),
+                false,
+            ),
+        )
+        .unwrap();
+    let assert_pending = |refresh: &Event| {
+        let pending = refresh.fields["pending_user_messages"].as_array().unwrap();
+        assert_eq!(pending.len(), inputs.len());
+        for (item, (request, content)) in pending.iter().zip(&inputs) {
+            assert_eq!(item["origin_request_id"], request.as_str());
+            assert!(item["content"].as_str() == Some(content));
+        }
+    };
     for watch in &mut watches {
         let refresh = take(watch, "session_history_refreshed").await;
         assert!(refresh.fields["agent"].is_object());
         assert_eq!(refresh.fields["name"], "ask");
-        assert_eq!(
-            refresh.fields["pending_user_messages"][0]["content"]
-                .as_str()
-                .unwrap()
-                .len(),
-            large.len()
-        );
+        assert_pending(&refresh);
     }
-    sessions.interrupt(sid, &f.cancel).await.unwrap();
+    for kind in ["context_stats", "sync_session", "branch_targets", "text"] {
+        let frame = bounded(current.events.next()).await.unwrap().unwrap();
+        assert_eq!(frame.kind, kind);
+        if kind == "sync_session" {
+            assert_eq!(frame.request_id, "current-cut");
+            assert_pending(&frame);
+        }
+        if kind == "text" {
+            assert_eq!(frame.fields["content"], "live after cut");
+        }
+    }
+    drop(watches);
+    drop(all);
     sessions.shutdown().await.unwrap();
+    let mut dropped = Vec::new();
+    while let Some(frame) = bounded(current.events.next()).await {
+        let frame = frame.unwrap();
+        if frame.kind == "user_messages_dropped" {
+            dropped.extend(
+                frame.fields["origin_request_ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .cloned(),
+            );
+        }
+    }
+    assert_eq!(
+        dropped,
+        inputs.iter().map(|(id, _)| json!(id)).collect::<Vec<_>>()
+    );
 }
 
 #[tokio::test]

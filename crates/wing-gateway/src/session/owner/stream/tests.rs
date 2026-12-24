@@ -100,12 +100,13 @@ async fn list_stream_keeps_order_per_filter_and_reports_explicit_retirement() {
         ));
     }
     assert!(futures_util::poll!(uninterested.next()).is_pending());
-    hub.retire_matching(|filter| *filter);
+    hub.fail_matching(ErrorKind::HistoryChanged, "history cut changed", |filter| {
+        *filter
+    });
     for stream in [&mut quick, &mut second] {
-        assert_eq!(
-            stream.next().await.unwrap().err().unwrap().kind,
-            ErrorKind::Lagged
-        );
+        let failure = stream.next().await.unwrap().err().unwrap();
+        assert_eq!(failure.kind, ErrorKind::HistoryChanged);
+        assert_eq!(failure.detail, "history cut changed");
         assert!(stream.next().await.is_none());
     }
     hub.publish(SessionListChange::Reset, |_| true);

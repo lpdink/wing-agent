@@ -104,7 +104,13 @@ fn tracked_agent_tail_only_reuses_consecutive_terminal_events_on_same_branch() {
     history.scan_record(row("event", "turn_result", "result", Some("user")));
     history.scan_record(row("event", "error", "error", Some("result")));
     history.scan_record(row("event", "done", "done", Some("error")));
-    let TailUpdate::Events(events) = history.confirmed_tail(1, Some("user"), Some("done")) else {
+    let cancel = CancellationToken::new();
+    let confirmed_tail = |rows, tip, current| {
+        history
+            .confirmed_tail(history.cut(), rows, tip, current, &cancel)
+            .unwrap()
+    };
+    let TailUpdate::Events(events) = confirmed_tail(1, Some("user"), Some("done")) else {
         panic!("terminal tail should advance");
     };
     assert_eq!(
@@ -115,23 +121,23 @@ fn tracked_agent_tail_only_reuses_consecutive_terminal_events_on_same_branch() {
         ["result", "error", "done"]
     );
     assert!(
-        matches!(history.confirmed_tail(4,Some("done"),Some("done")),TailUpdate::Events(rows) if rows.is_empty())
+        matches!(confirmed_tail(4,Some("done"),Some("done")),TailUpdate::Events(rows) if rows.is_empty())
     );
     assert!(matches!(
-        history.confirmed_tail(4, Some("done"), Some("user")),
+        confirmed_tail(4, Some("done"), Some("user")),
         TailUpdate::Reopen
     ));
     assert!(matches!(
-        history.confirmed_tail(1, Some("missing"), Some("done")),
+        confirmed_tail(1, Some("missing"), Some("done")),
         TailUpdate::Reopen
     ));
     assert!(matches!(
-        history.confirmed_tail(1, Some("user"), Some("error")),
+        confirmed_tail(1, Some("user"), Some("error")),
         TailUpdate::Reopen
     ));
     history.scan_record(row("user", "", "next", Some("done")));
     assert!(matches!(
-        history.confirmed_tail(1, Some("user"), Some("next")),
+        confirmed_tail(1, Some("user"), Some("next")),
         TailUpdate::Reopen
     ));
 }

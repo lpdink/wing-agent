@@ -1563,13 +1563,11 @@ async fn running_turn_blocks_history_change_and_release_while_read_refresh_stays
 }
 
 #[tokio::test]
-async fn rewind_at_real_agent_history_limit_does_not_write_or_break_cold_resume() {
+async fn rewind_commits_past_two_million_rows_and_cold_open_preserves_the_new_root() {
     let f = Fixture::open(json!({})).await;
     let sessions = f.sessions();
-    let id = "exact-history-limit";
-    let entry = f
-        .claim(id, json!({"session_name":"at history limit"}))
-        .await;
+    let id = "long-history";
+    let entry = f.claim(id, json!({"session_name":"long history"})).await;
     let log = f.storage.file.open_log(&entry, &f.stop).await.unwrap();
     let detached = object(json!({"role":"system","content":"old detached record"}));
     for _ in 0..39 {
@@ -1577,30 +1575,68 @@ async fn rewind_at_real_agent_history_limit_does_not_write_or_break_cold_resume(
             .await
             .unwrap();
     }
-    let mut records = vec![detached; 49_999];
-    records.push(object(
-        json!({"role":"user","uuid":"target","content":"retained"}),
-    ));
+    let mut records = vec![detached; 49_998];
+    records.extend([
+        object(json!({"role":"user","uuid":"base","content":"retained parent"})),
+        object(json!({"role":"user","uuid":"target","parent_uuid":"base","content":"draft text"})),
+    ]);
     log.append(records, &f.stop).await.unwrap();
     sessions.resume(id, None, &f.stop).await.unwrap();
+    let mut watch = f.sub(&sessions, id).await;
+    event_of(&mut watch, "context_stats").await;
     let history = f.dir(id).join("history.jsonl");
-    let before = std::fs::read(&history).unwrap();
-    let refused = sessions
-        .rewind(context(id, "full"), "target", &f.stop)
+    let before = tokio::fs::read(&history).await.unwrap();
+    assert_eq!(
+        before.iter().filter(|&&byte| byte == b'\n').count(),
+        2_000_000
+    );
+    let draft = sessions
+        .rewind(context(id, "large-rewind"), "target", &f.stop)
         .await
-        .unwrap_err();
-    assert_eq!(refused.kind, ErrorKind::HistoryTooLarge);
-    assert_eq!(std::fs::read(&history).unwrap(), before);
-    assert_eq!(
-        sessions.get(id, &f.stop).await.unwrap()["messages"][0]["uuid"],
-        "target"
-    );
+        .unwrap();
+    assert_eq!(draft.as_deref(), Some("draft text"));
+    let after = tokio::fs::read(&history).await.unwrap();
+    assert_eq!(&after[..before.len()], before.as_slice());
+    let suffix = &after[before.len()..];
+    assert_eq!(suffix.iter().filter(|&&byte| byte == b'\n').count(), 1);
+    let rewound: Value = serde_json::from_slice(suffix).unwrap();
+    let root = rewound["uuid"].as_str().unwrap();
+    assert_ne!(root, "base");
+    assert_ne!(root, "target");
+    assert_eq!(rewound["usage_boundary_uuid"], root);
+    assert!(rewound.get("parent_uuid").is_none());
+    assert_eq!(rewound["content"], "retained parent");
+    for kind in ["context_stats", "sync_session", "branch_targets"] {
+        let frame = watch.events.next().await.unwrap().unwrap();
+        assert_eq!(frame.kind, kind);
+        assert_eq!(frame.request_id, "large-rewind");
+        if kind == "sync_session" {
+            assert_eq!(frame.fields["draft"], "draft text");
+            assert_eq!(frame.fields["messages"][0]["uuid"], root);
+        }
+    }
+    drop(watch);
     assert!(sessions.release(id, &f.stop).await.unwrap().0);
+    assert!(sessions.core.live(id).is_none());
     sessions.resume(id, None, &f.stop).await.unwrap();
-    assert_eq!(
-        sessions.get(id, &f.stop).await.unwrap()["messages"][0]["content"],
-        "retained"
-    );
+    let restored = sessions.get(id, &f.stop).await.unwrap();
+    let messages = restored["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["uuid"], root);
+    assert_eq!(messages[0]["content"], "retained parent");
+    let mut watch = f.sub(&sessions, id).await;
+    turn(&f, &sessions, &mut watch, id, "after rewind").await;
+    let data = tokio::fs::read(&history).await.unwrap();
+    assert_eq!(&data[..after.len()], after.as_slice());
+    let first: Value = serde_json::from_slice(
+        data[after.len()..]
+            .split(|&byte| byte == b'\n')
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(first["parent_uuid"], root);
+    assert_eq!(first["content"], "after rewind");
     f.finish(sessions).await;
 }
 

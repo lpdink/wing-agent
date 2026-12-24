@@ -2271,7 +2271,7 @@ impl Core {
             }
             Err(err) => {
                 tracing::warn!(session_id = live.id(), %err, "rewind committed but refresh preparation failed");
-                live.bus.subscribers.retire_lagged();
+                live.bus.subscribers.fail(err.kind, &err.detail);
             }
         }
         aux_failure.map_or(Ok(Some(draft)), Err)

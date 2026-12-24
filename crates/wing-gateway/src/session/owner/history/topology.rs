@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     sync::{Arc, Mutex},
 };
 
@@ -15,8 +15,6 @@ use crate::{
 use super::{error, str_field};
 use crate::session::owner::projection;
 
-const TAIL_ROWS: usize = 17;
-
 #[derive(Default)]
 pub(in crate::session::owner) struct History {
     index: Mutex<Index>,
@@ -28,12 +26,11 @@ struct Index {
     tip: Option<String>,
     rejected: HashMap<usize, usize>,
     rows: usize,
-    tail: VecDeque<Option<String>>,
 }
 
 #[derive(Clone, Copy)]
 pub(in crate::session::owner) struct HistoryCut {
-    rows: usize,
+    pub(in crate::session::owner) rows: usize,
     rejected: usize,
 }
 
@@ -279,53 +276,61 @@ impl History {
 
     pub(in crate::session::owner) fn confirmed_tail(
         &self,
+        cut: HistoryCut,
         rows: usize,
         tip: Option<&str>,
         current: Option<&str>,
-    ) -> TailUpdate {
-        let index = self.index.lock().unwrap();
-        if rows == index.rows {
-            return if tip == current {
+        cancel: &CancellationToken,
+    ) -> Result<TailUpdate> {
+        projection::check_projection_cancel(cancel)?;
+        if rows >= cut.rows {
+            return Ok(if rows == cut.rows && tip == current {
                 TailUpdate::Events(Vec::new())
             } else {
                 TailUpdate::Reopen
-            };
+            });
         }
-        let start = index.rows - index.tail.len();
-        if rows > index.rows || (rows == 0 && start != 0) || (rows != 0 && rows <= start) {
-            return TailUpdate::Reopen;
-        }
-        let offset = rows - start;
-        if offset.checked_sub(1).and_then(|i| index.tail[i].as_deref()) != tip {
-            return TailUpdate::Reopen;
-        }
-        let mut previous = tip;
+        let mut next = current;
         let mut events = Vec::new();
-        for id in index.tail.iter().skip(offset) {
-            let Some(row) = id
-                .as_deref()
-                .and_then(|id| index.visible(id))
-                .and_then(|node| node.document.as_ref())
-            else {
-                return TailUpdate::Reopen;
-            };
-            if str_field(row, "parent_uuid") != previous
-                || str_field(row, "role") != Some("event")
-                || !matches!(
-                    str_field(row, "type"),
-                    Some("done" | "error" | "interrupted" | "compact_done" | "turn_result")
-                )
-            {
-                return TailUpdate::Reopen;
+        {
+            let index = self.index.lock().unwrap();
+            // An incremental suffix must include every physical row on the same visible chain.
+            for ordinal in (rows..cut.rows).rev() {
+                projection::check_projection_cancel(cancel)?;
+                let Some(node) = next.and_then(|id| index.visible_at(id, cut)) else {
+                    return Ok(TailUpdate::Reopen);
+                };
+                let Some(row) = &node.document else {
+                    return Ok(TailUpdate::Reopen);
+                };
+                if node.row != ordinal + 1
+                    || str_field(row, "role") != Some("event")
+                    || !matches!(
+                        str_field(row, "type"),
+                        Some("done" | "error" | "interrupted" | "compact_done" | "turn_result")
+                    )
+                {
+                    return Ok(TailUpdate::Reopen);
+                }
+                events.push(row.clone());
+                next = node.parent.as_deref();
             }
-            previous = id.as_deref();
-            events.push((**row).clone());
+            let anchored = match tip {
+                None => rows == 0,
+                Some(id) => index
+                    .visible_at(id, cut)
+                    .is_some_and(|node| node.row == rows),
+            };
+            if next != tip || !anchored {
+                return Ok(TailUpdate::Reopen);
+            }
         }
-        if previous == current {
-            TailUpdate::Events(events)
-        } else {
-            TailUpdate::Reopen
+        let mut output = Vec::with_capacity(events.len());
+        for event in events.into_iter().rev() {
+            projection::check_projection_cancel(cancel)?;
+            output.push((*event).clone());
         }
+        Ok(TailUpdate::Events(output))
     }
 }
 
@@ -335,10 +340,6 @@ impl Index {
         let record = document.as_ref();
         let id = valid_id(record, self);
         self.rows += 1;
-        if self.tail.len() == TAIL_ROWS {
-            self.tail.pop_front();
-        }
-        self.tail.push_back(id.clone().filter(|_| readable));
         let id = id?;
         let parent = str_field(record, "parent_uuid").map(str::to_owned);
         let unzip = str_field(record, "unzip_last_uuid").map(str::to_owned);

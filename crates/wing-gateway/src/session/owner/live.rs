@@ -1020,16 +1020,22 @@ impl Bus {
             return Ok(());
         }
         let snapshot = Arc::new(Snapshot::capture_replay(state, cancel)?);
-        // Queue the cut while State serializes stream updates; each subscriber offloads materialization.
-        for kind in KINDS {
+        // State fixes the cut, and one Hub publication keeps its three frames adjacent.
+        let group = KINDS.map(|kind| {
             let event = event(&self.id, request, kind, Document::new(), false);
-            let refresh = Refresh {
+            Publication::Refresh(Arc::new(Refresh {
                 event,
                 snapshot: snapshot.clone(),
                 agent: None,
                 frame: OnceCell::new(),
-            };
-            self.send_prepared(&audience, Publication::Refresh(Arc::new(refresh)));
+            }))
+        });
+        let started = Instant::now();
+        self.subscribers.publish_group(group, |filter, packet| {
+            Self::accepts(filter, &audience, packet.kind())
+        });
+        for kind in KINDS {
+            self.observe_publication(kind, started);
         }
         Ok(())
     }
