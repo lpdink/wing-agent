@@ -93,12 +93,6 @@ pub(super) fn reminder(old: &[ToolDefinition], tools: &[ToolDefinition]) -> Resu
     for tool in tools {
         write_schema(&mut text, &openai_schema(tool)?);
         text.push('\n');
-        if text.len() > super::MAX_INPUT_BYTES {
-            return Err(GatewayError::new(
-                ErrorKind::Overloaded,
-                "tool change reminder exceeds its byte budget",
-            ));
-        }
     }
     text.push_str(concat!(
         "</tools>\n\nThe tools listed in the system prompt above may be outdated.\n",

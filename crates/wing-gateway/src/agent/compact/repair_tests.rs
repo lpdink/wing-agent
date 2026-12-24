@@ -55,12 +55,7 @@ impl HistoryLog for HeldGuard {
 }
 
 fn journal(log: Arc<dyn HistoryLog>) -> Journal {
-    Journal::new(
-        log,
-        Arc::new(IgnoreEvents),
-        Arc::new(Semaphore::new(1)),
-        &Hydrated::default(),
-    )
+    Journal::new(log, Arc::new(IgnoreEvents), &Hydrated::default())
 }
 
 #[tokio::test]
@@ -105,7 +100,6 @@ async fn replacement_cannot_observe_a_guard_from_an_inflight_compaction_on_the_s
         usage: None,
         timestamp: "2026-01-01T00:00:00.001".into(),
         cut: None,
-        memory: None,
     };
     let id = candidate.id();
     let raw = object(serde_json::to_value(&candidate).unwrap());

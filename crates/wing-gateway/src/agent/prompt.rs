@@ -34,8 +34,6 @@ const SKILLS_HEADER: &str = concat!(
     "Each agent skill has a `SKILL.md` file in its folder that describes how to use the skill. ",
     "Read its `SKILL.md` file if necessarily."
 );
-const MAX_PROMPT_BYTES: usize = 4 * 1024 * 1024;
-const MAX_RESOURCES: usize = 256;
 
 #[derive(Deserialize)]
 struct Skill {
@@ -175,9 +173,9 @@ impl Factory {
                 })?;
                 service.load_resources(workspace, skills, rules).await?
             } else {
-                return compute(&self.workers, cancel, move || load_from_paths(&settings)).await;
+                return compute(cancel, move || load_from_paths(&settings)).await;
             };
-            compute(&self.workers, cancel, move || {
+            compute(cancel, move || {
                 from_resources(&settings, resources, generation)
             })
             .await
@@ -225,7 +223,7 @@ impl Runtime {
         let (prompt, steer) = prepared.as_ref();
         let current = self.control.stored_prefix()?.messages;
         let ready = prompt.clone();
-        let messages = compute(&self.factory.workers, cancel, move || {
+        let messages = compute(cancel, move || {
             Ok(std::iter::once(ready.message())
                 .chain(current.iter().skip(1).cloned())
                 .collect())
@@ -284,9 +282,7 @@ impl Runtime {
             settings.workspace = Some(
                 wait_for_preparation(
                     cancel,
-                    compute(&self.factory.workers, cancel, move || {
-                        validate_workspace(workspace)
-                    }),
+                    compute(cancel, move || validate_workspace(workspace)),
                 )
                 .await?,
             );
@@ -377,7 +373,7 @@ impl Runtime {
             let prompt = prompt.clone();
             wait_for_preparation(
                 cancel,
-                compute(&self.factory.workers, cancel, move || {
+                compute(cancel, move || {
                     Ok(std::iter::once(prompt.message())
                         .chain(current.iter().skip(1).cloned())
                         .collect())
@@ -396,10 +392,7 @@ impl Runtime {
         let reminder = if active && !Arc::ptr_eq(&tools, &self.tools) {
             let old = self.declared_tools.clone();
             let next = tools.clone();
-            compute(&self.factory.workers, cancel, move || {
-                tool_schema::reminder(&old, &next)
-            })
-            .await?
+            compute(cancel, move || tool_schema::reminder(&old, &next)).await?
         } else {
             None
         };
@@ -496,7 +489,7 @@ impl Runtime {
             .factory
             .load_prompt(settings, generation, &token)
             .await?;
-        let (prompt, prefix) = compute(&self.factory.workers, &token, move || {
+        let (prompt, prefix) = compute(&token, move || {
             let prefix = std::iter::once(prompt.message())
                 .chain(messages.iter().skip(1).cloned())
                 .collect();
@@ -586,23 +579,11 @@ fn from_resources(
         &resources.rules_prompt,
         &resources.skills_prompt,
     ];
-    let bytes =
-        system
-            .iter()
-            .filter(|part| !part.is_empty())
-            .try_fold(0_usize, |total, part| {
-                total
-                    .checked_add(part.len() + if total == 0 { 0 } else { 2 })
-                    .filter(|&size| size <= MAX_PROMPT_BYTES)
-                    .ok_or_else(budget_error)
-            })?;
-    let mut rendered = String::with_capacity(bytes);
-    for part in system.into_iter().filter(|part| !part.is_empty()) {
-        if !rendered.is_empty() {
-            rendered.push_str("\n\n");
-        }
-        rendered.push_str(part);
-    }
+    let rendered = system
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
     let rules = resources
         .rules
         .iter()
@@ -652,14 +633,10 @@ fn initial_parts(settings: &AgentSettings, append: &str) -> Vec<CachePart> {
 
 fn load_from_paths(settings: &AgentSettings) -> Result<Prompt> {
     let append = settings.append_system_prompt.as_deref().unwrap_or_default();
-    let initial = settings.system_prompt.len().saturating_add(append.len());
-    let mut remaining = MAX_PROMPT_BYTES
-        .checked_sub(initial)
-        .ok_or_else(budget_error)?;
     let mut parts = initial_parts(settings, append);
     let mut rules = Vec::new();
     for path in paths(&settings.rule_patterns, settings.workspace.as_deref())? {
-        let (content, source) = read(&path, &mut remaining)?;
+        let (content, source) = read(&path)?;
         let label = format!("rules:{}", source.path);
         let section = format!("{}\n\n{content}", source.path);
         parts.push(cache_part(label, &section, Some(source)));
@@ -668,7 +645,7 @@ fn load_from_paths(settings: &AgentSettings) -> Result<Prompt> {
     let mut skills = Vec::new();
     let mut names = HashSet::new();
     for path in paths(&settings.skill_patterns, settings.workspace.as_deref())? {
-        let (content, mut source) = read(&path, &mut remaining)?;
+        let (content, mut source) = read(&path)?;
         let Some((header, _)) = content
             .strip_prefix("---\n")
             .and_then(|text| text.split_once("\n---"))
@@ -713,9 +690,6 @@ fn load_from_paths(settings: &AgentSettings) -> Result<Prompt> {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
-    if system.len() > MAX_PROMPT_BYTES {
-        return Err(budget_error());
-    }
     Ok(Prompt {
         resources: InstalledResources {
             generation: None,
@@ -732,9 +706,6 @@ fn load_from_paths(settings: &AgentSettings) -> Result<Prompt> {
 }
 
 fn paths(patterns: &[String], workspace: Option<&Path>) -> Result<Vec<PathBuf>> {
-    if patterns.len() > MAX_RESOURCES {
-        return Err(budget_error());
-    }
     let mut files = Vec::new();
     for pattern in patterns {
         let expanded = if let Some(rest) = pattern.strip_prefix("~/") {
@@ -775,9 +746,6 @@ fn paths(patterns: &[String], workspace: Option<&Path>) -> Result<Vec<PathBuf>> 
                     format!("cannot scan prompt resource: {error}"),
                 )
             })?;
-            if files.len() >= MAX_RESOURCES {
-                return Err(budget_error());
-            }
             if !path.is_file() {
                 tracing::warn!(path = %path.display(), "prompt resource match is not a readable file");
                 continue;
@@ -789,7 +757,7 @@ fn paths(patterns: &[String], workspace: Option<&Path>) -> Result<Vec<PathBuf>> 
     Ok(files)
 }
 
-fn read(path: &Path, remaining: &mut usize) -> Result<(String, CacheSource)> {
+fn read(path: &Path) -> Result<(String, CacheSource)> {
     let error = |error| {
         GatewayError::new(
             ErrorKind::Unavailable,
@@ -803,7 +771,7 @@ fn read(path: &Path, remaining: &mut usize) -> Result<(String, CacheSource)> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK);
     }
-    let file = options.open(path).map_err(error)?;
+    let mut file = options.open(path).map_err(error)?;
     let metadata = file.metadata().map_err(error)?;
     if !metadata.is_file() {
         return Err(GatewayError::new(
@@ -812,12 +780,7 @@ fn read(path: &Path, remaining: &mut usize) -> Result<(String, CacheSource)> {
         ));
     }
     let mut content = String::new();
-    file.take(*remaining as u64 + 1)
-        .read_to_string(&mut content)
-        .map_err(error)?;
-    *remaining = remaining
-        .checked_sub(content.len())
-        .ok_or_else(budget_error)?;
+    file.read_to_string(&mut content).map_err(error)?;
     let source = CacheSource {
         path: path.to_string_lossy().into_owned(),
         mtime: metadata.modified().ok().map(|time| {
@@ -844,13 +807,6 @@ fn cache_part(label: String, text: &str, source: Option<CacheSource>) -> CachePa
         chars: text.chars().count(),
         source,
     }
-}
-
-fn budget_error() -> GatewayError {
-    GatewayError::new(
-        ErrorKind::Overloaded,
-        "agent system prompt resources exceed their budget",
-    )
 }
 
 fn resource_paths(parts: &[CachePart], prefix: &str) -> Arc<[String]> {

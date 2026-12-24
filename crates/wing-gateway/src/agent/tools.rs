@@ -5,7 +5,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use futures_util::{FutureExt, StreamExt, stream};
+use futures_util::{FutureExt, future::join_all};
 use serde_json::{Value, json};
 use tokio::{
     sync::{Mutex as AsyncMutex, oneshot},
@@ -28,7 +28,6 @@ use super::{
     history::{Journal, event, identified, media_value, message_record, object, retryable_write},
 };
 
-const TOOL_CONCURRENCY: usize = 16;
 const INTERRUPTED: &str = "Tool call interrupted by user.";
 const ASK_CANCEL: &str = "__wing_ask_cancelled__";
 
@@ -64,11 +63,6 @@ impl Invocation {
             })?;
             while let Some(result) = jobs.try_join_next() {
                 self.check_job(result);
-            }
-            if jobs.len() >= 16 {
-                let error = GatewayError::new(ErrorKind::Overloaded, "tool event queue is full");
-                self.remember(&error);
-                return Err(error);
             }
             jobs.spawn(async move {
                 let _ = tx.send(job.await);
@@ -216,12 +210,12 @@ impl Invocation {
                 "Ask tool call ID does not match invocation",
             ));
         }
-        if request.timeout > std::time::Duration::from_secs(86_400) {
-            return Err(GatewayError::new(
+        let representable = Instant::now().checked_add(request.timeout).ok_or_else(|| {
+            GatewayError::new(
                 ErrorKind::InvalidInput,
-                "Ask timeout out of range",
-            ));
-        }
+                "Ask deadline cannot be represented",
+            )
+        })?;
         let (tx, mut rx) = oneshot::channel();
         {
             let mut waiters = self.control.waiters.lock().unwrap();
@@ -252,7 +246,9 @@ impl Invocation {
         let committed = self
             .journal
             .publish_fact(ask, &cancel, || {
-                let deadline = Instant::now() + request.timeout;
+                let deadline = Instant::now()
+                    .checked_add(request.timeout)
+                    .unwrap_or(representable);
                 if let Some(waiter) = self
                     .control
                     .waiters
@@ -495,21 +491,12 @@ impl Runtime {
         generation: &AgentSettings,
         cancel: &CancellationToken,
     ) -> Vec<Execution> {
-        let mut executions: Vec<_> = stream::iter((0..calls.len()).map(|index| async move {
-            (
-                index,
-                self.execute_tool(context, &calls[index], generation, cancel)
-                    .await,
-            )
-        }))
-        .buffer_unordered(TOOL_CONCURRENCY)
-        .collect()
-        .await;
-        executions.sort_unstable_by_key(|(index, _)| *index);
-        executions
-            .into_iter()
-            .map(|(_, execution)| execution)
-            .collect()
+        join_all(
+            calls
+                .iter()
+                .map(|call| self.execute_tool(context, call, generation, cancel)),
+        )
+        .await
     }
 
     async fn execute_tool(
@@ -546,26 +533,17 @@ impl Runtime {
             }
             Err(reason) => Execution::rejected(reason),
         };
-        let media = &execution.output.media;
-        if media.len() > 16
-            || media.iter().any(|m| {
-                m.id.len() > 256
-                    || m.mime.len() > 256
-                    || m.name.as_ref().is_some_and(|name| name.len() > 1024)
-            })
-        {
-            execution.output.media.clear();
-            execution.failure.get_or_insert_with(|| {
-                GatewayError::new(
-                    ErrorKind::Overloaded,
-                    "tool returned too many or oversized media references",
-                )
-            });
-        }
         let content = std::mem::take(&mut execution.output.content);
-        let bounded = self.limit_tool_result(context, content).await;
-        execution.output.content = bounded.live;
-        execution.record_content = bounded.record;
+        match self.prepare_tool_result(context, content).await {
+            Ok((live, record)) => {
+                execution.output.content = live;
+                execution.record_content = record;
+            }
+            Err(error) => {
+                execution.output.content = format!("Tool result could not be prepared: {error}");
+                execution.failure.get_or_insert(error);
+            }
+        }
         for event in [
             execution.result_event(context, model, call),
             execution.turn_event(context, call),

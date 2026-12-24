@@ -1280,25 +1280,49 @@ fn assert_last_cache_marker(body: &Value) {
     assert_eq!(marked, [messages.len() - 1]);
 }
 
+struct PausedResources {
+    entered: Notify,
+}
+
+#[async_trait]
+impl crate::boundary::config::ResourceSource for PausedResources {
+    type Resources = config::Resources;
+
+    async fn load_resources(
+        self: Arc<Self>,
+        _: Option<PathBuf>,
+        _: Vec<String>,
+        _: Vec<String>,
+    ) -> Result<Self::Resources> {
+        self.entered.notify_one();
+        std::future::pending().await
+    }
+}
+
 async fn cancel_preparing_configuration(runtime: &mut Runtime, mut settings: AgentSettings) {
     settings.append_system_prompt = Some("uninstalled".into());
-    let workers = runtime.factory.workers.clone();
-    let busy = workers.acquire_many_owned(2).await.unwrap();
+    let gate = Arc::new(PausedResources {
+        entered: Notify::new(),
+    });
+    let source = runtime.factory.resources.replace(gate.clone());
     let control = runtime.control.clone();
     let previous = control.request_snapshot().unwrap();
     let cancel = CancellationToken::new();
     {
         let mut preparation =
             Box::pin(runtime.refresh_request_configuration(Some(settings), &cancel));
-        assert!(futures_util::poll!(&mut preparation).is_pending());
+        tokio::select! {
+            () = gate.entered.notified() => {},
+            result = &mut preparation => panic!("preparation did not reach resource loading: {result:?}"),
+        }
         cancel.cancel();
         assert_eq!(preparation.await.unwrap_err().kind, ErrorKind::Cancelled);
     }
+    runtime.factory.resources = source;
     assert!(Arc::ptr_eq(
         &control.request_snapshot().unwrap().prefix.messages,
         &previous.prefix.messages
     ));
-    drop(busy);
     runtime
         .refresh_request_configuration(None, &CancellationToken::new())
         .await

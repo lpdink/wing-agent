@@ -25,8 +25,6 @@ use super::{
     stream::transport_retry_fields,
 };
 
-const MAX_ASIDES: usize = 64;
-const MAX_QUESTION_BYTES: usize = 16 * 1024 * 1024;
 const BTW: &str = "btw";
 
 /// Process-local counters for the BASE `btw`, `dream` and `other` metric labels.
@@ -89,12 +87,6 @@ impl Admission {
             .is_some_and(|ids| ids.contains(&context.request_id))
         {
             return Err(invalid("request_id already in flight for an aside"));
-        }
-        if active.values().map(Vec::len).sum::<usize>() >= MAX_ASIDES {
-            return Err(GatewayError::new(
-                ErrorKind::Overloaded,
-                "aside admission is full",
-            ));
         }
         active
             .entry(context.session_id.clone())
@@ -214,12 +206,6 @@ pub(super) async fn run(
     if question.is_empty() {
         return Err(invalid("aside question must not be empty"));
     }
-    if question.len() > MAX_QUESTION_BYTES {
-        return Err(GatewayError::new(
-            ErrorKind::Overloaded,
-            "aside question exceeds its byte limit",
-        ));
-    }
     if !valid_id(&context.request_id) {
         return Err(invalid(
             "request_id must be 1–64 ASCII letters, digits, underscores or hyphens",
@@ -312,7 +298,7 @@ async fn finish(
     let request_id = events.context.request_id.clone();
     let event_model = model.clone();
     let display_usage = usage.clone();
-    let output = compute(&factory.workers, &CancellationToken::new(), move || {
+    let output = compute(&CancellationToken::new(), move || {
         render(
             generation.blocks,
             display_usage,

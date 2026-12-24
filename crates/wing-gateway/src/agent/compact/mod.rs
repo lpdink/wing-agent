@@ -17,7 +17,7 @@ use std::{
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::{sync::Semaphore, task::JoinHandle};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::provider::token_count::{RECEIPT_KEYS, TokenCount, USAGE_KEYS};
@@ -42,10 +42,6 @@ use super::{
 const AUX_KEY: &str = "pending_compact";
 const AUX_WRITE_GUARD: &str = "pending_compact_write";
 pub(super) const AUX_APPLY_GUARD: &str = "pending_compact_apply";
-const MAX_COMPACT_BYTES: usize = 16 * 1024 * 1024;
-const MAX_AUX_FIELD_BYTES: usize = 1024;
-static BACKGROUND_SLOTS: Semaphore = Semaphore::const_new(8);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefreshCause {
     Compaction,
@@ -176,8 +172,6 @@ struct Candidate {
     timestamp: String,
     #[serde(skip)]
     cut: Option<usize>,
-    #[serde(skip)]
-    memory: Option<Arc<history::Lease>>,
 }
 
 impl Candidate {
@@ -185,31 +179,9 @@ impl Candidate {
         identity::candidate_id(&self.start_uuid, &self.end_uuid, &self.timestamp)
     }
 
-    fn reserve_memory(&mut self) -> Result<()> {
-        if self.memory.is_none() {
-            let count_bytes = self.usage.as_ref().map_or(0, |usage| {
-                USAGE_KEYS
-                    .iter()
-                    .filter_map(|key| usage.get(*key))
-                    .map(TokenCount::storage_bytes)
-                    .sum::<usize>()
-            });
-            let bytes = self
-                .compact_content
-                .capacity()
-                .saturating_add(1024 + count_bytes);
-            self.memory = Some(Arc::new(history::hold_pending(bytes.saturating_mul(2))?));
-        }
-        Ok(())
-    }
-
     fn stable_fields(&self) -> bool {
         !self.start_uuid.is_empty()
             && !self.end_uuid.is_empty()
-            && [&self.start_uuid, &self.end_uuid, &self.timestamp]
-                .iter()
-                .all(|value| value.len() <= MAX_AUX_FIELD_BYTES)
-            && self.compact_content.len() <= MAX_COMPACT_BYTES
             && self.usage.as_ref().is_none_or(|usage| {
                 USAGE_KEYS.iter().all(|field| {
                     usage
@@ -264,7 +236,6 @@ impl Drop for Job {
 pub(super) struct Compaction {
     pub(super) owner: Option<Arc<dyn HistoryOwner>>,
     pending: Option<Candidate>,
-    deferred_pending: Option<Uuid>,
     applied_cleanup: Option<String>,
     job: Option<Job>,
     reported_failure: Arc<AtomicBool>,
@@ -302,7 +273,6 @@ impl Compaction {
         let retired = self.retired();
         self.epoch = Some(journal.aux_owner.advance(&writes));
         self.pending = None;
-        self.deferred_pending = None;
         self.applied_cleanup = None;
         if retired {
             self.aux_uncertain = false;
@@ -361,9 +331,6 @@ impl Compaction {
                     tracing::warn!(%error, "pending compaction remains fenced in the recovered window");
                 }
                 check_cancel(cancel)?;
-            } else if let Err(error) = candidate.reserve_memory() {
-                self.deferred_pending = Some(candidate.id());
-                tracing::warn!(%error, "pending compaction is waiting for memory capacity");
             } else {
                 candidate.cut = Some(cut);
                 self.pending = Some(candidate);
@@ -383,7 +350,7 @@ impl Compaction {
 }
 
 async fn decode_candidate(data: Document, cancel: &CancellationToken) -> Result<Option<Candidate>> {
-    history::compute_bulk(cancel, move || {
+    history::compute(cancel, move || {
         Ok(Candidate::deserialize(Value::Object(data))
             .ok()
             .filter(Candidate::stable_fields))
@@ -577,7 +544,7 @@ impl Runtime {
         let mut history = history;
         let records = std::mem::take(&mut history.messages);
         let system = self.prompt.message();
-        let (records, prefix, estimate) = history::compute_bulk(cancel, move || {
+        let (records, prefix, estimate) = history::compute(cancel, move || {
             let (prefix, estimate) = project(&records, Some(system))?;
             Ok((records, prefix, estimate))
         })
@@ -607,7 +574,7 @@ impl Runtime {
                 )
                 .await?;
         }
-        self.journal.install_recovered(&mut history).await;
+        self.journal.install_recovered(&history).await;
         self.window = window;
         self.declared_tools = self.tools.clone();
         self.install_prefix(prefix.into());
@@ -849,7 +816,6 @@ impl Runtime {
             .pending
             .as_ref()
             .map(Candidate::id)
-            .or(self.compaction.deferred_pending)
             .map(|id| id.to_string());
         if id.is_none() && !self.compaction.aux_uncertain {
             return Ok(());
@@ -882,46 +848,8 @@ impl Runtime {
         discard_guarded(log, id).await?;
         self.compaction.aux_uncertain = false;
         self.compaction.pending = None;
-        self.compaction.deferred_pending = None;
         self.compactor(context, "auto")
             .observe(CompactionSignal::Finished("discarded"));
-        Ok(())
-    }
-
-    async fn restore_deferred_candidate(
-        &mut self,
-        context: &RequestContext,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        let Some(expected) = self.compaction.deferred_pending else {
-            return Ok(());
-        };
-        let aux_owner = self.journal.aux_owner.clone();
-        let _writes = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(cancelled()),
-            writes = aux_owner.writes.lock() => writes,
-        };
-        if self.compaction.retired() {
-            return Ok(());
-        }
-        let Some(data) = self.journal.log().read_aux(AUX_KEY, cancel).await? else {
-            self.compaction.deferred_pending = None;
-            return Ok(());
-        };
-        let Some(mut candidate) = decode_candidate(data, cancel)
-            .await?
-            .filter(|candidate| candidate.id() == expected)
-        else {
-            self.compaction.deferred_pending = None;
-            return Ok(());
-        };
-        if let Err(error) = candidate.reserve_memory() {
-            self.background_failed(context, &error);
-        } else {
-            self.compaction.pending = Some(candidate);
-            self.compaction.deferred_pending = None;
-        }
         Ok(())
     }
 
@@ -954,7 +882,6 @@ impl Runtime {
         if self.compaction.aux_uncertain || self.compaction.retired() {
             return Ok(None);
         }
-        self.restore_deferred_candidate(context, cancel).await?;
         let Some(candidate) = &self.compaction.pending else {
             return Ok(None);
         };
@@ -992,7 +919,6 @@ impl Runtime {
         mode: &'static str,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let _admission = history::admit_rewrite()?;
         let manual = mode == "manual";
         let compactor = self.compactor(context, mode);
         let model = candidate
@@ -1013,7 +939,7 @@ impl Runtime {
         let id = candidate.id().to_string();
         let system = self.prompt.message();
         let retained = self.window.records[cut..].to_vec();
-        let rewrite = history::compute_bulk(cancel, move || {
+        let rewrite = history::compute(cancel, move || {
             rewrite(candidate, &retained, input, system, manual)
         })
         .await?;
@@ -1086,18 +1012,6 @@ impl Runtime {
         just_compacted: bool,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        self.prepare_window_with_slots(context, just_compacted, cancel, &BACKGROUND_SLOTS)
-            .await
-    }
-
-    #[cfg(test)]
-    pub(in crate::agent) async fn prepare_window_with_slots(
-        &mut self,
-        context: &RequestContext,
-        just_compacted: bool,
-        cancel: &CancellationToken,
-        slots: &'static Semaphore,
-    ) -> Result<()> {
         let lease = self
             .factory
             .deps
@@ -1105,7 +1019,7 @@ impl Runtime {
             .clone()
             .prepare_model(&self.settings.model, cancel)
             .await?;
-        self.prepare_window_using(context, just_compacted, cancel, slots, lease)
+        self.prepare_window_using(context, just_compacted, cancel, lease)
             .await
     }
 
@@ -1116,7 +1030,7 @@ impl Runtime {
         cancel: &CancellationToken,
         lease: Arc<dyn ModelLease>,
     ) -> Result<()> {
-        self.prepare_window_using(context, just_compacted, cancel, &BACKGROUND_SLOTS, lease)
+        self.prepare_window_using(context, just_compacted, cancel, lease)
             .await
     }
 
@@ -1125,7 +1039,6 @@ impl Runtime {
         context: &RequestContext,
         just_compacted: bool,
         cancel: &CancellationToken,
-        slots: &'static Semaphore,
         lease: Arc<dyn ModelLease>,
     ) -> Result<()> {
         check_cancel(cancel)?;
@@ -1157,7 +1070,6 @@ impl Runtime {
             return Ok(());
         }
         if self.compaction.pending.is_some()
-            || self.compaction.deferred_pending.is_some()
             || self.compaction.job.is_some()
             || self.compaction.retired()
             || window == 0
@@ -1169,16 +1081,6 @@ impl Runtime {
         if cut == 0 {
             return Ok(());
         }
-        let Ok(slot) = slots.try_acquire() else {
-            self.background_failed(
-                context,
-                &GatewayError::new(
-                    ErrorKind::Overloaded,
-                    "background compaction capacity exhausted",
-                ),
-            );
-            return Ok(());
-        };
         let mut plan = self.plan_compaction(cut, None)?;
         plan.lease = Some(lease);
         let compactor = self.compactor(context, "auto");
@@ -1198,7 +1100,6 @@ impl Runtime {
         use tracing::Instrument;
         let task = tokio::spawn(
             async move {
-                let _slot = slot;
                 let result = compactor.prepare_pending(plan, &child).await;
                 match &result {
                     Ok(_) => reported_failure.store(false, Ordering::Release),
@@ -1341,7 +1242,6 @@ impl Runtime {
             .await
             .map_err(|error| match error.kind {
                 ErrorKind::InvalidInput | ErrorKind::Cancelled | ErrorKind::TimedOut => error,
-                _ if error.code() == Some("agent_history_capacity") => error,
                 _ => {
                     let mut failure = GatewayError::new(ErrorKind::Internal, "compact failed");
                     failure.source = Some(error.into());
