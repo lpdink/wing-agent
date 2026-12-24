@@ -103,6 +103,12 @@ async fn anchored_census_distinguishes_an_unreaped_zombie_from_a_live_member() {
     if let Some(handle) = &group.handle {
         assert!(signal_fd(handle, 0, PIDFD_SIGNAL_PROCESS_GROUP).unwrap());
     }
-    assert!(group.is_empty().await.unwrap());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !group.is_empty().await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     child.wait().await.unwrap();
 }

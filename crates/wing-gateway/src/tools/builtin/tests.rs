@@ -230,7 +230,11 @@ impl SpillStore for Spills {
             .prefix("spill-")
             .suffix(".txt")
             .tempfile_in(&self.path)
-            .unwrap()
+            .map_err(|io| {
+                let mut error = failure(ErrorKind::Unavailable, io.to_string());
+                error.source = Some(io.into());
+                error
+            })?
             .into_parts();
         Ok(Box::new(Spill {
             path,

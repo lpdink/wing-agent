@@ -562,7 +562,24 @@ impl Capture {
             self.head = buffered[..prefix(&buffered, keep)].into();
             match cancellable_spill(spills.open(cancel), cancel).await {
                 Ok(writer) => self.writer = Some(writer),
-                Err(error) => self.spill_error = Some(error.to_string()),
+                Err(error) => {
+                    let blocked = error
+                        .source
+                        .as_ref()
+                        .and_then(|source| source.downcast_ref::<std::io::Error>())
+                        .is_some_and(|error| {
+                            matches!(
+                                error.kind(),
+                                std::io::ErrorKind::AlreadyExists
+                                    | std::io::ErrorKind::NotADirectory
+                            )
+                        });
+                    if blocked {
+                        tracing::warn!(%error, "Bash spill directory is blocked");
+                    } else {
+                        self.spill_error = Some(error.to_string());
+                    }
+                }
             }
             self.write(&buffered, cancel).await;
             return;
@@ -608,10 +625,6 @@ impl Capture {
             }
             return (self.head, None);
         }
-        let failed = |detail: &str| {
-            tracing::warn!(%detail, "could not save truncated Bash output");
-            ("full result could not be saved to disk.".to_owned(), None)
-        };
         let (note, path) = match self.writer.take() {
             Some(writer) => match bounded_spill(writer.finish()).await {
                 Ok(report) => {
@@ -628,9 +641,20 @@ impl Capture {
                         Some(report.path),
                     )
                 }
-                Err(error) => failed(&error.to_string()),
+                Err(error) => (
+                    format!("full result could not be saved to disk. Spill error: {error}"),
+                    None,
+                ),
             },
-            None => failed(self.spill_error.as_deref().unwrap_or("spill unavailable")),
+            None => (
+                match self.spill_error {
+                    Some(error) => {
+                        format!("full result could not be saved to disk. Spill error: {error}")
+                    }
+                    None => "full result could not be saved to disk.".into(),
+                },
+                None,
+            ),
         };
         let note = match self.pipe_error {
             Some(error) => format!("stream cut off after {} chars: {error}; {note}", self.chars),

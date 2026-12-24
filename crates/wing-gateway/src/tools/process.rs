@@ -59,17 +59,9 @@ pub(super) enum Scan {
 }
 
 pub(super) async fn live_members(owner: Members, signal: Option<i32>) -> io::Result<usize> {
-    scan_until_stable(move || scan_members(owner, signal)).await
-}
-
-async fn scan_until_stable(
-    scan: impl Fn() -> io::Result<Scan> + Send + Sync + 'static,
-) -> io::Result<usize> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-    let scan = std::sync::Arc::new(scan);
     loop {
-        let check = scan.clone();
-        let scan = tokio::task::spawn_blocking(move || check())
+        let scan = tokio::task::spawn_blocking(move || scan_members(owner, signal))
             .await
             .map_err(io::Error::other)??;
         match scan {
@@ -192,37 +184,11 @@ pub(super) fn verify_membership(owner: Members) -> io::Result<()> {
 #[cfg(target_os = "linux")]
 fn scan_members(owner: Members, signal: Option<i32>) -> io::Result<Scan> {
     verify_proc_view()?;
-    // Taking a second fork count prevents a parent exit from hiding a newly born child.
-    let generation = fork_count()?;
-    let mut live = 0;
-    for entry in std::fs::read_dir("/proc")? {
-        let Some(pid) = entry?
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<i32>().ok())
-        else {
-            continue;
-        };
-        if !linux_member(pid, owner)? {
-            continue;
-        }
-        if let Some(signal) = signal {
-            signal_member(pid, owner, signal)?;
-        }
-        live += 1;
-    }
-    confirm_empty(live, generation, fork_count)
-}
-
-#[cfg(target_os = "linux")]
-fn scan_anchored_group(id: i32, handle: &OwnedFd) -> io::Result<Scan> {
-    if !signal_fd(handle, 0, PIDFD_SIGNAL_PROCESS_GROUP)? {
-        return Ok(Scan::Count(0));
-    }
-    verify_proc_view()?;
     let proc = std::fs::File::open("/proc")?;
     let mut entries = [0u8; 32 * 1024];
+    // A child born during enumeration can inherit membership after its parent was observed dead.
     let generation = fork_count()?;
+    let mut live = 0;
     loop {
         let size = unsafe {
             libc::syscall(
@@ -242,18 +208,14 @@ fn scan_anchored_group(id: i32, handle: &OwnedFd) -> io::Result<Scan> {
         if size == 0 {
             break;
         }
-        if group_in_entries(&entries[..size as usize], id)? {
-            return Ok(Scan::Count(1));
-        }
+        live += scan_entries(&entries[..size as usize], owner, signal)?;
     }
-    if !signal_fd(handle, 0, PIDFD_SIGNAL_PROCESS_GROUP)? {
-        return Ok(Scan::Count(0));
-    }
-    confirm_empty(0, generation, fork_count)
+    confirm_empty(live, generation, fork_count)
 }
 
 #[cfg(target_os = "linux")]
-fn group_in_entries(mut entries: &[u8], id: i32) -> io::Result<bool> {
+fn scan_entries(mut entries: &[u8], owner: Members, signal: Option<i32>) -> io::Result<usize> {
+    let mut live = 0;
     // linux_dirent64 stores reclen at byte 16 and its NUL-terminated name at byte 19.
     while let Some([lo, hi, _]) = entries.get(16..19) {
         let size = u16::from_ne_bytes([*lo, *hi]) as usize;
@@ -261,18 +223,21 @@ fn group_in_entries(mut entries: &[u8], id: i32) -> io::Result<bool> {
             return Err(bad_stat());
         }
         let name = &entries[19..size];
-        let name = name.split(|byte| *byte == 0).next();
-        if let Ok(pid) = proc_number(name)
-            && linux_member(pid, Members::Group(id))?
+        let end = memchr::memchr(0, name).ok_or_else(bad_stat)?;
+        if let Ok(pid) = proc_number(Some(&name[..end]))
+            && linux_member(pid, owner)?
         {
-            return Ok(true);
+            if let Some(signal) = signal {
+                signal_member(pid, owner, signal)?;
+            }
+            live += 1;
         }
         entries = &entries[size..];
     }
     if !entries.is_empty() {
         return Err(bad_stat());
     }
-    Ok(false)
+    Ok(live)
 }
 
 #[cfg(target_os = "linux")]
@@ -408,11 +373,18 @@ impl Group {
     pub(super) async fn is_empty(&self) -> io::Result<bool> {
         #[cfg(target_os = "linux")]
         if let Some(handle) = &self.handle {
-            let id = self.id;
-            let handle = handle.try_clone()?;
-            return scan_until_stable(move || scan_anchored_group(id, &handle))
+            if !signal_fd(handle, 0, PIDFD_SIGNAL_PROCESS_GROUP)? {
+                return Ok(true);
+            }
+            let owner = Members::Group(self.id);
+            let scan = tokio::task::spawn_blocking(move || scan_members(owner, None))
                 .await
-                .map(|count| count == 0);
+                .map_err(io::Error::other)?;
+            if !signal_fd(handle, 0, PIDFD_SIGNAL_PROCESS_GROUP)? {
+                return Ok(true);
+            }
+            // An invalidated census is still pending. The caller owns the overall cleanup deadline.
+            return scan.map(|scan| matches!(scan, Scan::Count(0)));
         }
         live_members(Members::Group(self.id), None)
             .await
