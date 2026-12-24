@@ -24,7 +24,9 @@ use crate::boundary::{
 use super::{
     CallObservation, FailureClass, ProviderFrame, RetryDelivery, RetryNotice, RetryPolicy,
     budget::ResponseBudget,
-    decode::{Attempt, Pending, Progress, anthropic_input, parse_response},
+    decode::{
+        Attempt, Pending, Progress, UsagePatch, anthropic_input, parse_response, usage_patch,
+    },
     observe::Observation,
     wire::Payload,
 };
@@ -345,6 +347,11 @@ impl Transport {
                     return Err(Failure::protocol("invalid upstream JSON response"));
                 }
                 let mut state = Attempt::default();
+                if parsed["usage"].is_object() {
+                    let usage = usage_patch(raw, anthropic, false)
+                        .map_err(|_| Failure::protocol("invalid upstream token count"))?;
+                    state.record_usage(usage, anthropic)?;
+                }
                 state.sync(&parsed, raw, anthropic, &decode_budget)?;
                 if let Some(error) = event_failure("", &parsed) {
                     tracing::warn!(detail = %error.error.detail, "upstream sent an error in a successful model response");
@@ -541,7 +548,10 @@ fn completed_call(
 }
 
 fn has_usage(usage: &crate::boundary::provider::Usage) -> bool {
-    usage.prompt_tokens != 0 || usage.completion_tokens != 0 || usage.cached_tokens != 0
+    usage.prompt_tokens != 0
+        || usage.completion_tokens != 0
+        || usage.cached_tokens != 0
+        || usage.exact_counts.iter().any(Option::is_some)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1054,7 +1064,13 @@ async fn stream_response(
         } else {
             parse()
         }?;
-        let Some((data, kind, initial)) = parsed else {
+        let Some(ParsedEvent {
+            data,
+            kind,
+            initial,
+            usage,
+        }) = parsed
+        else {
             continue;
         };
         if anthropic && kind == "message_stop" {
@@ -1063,14 +1079,14 @@ async fn stream_response(
         let mut frames = Vec::new();
         let finals = {
             let mut state = call.progress.0.lock().expect("model progress lock");
-            let usage = &data["usage"];
             let report_usage = if anthropic {
-                kind == "message_delta" && usage.is_object()
+                kind == "message_delta" && data["usage"].is_object()
             } else {
-                usage["prompt_tokens"].is_u64()
-                    || usage["completion_tokens"].is_u64()
-                    || usage["prompt_tokens_details"]["cached_tokens"].is_u64()
+                usage.has_counts()
             };
+            if usage.has_counts() {
+                state.record_usage(usage, anthropic)?;
+            }
             let (max_frames, carried) = state
                 .estimate_delta(anthropic, &kind, &data)
                 .ok_or_else(progress_limit)?;
@@ -1165,10 +1181,14 @@ fn safe_model_label(model: &str) -> String {
     model.chars().flat_map(char::escape_debug).collect()
 }
 
-fn parse_event(
-    event: Event,
-    anthropic: bool,
-) -> AttemptResult<Option<(Value, String, Option<Pending>)>> {
+struct ParsedEvent {
+    data: Value,
+    kind: String,
+    initial: Option<Pending>,
+    usage: UsagePatch,
+}
+
+fn parse_event(event: Event, anthropic: bool) -> AttemptResult<Option<ParsedEvent>> {
     let Ok(data) = parse_response(&event.data, anthropic, true) else {
         if event.kind == "error" {
             return Err(Failure::protocol("upstream model error event"));
@@ -1195,7 +1215,21 @@ fn parse_event(
     } else {
         None
     };
-    Ok(Some((data, kind, initial)))
+    let start = anthropic && kind == "message_start";
+    let usage = if (start && data["message"]["usage"].is_object())
+        || (!start && data["usage"].is_object())
+    {
+        usage_patch(&event.data, anthropic, start)
+            .map_err(|_| Failure::protocol("invalid upstream token count"))?
+    } else {
+        UsagePatch::default()
+    };
+    Ok(Some(ParsedEvent {
+        data,
+        kind,
+        initial,
+        usage,
+    }))
 }
 
 fn add_user_agent(headers: &mut HeaderMap, preset: &str) -> Result<()> {

@@ -199,6 +199,13 @@ fn parse(bytes: &[u8]) -> Result<(Option<Document>, bool)> {
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok((None, true));
     }
+    if memchr::memmem::find(bytes, b"compact_done").is_some() {
+        match crate::provider::token_count::decode_report(bytes) {
+            Ok(Some(report)) => return Ok((Some(report), false)),
+            Ok(None) => (),
+            Err(_) => return Ok((None, false)),
+        }
+    }
     Ok((json::decode(bytes)?, false))
 }
 

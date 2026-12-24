@@ -6,7 +6,7 @@ use tokio::sync::{Mutex, Notify};
 
 use crate::boundary::{CancellationToken, Result, storage::Database};
 
-use super::{cancelled, query, sql};
+use super::{cancelled, query, sql, sqlite_count};
 
 const PAGE: i64 = 128;
 const COLUMNS: &str = "day, session_id, provider, model, tool_name, llm_calls, tool_calls,
@@ -35,11 +35,11 @@ pub(super) struct Cell<'a> {
     pub tool_errors: i64,
     pub user_messages: i64,
     pub human_messages: i64,
-    pub prompt_tokens: i64,
-    pub completion_tokens: i64,
-    pub cached_tokens: i64,
-    pub llm_time_ms: i64,
-    pub tool_time_ms: i64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+    pub llm_time_ms: u64,
+    pub tool_time_ms: u64,
 }
 
 pub(super) fn upsert_values() -> String {
@@ -56,8 +56,8 @@ impl Cell<'_> {
             ":model": self.model, ":tool": self.tool_name, ":llm_calls": self.llm_calls,
             ":tool_calls": self.tool_calls, ":tool_errors": self.tool_errors,
             ":messages": self.user_messages, ":humans": self.human_messages,
-            ":prompt": self.prompt_tokens, ":completion": self.completion_tokens,
-            ":cached": self.cached_tokens, ":llm_time": self.llm_time_ms, ":tool_time": self.tool_time_ms,
+            ":prompt": sqlite_count(self.prompt_tokens)?, ":completion": sqlite_count(self.completion_tokens)?,
+            ":cached": sqlite_count(self.cached_tokens)?, ":llm_time": sqlite_count(self.llm_time_ms)?, ":tool_time": sqlite_count(self.tool_time_ms)?,
         })?;
         if changed != 1 {
             return Err(rusqlite::Error::StatementChangedRows(changed));

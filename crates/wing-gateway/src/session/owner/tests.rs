@@ -1494,7 +1494,7 @@ async fn updates_validate_and_persist_effective_model_and_title() {
             .compact(context("identity", "compact-1"), None, &f.cancel)
             .await
             .unwrap(),
-        (7, 3)
+        object(json!({"original_tokens":7,"compressed_tokens":3}))
     );
     sessions.shutdown().await.unwrap();
 }

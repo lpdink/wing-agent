@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
+use crate::provider::token_count::TokenCount;
 
 fn start_anthropic(index: u32, id: &str, input: &str) -> String {
     format!(
@@ -901,4 +902,102 @@ async fn terminal_diagnostic_keeps_short_provider_reason_and_hides_transport_sec
         );
     }
     assert!(server.seen.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn token_counts_preserve_both_protocols_and_replace_only_reported_fields() {
+    let wide = format!("1{}", "0".repeat(309));
+    for anthropic in [false, true] {
+        let extra = if anthropic { 12 } else { 0 };
+        let exact = TokenCount::from_provider(
+            &serde_json::value::RawValue::from_string(wide.clone()).unwrap(),
+        )
+        .unwrap();
+        let expected = exact
+            .add(&TokenCount::from_unsigned(extra), &TokenCount::default())
+            .unwrap();
+        let (sync, stream) = if anthropic {
+            (
+                format!(
+                    r#"{{"content":[{{"type":"text","text":"body"}}],"usage":{{"input_tokens":{wide},"output_tokens":7,"cache_creation_input_tokens":5,"cache_read_input_tokens":7}}}}"#
+                ),
+                Reply::sse([
+                    format!(
+                        "data: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"input_tokens\":{wide},\"cache_creation_input_tokens\":5,\"cache_read_input_tokens\":7}}}}}}\n\n"
+                    ),
+                    event(
+                        json!({"type":"content_block_start","content_block":{"type":"text","text":"body"}}),
+                    ),
+                    event(json!({"type":"message_delta","usage":{"output_tokens":7}})),
+                    event(json!({"type":"message_stop"})),
+                ]),
+            )
+        } else {
+            (
+                format!(
+                    r#"{{"choices":[{{"message":{{"content":"body"}}}}],"usage":{{"prompt_tokens":{wide},"completion_tokens":7}}}}"#
+                ),
+                Reply::sse([
+                    delta(json!({"content":"body"})),
+                    format!(
+                        "data: {{\"usage\":{{\"prompt_tokens\":{wide},\"completion_tokens\":7}}}}\n\n"
+                    ),
+                    event(json!({"usage":{"prompt_tokens_details":{"cached_tokens":0}}})),
+                    stop("stop"),
+                    "data: [DONE]\n\n".into(),
+                ]),
+            )
+        };
+        let sync = Reply {
+            chunks: vec![Bytes::from(sync)],
+            ..Reply::json(Value::Null, 200)
+        };
+        let mut server = Server::start([sync, stream]).await;
+        let protocol = if anthropic {
+            Protocol::Anthropic
+        } else {
+            Protocol::OpenAi
+        };
+        let provider = managed(config(&server.url(""), protocol, json!({"max_retries":0})));
+        for streaming in [false, true] {
+            let mut request = request("wide", vec![]);
+            request.stream = streaming;
+            let mut call = start(&provider, request, CancellationToken::new()).await;
+            let mut updates = 0;
+            loop {
+                match next(&mut call).await.unwrap().unwrap() {
+                    ModelFrame::Usage(usage) => {
+                        assert_eq!(usage.token_count(0), expected);
+                        assert_eq!(usage.token_count(1).as_u64(), Some(7));
+                        updates += 1;
+                    }
+                    ModelFrame::Completed { blocks, usage, .. } => {
+                        assert_eq!(usage.token_count(0), expected);
+                        assert_eq!(usage.token_count(1).as_u64(), Some(7));
+                        assert_eq!(
+                            usage.token_count(2).as_u64(),
+                            Some(if anthropic { 7 } else { 0 })
+                        );
+                        assert!(
+                            matches!(blocks.as_slice(), [ContentBlock::Text(text)] if text == "body")
+                        );
+                        break;
+                    }
+                    _ => (),
+                }
+            }
+            assert_eq!(
+                updates,
+                if !streaming {
+                    0
+                } else if anthropic {
+                    1
+                } else {
+                    2
+                }
+            );
+            server.seen().await;
+        }
+        provider.shutdown.shutdown().await.unwrap();
+    }
 }

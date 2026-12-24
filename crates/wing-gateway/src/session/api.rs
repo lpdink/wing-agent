@@ -175,7 +175,7 @@ pub trait SessionHttp: SessionPort {
         context: RequestContext,
         instruction: Option<String>,
         cancel: &CancellationToken,
-    ) -> Result<(i64, i64)>;
+    ) -> Result<Document>;
     async fn aside(
         &self,
         context: RequestContext,

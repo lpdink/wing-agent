@@ -6,9 +6,13 @@ use std::{
 };
 
 use indexmap::IndexMap;
+use serde::de::Error as _;
 use serde_json::{Value, value::RawValue};
 
-use super::budget::{JSON_STRUCTURE_LIMIT, ResponseBudget, json_nodes};
+use super::{
+    budget::{JSON_STRUCTURE_LIMIT, ResponseBudget, json_nodes},
+    token_count::TokenCount,
+};
 
 use crate::boundary::{
     Document, Result,
@@ -38,8 +42,8 @@ pub(super) struct Attempt {
     pub(super) usage: Usage,
     pub(super) first: Option<Instant>,
     pub(super) usage_at: Option<Instant>,
-    anthropic_input: u64,
-    cache_creation: u64,
+    anthropic_input: TokenCount,
+    cache_creation: TokenCount,
 }
 
 const MAX_TOOL_BYTES: usize = 1 << 20;
@@ -274,17 +278,33 @@ pub(super) fn parse_response(
     streaming: bool,
 ) -> serde_json::Result<Value> {
     let result = serde_json::from_str(raw);
-    if result.is_ok() || !anthropic {
+    if result.is_ok() {
         return result;
     }
-    // Raw maps preserve serde's last-key selection without decoding inactive duplicate fields.
+    // Raw maps retain last-key selection when a protocol field needs its own decoder.
     let fields: RawObject<'_> = serde_json::from_str(raw)?;
     fields
         .into_iter()
         .map(|(key, value)| {
             let parsed = match key.as_str() {
-                "content_block" if streaming => parse_anthropic_block(value),
-                "content" if !streaming && value.get().starts_with('[') => {
+                "usage" if value.get().starts_with('{') => Ok(Value::Object(Document::new())),
+                "message" if anthropic && streaming && value.get().starts_with('{') => {
+                    let message: RawObject<'_> = serde_json::from_str(value.get())?;
+                    message
+                        .into_iter()
+                        .map(|(key, raw)| {
+                            let value = if key == "usage" && raw.get().starts_with('{') {
+                                Value::Object(Document::new())
+                            } else {
+                                serde_json::from_str(raw.get())?
+                            };
+                            Ok((key, value))
+                        })
+                        .collect::<serde_json::Result<Document>>()
+                        .map(Value::Object)
+                }
+                "content_block" if anthropic && streaming => parse_anthropic_block(value),
+                "content" if anthropic && !streaming && value.get().starts_with('[') => {
                     let blocks: Vec<&RawValue> = serde_json::from_str(value.get())?;
                     blocks
                         .into_iter()
@@ -298,6 +318,67 @@ pub(super) fn parse_response(
         })
         .collect::<serde_json::Result<Document>>()
         .map(Value::Object)
+}
+
+#[derive(Default)]
+pub(super) struct UsagePatch {
+    prompt: Option<TokenCount>,
+    completion: Option<TokenCount>,
+    cached: Option<TokenCount>,
+    creation: Option<TokenCount>,
+}
+
+pub(super) fn usage_patch(
+    raw: &str,
+    anthropic: bool,
+    start: bool,
+) -> serde_json::Result<UsagePatch> {
+    let raw = if start {
+        raw_field(raw, "message").and_then(|message| raw_field(message.get(), "usage"))
+    } else {
+        raw_field(raw, "usage")
+    };
+    let Some(raw) = raw.filter(|raw| raw.get().starts_with('{')) else {
+        return Ok(UsagePatch::default());
+    };
+    // Select the final member of duplicate usage keys just as the response map does.
+    let fields: RawObject<'_> = serde_json::from_str(raw.get())?;
+    let get = |key| fields.get(key).copied().filter(|raw| raw.get() != "null");
+    let count = |raw: Option<&RawValue>| {
+        raw.filter(|raw| raw.get() != "null")
+            .map(|raw| {
+                TokenCount::from_provider(raw)
+                    .ok_or_else(|| serde_json::Error::custom("invalid upstream token count"))
+            })
+            .transpose()
+    };
+    if anthropic {
+        Ok(UsagePatch {
+            prompt: count(get("input_tokens"))?,
+            completion: count(get("output_tokens"))?,
+            cached: count(get("cache_read_input_tokens"))?,
+            creation: count(get("cache_creation_input_tokens"))?,
+        })
+    } else {
+        Ok(UsagePatch {
+            prompt: count(get("prompt_tokens"))?,
+            completion: count(get("completion_tokens"))?,
+            cached: count(
+                get("prompt_tokens_details")
+                    .and_then(|details| raw_field(details.get(), "cached_tokens")),
+            )?,
+            creation: None,
+        })
+    }
+}
+
+impl UsagePatch {
+    pub(super) fn has_counts(&self) -> bool {
+        self.prompt.is_some()
+            || self.completion.is_some()
+            || self.cached.is_some()
+            || self.creation.is_some()
+    }
 }
 
 fn parse_anthropic_block(block: &RawValue) -> serde_json::Result<Value> {
@@ -635,35 +716,43 @@ impl Attempt {
         blocks
     }
 
-    fn openai_usage(&mut self, usage: &Value) {
-        self.usage.prompt_tokens = usage["prompt_tokens"]
-            .as_u64()
-            .unwrap_or(self.usage.prompt_tokens);
-        self.usage.completion_tokens = usage["completion_tokens"]
-            .as_u64()
-            .unwrap_or(self.usage.completion_tokens);
-        self.usage.cached_tokens = usage["prompt_tokens_details"]["cached_tokens"]
-            .as_u64()
-            .unwrap_or(self.usage.cached_tokens);
-    }
-
-    fn anthropic_usage(&mut self, usage: &Value) {
-        self.anthropic_input = usage["input_tokens"]
-            .as_u64()
-            .unwrap_or(self.anthropic_input);
-        self.cache_creation = usage["cache_creation_input_tokens"]
-            .as_u64()
-            .unwrap_or(self.cache_creation);
-        self.usage.completion_tokens = usage["output_tokens"]
-            .as_u64()
-            .unwrap_or(self.usage.completion_tokens);
-        self.usage.cached_tokens = usage["cache_read_input_tokens"]
-            .as_u64()
-            .unwrap_or(self.usage.cached_tokens);
-        self.usage.prompt_tokens = self
-            .anthropic_input
-            .saturating_add(self.cache_creation)
-            .saturating_add(self.usage.cached_tokens);
+    pub(super) fn record_usage(&mut self, patch: UsagePatch, anthropic: bool) -> Result<()> {
+        let UsagePatch {
+            prompt,
+            completion,
+            cached,
+            creation,
+        } = patch;
+        if let Some(count) = completion {
+            self.usage.set_token_count(1, count);
+        }
+        if let Some(count) = cached {
+            self.usage.set_token_count(2, count);
+        }
+        let prompt = if anthropic {
+            if let Some(count) = prompt {
+                self.anthropic_input = count;
+            }
+            if let Some(count) = creation {
+                self.cache_creation = count;
+            }
+            Some(
+                self.anthropic_input
+                    .add(&self.cache_creation, &self.usage.token_count(2))
+                    .ok_or_else(|| {
+                        crate::boundary::GatewayError::new(
+                            crate::boundary::ErrorKind::Overloaded,
+                            "upstream token total exceeds the precision limit",
+                        )
+                    })?,
+            )
+        } else {
+            prompt
+        };
+        if let Some(count) = prompt {
+            self.usage.set_token_count(0, count);
+        }
+        Ok(())
     }
 
     pub(super) fn sync(
@@ -674,7 +763,6 @@ impl Attempt {
         budget: &ResponseBudget,
     ) -> Result<()> {
         if anthropic {
-            self.anthropic_usage(&data["usage"]);
             self.usage.stop_reason = data["stop_reason"].as_str().map(str::to_owned);
             let inputs = anthropic_inputs(raw);
             for (index, block) in array(&data["content"]).iter().enumerate() {
@@ -708,7 +796,6 @@ impl Attempt {
                 pending.append(&function["arguments"]);
                 self.openai_tools.push(pending.finish(budget)?);
             }
-            self.openai_usage(&data["usage"]);
             self.usage.stop_reason = choice["finish_reason"].as_str().map(str::to_owned);
         }
         Ok(())
@@ -756,9 +843,6 @@ impl Attempt {
                     .filter_map(|call| call.delta(finish_tools)),
             );
         }
-        if data["usage"].is_object() {
-            self.openai_usage(&data["usage"]);
-        }
         if finish_tools {
             self.pending
                 .iter()
@@ -778,9 +862,7 @@ impl Attempt {
     ) -> Vec<ToolFinal> {
         let index = data["index"].as_u64().unwrap_or_default();
         match kind {
-            "message_start" => self.anthropic_usage(&data["message"]["usage"]),
             "message_delta" => {
-                self.anthropic_usage(&data["usage"]);
                 if let Some(reason) = nonempty(str_field(&data["delta"], "stop_reason")) {
                     self.usage.stop_reason = Some(reason.into());
                 }

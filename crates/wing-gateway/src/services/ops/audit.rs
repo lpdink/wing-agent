@@ -16,11 +16,12 @@ use crate::boundary::{
     BackgroundService, CancellationToken, ErrorKind, GatewayError, Result, Shutdown,
     message::MessageSender, storage::Database,
 };
+use crate::provider::token_count::TokenCount;
 
 use super::{
     cancelled,
     metrics::{ErrorSignal, Metrics},
-    rollup, sender_name, sql, stamp,
+    rollup, sender_name, sql, sqlite_count, stamp,
 };
 
 const CAPACITY: usize = 4096;
@@ -74,8 +75,8 @@ pub enum AuditFact {
         at: NaiveDateTime,
         session_id: String,
         model: Option<String>,
-        original_tokens: u64,
-        compressed_tokens: u64,
+        original_tokens: TokenCount,
+        compressed_tokens: TokenCount,
     },
 }
 
@@ -144,8 +145,8 @@ impl AuditFact {
                 ..
             } => {
                 !session_id.is_empty()
-                    && i64::try_from(*original_tokens).is_ok()
-                    && i64::try_from(*compressed_tokens).is_ok()
+                    && original_tokens.as_i64().is_some()
+                    && compressed_tokens.as_i64().is_some()
             }
         };
         if !valid || self.size() > MAX_FACT_BYTES {
@@ -186,8 +187,8 @@ impl AuditFact {
                 conn.execute("INSERT INTO audit_llm_call (ts_ms, ts, session_id, request_id, model, provider,
                     prompt_tokens, completion_tokens, cached_tokens, first_chunk_rt_ms, tokens_per_sec,
                     duration_ms, stop_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    params![epoch, time, session_id, request_id, model, provider, *prompt_tokens as i64,
-                        *completion_tokens as i64, *cached_tokens as i64, first_chunk_rt_ms, tokens_per_sec, *duration_ms as i64,
+                    params![epoch, time, session_id, request_id, model, provider, sqlite_count(*prompt_tokens)?,
+                        sqlite_count(*completion_tokens)?, sqlite_count(*cached_tokens)?, first_chunk_rt_ms, tokens_per_sec, sqlite_count(*duration_ms)?,
                         stop_reason])?
             }
             Self::Tool {
@@ -211,7 +212,7 @@ impl AuditFact {
                         name,
                         call_id,
                         success,
-                        *duration_ms as i64
+                        sqlite_count(*duration_ms)?
                     ],
                 )?
             }
@@ -252,8 +253,12 @@ impl AuditFact {
                         time,
                         session_id,
                         model,
-                        *original_tokens as i64,
-                        *compressed_tokens as i64
+                        original_tokens
+                            .as_i64()
+                            .expect("validated compaction audit count"),
+                        compressed_tokens
+                            .as_i64()
+                            .expect("validated compaction audit count")
                     ],
                 )?
             }
@@ -282,10 +287,10 @@ impl AuditFact {
                 provider: provider.as_deref().unwrap_or_default(),
                 model,
                 llm_calls: 1,
-                prompt_tokens: *prompt_tokens as i64,
-                completion_tokens: *completion_tokens as i64,
-                cached_tokens: *cached_tokens as i64,
-                llm_time_ms: *duration_ms as i64,
+                prompt_tokens: *prompt_tokens,
+                completion_tokens: *completion_tokens,
+                cached_tokens: *cached_tokens,
+                llm_time_ms: *duration_ms,
                 ..Default::default()
             }),
             Self::Tool {
@@ -301,7 +306,7 @@ impl AuditFact {
                 tool_name: name,
                 tool_calls: 1,
                 tool_errors: i64::from(!success),
-                tool_time_ms: *duration_ms as i64,
+                tool_time_ms: *duration_ms,
                 ..Default::default()
             }),
             Self::UserMessage {

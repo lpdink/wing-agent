@@ -12,6 +12,7 @@ use std::{
     sync::Arc,
 };
 
+use crate::provider::token_count::valid_receipt;
 use crate::storage::MoveDirection;
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -301,7 +302,7 @@ impl SessionHttp for Sessions {
         context: RequestContext,
         instruction: Option<String>,
         cancel: &CancellationToken,
-    ) -> Result<(i64, i64)> {
+    ) -> Result<Document> {
         self.job(cancel, move |core, cancel| async move {
             core.compact(context, instruction, &cancel).await
         })
@@ -2293,7 +2294,7 @@ impl Core {
         mut context: RequestContext,
         instruction: Option<String>,
         cancel: &CancellationToken,
-    ) -> Result<(i64, i64)> {
+    ) -> Result<Document> {
         let live = self.require_live(&context.session_id, cancel).await?;
         let gate = live.gate.lock(cancel).await?;
         let mut agent = live.agent.try_lock().map_err(|_| {
@@ -2342,25 +2343,18 @@ impl Core {
         )
         .await;
         let response = outcome.and_then(|fields| {
-            let count = |key| {
-                fields.get(key).and_then(Value::as_i64).ok_or_else(|| {
-                    error(ErrorKind::Internal, format!("missing compact count {key}"))
-                })
-            };
-            Ok((count("original_tokens")?, count("compressed_tokens")?))
+            if valid_receipt(&fields) {
+                Ok(fields)
+            } else {
+                Err(error(ErrorKind::Internal, "missing compact token counts"))
+            }
         });
         let _gate = live.gate.serial.lock().await;
-        if let Ok((original, compressed)) = response.as_ref() {
+        if let Ok(counts) = response.as_ref() {
             let model = live.state.lock().unwrap().settings.model.model_name.clone();
-            let mut notice = event(
-                live.id(),
-                &context.request_id,
-                "compact_done",
-                object(
-                    json!({"original_tokens":original,"compressed_tokens":compressed,"model":model}),
-                ),
-                true,
-            );
+            let mut fields = counts.clone();
+            fields.insert("model".into(), model.into());
+            let mut notice = event(live.id(), &context.request_id, "compact_done", fields, true);
             if let Err(err) = live.persist_report(&mut notice).await {
                 let message =
                     format!("compaction completed but its report could not be saved: {err}");
@@ -2913,11 +2907,7 @@ fn fork_readable(record: &Document) -> bool {
                 return false;
             }
             match kind {
-                "compact_done" => ["original_tokens", "compressed_tokens"].iter().all(|key| {
-                    record
-                        .get(*key)
-                        .is_some_and(|value| value.is_i64() || value.is_u64())
-                }),
+                "compact_done" => valid_receipt(record),
                 "interrupted" => record
                     .get("dropped_request_ids")
                     .and_then(Value::as_array)
