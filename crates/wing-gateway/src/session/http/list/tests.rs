@@ -10,7 +10,7 @@ fn row(id: &str, text: &str) -> SessionListRow {
 
 #[test]
 fn session_http_ascii_frame_bound_and_ordered_split() {
-    let frame = build_deltas(
+    let (frame, complete) = build_deltas(
         4,
         1,
         Delta {
@@ -19,8 +19,8 @@ fn session_http_ascii_frame_bound_and_ordered_split() {
             archive: true,
         },
         350,
-    )
-    .unwrap();
+    );
+    assert!(complete);
     assert_eq!(frame.len(), 2);
     assert_eq!(frame[0]["seq"], 2);
     assert_eq!(frame[1]["seq"], 3);
@@ -29,27 +29,32 @@ fn session_http_ascii_frame_bound_and_ordered_split() {
     assert_eq!(frame[1]["remove"], json!(["c"]));
     assert_eq!(frame[1]["archive_changed"], true);
     assert!(!frame[0].contains_key("archive_changed"));
-    assert!(
-        build_deltas(
-            1,
-            0,
-            Delta {
-                upsert: vec![row("a", &"🌱".repeat(100))],
-                ..Delta::default()
-            },
-            350
-        )
-        .is_none()
+    let (frames, complete) = build_deltas(
+        1,
+        0,
+        Delta {
+            upsert: vec![row("valid", "small"), row("oversize", &"🌱".repeat(100))],
+            ..Delta::default()
+        },
+        350,
     );
-    let mut size = AsciiSize::default();
-    serde_json::to_writer(&mut size, "\u{7f}\\\n🌱界").unwrap();
-    assert_eq!(size.0, 2 + 6 + 2 + 2 + 12 + 6);
+    assert!(!complete);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["upsert"][0]["id"], "valid");
+    assert_eq!(
+        compact_len(&"\u{7f}\\\n🌱界").unwrap(),
+        2 + 1 + 2 + 2 + 12 + 6
+    );
 }
 
 #[tokio::test]
 async fn session_http_list_distinguishes_terminal_loss_and_no_visible_changes() {
     let mut ended: ResultStream<SessionListChange> = Box::pin(futures_util::stream::empty());
-    assert!(next_batch(&mut ended).await.is_none());
+    assert!(
+        next_batch(&mut ended, &mut Dirty::default())
+            .await
+            .is_none()
+    );
     let mut after_notice: ResultStream<SessionListChange> = Box::pin(futures_util::stream::iter([
         Ok(SessionListChange::ArchiveChanged),
         Err(crate::boundary::GatewayError::new(
@@ -57,11 +62,67 @@ async fn session_http_list_distinguishes_terminal_loss_and_no_visible_changes() 
             "invalidation loss",
         )),
     ]));
-    assert!(next_batch(&mut after_notice).await.is_none());
-    let changes =
-        (0..ROWS_PER_BATCH).map(|index| Ok(SessionListChange::Changed(format!("sid-{index}"))));
-    let mut batch: ResultStream<SessionListChange> = Box::pin(futures_util::stream::iter(changes));
-    let dirty = next_batch(&mut batch).await.unwrap();
-    assert_eq!(dirty.ids.len(), ROWS_PER_BATCH);
-    assert!(!dirty.archive);
+    assert!(
+        next_batch(&mut after_notice, &mut Dirty::default())
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn session_http_list_coalesces_duplicate_notices_and_drains_spillover_in_order() {
+    use futures_util::FutureExt;
+
+    let repeated = (0..65).map(|_| Ok(SessionListChange::Changed("sid-0".to_owned())));
+    let unique =
+        (1..=ROWS_PER_BATCH).map(|index| Ok(SessionListChange::Changed(format!("sid-{index}"))));
+    let changes = repeated
+        .chain(unique)
+        .chain([Ok(SessionListChange::ArchiveChanged)]);
+    let mut stream: ResultStream<SessionListChange> =
+        Box::pin(futures_util::stream::iter(changes).chain(futures_util::stream::pending()));
+    let mut pending = Dirty::default();
+    let first = next_batch(&mut stream, &mut pending).await.unwrap();
+    assert_eq!(
+        first.ids,
+        (0..ROWS_PER_BATCH)
+            .map(|i| format!("sid-{i}"))
+            .collect::<Vec<_>>()
+    );
+    assert!(first.archive);
+    let second = next_batch(&mut stream, &mut pending)
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.ids, ["sid-8"]);
+    assert!(!second.archive);
+}
+
+#[tokio::test]
+async fn session_http_list_collects_during_a_held_projection() {
+    use futures_util::FutureExt;
+    use tokio::sync::{mpsc, oneshot};
+
+    let (send, receive) = mpsc::unbounded_channel();
+    let mut changes: ResultStream<SessionListChange> = Box::pin(
+        tokio_stream::wrappers::UnboundedReceiverStream::new(receive),
+    );
+    let (finish, projection) = oneshot::channel();
+    let mut pending = Dirty::default();
+    {
+        let collect = collect_during(&mut changes, &mut pending, projection);
+        tokio::pin!(collect);
+        send.send(Ok(SessionListChange::Changed("new".to_owned())))
+            .unwrap();
+        send.send(Ok(SessionListChange::ArchiveChanged)).unwrap();
+        assert!((&mut collect).now_or_never().is_none());
+        finish.send(()).unwrap();
+        collect.await.unwrap().unwrap();
+    }
+    let next = next_batch(&mut changes, &mut pending)
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.ids, ["new"]);
+    assert!(next.archive);
 }

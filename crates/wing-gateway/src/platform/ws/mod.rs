@@ -16,7 +16,6 @@ use axum::{
 };
 use http::{HeaderMap, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
-use tokio::sync::Semaphore;
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
@@ -53,33 +52,23 @@ pub struct Dependencies {
 
 #[derive(Clone, Copy)]
 struct Limits {
-    connections: usize,
-    subscriptions: usize,
-    outbound_slots: usize,
     outbound_bytes: usize,
-    global_outbound_bytes: usize,
-    inbound_slots: usize,
-    inbound_bytes: usize,
-    global_inbound_bytes: usize,
     inbound_message: usize,
     frame_bytes: usize,
     write_timeout: Duration,
+    ping_interval: Duration,
+    ping_timeout: Duration,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            connections: 256,
-            subscriptions: 256,
-            outbound_slots: 1024,
-            outbound_bytes: 128 * 1024 * 1024,
-            global_outbound_bytes: 512 * 1024 * 1024,
-            inbound_slots: 32,
-            inbound_bytes: 32 * 1024 * 1024,
-            global_inbound_bytes: 128 * 1024 * 1024,
+            outbound_bytes: queue::MAX_PENDING_EVENT_BYTES,
             inbound_message: wire::HARD_FRAME_BYTES,
-            frame_bytes: 8 * 1024 * 1024,
+            frame_bytes: wire::SOFT_FRAME_BYTES,
             write_timeout: Duration::from_secs(60),
+            ping_interval: Duration::from_secs(20),
+            ping_timeout: Duration::from_secs(20),
         }
     }
 }
@@ -88,10 +77,6 @@ struct Transport {
     dependencies: Dependencies,
     metrics: Option<Arc<crate::services::ops::Metrics>>,
     registry: Arc<Registry>,
-    encode: Arc<Semaphore>,
-    live_encode: Arc<Semaphore>,
-    tool_encode: Arc<Semaphore>,
-    decode: Arc<Semaphore>,
     limits: Limits,
     reuse_request_policy: bool,
 }
@@ -153,10 +138,6 @@ fn mount(
         dependencies,
         metrics,
         registry,
-        encode: Arc::new(Semaphore::new(2)),
-        live_encode: Arc::new(Semaphore::new(1)),
-        tool_encode: Arc::new(Semaphore::new(1)),
-        decode: Arc::new(Semaphore::new(2)),
         limits,
         reuse_request_policy,
     });
@@ -277,11 +258,8 @@ async fn upgrade(
         }
         let config = WebSocketConfig::default()
             .read_buffer_size(16 * 1024)
-            .max_write_buffer_size(wire::HARD_FRAME_BYTES + 16 * 1024)
             .max_message_size(Some(state.limits.inbound_message))
-            .max_frame_size(Some(
-                state.limits.inbound_message.min(wire::HARD_FRAME_BYTES),
-            ));
+            .max_frame_size(Some(state.limits.inbound_message));
         let gate = Arc::new(io::WriteGate::default());
         let io = io::GuardedIo {
             io: TokioIo::new(io),

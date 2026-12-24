@@ -3,16 +3,17 @@ use std::{
     pin::{Pin, pin},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
 };
 
+use futures_util::task::AtomicWaker;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::oneshot,
-    time::{Instant, timeout_at},
+    sync::{Notify, oneshot},
+    time::{Instant, sleep, timeout_at},
 };
 
 use crate::boundary::CancellationToken;
@@ -22,6 +23,8 @@ pub(super) struct WriteGate {
     reading: AtomicBool,
     state: Mutex<WriteState>,
     pub(super) progress: Arc<Progress>,
+    pub(super) read_flow: Arc<ReadFlow>,
+    pub(super) heartbeat: Heartbeat,
 }
 
 #[derive(Default)]
@@ -86,6 +89,95 @@ impl WriteGate {
                 Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
             }
             _ => write(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ReadFlow {
+    queued: AtomicUsize,
+    closing: AtomicBool,
+    resume: AtomicWaker,
+}
+
+impl ReadFlow {
+    pub(super) fn pause(self: &Arc<Self>) -> QueuedRead {
+        self.queued.fetch_add(1, Ordering::Relaxed);
+        QueuedRead(self.clone())
+    }
+
+    pub(super) fn resume_for_close(&self) {
+        self.closing.store(true, Ordering::Release);
+        self.resume.wake();
+    }
+
+    fn ready(&self, cx: &Context<'_>) -> bool {
+        let can_read =
+            || self.closing.load(Ordering::Acquire) || self.queued.load(Ordering::Acquire) == 0;
+        if can_read() {
+            return true;
+        }
+        self.resume.register(cx.waker());
+        can_read()
+    }
+}
+
+pub(super) struct QueuedRead(Arc<ReadFlow>);
+
+impl Drop for QueuedRead {
+    fn drop(&mut self) {
+        if self.0.queued.fetch_sub(1, Ordering::Release) == 1 {
+            self.0.resume.wake();
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Heartbeat {
+    queued: Notify,
+    pending: Mutex<Option<HeartbeatPing>>,
+}
+
+struct HeartbeatPing {
+    token: uuid::Uuid,
+    pong: Option<oneshot::Sender<()>>,
+}
+
+impl Heartbeat {
+    pub(super) async fn run(&self, interval: Duration, deadline: Duration) {
+        let mut delay = interval;
+        loop {
+            sleep(delay).await;
+            let sent = Instant::now();
+            let (pong, wait) = oneshot::channel();
+            *self.pending.lock().unwrap() = Some(HeartbeatPing {
+                token: uuid::Uuid::new_v4(),
+                pong: Some(pong),
+            });
+            // The ordered writer accepts the Ping here, even when the socket cannot flush.
+            self.queued.notify_one();
+            if !matches!(timeout_at(sent + deadline, wait).await, Ok(Ok(()))) {
+                return;
+            }
+            delay = interval.saturating_sub(sent.elapsed());
+        }
+    }
+
+    pub(super) async fn next_ping(&self) -> Option<uuid::Uuid> {
+        self.queued.notified().await;
+        self.pending.lock().unwrap().as_ref().map(|ping| ping.token)
+    }
+
+    pub(super) fn pong(&self, data: &[u8]) {
+        if let Some(ping) = self
+            .pending
+            .lock()
+            .unwrap()
+            .as_mut()
+            .filter(|ping| ping.token.as_bytes() == data)
+            && let Some(pong) = ping.pong.take()
+        {
+            let _ = pong.send(());
         }
     }
 }
@@ -178,6 +270,10 @@ impl<T: AsyncRead + Unpin> AsyncRead for GuardedIo<T> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        // Pause transport reads while ASGI-equivalent messages are queued. Buffered frames can still be parsed.
+        if !self.gate.read_flow.ready(cx) {
+            return Poll::Pending;
+        }
         Pin::new(&mut self.io).poll_read(cx, buf)
     }
 }
@@ -276,4 +372,27 @@ async fn progress_ignores_unrelated_and_replaced_tokens() {
     progress.pong(&current.payload());
     assert!(current.pong.try_recv().is_ok());
     assert!(progress.probe().is_some());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn closing_socket_reads_can_resume_while_a_queue_pause_is_still_held() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (transport, mut peer) = tokio::io::duplex(32);
+    let gate = Arc::new(WriteGate::default());
+    let paused = gate.read_flow.pause();
+    let mut io = GuardedIo {
+        io: transport,
+        gate: gate.clone(),
+    };
+    peer.write_all(&[0x88, 0x80, 0, 0, 0, 0]).await.unwrap();
+    let mut echo = [0; 6];
+    let mut read = pin!(io.read_exact(&mut echo));
+    assert!(futures_util::poll!(&mut read).is_pending());
+    gate.read_flow.resume_for_close();
+    assert_eq!(read.await.unwrap(), 6);
+    assert_eq!(echo, [0x88, 0x80, 0, 0, 0, 0]);
+    assert_eq!(gate.read_flow.queued.load(Ordering::Acquire), 1);
+    drop(paused);
 }

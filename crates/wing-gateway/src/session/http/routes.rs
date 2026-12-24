@@ -11,11 +11,11 @@ use serde_json::{Value, json};
 
 use super::{
     HttpState, dto,
-    wire::{Body, ClientId, HttpError, HttpResult, RequestCancel, ok},
+    wire::{self, Body, ClientId, HttpError, HttpResult, RequestCancel, ok},
 };
 use crate::boundary::{
     Document, ErrorKind, GatewayError,
-    event::EventSubscription,
+    event::{EventSubscription, SessionBinding},
     message::InboundMessage,
     session::{SessionStatus, SessionSubscription},
 };
@@ -60,7 +60,6 @@ pub(super) async fn fork(
     request: RequestCancel,
     Body(body): Body<dto::Fork>,
 ) -> HttpResult {
-    let response = state.encoder.reserve_mutation()?;
     let (session_id, draft) = state
         .sessions
         .fork(&body.source_session_id, &body.target_uuid, &request.token)
@@ -71,7 +70,7 @@ pub(super) async fn fork(
         session_id: String,
         draft: Option<String>,
     }
-    response.json(Forked { session_id, draft }).await
+    wire::json(&request.jobs, Forked { session_id, draft }).await
 }
 
 pub(super) async fn send(
@@ -128,11 +127,10 @@ pub(super) async fn subscribe(
         .connections
         .lookup(&client_id)
         .map_err(HttpError::connection)?;
-    let change =
-        state
-            .bindings
-            .get(&connection)
-            .begin(&body.session_id, true, &connection.closed)?;
+    let change = state
+        .bindings
+        .get(&connection)
+        .begin(&body.session_id, true, &connection.closed);
     let stream_cancel = change.cancel.clone();
     let guard = stream_cancel.clone().drop_guard();
     let replay = body.replay;
@@ -156,7 +154,6 @@ pub(super) async fn subscribe(
         result = state.sessions.subscribe_socket(subscription, connection.key.clone(), stream_cancel.clone()) => result.map_err(HttpError::missing_session)?,
     };
     let mut initial = Vec::with_capacity(if replay { 3 } else { 2 });
-    let mut cut = super::replay::Cut::default();
     for expected in [
         replay.then_some("sync_session"),
         Some("session_init"),
@@ -180,24 +177,33 @@ pub(super) async fn subscribe(
                     "session subscription initial frames are incomplete",
                 )
             })?;
-        if replay {
-            cut.observe(&first);
-        }
         initial.push(first);
     }
-    let response = state.encoder.reserve_read()?;
-    let (_response, initial) = tokio::select! {
+    let prepare = wire::offload(&request.jobs, {
+        let registry = state.connections.clone();
+        let key = connection.key.clone();
+        let session_id = session_id.clone();
+        move || {
+            let cut = if replay {
+                super::replay::Cut::capture(&initial[0])
+            } else {
+                super::replay::Cut::default()
+            };
+            let prepared = registry
+                .prepare_session_binding(key, session_id, initial)
+                .map_err(HttpError::connection)?;
+            Ok::<_, HttpError>((prepared, cut))
+        }
+    });
+    let (prepared, mut cut) = tokio::select! {
         biased;
         () = request.token.cancelled() => return Err(HttpError::new(StatusCode::SERVICE_UNAVAILABLE, "request cancelled")),
         () = stream_cancel.cancelled() => return Err(subscription_cancelled(&connection.closed)),
-        result = response.work(move || {
-            initial.iter().try_for_each(super::budget::check_replay_event)
-                .map_err(|_| HttpError::snapshot_size())?;
-            Ok::<_, HttpError>(initial)
-        }) => result?,
+        result = prepare => result??,
     };
-    let initial = initial?;
-    let encoder = state.encoder.clone();
+    let jobs = request.jobs.clone();
+    #[cfg(test)]
+    let before_refresh = state.before_refresh;
     let events = Box::pin(async_stream::stream! {
         let failure = loop {
             let next = tokio::select! {
@@ -207,23 +213,32 @@ pub(super) async fn subscribe(
             };
             match next {
                 Some(Ok(event)) => {
-                    let event = if matches!(event.kind.as_str(), "sync_session" | "session_history_refreshed") {
-                        let check = encoder.work(move || {
-                            super::budget::check_replay_event(&event).map(|()| event)
+                    let (event, repeated) = if replay && matches!(event.kind.as_str(), "sync_session" | "session_history_refreshed") {
+                        #[cfg(test)]
+                        let before_capture = before_refresh.lock().unwrap().take();
+                        let snapshot = wire::offload(&jobs, move || {
+                            #[cfg(test)]
+                            if let Some(before_capture) = before_capture {
+                                before_capture();
+                            }
+                            let cut = super::replay::Cut::capture(&event);
+                            (event, cut)
                         });
                         match tokio::select! {
                             biased;
                             () = stream_cancel.cancelled() => break None,
-                            result = check => result,
+                            result = snapshot => result,
                         } {
-                            Ok(Ok(event)) => event,
-                            Ok(Err(_)) => break Some(GatewayError::new(ErrorKind::Lagged, "session refresh exceeds its projection budget")),
-                            Err(_) => break Some(GatewayError::new(ErrorKind::Unavailable, "session refresh could not be checked")),
+                            Ok((event, snapshot_cut)) => {
+                                cut = snapshot_cut;
+                                (event, false)
+                            }
+                            Err(_) => break Some(GatewayError::new(ErrorKind::Unavailable, "session refresh could not be processed")),
                         }
                     } else {
-                        event
+                        let repeated = replay && cut.observe(&event);
+                        (event, repeated)
                     };
-                    let repeated = replay && cut.observe(&event);
                     if !(repeated || private_assistant && event.kind == "assistant_turn") {
                         yield Ok(event);
                     }
@@ -236,23 +251,17 @@ pub(super) async fn subscribe(
         drop(guard);
         if let Some(error) = failure { yield Err(error); }
     });
-    if request.token.is_cancelled() {
-        return Err(HttpError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "request cancelled",
-        ));
-    }
-    let canonical = session_id.clone();
-    if !change.apply(&canonical, true, || {
-        state
-            .connections
-            .bind_session_with_initial(
-                &connection.key,
-                EventSubscription { session_id, events },
-                initial,
-            )
-            .map_err(HttpError::connection)?;
-        activate();
+    if !change.apply(&session_id, true, || {
+        if request.token.is_cancelled() {
+            return Err(HttpError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "request cancelled",
+            ));
+        }
+        let binding = prepared(events).map_err(HttpError::connection)?;
+        if matches!(binding, SessionBinding::Bound) {
+            activate();
+        }
         Ok(())
     })? {
         return Err(subscription_cancelled(&connection.closed));
@@ -285,11 +294,10 @@ pub(super) async fn unsubscribe(
         }
         Err(error) => return Err(error.into()),
     };
-    let change =
-        state
-            .bindings
-            .get(&connection)
-            .begin(&body.session_id, false, &connection.closed)?;
+    let change = state
+        .bindings
+        .get(&connection)
+        .begin(&body.session_id, false, &connection.closed);
     let canonical = tokio::select! {
         biased;
         () = change.cancel.cancelled() => {
@@ -313,13 +321,12 @@ pub(super) async fn get_session(
     OriginalUri(uri): OriginalUri,
 ) -> HttpResult {
     let sid = dto::query_sid(&uri)?;
-    let response = state.encoder.reserve_history(&sid)?;
     let result = state
         .sessions
         .get(&sid, &request.token)
         .await
         .map_err(HttpError::session_read)?;
-    response.json(result).await
+    wire::json(&request.jobs, result).await
 }
 
 pub(super) async fn info(
@@ -333,7 +340,7 @@ pub(super) async fn info(
         .info(&sid, &request.token)
         .await
         .map_err(HttpError::session_read)?;
-    state.encoder.reserve_read()?.json(result).await
+    wire::json(&request.jobs, result).await
 }
 
 pub(super) async fn status(
@@ -362,13 +369,12 @@ pub(super) async fn branches(
     OriginalUri(uri): OriginalUri,
 ) -> HttpResult {
     let sid = dto::query_sid(&uri)?;
-    let response = state.encoder.reserve_read()?;
     let result = state
         .sessions
         .branches(&sid, &request.token)
         .await
         .map_err(HttpError::missing_session)?;
-    response.json(result).await
+    wire::json(&request.jobs, result).await
 }
 
 pub(super) async fn cache(
@@ -377,9 +383,8 @@ pub(super) async fn cache(
     OriginalUri(uri): OriginalUri,
 ) -> HttpResult {
     let (sid, limit) = dto::cache_query(&uri)?;
-    let response = state.encoder.reserve_read()?;
     let result = state.sessions.cache(&sid, limit, &request.token).await?;
-    response.json(result).await
+    wire::json(&request.jobs, result).await
 }
 
 pub(super) async fn update(
@@ -448,7 +453,6 @@ pub(super) async fn rewind(
     request: RequestCancel,
     Body(body): Body<dto::Rewind>,
 ) -> HttpResult {
-    let response = state.encoder.reserve_mutation()?;
     let draft = state
         .sessions
         .rewind(
@@ -462,7 +466,7 @@ pub(super) async fn rewind(
         ok: bool,
         draft: Option<String>,
     }
-    response.json(Rewound { ok: true, draft }).await
+    wire::json(&request.jobs, Rewound { ok: true, draft }).await
 }
 
 pub(super) async fn archive(
@@ -484,13 +488,12 @@ pub(super) async fn archive(
 }
 
 pub(super) async fn archives(State(state): State<HttpState>, request: RequestCancel) -> HttpResult {
-    let response = state.encoder.reserve_read()?;
     let sessions = state.sessions.list_archived(&request.token).await?;
     #[derive(serde::Serialize)]
     struct ArchivedSessions {
         sessions: Vec<Document>,
     }
-    response.json(ArchivedSessions { sessions }).await
+    wire::json(&request.jobs, ArchivedSessions { sessions }).await
 }
 
 pub(super) async fn compact(
@@ -533,7 +536,6 @@ pub(super) async fn aside(
     request: RequestCancel,
     Body(body): Body<dto::Aside>,
 ) -> HttpResult {
-    let response = state.encoder.reserve_mutation()?;
     let context = dto::context(body.session_id, body.request_id);
     let request_id = context.request_id.clone();
     let mut result = state
@@ -555,5 +557,5 @@ pub(super) async fn aside(
             _ => HttpError::missing_session(error),
         })?;
     result.insert("request_id".to_owned(), Value::String(request_id));
-    response.json(with_ok(result)).await
+    wire::json(&request.jobs, with_ok(result)).await
 }

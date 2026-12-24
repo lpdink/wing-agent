@@ -429,8 +429,15 @@ fn user_home(user: &[u8]) -> io::Result<PathBuf> {
                 &mut entry,
             )
         };
-        if result == libc::ERANGE && scratch.len() < 1024 * 1024 {
-            scratch.resize(scratch.len() * 2, 0);
+        if result == libc::ERANGE {
+            let size = scratch
+                .len()
+                .checked_mul(2)
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+            scratch
+                .try_reserve_exact(size - scratch.len())
+                .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
+            scratch.resize(size, 0);
             continue;
         }
         if result != 0 {
@@ -746,13 +753,8 @@ where
             () = stop.cancelled() => match tokio::time::timeout(startup_grace, &mut future).await {
                 Ok(outcome) => outcome.map_err(StartupError::from),
                 Err(_) => {
-                    report(format_args!("startup shutdown timed out; waiting for assembly cleanup"));
-                    if let Ok(routes) = future.await {
-                        for handle in routes.shutdown {
-                            attempt_cleanup.register(handle)?;
-                        }
-                    }
-                    Err(io::Error::new(io::ErrorKind::TimedOut, "gateway service assembly timed out after shutdown").into())
+                    report(format_args!("startup assembly is still draining after shutdown"));
+                    future.await.map_err(StartupError::from)
                 }
             }
         }
@@ -1050,6 +1052,7 @@ mod tests {
                 sessions: tmp.path().join("sessions"),
             };
             let (signal, received) = oneshot::channel();
+            let (finish_assembly, can_finish) = oneshot::channel();
             let (bound, port) = oneshot::channel();
             let called = Arc::new(AtomicBool::new(false));
             let cleanup = called.clone();
@@ -1059,7 +1062,7 @@ mod tests {
                 origins: Vec::new(),
                 access: Arc::new(|| Ok(AccessMode::Setup(Vec::new().into()))),
             };
-            let server = tokio::spawn(run_with_signal(
+            let mut server = tokio::spawn(run_with_signal(
                 BindAddress {
                     host: None,
                     port: Some(0),
@@ -1075,7 +1078,7 @@ mod tests {
                     if cancel_by_signal {
                         context.stop.cancelled().await;
                         if stalled {
-                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            can_finish.await.unwrap();
                             assert!(matches!(
                                 InstanceLock::acquire(&context.paths, DEFAULT_HOST, 0),
                                 Err(LockError::Occupied(_))
@@ -1106,14 +1109,24 @@ mod tests {
             if cancel_by_signal {
                 signal.send(()).unwrap();
             }
-            assert_eq!(
-                tokio::time::timeout(Duration::from_secs(4), server)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .is_ok(),
-                cancel_by_signal && !stalled
-            );
+            if stalled {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), &mut server)
+                        .await
+                        .is_err()
+                );
+                assert!(!called.load(Ordering::SeqCst));
+                finish_assembly.send(()).unwrap();
+            }
+            let result = tokio::time::timeout(Duration::from_secs(4), server)
+                .await
+                .unwrap()
+                .unwrap();
+            if cancel_by_signal {
+                assert_eq!(result.unwrap(), ShutdownReason::Terminate);
+            } else {
+                assert!(result.is_err());
+            }
             assert!(called.load(Ordering::SeqCst));
             assert!(tokio::net::TcpListener::bind(address).await.is_ok());
             assert!(InstanceLock::acquire(&paths, DEFAULT_HOST, 0).is_ok());

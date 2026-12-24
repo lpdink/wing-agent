@@ -1,7 +1,10 @@
 use std::{ffi::OsString, process::ExitCode};
 
 use clap::Parser;
-use wing_gateway::platform::{BindAddress, ShutdownReason, StartupError, run_with_shutdown_reason};
+use wing_gateway::platform::{
+    BindAddress, ShutdownReason, StartupError, report_startup_error_if_console_unavailable,
+    run_with_shutdown_reason,
+};
 
 fn main() -> ExitCode {
     entry(std::env::args_os(), process_exit)
@@ -23,7 +26,10 @@ fn entry(
     }
     match start(BindAddress::parse_from(program.into_iter().chain(args))) {
         Ok(reason) => finish(reason),
-        Err(error) => ExitCode::from(error.exit_code()),
+        Err(error) => {
+            report_startup_error_if_console_unavailable(&error);
+            ExitCode::from(error.exit_code())
+        }
     }
 }
 
