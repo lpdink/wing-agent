@@ -7,10 +7,12 @@ use tokio::{
 use super::*;
 
 #[tokio::test]
-async fn upstream_cannot_return_duplicate_accept_or_select_an_unoffered_protocol() {
+async fn upstream_rejects_invalid_upgrade_accept_and_subprotocol() {
     for fields in [
         "Sec-WebSocket-Accept: another\r\n",
         "Sec-WebSocket-Protocol: wrong\r\n",
+        "Upgrade: other\r\n",
+        "Connection: invalid token\r\n",
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = Target {
@@ -47,10 +49,10 @@ async fn upstream_cannot_return_duplicate_accept_or_select_an_unoffered_protocol
             .unwrap()
             .err()
             .unwrap();
-        assert!(err.to_string().contains(if fields.contains("Accept") {
-            "Invalid WebSocket"
-        } else {
+        assert!(err.to_string().contains(if fields.contains("Protocol") {
             "unoffered"
+        } else {
+            "Invalid WebSocket"
         }));
         peer.await.unwrap();
     }
@@ -62,8 +64,6 @@ async fn empty_close_normalizes_and_bridge_waits_for_delayed_peer_ack() {
     let (gateway_remote, remote) = duplex(4096);
     let mut local = WebSocketStream::from_raw_socket(local, Role::Client, None).await;
     let mut remote = WebSocketStream::from_raw_socket(remote, Role::Server, None).await;
-    let gateway_local = WebSocketStream::from_raw_socket(gateway_local, Role::Server, None).await;
-    let gateway_remote = WebSocketStream::from_raw_socket(gateway_remote, Role::Client, None).await;
     let job = tokio::spawn(async move {
         let tokens = CancellationToken::new();
         bridge(gateway_local, gateway_remote, &tokens, &tokens).await;
@@ -94,10 +94,6 @@ async fn websocket_resume_delivers_backpressured_payload_in_both_directions() {
         let (gateway_remote, remote) = duplex(if local_stalled { 8192 } else { 128 });
         let local = WebSocketStream::from_raw_socket(local, Role::Client, None).await;
         let remote = WebSocketStream::from_raw_socket(remote, Role::Server, None).await;
-        let gateway_local =
-            WebSocketStream::from_raw_socket(gateway_local, Role::Server, None).await;
-        let gateway_remote =
-            WebSocketStream::from_raw_socket(gateway_remote, Role::Client, None).await;
         let stop = CancellationToken::new();
         let mut bridge = Box::pin(bridge(gateway_local, gateway_remote, &stop, &stop));
         let (mut sender, mut receiver) = if local_stalled {
@@ -138,15 +134,6 @@ async fn fragmented_client_message_over_16_mib_closes_with_1009() {
     let (gateway_remote, remote) = duplex(4096);
     let mut local = WebSocketStream::from_raw_socket(local, Role::Client, None).await;
     let mut remote = WebSocketStream::from_raw_socket(remote, Role::Server, None).await;
-    let gateway_local = WebSocketStream::from_raw_socket(
-        gateway_local,
-        Role::Server,
-        Some(configuration(Some(MAX_MESSAGE))),
-    )
-    .await;
-    let gateway_remote =
-        WebSocketStream::from_raw_socket(gateway_remote, Role::Client, Some(configuration(None)))
-            .await;
     let stop = CancellationToken::new();
     let clients = async {
         for (opcode, size, last) in [
@@ -175,4 +162,42 @@ async fn fragmented_client_message_over_16_mib_closes_with_1009() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn same_read_pong_is_observed_before_backpressured_data_and_close() {
+    let (mut upstream, source) = duplex(8192);
+    let (target, downstream) = duplex(128);
+    let source = Peer::new(
+        WebSocketStream::from_raw_socket(
+            ReceiveBatch::new(source),
+            Role::Client,
+            Some(configuration(None)),
+        )
+        .await,
+    );
+    let target = Peer::new(
+        WebSocketStream::from_raw_socket(
+            ReceiveBatch::new(target),
+            Role::Server,
+            Some(configuration(Some(MAX_MESSAGE))),
+        )
+        .await,
+    );
+    let mut downstream = WebSocketStream::from_raw_socket(downstream, Role::Client, None).await;
+    source.probe.send_replace(Some(Probe {
+        payload: bytes::Bytes::from_static(b"ping"),
+        answered: false,
+    }));
+    let mut wire = vec![0x82, 126, 0x10, 0x00];
+    wire.extend_from_slice(&[42; 4096]);
+    wire.extend_from_slice(b"\x8a\x04ping\x88\x02\x03\xe8");
+    upstream.write_all(&wire).await.unwrap();
+
+    let mut relay = std::pin::pin!(relay(&source, &target));
+    assert!(futures_util::poll!(&mut relay).is_pending());
+    assert!(source.probe.borrow().as_ref().unwrap().answered);
+    let (end, data) = tokio::join!(&mut relay, downstream.next());
+    assert!(matches!(end, End::Close(Some(frame)) if frame.code == CloseCode::Normal));
+    assert_eq!(data.unwrap().unwrap().into_data().as_ref(), &[42; 4096]);
 }
