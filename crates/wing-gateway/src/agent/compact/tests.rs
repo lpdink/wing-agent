@@ -17,7 +17,7 @@ use crate::agent::compact::{
     CompactionSignal, ContextStats, HistoryOwner, RefreshCause, RefreshCut, TailUpdate,
 };
 use crate::boundary::{
-    provider::{ProviderCall, ProviderFrame},
+    provider::{ProviderCall, ProviderFrame, RetryPolicy},
     storage::{Database, SqliteJob},
 };
 
@@ -211,6 +211,7 @@ struct RefreshOwner {
     recovered_tip: Mutex<Option<String>>,
     pending: Mutex<Vec<String>>,
     cuts: Mutex<Vec<(RefreshCut, Vec<String>)>>,
+    text_counts_at_refresh: Mutex<Vec<usize>>,
     stats: Mutex<Vec<ContextStats>>,
     signals: Mutex<Vec<(&'static str, &'static str)>>,
     refresh_gate: Mutex<Option<Arc<Gate>>>,
@@ -227,6 +228,7 @@ impl RefreshOwner {
             recovered_tip: Mutex::new(None),
             pending: Mutex::new(Vec::new()),
             cuts: Mutex::new(Vec::new()),
+            text_counts_at_refresh: Mutex::new(Vec::new()),
             stats: Mutex::new(Vec::new()),
             signals: Mutex::new(Vec::new()),
             refresh_gate: Mutex::new(None),
@@ -309,6 +311,15 @@ impl HistoryOwner for RefreshOwner {
             pending.retain(|id| !cut.committed_input_ids.contains(id));
             pending.clone()
         };
+        let text_count = self
+            .bus
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.request_id == cut.context.request_id && event.kind == "text")
+            .count();
+        self.text_counts_at_refresh.lock().unwrap().push(text_count);
         self.cuts.lock().unwrap().push((cut, pending));
         let gate = self.refresh_gate.lock().unwrap().take();
         if let Some(gate) = gate {
@@ -690,6 +701,9 @@ providers:
   - name: terminal-failure
   - name: terminal-cancel
   - name: terminal-overflow-cancel
+  - name: sse-draft
+  - name: sse-draft-no-owner
+  - name: double-overflow-anthropic-draft
 - name: anthropic-retries
   protocol: anthropic
   base_url: http://{addr}
@@ -700,13 +714,10 @@ providers:
   models:
   - name: incomplete
   - name: interrupted-retry
-  - name: sse-draft
-  - name: sse-draft-no-owner
   - name: anthropic-sse-overflow
   - name: terminal-incomplete-cancel
   - name: final-incomplete-anthropic
   - name: double-overflow-anthropic
-  - name: double-overflow-anthropic-draft
 - name: backed-off
   protocol: openai
   base_url: http://{addr}/v1
@@ -729,6 +740,29 @@ agents:
     .unwrap();
     let boot = crate::config::boot().await.unwrap();
     let config = boot.source.snapshot().unwrap();
+    for (model, budget) in [
+        ("sse-draft", 0),
+        ("sse-draft-no-owner", 0),
+        ("double-overflow-anthropic-draft", 0),
+        ("double-overflow-anthropic", 1),
+        ("double-overflow-openai", 0),
+    ] {
+        let binding = config.model(model).unwrap();
+        let provider = config.provider(&binding.provider_name).unwrap();
+        assert_eq!(
+            RetryPolicy::from_config(&provider).unwrap().max_retries,
+            budget,
+            "{model}"
+        );
+        assert_eq!(
+            provider
+                .options
+                .get("timeout_total")
+                .and_then(Value::as_f64),
+            Some(10.0),
+            "{model}"
+        );
+    }
     let provider = crate::provider::new(boot.source.clone()).unwrap();
     let db = Db::open(&root.join("real-compact.db"));
     let ledger = crate::provider::cache_ledger(db.clone());
@@ -3962,6 +3996,37 @@ async fn real_terminal_draft_refresh(
         let final_cause = &refreshes.last().unwrap().0.cause;
         if model == "double-overflow-openai" {
             assert!(matches!(final_cause, RefreshCause::Compaction));
+            assert_eq!(*owner.text_counts_at_refresh.lock().unwrap(), [0]);
+        } else if overflow {
+            let [(before, _), (compact, _), (after, _)] = refreshes.as_slice() else {
+                panic!("expected three ordered refreshes for {model}");
+            };
+            assert!(matches!(
+                before.cause,
+                RefreshCause::ProviderRetry {
+                    attempt: Some(1),
+                    ..
+                }
+            ));
+            assert!(matches!(compact.cause, RefreshCause::Compaction));
+            assert!(matches!(
+                after.cause,
+                RefreshCause::ProviderRetry {
+                    attempt: Some(1),
+                    ..
+                }
+            ));
+            assert_eq!(
+                *owner.text_counts_at_refresh.lock().unwrap(),
+                [1, 1, 2],
+                "{model}"
+            );
+            let events = fixture.bus.events.lock().unwrap();
+            let drafts: Vec<_> = events.iter().filter(|event| event.kind == "text").collect();
+            assert_eq!(drafts.len(), 2, "{model}");
+            for draft in drafts {
+                assert_eq!(draft.fields["content"], "draft from old attempt", "{model}");
+            }
         } else {
             assert!(matches!(
                 final_cause,
