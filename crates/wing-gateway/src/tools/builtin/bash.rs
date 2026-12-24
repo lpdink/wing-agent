@@ -608,6 +608,10 @@ impl Capture {
             }
             return (self.head, None);
         }
+        let failed = |detail: &str| {
+            tracing::warn!(%detail, "could not save truncated Bash output");
+            ("full result could not be saved to disk.".to_owned(), None)
+        };
         let (note, path) = match self.writer.take() {
             Some(writer) => match bounded_spill(writer.finish()).await {
                 Ok(report) => {
@@ -624,18 +628,9 @@ impl Capture {
                         Some(report.path),
                     )
                 }
-                Err(error) => (
-                    format!("full result could not be saved to disk. Spill error: {error}"),
-                    None,
-                ),
+                Err(error) => failed(&error.to_string()),
             },
-            None => (
-                format!(
-                    "full result could not be saved to disk. Spill error: {}",
-                    self.spill_error.as_deref().unwrap_or("spill unavailable")
-                ),
-                None,
-            ),
+            None => failed(self.spill_error.as_deref().unwrap_or("spill unavailable")),
         };
         let note = match self.pipe_error {
             Some(error) => format!("stream cut off after {} chars: {error}; {note}", self.chars),

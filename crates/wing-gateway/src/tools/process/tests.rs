@@ -80,3 +80,29 @@ fn a_missing_process_is_never_signaled_as_a_membership_match() {
     assert!(signal_member(missing, Members::Group(missing), 0).is_ok());
     assert!(signal_group(missing, 0).is_ok());
 }
+
+#[tokio::test]
+async fn anchored_census_distinguishes_an_unreaped_zombie_from_a_live_member() {
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command
+        .args(["-c", "exec sleep 30"])
+        .process_group(0)
+        .kill_on_drop(true);
+    let mut child = command.spawn().unwrap();
+    let pid = child.id().unwrap() as i32;
+    let group = Group::new(pid);
+    assert!(!group.is_empty().await.unwrap());
+    group.signal(libc::SIGKILL).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while exited(pid).unwrap().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    if let Some(handle) = &group.handle {
+        assert!(signal_fd(handle, 0, PIDFD_SIGNAL_PROCESS_GROUP).unwrap());
+    }
+    assert!(group.is_empty().await.unwrap());
+    child.wait().await.unwrap();
+}
