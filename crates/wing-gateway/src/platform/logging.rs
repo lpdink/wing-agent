@@ -16,19 +16,14 @@ use std::{
 use async_trait::async_trait;
 use chrono::{Days, Local, NaiveDate};
 use tracing::Level;
-use tracing_subscriber::{
-    Registry,
-    filter::{dynamic_filter_fn, filter_fn},
-    fmt::MakeWriter,
-    prelude::*,
-};
+use tracing_subscriber::{Registry, filter::filter_fn, fmt::MakeWriter, prelude::*};
 
 use crate::{
     boundary::{ErrorKind, GatewayError, Result, Shutdown},
     services::ops::{CorrelationFormat, CorrelationLayer, LogSink, keep_correlation},
 };
 
-use super::PlatformContext;
+use super::{PlatformContext, StartupError};
 
 const LOG_QUEUE: usize = 4096;
 const WARNING_RESERVE: usize = 64;
@@ -75,6 +70,13 @@ impl Console {
         Ok(Self { pending, failures })
     }
 
+    fn report(&self, bytes: Vec<u8>) {
+        if self.pending.send(ConsoleMessage::Line(bytes)).is_err() {
+            self.failures.fetch_add(1, Ordering::Relaxed);
+            LogSink::Stderr.record_drop();
+        }
+    }
+
     fn flush(&self) -> Option<tokio::sync::oneshot::Receiver<io::Result<()>>> {
         let (send, receive) = tokio::sync::oneshot::channel();
         self.pending.send(ConsoleMessage::Flush(send)).ok()?;
@@ -82,43 +84,35 @@ impl Console {
     }
 }
 
-#[derive(Clone, Copy)]
-struct ConsoleWriter<'a>(Option<&'a Console>);
-
-impl Write for ConsoleWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if let Some(console) = self.0
-            && console
-                .pending
-                .send(ConsoleMessage::Line(bytes.to_vec()))
-                .is_err()
-        {
-            console.failures.fetch_add(1, Ordering::Relaxed);
-            LogSink::Stderr.record_drop();
-        }
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 fn console() -> &'static io::Result<Console> {
     CONSOLE.get_or_init(|| Console::start(io::stderr()))
 }
 
-fn console_writer() -> ConsoleWriter<'static> {
-    ConsoleWriter(console().as_ref().ok())
-}
-
 pub(super) fn report(message: fmt::Arguments<'_>) {
-    let _ = console_writer().write_all(format!("wing-gateway: {message}\n").as_bytes());
+    if let Ok(console) = console() {
+        console.report(format!("wing-gateway: {message}\n").into_bytes());
+    }
 }
 
 pub(super) async fn flush_console() {
-    if let Some(flushed) = console_writer().0.and_then(Console::flush) {
+    if let Some(flushed) = console().as_ref().ok().and_then(Console::flush) {
         let _ = flushed.await;
+    }
+}
+
+#[doc(hidden)]
+pub fn report_startup_error_if_console_unavailable(error: &StartupError) {
+    let Some(Err(console_error)) = CONSOLE.get() else {
+        return;
+    };
+    let mut output = io::stderr().lock();
+    let _ = writeln!(
+        output,
+        "wing-gateway: cannot start console log writer: {console_error}"
+    );
+    let _ = writeln!(output, "wing-gateway: {error}");
+    if let StartupError::Services(cause) = error {
+        let _ = writeln!(output, "wing-gateway: {cause}");
     }
 }
 
@@ -154,42 +148,29 @@ impl ConsoleLevel {
 pub(super) fn install(context: &PlatformContext) -> Result<ConsoleLevel> {
     let level = Arc::new(RwLock::new(Some(Level::INFO)));
     let daily = Arc::new(DailyCounts::default());
-    match LogWriter::start(
+    let writer = LogWriter::start(
         context.paths.core.join("logs"),
         daily.clone(),
         level.clone(),
         io::stderr(),
-    ) {
-        Ok(writer) => {
-            let layer = tracing_subscriber::fmt::layer()
-                .event_format(CorrelationFormat)
-                .with_ansi(false)
-                .with_writer(RecordFactory(writer.clone()))
-                .with_filter(filter_fn(|meta| keep_correlation(meta, Level::DEBUG)));
-            context.log_cleanup.register(writer)?;
-            let _ = tracing::subscriber::set_global_default(
-                Registry::default().with(CorrelationLayer).with(layer),
-            );
+    )
+    .map_err(|error| {
+        let detail = format!("cannot start daily log writer: {error}");
+        report(format_args!("{detail}"));
+        GatewayError {
+            source: Some(error.into()),
+            ..GatewayError::new(ErrorKind::Internal, detail)
         }
-        Err(error) => {
-            daily.errors.fetch_add(1, Ordering::Relaxed);
-            report(format_args!("cannot start daily log writer: {error}"));
-            let threshold = level.clone();
-            let layer = tracing_subscriber::fmt::layer()
-                .event_format(CorrelationFormat)
-                .with_ansi(false)
-                .with_writer(console_writer)
-                .with_filter(dynamic_filter_fn(move |meta, _| {
-                    match *threshold.read().unwrap() {
-                        Some(level) => keep_correlation(meta, level),
-                        None => meta.is_span() && keep_correlation(meta, Level::ERROR),
-                    }
-                }));
-            let _ = tracing::subscriber::set_global_default(
-                Registry::default().with(CorrelationLayer).with(layer),
-            );
-        }
-    }
+    })?;
+    let layer = tracing_subscriber::fmt::layer()
+        .event_format(CorrelationFormat)
+        .with_ansi(false)
+        .with_writer(RecordFactory(writer.clone()))
+        .with_filter(filter_fn(|meta| keep_correlation(meta, Level::DEBUG)));
+    context.log_cleanup.register(writer)?;
+    let _ = tracing::subscriber::set_global_default(
+        Registry::default().with(CorrelationLayer).with(layer),
+    );
     Ok(ConsoleLevel { level, daily })
 }
 
@@ -541,9 +522,7 @@ mod tests {
     #[tokio::test]
     async fn console_write_errors_are_acknowledged_and_have_a_file_diagnostic() {
         let console = Console::start(BrokenConsole).unwrap();
-        ConsoleWriter(Some(&console))
-            .write_all(b"will fail")
-            .unwrap();
+        console.report(b"will fail".to_vec());
         let result = tokio::time::timeout(Duration::from_secs(5), console.flush().unwrap())
             .await
             .unwrap()

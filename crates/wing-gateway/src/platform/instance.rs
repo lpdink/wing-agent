@@ -348,7 +348,6 @@ fn describe(path: &Path, holder: Option<&serde_json::Value>) -> String {
 #[cfg(unix)]
 fn clean_text(text: &str) -> String {
     text.chars()
-        .take(200)
         .map(|c| if c.is_control() { '?' } else { c })
         .collect()
 }
@@ -358,6 +357,42 @@ mod tests {
     use std::{fs, os::unix::fs::symlink};
 
     use super::*;
+
+    #[test]
+    fn occupied_lock_preserves_long_holder_fields_within_the_read_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            core: root.path().join("core"),
+            sessions: root.path().join("sessions"),
+        };
+        let _lock = InstanceLock::acquire(&paths, "fixture", 42).unwrap();
+        let prefix = "界".repeat(200);
+        let version = format!("{prefix}-version-tail");
+        for size in [64 * 1024, 64 * 1024 + 1] {
+            let mut holder = serde_json::json!({
+                "host": format!("{prefix}\x1b-peer-tail"), "port": 42,
+                "version": version, "padding": "",
+            });
+            let overhead = serde_json::to_vec(&holder).unwrap().len();
+            holder["padding"] = "x".repeat(size - overhead).into();
+            fs::write(
+                paths.core.join(CORE_LOCK),
+                serde_json::to_vec(&holder).unwrap(),
+            )
+            .unwrap();
+            let Err(LockError::Occupied(message)) = InstanceLock::acquire(&paths, "another", 43)
+            else {
+                panic!("expected the core lock to remain occupied")
+            };
+            if size == 64 * 1024 {
+                assert!(message.contains(&format!("{prefix}?-peer-tail:42")));
+                assert!(message.contains(&version));
+                assert!(!message.contains('\x1b'));
+            } else {
+                assert!(message.contains("占位者未写入身份信息"));
+            }
+        }
+    }
 
     #[test]
     fn locks_follow_initial_alias_and_refuse_a_different_directory_identity() {
