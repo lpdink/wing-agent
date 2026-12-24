@@ -388,7 +388,7 @@ fn frames(
             let delta = match delta {
                 Ok(delta) => delta,
                 Err(error) => {
-                    tracing::warn!(kind = ?error.kind, "Session list row projection failed");
+                    tracing::warn!(kind = ?error.kind, %error, "Session list row projection failed");
                     break;
                 }
             };
