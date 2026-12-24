@@ -5,12 +5,8 @@ use std::{
     time::Duration,
 };
 
-use futures_util::{
-    StreamExt,
-    future::BoxFuture,
-    stream::{self, FuturesUnordered},
-};
-use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
+use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::boundary::{
@@ -27,9 +23,6 @@ use super::{
     store::Trigger,
 };
 
-const EVENT_WORKERS: usize = 16;
-const FANOUT_WORKERS: usize = 4;
-const TIMER_WORKERS: usize = 8;
 const DB_BACKOFF: Duration = Duration::from_secs(1);
 const CLOCK_RECHECK_MS: i64 = 30_000;
 const STOPPED_SIGNAL: &str = "wake stopped before signal delivery completed";
@@ -41,8 +34,6 @@ enum Quiescence {
 }
 
 pub(super) struct SignalDelivery {
-    through: i64,
-    after: Option<i64>,
     parked: Vec<(i64, String)>,
     content: Arc<str>,
 }
@@ -71,13 +62,11 @@ impl Drop for Claim<'_> {
 impl WakeService {
     pub(super) async fn run_signals(
         &self,
-        mut recv: mpsc::Receiver<Signal>,
+        mut recv: mpsc::UnboundedReceiver<Signal>,
         stop: &CancellationToken,
     ) {
         let mut pending = VecDeque::<(Signal, Option<u64>)>::new();
         let mut active = HashSet::new();
-        // Each signal retains its existing slot and byte reservation while awaiting a receipt.
-        let workers = Semaphore::new(EVENT_WORKERS * FANOUT_WORKERS);
         let mut processing =
             FuturesUnordered::<BoxFuture<'_, (String, u64, Option<Signal>)>>::new();
         let mut closing = false;
@@ -112,9 +101,8 @@ impl WakeService {
                     let (signal, _) = pending.remove(position).unwrap();
                     let source = signal.scope.source.clone();
                     active.insert(source.clone());
-                    let workers = &workers;
                     processing.push(Box::pin(async move {
-                        let deferred = self.dispatch_signal(signal, stop, workers).await;
+                        let deferred = self.dispatch_signal(signal, stop).await;
                         (source, revision, deferred)
                     }));
                 }
@@ -164,7 +152,6 @@ impl WakeService {
         &self,
         mut signal: Signal,
         stop: &CancellationToken,
-        workers: &Semaphore,
     ) -> Option<Signal> {
         let scope = &signal.scope;
         let number = signal.sequence.number;
@@ -180,10 +167,6 @@ impl WakeService {
             return Some(signal);
         }
         if signal.delivery.is_none() {
-            let Some(_worker) = dispatch_worker(workers, stop).await else {
-                self.mark_loss_through(scope.clone(), STOPPED_SIGNAL, number);
-                return None;
-            };
             let Some(read_scope) = self.try_operation(&[Resource::ReadSession(&scope.source)])
             else {
                 return Some(signal);
@@ -232,17 +215,6 @@ impl WakeService {
                         tracing::debug!(?error, "wake: quiescence canceled");
                         return None;
                     }
-                    Err(error)
-                        if matches!(error.kind, ErrorKind::Overloaded | ErrorKind::TimedOut) =>
-                    {
-                        tracing::warn!(session_id = scope.source, error = ?error, "wake: quiescence capacity exceeded");
-                        self.mark_loss_through(
-                            scope.clone(),
-                            "wake quiescence could not finish within capacity",
-                            number,
-                        );
-                        return None;
-                    }
                     Err(error) => tracing::warn!(session_id = scope.source, error = ?error,
                         "wake: failed to judge quiescence; delivering anyway"),
                 }
@@ -273,151 +245,118 @@ impl WakeService {
                     return None;
                 }
             };
+            let subscribers = match self
+                .store
+                .subscribers(scope.source.clone(), scope.kind, through, stop)
+                .await
+            {
+                Ok(subscribers) => subscribers,
+                Err(error) => {
+                    tracing::error!(
+                        session_id = scope.source,
+                        ?error,
+                        "wake: failed to read subscribers"
+                    );
+                    let reason = if stop.is_cancelled() {
+                        STOPPED_SIGNAL
+                    } else {
+                        "wake could not read subscribers from wing.db"
+                    };
+                    self.mark_loss_through(scope.clone(), reason, number);
+                    return None;
+                }
+            };
             signal.delivery = Some(SignalDelivery {
-                through,
-                after: None,
-                parked: Vec::new(),
+                parked: subscribers,
                 content,
             });
         }
-        loop {
-            if signal.revoked.load(Ordering::Acquire)
-                || self.scope_blocked(scope, number, signal.held)
-            {
-                return None;
-            }
-            if stop.is_cancelled() {
-                self.mark_loss_through(scope.clone(), STOPPED_SIGNAL, number);
-                return None;
-            }
-            if !self.can_resume_signal(&signal) {
-                return Some(signal);
-            }
-            let progress = signal
-                .delivery
-                .as_mut()
-                .expect("delivery progress is initialized");
-            let subscribers = if progress.parked.is_empty() {
-                let Some(_worker) = dispatch_worker(workers, stop).await else {
-                    self.mark_loss_through(scope.clone(), STOPPED_SIGNAL, number);
-                    return None;
-                };
-                let subscribers = match self
-                    .store
-                    .subscribers(
-                        scope.source.clone(),
-                        scope.kind,
-                        progress.after,
-                        progress.through,
-                        stop,
-                    )
-                    .await
-                {
-                    Ok(subscribers) => subscribers,
-                    Err(error) => {
-                        tracing::error!(
-                            session_id = scope.source,
-                            ?error,
-                            "wake: failed to read subscribers"
-                        );
-                        let reason = if stop.is_cancelled() {
-                            STOPPED_SIGNAL
-                        } else {
-                            "wake could not read subscribers from wing.db"
-                        };
-                        self.mark_loss_through(scope.clone(), reason, number);
-                        return None;
+        if signal.revoked.load(Ordering::Acquire) || self.scope_blocked(scope, number, signal.held)
+        {
+            return None;
+        }
+        if stop.is_cancelled() {
+            self.mark_loss_through(scope.clone(), STOPPED_SIGNAL, number);
+            return None;
+        }
+        if !self.can_resume_signal(&signal) {
+            return Some(signal);
+        }
+        let progress = signal
+            .delivery
+            .as_mut()
+            .expect("delivery progress is initialized");
+        let subscribers = std::mem::take(&mut progress.parked);
+        let mut targets = HashMap::<String, Vec<i64>>::new();
+        for (id, target) in subscribers {
+            targets.entry(target).or_default().push(id);
+        }
+        let content = &progress.content;
+        let held = signal.held;
+        let revoked = &signal.revoked;
+        let work = targets.into_iter().map(|(target, ids)| {
+            async move {
+                let mut ids = ids.into_iter();
+                while let Some(id) = ids.next() {
+                    if revoked.load(Ordering::Acquire) {
+                        return (true, Vec::new());
                     }
-                };
-                progress.after = Some(subscribers.last()?.0);
-                subscribers
-            } else {
-                std::mem::take(&mut progress.parked)
-            };
-            let mut targets = HashMap::<String, Vec<i64>>::new();
-            for (id, target) in subscribers {
-                targets.entry(target).or_default().push(id);
-            }
-            let content = &progress.content;
-            let held = signal.held;
-            let revoked = &signal.revoked;
-            let parallel = targets.len().max(1);
-            let fanout = Semaphore::new(FANOUT_WORKERS);
-            let work = targets.into_iter().map(|(target, ids)| {
-                let fanout = &fanout;
-                async move {
-                    let mut ids = ids.into_iter();
-                    while let Some(id) = ids.next() {
-                        if revoked.load(Ordering::Acquire) {
-                            return (true, Vec::new());
-                        }
-                        let Some(target_worker) = dispatch_worker(fanout, stop).await else {
-                            return (false, Vec::new());
-                        };
-                        let Some(worker) = dispatch_worker(workers, stop).await else {
-                            return (false, Vec::new());
-                        };
-                        match self
-                            .claim(id, &target, Some((scope, number, held)), stop)
-                            .await
-                        {
-                            Ok(claim) => {
-                                let message = claim
-                                    .trigger
-                                    .prompt
-                                    .clone()
-                                    .unwrap_or_else(|| content.to_string());
-                                let done = scope.kind == SignalKind::Done;
-                                let admission = self.admit_delivery(&claim, message).await;
-                                drop(worker);
-                                drop(target_worker);
-                                if !self
-                                    .settle_delivery(&claim, admission, i64::from(done), None)
-                                    .await
-                                    && stop.is_cancelled()
-                                {
-                                    return (false, Vec::new());
-                                }
-                            }
-                            Err(ClaimUnavailable::Frozen) => {
-                                // Keep only the undelivered suffix of this target's current page.
-                                let parked = std::iter::once(id)
-                                    .chain(ids)
-                                    .map(|id| (id, target.clone()))
-                                    .collect();
-                                return (true, parked);
-                            }
-                            Err(ClaimUnavailable::Skipped) if stop.is_cancelled() => {
+                    match self
+                        .claim(id, &target, Some((scope, number, held)), stop)
+                        .await
+                    {
+                        Ok(claim) => {
+                            let message = claim
+                                .trigger
+                                .prompt
+                                .clone()
+                                .unwrap_or_else(|| content.to_string());
+                            let done = scope.kind == SignalKind::Done;
+                            let admission = self.admit_delivery(&claim, message).await;
+                            if !self
+                                .settle_delivery(&claim, admission, i64::from(done), None)
+                                .await
+                                && stop.is_cancelled()
+                            {
                                 return (false, Vec::new());
                             }
-                            Err(ClaimUnavailable::Skipped) => {}
                         }
+                        Err(ClaimUnavailable::Frozen) => {
+                            // Keep only the undelivered suffix of this target.
+                            let parked = std::iter::once(id)
+                                .chain(ids)
+                                .map(|id| (id, target.clone()))
+                                .collect();
+                            return (true, parked);
+                        }
+                        Err(ClaimUnavailable::Skipped) if stop.is_cancelled() => {
+                            return (false, Vec::new());
+                        }
+                        Err(ClaimUnavailable::Skipped) => {}
                     }
-                    (true, Vec::new())
                 }
-            });
-            let (settled, parked) = {
-                let mut work = stream::iter(work).buffer_unordered(parallel);
-                let mut parked = Vec::new();
-                let mut settled = true;
-                while let Some((complete, waiting)) = work.next().await {
-                    settled &= complete;
-                    parked.extend(waiting);
-                }
-                (settled, parked)
-            };
-            if !settled {
-                self.mark_loss_through(scope.clone(), STOPPED_SIGNAL, number);
-                return None;
+                (true, Vec::new())
             }
-            if !parked.is_empty() {
-                progress.parked = parked;
-                return Some(signal);
+        });
+        let (settled, parked) = {
+            let mut work: FuturesUnordered<_> = work.collect();
+            let mut parked = Vec::new();
+            let mut settled = true;
+            while let Some((complete, waiting)) = work.next().await {
+                settled &= complete;
+                parked.extend(waiting);
             }
-            if progress.after == Some(progress.through) {
-                return None;
-            }
+            (settled, parked)
+        };
+        if !settled {
+            self.mark_loss_through(scope.clone(), STOPPED_SIGNAL, number);
+            return None;
         }
+        if !parked.is_empty() {
+            progress.parked = parked;
+            return Some(signal);
+        }
+        None
     }
 
     fn scope_blocked(&self, scope: &Scope, number: u64, held: bool) -> bool {
@@ -467,31 +406,24 @@ impl WakeService {
         {
             return Ok(Quiescence::WaitingForWake);
         }
-        let candidates = upstream.clone();
-        let scan = async {
-            let tasks = candidates
-                .into_iter()
-                .map(|(sid, _)| -> BoxFuture<'_, Result<bool>> {
-                    let cancel = stop.clone();
-                    Box::pin(async move { self.can_run(&sid, &cancel).await })
-                });
-            let mut candidates = stream::iter(tasks).buffer_unordered(8);
+        let running = {
+            let mut candidates: FuturesUnordered<_> = upstream
+                .iter()
+                .map(|(sid, _)| self.can_run(sid, stop))
+                .collect();
+            let mut running = false;
             while let Some(state) = candidates.next().await {
                 if state? {
-                    return Ok(true);
+                    running = true;
+                    break;
                 }
             }
-            self.can_run(&scope.source, stop).await
-        };
-        let running = tokio::time::timeout(PORT_DEADLINE, scan)
-            .await
-            .map_err(|_| {
-                GatewayError::new(ErrorKind::TimedOut, "wake quiescence inspection timed out")
-            })?;
+            running
+        } || self.can_run(&scope.source, stop).await?;
         if self.frozen_wake_graph(&scope.source, &upstream) {
             return Ok(Quiescence::WaitingForWake);
         }
-        if running? {
+        if running {
             Ok(Quiescence::Running)
         } else if self.pending_done(&upstream, sequence) {
             Ok(Quiescence::WaitingForWake)
@@ -667,11 +599,6 @@ impl WakeService {
             return false;
         }
         // Confirmed inputs still need accounting after the delivery token is canceled.
-        let _settlement = self
-            .settlements
-            .acquire()
-            .await
-            .expect("Wake settlement lane is never closed");
         match result {
             Ok(()) => {
                 self.metrics.count(trigger.kind, true);
@@ -745,8 +672,8 @@ impl WakeService {
                     delay = Duration::ZERO;
                     continue;
                 }
-                () = self.timers_changed.notified(), if work.len() < TIMER_WORKERS => {},
-                () = tokio::time::sleep(delay), if work.len() < TIMER_WORKERS => {},
+                () = self.timers_changed.notified() => {},
+                () = tokio::time::sleep(delay) => {},
             }
             let (mut stalled, mut blocked) = {
                 let local = self.local();
@@ -778,9 +705,6 @@ impl WakeService {
                 if at > now {
                     delay =
                         Duration::from_millis(at.saturating_sub(now).min(CLOCK_RECHECK_MS) as u64);
-                    break;
-                }
-                if work.len() == TIMER_WORKERS {
                     break;
                 }
                 if busy.insert(target.clone()) {
@@ -859,59 +783,62 @@ impl WakeService {
     }
 
     pub(super) async fn run_losses(&self, stop: &CancellationToken) -> Result<()> {
+        let mut busy = HashSet::new();
+        let mut settling = FuturesUnordered::new();
+        let mut failure = None;
         loop {
             let stopping = stop.is_cancelled();
-            let losses = self.local().losses.clone();
-            if losses.is_empty() {
-                if stopping {
-                    return Ok(());
+            for scope in self.local().losses.keys() {
+                if busy.insert(scope.clone()) {
+                    let scope = scope.clone();
+                    settling.push(async move {
+                        let result = self.settle_scope_loss(&scope, stop).await;
+                        (scope, result)
+                    });
                 }
-                tokio::select! {
-                    () = stop.cancelled() => {},
-                    () = self.losses_changed.notified() => {},
-                }
-                continue;
             }
-            let mut failure = None;
-            let work = losses.into_iter().map(|(scope, loss)| async move {
+            if stopping && settling.is_empty() {
+                return failure.map_or(Ok(()), Err);
+            }
+            tokio::select! {
+                Some((scope, result)) = settling.next() => match result {
+                    Ok(()) => { busy.remove(&scope); }
+                    Err(error) => { failure.get_or_insert(error); }
+                },
+                () = stop.cancelled(), if !stopping => {},
+                () = self.losses_changed.notified(), if !stopping => {},
+            }
+        }
+    }
+
+    async fn settle_scope_loss(&self, scope: &Scope, stop: &CancellationToken) -> Result<()> {
+        loop {
+            let stopping = stop.is_cancelled();
+            let Some(loss) = self.local().losses.get(scope).copied() else {
+                return Ok(());
+            };
+            let result = async {
                 let _operation = self
                     .operation(
                         &[Resource::Session(&scope.source)],
                         &CancellationToken::new(),
                     )
                     .await?;
-                self.settle_loss(&scope, loss).await.inspect_err(|error| {
-                    tracing::error!(
-                        session_id = scope.source,
-                        ?error,
-                        "wake: lost signal remains suppressed after wing.db failure"
-                    );
-                })
-            });
-            let mut work = stream::iter(work).buffer_unordered(super::CONTROL_WORKERS);
-            while let Some(result) = work.next().await {
-                if let Err(error) = result {
-                    failure.get_or_insert(error);
+                self.settle_loss(scope, loss).await
+            }
+            .await;
+            if let Err(error) = result {
+                tracing::error!(
+                    session_id = scope.source,
+                    ?error,
+                    "wake: lost signal remains suppressed after wing.db failure"
+                );
+                if stopping {
+                    return Err(error);
                 }
-            }
-            if stopping {
-                return failure.map_or(Ok(()), Err);
-            }
-            if failure.is_some() {
                 wait(stop, DB_BACKOFF).await;
             }
         }
-    }
-}
-
-async fn dispatch_worker<'a>(
-    workers: &'a Semaphore,
-    stop: &CancellationToken,
-) -> Option<SemaphorePermit<'a>> {
-    tokio::select! {
-        biased;
-        () = stop.cancelled() => None,
-        worker = workers.acquire() => worker.ok(),
     }
 }
 

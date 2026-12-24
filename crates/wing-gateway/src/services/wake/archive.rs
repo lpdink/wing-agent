@@ -8,8 +8,8 @@ use crate::{
 };
 
 use super::{
-    ArchiveCancellation, ArchiveFence, LOSS_LIMIT, Local, MAX_SESSION_ID_BYTES, Resource,
-    WakeService, invalid, not_found,
+    ArchiveCancellation, ArchiveFence, Local, MAX_SESSION_ID_BYTES, Resource, WakeService, invalid,
+    not_found,
     store::{ArchiveFreeze, VerifiedArchive},
 };
 
@@ -133,9 +133,6 @@ impl WakeService {
             .operation(&[Resource::Session(sid)], &CancellationToken::new())
             .await?;
         let mut local = self.local();
-        if local.archive_quarantine.len() >= LOSS_LIMIT && !local.archive_quarantine.contains(sid) {
-            return Err(freeze_capacity());
-        }
         local.archive_quarantine.insert(sid.to_owned());
         local.revoke_archive_registrations(sid);
         self.timers_changed.notify_one();
@@ -290,7 +287,7 @@ impl WakeService {
                     .archive_registrations
                     .insert(sid.to_owned(), (operation, through));
             }
-            _ if known_empty || matches!(result, Ok(ArchiveFreeze::Full)) => {
+            _ if known_empty => {
                 if prior.is_none() {
                     local.archive_freezing.remove(sid);
                 } else if let Some(attempt) = local.archive_freezing.get_mut(sid) {
@@ -307,7 +304,6 @@ impl WakeService {
         self.activity.advance();
         match result? {
             ArchiveFreeze::Prepared(through) => Ok(through),
-            ArchiveFreeze::Full => Err(freeze_capacity()),
             _ => Err(archive_conflict()),
         }
     }
@@ -517,12 +513,6 @@ impl WakeService {
                 Some(current) if *current == fence => {}
                 Some(ArchiveFence::Unverified) if matches!(existing, VerifiedArchive::Pending) => {}
                 Some(_) => return Err(archive_conflict()),
-                None if local.archives.len() >= LOSS_LIMIT => {
-                    return Err(GatewayError::new(
-                        ErrorKind::Overloaded,
-                        "archive cancellation ledger exceeds capacity",
-                    ));
-                }
                 None => {}
             }
             if confirming_freeze {
@@ -597,9 +587,6 @@ fn reserve_preparation(local: &mut Local, sid: &str, reserved: bool) -> Result<(
             "cannot prepare archive during Wake shutdown or degradation",
         ));
     }
-    if !reserved && local.archive_registrations.len() + local.archive_freezing.len() >= LOSS_LIMIT {
-        return Err(freeze_capacity());
-    }
     if local
         .in_flight
         .values()
@@ -634,13 +621,6 @@ fn validate_archive_identity(sid: &str, operation: Uuid, through: i64) -> Result
         ));
     }
     Ok(())
-}
-
-fn freeze_capacity() -> GatewayError {
-    GatewayError::new(
-        ErrorKind::Overloaded,
-        "archive registration freeze capacity exceeded",
-    )
 }
 
 fn archive_conflict() -> GatewayError {

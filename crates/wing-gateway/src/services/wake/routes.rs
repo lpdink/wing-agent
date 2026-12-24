@@ -1,21 +1,16 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use axum::{
     Json, Router,
-    body::{Body, Bytes},
+    body::Bytes,
     extract::{DefaultBodyLimit, FromRequest, RawQuery, Request, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use futures_util::StreamExt;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncSeekExt, AsyncWriteExt},
-    sync::{OwnedSemaphorePermit, oneshot},
-};
-use tokio_util::io::ReaderStream;
+use serde_json::{Value, json, value::RawValue};
+use tokio::sync::oneshot;
 
 use crate::boundary::{CancellationToken, ErrorKind, GatewayError, Result};
 
@@ -26,15 +21,12 @@ use super::{
     unavailable,
 };
 
-const BODY_LIMIT: usize = 512 * 1024;
-const LIST_SPOOL_LIMIT: usize = 64 * 1024 * 1024;
-
 pub(super) fn router(wake: Arc<WakeService>) -> Router<()> {
     Router::new()
         .route("/api/wake/create", post(create))
         .route("/api/wake/list", get(list))
         .route("/api/wake/cancel", post(cancel))
-        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(DefaultBodyLimit::disable())
         .with_state(wake)
 }
 
@@ -113,9 +105,20 @@ struct CancelResponse {
 }
 
 async fn create(State(service): State<Arc<WakeService>>, body: Request) -> HttpResult<Response> {
-    let slot = request_slot(&service)?;
-    let mut request: CreateRequest =
-        parse_body(&service, body, &slot, &["kind", "target_session_id"]).await?;
+    let mut request: CreateRequest = parse_body(
+        &service,
+        body,
+        &["kind", "target_session_id"],
+        &[
+            "source_session_id",
+            "on_events",
+            "spec",
+            "prompt",
+            "times",
+            "cycle_guard",
+        ],
+    )
+    .await?;
     let stop = CancellationToken::new();
     let _cancel = stop.clone().drop_guard();
     service.store.ready(&stop).await.map_err(db_error)?;
@@ -129,7 +132,7 @@ async fn create(State(service): State<Arc<WakeService>>, body: Request) -> HttpR
         .require_session(&request.target_session_id, "target_session_id", &stop)
         .await?;
     let raw_events = request.on_events.take();
-    let on_events = blocking_request(&slot, move || parse_events(raw_events.as_deref())).await??;
+    let on_events = blocking_request(move || parse_events(raw_events.as_deref())).await??;
     if request.kind == Kind::Session {
         let source = source
             .filter(|sid| !sid.is_empty())
@@ -144,11 +147,11 @@ async fn create(State(service): State<Arc<WakeService>>, body: Request) -> HttpR
             .require_session(source, "source_session_id", &stop)
             .await?;
     }
-    let registration = blocking_request(&slot, move || request.registration(on_events)).await??;
+    let registration = blocking_request(move || request.registration(on_events)).await??;
     let (reply, confirmed) = oneshot::channel();
     service
         .controls
-        .try_send(Control::Create {
+        .send(Control::Create {
             check,
             registration,
             cancel: stop.clone(),
@@ -160,7 +163,6 @@ async fn create(State(service): State<Arc<WakeService>>, body: Request) -> HttpR
         .map_err(|_| unavailable("dispatcher did not confirm registration"))?
         .map_err(db_error)?;
     encode(move || {
-        let _slot = slot;
         Ok(CreateResponse {
             wake: trigger.try_into()?,
             created,
@@ -247,71 +249,27 @@ async fn list(
     wait_for_listed_writes(&service, all, &stop)
         .await
         .map_err(db_error)?;
-    let _slot = request_slot(&service)?;
-    let permit =
-        Arc::new(service.listing.clone().try_acquire_owned().map_err(|_| {
-            GatewayError::new(ErrorKind::Overloaded, "wake list capacity exceeded")
-        })?);
-    let first = match service.store.list_page(all, i64::MAX, &stop).await {
-        Ok(page) => page,
+    let triggers = match service.store.list(all, &stop).await {
+        Ok(triggers) => triggers,
         Err(error) if error.kind == ErrorKind::Unavailable => {
             tracing::warn!(error = ?error, "wake: list degraded because wing.db is unavailable");
             Vec::new()
         }
         Err(error) => return Err(db_error(error).into()),
     };
-    if first.is_empty() {
-        return Ok(Json(json!({ "wakes": [] })).into_response());
-    }
-    let spool = blocking_request(&permit, tempfile::tempfile)
-        .await?
-        .map_err(list_io)?;
-    let mut file = tokio::fs::File::from_std(spool);
-    file.write_all(b"{\"wakes\":[").await.map_err(list_io)?;
-    let mut remaining = LIST_SPOOL_LIMIT - b"{\"wakes\":[]}".len();
-    let mut page = first;
-    let mut comma = false;
-    while let Some(last) = page.last() {
-        let next = last.id.checked_sub(1);
-        let encoded = blocking_request(&permit, move || encode_page(page, comma)).await??;
-        remaining = remaining.checked_sub(encoded.len()).ok_or_else(|| {
-            GatewayError::new(
-                ErrorKind::Overloaded,
-                "wake list response exceeds spool capacity",
-            )
-        })?;
-        file.write_all(&encoded).await.map_err(list_io)?;
-        comma = true;
-        let Some(upper) = next else { break };
-        page = service
-            .store
-            .list_page(all, upper, &stop)
-            .await
-            .map_err(db_error)?;
-    }
-    file.write_all(b"]}").await.map_err(list_io)?;
-    file.flush().await.map_err(list_io)?;
-    let size = file.stream_position().await.map_err(list_io)?;
-    file.rewind().await.map_err(list_io)?;
-    let body = async_stream::stream! {
-        let _permit = permit;
-        let mut chunks = ReaderStream::new(file);
-        while let Some(chunk) = chunks.next().await {
-            if let Err(error) = &chunk {
-                tracing::error!(%error, "wake: list response spool read failed");
-            }
-            yield chunk;
-        }
-    };
-    let mut response = Response::new(Body::from_stream(body));
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    response
-        .headers_mut()
-        .insert(header::CONTENT_LENGTH, HeaderValue::from(size));
-    Ok(response)
+    encode(move || {
+        let wakes = triggers
+            .into_iter()
+            .map(WakeInfo::try_from)
+            .collect::<Result<_>>()?;
+        Ok(ListResponse { wakes })
+    })
+    .await
+}
+
+#[derive(Serialize)]
+struct ListResponse {
+    wakes: Vec<WakeInfo>,
 }
 
 async fn wait_for_listed_writes(
@@ -338,12 +296,6 @@ async fn wait_for_listed_writes(
     if listed.is_empty() {
         return Ok(());
     }
-    let _waiter = service.list_waiters.try_acquire().map_err(|_| {
-        GatewayError::new(
-            ErrorKind::Overloaded,
-            "wake list commit wait capacity exceeded",
-        )
-    })?;
     let waiting = pending
         .into_iter()
         .filter(|(id, _)| listed.contains(id))
@@ -357,39 +309,18 @@ async fn wait_for_listed_writes(
     }
 }
 
-fn encode_page(page: Vec<Trigger>, mut comma: bool) -> Result<Vec<u8>> {
-    let mut output = Vec::new();
-    for trigger in page {
-        if comma {
-            output.push(b',');
-        }
-        serde_json::to_writer(&mut output, &WakeInfo::try_from(trigger)?).map_err(|error| {
-            tracing::error!(%error, "wake: list serialization failed");
-            unavailable("could not encode wake list")
-        })?;
-        comma = true;
-    }
-    Ok(output)
-}
-
-fn list_io(error: std::io::Error) -> GatewayError {
-    tracing::error!(%error, "wake: list response spool failed");
-    unavailable("could not prepare wake list")
-}
-
 async fn cancel(
     State(service): State<Arc<WakeService>>,
     body: Request,
 ) -> HttpResult<Json<CancelResponse>> {
-    let slot = request_slot(&service)?;
-    let CancelRequest { id } = parse_body(&service, body, &slot, &["id"]).await?;
+    let CancelRequest { id } = parse_body(&service, body, &["id"], &[]).await?;
     if !service.running.load(std::sync::atomic::Ordering::Acquire) {
         return Err(unavailable("dispatcher is stopped").into());
     }
     let (reply, confirmed) = oneshot::channel();
     service
         .controls
-        .try_send(Control::Cancel { id, reply })
+        .send(Control::Cancel { id, reply })
         .map_err(control_error)?;
     let canceled = confirmed
         .await
@@ -485,20 +416,11 @@ fn optional_int<'de, D: Deserializer<'de>>(de: D) -> std::result::Result<Option<
     }
 }
 
-fn request_slot(service: &WakeService) -> Result<Arc<OwnedSemaphorePermit>> {
-    service
-        .requests
-        .clone()
-        .try_acquire_owned()
-        .map(Arc::new)
-        .map_err(|_| GatewayError::new(ErrorKind::Overloaded, "wake request capacity exceeded"))
-}
-
 async fn parse_body<T: DeserializeOwned + Send + 'static>(
     service: &Arc<WakeService>,
     body: Request,
-    slot: &Arc<OwnedSemaphorePermit>,
     required: &'static [&'static str],
+    optional: &'static [&'static str],
 ) -> HttpResult<T> {
     let content_type = body.headers().get(header::CONTENT_TYPE).cloned();
     let bytes = Bytes::from_request(body, service).await.map_err(|error| {
@@ -530,29 +452,40 @@ async fn parse_body<T: DeserializeOwned + Send + 'static>(
             "Input should be a valid dictionary or object to extract fields from",
         ));
     }
-    blocking_request(slot, move || {
-        let object: Value = serde_json::from_slice(&bytes).map_err(|error| {
+    blocking_request(move || {
+        let raw: &RawValue = serde_json::from_slice(&bytes).map_err(|error| {
             if error.is_eof() && bytes.is_empty() {
                 HttpError::validation("Field required")
             } else {
                 HttpError::validation("JSON decode error")
             }
         })?;
-        if !object.is_object() {
+        if !raw.get().starts_with('{') {
             return Err(HttpError::validation(
                 "Input should be a valid dictionary or object to extract fields from",
             ));
         }
+        // Unknown fields may contain arbitrary JSON. Decode only fields used by the request.
+        let fields: HashMap<String, &RawValue> = serde_json::from_str(raw.get())
+            .map_err(|_| HttpError::validation("JSON decode error"))?;
         let missing = required
             .iter()
-            .filter(|key| object.get(**key).is_none())
+            .filter(|&&key| !fields.contains_key(key))
             .count();
         if missing != 0 {
             return Err(HttpError::validation(
                 vec!["Field required"; missing].join("; "),
             ));
         }
-        serde_json::from_value(object).map_err(|error| {
+        let mut object = serde_json::Map::new();
+        for &key in required.iter().chain(optional) {
+            if let Some(value) = fields.get(key) {
+                let value = serde_json::from_str(value.get())
+                    .map_err(|_| HttpError::validation("JSON decode error"))?;
+                object.insert(key.to_owned(), value);
+            }
+        }
+        serde_json::from_value(Value::Object(object)).map_err(|error| {
             let detail = error.to_string();
             let detail = if detail.starts_with("missing field") {
                 "Field required".to_owned()
@@ -570,16 +503,11 @@ async fn parse_body<T: DeserializeOwned + Send + 'static>(
 }
 
 async fn blocking_request<T: Send + 'static>(
-    slot: &Arc<OwnedSemaphorePermit>,
     job: impl FnOnce() -> T + Send + 'static,
 ) -> HttpResult<T> {
-    let slot = slot.clone();
-    Ok(tokio::task::spawn_blocking(move || {
-        let _slot = slot;
-        job()
-    })
-    .await
-    .map_err(worker_error)?)
+    Ok(tokio::task::spawn_blocking(job)
+        .await
+        .map_err(worker_error)?)
 }
 
 async fn encode<T: Serialize>(

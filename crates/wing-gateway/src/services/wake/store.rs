@@ -4,7 +4,6 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
 };
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -17,14 +16,9 @@ use crate::{
     storage::database::sqlite_error,
 };
 
-use super::{LOSS_LIMIT, SignalKind, unavailable};
+use super::{SignalKind, unavailable};
 
-const BATCH: i64 = 32;
-const MAX_REVERSE_NODES: usize = 4096;
-const MAX_REACH_EDGES: usize = 32_768;
-const GRAPH_VM_TICKS: usize = 2048;
-const INDEX_VM_TICKS: usize = 32768;
-const LIST_PAGE_BYTES: usize = 1024 * 1024;
+const TIMER_PAGE: i64 = 32;
 const MAX_ERROR_CHARS: usize = 500;
 const ARCHIVE_TABLE: &str = "wake_archive_cancellation";
 const FROZEN_ARCHIVE_TABLE: &str = "wake_archive_freezes";
@@ -137,7 +131,6 @@ pub(super) enum ArchiveFreeze {
     Completed(i64),
     Released(i64),
     Conflict,
-    Full,
 }
 
 #[derive(Default)]
@@ -241,11 +234,7 @@ impl Store {
         self.write(move |tx| {
             if let Some(source) = &wake.source {
                 let closes = if wake.guard {
-                    let result = graph_budget(tx, graph_cancel, GRAPH_VM_TICKS, Duration::from_millis(100), || {
-                        closes_cycle(tx, source, &wake.target)
-                    })?;
-                    let Some(closes) = result else { return Ok(None) };
-                    closes
+                    check_graph_cancel(tx, graph_cancel, || closes_cycle(tx, source, &wake.target))?
                 } else {
                     false
                 };
@@ -254,7 +243,7 @@ impl Store {
                         "SELECT 1 FROM wake_trigger WHERE source_session_id=?1 AND state='active'
                          AND kind='session' AND target_session_id=?2 LIMIT 1",
                     )?.exists(params![source, wake.target])?;
-                    return Ok(Some(Created::Cycle { already_armed }));
+                    return Ok(Created::Cycle { already_armed });
                 }
                 let existing = tx.query_row(
                     "SELECT * FROM wake_trigger WHERE source_session_id=?1 AND state='active'
@@ -274,7 +263,7 @@ impl Store {
                     {
                         return Err(rusqlite::Error::InvalidQuery);
                     }
-                    return Ok(Some(Created::Saved(Box::new(saved), false)));
+                    return Ok(Created::Saved(Box::new(saved), false));
                 }
             }
             let budget = wake.times.or_else(|| (wake.kind == Kind::Session).then_some(1));
@@ -294,8 +283,8 @@ impl Store {
             {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            Ok(Some(Created::Saved(Box::new(saved), true)))
-        }).await?.ok_or_else(|| graph_limit(cancel))
+            Ok(Created::Saved(Box::new(saved), true))
+        }).await.map_err(|error| graph_error(error, cancel))
     }
 
     pub(super) async fn listed_writes(
@@ -320,38 +309,18 @@ impl Store {
         .await
     }
 
-    pub(super) async fn list_page(
-        &self,
-        all: bool,
-        upper: i64,
-        cancel: &CancellationToken,
-    ) -> Result<Vec<Trigger>> {
-        self.read(move |conn| {
-            let filter = if all { "" } else { "AND state='active'" };
-            let mut statement = conn.prepare(&format!(
-                "SELECT *, (length(CAST(target_session_id AS BLOB))
-                    + coalesce(length(CAST(source_session_id AS BLOB)),0)
-                    + length(CAST(state AS BLOB)) + length(CAST(on_events AS BLOB))
-                    + coalesce(length(CAST(prompt AS BLOB)),0) + coalesce(length(CAST(spec AS BLOB)),0)
-                    + coalesce(length(CAST(last_error AS BLOB)),0)) AS row_bytes
-                 FROM wake_trigger WHERE id<=?1 {filter} ORDER BY id DESC LIMIT ?2",
-            ))?;
-            let mut rows = statement.query(params![upper, BATCH])?;
-            let mut list = Vec::new();
-            let mut bytes = 0;
-            while let Some(row) = rows.next()? {
-                let cost = row.get::<_, i64>("row_bytes")?.saturating_add(512);
-                if cost > LIST_PAGE_BYTES as i64 {
-                    return Ok(None);
-                }
-                if bytes + cost > LIST_PAGE_BYTES as i64 {
-                    break;
-                }
-                bytes += cost;
-                list.push(Trigger::read(row)?);
-            }
-            Ok(Some(list))
-        }, cancel).await?.ok_or_else(|| GatewayError::new(ErrorKind::Overloaded, "wake list row exceeds page capacity"))
+    pub(super) async fn list(&self, all: bool, cancel: &CancellationToken) -> Result<Vec<Trigger>> {
+        self.read(
+            move |conn| {
+                let filter = if all { "" } else { "WHERE state='active'" };
+                let mut statement = conn.prepare(&format!(
+                    "SELECT * FROM wake_trigger {filter} ORDER BY id DESC",
+                ))?;
+                statement.query_map([], Trigger::read)?.collect()
+            },
+            cancel,
+        )
+        .await
     }
 
     pub(super) async fn cancel(&self, id: i64, attempted: Arc<AtomicBool>) -> Result<Option<bool>> {
@@ -390,12 +359,12 @@ impl Store {
             move |conn| {
                 check_trigger_table(conn)?;
                 if !conn.is_readonly("main")? {
-                    let _ = graph_budget(conn, index_cancel, INDEX_VM_TICKS, Duration::from_millis(250), || {
+                    check_graph_cancel(conn, index_cancel, || {
                         conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_wake_done_target
                             ON wake_trigger(target_session_id) WHERE state='active' AND kind='session'
                             AND next_fire_at_ms IS NULL AND source_session_id IS NOT NULL
                             AND on_events IN ('done','done,ask')")?;
-                        Ok(Some(()))
+                        Ok(())
                     })?;
                 }
                 load_archive_startup(conn)
@@ -488,13 +457,6 @@ impl Store {
                 return Ok(ArchiveFreeze::Conflict);
             }
             ensure_freeze_table(tx)?;
-            let count: i64 = tx.query_row(
-                "SELECT count(*) FROM (SELECT 1 FROM wake_archive_freezes WHERE released=0 LIMIT ?1)",
-                [LOSS_LIMIT as i64], |row| row.get(0),
-            )?;
-            if count >= LOSS_LIMIT as i64 {
-                return Ok(ArchiveFreeze::Full);
-            }
             one_row(tx.execute(
                 "INSERT INTO wake_archive_freezes (session_id, operation, through_id) VALUES (?1,?2,?3)",
                 params![sid, generation, through],
@@ -713,7 +675,6 @@ impl Store {
         &self,
         source: String,
         kind: SignalKind,
-        after: Option<i64>,
         through: i64,
         cancel: &CancellationToken,
     ) -> Result<Vec<(i64, String)>> {
@@ -721,9 +682,9 @@ impl Store {
             let mut statement = conn.prepare(
                 "SELECT id,target_session_id FROM wake_trigger WHERE source_session_id=?1 AND state='active'
                  AND kind='session' AND on_events IN (?2,'done,ask')
-                 AND (?3 IS NULL OR id>?3) AND id<=?4 ORDER BY id LIMIT ?5",
+                 AND id<=?3 ORDER BY id",
             )?;
-            statement.query_map(params![source, kind.text(), after, through, BATCH], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
+            statement.query_map(params![source, kind.text(), through], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
         }, cancel).await
     }
 
@@ -738,18 +699,14 @@ impl Store {
         let graph_cancel = cancel.clone();
         self.read(
             move |conn| {
-                graph_budget(
-                    conn,
-                    graph_cancel,
-                    GRAPH_VM_TICKS,
-                    Duration::from_millis(100),
-                    || reverse_graph(conn, source, &excluded, &blocked, &archives),
-                )
+                check_graph_cancel(conn, graph_cancel, || {
+                    reverse_graph(conn, source, &excluded, &blocked, &archives)
+                })
             },
             cancel,
         )
-        .await?
-        .ok_or_else(|| graph_limit(cancel))
+        .await
+        .map_err(|error| graph_error(error, cancel))
     }
 
     pub(super) async fn timer_batch(
@@ -767,7 +724,7 @@ impl Store {
                  AND id NOT IN (SELECT value FROM json_each(?1))
                  AND target_session_id NOT IN (SELECT value FROM json_each(?2)) ORDER BY next_fire_at_ms,id LIMIT ?3",
             )?;
-            statement.query_map(params![excluded, archives, BATCH], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect()
+            statement.query_map(params![excluded, archives, TIMER_PAGE], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect()
         }, cancel).await
     }
 
@@ -1091,10 +1048,9 @@ fn load_archive_startup(conn: &Connection) -> rusqlite::Result<ArchiveStartup> {
     if archive_table_exists(conn, ARCHIVE_TABLE)? {
         let mut query = conn.prepare(
             "SELECT session_id, generation, through_id FROM wake_archive_cancellation
-             ORDER BY session_id, generation LIMIT ?1",
+             ORDER BY session_id, generation",
         )?;
-        let mut rows = query.query([LOSS_LIMIT as i64 + 1])?;
-        let mut receipts = 0;
+        let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
             let sid: String = row.get(0)?;
             let generation: String = row.get(1)?;
@@ -1102,18 +1058,14 @@ fn load_archive_startup(conn: &Connection) -> rusqlite::Result<ArchiveStartup> {
             if sid.is_empty() || Uuid::parse_str(&generation).is_err() {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            receipts += 1;
-            if receipts > LOSS_LIMIT {
-                return Err(rusqlite::Error::StatementChangedRows(receipts));
-            }
             result.pending.insert(sid);
         }
     }
     if archive_table_exists(conn, FROZEN_ARCHIVE_TABLE)? {
         let mut query = conn.prepare(
-            "SELECT session_id, operation, through_id FROM wake_archive_freezes WHERE released=0 LIMIT ?1",
+            "SELECT session_id, operation, through_id FROM wake_archive_freezes WHERE released=0",
         )?;
-        let mut rows = query.query([LOSS_LIMIT as i64 + 1])?;
+        let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
             let sid: String = row.get(0)?;
             let operation = Uuid::parse_str(&row.get::<_, String>(1)?)
@@ -1121,9 +1073,6 @@ fn load_archive_startup(conn: &Connection) -> rusqlite::Result<ArchiveStartup> {
             let through = check_cutoff(row.get(2)?, newest)?;
             if sid.is_empty() || result.frozen.insert(sid, (operation, through)).is_some() {
                 return Err(rusqlite::Error::InvalidQuery);
-            }
-            if result.frozen.len() > LOSS_LIMIT {
-                return Err(rusqlite::Error::StatementChangedRows(result.frozen.len()));
             }
         }
     }
@@ -1258,73 +1207,58 @@ fn get(conn: &Connection, id: i64) -> rusqlite::Result<Trigger> {
     )
 }
 
-fn graph_limit(cancel: &CancellationToken) -> GatewayError {
-    if cancel.is_cancelled() {
+fn graph_error(error: GatewayError, cancel: &CancellationToken) -> GatewayError {
+    if cancel.is_cancelled()
+        && error
+            .source
+            .as_ref()
+            .and_then(|source| source.downcast_ref::<rusqlite::Error>())
+            .and_then(rusqlite::Error::sqlite_error_code)
+            == Some(rusqlite::ErrorCode::OperationInterrupted)
+    {
         GatewayError::new(ErrorKind::Cancelled, "wake graph inspection cancelled")
     } else {
-        GatewayError::new(
-            ErrorKind::Overloaded,
-            "wake graph exceeds inspection capacity",
-        )
+        error
     }
 }
 
-fn graph_budget<T>(
+fn check_graph_cancel<T>(
     conn: &Connection,
     cancel: CancellationToken,
-    limit: usize,
-    elapsed: Duration,
-    job: impl FnOnce() -> rusqlite::Result<Option<T>>,
-) -> rusqlite::Result<Option<T>> {
+    job: impl FnOnce() -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
     if cancel.is_cancelled() {
-        return Ok(None);
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+            None,
+        ));
     }
-    let started = Instant::now();
-    let mut ticks = 0;
-    conn.progress_handler(
-        512,
-        Some(move || {
-            ticks += 1;
-            ticks >= limit || cancel.is_cancelled() || started.elapsed() >= elapsed
-        }),
-    )?;
+    conn.progress_handler(512, Some(move || cancel.is_cancelled()))?;
     let result = job();
     conn.progress_handler(0, None::<fn() -> bool>)?;
-    match result {
-        Err(error)
-            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) =>
-        {
-            Ok(None)
-        }
-        result => result,
-    }
+    result
 }
 
-fn closes_cycle(conn: &Connection, source: &str, target: &str) -> rusqlite::Result<Option<bool>> {
+fn closes_cycle(conn: &Connection, source: &str, target: &str) -> rusqlite::Result<bool> {
     let mut query = conn.prepare(
         "SELECT target_session_id FROM wake_trigger
          WHERE source_session_id=?1 AND state='active' AND kind='session'",
     )?;
     let mut seen = HashSet::from([target.to_owned()]);
     let mut pending = vec![target.to_owned()];
-    let mut edges = 0;
     while let Some(sid) = pending.pop() {
         if sid == source {
-            return Ok(Some(true));
+            return Ok(true);
         }
         let mut rows = query.query([sid])?;
         while let Some(row) = rows.next()? {
-            edges += 1;
             let next: String = row.get(0)?;
             if seen.insert(next.clone()) {
                 pending.push(next);
             }
-            if edges > MAX_REACH_EDGES || seen.len() > MAX_REVERSE_NODES + 1 {
-                return Ok(None);
-            }
         }
     }
-    Ok(Some(false))
+    Ok(false)
 }
 
 fn reverse_graph(
@@ -1333,7 +1267,7 @@ fn reverse_graph(
     excluded: &HashSet<i64>,
     blocked: &HashSet<String>,
     archives: &HashSet<String>,
-) -> rusqlite::Result<Option<Vec<(String, bool)>>> {
+) -> rusqlite::Result<Vec<(String, bool)>> {
     let mut query = conn.prepare(
         "SELECT id,source_session_id FROM wake_trigger WHERE target_session_id=?1 AND state='active'
          AND kind='session' AND next_fire_at_ms IS NULL AND source_session_id IS NOT NULL
@@ -1342,17 +1276,12 @@ fn reverse_graph(
     let mut reachable = HashSet::from([source.clone()]);
     let mut pending = vec![source.clone()];
     let mut forward = HashMap::<String, Vec<String>>::new();
-    let mut edges = 0;
     while let Some(target) = pending.pop() {
         if archives.contains(&target) {
             continue;
         }
         let mut rows = query.query([&target])?;
         while let Some(row) = rows.next()? {
-            edges += 1;
-            if edges > MAX_REACH_EDGES {
-                return Ok(None);
-            }
             let from: String = row.get(1)?;
             if excluded.contains(&row.get::<_, i64>(0)?)
                 || blocked.contains(&from)
@@ -1361,9 +1290,6 @@ fn reverse_graph(
                 continue;
             }
             if reachable.insert(from.clone()) {
-                if reachable.len() > MAX_REVERSE_NODES + 1 {
-                    return Ok(None);
-                }
                 pending.push(from.clone());
             }
             forward.entry(from).or_default().push(target.clone());
@@ -1377,13 +1303,11 @@ fn reverse_graph(
         }
     }
     reachable.remove(&source);
-    Ok(Some(
-        reachable
-            .into_iter()
-            .map(|sid| {
-                let in_cycle = cyclic.contains(&sid);
-                (sid, in_cycle)
-            })
-            .collect(),
-    ))
+    Ok(reachable
+        .into_iter()
+        .map(|sid| {
+            let in_cycle = cyclic.contains(&sid);
+            (sid, in_cycle)
+        })
+        .collect())
 }

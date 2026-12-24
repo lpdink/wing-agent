@@ -22,8 +22,7 @@ use std::{
 
 use async_trait::async_trait;
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
-use serde_json::Value;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::boundary::{
@@ -37,14 +36,6 @@ use crate::boundary::{
 use self::operations::{Operations, Resource};
 use self::store::{ArchiveCancellation, Created, Kind, Registration, Store, Trigger};
 
-const EVENT_LIMIT: usize = 256;
-const EVENT_BYTES: usize = 512 * 1024;
-const QUEUE_BYTES: usize = 16 * 1024 * 1024;
-const CONTROL_LIMIT: usize = 64;
-const CONTROL_WORKERS: usize = 8;
-const SETTLEMENT_WORKERS: usize = 16;
-const LOSS_LIMIT: usize = 256;
-const STALL_LIMIT: usize = 4096;
 const MAX_SESSION_ID_BYTES: usize = 128;
 const PORT_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -83,8 +74,6 @@ struct Signal {
     revoked: Arc<AtomicBool>,
     sequence: SignalSequence,
     held: bool,
-    _count: OwnedSemaphorePermit,
-    _bytes: OwnedSemaphorePermit,
 }
 
 #[derive(Default)]
@@ -291,9 +280,9 @@ enum Control {
 }
 
 struct Receivers {
-    signals: mpsc::Receiver<Signal>,
-    controls: mpsc::Receiver<Control>,
-    archives: mpsc::Receiver<Control>,
+    signals: mpsc::UnboundedReceiver<Signal>,
+    controls: mpsc::UnboundedReceiver<Control>,
+    archives: mpsc::UnboundedReceiver<Control>,
 }
 
 /// Durable wake registrations and the explicitly supervised dispatcher.
@@ -301,31 +290,25 @@ pub struct WakeService {
     sessions: OnceLock<Weak<dyn WakeSessions>>,
     store: Store,
     local: Arc<Mutex<Local>>,
-    signals: mpsc::Sender<Signal>,
-    controls: mpsc::Sender<Control>,
-    archives: mpsc::Sender<Control>,
+    signals: mpsc::UnboundedSender<Signal>,
+    controls: mpsc::UnboundedSender<Control>,
+    archives: mpsc::UnboundedSender<Control>,
     receivers: Mutex<Option<Receivers>>,
     running: AtomicBool,
     delivery_stop: CancellationToken,
     started: Notify,
-    event_slots: Arc<Semaphore>,
-    event_bytes: Arc<Semaphore>,
-    requests: Arc<Semaphore>,
     operations: Operations,
-    settlements: Semaphore,
     timers_changed: Notify,
     losses_changed: Notify,
     activity: Arc<Activity>,
-    listing: Arc<Semaphore>,
-    list_waiters: Semaphore,
     metrics: Metrics,
 }
 
 /// Constructs Wake without I/O or task creation. BASE has no Wake config toggle.
 pub fn new_wake(_config: Arc<dyn ConfigSource>, db: Arc<dyn Database>) -> Result<Arc<WakeService>> {
-    let (signals, incoming) = mpsc::channel(EVENT_LIMIT);
-    let (controls, requests) = mpsc::channel(CONTROL_LIMIT);
-    let (archives, archived) = mpsc::channel(CONTROL_LIMIT);
+    let (signals, incoming) = mpsc::unbounded_channel();
+    let (controls, requests) = mpsc::unbounded_channel();
+    let (archives, archived) = mpsc::unbounded_channel();
     Ok(Arc::new(WakeService {
         sessions: OnceLock::new(),
         store: Store::new(db),
@@ -341,16 +324,10 @@ pub fn new_wake(_config: Arc<dyn ConfigSource>, db: Arc<dyn Database>) -> Result
         running: AtomicBool::new(false),
         delivery_stop: CancellationToken::new(),
         started: Notify::new(),
-        event_slots: Arc::new(Semaphore::new(EVENT_LIMIT)),
-        event_bytes: Arc::new(Semaphore::new(QUEUE_BYTES)),
-        requests: Arc::new(Semaphore::new(CONTROL_LIMIT)),
         operations: Operations::default(),
-        settlements: Semaphore::new(SETTLEMENT_WORKERS),
         timers_changed: Notify::new(),
         losses_changed: Notify::new(),
         activity: Arc::default(),
-        listing: Arc::new(Semaphore::new(4)),
-        list_waiters: Semaphore::new(32),
         metrics: Metrics::default(),
     }))
 }
@@ -613,14 +590,6 @@ impl WakeService {
                 return Err(unavailable("a lost signal is still settling"));
             }
             local.prune_activation_fences();
-            if wake.source.is_some()
-                && local.stalled.len() + local.activated_after.len() >= STALL_LIMIT
-            {
-                return Err(GatewayError::new(
-                    ErrorKind::Overloaded,
-                    "wake subscription capacity exceeded",
-                ));
-            }
             local.last_sequence
         };
         match self.store.create(wake, cancel).await? {
@@ -785,7 +754,11 @@ impl WakeService {
         }
     }
 
-    async fn run_controls(&self, mut controls: mpsc::Receiver<Control>, stop: &CancellationToken) {
+    async fn run_controls(
+        &self,
+        mut controls: mpsc::UnboundedReceiver<Control>,
+        stop: &CancellationToken,
+    ) {
         let mut work = FuturesUnordered::<BoxFuture<'_, ()>>::new();
         let mut closing = false;
         let mut drained = false;
@@ -797,7 +770,7 @@ impl WakeService {
                     closing = true;
                 }
                 Some(()) = work.next() => {},
-                command = controls.recv(), if !drained && work.len() < CONTROL_WORKERS => match command {
+                command = controls.recv(), if !drained => match command {
                     Some(command) => work.push(Box::pin(self.run_control(command))),
                     None => drained = true,
                 },
@@ -846,28 +819,18 @@ impl WakeService {
             reason,
             "wake signal lost"
         );
-        let result = if !local.losses.contains_key(&scope) && local.losses.len() == LOSS_LIMIT {
-            tracing::error!("wake disabled: signal failure ledger exceeds capacity");
-            local.disable();
-            Err(GatewayError::new(
-                ErrorKind::Overloaded,
-                "wake failure ledger exceeds capacity",
-            ))
-        } else {
-            local.losses.insert(
-                scope,
-                Loss {
-                    id: Uuid::new_v4(),
-                    reason,
-                    through,
-                },
-            );
-            Ok(())
-        };
+        local.losses.insert(
+            scope,
+            Loss {
+                id: Uuid::new_v4(),
+                reason,
+                through,
+            },
+        );
         self.losses_changed.notify_one();
         self.timers_changed.notify_one();
         self.activity.advance();
-        result
+        Ok(())
     }
 
     fn note_stall(&self, id: i64, operation: &str, error: &GatewayError) {
@@ -880,14 +843,7 @@ impl WakeService {
         let mut local = self.local();
         local.prune_activation_fences();
         local.activated_after.remove(&id);
-        if !local.stalled.contains(&id)
-            && local.stalled.len() + local.activated_after.len() == STALL_LIMIT
-        {
-            tracing::error!("wake disabled: stalled trigger ledger exceeds capacity");
-            local.disable();
-        } else {
-            local.stalled.insert(id);
-        }
+        local.stalled.insert(id);
         self.timers_changed.notify_one();
         self.activity.advance();
     }
@@ -954,15 +910,6 @@ impl WakeService {
             source: source.to_owned(),
             kind,
         };
-        let permits = signal_cost(event).and_then(|bytes| {
-            let count = self.event_slots.clone().try_acquire_owned().ok()?;
-            let bytes = self
-                .event_bytes
-                .clone()
-                .try_acquire_many_owned(bytes)
-                .ok()?;
-            Some((count, bytes))
-        });
         let mut local = self.local();
         if !current() {
             return Err(GatewayError::new(
@@ -1003,65 +950,48 @@ impl WakeService {
                 "wake signal handoff canceled",
             ));
         }
-        if let Some((_count, _bytes)) = permits {
-            match self.signals.try_reserve() {
-                Ok(permit) => {
-                    local.queued.retain(|_, flag| flag.strong_count() != 0);
-                    let revoked = local
-                        .queued
-                        .get(&scope)
-                        .and_then(Weak::upgrade)
-                        .unwrap_or_else(|| {
-                            let flag = Arc::new(AtomicBool::new(false));
-                            local.queued.insert(scope.clone(), Arc::downgrade(&flag));
-                            flag
-                        });
-                    local.last_sequence += 1;
-                    let number = local.last_sequence;
-                    local.pending_sequences.insert(number, scope.clone());
-                    if kind == SignalKind::Done {
-                        local.latest_done.insert(scope.source.clone(), number);
-                    }
-                    transferred();
-                    let sequence = SignalSequence {
-                        number,
-                        local: self.local.clone(),
-                        activity: self.activity.clone(),
-                    };
-                    drop(local);
-                    permit.send(Signal {
-                        scope,
-                        event: Some(signal),
-                        delivery: None,
-                        revoked,
-                        sequence,
-                        held: false,
-                        _count,
-                        _bytes,
-                    });
-                    if kind == SignalKind::Done {
-                        self.activity.advance();
-                    }
-                    return Ok(());
-                }
-                Err(mpsc::error::TrySendError::Closed(())) => {
-                    return Err(unavailable("dispatcher is stopped"));
-                }
-                Err(mpsc::error::TrySendError::Full(())) => {}
-            }
-        } else if self.signals.is_closed() {
+        if self.signals.is_closed() {
             return Err(unavailable("dispatcher is stopped"));
         }
-        let _ = self.record_loss(
-            &mut local,
+        local.queued.retain(|_, flag| flag.strong_count() != 0);
+        let revoked = local
+            .queued
+            .get(&scope)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                let flag = Arc::new(AtomicBool::new(false));
+                local.queued.insert(scope.clone(), Arc::downgrade(&flag));
+                flag
+            });
+        local.last_sequence += 1;
+        let number = local.last_sequence;
+        local.pending_sequences.insert(number, scope.clone());
+        if kind == SignalKind::Done {
+            local.latest_done.insert(scope.source.clone(), number);
+        }
+        let sequence = SignalSequence {
+            number,
+            local: self.local.clone(),
+            activity: self.activity.clone(),
+        };
+        // Publish in sequence order and transfer the source's Done intent before dispatch can observe it.
+        let sent = self.signals.send(Signal {
             scope,
-            "wake signal exceeds handoff capacity",
-            u64::MAX,
-        );
-        Err(GatewayError::new(
-            ErrorKind::Overloaded,
-            "wake signal exceeds handoff capacity",
-        ))
+            event: Some(signal),
+            delivery: None,
+            revoked,
+            sequence,
+            held: false,
+        });
+        if sent.is_ok() {
+            transferred();
+        }
+        drop(local);
+        sent.map_err(|_| unavailable("dispatcher is stopped"))?;
+        if kind == SignalKind::Done {
+            self.activity.advance();
+        }
+        Ok(())
     }
 
     async fn cancel_session_wakes(&self, sid: &str) -> Result<usize> {
@@ -1070,17 +1000,6 @@ impl WakeService {
             if local.archive_preparing(sid) {
                 return Err(unavailable(
                     "archive cleanup requires the operation's verified move receipt",
-                ));
-            }
-            if local.archives.len() == LOSS_LIMIT && !local.archives.contains_key(sid) {
-                tracing::error!(
-                    session_id = sid,
-                    "wake disabled: archive cancellation ledger exceeds capacity"
-                );
-                local.disable();
-                return Err(GatewayError::new(
-                    ErrorKind::Overloaded,
-                    "archive cancellation ledger exceeds capacity",
                 ));
             }
             let fence = local
@@ -1104,7 +1023,7 @@ impl WakeService {
             return Err(unavailable("dispatcher is stopped"));
         }
         let (reply, confirmed) = oneshot::channel();
-        if let Err(error) = self.archives.try_send(Control::Archive {
+        if let Err(error) = self.archives.send(Control::Archive {
             sid: sid.to_owned(),
             generation,
             reply,
@@ -1284,50 +1203,8 @@ fn includes_event(events: &str, kind: SignalKind) -> bool {
     events == "done,ask" || events == kind.text()
 }
 
-fn signal_cost(event: &Event) -> Option<u32> {
-    fn measure(value: &Value, left: &mut usize, depth: usize) -> Option<()> {
-        if depth > 32 {
-            return None;
-        }
-        *left = left.checked_sub(96)?;
-        match value {
-            Value::String(text) => *left = left.checked_sub(text.capacity())?,
-            Value::Array(items) => {
-                *left = left.checked_sub(
-                    (items.capacity() - items.len()).saturating_mul(size_of::<Value>()),
-                )?;
-                for item in items {
-                    measure(item, left, depth + 1)?;
-                }
-            }
-            Value::Object(map) => {
-                for (key, value) in map {
-                    *left = left.checked_sub(key.capacity())?;
-                    measure(value, left, depth + 1)?;
-                }
-            }
-            _ => {}
-        }
-        Some(())
-    }
-    let mut left =
-        EVENT_BYTES.checked_sub(256 + event.kind.capacity() + event.request_id.capacity())?;
-    left = left.checked_sub(event.session_id.as_ref().map_or(0, String::capacity))?;
-    left = left.checked_sub(event.uuid.as_ref().map_or(0, String::capacity))?;
-    for (key, value) in &event.fields {
-        left = left.checked_sub(key.capacity())?;
-        measure(value, &mut left, 0)?;
-    }
-    Some((EVENT_BYTES - left) as u32)
-}
-
-fn control_error(error: mpsc::error::TrySendError<Control>) -> GatewayError {
-    match error {
-        mpsc::error::TrySendError::Closed(_) => unavailable("dispatcher is stopped"),
-        mpsc::error::TrySendError::Full(_) => {
-            GatewayError::new(ErrorKind::Overloaded, "wake control queue is full")
-        }
-    }
+fn control_error(_: mpsc::error::SendError<Control>) -> GatewayError {
+    unavailable("dispatcher is stopped")
 }
 
 fn invalid(detail: impl Into<String>) -> GatewayError {

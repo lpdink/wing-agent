@@ -1048,36 +1048,70 @@ async fn unavailable_and_unconfirmed_db_operations_stay_distinct_from_absence() 
 }
 
 #[tokio::test]
-async fn saturated_handoff_fails_affected_triggers_without_waking_them() {
+async fn concentrated_asks_cross_handoff_count_bytes_and_depth_in_order() {
     let (_dir, db) = empty_db().await;
-    db.sql("INSERT INTO wake_trigger(kind,target_session_id,source_session_id,remaining_done,prompt,created_at_ms)
-            VALUES('session','target','source',1,'overload',1),('session','other','leaf',1,'independent',1)").await;
+    db.sql("INSERT INTO wake_trigger(kind,target_session_id,source_session_id,remaining_done,created_at_ms)
+            VALUES('session','target','source',1,1),('session','other','leaf',1,1)").await;
     let sessions = Sessions::standard();
-    let service = new_wake(Arc::new(NoConfig), db).unwrap();
+    let service = new_wake(Arc::new(NoConfig), db.clone()).unwrap();
     service.attach_sessions(sessions.clone()).unwrap();
-    for _ in 0..EVENT_LIMIT {
-        emit(&service, "ask", "source").await;
+    let mut questions = Vec::new();
+    let mut nested = Value::Null;
+    for _ in 0..40 {
+        nested = Value::Array(vec![nested]);
     }
-    let err = service
-        .accept(signal("ask", "source"), &CancellationToken::new())
-        .await
-        .unwrap_err();
-    assert_eq!(err.kind, ErrorKind::Overloaded);
+    for index in 0..270 {
+        let WakeSignal::Ask(mut event) = signal("ask", "source") else {
+            unreachable!()
+        };
+        let size = if index == 0 { 600 * 1024 } else { 64 * 1024 };
+        let text = format!("question {index} {}", "x".repeat(size));
+        event
+            .fields
+            .insert("tool_call_id".into(), json!(format!("call-{index}")));
+        event.fields.insert(
+            "questions".into(),
+            json!([{"question": &text, "metadata": &nested}]),
+        );
+        questions.push(text);
+        service
+            .accept(WakeSignal::Ask(event), &CancellationToken::new())
+            .await
+            .unwrap();
+    }
+    let gate = Gate::new("target", false);
+    *sessions.gate.lock().unwrap() = Some(gate.clone());
     let run = Running::start(service).await;
-    let failed = until_row(&run.service, 1, |row| row["state"] == "failed").await;
-    assert_eq!(failed["fire_count"], 0);
-    assert_eq!(failed["last_error"], "wake signal exceeds handoff capacity");
-    tokio::time::timeout(TIMEOUT, async {
-        while run.service.event_slots.available_permits() != EVENT_LIMIT {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(TIMEOUT, gate.entered.notified())
+        .await
+        .unwrap();
     emit(&run.service, "done", "leaf").await;
     until_row(&run.service, 2, |row| row["state"] == "done").await;
+    assert_eq!(row(&run.service, 1).await["fire_count"], 0);
+    assert_eq!(sessions.delivered.lock().unwrap().len(), 1);
+    gate.release.add_permits(questions.len());
+    wait_for(|| run.service.local().pending_sequences.is_empty()).await;
+    assert_eq!(row(&run.service, 1).await["fire_count"], questions.len());
+    assert_eq!(
+        db.number("SELECT remaining_done FROM wake_trigger WHERE id=1")
+            .await,
+        1
+    );
+    {
+        let deliveries = sessions.delivered.lock().unwrap();
+        assert_eq!(deliveries.len(), questions.len() + 1);
+        let mut requests = HashSet::new();
+        for (index, (wake, question)) in deliveries[1..].iter().zip(questions).enumerate() {
+            assert_eq!(wake.origin_session_id.as_deref(), Some("source"));
+            assert!(requests.insert(&wake.request_id));
+            assert!(
+                wake.content
+                    .contains(&format!("tool_call_id=call-{index})"))
+            );
+            assert!(wake.content.contains(&question));
+        }
+    }
     run.stop().await;
-    assert_eq!(sessions.contents(), vec!["independent"]);
 }
 
 #[tokio::test]
@@ -1309,7 +1343,7 @@ async fn wire_rejects_malformed_bodies_and_keeps_base_coercions() {
             422,
             "Input should be a valid string",
         ),
-        ("x".repeat(513 * 1024), 413, "wake request is too large"),
+        ("x".repeat(513 * 1024), 422, "JSON decode error"),
     ] {
         let request = Request::post("/api/wake/create")
             .body(Body::from(body))
@@ -1320,6 +1354,13 @@ async fn wire_rejects_malformed_bodies_and_keeps_base_coercions() {
             serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap()).unwrap();
         assert_eq!(value["detail"], detail, "{value}");
     }
+    let prompt = "x".repeat(2 * 1024 * 1024 + 1);
+    let large = create(
+        service,
+        json!({"kind":"timer","target_session_id":"target","spec":"in:5m","prompt":prompt}),
+    )
+    .await;
+    assert_eq!(large["wake"]["prompt"], prompt);
     let wake = create(service, json!({"kind":"session","source_session_id":"source","target_session_id":"target","cycle_guard":"yes","times":1.0})).await;
     let cancel = request(
         service,
@@ -1586,17 +1627,10 @@ async fn lost_signal_revokes_combined_claim_and_old_loss_cannot_fail_new_registr
         tokio::time::timeout(TIMEOUT, gate.entered.notified())
             .await
             .unwrap();
-        let mut too_big = signal(lost, "source");
-        let (WakeSignal::Ask(event) | WakeSignal::TurnResult(event)) = &mut too_big;
-        event
-            .fields
-            .insert("test_payload".to_owned(), json!("x".repeat(EVENT_BYTES)));
-        let error = run
-            .service
-            .accept(too_big, &CancellationToken::new())
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind, ErrorKind::Overloaded);
+        match signal(lost, "source") {
+            WakeSignal::Ask(_) => run.service.report_rejected_ask("source").unwrap(),
+            WakeSignal::TurnResult(event) => run.service.report_rejected_done(&event).unwrap(),
+        }
         wait_for(|| run.service.local().in_flight.is_empty()).await;
         assert_eq!(row(&run.service, id(&old)).await["state"], "active");
         assert!(sessions.contents().is_empty());
@@ -1701,12 +1735,12 @@ async fn unrelated_large_graph_preserves_quiescence_of_a_small_branch() {
 }
 
 #[tokio::test]
-async fn list_all_streams_full_history_across_row_and_byte_limits() {
+async fn list_all_returns_full_history_including_an_oversized_row() {
     let (_dir, db) = empty_db().await;
     db.sql(
         "WITH RECURSIVE range(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM range WHERE n<4300)
         INSERT INTO wake_trigger(kind,target_session_id,state,prompt,created_at_ms)
-        SELECT 'timer','target','canceled',replace(hex(zeroblob(1150)),'0','a'),0 FROM range;",
+        SELECT 'timer','target','canceled',replace(hex(zeroblob(CASE WHEN n=4300 THEN 600000 ELSE 1150 END)),'0','a'),0 FROM range;",
     )
     .await;
     let service = new_wake(Arc::new(NoConfig), db).unwrap();
@@ -1716,7 +1750,10 @@ async fn list_all_streams_full_history_across_row_and_byte_limits() {
     assert_eq!(history.len(), 4300);
     for (offset, wake) in history.iter().enumerate() {
         assert_eq!(wake["id"], 4300 - offset as u64);
-        assert_eq!(wake["prompt"].as_str().unwrap().len(), 2300);
+        assert_eq!(
+            wake["prompt"].as_str().unwrap().len(),
+            if offset == 0 { 1_200_000 } else { 2300 }
+        );
     }
     assert_eq!(
         request(&service, "/api/wake/list", None).await.1,
@@ -2749,7 +2786,7 @@ async fn ignored_loss_retains_fence_until_matching_sqlite_rows_settle() {
 }
 
 #[tokio::test]
-async fn oversized_wake_neighborhoods_fail_without_stopping_other_work() {
+async fn large_wake_neighborhoods_preserve_cycle_guard_and_quiescence() {
     let (_dir, db) = empty_db().await;
     db.sql("WITH RECURSIVE range(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM range WHERE n<4200)
         INSERT INTO wake_trigger(kind,source_session_id,target_session_id,created_at_ms)
@@ -2757,15 +2794,24 @@ async fn oversized_wake_neighborhoods_fail_without_stopping_other_work() {
     let sessions = Sessions::standard();
     let run = Running::launch(db.clone(), &sessions).await;
     let guarded = request(&run.service, "/api/wake/create", Some(json!({"kind":"session","source_session_id":"source","target_session_id":"target","cycle_guard":true}))).await;
-    assert_eq!(guarded.0, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(db.number("SELECT count(*) FROM wake_trigger").await, 8400);
+    assert_eq!(guarded.0, StatusCode::OK);
+    assert_eq!(db.number("SELECT count(*) FROM wake_trigger").await, 8401);
+    db.sql(
+        "INSERT INTO wake_trigger(kind,source_session_id,target_session_id,created_at_ms)
+            VALUES('session','n-1','source',0)",
+    )
+    .await;
+    let cycle = request(&run.service, "/api/wake/create", Some(json!({"kind":"session","source_session_id":"source","target_session_id":"target","cycle_guard":true}))).await;
+    assert_eq!(cycle.0, StatusCode::CONFLICT);
+    assert_eq!(cycle.1["error"], "wake_cycle");
+    assert_eq!(db.number("SELECT count(*) FROM wake_trigger").await, 8402);
     let excessive = create(&run.service, session("middle", "other")).await;
     let healthy = create(&run.service, session("source", "cold")).await;
     emit(&run.service, "done", "middle").await;
     emit(&run.service, "done", "source").await;
-    until_row(&run.service, id(&excessive), |row| row["state"] == "failed").await;
+    until_row(&run.service, id(&excessive), |row| row["state"] == "done").await;
     until_row(&run.service, id(&healthy), |row| row["state"] == "done").await;
-    assert_eq!(sessions.contents().len(), 1);
+    assert_eq!(sessions.contents().len(), 3);
     run.stop().await;
 }
 
@@ -2806,31 +2852,6 @@ async fn timers_refill_across_busy_target_pages_and_drain_the_admitted_claim() {
     tokio::time::timeout(TIMEOUT, close).await.unwrap().unwrap();
     assert_eq!(row(&service, 1).await["fire_count"], 1);
     assert_eq!(row(&service, 2).await["fire_count"], 0);
-}
-
-#[tokio::test]
-async fn request_overload_rejects_before_polling_the_body() {
-    let (_dir, db) = empty_db().await;
-    let service = new_wake(Arc::new(NoConfig), db).unwrap();
-    let slots = service
-        .requests
-        .clone()
-        .acquire_many_owned(CONTROL_LIMIT as u32)
-        .await
-        .unwrap();
-    let body = Body::from_stream(futures_util::stream::poll_fn(
-        |_| -> std::task::Poll<Option<std::io::Result<axum::body::Bytes>>> {
-            panic!("body was polled without admission")
-        },
-    ));
-    let incoming = Request::post("/api/wake/create").body(body).unwrap();
-    assert_eq!(
-        service.routes().oneshot(incoming).await.unwrap().status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    drop(slots);
-    let response = request(&service, "/api/wake/create", Some(json!({}))).await;
-    assert_eq!(response.0, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]
@@ -3032,7 +3053,7 @@ async fn archive_cannot_freeze_either_endpoint_of_an_admitted_claim() {
 }
 
 #[tokio::test]
-async fn archive_freeze_rechecks_writes_and_bounds_prepared_operations() {
+async fn archive_freeze_rechecks_writes_and_restores_many_prepared_operations() {
     let (_dir, db) = empty_db().await;
     let sessions = Sessions::standard();
     let run = Running::launch(db.clone(), &sessions).await;
@@ -3123,28 +3144,41 @@ async fn archive_freeze_rechecks_writes_and_bounds_prepared_operations() {
         .await
         .unwrap();
     assert!(run.service.local().archive_preparing("target"));
-    for i in 2..LOSS_LIMIT {
+    for i in 2..260 {
         run.service
             .freeze_archive_registrations(&format!("frozen-{i}"), Uuid::new_v4(), &cancel)
             .await
             .unwrap();
     }
+    let leaf = Uuid::new_v4();
     assert_eq!(
         run.service
-            .freeze_archive_registrations("leaf", Uuid::new_v4(), &cancel)
+            .freeze_archive_registrations("leaf", leaf, &cancel)
             .await
-            .unwrap_err()
-            .kind,
-        ErrorKind::Overloaded
+            .unwrap(),
+        through
+    );
+    run.stop().await;
+    let run = Running::launch(db, &sessions).await;
+    assert_eq!(run.service.local().archive_registrations.len(), 261);
+    assert_eq!(
+        run.service
+            .archive_operation_cutoff("leaf", leaf, &cancel)
+            .await
+            .unwrap(),
+        Some(through)
     );
     run.service
         .release_rolled_back_archive("target", next, through)
         .await
         .unwrap();
-    run.service
-        .freeze_archive_registrations("leaf", Uuid::new_v4(), &cancel)
-        .await
-        .unwrap();
+    let wake = create(&run.service, session("source", "target")).await;
+    emit(&run.service, "done", "source").await;
+    assert_eq!(
+        until_row(&run.service, id(&wake), |row| row["state"] == "done").await["fire_count"],
+        1
+    );
+    assert!(run.service.local().archive_preparing("leaf"));
     run.stop().await;
 }
 
@@ -3811,20 +3845,8 @@ async fn wake_list_waits_only_for_a_matching_history_write_and_releases_admissio
     db.offline.store(false, Ordering::Release);
 
     let mut abandoned = Box::pin(request(service, "/api/wake/list?all=true", None));
-    let entered = std::future::poll_fn(|cx| {
-        assert!(abandoned.as_mut().poll(cx).is_pending());
-        if service.list_waiters.available_permits() < 32 {
-            std::task::Poll::Ready(())
-        } else {
-            std::task::Poll::Pending
-        }
-    });
-    tokio::time::timeout(TIMEOUT, entered).await.unwrap();
-    assert_eq!(service.requests.available_permits(), CONTROL_LIMIT);
-    assert_eq!(service.listing.available_permits(), 4);
-    assert_eq!(service.list_waiters.available_permits(), 31);
+    assert!(futures_util::poll!(&mut abandoned).is_pending());
     drop(abandoned);
-    assert_eq!(service.list_waiters.available_permits(), 32);
 
     let mut reading = Box::pin(row(service, watched));
     assert!(futures_util::poll!(&mut reading).is_pending());
@@ -3848,5 +3870,375 @@ async fn wake_list_waits_only_for_a_matching_history_write_and_releases_admissio
     assert_eq!(confirmed["fire_count"], 1);
     assert_eq!(confirmed["state"], "canceled");
     service.local().in_flight.remove(&watched);
+    run.stop().await;
+}
+
+struct BlockedWriter {
+    db: Arc<FileDb>,
+    remaining: AtomicU64,
+    entered: mpsc::UnboundedSender<()>,
+    release: Semaphore,
+}
+
+#[async_trait]
+impl Database for BlockedWriter {
+    async fn execute(&self, job: SqliteJob, cancel: &CancellationToken) -> Result<()> {
+        if self
+            .remaining
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            self.entered.send(()).unwrap();
+            self.release.acquire().await.unwrap().forget();
+        }
+        self.db.execute(job, cancel).await
+    }
+}
+
+#[tokio::test]
+async fn independent_control_writes_and_settlements_enter_while_earlier_writes_wait() {
+    let (_dir, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    let (entered, mut entries) = mpsc::unbounded_channel();
+    let writer = Arc::new(BlockedWriter {
+        db: db.clone(),
+        remaining: AtomicU64::new(0),
+        entered,
+        release: Semaphore::new(0),
+    });
+    let service = new_wake(Arc::new(NoConfig), writer.clone()).unwrap();
+    service.bind_reads(db).unwrap();
+    service.attach_sessions(sessions.clone()).unwrap();
+    let run = Running::start(service.clone()).await;
+    let peer = create(&service, session("leaf", "cold")).await;
+    let done_peer = create(&service, session("source", "other")).await;
+    let count = 70;
+    writer.remaining.store(count, Ordering::Relaxed);
+    let mut creating = tokio::task::JoinSet::new();
+    for n in 0..count {
+        let source = format!("source-{n}");
+        let target = format!("target-{n}");
+        for sid in [&source, &target] {
+            sessions.set(
+                sid,
+                WakeSessionState::Live {
+                    will_run_again: false,
+                },
+            );
+        }
+        let service = service.clone();
+        creating.spawn(async move { create(&service, session(&source, &target)).await });
+    }
+    for _ in 0..count {
+        tokio::time::timeout(TIMEOUT, entries.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert!(creating.try_join_next().is_none());
+    assert_eq!(
+        request(&service, "/api/wake/cancel", Some(json!({"id":id(&peer)}))).await,
+        (StatusCode::OK, json!({"ok":true,"canceled":true}))
+    );
+    assert_eq!(row(&service, id(&peer)).await["state"], "canceled");
+    writer.release.add_permits(count as usize);
+    let registrations = creating.join_all().await;
+    assert_eq!(
+        registrations.iter().map(id).collect::<HashSet<_>>().len(),
+        count as usize
+    );
+
+    writer.remaining.store(count, Ordering::Relaxed);
+    for wake in &registrations {
+        emit(
+            &service,
+            "done",
+            wake["wake"]["source_session_id"].as_str().unwrap(),
+        )
+        .await;
+    }
+    for _ in 0..count {
+        tokio::time::timeout(TIMEOUT, entries.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    emit(&service, "done", "source").await;
+    assert_eq!(
+        until_row(&service, id(&done_peer), |row| row["state"] == "done").await["fire_count"],
+        1
+    );
+    assert_eq!(sessions.delivered.lock().unwrap().len(), count as usize + 1);
+    let (_, listing) = request(&service, "/api/wake/list", None).await;
+    assert_eq!(listing["wakes"].as_array().unwrap().len(), count as usize);
+    assert!(
+        listing["wakes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["fire_count"] == 0)
+    );
+    writer.release.add_permits(count as usize);
+    wait_for(|| service.local().pending_sequences.is_empty()).await;
+    let (_, listing) = request(&service, "/api/wake/list?all=true", None).await;
+    let rows = listing["wakes"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["state"] == "done" && row["fire_count"] == 1)
+            .count(),
+        count as usize + 1
+    );
+    run.stop().await;
+}
+
+struct AdmissionBarrier {
+    sessions: Arc<Sessions>,
+    entered: mpsc::UnboundedSender<String>,
+    release: Semaphore,
+}
+
+#[async_trait]
+impl WakeSessions for AdmissionBarrier {
+    async fn state(&self, sid: &str, cancel: &CancellationToken) -> Result<WakeSessionState> {
+        self.sessions.state(sid, cancel).await
+    }
+
+    async fn deliver(&self, wake: WakeDelivery, cancel: &CancellationToken) -> Result<()> {
+        if wake.session_id.starts_with("blocked-") {
+            self.entered.send(wake.session_id.clone()).unwrap();
+            tokio::select! {
+                () = cancel.cancelled() => return Err(GatewayError::new(ErrorKind::Cancelled, "test admission canceled")),
+                release = self.release.acquire() => release.unwrap().forget(),
+            }
+        }
+        self.sessions.deliver(wake, cancel).await
+    }
+}
+
+#[tokio::test]
+async fn fanout_and_timers_enter_beyond_old_worker_counts_before_any_admission_settles() {
+    let (_dir, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    for n in 1..=70 {
+        sessions.set(
+            &format!("blocked-{n}"),
+            WakeSessionState::Live {
+                will_run_again: false,
+            },
+        );
+    }
+    db.sql("WITH RECURSIVE targets(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM targets WHERE n<70)
+        INSERT INTO wake_trigger(kind,target_session_id,source_session_id,remaining_done,created_at_ms)
+        SELECT 'session','blocked-'||n,'source',1,1 FROM targets;
+        INSERT INTO wake_trigger(kind,target_session_id,source_session_id,remaining_done,created_at_ms)
+        VALUES('session','target','source',1,1),('session','other','leaf',1,1)").await;
+    let (entered, mut entries) = mpsc::unbounded_channel();
+    let port = Arc::new(AdmissionBarrier {
+        sessions: sessions.clone(),
+        entered,
+        release: Semaphore::new(0),
+    });
+    let service = new_wake(Arc::new(NoConfig), db.clone()).unwrap();
+    service.attach_sessions(port.clone()).unwrap();
+    let run = Running::start(service.clone()).await;
+    emit(&service, "done", "source").await;
+    let mut waiting = HashSet::new();
+    for _ in 0..70 {
+        assert!(
+            waiting.insert(
+                tokio::time::timeout(TIMEOUT, entries.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            )
+        );
+    }
+    emit(&service, "done", "leaf").await;
+    for id in [71, 72] {
+        assert_eq!(
+            until_row(&service, id, |row| row["state"] == "done").await["fire_count"],
+            1
+        );
+    }
+    assert_eq!(sessions.delivered.lock().unwrap().len(), 2);
+    port.release.add_permits(70);
+    wait_for(|| service.local().pending_sequences.is_empty()).await;
+    assert_eq!(
+        db.number("SELECT count(*) FROM wake_trigger WHERE state='done' AND fire_count=1")
+            .await,
+        72
+    );
+    run.stop().await;
+
+    db.sql("WITH RECURSIVE targets(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM targets WHERE n<40)
+        INSERT INTO wake_trigger(kind,target_session_id,spec,next_fire_at_ms,prompt,remaining_done,created_at_ms)
+        SELECT 'timer','blocked-'||n,'in:1s',n,'overdue',1,0 FROM targets;
+        INSERT INTO wake_trigger(kind,target_session_id,spec,next_fire_at_ms,prompt,remaining_done,created_at_ms)
+        VALUES('timer','target','in:1s',50,'peer overdue',1,0)").await;
+    let service = new_wake(Arc::new(NoConfig), db.clone()).unwrap();
+    service.attach_sessions(port.clone()).unwrap();
+    let run = Running::start(service.clone()).await;
+    waiting.clear();
+    for _ in 0..40 {
+        assert!(
+            waiting.insert(
+                tokio::time::timeout(TIMEOUT, entries.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            )
+        );
+    }
+    assert_eq!(
+        until_row(&service, 113, |row| row["state"] == "done").await["fire_count"],
+        1
+    );
+    assert_eq!(
+        db.number("SELECT count(*) FROM wake_trigger WHERE kind='timer' AND fire_count=0")
+            .await,
+        40
+    );
+    port.release.add_permits(40);
+    for id in 73..113 {
+        assert_eq!(
+            until_row(&service, id, |row| row["state"] == "done").await["fire_count"],
+            1
+        );
+    }
+    let contents = sessions.contents();
+    assert_eq!(
+        contents
+            .iter()
+            .filter(|text| text.ends_with("\n\noverdue"))
+            .count(),
+        40
+    );
+    assert_eq!(
+        contents
+            .iter()
+            .filter(|text| text.ends_with("\n\npeer overdue"))
+            .count(),
+        1
+    );
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn matching_list_readers_all_wait_for_accounting_without_blocking_unrelated_reads() {
+    use crate::session::wake_write::WakeWrite;
+
+    struct ObservedReader(Arc<FileDb>, mpsc::UnboundedSender<()>);
+
+    #[async_trait]
+    impl Database for ObservedReader {
+        async fn execute(&self, job: SqliteJob, cancel: &CancellationToken) -> Result<()> {
+            let result = self.0.execute(job, cancel).await;
+            self.1.send(()).unwrap();
+            result
+        }
+    }
+
+    let (_dir, db) = empty_db().await;
+    db.sql(
+        "INSERT INTO wake_trigger(kind,target_session_id,source_session_id,state,created_at_ms)
+        VALUES('session','target','source','canceled',1),('session','cold','leaf','active',1)",
+    )
+    .await;
+    let service = new_wake(Arc::new(NoConfig), db.clone()).unwrap();
+    let (queried, mut queries) = mpsc::unbounded_channel();
+    service
+        .bind_reads(Arc::new(ObservedReader(db, queried)))
+        .unwrap();
+    let write = Arc::<WakeWrite>::default();
+    write.begin().unwrap().retain();
+    service.local().in_flight.insert(
+        1,
+        InFlight {
+            write: Some(write.clone()),
+            source: Some("source".into()),
+            target: "target".into(),
+            events: "done".into(),
+            cancel: CancellationToken::new(),
+        },
+    );
+    let mut reading = tokio::task::JoinSet::new();
+    for _ in 0..40 {
+        let service = service.clone();
+        reading.spawn(async move { request(&service, "/api/wake/list?all=true", None).await });
+    }
+    for _ in 0..40 {
+        tokio::time::timeout(TIMEOUT, queries.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert!(reading.try_join_next().is_none());
+    let (status, active) = request(&service, "/api/wake/list", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(active["wakes"].as_array().unwrap().len(), 1);
+    assert_eq!(active["wakes"][0]["id"], 2);
+    service
+        .store
+        .fired(1, spec::now_ms(), 1, None)
+        .await
+        .unwrap();
+    write.close();
+    for (status, history) in reading.join_all().await {
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(history["wakes"][1]["fire_count"], 1);
+        assert_eq!(history["wakes"][1]["state"], "canceled");
+    }
+}
+
+#[tokio::test]
+async fn rejected_signal_ledger_settles_independent_sources_while_a_conflicting_scope_waits() {
+    let (_dir, db) = empty_db().await;
+    db.sql("WITH RECURSIVE sources(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM sources WHERE n<270)
+        INSERT INTO wake_trigger(kind,target_session_id,source_session_id,remaining_done,created_at_ms)
+        SELECT 'session','target','lost-'||n,1,1 FROM sources;
+        INSERT INTO wake_trigger(kind,target_session_id,source_session_id,remaining_done,created_at_ms)
+        VALUES('session','cold','leaf',1,1)").await;
+    let sessions = Sessions::standard();
+    let (entered, mut entries) = mpsc::unbounded_channel();
+    let writer = Arc::new(BlockedWriter {
+        db: db.clone(),
+        remaining: AtomicU64::new(0),
+        entered,
+        release: Semaphore::new(0),
+    });
+    let service = new_wake(Arc::new(NoConfig), writer.clone()).unwrap();
+    service.bind_reads(db.clone()).unwrap();
+    service.attach_sessions(sessions.clone()).unwrap();
+    let run = Running::start(service).await;
+    writer.remaining.store(1, Ordering::Relaxed);
+    run.service.report_rejected_ask("lost-1").unwrap();
+    tokio::time::timeout(TIMEOUT, entries.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    for index in 2..=270 {
+        run.service
+            .report_rejected_ask(&format!("lost-{index}"))
+            .unwrap();
+    }
+    assert_eq!(run.service.local().losses.len(), 270);
+    emit(&run.service, "done", "leaf").await;
+    assert_eq!(
+        until_row(&run.service, 271, |row| row["fire_count"] == 1).await["state"],
+        "done"
+    );
+    wait_for(|| run.service.local().losses.len() == 1).await;
+    assert_eq!(
+        db.number("SELECT count(*) FROM wake_trigger WHERE state='failed' AND fire_count=0")
+            .await,
+        269
+    );
+    assert_eq!(row(&run.service, 1).await["state"], "active");
+    writer.release.add_permits(1);
+    let failed = until_row(&run.service, 1, |row| row["state"] == "failed").await;
+    assert_eq!(failed["last_error"], "Ask rejected before Wake handoff");
+    assert_eq!(sessions.contents().len(), 1);
     run.stop().await;
 }
