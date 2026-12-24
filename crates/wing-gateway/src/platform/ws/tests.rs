@@ -2120,3 +2120,76 @@ async fn real_runtime_route_records_frames_and_rejects_failed_host_attachment() 
     registry.shutdown().await.unwrap();
     storage.shutdown.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_fenced_burst_uses_optional_same_socket_progress() {
+    let gateway = Harness::start(Limits::default(), None, None).await;
+    for id in ["confirms", "silent", "disconnects"] {
+        let (mut peer, _) = gateway.peer(&format!("?client_id={id}"), "user").await;
+        let key = gateway.registry.lookup(id).unwrap().key;
+        let audience = Audience::Client(id.into());
+        gateway
+            .registry
+            .publish(
+                audience.clone(),
+                record("text", Some("s1"), "x".repeat(72 * 1024)),
+            )
+            .unwrap();
+        let mut terminal = record("aside_done", Some("s1"), "terminal");
+        let fence = gateway
+            .registry
+            .fence_delivery(
+                &mut terminal,
+                std::slice::from_ref(&key),
+                Instant::now() + WAIT,
+            )
+            .unwrap();
+        gateway
+            .registry
+            .publish(audience.clone(), terminal)
+            .unwrap();
+        assert_eq!(value(&mut peer).await["type"], "text");
+        assert_eq!(value(&mut peer).await["content"], "terminal");
+        let Message::Ping(token) = next(&mut peer).await else {
+            panic!("the progress Ping must follow the terminal frame");
+        };
+        assert_eq!(token.len(), 16);
+        if id == "disconnects" {
+            drop(peer);
+            timeout(WAIT, fence).await.unwrap().unwrap();
+            continue;
+        }
+        if id == "confirms" {
+            peer.flush().await.unwrap();
+        }
+        timeout(WAIT, fence).await.unwrap().unwrap();
+        if id == "silent" {
+            // Reading the next frame can flush tungstenite's buffered Pong, after the fallback.
+            let mut next_terminal = record("aside_done", Some("s1"), "next terminal");
+            let fence = gateway
+                .registry
+                .fence_delivery(&mut next_terminal, &[key], Instant::now() + WAIT)
+                .unwrap();
+            gateway
+                .registry
+                .publish(
+                    audience.clone(),
+                    record("text", Some("s1"), "y".repeat(72 * 1024)),
+                )
+                .unwrap();
+            gateway
+                .registry
+                .publish(audience.clone(), next_terminal)
+                .unwrap();
+            gateway
+                .registry
+                .publish(audience, record("text", Some("s1"), "after"))
+                .unwrap();
+            assert_eq!(value(&mut peer).await["type"], "text");
+            assert_eq!(value(&mut peer).await["content"], "next terminal");
+            assert_eq!(value(&mut peer).await["content"], "after");
+            timeout(WAIT, fence).await.unwrap().unwrap();
+        }
+    }
+    gateway.end().await;
+}

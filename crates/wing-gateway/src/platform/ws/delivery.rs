@@ -15,9 +15,9 @@ use crate::boundary::{
     event::{ConnectionKey, DeliveryFence},
 };
 
-use super::registry::Client;
+use super::{io::Probe, registry::Client};
 
-type Sender = oneshot::Sender<Result<()>>;
+pub(super) type Sender = oneshot::Sender<Result<Option<Probe>>>;
 const MAX_FENCES: usize = 256;
 
 #[derive(Default)]
@@ -49,15 +49,23 @@ impl Deliveries {
         let waits: Vec<_> = clients
             .into_iter()
             .map(|client| {
-                let (send, wait) = oneshot::channel();
+                let (send, wait) = oneshot::channel::<Result<Option<Probe>>>();
                 senders.insert(client.key.clone(), send);
                 let closed = client.closed.clone();
                 async move {
-                    tokio::select! {
+                    let written = tokio::select! {
                         biased;
-                        result = wait => result.map_err(|_| lost())?,
-                        () = closed.cancelled() => Err(lost()),
+                        result = wait => result.map_err(|_| lost())??,
+                        () = closed.cancelled() => return Err(lost()),
+                    };
+                    // Once the write is settled, closing the socket ends optional confirmation.
+                    if let Some(probe) = written {
+                        tokio::select! {
+                            () = closed.cancelled() => {},
+                            () = probe.wait(deadline) => {},
+                        }
                     }
+                    Ok::<(), GatewayError>(())
                 }
             })
             .collect();

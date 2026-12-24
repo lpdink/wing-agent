@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use futures_util::{
-    SinkExt, StreamExt,
+    FutureExt, SinkExt, StreamExt,
     stream::{FuturesUnordered, SplitSink, SplitStream},
 };
 use hyper_util::rt::TokioIo;
@@ -43,6 +43,9 @@ type Socket = WebSocketStream<GuardedIo<TokioIo<hyper::upgrade::Upgraded>>>;
 type InboundFrame = (Utf8Bytes, Charge);
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 const SHUTDOWN_DRAIN: Duration = Duration::from_millis(500);
+const PROGRESS_BURST_IDLE: Duration = Duration::from_millis(150);
+const PROGRESS_BURST_BYTES: usize = 64 * 1024;
+const PROGRESS_MAX_FRAME_BYTES: usize = 16 * 1024;
 const PEER_MESSAGE: Close = Close::new(1002, "invalid WebSocket message");
 const INPUT_LIMIT: Close = Close::new(1009, "WebSocket input exceeds transport limits");
 const EVENT_LIMIT: Close = Close::new(1009, "WebSocket event exceeds transport limits");
@@ -170,7 +173,10 @@ async fn reader(
                 control.notify_one();
                 continue;
             }
-            Some(Ok(Message::Pong(_))) => continue,
+            Some(Ok(Message::Pong(payload))) => {
+                gate.progress.pong(&payload);
+                continue;
+            }
             Some(Ok(Message::Close(_)))
             | Some(Err(WsError::ConnectionClosed | WsError::AlreadyClosed))
             | None => PEER_CLOSE,
@@ -214,6 +220,8 @@ async fn writer(
     (control, cpu, gate): (&Notify, &TaskTracker, &WriteGate),
 ) {
     let mut drain_until = None;
+    let mut last_write = Instant::now();
+    let mut burst_bytes = 0usize;
     loop {
         let entry = if let Some(deadline) = drain_until {
             if Instant::now() >= deadline {
@@ -378,11 +386,38 @@ async fn writer(
         if let Err(error) = &result {
             client.stop(write_close(error));
         }
+        let now = Instant::now();
+        if now.duration_since(last_write) >= PROGRESS_BURST_IDLE {
+            burst_bytes = 0;
+        }
+        if !failed {
+            last_write = now;
+            burst_bytes = burst_bytes.saturating_add(bytes);
+        }
         if let Some(delivery) = delivery {
+            let probe = if !failed
+                && drain_until.is_none()
+                && receipt.is_none()
+                && burst_bytes >= PROGRESS_BURST_BYTES
+                && bytes <= PROGRESS_MAX_FRAME_BYTES
+                && !delivery.is_closed()
+            {
+                gate.progress.probe().filter(|probe| {
+                    sink.feed(Message::Ping(probe.payload().into()))
+                        .now_or_never()
+                        .is_some_and(|feed| feed.is_ok())
+                })
+            } else {
+                None
+            };
+            if probe.is_some() {
+                // Flush the ordered Ping with the next write or on the control wake.
+                control.notify_one();
+            }
             let _ = delivery.send(
                 result
                     .as_ref()
-                    .map(|_| ())
+                    .map(|_| probe)
                     .map_err(|error| GatewayError::new(error.kind, error.detail.clone())),
             );
         }

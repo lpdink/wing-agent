@@ -6,11 +6,13 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
+    time::Duration,
 };
 
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    time::Instant,
+    sync::oneshot,
+    time::{Instant, timeout_at},
 };
 
 use crate::boundary::CancellationToken;
@@ -19,6 +21,7 @@ use crate::boundary::CancellationToken;
 pub(super) struct WriteGate {
     reading: AtomicBool,
     state: Mutex<WriteState>,
+    pub(super) progress: Arc<Progress>,
 }
 
 #[derive(Default)]
@@ -83,6 +86,83 @@ impl WriteGate {
                 Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
             }
             _ => write(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Progress {
+    state: Mutex<ProgressState>,
+}
+
+#[derive(Default)]
+struct ProgressState {
+    pending: Option<(uuid::Uuid, oneshot::Sender<()>)>,
+    unanswered: bool,
+}
+
+pub(super) struct Probe {
+    expires: Instant,
+    progress: Arc<Progress>,
+    token: uuid::Uuid,
+    pong: oneshot::Receiver<()>,
+}
+
+impl Progress {
+    pub(super) fn probe(self: &Arc<Self>) -> Option<Probe> {
+        let mut state = self.state.lock().unwrap();
+        if state.unanswered || state.pending.is_some() {
+            return None;
+        }
+        let token = uuid::Uuid::new_v4();
+        let (send, pong) = oneshot::channel();
+        state.pending = Some((token, send));
+        Some(Probe {
+            expires: Instant::now() + Duration::from_millis(160),
+            progress: self.clone(),
+            token,
+            pong,
+        })
+    }
+
+    pub(super) fn pong(&self, payload: &[u8]) {
+        let mut state = self.state.lock().unwrap();
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|(token, _)| token.as_bytes() == payload)
+            && let Some((_, sender)) = state.pending.take()
+        {
+            let _ = sender.send(());
+        }
+    }
+}
+
+impl Probe {
+    pub(super) fn payload(&self) -> Vec<u8> {
+        self.token.as_bytes().to_vec()
+    }
+
+    pub(super) async fn wait(mut self, fence_deadline: Instant) {
+        if timeout_at(self.expires.min(fence_deadline), &mut self.pong)
+            .await
+            .is_err()
+            && self.expires <= fence_deadline
+        {
+            self.progress.state.lock().unwrap().unanswered = true;
+        }
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        let mut state = self.progress.state.lock().unwrap();
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|(token, _)| *token == self.token)
+        {
+            state.pending = None;
         }
     }
 }
@@ -177,4 +257,23 @@ mod tests {
         assert!(poll!(&mut auto_flush).is_pending());
         assert!(poll!(pin!(peer.read(&mut next))).is_pending());
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn progress_ignores_unrelated_and_replaced_tokens() {
+    let progress = Arc::new(Progress::default());
+    let first = progress.probe().unwrap();
+    assert!(progress.probe().is_none());
+    let stale = first.payload();
+    drop(first);
+    let mut current = progress.probe().unwrap();
+    progress.pong(&stale);
+    assert!(matches!(
+        current.pong.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    progress.pong(&current.payload());
+    assert!(current.pong.try_recv().is_ok());
+    assert!(progress.probe().is_some());
 }
