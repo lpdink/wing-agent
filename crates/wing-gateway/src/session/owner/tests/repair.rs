@@ -4,12 +4,6 @@ use crate::boundary::{
 };
 use crate::session::api::SessionUpdate;
 
-pub(super) async fn bounded<T>(future: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(8), future)
-        .await
-        .unwrap()
-}
-
 #[tokio::test]
 async fn admitted_archive_keeps_its_wake_cleanup_after_the_request_is_dropped() {
     let f = Fixture::new();
@@ -1522,7 +1516,19 @@ async fn shared_refresh_deduplicates_confirmed_facts_in_each_subscription() {
     let id = "shared-refresh";
     f.create(&sessions, id).await;
     let live = sessions.core.live(id).unwrap();
-    let mut first = f.sub(&sessions, id, false).await;
+    let cancel_first = f.cancel.child_token();
+    let mut first = sessions
+        .subscribe(
+            SessionSubscription {
+                session_id: id.into(),
+                client_id: "first".into(),
+                replay: false,
+                kinds: None,
+            },
+            cancel_first.clone(),
+        )
+        .await
+        .unwrap();
     let mut peer = f.sub(&sessions, id, false).await;
     for subscription in [&mut first, &mut peer] {
         take(subscription, "context_stats").await;
@@ -1562,10 +1568,20 @@ async fn shared_refresh_deduplicates_confirmed_facts_in_each_subscription() {
         let next = bounded(subscription.events.next()).await.unwrap().unwrap();
         assert_eq!(next.uuid, new.uuid);
     }
+    let (gate, entered, release) = BlockingGate::new();
+    *live.bus.refresh_gate.lock().unwrap() = Some(gate);
     live.bus
         .publish(Audience::Session, cause("batch-2"))
         .unwrap();
-    drop(first);
+    let first_refresh = first.events.next();
+    tokio::pin!(first_refresh);
+    tokio::select! {
+        _ = &mut first_refresh => panic!("refresh returned before its gate"),
+        ready = bounded(entered) => ready.unwrap(),
+    }
+    cancel_first.cancel();
+    let failure = bounded(&mut first_refresh).await.unwrap().unwrap_err();
+    assert_eq!(failure.kind, ErrorKind::Cancelled);
     live.bus.publish(Audience::Session, new.clone()).unwrap();
     let delta = event(
         id,
@@ -1581,6 +1597,7 @@ async fn shared_refresh_deduplicates_confirmed_facts_in_each_subscription() {
     let next = bounded(peer.events.next()).await.unwrap().unwrap();
     assert_eq!(next.kind, "text");
     assert_eq!(next.fields["content"], "live tail");
+    release.send(()).unwrap();
     sessions.shutdown().await.unwrap();
 }
 

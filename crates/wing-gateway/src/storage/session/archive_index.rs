@@ -49,6 +49,7 @@ pub struct SessionSummary {
 struct Index {
     entries: Vec<ArchiveEntry>,
     bytes: Option<Vec<u8>>,
+    identity: Option<String>,
     dirty: bool,
 }
 
@@ -58,6 +59,7 @@ fn read(root: &Path) -> Result<Index> {
         return Ok(Index {
             entries: Vec::new(),
             bytes: None,
+            identity: None,
             dirty: false,
         });
     }
@@ -65,9 +67,11 @@ fn read(root: &Path) -> Result<Index> {
         return Ok(Index {
             entries: Vec::new(),
             bytes: None,
+            identity: None,
             dirty: false,
         });
     };
+    let identity = disk::file_key(&file.metadata().map_err(disk::io)?);
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(disk::io)?;
     let mut entries = Vec::new();
@@ -92,6 +96,7 @@ fn read(root: &Path) -> Result<Index> {
     Ok(Index {
         entries,
         bytes: Some(bytes),
+        identity: Some(identity),
         dirty,
     })
 }
@@ -370,7 +375,7 @@ fn archive_time(path: &Path, native: Option<&str>, row: &ArchiveEntry) -> Result
 enum ArchiveFact {
     Missing,
     Pending,
-    Present(Option<String>),
+    Present(StoredSession, Option<String>),
 }
 
 fn archive_time_with_proof(
@@ -507,156 +512,175 @@ impl Store {
         &self,
         cancel: &CancellationToken,
     ) -> Result<(Vec<ArchiveEntry>, u64)> {
+        let (rows, revision) = self.archive_rows_at_cut(cancel).await?;
+        Ok((rows.into_iter().map(|(row, _)| row).collect(), revision))
+    }
+
+    async fn archive_rows_at_cut(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<(Vec<(ArchiveEntry, StoredSession)>, u64)> {
         let Some(root) = self.area(StorageArea::Archived) else {
             return Ok((Vec::new(), 0));
         };
-        for _ in 0..4 {
-            let started = self.moves.revision.load(super::Ordering::SeqCst);
-            let directory = root.clone();
-            let (ids, mut indexed, mut dirty, bytes) = self
-                .jobs
-                .run(cancel, move || {
-                    let current = read_for_listing(&directory);
-                    let mut ids: HashSet<_> = names(&directory)?.into_iter().collect();
-                    let mut dirty = current.as_ref().is_some_and(|index| index.dirty);
-                    let (rows, bytes) = match current {
-                        Some(index) => (index.entries, Some(index.bytes)),
-                        None => (Vec::new(), None),
-                    };
-                    let mut indexed = HashMap::new();
-                    for mut row in rows {
-                        if !ids.contains(&row.id)
-                            && let Some(actual) = canonical(&directory, &row.id)?
-                        {
-                            dirty = true;
-                            row.id = actual;
-                        }
-                        ids.insert(row.id.clone());
-                        match indexed.entry(row.id.clone()) {
-                            std::collections::hash_map::Entry::Vacant(slot) => {
-                                slot.insert(row);
-                            }
-                            std::collections::hash_map::Entry::Occupied(_) => dirty = true,
-                        }
-                    }
-                    Ok((ids, indexed, dirty, bytes))
-                })
-                .await?;
-            let mut entries = Vec::new();
-            let mut hidden = Vec::new();
-            for id in ids {
-                let owner = self.clone();
-                let name = id.clone();
-                let row = indexed.remove(&id);
-                let candidate = row.clone();
-                let fact = self
-                    .at(&id, cancel, move |state| {
-                        if !owner.move_catalog_visible(state, &name)? {
-                            return Ok(ArchiveFact::Pending);
-                        }
-                        let Some((path, _)) = owner.owned_dir(&name, StorageArea::Archived)? else {
-                            return Ok(ArchiveFact::Missing);
-                        };
-                        let proof = owner.archived_time_proof(&path, &name)?;
-                        let time =
-                            archive_time_with_proof(&path, proof.as_ref(), candidate.as_ref())?;
-                        Ok(ArchiveFact::Present(time))
-                    })
-                    .await;
-                let time = match fact {
-                    Ok(ArchiveFact::Present(time)) => time,
-                    Ok(ArchiveFact::Missing) => {
-                        dirty |= row.is_some();
-                        continue;
-                    }
-                    Ok(ArchiveFact::Pending) => {
-                        hidden.extend(row);
-                        continue;
-                    }
-                    Err(error)
-                        if matches!(
-                            error.kind,
-                            ErrorKind::WriteUncertain | ErrorKind::Conflict
-                        ) =>
-                    {
-                        tracing::warn!(session_id = %id, %error, "unsettled archive omitted from listing");
-                        hidden.extend(row);
-                        continue;
-                    }
-                    Err(error) => return Err(error),
+        let directory = root.clone();
+        let current = self
+            .jobs
+            .run(cancel, move || Ok(read_for_listing(&directory)))
+            .await?;
+        // Index I/O and repair can overlap moves. Freeze directory ownership only for the read cut.
+        let cut = tokio::select! {
+            biased;
+            _ = self.jobs.stop.cancelled() => return Err(super::cancelled()),
+            _ = cancel.cancelled() => return Err(super::cancelled()),
+            guard = self.moves.catalog_cut.write() => guard,
+        };
+        let revision = self.moves.revision.load(super::Ordering::SeqCst);
+        let directory = root.clone();
+        let (ids, mut indexed, mut dirty, bytes) = self
+            .jobs
+            .run(cancel, move || {
+                // A move may have replaced the index while its previous inode was being read.
+                let identity = disk::optional(fs::symlink_metadata(directory.join("index.json")))?
+                    .filter(fs::Metadata::is_file)
+                    .as_ref()
+                    .map(disk::file_key);
+                let current = match current {
+                    Some(index) if index.identity != identity => read_for_listing(&directory),
+                    index => index,
                 };
-                if row.as_ref().is_some_and(|row| row.archived_at == time) {
-                    entries.extend(row);
+                let mut ids: HashSet<_> = names(&directory)?.into_iter().collect();
+                let mut dirty = current.as_ref().is_some_and(|index| index.dirty);
+                let (rows, bytes) = match current {
+                    Some(index) => (index.entries, index.bytes),
+                    None => (Vec::new(), None),
+                };
+                let mut indexed = HashMap::new();
+                for mut row in rows {
+                    if !ids.contains(&row.id)
+                        && let Some(actual) = canonical(&directory, &row.id)?
+                    {
+                        dirty = true;
+                        row.id = actual;
+                    }
+                    ids.insert(row.id.clone());
+                    match indexed.entry(row.id.clone()) {
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(row);
+                        }
+                        std::collections::hash_map::Entry::Occupied(_) => dirty = true,
+                    }
+                }
+                Ok((ids, indexed, dirty, bytes))
+            })
+            .await?;
+        let mut entries = Vec::new();
+        let mut hidden = Vec::new();
+        for id in ids {
+            let owner = self.clone();
+            let name = id.clone();
+            let row = indexed.remove(&id);
+            let candidate = row.clone();
+            let fact = self
+                .at(&id, cancel, move |state| {
+                    if !owner.move_catalog_visible(state, &name)? {
+                        return Ok(ArchiveFact::Pending);
+                    }
+                    let Some((path, info)) = owner.owned_dir(&name, StorageArea::Archived)? else {
+                        return Ok(ArchiveFact::Missing);
+                    };
+                    let proof = owner.archived_time_proof(&path, &name)?;
+                    let time = archive_time_with_proof(&path, proof.as_ref(), candidate.as_ref())?;
+                    let session =
+                        owner.stamp(state, &name, StorageArea::Archived, disk::entry_id(&info));
+                    Ok(ArchiveFact::Present(session, time))
+                })
+                .await;
+            let (session, time) = match fact {
+                Ok(ArchiveFact::Present(session, time)) => (session, time),
+                Ok(ArchiveFact::Missing) => {
+                    dirty |= row.is_some();
                     continue;
                 }
-                match self
-                    .summary_id(&id, StorageArea::Archived, None, cancel)
-                    .await
+                Ok(ArchiveFact::Pending) => {
+                    hidden.extend(row);
+                    continue;
+                }
+                Err(error)
+                    if matches!(error.kind, ErrorKind::WriteUncertain | ErrorKind::Conflict) =>
                 {
-                    Ok(Some(summary)) => {
-                        let rebuilt = entry(
-                            &summary.stored.metadata,
-                            &id,
-                            summary.stored.first_user_message,
-                            time,
-                        );
-                        dirty |= row.as_ref() != Some(&rebuilt);
-                        entries.push(rebuilt);
-                    }
-                    Ok(None) => {
-                        dirty |= row.is_some();
-                    }
-                    Err(error) if error.kind == ErrorKind::Cancelled => return Err(error),
-                    Err(error) => {
-                        tracing::warn!(session_id = %id, %error, "unreadable archive omitted from listing");
-                        hidden.extend(row);
-                    }
+                    tracing::warn!(session_id = %id, %error, "unsettled archive omitted from listing");
+                    hidden.extend(row);
+                    continue;
                 }
-            }
-            if !dirty {
-                if self.moves.unchanged(started) {
-                    return Ok((entries, started));
-                }
+                Err(error) => return Err(error),
+            };
+            if let Some(row) = &row
+                && row.archived_at == time
+            {
+                entries.push((row.clone(), session));
                 continue;
             }
+            match self
+                .summary_id(&id, StorageArea::Archived, None, cancel)
+                .await
+            {
+                Ok(Some(summary)) if summary.stored.session.generation == session.generation => {
+                    let rebuilt = entry(
+                        &summary.stored.metadata,
+                        &id,
+                        summary.stored.first_user_message,
+                        time,
+                    );
+                    dirty |= row.as_ref() != Some(&rebuilt);
+                    entries.push((rebuilt, session));
+                }
+                Ok(_) => dirty |= row.is_some(),
+                Err(error) if error.kind == ErrorKind::Cancelled => return Err(error),
+                Err(error) => {
+                    tracing::warn!(session_id = %id, %error, "unreadable archive omitted from listing");
+                    hidden.extend(row);
+                }
+            }
+        }
+        drop(cut);
+        self.jobs.check(cancel)?;
+        if dirty && self.moves.unchanged(revision) {
             let store = self.clone();
-            let directory = root.clone();
             let guard = self.index_guard(cancel).await?;
-            let (entries, settled) = self
+            let entries = entries.iter().map(|(row, _)| row.clone());
+            hidden.extend(entries);
+            let repair = self
                 .jobs
                 .run(cancel, move || {
                     let _guard = guard;
-                    if !store.moves.unchanged(started) {
-                        return Ok((entries, false));
+                    if !store.moves.unchanged(revision) {
+                        return Ok(());
                     }
-                    let current = read_for_listing(&directory).and_then(|index| index.bytes);
-                    let unchanged = match (bytes.as_ref().and_then(Option::as_ref), current) {
-                        (Some(bytes), Some(current)) => &current == bytes,
+                    let current = read_for_listing(&root).and_then(|index| index.bytes);
+                    let unchanged = match (bytes, current) {
+                        (Some(previous), Some(current)) => current == previous,
                         (None, None) => {
-                            disk::optional(fs::symlink_metadata(directory.join("index.json")))?
-                                .is_none()
+                            disk::optional(fs::symlink_metadata(root.join("index.json")))?.is_none()
                         }
                         _ => false,
                     };
-                    if unchanged {
-                        let mut persisted = entries.clone();
-                        persisted.extend(hidden);
-                        if let Err(error) = write(&directory, &persisted)
-                            .and_then(|()| disk::sync_directory(&directory))
-                        {
-                            tracing::warn!(%error, "archive index healing could not be persisted");
-                        }
-                    } else if bytes.as_ref().is_some_and(Option::is_some) {
-                        return Ok((entries, false));
+                    if unchanged && store.moves.unchanged(revision) {
+                        write(&root, &hidden)?;
+                        disk::sync_directory(&root)?;
                     }
-                    Ok((entries, store.moves.unchanged(started)))
+                    Ok(())
                 })
-                .await?;
-            if settled {
-                return Ok((entries, started));
+                .await;
+            match repair {
+                Err(error) if error.kind == ErrorKind::Cancelled => return Err(error),
+                Err(error) => {
+                    tracing::warn!(%error, "archive index healing could not be persisted")
+                }
+                Ok(()) => {}
             }
         }
-        Err(disk::changed("archive changed during listing"))
+        Ok((entries, revision))
     }
 
     pub(super) async fn archived_summaries(
@@ -673,44 +697,11 @@ impl Store {
         if blocked {
             return Ok(Box::pin(futures_util::stream::empty()));
         }
-        for _ in 0..4 {
-            let (entries, revision) = self.archive_snapshot(&cancel).await?;
-            let mut summaries = Vec::with_capacity(entries.len());
-            for row in entries {
-                let id = row.id.clone();
-                let owner = self.clone();
-                let summary = self
-                    .at(&id, &cancel, move |state| {
-                        if !owner.moves.unchanged(revision) {
-                            return Ok(None);
-                        }
-                        let Some((_, info)) = owner.owned_dir(&row.id, StorageArea::Archived)?
-                        else {
-                            return Ok(None);
-                        };
-                        let session = owner.stamp(
-                            state,
-                            &row.id,
-                            StorageArea::Archived,
-                            disk::entry_id(&info),
-                        );
-                        Ok(Some(row.into_summary(session)))
-                    })
-                    .await?;
-                if let Some(summary) = summary {
-                    summaries.push(summary);
-                }
-                if !self.moves.unchanged(revision) {
-                    break;
-                }
-            }
-            if self.moves.unchanged(revision) {
-                return Ok(Box::pin(futures_util::stream::iter(
-                    summaries.into_iter().map(Ok),
-                )));
-            }
-        }
-        Err(disk::changed("archive changed during listing"))
+        let (rows, _) = self.archive_rows_at_cut(&cancel).await?;
+        Ok(Box::pin(futures_util::stream::iter(
+            rows.into_iter()
+                .map(|(row, session)| Ok(row.into_summary(session))),
+        )))
     }
 
     pub async fn presence(&self, id: &str, cancel: &CancellationToken) -> Result<SessionPresence> {

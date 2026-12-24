@@ -786,6 +786,37 @@ impl Agent for TestAgent {
     }
 }
 
+pub(super) async fn bounded<T>(future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(8), future)
+        .await
+        .unwrap()
+}
+
+pub(super) struct BlockingGate {
+    entered: oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl BlockingGate {
+    pub(super) fn new() -> (Self, oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered, observed) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        (
+            Self {
+                entered,
+                release: held,
+            },
+            observed,
+            release,
+        )
+    }
+
+    pub(super) fn wait(self) {
+        self.entered.send(()).unwrap();
+        self.release.recv_timeout(Duration::from_secs(8)).unwrap();
+    }
+}
+
 pub(super) struct Fixture {
     root: tempfile::TempDir,
     store: Arc<Store>,
@@ -811,6 +842,10 @@ impl Fixture {
             cancel: CancellationToken::new(),
         }
     }
+    pub(super) fn emit_aside_done(&self) {
+        self.factory.emit_aside_done.store(true, Ordering::Relaxed);
+    }
+
     pub(super) fn sessions(&self) -> Arc<Sessions> {
         self.sessions_with_wake(self.wake.clone())
     }

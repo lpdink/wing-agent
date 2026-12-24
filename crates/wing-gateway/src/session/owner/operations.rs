@@ -2479,7 +2479,7 @@ impl Core {
         if let Some(ops) = &self.bridges.ops {
             ops.metrics.aside_started("btw");
         }
-        let mut result = forward_cancel(
+        let result = forward_cancel(
             cancel,
             &token,
             self.deps.agents.aside(request, token.clone()).instrument(
@@ -2487,19 +2487,9 @@ impl Core {
             ),
         )
         .await;
-        if result.is_ok()
-            && let Some(delivery) = delivery
-            && let Some(fence) = delivery.take_fence()
-        {
-            let written = tokio::select! {
-                biased;
-                () = cancel.cancelled() => Err(error(ErrorKind::Cancelled, "aside request cancelled")),
-                () = token.cancelled() => Err(error(ErrorKind::Cancelled, "aside interrupted")),
-                written = fence => written,
-            };
-            if let Err(err) = written {
-                result = Err(err);
-            }
+        if let Some(fence) = delivery.and_then(|delivery| delivery.take_fence()) {
+            // The writer settles observers independently of the completed Aside and its RID.
+            self.jobs.spawn(fence);
         }
         if let Some(ops) = &self.bridges.ops {
             let outcome = match &result {

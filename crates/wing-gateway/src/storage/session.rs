@@ -69,6 +69,7 @@ pub(super) struct Store {
 
 #[derive(Default)]
 struct NamespaceMoves {
+    catalog_cut: Arc<tokio::sync::RwLock<()>>,
     active: AtomicUsize,
     revision: AtomicU64,
     acknowledgments: Mutex<HashSet<String>>,

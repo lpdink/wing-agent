@@ -1333,7 +1333,7 @@ async fn wire_inbox_accepts_past_64_and_commits_all_inputs_in_ack_order() {
 async fn wire_aside_keeps_its_answer_when_one_observer_generation_disappears() {
     use crate::boundary::event::ConnectionRegistry;
     let f = Fixture::new();
-    f.factory.emit_aside_done.store(true, Ordering::Relaxed);
+    f.emit_aside_done();
     let owner = f.sessions();
     let gateway = Gateway::start(&owner).await;
     let id = "aside-disconnect";

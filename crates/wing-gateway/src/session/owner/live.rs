@@ -917,10 +917,19 @@ pub(super) struct Refresh {
     snapshot: Arc<Snapshot>,
     agent: Option<AgentView>,
     pub(super) frame: OnceCell<Arc<Event>>,
+    #[cfg(test)]
+    gate: Mutex<Option<super::tests::BlockingGate>>,
 }
 
 impl Refresh {
     pub(super) fn materialize(&self, cancel: &CancellationToken) -> Result<Arc<Event>> {
+        #[cfg(test)]
+        {
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.wait();
+            }
+        }
         if let Some(agent) = &self.agent {
             self.snapshot
                 .materialize_refresh(&self.event, agent, cancel)
@@ -940,6 +949,8 @@ pub(super) struct WakeHandoff {
 
 pub(super) struct Bus {
     pub(super) subscribers: Hub<Publication, Filter>,
+    #[cfg(test)]
+    pub(super) refresh_gate: Mutex<Option<super::tests::BlockingGate>>,
     state: Arc<Mutex<State>>,
     list: Arc<ListHub>,
     id: String,
@@ -1004,6 +1015,8 @@ impl Bus {
             snapshot: Arc::new(Snapshot::capture(state)),
             agent: Some(agent),
             frame: OnceCell::new(),
+            #[cfg(test)]
+            gate: Mutex::new(self.refresh_gate.lock().unwrap().take()),
         });
         self.send_prepared(audience, Publication::Refresh(refresh));
     }
@@ -1028,6 +1041,8 @@ impl Bus {
                 snapshot: snapshot.clone(),
                 agent: None,
                 frame: OnceCell::new(),
+                #[cfg(test)]
+                gate: Mutex::default(),
             }))
         });
         let started = Instant::now();
@@ -1428,6 +1443,8 @@ impl Live {
     ) -> Arc<Bus> {
         Arc::new(Bus {
             subscribers: Hub::default(),
+            #[cfg(test)]
+            refresh_gate: Mutex::default(),
             state,
             list: core.list.clone(),
             id,

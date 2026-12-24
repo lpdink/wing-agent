@@ -1,7 +1,7 @@
 use super::*;
 use crate::boundary::{Shutdown, config::Paths, storage::HistoryLog};
 use crate::session::api::SessionHttp;
-use crate::session::owner::tests::{Config, Fixture, context, take};
+use crate::session::owner::tests::{BlockingGate, Config, Fixture, bounded, context, take};
 
 #[tokio::test]
 async fn history_owner_confirms_long_terminal_tail_and_checks_retry_cut() {
@@ -55,11 +55,28 @@ async fn history_owner_confirms_long_terminal_tail_and_checks_retry_cut() {
             TailUpdate::Events(rows) if rows == terminal
         ));
         let cancel = token.child_token();
+        let (gate, entered, release) = BlockingGate::new();
+        let history = live.state.lock().unwrap().history.clone();
+        *history.tail_gate.lock().unwrap() = Some(gate);
+        let tail = owner.confirmed_tail(id, 1, Some("seed"), &cancel);
+        tokio::pin!(tail);
+        tokio::select! {
+            result = &mut tail => panic!("terminal scan returned before the gate: {}", result.is_ok()),
+            ready = bounded(entered) => ready.unwrap(),
+        }
+        let mut snapshot = bounded(fixture.sub(&sessions, id, true)).await;
+        assert_eq!(take(&mut snapshot, "sync_session").await.fields["events"].as_array().unwrap().len(), 18);
+        drop(snapshot);
+        let peer_id = "tail-peer";
+        bounded(fixture.create(&sessions, peer_id)).await;
+        let mut peer = bounded(fixture.sub(&sessions, peer_id, false)).await;
+        bounded(fixture.send(&sessions, peer_id, "independent", "peer input")).await.unwrap();
+        assert_eq!(take(&mut peer, "done").await.request_id, "independent");
         cancel.cancel();
-        assert!(matches!(
-            owner.confirmed_tail(id, 1, Some("seed"), &cancel).await,
-            Err(err) if err.kind == ErrorKind::Cancelled
-        ));
+        assert!(matches!(bounded(&mut tail).await, Err(err) if err.kind == ErrorKind::Cancelled));
+        let next_tail = owner.confirmed_tail(id, 1, Some("seed"), &token);
+        assert!(matches!(bounded(next_tail).await.unwrap(), TailUpdate::Events(rows) if rows == terminal));
+        release.send(()).unwrap();
         let next = object(serde_json::json!({"role":"user","uuid":"next","content":"new tip","parent_uuid":parent}));
         live.log.append(vec![next], &token).await.unwrap();
         assert!(matches!(

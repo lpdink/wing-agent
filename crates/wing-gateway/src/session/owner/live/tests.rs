@@ -278,6 +278,7 @@ fn pressure_bus(id: &str) -> (Arc<Bus>, mpsc::UnboundedReceiver<WakeHandoff>) {
     (
         Arc::new(Bus {
             subscribers: Hub::default(),
+            refresh_gate: Mutex::default(),
             state,
             list: Arc::default(),
             id: id.into(),

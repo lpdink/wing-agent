@@ -14,7 +14,7 @@ use crate::{
     storage, tools,
 };
 
-use super::{repair::bounded, *};
+use super::*;
 use futures_util::TryStreamExt;
 
 #[derive(Default)]
@@ -3364,7 +3364,7 @@ async fn independent_interrupt_jobs_enter_past_old_control_quota() {
         let session = owner.clone();
         let cancel = f.cancel.clone();
         inflight.spawn(async move { session.interrupt("controls", &cancel).await });
-        super::repair::bounded(async {
+        bounded(async {
             tokio::select! {
                 () = observer.interrupt_entered.notified() => {},
                 early = inflight.join_next() => panic!("interrupt completed before release: {early:?}"),

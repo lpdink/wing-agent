@@ -18,6 +18,8 @@ use crate::session::owner::projection;
 #[derive(Default)]
 pub(in crate::session::owner) struct History {
     index: Mutex<Index>,
+    #[cfg(test)]
+    pub(in crate::session::owner) tail_gate: Mutex<Option<super::super::tests::BlockingGate>>,
 }
 
 #[derive(Default)]
@@ -290,40 +292,53 @@ impl History {
                 TailUpdate::Reopen
             });
         }
-        let mut next = current;
+        let mut next = current.map(str::to_owned);
         let mut events = Vec::new();
-        {
-            let index = self.index.lock().unwrap();
-            // An incremental suffix must include every physical row on the same visible chain.
-            for ordinal in (rows..cut.rows).rev() {
-                projection::check_projection_cancel(cancel)?;
-                let Some(node) = next.and_then(|id| index.visible_at(id, cut)) else {
+        // The frozen cut keeps rows immutable while each lookup only borrows one node.
+        for ordinal in (rows..cut.rows).rev() {
+            projection::check_projection_cancel(cancel)?;
+            let (row, parent) = {
+                let index = self.index.lock().unwrap();
+                let Some(node) = next.as_deref().and_then(|id| index.visible_at(id, cut)) else {
                     return Ok(TailUpdate::Reopen);
                 };
                 let Some(row) = &node.document else {
                     return Ok(TailUpdate::Reopen);
                 };
-                if node.row != ordinal + 1
-                    || str_field(row, "role") != Some("event")
-                    || !matches!(
-                        str_field(row, "type"),
-                        Some("done" | "error" | "interrupted" | "compact_done" | "turn_result")
-                    )
-                {
+                if node.row != ordinal + 1 {
                     return Ok(TailUpdate::Reopen);
                 }
-                events.push(row.clone());
-                next = node.parent.as_deref();
-            }
-            let anchored = match tip {
-                None => rows == 0,
-                Some(id) => index
-                    .visible_at(id, cut)
-                    .is_some_and(|node| node.row == rows),
+                (row.clone(), node.parent.clone())
             };
-            if next != tip || !anchored {
+            #[cfg(test)]
+            {
+                let gate = self.tail_gate.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    gate.wait();
+                }
+            }
+            if str_field(&row, "role") != Some("event")
+                || !matches!(
+                    str_field(&row, "type"),
+                    Some("done" | "error" | "interrupted" | "compact_done" | "turn_result")
+                )
+            {
                 return Ok(TailUpdate::Reopen);
             }
+            events.push(row);
+            next = parent;
+        }
+        let anchored = match tip {
+            None => rows == 0,
+            Some(id) => self
+                .index
+                .lock()
+                .unwrap()
+                .visible_at(id, cut)
+                .is_some_and(|node| node.row == rows),
+        };
+        if next.as_deref() != tip || !anchored {
+            return Ok(TailUpdate::Reopen);
         }
         let mut output = Vec::with_capacity(events.len());
         for event in events.into_iter().rev() {

@@ -339,6 +339,26 @@ impl Store {
         }))
     }
 
+    async fn at_move<T: Send + 'static>(
+        &self,
+        id: &str,
+        cancel: &CancellationToken,
+        operation: impl FnOnce(&mut State) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let catalog = self.moves.catalog_cut.clone();
+        let guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(super::cancelled()),
+            _ = self.jobs.stop.cancelled() => return Err(super::cancelled()),
+            guard = catalog.read_owned() => guard,
+        };
+        self.at(id, cancel, move |state| {
+            let _guard = guard;
+            operation(state)
+        })
+        .await
+    }
+
     pub async fn begin_move(
         &self,
         session: &StoredSession,
@@ -378,7 +398,7 @@ impl Store {
         self.cap(session)?;
         let owner = self.clone();
         let (id, generation, request) = (session.id.clone(), session.generation, cancel.clone());
-        self.at(&session.id, cancel, move |state| {
+        self.at_move(&session.id, cancel, move |state| {
             let receipt = owner.prepare_move(
                 state,
                 &id,
@@ -637,7 +657,7 @@ impl Store {
     ) -> Result<()> {
         let owner = self.clone();
         let ticket = receipt.clone();
-        self.at(&receipt.id, cancel, move |state| {
+        self.at_move(&receipt.id, cancel, move |state| {
             if state.aborting_move.as_ref() != Some(&ticket) {
                 owner.require_move(&ticket)?;
             }
@@ -653,7 +673,7 @@ impl Store {
     ) -> Result<()> {
         let owner = self.clone();
         let ticket = receipt.clone();
-        self.at(&receipt.id, cancel, move |state| {
+        self.at_move(&receipt.id, cancel, move |state| {
             if state.aborting_move.as_ref() != Some(&ticket)
                 && !owner.require_move(&ticket)?.abort_started
             {
@@ -674,7 +694,7 @@ impl Store {
         }
         let owner = self.clone();
         let ticket = receipt.clone();
-        self.at(&receipt.id, cancel, move |state| {
+        self.at_move(&receipt.id, cancel, move |state| {
             owner.finish_abort(&ticket, state, disk::sync_directory)
         })
         .await
@@ -912,7 +932,7 @@ impl Store {
         let owner = self.clone();
         let (ticket, request) = (receipt.clone(), cancel.clone());
         let session = self
-            .at(&receipt.id, cancel, move |state| {
+            .at_move(&receipt.id, cancel, move |state| {
                 owner.settle_disk(&ticket, state, &request)
             })
             .await?;
@@ -974,7 +994,7 @@ impl Store {
         }
         let owner = self.clone();
         let ticket = receipt.clone();
-        self.at(&receipt.id, cancel, move |state| {
+        self.at_move(&receipt.id, cancel, move |state| {
             let Some(record) = owner.read_move(&ticket.id)? else {
                 let dir = owner.journal_dir().expect("file move journal");
                 let outstanding = state.acknowledging_move.as_ref() == Some(&ticket);
@@ -1040,7 +1060,7 @@ impl Store {
         let owner = self.clone();
         let (name, request) = (id.clone(), cancel.clone());
         let moved = self
-            .at(&id, cancel, move |state| {
+            .at_move(&id, cancel, move |state| {
                 let Some(receipt) = owner.prepare_move(state, &name, direction, None, &request)?
                 else {
                     return Ok(None);

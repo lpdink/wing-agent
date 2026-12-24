@@ -228,3 +228,68 @@ async fn unrelated_live_publications_leave_archive_read_cuts_valid() {
     assert_ne!(old_rev, revision);
     storage.shutdown.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn archive_catalog_cut_cancels_a_waiting_move_and_preserves_summary_generation() {
+    let (_root, paths, storage, cancel) = fixture().await;
+    let id = "archive-cut";
+    let entry = storage.file.claim(id, &cancel).await.unwrap();
+    storage
+        .file
+        .save_metadata(
+            &entry,
+            serde_json::from_value(serde_json::json!({"session_name":"original"})).unwrap(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    storage.file.archive(id, &cancel).await.unwrap();
+    let owner = &storage.file_backend;
+    let guard = owner.moves.catalog_cut.write().await;
+    let request = cancel.child_token();
+    let mut restore = Box::pin(storage.file.restore(id, &request));
+    assert!(futures_util::poll!(&mut restore).is_pending());
+    let independent = storage.file.claim("live-peer", &cancel).await.unwrap();
+    let log = storage.file.open_log(&independent, &cancel).await.unwrap();
+    log.append(vec![Document::new()], &cancel).await.unwrap();
+    request.cancel();
+    assert_eq!(restore.await.unwrap_err().kind, ErrorKind::Cancelled);
+    assert!(paths.sessions.join(".archive").join(id).is_dir());
+    drop(guard);
+    let summaries = owner.archived_summaries(cancel.clone()).await.unwrap();
+    let cut = summaries.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(cut.len(), 1);
+    assert_eq!(cut[0].first_user_message.as_deref(), Some("original"));
+    storage.file.restore(id, &cancel).await.unwrap();
+    let restored = storage.file.resolve(id, &cancel).await.unwrap().unwrap();
+    storage
+        .file
+        .save_metadata(
+            &restored,
+            serde_json::from_value(serde_json::json!({"session_name":"updated"})).unwrap(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    storage.file.archive(id, &cancel).await.unwrap();
+    let fresh = owner
+        .archived_summaries(cancel.clone())
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].first_user_message.as_deref(), Some("updated"));
+    assert_ne!(fresh[0].session.generation, cut[0].session.generation);
+    assert_eq!(
+        owner
+            .summary(&cut[0].session, &cancel)
+            .await
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::Conflict
+    );
+    storage.shutdown.shutdown().await.unwrap();
+}
