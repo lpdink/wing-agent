@@ -2206,3 +2206,94 @@ async fn integrated_terminal_upgrade_requires_platform_authorization_and_connect
     }
     tools.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn chunked_uploads_apply_the_size_limit_after_the_last_chunk() {
+    let (f, _) = Fixture::integrated();
+    for (group, uri, sample) in [
+        (
+            "files",
+            "/api/session/files?session_id=sid&name=reload.txt",
+            b"0123456789".as_slice(),
+        ),
+        ("images", "/api/session/media?session_id=sid", PNG),
+    ] {
+        for (old, new, status) in [(4, 64, 200), (64, 4, 400), (4, 4, 400)] {
+            f.configure(json!({(group): {"max_bytes": old}}));
+            let (seen, first_consumed) = oneshot::channel();
+            let (release, eof) = oneshot::channel();
+            let split = sample.len() - 1;
+            let body = Body::from_stream(async_stream::stream! {
+                yield Ok::<_, std::io::Error>(Bytes::from_static(&sample[..split]));
+                seen.send(()).unwrap();
+                eof.await.unwrap();
+                yield Ok::<_, std::io::Error>(Bytes::from_static(&sample[split..]));
+            });
+            let router = f.router.clone();
+            let result = tokio::spawn(async move {
+                json_response(&router, request("POST", uri, body), status).await
+            });
+            timeout(WAIT, first_consumed).await.unwrap().unwrap();
+            assert!(!result.is_finished());
+            f.configure(json!({(group): {"max_bytes": new}}));
+            release.send(()).unwrap();
+            let result = timeout(WAIT, result).await.unwrap().unwrap();
+            if status == 400 {
+                assert!(
+                    result["detail"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("{} bytes exceeds the 4 bytes", sample.len()))
+                );
+            } else if group == "files" {
+                assert_eq!(
+                    std::fs::read(result["file"]["path"].as_str().unwrap()).unwrap(),
+                    sample
+                );
+            } else {
+                let read = format!("{uri}&media_id={}", result["media"]["id"].as_str().unwrap());
+                let reply = response(&f.router, request("GET", &read, Body::empty())).await;
+                assert_eq!(reply.status(), StatusCode::OK);
+                assert_eq!(
+                    to_bytes(reply.into_body(), 1024).await.unwrap().as_ref(),
+                    sample
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn registration_projects_ignored_fields_and_checks_full_json_syntax() {
+    let f = Fixture::new();
+    let (writer, _queue) = channel(1);
+    f.host.attach("depth", writer).unwrap();
+    let raw = |body: String| {
+        let mut req = request("POST", "/api/tools/register", body);
+        req.headers_mut()
+            .insert("x-client-id", "depth".parse().unwrap());
+        req
+    };
+    let deep = format!("{}0{}", "[".repeat(512), "]".repeat(512));
+    let valid = format!(
+        r#"{{"extra":{deep},"tools":[{{"name":"Echo","extra":{deep},"params":[{{"name":"tokens","type":"array","items":{{"type":"string"}},"extra":{deep}}}]}}]}}"#
+    );
+    for broken in [
+        format!(r#"{{"tools":[{{"name":"Broken"}}],"extra":{deep}null}}"#),
+        r#"{"tools":[{"name":"Broken"}],"extra":"\q"}"#.to_owned(),
+    ] {
+        assert_eq!(
+            json_response(&f.router, raw(broken), 422).await["detail"],
+            "JSON decode error"
+        );
+        assert!(f.host.resolve("depth.Broken").is_err());
+    }
+    assert_eq!(
+        json_response(&f.router, raw(valid), 200).await["registered"],
+        json!(["depth.Echo"])
+    );
+    assert_eq!(
+        f.host.resolve("depth.Echo").unwrap().params[0]["items"],
+        json!({"type":"string"})
+    );
+}
