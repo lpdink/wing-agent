@@ -109,6 +109,8 @@ struct Entries {
 pub struct Registry {
     #[cfg(test)]
     pub(crate) before_initial_encoding: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    pub(super) connection_hooks: super::connection::TestHooks,
     entries: Mutex<Entries>,
     jobs: TaskTracker,
     recycled: Arc<Recycled>,
@@ -122,6 +124,8 @@ impl Registry {
         Self {
             #[cfg(test)]
             before_initial_encoding: Mutex::default(),
+            #[cfg(test)]
+            connection_hooks: Default::default(),
             entries: Mutex::new(Entries {
                 open: true,
                 clients: HashMap::new(),
@@ -693,10 +697,17 @@ impl Client {
             .map_err(AdmissionError::gateway)
     }
 
-    pub(super) fn reply(&self, payload: Payload) -> Result<oneshot::Receiver<()>> {
-        let frames = event_frames(&payload, self.frame_bytes)?;
+    pub(super) fn frame_bytes(&self) -> usize {
+        self.frame_bytes
+    }
+
+    pub(super) fn reply(
+        &self,
+        frames: Arc<Frames>,
+        delivery: Option<&str>,
+    ) -> Result<oneshot::Receiver<()>> {
         let (reply, settled) = oneshot::channel();
-        self.push(frames, payload.delivery_id(), Some(reply))?;
+        self.push(frames, delivery, Some(reply))?;
         Ok(settled)
     }
 
@@ -729,13 +740,17 @@ impl Client {
             })
     }
 
-    pub(super) fn forward(&self, cancel: &CancellationToken, payload: Payload) -> Result<()> {
-        let frames = event_frames(&payload, self.frame_bytes)?;
+    pub(super) fn forward(
+        &self,
+        cancel: &CancellationToken,
+        frames: Arc<Frames>,
+        delivery: Option<&str>,
+    ) -> Result<()> {
         let state = self.subscription_state.lock().unwrap();
         if cancel.is_cancelled() {
             return Ok(());
         }
-        self.push_locked(&state, frames, payload.delivery_id(), None)
+        self.push_locked(&state, frames, delivery, None)
     }
 
     pub(super) fn fail_subscription(&self, cancel: &CancellationToken, close: Close) {

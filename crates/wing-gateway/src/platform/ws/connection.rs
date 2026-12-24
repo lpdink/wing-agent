@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use futures_util::{
     FutureExt, SinkExt, StreamExt,
@@ -17,7 +20,7 @@ use tokio_tungstenite::{
         protocol::{CloseFrame, frame::coding::CloseCode},
     },
 };
-use tokio_util::task::TaskTracker;
+use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 
 use crate::{
     boundary::{
@@ -33,11 +36,12 @@ use super::{
     io::{GuardedIo, QueuedRead, WriteGate},
     queue::{EventWrite, PendingCount, Receipt, ToolWrite, Write, disconnected},
     registry::{
-        Channels, Client, Close, Feed, Lease, PEER_CLOSE, SEND_FAILED, SHUTDOWN, Subscription,
-        WRITE_FAILED, WRITE_TIMEOUT,
+        Channels, Client, Close, Feed, Lease, PEER_CLOSE, Registry, SEND_FAILED, SHUTDOWN,
+        Subscription, WRITE_FAILED, WRITE_TIMEOUT,
     },
     wire::{
-        HARD_FRAME_BYTES, Inbound, Payload, coded_error_frame, decode, direct_frame, error_frame,
+        Frames, HARD_FRAME_BYTES, Inbound, Payload, coded_error_frame, decode, direct_frame,
+        encode, error_frame,
     },
 };
 
@@ -52,6 +56,86 @@ const PEER_MESSAGE: Close = Close::new(1002, "invalid WebSocket message");
 const INPUT_LIMIT: Close = Close::new(1009, "WebSocket input exceeds transport limits");
 const SUBSCRIPTION_FAILED: Close = Close::new(1011, "session subscription ended");
 const KEEPALIVE_FAILED: Close = Close::new(1011, "keepalive ping timeout");
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct TestHooks {
+    pub(super) after_cpu_submission: TestHook,
+    pub(super) before_event_encoding: TestHook,
+    pub(super) before_tool_write: TestHook,
+    pub(super) read_flow: Mutex<Option<oneshot::Sender<Arc<super::io::ReadFlow>>>>,
+}
+
+#[cfg(test)]
+type TestHook = Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
+#[cfg(test)]
+fn run_hook(hook: &TestHook) {
+    let action = hook.lock().unwrap().take();
+    if let Some(action) = action {
+        action();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Cpu<'a> {
+    registry: &'a Registry,
+    upgrades: &'a TaskTracker,
+}
+
+struct PendingCpu<T>(Arc<Mutex<Option<T>>>);
+
+impl<T> Drop for PendingCpu<T> {
+    fn drop(&mut self) {
+        let pending = self.0.lock().unwrap().take();
+        drop(pending);
+    }
+}
+
+impl Cpu<'_> {
+    async fn run<T: Send + 'static>(self, job: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+        let tokens = (self.registry.cpu_job(), self.upgrades.token());
+        let pending = PendingCpu(Arc::new(Mutex::new(Some((job, tokens)))));
+        let worker = pending.0.clone();
+        // Cancellation releases a queued job's inputs and trackers. Running jobs own their trackers.
+        let handle = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
+            let (job, _tokens) = worker.lock().unwrap().take()?;
+            Some(job())
+        }));
+        #[cfg(test)]
+        run_hook(&self.registry.connection_hooks.after_cpu_submission);
+        handle
+            .await
+            .map_err(|error| GatewayError::new(ErrorKind::Internal, error.to_string()))?
+            .ok_or_else(cancelled)
+    }
+
+    async fn event(
+        self,
+        payload: Payload,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<(Arc<Frames>, Option<String>)> {
+        #[cfg(test)]
+        let before_encode = self
+            .registry
+            .connection_hooks
+            .before_event_encoding
+            .lock()
+            .unwrap()
+            .take();
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(cancelled()),
+            prepared = self.run(move || {
+                #[cfg(test)]
+                if let Some(before_encode) = before_encode { before_encode(); }
+                let delivery = payload.delivery_id().map(str::to_owned);
+                encode(&payload, limit).map(|texts| (Frames::new(texts), delivery))
+            }) => prepared?,
+        }
+    }
+}
 
 pub(super) async fn run(
     socket: Socket,
@@ -100,8 +184,23 @@ pub(super) async fn run(
         );
         lease.hosts = Some(hosts.clone());
     }
+    #[cfg(test)]
+    if let Some(flow) = state
+        .registry
+        .connection_hooks
+        .read_flow
+        .lock()
+        .unwrap()
+        .take()
+    {
+        let _ = flow.send(gate.read_flow.clone());
+    }
     client.activate();
 
+    let cpu = Cpu {
+        registry: &state.registry,
+        upgrades: &cpu,
+    };
     let (incoming, requests) = mpsc::unbounded_channel();
     let control = Notify::new();
     let attached = lease.hosts.is_some();
@@ -132,9 +231,17 @@ pub(super) async fn run(
         )
         .await;
         if matches!(await_close.await, Ok(true)) {
+            gate.read_flow.resume_for_close();
+            let echo = async {
+                while let Some(Ok(frame)) = gate.read(stream.next()).await {
+                    if matches!(frame, Message::Close(_)) {
+                        break;
+                    }
+                }
+            };
             tokio::select! {
                 () = stop.cancelled() => {},
-                _ = timeout(CLOSE_HANDSHAKE_TIMEOUT, gate.read(stream.next())) => {},
+                _ = timeout(CLOSE_HANDSHAKE_TIMEOUT, echo) => {},
             }
         }
     };
@@ -144,7 +251,7 @@ pub(super) async fn run(
             client,
             state: &state,
             control: &control,
-            cpu: &cpu,
+            cpu,
             gate: &gate,
             clean: true,
         }
@@ -157,8 +264,8 @@ pub(super) async fn run(
         keepalive,
         receive,
         send,
-        application(requests, client, &state, attached, &cpu),
-        subscriptions(client, channels.streams),
+        application(requests, client, &state, attached, cpu),
+        subscriptions(client, channels.streams, cpu),
     );
     let close = client.close_reason();
     tracing::debug!(client_id = %client.key.client_id, code = close.code, reason = close.reason, "WebSocket closed");
@@ -247,7 +354,7 @@ struct Writer<'a> {
     client: &'a Client,
     state: &'a Transport,
     control: &'a Notify,
-    cpu: &'a TaskTracker,
+    cpu: Cpu<'a>,
     gate: &'a WriteGate,
     clean: bool,
 }
@@ -427,9 +534,7 @@ impl Writer<'_> {
 
     async fn ping(&mut self, token: uuid::Uuid) -> Result<()> {
         self.frame(Some(Message::Ping(token.as_bytes().to_vec().into())))
-            .await?;
-        self.gate.heartbeat.sent(token);
-        Ok(())
+            .await
     }
 
     async fn frame(&mut self, message: Option<Message>) -> Result<()> {
@@ -461,7 +566,6 @@ impl Writer<'_> {
         if write_tool(
             &mut self.sink,
             self.client,
-            self.state,
             document,
             &mut receipt,
             self.cpu,
@@ -480,21 +584,14 @@ impl Writer<'_> {
 async fn write_tool(
     sink: &mut SplitSink<Socket, Message>,
     client: &Client,
-    state: &Transport,
     document: Document,
     receipt: &mut Receipt,
-    cpu: &TaskTracker,
+    cpu: Cpu<'_>,
     gate: &WriteGate,
 ) -> bool {
     let encode = async {
         active(receipt)?;
-        let tokens = (state.registry.cpu_job(), cpu.token());
-        tokio::task::spawn_blocking(move || {
-            let _tokens = tokens;
-            direct_frame(&document)
-        })
-        .await
-        .map_err(|error| GatewayError::new(ErrorKind::Internal, error.to_string()))?
+        cpu.run(move || direct_frame(&document)).await?
     };
     let frame = match during_tool_write(client, receipt, encode).await {
         Ok(frame) => frame,
@@ -507,34 +604,43 @@ async fn write_tool(
         receipt.finish(Err(error));
         return true;
     }
-    gate.begin(
-        receipt.deadline,
-        receipt.cancel.clone(),
-        client.closed.clone(),
-    );
+    #[cfg(test)]
+    run_hook(&cpu.registry.connection_hooks.before_tool_write);
+    let mut queued = false;
+    let mut socket_failed = false;
     let result = during_tool_write(client, receipt, async {
-        sink.send(Message::Text(frame))
-            .await
-            .map_err(|error| match error {
-                WsError::Io(error) if error.kind() == std::io::ErrorKind::TimedOut => timed_out(),
-                WsError::Io(error)
-                    if error.kind() == std::io::ErrorKind::ConnectionAborted
-                        && receipt.cancel.is_cancelled() =>
-                {
-                    cancelled()
-                }
-                error => socket_error(error),
-            })
+        if let Err(error) = sink.feed(Message::Text(frame)).await {
+            socket_failed = true;
+            return Err(socket_error(error));
+        }
+        queued = true;
+        gate.begin(
+            receipt.deadline,
+            receipt.cancel.clone(),
+            client.closed.clone(),
+        );
+        sink.flush().await.map_err(|error| match error {
+            WsError::Io(error) if error.kind() == std::io::ErrorKind::TimedOut => timed_out(),
+            WsError::Io(error)
+                if error.kind() == std::io::ErrorKind::ConnectionAborted
+                    && receipt.cancel.is_cancelled() =>
+            {
+                cancelled()
+            }
+            error => socket_error(error),
+        })
     })
     .await;
-    let written = result.is_ok();
-    gate.finish(written);
-    if let Err(error) = &result {
+    // Only a queued tool frame can leak through a later flush.
+    let usable = result.is_ok() || (!queued && !socket_failed);
+    if queued || socket_failed {
+        gate.finish(usable);
+    }
+    if !usable && let Err(error) = &result {
         client.stop(write_close(error));
     }
     receipt.finish(result);
-    // A failed tool write may have buffered data that must not be flushed later.
-    written
+    usable
 }
 
 async fn flush_frame(
@@ -614,7 +720,7 @@ async fn application(
     client: &Client,
     state: &Transport,
     attached: bool,
-    cpu: &TaskTracker,
+    cpu: Cpu<'_>,
 ) {
     let tool_only = client.list_token.is_none();
     loop {
@@ -626,12 +732,11 @@ async fn application(
             return;
         };
         drop(read_pause);
-        let tokens = (state.registry.cpu_job(), cpu.token());
-        let decoded = tokio::task::spawn_blocking(move || {
-            let _tokens = tokens;
-            decode(&text, tool_only)
-        })
-        .await;
+        let decoded = tokio::select! {
+            biased;
+            () = client.closed.cancelled() => return,
+            result = cpu.run(move || decode(&text, tool_only)) => result,
+        };
         if client.closed.is_cancelled() {
             return;
         }
@@ -697,7 +802,18 @@ async fn application(
             }) => post(client, state, request, valid_content).await,
         };
         if let Some(reply) = reply {
-            let Ok(settled) = client.reply(reply) else {
+            let (frames, delivery) =
+                match cpu.event(reply, client.frame_bytes(), &client.closed).await {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        if !client.closed.is_cancelled() {
+                            tracing::warn!(%error, "WebSocket request reply encoding failed");
+                            client.stop(WRITE_FAILED);
+                        }
+                        return;
+                    }
+                };
+            let Ok(settled) = client.reply(frames, delivery.as_deref()) else {
                 return;
             };
             tokio::select! {
@@ -787,19 +903,29 @@ fn domain_error(context: Option<&RequestContext>, error: GatewayError) -> Payloa
     coded_error_frame(context, status, detail, code)
 }
 
-async fn subscriptions(client: &Client, mut jobs: mpsc::UnboundedReceiver<Subscription>) {
+async fn subscriptions(
+    client: &Client,
+    mut jobs: mpsc::UnboundedReceiver<Subscription>,
+    cpu: Cpu<'_>,
+) {
+    let ordered = tokio::sync::Mutex::new(());
     let mut active = FuturesUnordered::new();
     loop {
         tokio::select! {
             biased;
             () = client.closed.cancelled() => return,
             _ = active.next(), if !active.is_empty() => {},
-            Some(job) = jobs.recv() => active.push(forward_subscription(client, job)),
+            Some(job) = jobs.recv() => active.push(forward_subscription(client, job, cpu, &ordered)),
         }
     }
 }
 
-async fn forward_subscription(client: &Client, mut job: Subscription) {
+async fn forward_subscription(
+    client: &Client,
+    mut job: Subscription,
+    cpu: Cpu<'_>,
+    ordered: &tokio::sync::Mutex<()>,
+) {
     let cancel = &job.cancel;
     loop {
         let result = match &mut job.feed {
@@ -819,7 +945,7 @@ async fn forward_subscription(client: &Client, mut job: Subscription) {
                         if event.session_id.is_none() {
                             event.session_id = Some(session_id.clone());
                         }
-                        client.forward(cancel, Payload::Event(event))
+                        forward(client, cancel, Payload::Event(event), cpu, ordered).await
                     }
                     failed => {
                         if let Some(Err(error)) = failed {
@@ -849,7 +975,8 @@ async fn forward_subscription(client: &Client, mut job: Subscription) {
                         if list_kind(&frame, *generation, next_seq)
                             == Some("session_list_changed") =>
                     {
-                        let result = client.forward(cancel, Payload::Document(frame));
+                        let result =
+                            forward(client, cancel, Payload::Document(frame), cpu, ordered).await;
                         *seq = next_seq;
                         result
                     }
@@ -862,12 +989,20 @@ async fn forward_subscription(client: &Client, mut job: Subscription) {
                                 frame
                             }
                             _ => {
-                                let _ = client.forward(cancel, list_reset(*generation, next_seq));
+                                let _ = forward(
+                                    client,
+                                    cancel,
+                                    list_reset(*generation, next_seq),
+                                    cpu,
+                                    ordered,
+                                )
+                                .await;
                                 client.retire_list(*generation);
                                 return;
                             }
                         };
-                        let _ = client.forward(cancel, Payload::Document(frame));
+                        let _ =
+                            forward(client, cancel, Payload::Document(frame), cpu, ordered).await;
                         client.retire_list(*generation);
                         return;
                     }
@@ -878,6 +1013,31 @@ async fn forward_subscription(client: &Client, mut job: Subscription) {
             return;
         }
         tokio::task::yield_now().await;
+    }
+}
+
+async fn forward(
+    client: &Client,
+    cancel: &CancellationToken,
+    payload: Payload,
+    cpu: Cpu<'_>,
+    ordered: &tokio::sync::Mutex<()>,
+) -> Result<()> {
+    // Preserve the order chosen by this connection's feed multiplexer across async encoding.
+    let _order = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(cancelled()),
+        order = ordered.lock() => order,
+    };
+    match cpu.event(payload, client.frame_bytes(), cancel).await {
+        Ok((frames, delivery)) => client.forward(cancel, frames, delivery.as_deref()),
+        Err(error) => {
+            if !cancel.is_cancelled() {
+                tracing::warn!(%error, "WebSocket subscription encoding failed");
+                client.fail_subscription(cancel, SUBSCRIPTION_FAILED);
+            }
+            Err(error)
+        }
     }
 }
 

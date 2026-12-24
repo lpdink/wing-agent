@@ -96,6 +96,7 @@ impl WriteGate {
 #[derive(Default)]
 pub(super) struct ReadFlow {
     queued: AtomicUsize,
+    closing: AtomicBool,
     resume: AtomicWaker,
 }
 
@@ -105,12 +106,19 @@ impl ReadFlow {
         QueuedRead(self.clone())
     }
 
+    pub(super) fn resume_for_close(&self) {
+        self.closing.store(true, Ordering::Release);
+        self.resume.wake();
+    }
+
     fn ready(&self, cx: &Context<'_>) -> bool {
-        if self.queued.load(Ordering::Acquire) == 0 {
+        let can_read =
+            || self.closing.load(Ordering::Acquire) || self.queued.load(Ordering::Acquire) == 0;
+        if can_read() {
             return true;
         }
         self.resume.register(cx.waker());
-        self.queued.load(Ordering::Acquire) == 0
+        can_read()
     }
 }
 
@@ -132,7 +140,6 @@ pub(super) struct Heartbeat {
 
 struct HeartbeatPing {
     token: uuid::Uuid,
-    sent: Option<oneshot::Sender<Instant>>,
     pong: Option<oneshot::Sender<()>>,
 }
 
@@ -141,17 +148,14 @@ impl Heartbeat {
         let mut delay = interval;
         loop {
             sleep(delay).await;
-            let (sent, transmission) = oneshot::channel();
+            let sent = Instant::now();
             let (pong, wait) = oneshot::channel();
             *self.pending.lock().unwrap() = Some(HeartbeatPing {
                 token: uuid::Uuid::new_v4(),
-                sent: Some(sent),
                 pong: Some(pong),
             });
+            // The ordered writer accepts the Ping here, even when the socket cannot flush.
             self.queued.notify_one();
-            let Ok(sent) = transmission.await else {
-                return;
-            };
             if !matches!(timeout_at(sent + deadline, wait).await, Ok(Ok(()))) {
                 return;
             }
@@ -162,19 +166,6 @@ impl Heartbeat {
     pub(super) async fn next_ping(&self) -> Option<uuid::Uuid> {
         self.queued.notified().await;
         self.pending.lock().unwrap().as_ref().map(|ping| ping.token)
-    }
-
-    pub(super) fn sent(&self, token: uuid::Uuid) {
-        if let Some(ping) = self
-            .pending
-            .lock()
-            .unwrap()
-            .as_mut()
-            .filter(|ping| ping.token == token)
-            && let Some(sent) = ping.sent.take()
-        {
-            let _ = sent.send(Instant::now());
-        }
     }
 
     pub(super) fn pong(&self, data: &[u8]) {
@@ -381,4 +372,27 @@ async fn progress_ignores_unrelated_and_replaced_tokens() {
     progress.pong(&current.payload());
     assert!(current.pong.try_recv().is_ok());
     assert!(progress.probe().is_some());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn closing_socket_reads_can_resume_while_a_queue_pause_is_still_held() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (transport, mut peer) = tokio::io::duplex(32);
+    let gate = Arc::new(WriteGate::default());
+    let paused = gate.read_flow.pause();
+    let mut io = GuardedIo {
+        io: transport,
+        gate: gate.clone(),
+    };
+    peer.write_all(&[0x88, 0x80, 0, 0, 0, 0]).await.unwrap();
+    let mut echo = [0; 6];
+    let mut read = pin!(io.read_exact(&mut echo));
+    assert!(futures_util::poll!(&mut read).is_pending());
+    gate.read_flow.resume_for_close();
+    assert_eq!(read.await.unwrap(), 6);
+    assert_eq!(echo, [0x88, 0x80, 0, 0, 0, 0]);
+    assert_eq!(gate.read_flow.queued.load(Ordering::Acquire), 1);
+    drop(paused);
 }
