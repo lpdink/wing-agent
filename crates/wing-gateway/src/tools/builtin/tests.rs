@@ -3534,3 +3534,239 @@ async fn bash_large_explicit_threshold_and_disabled_default_use_python_character
         .unwrap();
     assert_eq!(spill.metadata().unwrap().len(), count as u64);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mutation_admission_orders_aliases_without_holding_independent_targets_until_commit() {
+    let rig = Rig::new(json!({}), Ports::default());
+    std::fs::write(rig.file("target"), b"original").unwrap();
+    std::os::unix::fs::symlink("target", rig.file("alias")).unwrap();
+    let (old_ready, old_reached) = oneshot::channel();
+    let (release_old, wait_old) = std::sync::mpsc::channel();
+    *rig.tools.state.target_gate.lock().unwrap() = Some(files::TargetGate {
+        path: rig.file("target"),
+        reached: old_ready,
+        release: wait_old,
+    });
+    let facts = Arc::new(Ports {
+        gate: Some(Semaphore::new(0)),
+        ..Ports::default()
+    });
+    let mut write = rig.request("Write", json!({"path":"target","content":"first"}), true);
+    write.events = facts.clone();
+    let older = rig.launch(write, CancellationToken::new()).await;
+    time::timeout(Duration::from_secs(2), old_reached)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (new_ready, new_reached) = oneshot::channel();
+    let (release_new, wait_new) = std::sync::mpsc::channel();
+    *rig.tools.state.target_gate.lock().unwrap() = Some(files::TargetGate {
+        path: rig.file("alias"),
+        reached: new_ready,
+        release: wait_new,
+    });
+    let later = rig
+        .launch(
+            rig.request(
+                "Edit",
+                json!({"path":"alias","old_string":"first","new_string":"second"}),
+                true,
+            ),
+            CancellationToken::new(),
+        )
+        .await;
+    time::timeout(Duration::from_secs(2), new_reached)
+        .await
+        .unwrap()
+        .unwrap();
+    release_new.send(()).unwrap();
+    assert_eq!(std::fs::read(rig.file("target")).unwrap(), b"original");
+    release_old.send(()).unwrap();
+    time::timeout(Duration::from_secs(2), facts.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(rig.file("target")).unwrap(), b"first");
+
+    let independent = time::timeout(
+        Duration::from_secs(2),
+        rig.call("Write", json!({"path":"unrelated","content":"independent"})),
+    )
+    .await
+    .unwrap();
+    assert!(independent.success);
+    assert_eq!(
+        std::fs::read(rig.file("unrelated")).unwrap(),
+        b"independent"
+    );
+    assert!(!older.is_finished() && !later.is_finished());
+    assert_eq!(std::fs::read(rig.file("target")).unwrap(), b"first");
+    facts.gate.as_ref().unwrap().add_permits(1);
+    assert!(older.await.unwrap().unwrap().success);
+    assert!(later.await.unwrap().unwrap().success);
+    assert_eq!(std::fs::read(rig.file("target")).unwrap(), b"second");
+    let emitted = rig.ports.facts.lock().unwrap();
+    let edit = emitted
+        .iter()
+        .find(|(_, fields)| fields["new_text"] == "second")
+        .unwrap();
+    assert_eq!(edit.1["old_text"], "first");
+}
+
+#[tokio::test]
+async fn cancelling_a_mutation_releases_order_while_its_read_only_resolution_is_tracked() {
+    let rig = Rig::new(json!({}), Ports::default());
+    let (ready, reached) = oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    *rig.tools.state.target_gate.lock().unwrap() = Some(files::TargetGate {
+        path: rig.file("cancelled"),
+        reached: ready,
+        release: blocked,
+    });
+    let cancel = CancellationToken::new();
+    let earlier = rig
+        .launch(
+            rig.request(
+                "Write",
+                json!({"path":"cancelled","content":"must not commit"}),
+                true,
+            ),
+            cancel.clone(),
+        )
+        .await;
+    time::timeout(Duration::from_secs(2), reached)
+        .await
+        .unwrap()
+        .unwrap();
+    cancel.cancel();
+    let later = time::timeout(
+        Duration::from_secs(2),
+        rig.call("Write", json!({"path":"healthy","content":"okay"})),
+    )
+    .await
+    .unwrap();
+    assert!(later.success);
+    expect_error(earlier.await.unwrap(), ErrorKind::Cancelled);
+    assert!(!rig.file("cancelled").exists());
+    assert_eq!(std::fs::read(rig.file("healthy")).unwrap(), b"okay");
+    let close = rig.tools.shutdown();
+    tokio::pin!(close);
+    assert!(futures_util::poll!(&mut close).is_pending());
+    release.send(()).unwrap();
+    time::timeout(Duration::from_secs(2), close)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!rig.file("cancelled").exists());
+    assert_eq!(rig.ports.facts.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_session_todos_apply_in_call_admission_order() {
+    let rig = Rig::new(json!({}), Ports::default());
+    let update = |status| {
+        let todos: Vec<_> = (0..3)
+            .map(|n| json!({"content": n.to_string(), "status": status}))
+            .collect();
+        rig.request("TodoWrite", json!({"todos":todos}), true)
+    };
+    let cancel = CancellationToken::new();
+    let calls = (0..64).map(|index| {
+        rig.tools.execute(
+            update(if index % 2 == 0 {
+                "pending"
+            } else {
+                "completed"
+            }),
+            cancel.clone(),
+        )
+    });
+    let results = time::timeout(
+        Duration::from_secs(3),
+        futures_util::future::join_all(calls),
+    )
+    .await
+    .unwrap();
+    for (index, result) in results.into_iter().enumerate() {
+        let result = result.unwrap();
+        assert!(result.success);
+        assert_eq!(
+            result.content.contains("marked 3 tasks"),
+            index % 2 == 1,
+            "result {index}: {}",
+            result.content
+        );
+    }
+}
+
+#[test]
+fn verified_bash_regex_branches_accept_long_patterns_and_inputs() {
+    use super::bash::allowed;
+
+    let repeated = "x".repeat(4097);
+    let command = format!("printf {repeated}");
+    let regex = json!([format!("^printf {repeated}$")]);
+    assert!(allowed(&command, Some(&regex)));
+    assert!(!allowed(&format!("{command}y"), Some(&regex)));
+    let lookaround = json!([r"^printf (?=yes)yes"]);
+    let suffix = "x".repeat(64 * 1024);
+    assert!(allowed(&format!("printf yes{suffix}"), Some(&lookaround)));
+    assert!(!allowed(&format!("printf no{suffix}"), Some(&lookaround)));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_earlier_write_can_create_the_parent_of_a_later_leaf_alias() {
+    let rig = Rig::new(json!({}), Ports::default());
+    std::os::unix::fs::symlink("new/target", rig.file("alias")).unwrap();
+    let (ready, reached) = oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    *rig.tools.state.target_gate.lock().unwrap() = Some(files::TargetGate {
+        path: rig.file("new/target"),
+        reached: ready,
+        release: blocked,
+    });
+    let make = rig
+        .launch(
+            rig.request(
+                "Write",
+                json!({"path":"new/target","content":"created"}),
+                true,
+            ),
+            CancellationToken::new(),
+        )
+        .await;
+    time::timeout(Duration::from_secs(2), reached)
+        .await
+        .unwrap()
+        .unwrap();
+    let (key_found, later_reached) = oneshot::channel();
+    let (release_later, later_blocked) = std::sync::mpsc::channel();
+    *rig.tools.state.target_gate.lock().unwrap() = Some(files::TargetGate {
+        path: rig.file("alias"),
+        reached: key_found,
+        release: later_blocked,
+    });
+    let edit = rig
+        .launch(
+            rig.request(
+                "Edit",
+                json!({"path":"alias","old_string":"created","new_string":"edited"}),
+                true,
+            ),
+            CancellationToken::new(),
+        )
+        .await;
+    time::timeout(Duration::from_secs(2), later_reached)
+        .await
+        .unwrap()
+        .unwrap();
+    release_later.send(()).unwrap();
+    assert!(!rig.file("new").exists());
+    release.send(()).unwrap();
+    assert!(make.await.unwrap().unwrap().success);
+    assert!(edit.await.unwrap().unwrap().success);
+    assert_eq!(std::fs::read(rig.file("new/target")).unwrap(), b"edited");
+    assert!(rig.file("alias").is_symlink());
+}

@@ -5,6 +5,7 @@ mod bash;
 mod files;
 mod image;
 mod memory;
+mod mutation_order;
 mod process;
 mod search;
 mod todo;
@@ -94,6 +95,9 @@ struct State {
     tasks: TaskTracker,
     admission: Mutex<Option<HashMap<uuid::Uuid, CancellationToken>>>,
     read_scans: Arc<Semaphore>,
+    mutation_order: mutation_order::Orders,
+    #[cfg(test)]
+    target_gate: Mutex<Option<files::TargetGate>>,
     #[cfg(test)]
     spawn_gate: Mutex<Option<process::SpawnGate>>,
     #[cfg(test)]
@@ -132,6 +136,9 @@ impl Builtins {
                 tasks: TaskTracker::new(),
                 admission: Mutex::new(Some(HashMap::new())),
                 read_scans: Arc::new(Semaphore::new(READ_SCAN_WORKERS)),
+                mutation_order: mutation_order::Orders::default(),
+                #[cfg(test)]
+                target_gate: Mutex::default(),
                 #[cfg(test)]
                 spawn_gate: Mutex::default(),
                 #[cfg(test)]
@@ -202,12 +209,16 @@ impl Builtins {
                 state: self.state.clone(),
             };
             let active = active.clone();
+            let turn = self
+                .state
+                .mutation_order
+                .reserve(&request.context, &request.definition.name);
             self.state.tasks.spawn(
                 async move {
                     let result = invocation
                         .state
                         .clone()
-                        .run(request, session.as_deref(), &active)
+                        .run(request, session.as_deref(), &active, turn)
                         .await;
                     deliver_result(result, deliver, &active).await;
                 }
@@ -403,6 +414,7 @@ impl State {
         request: ToolRequest,
         session: Option<&dyn SessionYolo>,
         cancel: &CancellationToken,
+        turn: Option<mutation_order::Turn>,
     ) -> ToolResult<Completion> {
         check_cancel(cancel)?;
         if let Some(error) = &request.call.arguments_error {
@@ -439,11 +451,15 @@ impl State {
                 unreachable!("handled before argument normalization")
             }
             Tool::Edit | Tool::Read | Tool::Write => {
-                files::execute(self, *tool, request, args, cancel).await
+                files::execute(self, *tool, request, args, cancel, turn).await
             }
             Tool::Glob | Tool::Grep => search::execute(&self, *tool, &request, &args, cancel).await,
             Tool::ReadImage => image::execute(self, &request, &args, cancel).await,
-            Tool::TodoWrite => todo::execute(&self, &request, &args, cancel),
+            Tool::TodoWrite => {
+                let turn = turn.expect("TodoWrite reserves a mutation turn on admission");
+                turn.wait(cancel).await?;
+                todo::execute(&self, &request, &args, cancel)
+            }
         };
         result.map(Into::into)
     }

@@ -183,12 +183,11 @@ pub(super) fn allowed(command: &str, patterns: Option<&Value>) -> bool {
         if !pattern.contains(['.', '^', '$', '*', '+', '?', '{', '}', '[', ']', '\\', '|', '(', ')']) {
             return command.contains(pattern);
         }
-        if pattern.len() > 4096 { return false; }
         if command.bytes().any(|byte| (0x1c..=0x1f).contains(&byte)) {
             return false;
         }
         let (flags, body) = global_flags(pattern);
-        if flags.is_empty() && command.len() <= 64 * 1024 && command.is_ascii() && body.is_ascii()
+        if flags.is_empty() && command.is_ascii() && body.is_ascii()
             && let Some(matched) = literal_lookaround(command, body)
         {
             return matched;

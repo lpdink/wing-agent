@@ -3,6 +3,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Weak},
+    task::Poll,
 };
 
 use serde_json::{Value, json};
@@ -11,12 +12,19 @@ use crate::boundary::tools::ToolEvent;
 
 use super::{
     Arguments, CancellationToken, Document, ErrorKind, GatewayError, State, Tool, ToolOutput,
-    ToolRequest, ToolResult, check_cancel, line_end, output, path_for, python_lines, rejected,
-    warning,
+    ToolRequest, ToolResult, check_cancel, line_end, mutation_order::Turn, output, path_for,
+    python_lines, rejected, warning,
 };
 
 const READ_MAX: usize = 64 << 20;
 const LINE_MAX: usize = 1 << 20;
+
+#[cfg(test)]
+pub(super) struct TargetGate {
+    pub(super) path: PathBuf,
+    pub(super) reached: tokio::sync::oneshot::Sender<()>,
+    pub(super) release: std::sync::mpsc::Receiver<()>,
+}
 
 pub(super) async fn execute(
     state: Arc<State>,
@@ -24,6 +32,7 @@ pub(super) async fn execute(
     request: ToolRequest,
     args: Arguments,
     cancel: &CancellationToken,
+    turn: Option<Turn>,
 ) -> ToolResult<ToolOutput> {
     let raw = args.text("path");
     if tool == Tool::Write && raw.contains('\0') {
@@ -48,12 +57,30 @@ pub(super) async fn execute(
         check_cancel(cancel)?;
         return Ok(output(content, true));
     }
+    let turn = turn.expect("file mutations reserve a turn on admission");
     let requested = path.clone();
-    let target = state
-        .blocking(cancel, move || {
-            target_path(&requested).map_err(|error| mutation_error(tool, &requested, &error))
-        })
-        .await?;
+    #[cfg(test)]
+    let gate = state
+        .target_gate
+        .lock()
+        .unwrap()
+        .take_if(|gate| gate.path == requested);
+    let resolution = state.blocking(cancel, move || {
+        let target = resolve_target(&requested, false)
+            .map_err(|error| mutation_error(tool, &requested, &error))?;
+        #[cfg(test)]
+        if let Some(gate) = gate {
+            let _ = gate.reached.send(());
+            let _ = gate.release.recv();
+        }
+        Ok(target)
+    });
+    let target = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(super::cancelled().into()),
+        target = resolution => target?,
+    };
+    turn.wait(cancel).await?;
     let lock = {
         let mut files = state.files.lock().unwrap();
         files.retain(|_, lock| lock.strong_count() > 0);
@@ -66,10 +93,18 @@ pub(super) async fn execute(
             }
         }
     };
-    let _owner = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(super::cancelled().into()),
-        owner = lock.lock_owned() => owner,
+    let acquire = lock.lock_owned();
+    tokio::pin!(acquire);
+    // Enqueue on the canonical path before handing off admission to the next call in this batch.
+    let queued = futures_util::poll!(&mut acquire);
+    drop(turn);
+    let _owner = match queued {
+        Poll::Ready(owner) => owner,
+        Poll::Pending => tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(super::cancelled().into()),
+            owner = acquire => owner,
+        },
     };
     let active = cancel.clone();
     let requested = path.clone();
@@ -682,13 +717,17 @@ fn write_special_descriptor(
 }
 
 fn target_path(path: &Path) -> io::Result<PathBuf> {
+    resolve_target(path, true)
+}
+
+fn resolve_target(path: &Path, require_link_parent: bool) -> io::Result<PathBuf> {
     let mut target = path.to_owned();
     for _ in 0..40 {
         match fs::symlink_metadata(&target) {
             Ok(meta) if meta.is_symlink() => {
                 let link = fs::read_link(&target)?;
                 target = target.parent().unwrap_or(Path::new(".")).join(link);
-                if !target.parent().is_some_and(Path::is_dir) {
+                if require_link_parent && !target.parent().is_some_and(Path::is_dir) {
                     return Err(io::ErrorKind::NotFound.into());
                 }
             }

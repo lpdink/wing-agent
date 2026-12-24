@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use serde_json::Value;
 
@@ -7,7 +7,7 @@ use super::{
     python_space, python_string, python_text, python_truthy, rejected,
 };
 
-pub(super) type Sessions = HashMap<String, Vec<Item>>;
+pub(super) type Sessions = HashMap<String, Arc<[Item]>>;
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Status {
@@ -103,29 +103,31 @@ pub(super) fn execute(
         "Todos have been updated successfully.".into()
     };
     let session = &request.context.session_id;
-    let batch = {
+    let items: Arc<[Item]> = items.into();
+    let previous = {
         let mut sessions = state.todos.lock().unwrap();
         check_cancel(cancel)?;
-        let old = sessions.remove(session).unwrap_or_default();
-        let previous: HashMap<_, _> = old
-            .iter()
-            .map(|item| (item.content.as_str(), item.status))
-            .collect();
-        let batch = items
-            .iter()
-            .filter(|item| {
-                item.status == Status::Completed
-                    && matches!(
-                        previous.get(item.content.as_str()),
-                        Some(Status::Pending | Status::Active)
-                    )
-            })
-            .count();
-        if !all_done {
-            sessions.insert(session.clone(), items);
+        if all_done {
+            sessions.remove(session)
+        } else {
+            sessions.insert(session.clone(), items.clone())
         }
-        batch
     };
+    let statuses: HashMap<_, _> = previous
+        .iter()
+        .flat_map(|items| items.iter())
+        .map(|item| (item.content.as_str(), item.status))
+        .collect();
+    let batch = items
+        .iter()
+        .filter(|item| {
+            item.status == Status::Completed
+                && matches!(
+                    statuses.get(item.content.as_str()),
+                    Some(Status::Pending | Status::Active)
+                )
+        })
+        .count();
     if !warnings.is_empty() {
         result.push_str(&format!(" {}", warnings.join("; ")));
     }
