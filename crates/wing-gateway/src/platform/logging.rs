@@ -499,19 +499,21 @@ mod tests {
         assert_eq!(console_level(None), Some(Level::INFO));
     }
 
+    struct BrokenConsole;
+
+    impl Write for BrokenConsole {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[tokio::test]
     async fn console_write_errors_are_acknowledged_and_have_a_file_diagnostic() {
-        struct Broken;
-        impl Write for Broken {
-            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-                Err(io::ErrorKind::BrokenPipe.into())
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let console = Console::start(Broken).unwrap();
+        let console = Console::start(BrokenConsole).unwrap();
         ConsoleWriter(Some(&console))
             .write_all(b"will fail")
             .unwrap();
@@ -536,6 +538,53 @@ mod tests {
             fs::read_to_string(entry.path()).unwrap(),
             "wing-gateway: console log writes or flushes failed 1 times\n"
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_console_still_leaves_the_record_and_diagnostic_on_disk() {
+        let temp = tempfile::tempdir().unwrap();
+        let counts = Arc::new(DailyCounts::default());
+        let worker = LogWriter::start(
+            temp.path().into(),
+            counts.clone(),
+            Arc::new(RwLock::new(Some(Level::INFO))),
+            BrokenConsole,
+        )
+        .unwrap();
+        RecordFactory(worker.clone())
+            .make_writer()
+            .write_all(b"accepted log record\n")
+            .unwrap();
+        worker.shutdown().await.unwrap();
+        let path = fs::read_dir(temp.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let contents = fs::read_to_string(path).unwrap();
+        assert!(contents.contains("console log write failed: broken pipe"));
+        assert!(contents.ends_with("accepted log record\n"));
+        assert_eq!(counts.stderr_errors.load(Ordering::Relaxed), 1);
+        assert_eq!(counts.errors.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_log_path_reports_real_write_errors_and_drains() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("not-a-directory");
+        fs::write(&path, "preserve").unwrap();
+        let counts = Arc::new(DailyCounts::default());
+        let worker =
+            LogWriter::start(path.clone(), counts.clone(), Arc::default(), io::sink()).unwrap();
+        let factory = RecordFactory(worker.clone());
+        let mut writer = factory.make_writer();
+        writer.write_all(b"first failed write\n").unwrap();
+        writer.write_all(b"second failed write\n").unwrap();
+        worker.shutdown().await.unwrap();
+        assert_eq!(counts.errors.load(Ordering::Relaxed), 2);
+        assert_eq!(counts.stderr_errors.load(Ordering::Relaxed), 0);
+        assert_eq!(fs::read_to_string(path).unwrap(), "preserve");
     }
 
     #[tokio::test]
