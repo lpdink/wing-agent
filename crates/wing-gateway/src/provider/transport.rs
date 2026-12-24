@@ -585,7 +585,7 @@ fn completed_call(
     let reported = if report_final_usage {
         has_reported_usage(&usage)
     } else {
-        state.usage_at.is_some()
+        state.reported_usage
     };
     let usage_elapsed = reported.then(|| sample.duration_since(started));
     CompletedCall {
@@ -600,6 +600,10 @@ fn completed_call(
         report_final_usage,
         budget: budget.clone(),
     }
+}
+
+fn has_usage(usage: &Usage) -> bool {
+    has_reported_usage(usage) || usage.cached_tokens != 0 || usage.exact_counts[2].is_some()
 }
 
 fn has_reported_usage(usage: &Usage) -> bool {
@@ -1082,6 +1086,42 @@ struct ResponseTiming {
     headers: Instant,
 }
 
+fn tool_facts_verifiable(anthropic: bool, kind: &str, data: &Value) -> bool {
+    if anthropic {
+        match kind {
+            "message_start" => {
+                let content = &data["message"]["content"];
+                content.is_null() || content.as_array().is_some_and(Vec::is_empty)
+            }
+            "content_block_start" => matches!(
+                data["content_block"]["type"].as_str(),
+                Some("text" | "thinking" | "redacted_thinking" | "tool_use" | "server_tool_use")
+            ),
+            "content_block_delta" => matches!(
+                data["delta"]["type"].as_str(),
+                Some("text_delta" | "thinking_delta" | "signature_delta" | "input_json_delta")
+            ),
+            "message_delta" => data["delta"]["stop_reason"] != "tool_use",
+            "content_block_stop" | "message_stop" | "ping" => true,
+            _ => false,
+        }
+    } else {
+        let choices = &data["choices"];
+        let choice = &choices[0];
+        let delta = &choice["delta"];
+        let tools = &delta["tool_calls"];
+        (choices.is_null() || choices.is_array())
+            && (choice.is_null() || choice.is_object())
+            && (delta.is_null() || delta.is_object())
+            && (tools.is_null() || tools.is_array())
+            && choice["message"].is_null()
+            && !matches!(
+                choice["finish_reason"].as_str(),
+                Some("tool_calls" | "function_call")
+            )
+    }
+}
+
 async fn stream_response(
     response: Response,
     call: &Call<'_>,
@@ -1142,6 +1182,7 @@ async fn stream_response(
             prefix_verified = false;
             continue;
         };
+        prefix_verified &= tool_facts_verifiable(anthropic, &kind, &data);
         if anthropic && kind == "message_stop" {
             *verified = prefix_verified;
             return Ok(Instant::now());
@@ -1173,6 +1214,9 @@ async fn stream_response(
             };
             if report_usage {
                 let sampled = Instant::now();
+                if !anthropic && has_usage(&state.usage) {
+                    state.usage_at = Some(sampled);
+                }
                 let first = state.first;
                 state.usage.first_chunk_rt_ms = first
                     .unwrap_or(timing.headers)
@@ -1246,7 +1290,7 @@ async fn stream_response(
                     .0
                     .lock()
                     .expect("model progress lock")
-                    .usage_at = Some(sampled);
+                    .reported_usage = true;
                 call.observation.report(CallObservation::Usage {
                     usage: &sample,
                     elapsed: sampled.duration_since(call.observation.started),

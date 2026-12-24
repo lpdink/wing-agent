@@ -42,6 +42,7 @@ pub(super) struct Attempt {
     pub(super) usage: Usage,
     pub(super) first: Option<Instant>,
     pub(super) usage_at: Option<Instant>,
+    pub(super) reported_usage: bool,
     anthropic_input: TokenCount,
     cache_creation: TokenCount,
 }
