@@ -21,7 +21,7 @@ use std::{
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot};
 use tokio_util::task::TaskTracker;
 use tracing::Instrument;
 
@@ -34,11 +34,7 @@ use crate::boundary::{
     tools::{ToolEvent, ToolExecutor, ToolOutput, ToolRequest},
 };
 
-const MAX_CALLS: usize = 32;
-const MAX_BLOCKING: usize = 4;
-const MAX_MEDIA_WRITES: usize = 4;
-const MAX_PROCESSES: usize = 8;
-const MAX_GLOB_SCANS: usize = 4;
+const READ_SCAN_WORKERS: usize = 4;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 enum Tool {
@@ -97,11 +93,7 @@ struct State {
     spills: Arc<dyn SpillStore>,
     tasks: TaskTracker,
     admission: Mutex<Option<HashMap<uuid::Uuid, CancellationToken>>>,
-    calls: Arc<Semaphore>,
-    blocking: Semaphore,
-    media_writes: Semaphore,
-    processes: Arc<Semaphore>,
-    glob_scans: Arc<Semaphore>,
+    read_scans: Arc<Semaphore>,
     #[cfg(test)]
     spawn_gate: Mutex<Option<process::SpawnGate>>,
     #[cfg(test)]
@@ -139,11 +131,7 @@ impl Builtins {
                 spills,
                 tasks: TaskTracker::new(),
                 admission: Mutex::new(Some(HashMap::new())),
-                calls: Arc::new(Semaphore::new(MAX_CALLS)),
-                blocking: Semaphore::new(MAX_BLOCKING),
-                media_writes: Semaphore::new(MAX_MEDIA_WRITES),
-                processes: Arc::new(Semaphore::new(MAX_PROCESSES)),
-                glob_scans: Arc::new(Semaphore::new(MAX_GLOB_SCANS)),
+                read_scans: Arc::new(Semaphore::new(READ_SCAN_WORKERS)),
                 #[cfg(test)]
                 spawn_gate: Mutex::default(),
                 #[cfg(test)]
@@ -207,18 +195,11 @@ impl Builtins {
             let calls = admission.as_mut().ok_or_else(|| {
                 GatewayError::new(ErrorKind::Unavailable, "builtin tools are shut down")
             })?;
-            let permit = self
-                .state
-                .calls
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| overloaded("builtin calls"))?;
             let id = uuid::Uuid::new_v4();
             calls.insert(id, active.clone());
             let invocation = Invocation {
                 id,
                 state: self.state.clone(),
-                _permit: permit,
             };
             let active = active.clone();
             self.state.tasks.spawn(
@@ -284,7 +265,6 @@ pub trait SessionYolo: Send + Sync {
 struct Invocation {
     id: uuid::Uuid,
     state: Arc<State>,
-    _permit: OwnedSemaphorePermit,
 }
 
 impl Drop for Invocation {
@@ -418,14 +398,6 @@ fn resolve(reference: &str) -> Option<&'static (Tool, ToolDefinition)> {
 }
 
 impl State {
-    async fn process_permit(&self, cancel: &CancellationToken) -> Result<OwnedSemaphorePermit> {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(cancelled()),
-            permit = self.processes.clone().acquire_owned() => permit.map_err(|_| overloaded("builtin subprocesses")),
-        }
-    }
-
     async fn run(
         self: Arc<Self>,
         request: ToolRequest,
@@ -481,27 +453,15 @@ impl State {
         F: FnOnce() -> ToolResult<T> + Send + 'static,
         T: Send + 'static,
     {
-        let permit = admitted(&self.blocking, cancel).await?;
+        check_cancel(cancel)?;
         let span = tracing::Span::current();
         let result = self.tasks.spawn_blocking(move || span.in_scope(work)).await;
-        drop(permit);
         result.map_err(|error| {
             GatewayError::new(
                 ErrorKind::Internal,
                 format!("builtin blocking task failed: {error}"),
             )
         })?
-    }
-}
-
-async fn admitted<'a>(
-    semaphore: &'a Semaphore,
-    cancel: &CancellationToken,
-) -> Result<tokio::sync::SemaphorePermit<'a>> {
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Err(cancelled()),
-        permit = semaphore.acquire() => permit.map_err(|_| GatewayError::new(ErrorKind::Unavailable, "builtin execution capacity is closed")),
     }
 }
 
@@ -540,10 +500,6 @@ fn check_cancel(cancel: &CancellationToken) -> Result<()> {
     } else {
         Ok(())
     }
-}
-
-fn overloaded(resource: &str) -> GatewayError {
-    GatewayError::new(ErrorKind::Overloaded, format!("{resource} are at capacity"))
 }
 
 fn path_for(workspace: Option<&Path>, path: &str) -> ToolResult<PathBuf> {

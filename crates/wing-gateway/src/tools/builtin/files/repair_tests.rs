@@ -88,7 +88,7 @@ fn file_revision_compares_mode_and_same_length_in_place_changes() {
 }
 
 #[test]
-fn file_capacity_overwrites_large_old_text_with_exact_lines_and_a_bounded_prefix() {
+fn file_capacity_overwrites_large_old_text_with_exact_lines_and_full_diff() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("text");
     let block = "€\r\n".repeat(16_384);
@@ -108,10 +108,8 @@ fn file_capacity_overwrites_large_old_text_with_exact_lines_and_a_bounded_prefix
         &CancellationToken::new(),
     ));
     let preview = result.facts[0]["old_text"].as_str().unwrap();
-    let prefix = &block[..block.floor_char_boundary(WRITE_PREVIEW)];
     assert!(result.success && result.content.contains("4194304 → 1 lines, 11 bytes"));
-    assert!(result.content.contains("first 64 KiB"));
-    assert_eq!(preview, prefix.replace("\r\n", "\n"));
+    assert_eq!(preview, "€\n".repeat(4_194_304));
     assert_eq!(result.facts[0]["new_text"], "replacement");
     assert_eq!(fs::read(&file).unwrap(), b"replacement");
     eprintln!(
@@ -121,14 +119,14 @@ fn file_capacity_overwrites_large_old_text_with_exact_lines_and_a_bounded_prefix
 }
 
 #[test]
-fn file_capacity_keeps_individual_diff_windows_and_coalesces_dense_edits() {
+fn file_capacity_keeps_each_diff_window_in_dense_edits() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("text");
     let args = Arguments(
         serde_json::from_value(json!({"old_string":"old", "new_string":"new", "replace_all":true}))
             .unwrap(),
     );
-    for (count, expected_facts) in [(5000, 5000), (20_000, 1)] {
+    for count in [5000, 20_000] {
         let old = "old\n".repeat(count);
         let new = "new\n".repeat(count);
         fs::write(&file, &old).unwrap();
@@ -141,15 +139,17 @@ fn file_capacity_keeps_individual_diff_windows_and_coalesces_dense_edits() {
             &CancellationToken::new(),
         ));
         assert!(result.success && result.content.contains(&format!("{count} replacements")));
-        assert_eq!(result.facts.len(), expected_facts);
+        assert_eq!(result.facts.len(), count);
         assert_eq!(fs::read_to_string(&file).unwrap(), new);
-        if expected_facts == 1 {
-            assert_eq!(result.facts[0]["old_text"], old);
-            assert_eq!(result.facts[0]["new_text"], new);
-        } else {
-            assert_eq!(result.facts.last().unwrap()["old_start_line"], 4997);
+        for (index, fact) in result.facts.iter().enumerate() {
+            let start = index.saturating_sub(3);
+            let end = (index + 4).min(count);
+            assert_eq!(fact["old_start_line"], start + 1);
+            assert_eq!(fact["new_start_line"], start + 1);
+            assert_eq!(fact["old_text"], old[start * 4..end * 4 - 1]);
+            assert_eq!(fact["new_text"], new[start * 4..end * 4 - 1]);
         }
-        eprintln!("file_capacity: Edit replacements={count}; facts={expected_facts}");
+        eprintln!("file_capacity: Edit replacements={count}; ordered facts={count}");
     }
 }
 
@@ -188,7 +188,7 @@ fn revision_reads_reject_a_truncated_open_file_before_a_mutation() {
     let cancel = CancellationToken::new();
     for outcome in [
         edit.edit_text(&target, &cancel).map(|_| ()),
-        write.write_preview(&target, &cancel).map(|_| ()),
+        write.write_previous(&target, &cancel).map(|_| ()),
     ] {
         assert!(
             matches!(outcome, Err(super::super::Failure::Infrastructure(error)) if error.kind == ErrorKind::Conflict)
@@ -202,27 +202,34 @@ fn revision_reads_reject_a_truncated_open_file_before_a_mutation() {
 }
 
 #[test]
-fn invalid_utf8_and_large_old_edit_leave_the_original_bytes_untouched() {
+fn invalid_utf8_preserves_bytes_and_large_edit_succeeds() {
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("text");
     let cancel = CancellationToken::new();
-    let edit =
-        Arguments(serde_json::from_value(json!({"old_string":"x","new_string":"z"})).unwrap());
+    let edit = Arguments(
+        serde_json::from_value(json!({"old_string":"x","new_string":"z","replace_all":false}))
+            .unwrap(),
+    );
     let write = Arguments(serde_json::from_value(json!({"content":"valid"})).unwrap());
-    for previous in [b"x\xe2\x82".to_vec(), vec![b'x'; MUTATION_MAX + 1]] {
-        fs::write(&target, &previous).unwrap();
-        assert!(matches!(
-            mutate(&target, &target, Tool::Edit, &edit, "e", &cancel),
-            Err(super::super::Failure::Tool(_))
-        ));
-        assert_eq!(fs::read(&target).unwrap(), previous);
-    }
-    fs::write(&target, b"x\xe2\x82").unwrap();
+    let invalid = b"x\xe2\x82";
+    fs::write(&target, invalid).unwrap();
+    assert!(matches!(
+        mutate(&target, &target, Tool::Edit, &edit, "e", &cancel),
+        Err(super::super::Failure::Tool(_))
+    ));
+    assert_eq!(fs::read(&target).unwrap(), invalid);
     let written = mutate_ok(mutate(&target, &target, Tool::Write, &write, "w", &cancel));
     assert!(written.success);
     assert!(written.facts[0].get("old_text").is_none());
     assert_eq!(written.facts[0]["new_text"], "valid");
     assert_eq!(fs::read(&target).unwrap(), b"valid");
+    let large = format!("x{}", "-".repeat(16 << 20));
+    let new = format!("z{}", &large[1..]);
+    fs::write(&target, &large).unwrap();
+    let edited = mutate_ok(mutate(&target, &target, Tool::Edit, &edit, "e", &cancel));
+    assert_eq!(fs::read_to_string(&target).unwrap(), new);
+    assert_eq!(edited.facts[0]["old_text"], large);
+    assert_eq!(edited.facts[0]["new_text"], new);
 }
 
 #[cfg(unix)]

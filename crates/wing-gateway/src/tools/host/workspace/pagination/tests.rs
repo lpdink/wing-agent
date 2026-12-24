@@ -1,8 +1,8 @@
 use super::*;
 
 #[cfg(unix)]
-#[test]
-fn disk_pages_preserve_mixed_entry_kinds_and_abort_a_cancelled_scan() {
+#[tokio::test]
+async fn pages_preserve_mixed_entry_kinds_and_abort_a_cancelled_scan() {
     use nix::{sys::stat::Mode, unistd::mkfifo};
 
     let dir = tempfile::tempdir().unwrap();
@@ -11,13 +11,21 @@ fn disk_pages_preserve_mixed_entry_kinds_and_abort_a_cancelled_scan() {
     std::os::unix::fs::symlink("file", dir.path().join("link")).unwrap();
     mkfifo(&dir.path().join("pipe"), Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
     let cancel = CancellationToken::new();
-    let (total, page) = disk_page(dir.path(), 0, IN_MEMORY_PREFIX + 1, &cancel)
-        .ok()
+    let response = list(dir.path(), 0, 10, &cancel).ok().unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
         .unwrap();
-    assert_eq!(total, 4);
+    let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(data["total"], 4);
     assert_eq!(
-        page.iter()
-            .map(|(name, stat)| (name.as_str(), stat.kind))
+        data["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| (
+                entry["name"].as_str().unwrap(),
+                entry["type"].as_str().unwrap()
+            ))
             .collect::<Vec<_>>(),
         [
             ("first", "dir"),
@@ -27,9 +35,7 @@ fn disk_pages_preserve_mixed_entry_kinds_and_abort_a_cancelled_scan() {
         ]
     );
     cancel.cancel();
-    let failed = disk_page(dir.path(), 0, IN_MEMORY_PREFIX + 1, &cancel)
-        .err()
-        .unwrap();
+    let failed = list(dir.path(), 0, 10, &cancel).err().unwrap();
     assert_eq!(
         failed.into_response().status(),
         StatusCode::SERVICE_UNAVAILABLE

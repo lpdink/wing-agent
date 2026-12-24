@@ -17,14 +17,14 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 use uuid::Uuid;
 
 use super::{
     casefold::CASE_FOLD,
     etag::{stat_timestamp, workspace_etag},
-    routes::{HttpResult, RouteError, RouteState, permit, query_value, quoted, required_query},
+    routes::{HttpResult, RouteError, RouteState, query_value, quoted, required_query},
 };
 
 #[path = "workspace/pagination.rs"]
@@ -39,7 +39,7 @@ const FILENAME_ESCAPE: &AsciiSet = &NON_ALPHANUMERIC
 
 pub(super) async fn roots(State(state): State<RouteState>) -> HttpResult<Json<Value>> {
     state
-        .blocking(&state.workspace_open, "workspace metadata", || {
+        .workspace_io(|| {
             let mut roots = Vec::new();
             let mut last = None;
             for (kind, path) in [
@@ -193,9 +193,7 @@ pub(super) async fn list(State(state): State<RouteState>, query: RawQuery) -> Ht
     let cancel = crate::boundary::CancellationToken::new();
     let _cancel_on_drop = cancel.clone().drop_guard();
     state
-        .blocking(&state.workspace_lists, "workspace listing", move || {
-            pagination::list(&path, offset, limit, &cancel)
-        })
+        .workspace_io(move || pagination::list(&path, offset, limit, &cancel))
         .await
 }
 
@@ -233,7 +231,7 @@ pub(super) async fn stat(
 ) -> HttpResult<Json<Value>> {
     let path = normalize(&required_query(&query, "path")?)?;
     state
-        .blocking(&state.workspace_open, "workspace metadata", move || {
+        .workspace_io(move || {
             let meta =
                 fs::symlink_metadata(&path).map_err(|err| io_error(Operation::Stat, &path, err))?;
             Ok(Json(describe(
@@ -281,13 +279,12 @@ pub(super) async fn read(
     headers: HeaderMap,
 ) -> HttpResult<Response> {
     let path = normalize(&required_query(&query, "path")?)?;
-    let permit = permit(&state.workspace_reads, "workspace read")?;
-    let (file, meta, permit, name, mime) = state
-        .blocking(&state.workspace_open, "workspace open", move || {
+    let (file, meta, name, mime) = state
+        .workspace_io(move || {
             let (file, meta) = open_file(&path)?;
             let name = basename(&path).to_owned();
             let mime = super::mime::guess(&name).unwrap_or("application/octet-stream");
-            Ok((file, meta, permit, name, mime))
+            Ok((file, meta, name, mime))
         })
         .await?;
     let size = meta.len();
@@ -398,12 +395,11 @@ pub(super) async fn read(
         Body::from_stream(stream_file(
             StreamFile {
                 file,
-                _permit: permit,
                 _task: state.host.admit().map_err(|error| {
                     RouteError::new(StatusCode::SERVICE_UNAVAILABLE, error.detail)
                 })?,
             },
-            state.workspace_read_io,
+            Some(state.workspace_io),
             sections,
             tail,
         ))
@@ -414,20 +410,10 @@ pub(super) async fn read(
         .expect("valid file headers"))
 }
 
-pub(super) fn asset_body(
-    file: File,
-    len: u64,
-    permit: OwnedSemaphorePermit,
-    task: TaskTrackerToken,
-    slots: Arc<Semaphore>,
-) -> Body {
+pub(super) fn asset_body(file: File, len: u64, task: TaskTrackerToken) -> Body {
     Body::from_stream(stream_file(
-        StreamFile {
-            file,
-            _permit: permit,
-            _task: task,
-        },
-        slots,
+        StreamFile { file, _task: task },
+        None,
         vec![Section {
             start: 0,
             end: len,
@@ -439,13 +425,12 @@ pub(super) fn asset_body(
 
 struct StreamFile {
     file: File,
-    _permit: OwnedSemaphorePermit,
     _task: TaskTrackerToken,
 }
 
 fn stream_file(
     mut file: StreamFile,
-    read_slots: Arc<Semaphore>,
+    read_slots: Option<Arc<Semaphore>>,
     sections: Vec<Section>,
     tail: Option<Bytes>,
 ) -> impl futures_util::Stream<Item = io::Result<Bytes>> {
@@ -456,10 +441,13 @@ fn stream_file(
             let mut offset = section.start;
             while offset < section.end {
                 let size = (section.end - offset).min(CHUNK as u64) as usize;
-                let read_slot = read_slots.clone().acquire_owned().await.expect("workspace pool is never closed");
-                // The blocking job owns both the file and its slot if the HTTP body is dropped.
+                let worker = match &read_slots {
+                    Some(slots) => Some(slots.clone().acquire_owned().await.expect("workspace pool stays open")),
+                    None => None,
+                };
+                // The blocking job owns the descriptor and shutdown token if the body is dropped.
                 let (returned_file, chunk) = tokio::task::spawn_blocking(move || -> io::Result<_> {
-                    let _read_slot = read_slot;
+                    let _worker = worker;
                     if cursor != offset { file.file.seek(io::SeekFrom::Start(offset))?; }
                     let mut chunk = vec![0; size];
                     file.file.read_exact(&mut chunk)?;

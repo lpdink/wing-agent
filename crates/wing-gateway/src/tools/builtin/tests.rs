@@ -879,17 +879,18 @@ async fn ask_normalization_replies_failures_and_local_cancellation() {
 }
 
 #[tokio::test]
-async fn shutdown_cancels_dropped_and_live_asks_and_bounds_admission() {
+async fn shutdown_cancels_dropped_and_live_asks_above_old_cap() {
+    const COUNT: usize = 40;
     let rig = Rig::new(
         json!({}),
         Ports {
-            replies: Mutex::new((0..MAX_CALLS).map(|_| Reply::Pending).collect()),
+            replies: Mutex::new((0..COUNT).map(|_| Reply::Pending).collect()),
             ..Ports::default()
         },
     );
     let mut tasks = Vec::new();
     let args = json!({"questions":[{"header":"test","question":"continue?"}]});
-    for _ in 0..MAX_CALLS {
+    for _ in 0..COUNT {
         tasks.push(
             rig.launch(
                 rig.request("AskUserQuestion", args.clone(), true),
@@ -899,15 +900,7 @@ async fn shutdown_cancels_dropped_and_live_asks_and_bounds_admission() {
         );
         rig.ports.entered.notified().await;
     }
-    expect_error(
-        rig.tools
-            .execute(
-                rig.request("AskUserQuestion", args, true),
-                CancellationToken::new(),
-            )
-            .await,
-        ErrorKind::Overloaded,
-    );
+    assert_eq!(rig.ports.pending.load(Ordering::SeqCst), COUNT);
     let dropped = tasks.pop().unwrap();
     dropped.abort();
     assert!(dropped.await.err().unwrap().is_cancelled());
@@ -919,7 +912,6 @@ async fn shutdown_cancels_dropped_and_live_asks_and_bounds_admission() {
         expect_error(task.await.unwrap(), ErrorKind::Cancelled);
     }
     assert_eq!(rig.ports.pending.load(Ordering::SeqCst), 0);
-    assert_eq!(rig.tools.state.calls.available_permits(), MAX_CALLS);
     assert_eq!(rig.tools.state.tasks.len(), 0);
     rig.tools.shutdown().await.unwrap();
 }
@@ -1052,21 +1044,6 @@ async fn bash_missing_cwd_invalid_budget_and_closed_timing_channel() {
         .unwrap();
     assert!(out.success && out.content.ends_with("known-output"));
     assert!(!rig.file("late").exists());
-    let busy = rig
-        .tools
-        .state
-        .processes
-        .acquire_many(MAX_PROCESSES as u32)
-        .await
-        .unwrap();
-    let request = rig.request("Bash", json!({"command":"printf unexpected > late"}), true);
-    let active = CancellationToken::new();
-    let waiting = rig.launch(request, active.clone()).await;
-    until_call_admitted(&rig, 1).await;
-    active.cancel();
-    expect_error(waiting.await.unwrap(), ErrorKind::Cancelled);
-    assert!(!rig.file("late").exists());
-    drop(busy);
 }
 
 #[cfg(unix)]
@@ -1204,7 +1181,6 @@ async fn bash_real_cancellation_drop_and_shutdown_kill_grandchildren() {
         rig.tools.shutdown().await.unwrap();
         reclaimed(ids, &rig).await;
         assert_eq!(std::fs::read_dir(&rig.spills.path).unwrap().count(), 0);
-        assert_eq!(rig.tools.state.processes.available_permits(), MAX_PROCESSES);
     }
 }
 
@@ -1482,14 +1458,31 @@ async fn todo_state_is_scoped_and_batch_warning_uses_previous_state() {
             .await
             .success
     );
-    assert!(
-        !rig.call(
+    let long = "x".repeat(1025);
+    let mut todos = vec![json!({"content":long,"status":"pending"})];
+    todos.extend((0..256).map(|idx| json!({"content":format!("item-{idx}"),"status":"pending"})));
+    let pending = rig.call("TodoWrite", json!({"todos": todos})).await;
+    assert!(pending.success && pending.content.contains(&long));
+    for index in 0..1024 {
+        let mut request = rig.request(
             "TodoWrite",
-            json!({"todos":[{"content":"x".repeat(1025),"status":"pending"}]})
-        )
-        .await
-        .success
-    );
+            json!({"todos":[{"content":"later","status":"pending"}]}),
+            true,
+        );
+        request.context.session_id = format!("todo-{index}");
+        assert!(
+            rig.tools
+                .execute(request, CancellationToken::new())
+                .await
+                .unwrap()
+                .success
+        );
+    }
+    for item in &mut todos {
+        item["status"] = json!("completed");
+    }
+    let completed = rig.call("TodoWrite", json!({"todos": todos})).await;
+    assert!(completed.success && completed.content.contains("257 tasks"));
 }
 
 struct Media {
@@ -1706,8 +1699,8 @@ async fn accepts_a_normal_parallel_read_batch_with_bounded_workers() {
     let busy = rig
         .tools
         .state
-        .blocking
-        .acquire_many(MAX_BLOCKING as u32)
+        .read_scans
+        .acquire_many(READ_SCAN_WORKERS as u32)
         .await
         .unwrap();
     let mut waiting = Vec::new();
@@ -1721,6 +1714,15 @@ async fn accepts_a_normal_parallel_read_batch_with_bounded_workers() {
         );
     }
     until_call_admitted(&rig, 20).await;
+    let written = time::timeout(
+        Duration::from_secs(2),
+        rig.call("Write", json!({"path":"other", "content":"independent"})),
+    )
+    .await
+    .unwrap();
+    assert!(written.success);
+    assert_eq!(std::fs::read(rig.file("other")).unwrap(), b"independent");
+    assert!(waiting.iter().all(|task| !task.is_finished()));
     drop(busy);
     for task in waiting {
         let result = task.await.unwrap().unwrap();
@@ -1729,33 +1731,33 @@ async fn accepts_a_normal_parallel_read_batch_with_bounded_workers() {
 }
 
 #[tokio::test]
-async fn write_large_old_file_has_bounded_fact_and_rejection_preserves_target() {
+async fn write_large_input_and_previous_revision_are_complete() {
     let rig = Rig::new(json!({}), Ports::default());
     let old = "x".repeat((16 << 20) + 1);
     std::fs::write(rig.file("large"), &old).unwrap();
-    let rejected = rig
+    let first = rig
         .call("Write", json!({"path":"large", "content":old}))
         .await;
-    assert!(!rejected.success && rejected.content.contains("content exceeds 16 MiB"));
+    assert!(first.success, "{}", first.content);
     assert_eq!(std::fs::read(rig.file("large")).unwrap(), old.as_bytes());
-    assert!(rig.ports.facts.lock().unwrap().is_empty());
+    {
+        let mut facts = rig.ports.facts.lock().unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].1["new_text"], old);
+        facts.clear();
+    }
 
     let written = rig
         .call("Write", json!({"path":"large", "content":"small"}))
         .await;
     assert!(written.success && written.content.contains("1 → 1 lines, 5 bytes"));
-    assert!(
-        written
-            .content
-            .contains("first 64 KiB of the previous file")
-    );
     assert_eq!(std::fs::read(rig.file("large")).unwrap(), b"small");
     {
         let facts = rig.ports.facts.lock().unwrap();
         assert_eq!(facts.len(), 1);
         let (kind, fields) = &facts[0];
         assert_eq!(kind, "diff_content");
-        assert_eq!(fields["old_text"], &old[..64 << 10]);
+        assert_eq!(fields["old_text"], old);
         assert_eq!(fields["new_text"], "small");
         assert_eq!(fields["old_start_line"], 1);
         assert_eq!(fields["new_start_line"], 1);
@@ -2023,7 +2025,7 @@ async fn spill_committing_at_cancellation_or_drop_is_reclaimed_before_shutdown()
 
 #[cfg(unix)]
 #[tokio::test]
-async fn bash_bounds_slow_spill_open_write_finish_and_discard_and_still_reports_output() {
+async fn bash_waits_for_spill_completion_and_reports_real_failures() {
     for fault in [
         SpillFault::SlowOpen,
         SpillFault::SlowWrite,
@@ -2036,21 +2038,42 @@ async fn bash_bounds_slow_spill_open_write_finish_and_discard_and_still_reports_
             fault,
             1 << 20,
         );
-        let command = "head -c 200000 /dev/zero | tr '\\000' a; printf tail";
-        let out = time::timeout(
-            Duration::from_secs(4),
-            rig.call("Bash", json!({"command":command})),
-        )
-        .await
-        .unwrap();
+        let cancel = CancellationToken::new();
+        let _stop_on_drop = cancel.clone().drop_guard();
+        let command = "printf 0123456789tail";
+        let task = rig
+            .launch(
+                rig.request("Bash", json!({"command":command}), true),
+                cancel,
+            )
+            .await;
+        time::timeout(Duration::from_secs(2), rig.spills.stall.entered.notified())
+            .await
+            .unwrap();
+        assert!(!task.is_finished());
+        rig.spills.stall.release.add_permits(1);
+        let out = time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert!(
-            out.success
-                && out.content.contains("could not be saved to disk")
-                && out.content.ends_with("tail"),
+            out.success && out.content.ends_with("tail"),
             "{}",
             out.content
         );
-        assert_eq!(std::fs::read_dir(&rig.spills.path).unwrap().count(), 0);
+        let paths = std::fs::read_dir(&rig.spills.path)
+            .unwrap()
+            .collect::<std::io::Result<Vec<_>>>()
+            .unwrap();
+        if matches!(fault, SpillFault::SlowDiscard) {
+            assert!(out.content.contains("injected spill write failure"));
+            assert!(paths.is_empty());
+        } else {
+            assert!(out.content.contains("full result saved to:"));
+            assert_eq!(paths.len(), 1);
+            assert_eq!(std::fs::read(paths[0].path()).unwrap(), b"0123456789tail");
+        }
         rig.tools.shutdown().await.unwrap();
     }
 }
@@ -2538,8 +2561,34 @@ async fn write_preserves_special_inodes_and_reports_actual_partial_fifo_bytes() 
         .open(&fifo)
         .unwrap();
     let text = "€".repeat(400_000);
-    let result = rig.call("Write", json!({"path":fifo,"content":text})).await;
+    let cancel = CancellationToken::new();
+    let task = rig
+        .launch(
+            rig.request("Write", json!({"path":fifo,"content":text}), true),
+            cancel.clone(),
+        )
+        .await;
     let mut accepted = Vec::new();
+    time::timeout(Duration::from_secs(2), async {
+        let mut byte = [0];
+        loop {
+            match reader.read(&mut byte) {
+                Ok(1) => {
+                    accepted.push(byte[0]);
+                    break;
+                }
+                Ok(0) => tokio::task::yield_now().await,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    tokio::task::yield_now().await
+                }
+                outcome => panic!("unexpected FIFO read: {outcome:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    cancel.cancel();
+    let result = task.await.unwrap().unwrap();
     reader.read_to_end(&mut accepted).unwrap();
     let valid = std::str::from_utf8(&accepted).unwrap_err().valid_up_to();
     assert!(
@@ -2561,10 +2610,13 @@ async fn write_preserves_special_inodes_and_reports_actual_partial_fifo_bytes() 
     // A concurrent fork can briefly inherit the first FIFO's reader before exec.
     let unread = rig.file("no-reader");
     mkfifo(&unread, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
-    let denied = rig
-        .call("Write", json!({"path":unread,"content":"no reader"}))
-        .await;
-    assert!(!denied.success && rig.ports.facts.lock().unwrap().len() == 2);
+    let cancel = CancellationToken::new();
+    let request = rig.request("Write", json!({"path":unread,"content":"no reader"}), true);
+    let waiter = rig.launch(request, cancel.clone()).await;
+    until_call_admitted(&rig, 1).await;
+    cancel.cancel();
+    expect_error(waiter.await.unwrap(), ErrorKind::Cancelled);
+    assert_eq!(rig.ports.facts.lock().unwrap().len(), 2);
     assert!(unread.metadata().unwrap().file_type().is_fifo());
 }
 
@@ -2788,15 +2840,21 @@ async fn memory_unavailable_and_malformed_replies_are_distinct() {
 #[cfg(unix)]
 #[tokio::test]
 async fn bash_slow_and_failed_timing_notices_preserve_output_spill_and_side_effect() {
-    for ports in [
-        Ports {
-            timing_lag_start: Some(Duration::from_millis(1300)),
-            ..Ports::default()
-        },
-        Ports {
-            reject_timing_end: true,
-            ..Ports::default()
-        },
+    for (ports, fail) in [
+        (
+            Ports {
+                timing_lag_start: Some(Duration::from_millis(1300)),
+                ..Ports::default()
+            },
+            false,
+        ),
+        (
+            Ports {
+                reject_timing_end: true,
+                ..Ports::default()
+            },
+            true,
+        ),
     ] {
         let rig = Rig::new(
             json!({"tool_result_truncate":{"max_length":128,"keep_chars":8}}),
@@ -2818,18 +2876,20 @@ async fn bash_slow_and_failed_timing_notices_preserve_output_spill_and_side_effe
             .unwrap()
             .0;
         assert!(std::fs::read(path).unwrap().ends_with(b"known-output"));
-        assert!(
-            rig.ports
-                .notices
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(kind, fields)| kind == "notice"
+        let notices = rig.ports.notices.lock().unwrap();
+        if fail {
+            assert!(notices.iter().any(|(kind, fields)| {
+                kind == "notice"
                     && fields["message"]
                         .as_str()
                         .unwrap()
-                        .contains("Bash timing could not be published"))
-        );
+                        .contains("Bash timing could not be published")
+            }));
+        } else {
+            assert_eq!(notices.len(), 2);
+            assert_eq!(notices[0].1["timing"]["running"], true);
+            assert_eq!(notices[1].1["timing"]["running"], false);
+        }
     }
 }
 
@@ -2931,30 +2991,36 @@ async fn whitelist_avoids_unproven_unicode_character_classes_and_case_folding() 
 }
 
 #[tokio::test]
-async fn memory_warning_wait_has_a_bound_without_losing_model_result() {
-    struct Stalled;
+async fn memory_warning_is_delivered_before_the_model_result() {
+    struct Delayed(Stall);
     #[async_trait]
-    impl ToolEvents for Stalled {
+    impl ToolEvents for Delayed {
         async fn emit(&self, _: ToolEvent) -> Result<()> {
-            std::future::pending().await
+            self.0.wait().await;
+            Err(failure(ErrorKind::Unavailable, "notice receiver closed"))
         }
     }
     let rig = Rig::new(json!({}), Ports::default());
+    let port = Arc::new(Delayed(Stall::default()));
     let mut request = rig.request("MemoryQuery", json!({}), false);
-    request.events = Arc::new(Stalled);
-    let result = time::timeout(
-        Duration::from_secs(3),
-        rig.tools.execute(request, CancellationToken::new()),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    request.events = port.clone();
+    let result = rig.launch(request, CancellationToken::new()).await;
+    time::timeout(Duration::from_secs(2), port.0.entered.notified())
+        .await
+        .unwrap();
+    assert!(!result.is_finished());
+    port.0.release.add_permits(1);
+    let result = time::timeout(Duration::from_secs(2), result)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert!(!result.success && result.content == "Memory storage is unavailable.");
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn bash_drain_retains_the_group_and_permit_across_failed_cleanup() {
+async fn bash_drain_retains_the_group_across_failed_cleanup() {
     let rig = Rig::new(json!({}), Ports::default());
     let resume = CancellationToken::new();
     let _resume_on_drop = resume.clone().drop_guard();
@@ -2986,10 +3052,6 @@ async fn bash_drain_retains_the_group_and_permit_across_failed_cleanup() {
             .detail
             .contains("subprocess cleanup temporarily blocked")
     );
-    assert_eq!(
-        rig.tools.state.processes.available_permits(),
-        MAX_PROCESSES - 1
-    );
     assert!(ids.iter().copied().all(running));
 
     resume.cancel();
@@ -3012,7 +3074,6 @@ async fn bash_drain_retains_the_group_and_permit_across_failed_cleanup() {
     );
     expect_error(call.await.unwrap(), ErrorKind::Internal);
     reclaimed(ids, &rig).await;
-    assert_eq!(rig.tools.state.processes.available_permits(), MAX_PROCESSES);
 }
 
 #[cfg(unix)]
@@ -3043,10 +3104,6 @@ async fn cancelled_launch_reaps_a_late_child_and_does_not_block_the_worker() {
         .await
         .unwrap();
     assert!(error.detail.contains("launch still pending"));
-    assert_eq!(
-        rig.tools.state.processes.available_permits(),
-        MAX_PROCESSES - 1
-    );
     std::fs::write(rig.file("small"), "worker remains responsive").unwrap();
     let read = time::timeout(
         Duration::from_millis(300),
@@ -3075,7 +3132,6 @@ async fn cancelled_launch_reaps_a_late_child_and_does_not_block_the_worker() {
     assert!(warning.detail.contains("launch still pending"));
     assert!(!running(pid));
     assert_eq!(unsafe { libc::getsid(pid) }, -1);
-    assert_eq!(rig.tools.state.processes.available_permits(), MAX_PROCESSES);
 }
 
 #[tokio::test]
@@ -3083,13 +3139,14 @@ async fn slow_glob_consumers_keep_all_paths_without_starving_small_reads() {
     let rig = Rig::new(json!({}), Ports::default());
     let gate = CancellationToken::new();
     let _release_on_drop = gate.clone().drop_guard();
-    let (ready, mut producers) = tokio::sync::mpsc::channel(4);
+    const COUNT: usize = 9;
+    let (ready, mut producers) = tokio::sync::mpsc::channel(COUNT);
     *rig.tools.state.glob_gate.lock().unwrap() = Some((ready, gate.clone()));
     for n in 0..160 {
         std::fs::write(rig.file(&format!("sample-{n:03}.txt")), "data").unwrap();
     }
     let mut jobs = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..COUNT {
         jobs.push(
             rig.launch(
                 rig.request("Glob", json!({"pattern":"sample-*.txt"}), true),
@@ -3098,7 +3155,7 @@ async fn slow_glob_consumers_keep_all_paths_without_starving_small_reads() {
             .await,
         );
     }
-    for _ in 0..4 {
+    for _ in 0..COUNT {
         time::timeout(Duration::from_secs(2), producers.recv())
             .await
             .unwrap()
@@ -3111,7 +3168,6 @@ async fn slow_glob_consumers_keep_all_paths_without_starving_small_reads() {
     .await
     .unwrap();
     assert!(small.success && small.content.contains("data"));
-    time::sleep(Duration::from_millis(600)).await;
     gate.cancel();
     for job in jobs {
         let result = time::timeout(Duration::from_secs(3), job)
@@ -3126,19 +3182,14 @@ async fn slow_glob_consumers_keep_all_paths_without_starving_small_reads() {
         );
         assert_eq!(result.content.lines().count(), 101);
     }
-    assert_eq!(rig.tools.state.processes.available_permits(), MAX_PROCESSES);
 }
 
 #[test]
 fn glob_metadata_failure_uses_original_order_and_exact_total() {
-    let (send, receive) = tokio::sync::mpsc::channel(3);
-    for name in ["older", "vanished", "newer"] {
-        send.try_send(name.into()).unwrap();
-    }
-    drop(send);
+    let inputs = ["older", "vanished", "newer"].map(String::from).to_vec();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("older"), b"old").unwrap();
-    let (count, paths) = super::search::glob_results(receive, &CancellationToken::new(), |name| {
+    let (count, paths) = super::search::glob_results(inputs, &CancellationToken::new(), |name| {
         if name == "vanished" {
             return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         }
@@ -3176,7 +3227,7 @@ fn literal_lookaround_matches_base_without_permitting_uncertain_rules() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn detached_subprocess_launch_reclaims_the_group_and_permit() {
+async fn detached_subprocess_launch_reclaims_the_group() {
     let rig = Rig::new(json!({}), Ports::default());
     let state = &rig.tools.state;
     let (entered, entering) = oneshot::channel();
@@ -3193,7 +3244,6 @@ async fn detached_subprocess_launch_reclaims_the_group_and_permit() {
     command.args(["-c", "exec sleep 30"]);
     let mut request = Box::pin(super::process::start(
         state,
-        state.process_permit(&cancel).await.unwrap(),
         command,
         time::Instant::now() + Duration::from_secs(5),
         &cancel,
@@ -3211,29 +3261,22 @@ async fn detached_subprocess_launch_reclaims_the_group_and_permit() {
         .await
         .unwrap();
     assert!(pending.detail.contains("caller disconnected"));
-    assert_eq!(state.processes.available_permits(), MAX_PROCESSES - 1);
     unblock.send(()).unwrap();
     let pid = time::timeout(Duration::from_secs(2), launched)
         .await
         .unwrap()
         .unwrap();
-    let all_permits = time::timeout(
-        Duration::from_secs(2),
-        state.processes.acquire_many(MAX_PROCESSES as u32),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    drop(all_permits);
+    rig.tools.stop();
+    time::timeout(Duration::from_secs(2), state.tasks.wait())
+        .await
+        .unwrap();
     reclaimed([pid; 3], &rig).await;
     assert_eq!(unsafe { libc::getsid(pid) }, -1);
-    assert_eq!(state.processes.available_permits(), MAX_PROCESSES);
 
     let stopped = CancellationToken::new();
     stopped.cancel();
     let result = super::process::start(
         state,
-        state.process_permit(&cancel).await.unwrap(),
         tokio::process::Command::new("/bin/sleep"),
         time::Instant::now() + Duration::from_secs(2),
         &stopped,
@@ -3245,7 +3288,6 @@ async fn detached_subprocess_launch_reclaims_the_group_and_permit() {
         result.err().unwrap().kind(),
         std::io::ErrorKind::Interrupted
     );
-    assert_eq!(state.processes.available_permits(), MAX_PROCESSES);
 }
 
 #[tokio::test]
@@ -3430,4 +3472,40 @@ async fn failed_bash_spill_preserves_the_public_truncation_marker_and_kept_outpu
         std::fs::read(&rig.spills.path).unwrap(),
         b"blocks spill creation"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_large_explicit_threshold_and_disabled_default_use_python_character_limits() {
+    const EIGHT_MIB: usize = 8 * 1024 * 1024;
+    let count = EIGHT_MIB + 1;
+    let command = format!("head -c {count} /dev/zero | tr '\\000' x");
+    let explicit = Rig::new(
+        json!({"tool_result_truncate":{"max_length":count,"keep_chars":7}}),
+        Ports::default(),
+    );
+    let out = explicit.call("Bash", json!({"command":command})).await;
+    assert!(out.success);
+    assert_eq!(out.content.split_once('\n').unwrap().1, "x".repeat(count));
+    assert_eq!(explicit.spills.opens.load(Ordering::SeqCst), 0);
+    let disabled = Rig::with_spills(
+        json!({"tool_result_truncate":{"max_length":null,"keep_chars":7}}),
+        Ports::default(),
+        SpillFault::None,
+        count + 1,
+    );
+    let out = disabled.call("Bash", json!({"command":command})).await;
+    assert!(
+        out.success
+            && out
+                .content
+                .contains(&format!("original length: {count} chars"))
+    );
+    assert!(out.content.ends_with("xxxxxxx"));
+    let spill = std::fs::read_dir(&disabled.spills.path)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(spill.metadata().unwrap().len(), count as u64);
 }

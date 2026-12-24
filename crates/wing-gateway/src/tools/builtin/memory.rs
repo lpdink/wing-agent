@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -11,7 +9,6 @@ use super::{
 const WRITE_UNCERTAIN: &str =
     "The memory write may have committed. Check by ID or search before retrying.";
 const UNAVAILABLE: &str = "Memory storage is unavailable.";
-const NOTICE_BUDGET: Duration = Duration::from_secs(1);
 
 pub(super) async fn execute(
     tool: Tool,
@@ -26,7 +23,7 @@ pub(super) async fn execute(
         None
     };
     let Some(memory) = request.memory.as_deref() else {
-        warn(request, UNAVAILABLE).await;
+        warn(request, UNAVAILABLE, cancel).await;
         return Err(rejected(UNAVAILABLE));
     };
     if let Some(action) = action {
@@ -55,7 +52,7 @@ pub(super) async fn execute(
         let receipt = memory.write(action, arguments, cancel).await;
         let receipt = match receipt {
             Ok(receipt) => receipt,
-            Err(error) => return Err(classify(request, error).await),
+            Err(error) => return Err(classify(request, error, cancel).await),
         };
         return Ok(output(write_text(action, &receipt)?, true));
     }
@@ -63,7 +60,7 @@ pub(super) async fn execute(
     let detail = arguments.contains_key("id");
     let reply = match memory.query(arguments, cancel).await {
         Ok(reply) => reply,
-        Err(error) => return Err(classify(request, error).await),
+        Err(error) => return Err(classify(request, error, cancel).await),
     };
     check_cancel(cancel)?;
     let view = if detail {
@@ -74,12 +71,16 @@ pub(super) async fn execute(
         page.render()?
     };
     for text in view.warnings {
-        warn(request, &text).await;
+        warn(request, &text, cancel).await;
     }
     Ok(output(view.text, true))
 }
 
-async fn classify(request: &ToolRequest, error: GatewayError) -> Failure {
+async fn classify(
+    request: &ToolRequest,
+    error: GatewayError,
+    cancel: &CancellationToken,
+) -> Failure {
     match error.kind {
         ErrorKind::InvalidInput | ErrorKind::NotFound => rejected(error.detail),
         ErrorKind::Conflict
@@ -87,20 +88,21 @@ async fn classify(request: &ToolRequest, error: GatewayError) -> Failure {
         | ErrorKind::Overloaded
         | ErrorKind::TimedOut
         | ErrorKind::WriteUncertain => {
-            warn(request, &error.detail).await;
+            warn(request, &error.detail, cancel).await;
             rejected(error.detail)
         }
         _ => error.into(),
     }
 }
 
-async fn warn(request: &ToolRequest, message: &str) {
-    let detail = match tokio::time::timeout(NOTICE_BUDGET, warning(request, message)).await {
-        Ok(Ok(())) => return,
-        Ok(Err(error)) => error.to_string(),
-        Err(_) => "notice timed out".into(),
+async fn warn(request: &ToolRequest, message: &str, cancel: &CancellationToken) {
+    let result = tokio::select! {
+        result = warning(request, message) => result,
+        () = cancel.cancelled() => return,
     };
-    tracing::warn!(tool_call_id = %request.call.id, %detail, "Memory notice publication failed");
+    if let Err(error) = result {
+        tracing::warn!(tool_call_id = %request.call.id, %error, "Memory notice publication failed");
+    }
 }
 
 fn invalid_action() -> Failure {

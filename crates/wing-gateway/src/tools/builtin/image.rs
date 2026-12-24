@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use crate::boundary::storage::MediaRef;
 
 use super::{
-    Arguments, CancellationToken, ErrorKind, State, ToolOutput, ToolRequest, ToolResult, admitted,
+    Arguments, CancellationToken, ErrorKind, State, ToolOutput, ToolRequest, ToolResult,
     check_cancel,
     files::{file_reason, mtime, regular_file, size_label},
     path_for, rejected,
@@ -42,7 +42,6 @@ pub(super) async fn execute(
         .and_then(|images| images.get("max_edge"))
         .and_then(|value| value.as_u64())
         .unwrap_or(8000);
-    let _media_write = admitted(&state.media_writes, cancel).await?;
     let active = cancel.clone();
     let (content, media, bytes) = state
         .blocking(cancel, move || {

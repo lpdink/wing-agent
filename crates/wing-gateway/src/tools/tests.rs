@@ -766,25 +766,17 @@ async fn selected_tools_report_invalid_arguments_and_leave_rejected_edits_untouc
         r#"grep: head_limit must be an integer, got {"only'": ['\r\t\\\x01\u2028"', None]}"#
     );
 
-    const MIB: usize = 1024 * 1024;
-    let budget = "a".repeat(10 * MIB);
-    for (original, needle, replacement, reason) in [
-        (String::new(), "a", "b", "file is empty"),
-        ("a".repeat(4097), "a", "b", "too many replacements"),
-        (
-            "aaaa".into(),
-            "a",
-            budget.as_str(),
-            "resulting file exceeds",
-        ),
-        (format!("xx{budget}"), "x", "X", "total diff windows exceed"),
+    for (original, needle, reason) in [
+        ("", "a", "file is empty"),
+        ("original\n", "x", "old_string not found"),
+        ("aa", "a", "ambiguous (2 matches)"),
     ] {
-        let path = f.workspace().join("edit-budget.txt");
-        std::fs::write(&path, &original).unwrap();
+        let path = f.workspace().join("edit-validation.txt");
+        std::fs::write(&path, original).unwrap();
         let edit = bound_request(
             &tools,
             "Edit",
-            json!({"path":path,"old_string":needle,"new_string":replacement,"replace_all":true}),
+            json!({"path":path,"old_string":needle,"new_string":"changed"}),
         );
         let output = tools.execute(edit, CancellationToken::new()).await.unwrap();
         assert!(
@@ -794,18 +786,24 @@ async fn selected_tools_report_invalid_arguments_and_leave_rejected_edits_untouc
         );
         assert_eq!(std::fs::read_to_string(path).unwrap(), original);
     }
-    let path = f.workspace().join("too-large.txt");
-    let write = bound_request(
+    let original = format!("xx{}", "a".repeat(9 << 20));
+    let path = f.workspace().join("edit-diff.txt");
+    std::fs::write(&path, &original).unwrap();
+    let edit = bound_request(
         &tools,
-        "Write",
-        json!({"path":path,"content":"x".repeat(16 * MIB + 1)}),
+        "Edit",
+        json!({"path":path,"old_string":"x","new_string":"X","replace_all":true}),
     );
-    let output = tools
-        .execute(write, CancellationToken::new())
-        .await
-        .unwrap();
-    assert!(!output.success && output.content.contains("content exceeds 16 MiB"));
-    assert!(!path.exists());
+    let output = tools.execute(edit, CancellationToken::new()).await.unwrap();
+    assert!(
+        output.success && output.content.contains("2 replacements"),
+        "{}",
+        output.content
+    );
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        format!("XX{}", &original[2..])
+    );
 }
 
 #[cfg(unix)]
@@ -856,12 +854,30 @@ async fn selected_search_preserves_ripgrep_errors_and_bounded_output() {
         .execute(raw_search(), CancellationToken::new())
         .await
         .unwrap();
-    assert!(
-        output.success
-            && output
-                .content
-                .ends_with("[... truncated at 8 results (output byte limit)]")
+    assert!(output.success);
+    assert_eq!(
+        output.content,
+        format!("sample.txt:{}", line.trim_end())
+            .lines()
+            .cycle()
+            .take(9)
+            .collect::<Vec<_>>()
+            .join("\n")
     );
+
+    std::fs::write(&file, "needle\n".repeat(50_002)).unwrap();
+    let above_old_limit = bound_request(
+        &tools,
+        "Grep",
+        json!({"path":file,"pattern":"needle","output_mode":"raw","head_limit":50_001}),
+    );
+    let output = tools
+        .execute(above_old_limit, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(output.success);
+    assert_eq!(output.content.lines().count(), 50_002);
+    assert!(output.content.ends_with("[... truncated at 50001 results]"));
 }
 
 #[cfg(target_os = "linux")]

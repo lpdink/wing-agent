@@ -23,8 +23,8 @@ use super::{
 
 const HEADER: &str = "Dangerous command";
 const HARD_CAP: usize = 8 * 1024 * 1024;
-const DRAIN_GRACE: Duration = Duration::from_millis(500);
-const SPILL_BUDGET: Duration = Duration::from_secs(1);
+const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(1);
+const DRAIN_AFTER_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub(super) async fn execute(
     state: &Arc<State>,
@@ -59,7 +59,6 @@ pub(super) async fn execute(
         }
     }
     check_cancel(cancel)?;
-    let permit = state.process_permit(cancel).await?;
     let mut shell = Command::new("/bin/sh");
     shell
         .arg("-c")
@@ -91,7 +90,7 @@ pub(super) async fn execute(
         stdout,
         stderr,
         owner,
-    } = process::start(state, permit, shell, deadline, cancel, &stop, true)
+    } = process::start(state, shell, deadline, cancel, &stop, true)
         .await
         .map_err(|error| {
             if cancel.is_cancelled() {
@@ -120,7 +119,12 @@ pub(super) async fn execute(
         tokio::select! {
             first = &mut drains => (settle.await, first),
             settled = &mut settle => {
-                let drained = match time::timeout(DRAIN_GRACE, &mut drains).await {
+                let grace = if matches!(settled.0, Ok((End::Exited, _))) {
+                    DRAIN_AFTER_EXIT
+                } else {
+                    DRAIN_AFTER_TIMEOUT
+                };
+                let drained = match time::timeout(grace, &mut drains).await {
                     Ok(drained) => drained,
                     Err(_) => {
                         cut.cancel();
@@ -136,17 +140,17 @@ pub(super) async fn execute(
     let (end, status) = match settled {
         Ok(settled) => settled,
         Err(error) => {
-            out.discard().await;
-            err.discard().await;
+            out.discard(cancel).await;
+            err.discard(cancel).await;
             return Err(error.into());
         }
     };
     if matches!(end, End::Cancelled) || cancel.is_cancelled() {
-        out.discard().await;
-        err.discard().await;
+        out.discard(cancel).await;
+        err.discard(cancel).await;
         return Err(cancelled().into());
     }
-    let ((out, out_path), (err, err_path)) = tokio::join!(out.finish(), err.finish());
+    let ((out, out_path), (err, err_path)) = tokio::join!(out.finish(cancel), err.finish(cancel));
     let spills: Vec<_> = out_path.into_iter().chain(err_path).collect();
     if spills.is_empty() {
         check_cancel(cancel)?;
@@ -460,23 +464,17 @@ async fn publish_timing(
     running: bool,
     cancel: &CancellationToken,
 ) -> bool {
-    let detail = match time::timeout(
-        SPILL_BUDGET,
-        timing(request, elapsed_ms, seconds, running, cancel),
-    )
-    .await
-    {
-        Ok(Ok(())) => return true,
-        Ok(Err(error)) if error.kind == ErrorKind::Cancelled => return false,
-        Ok(Err(error)) => error.to_string(),
-        Err(_) => "timing notice timed out".into(),
+    let detail = match timing(request, elapsed_ms, seconds, running, cancel).await {
+        Ok(()) => return true,
+        Err(error) if error.kind == ErrorKind::Cancelled => return false,
+        Err(error) => error.to_string(),
     };
     tracing::warn!(tool_call_id = %request.call.id, %detail, "Bash timing notice publication failed");
     let message = format!("Bash timing could not be published: {detail}");
     tokio::select! {
         biased;
         _ = cancel.cancelled() => {},
-        _ = time::timeout(SPILL_BUDGET, warning(request, &message)) => {},
+        _ = warning(request, &message) => {},
     }
     false
 }
@@ -522,8 +520,7 @@ impl Limits {
             None => 100_000,
             Some(value) => value
                 .as_u64()
-                .unwrap_or(HARD_CAP as u64)
-                .min(HARD_CAP as u64) as usize,
+                .map_or(HARD_CAP, |max| usize::try_from(max).unwrap_or(usize::MAX)),
         };
         let keep = value
             .and_then(|value| value.get("keep_chars"))
@@ -531,7 +528,7 @@ impl Limits {
             .unwrap_or(200);
         Self {
             max,
-            keep: keep.min((HARD_CAP / 2) as u64) as usize,
+            keep: usize::try_from(keep).unwrap_or(usize::MAX),
         }
     }
 }
@@ -548,6 +545,9 @@ struct Capture {
 
 impl Capture {
     async fn add(&mut self, text: &str, spills: &dyn SpillStore, cancel: &CancellationToken) {
+        if text.is_empty() {
+            return;
+        }
         let old = self.chars;
         self.chars = old.saturating_add(text.chars().count());
         if self.chars <= self.limits.max {
@@ -597,13 +597,14 @@ impl Capture {
             && let Err(error) = cancellable_spill(writer.write(text, cancel), cancel).await
         {
             self.spill_error = Some(error.to_string());
-            self.discard().await;
+            self.discard(cancel).await;
         }
     }
 
-    async fn discard(&mut self) {
+    async fn discard(&mut self, cancel: &CancellationToken) {
         if let Some(writer) = self.writer.take()
-            && let Err(error) = bounded_spill(writer.discard()).await
+            && let Err(error) = cancellable_spill(writer.discard(), cancel).await
+            && error.kind != ErrorKind::Cancelled
         {
             tracing::warn!(%error, "could not discard builtin Bash spill");
             let detail = format!("spill discard failed: {error}");
@@ -615,7 +616,7 @@ impl Capture {
         }
     }
 
-    async fn finish(mut self) -> (String, Option<PathBuf>) {
+    async fn finish(mut self, cancel: &CancellationToken) -> (String, Option<PathBuf>) {
         if self.chars <= self.limits.max {
             if let Some(error) = self.pipe_error {
                 self.head.push_str(&format!(
@@ -626,7 +627,7 @@ impl Capture {
             return (self.head, None);
         }
         let (note, path) = match self.writer.take() {
-            Some(writer) => match bounded_spill(writer.finish()).await {
+            Some(writer) => match cancellable_spill(writer.finish(), cancel).await {
                 Ok(report) => {
                     let suffix = if report.capped {
                         " but capped at the spill limit"
@@ -672,19 +673,13 @@ impl Capture {
     }
 }
 
-async fn bounded_spill<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
-    time::timeout(SPILL_BUDGET, work)
-        .await
-        .map_err(|_| GatewayError::new(ErrorKind::TimedOut, "Bash spill operation timed out"))?
-}
-
 async fn cancellable_spill<T>(
     work: impl Future<Output = Result<T>>,
     cancel: &CancellationToken,
 ) -> Result<T> {
     tokio::select! {
         biased;
-        result = bounded_spill(work) => result,
+        result = work => result,
         _ = cancel.cancelled() => Err(cancelled()),
     }
 }

@@ -532,7 +532,7 @@ async fn registration_is_atomic_and_llm_names_conflict_only_in_selection() {
 }
 
 #[tokio::test]
-async fn registration_validation_reports_bad_input_and_refuses_overload() {
+async fn registration_validates_input_and_accepts_large_schemas() {
     let f = Fixture::new();
     let (writer, _rx) = channel(2);
     f.host.attach("host", writer).unwrap();
@@ -609,23 +609,26 @@ async fn registration_validation_reports_bad_input_and_refuses_overload() {
         )
     };
     json_response(&f.router, add("A"), 200).await;
-    assert_eq!(
-        json_response(&f.router, add("B"), 503).await["error"],
-        "service_unavailable"
-    );
-    assert!(f.host.resolve("host.B").is_err());
-    let too_many: Vec<_> = (0..129).map(|n| json!({"name": format!("T{n}")})).collect();
-    json_response(
+    json_response(&f.router, add("B"), 200).await;
+    assert_eq!(f.host.resolve("host.B").unwrap().description, large);
+    let definitions: Vec<_> = (0..129).map(|n| json!({"name": format!("T{n}")})).collect();
+    let registered = json_response(
         &f.router,
-        registration(Some("host"), json!({"tools": too_many})),
-        503,
+        registration(Some("host"), json!({"tools": definitions})),
+        200,
     )
     .await;
-    let too_large = registration(
+    assert_eq!(registered["registered"].as_array().unwrap().len(), 129);
+    let big = "x".repeat(300_000);
+    let accepted = registration(
         Some("host"),
-        json!({"tools":[{"name":"B","description":"x".repeat(300_000)}]}),
+        json!({"tools":[{"name":"Big","description":big}]}),
     );
-    json_response(&f.router, too_large, 503).await;
+    assert_eq!(
+        json_response(&f.router, accepted, 200).await["registered"],
+        json!(["host.Big"])
+    );
+    assert_eq!(f.host.resolve("host.Big").unwrap().description, big);
 }
 
 #[tokio::test]
@@ -1899,7 +1902,7 @@ async fn shutdown_settles_an_unpolled_tool_future_and_allows_parallel_shutdown()
 }
 
 #[test]
-fn workspace_cancelled_body_counts_its_fd_until_the_blocking_read_finishes() {
+fn workspace_cancelled_body_is_tracked_until_the_blocking_read_finishes() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
@@ -1931,19 +1934,15 @@ fn workspace_cancelled_body_counts_its_fd_until_the_blocking_read_finishes() {
             assert!(futures_util::poll!(&mut frame).is_pending());
         }
         drop(in_flight);
-        let still_full = timeout(
-            WAIT,
-            response(&f.router, request("HEAD", &read, Body::empty())),
-        )
-        .await
-        .unwrap();
-        assert_eq!(still_full.status(), 503);
+        drop(held);
+        let shutdown = f.host.shutdown();
+        tokio::pin!(shutdown);
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
         release.send(()).unwrap();
         occupied.await.unwrap();
-        // A barrier on the only blocking thread runs after the queued file read.
-        tokio::task::spawn_blocking(|| ()).await.unwrap();
-        let available = response(&f.router, request("HEAD", &read, Body::empty())).await;
-        assert_eq!(available.status(), 200);
+        timeout(WAIT, shutdown).await.unwrap().unwrap();
+        let closed = response(&f.router, request("HEAD", &read, Body::empty())).await;
+        assert_eq!(closed.status(), 503);
     });
 }
 
@@ -2092,22 +2091,19 @@ async fn integrated_session_routes_preserve_failure_classes_and_refuse_retargeti
 }
 
 #[tokio::test]
-async fn integrated_tool_host_bounds_connections_and_inflight_calls() {
+async fn integrated_tool_host_accepts_inflight_calls_above_the_old_caps() {
     let (f, tools) = Fixture::integrated();
     f.configure(json!({"gateway":{"remote_tool_timeout":30}}));
     let (writer, mut outbound) = channel(1);
     let mut leases = Vec::new();
-    for number in 0..128 {
+    for number in 0..129 {
         leases.push(
             tools
                 .attach_connection(&format!("host{number}"), writer.clone())
                 .unwrap(),
         );
     }
-    assert_eq!(tools.remote_tool_host_count(), 128);
-    assert!(
-        matches!(tools.attach_connection("excess", writer), Err(e) if e.kind == ErrorKind::Overloaded)
-    );
+    assert_eq!(tools.remote_tool_host_count(), 129);
 
     let mut pending = Vec::new();
     let cancel = CancellationToken::new();
@@ -2115,37 +2111,41 @@ async fn integrated_tool_host_bounds_connections_and_inflight_calls() {
         let name = format!("host{index}");
         add(&f.router, &name, "Echo").await;
         let reference = format!("{name}.Echo");
-        if index == 8 {
-            let limit = finish(invoke_integrated(&tools, &reference, cancel.clone()))
-                .await
-                .unwrap();
-            assert!(!limit.success && limit.content.contains("pending call limit reached"));
-            assert!(outbound.try_recv().is_err());
-            break;
-        }
-        for _ in 0..32 {
-            pending.push(invoke_integrated(&tools, &reference, cancel.clone()));
-            let (_, receipt) = queued(&mut outbound).await;
+        for _ in 0..33 {
+            let task = invoke_integrated(&tools, &reference, cancel.clone());
+            let (write, receipt) = queued(&mut outbound).await;
             receipt.send(Ok(())).unwrap();
+            pending.push((index, task, write));
         }
-        let limit = finish(invoke_integrated(&tools, &reference, cancel.clone()))
-            .await
-            .unwrap();
-        assert!(!limit.success && limit.content.contains("pending call limit reached"));
-        assert!(outbound.try_recv().is_err());
     }
-    cancel.cancel();
-    for run in pending {
-        assert!(matches!(finish(run).await, Err(e) if e.kind == ErrorKind::Cancelled));
+    assert!(pending.iter().all(|(_, task, _)| !task.is_finished()));
+    for (number, (index, task, write)) in pending.into_iter().enumerate().rev() {
+        let name = format!("host{index}");
+        let token = format!("result {number}");
+        assert_eq!(
+            tools
+                .complete("host128", reply(&write, "wrong host", false))
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        tools.complete(&name, reply(&write, &token, false)).unwrap();
+        let output = finish(task).await.unwrap();
+        assert!(output.success);
+        assert_eq!(output.content, token);
     }
-    let job = invoke_integrated(&tools, "host8.Echo", CancellationToken::new());
+    let job = invoke_integrated(&tools, "host8.Echo", cancel.clone());
     let (write, receipt) = queued(&mut outbound).await;
     receipt.send(Ok(())).unwrap();
-    tools
-        .complete("host8", reply(&write, "reopened", false))
-        .unwrap();
-    let output = finish(job).await.unwrap();
-    assert!(output.success && output.content == "reopened");
+    cancel.cancel();
+    assert!(matches!(finish(job).await, Err(e) if e.kind == ErrorKind::Cancelled));
+    assert_eq!(
+        tools
+            .complete("host8", reply(&write, "late", false))
+            .unwrap_err()
+            .kind,
+        ErrorKind::NotFound
+    );
     drop(leases);
     assert_eq!(tools.remote_tool_host_count(), 0);
     tools.shutdown().await.unwrap();

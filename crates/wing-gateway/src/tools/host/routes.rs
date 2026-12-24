@@ -3,7 +3,6 @@ use std::{
     io::{self, Read, Seek},
     path::Path,
     sync::Arc,
-    time::Duration,
 };
 
 use axum::{
@@ -15,9 +14,8 @@ use axum::{
     routing::{get, post},
 };
 use bytes::{Bytes, BytesMut};
-use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
 
 use crate::boundary::{
     CancellationToken, ErrorKind, GatewayError,
@@ -26,19 +24,8 @@ use crate::boundary::{
     session::{SessionAccess, SessionResources},
 };
 
-use super::{
-    Host, media,
-    remote::{MAX_TOOLS, reference},
-    workspace,
-};
+use super::{Host, media, remote::reference, workspace};
 
-const MAX_REGISTRATION_BYTES: usize = 256 * 1024;
-const UPLOAD_SLOTS: usize = 4;
-const MEDIA_READ_SLOTS: usize = 8;
-const SDK_SLOTS: usize = 4;
-const WORKSPACE_LIST_SLOTS: usize = 4;
-const WORKSPACE_OPEN_SLOTS: usize = 8;
-const BODY_DEADLINE: Duration = Duration::from_secs(90);
 const UPLOAD_CHUNK: usize = 64 * 1024;
 
 mod payload {
@@ -69,16 +56,7 @@ fn route_state(
         builtins,
         sessions,
         config,
-        uploads: Arc::new(Semaphore::new(UPLOAD_SLOTS)),
-        media_reads: Arc::new(Semaphore::new(MEDIA_READ_SLOTS)),
-        registrations: Arc::new(Semaphore::new(SDK_SLOTS)),
-        sdk_work: Arc::new(Semaphore::new(SDK_SLOTS)),
-        workspace_lists: Arc::new(Semaphore::new(WORKSPACE_LIST_SLOTS)),
-        workspace_open: Arc::new(Semaphore::new(WORKSPACE_OPEN_SLOTS)),
-        media_open: Arc::new(Semaphore::new(MEDIA_READ_SLOTS)),
-        media_read_io: Arc::new(Semaphore::new(MEDIA_READ_SLOTS)),
-        workspace_reads: Arc::new(Semaphore::new(64)),
-        workspace_read_io: Arc::new(Semaphore::new(8)),
+        workspace_io: Arc::new(Semaphore::new(40)),
     }
 }
 
@@ -118,16 +96,7 @@ pub(super) struct RouteState {
     builtins: Arc<[ToolDefinition]>,
     sessions: Arc<dyn SessionAccess>,
     config: Arc<dyn ConfigSource>,
-    uploads: Arc<Semaphore>,
-    media_reads: Arc<Semaphore>,
-    registrations: Arc<Semaphore>,
-    sdk_work: Arc<Semaphore>,
-    pub workspace_lists: Arc<Semaphore>,
-    pub workspace_open: Arc<Semaphore>,
-    media_open: Arc<Semaphore>,
-    media_read_io: Arc<Semaphore>,
-    pub workspace_reads: Arc<Semaphore>,
-    pub workspace_read_io: Arc<Semaphore>,
+    pub(super) workspace_io: Arc<Semaphore>,
 }
 
 pub(super) type HttpResult<T> = Result<T, RouteError>;
@@ -213,31 +182,26 @@ impl IntoResponse for RouteError {
     }
 }
 
-pub(super) fn permit(slots: &Arc<Semaphore>, area: &str) -> HttpResult<OwnedSemaphorePermit> {
-    slots.clone().try_acquire_owned().map_err(|_| {
-        RouteError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("{area} capacity exhausted"),
-        )
-    })
-}
-
 impl RouteState {
-    pub async fn blocking<T: Send + 'static>(
+    pub(super) async fn workspace_io<T: Send + 'static>(
         &self,
-        slots: &Arc<Semaphore>,
-        area: &str,
         job: impl FnOnce() -> HttpResult<T> + Send + 'static,
     ) -> HttpResult<T> {
-        let permit = permit(slots, area)?;
+        // Starlette sync handlers and FileResponse reads share AnyIO's 40-worker default.
+        let worker = self
+            .workspace_io
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("workspace pool stays open");
         self.run_io(move || {
-            let _permit = permit;
+            let _worker = worker;
             job()
         })
         .await
     }
 
-    async fn run_io<T: Send + 'static>(
+    pub(super) async fn run_io<T: Send + 'static>(
         &self,
         job: impl FnOnce() -> HttpResult<T> + Send + 'static,
     ) -> HttpResult<T> {
@@ -301,7 +265,6 @@ async fn register(State(state): State<RouteState>, request: Request) -> HttpResu
     let generation = client_id
         .as_deref()
         .and_then(|id| state.host.registration_generation(id));
-    let _permit = permit(&state.registrations, "tool registration")?;
     let json_content = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -318,27 +281,16 @@ async fn register(State(state): State<RouteState>, request: Request) -> HttpResu
                     .is_some_and(|sub| sub == "json" || sub.ends_with("+json"))
             })
         });
-    let body = read_body(request, MAX_REGISTRATION_BYTES as u64, |_| {
-        RouteError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "tool registration payload limit exceeded",
-        )
-    })
-    .await?;
-    let payload_bytes = body.len();
+    let body = read_body(&state.host, request).await?;
     let (client_id, definitions) = state
-        .blocking(&state.sdk_work, "tool registry", move || {
-            parse_definitions(client_id, body, json_content)
-        })
+        .run_io(move || parse_definitions(client_id, body, json_content))
         .await?;
     let generation = generation.ok_or_else(|| {
         RouteError::bad(format!(
             "client '{client_id}' has no active WebSocket connection"
         ))
     })?;
-    let registered = state
-        .host
-        .register(&client_id, generation, definitions, payload_bytes)?;
+    let registered = state.host.register(&client_id, generation, definitions)?;
     Ok(Json(json!({"ok": true, "registered": registered})))
 }
 
@@ -369,12 +321,6 @@ fn parse_definitions(
         .ok_or_else(|| RouteError::validation("Field required"))?
         .as_array()
         .ok_or_else(|| RouteError::validation("Input should be a valid list"))?;
-    if specs.len() > MAX_TOOLS {
-        return Err(RouteError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "tool host registration limit reached",
-        ));
-    }
     let mut errors = Validation::default();
     let definitions = specs
         .iter()
@@ -577,7 +523,7 @@ fn parse_required(value: &Value) -> HttpResult<Value> {
 async fn list_tools(State(state): State<RouteState>) -> HttpResult<Response> {
     let work = state.clone();
     state
-        .blocking(&state.sdk_work, "tool registry", move || {
+        .run_io(move || {
             let remote = work.host.definition_handles();
             let mut tools: Vec<_> = work
                 .builtins
@@ -610,98 +556,75 @@ fn declared_size(request: &Request) -> Option<u64> {
         .ok()
 }
 
-fn body_timeout() -> RouteError {
-    RouteError::new(StatusCode::GATEWAY_TIMEOUT, "request body timed out")
+async fn body_chunk(
+    host: &Host,
+    body: &mut axum::body::BodyDataStream,
+) -> HttpResult<Option<Bytes>> {
+    use futures_util::StreamExt;
+
+    tokio::select! {
+        biased;
+        () = host.closing() => Err(RouteError::new(StatusCode::SERVICE_UNAVAILABLE, "tool hosts are shutting down")),
+        chunk = body.next() => chunk.transpose().map_err(|_| RouteError::bad("cannot read request body")),
+    }
 }
 
-async fn read_body(
-    request: Request,
-    max: u64,
-    too_large: impl Fn(u64) -> RouteError,
-) -> HttpResult<Bytes> {
-    if let Some(declared) = declared_size(&request).filter(|&size| size > max) {
-        return Err(too_large(declared));
+async fn read_body(host: &Host, request: Request) -> HttpResult<Bytes> {
+    let mut body = request.into_body().into_data_stream();
+    let mut content = BytesMut::new();
+    while let Some(bytes) = body_chunk(host, &mut body).await? {
+        content.extend_from_slice(&bytes);
     }
-    let mut body = request.into_body();
-    tokio::time::timeout(BODY_DEADLINE, async {
-        let mut content = BytesMut::new();
-        while let Some(frame) = body.frame().await {
-            let frame = frame.map_err(|_| RouteError::bad("cannot read request body"))?;
-            if let Ok(bytes) = frame.into_data() {
-                let len = content.len().saturating_add(bytes.len()) as u64;
-                if len > max {
-                    return Err(too_large(len));
-                }
-                content.extend_from_slice(&bytes);
-            }
-        }
-        Ok(content.freeze())
-    })
-    .await
-    .map_err(|_| body_timeout())?
+    Ok(content.freeze())
 }
 
 async fn stage_upload(
     state: &RouteState,
     request: Request,
     max: u64,
-    slot: &Arc<OwnedSemaphorePermit>,
     too_large: impl Fn(u64) -> RouteError,
 ) -> HttpResult<Bytes> {
     let declared = declared_size(&request);
     if let Some(declared) = declared.filter(|&size| size > max) {
         return Err(too_large(declared));
     }
-    let mut body = request.into_body();
-    tokio::time::timeout(BODY_DEADLINE, async {
-        let mut content = payload::Payload::default();
-        let mut pending = BytesMut::with_capacity(UPLOAD_CHUNK);
-        let mut size = 0u64;
-        while let Some(frame) = body.frame().await {
-            let frame = frame.map_err(|_| RouteError::bad("cannot read request body"))?;
-            let Ok(bytes) = frame.into_data() else {
-                continue;
-            };
-            size = size.saturating_add(bytes.len() as u64);
-            if size > max {
-                return Err(too_large(size));
-            }
-            for chunk in bytes.chunks(UPLOAD_CHUNK) {
-                pending.extend_from_slice(chunk);
-                if pending.len() >= UPLOAD_CHUNK {
-                    let piece = pending.split().freeze();
-                    content = append_upload(state, slot, content, piece).await?;
-                }
+    let mut body = request.into_body().into_data_stream();
+    let mut content = payload::Payload::default();
+    let mut pending = BytesMut::with_capacity(UPLOAD_CHUNK);
+    let mut size = 0u64;
+    while let Some(bytes) = body_chunk(&state.host, &mut body).await? {
+        size = size.saturating_add(bytes.len() as u64);
+        if size > max {
+            return Err(too_large(size));
+        }
+        for chunk in bytes.chunks(UPLOAD_CHUNK) {
+            pending.extend_from_slice(chunk);
+            if pending.len() >= UPLOAD_CHUNK {
+                let piece = pending.split().freeze();
+                content = append_upload(state, content, piece).await?;
             }
         }
-        if declared.is_some_and(|declared| declared != size) {
-            return Err(RouteError::bad(
-                "request body length does not match Content-Length",
-            ));
-        }
-        let slot = slot.clone();
-        state
-            .run_io(move || {
-                let _slot = slot;
-                content.push(&pending).map_err(staging_error)?;
-                content.finish().map_err(staging_error)
-            })
-            .await
-    })
-    .await
-    .map_err(|_| body_timeout())?
+    }
+    if declared.is_some_and(|declared| declared != size) {
+        return Err(RouteError::bad(
+            "request body length does not match Content-Length",
+        ));
+    }
+    state
+        .run_io(move || {
+            content.push(&pending).map_err(staging_error)?;
+            content.finish().map_err(staging_error)
+        })
+        .await
 }
 
 async fn append_upload(
     state: &RouteState,
-    slot: &Arc<OwnedSemaphorePermit>,
     mut content: payload::Payload,
     bytes: Bytes,
 ) -> HttpResult<payload::Payload> {
-    let slot = slot.clone();
     state
         .run_io(move || {
-            let _slot = slot;
             content.push(&bytes).map_err(staging_error)?;
             Ok(content)
         })
@@ -821,9 +744,8 @@ async fn upload_file(
     let _cancel_on_drop = cancel.clone().drop_guard();
     let initial = resources(&state, &session_id, &cancel).await?;
     let name = file_name(query_value(&query, "name"))?;
-    let slot = Arc::new(permit(&state.uploads, "session upload")?);
     let limit = upload_config(&*state.config, "files", "max_bytes", 67_108_864)?;
-    let data = stage_upload(&state, request, limit, &slot, |size| {
+    let data = stage_upload(&state, request, limit, |size| {
         size_error(size, limit, "file", "files")
     })
     .await?;
@@ -855,9 +777,8 @@ async fn upload_media(
     let cancel = CancellationToken::new();
     let _cancel_on_drop = cancel.clone().drop_guard();
     let initial = resources(&state, &session_id, &cancel).await?;
-    let slot = Arc::new(permit(&state.uploads, "session upload")?);
     let limit = upload_config(&*state.config, "images", "max_bytes", 4_718_592)?;
-    let data = stage_upload(&state, request, limit, &slot, |size| {
+    let data = stage_upload(&state, request, limit, |size| {
         size_error(size, limit, "image", "images")
     })
     .await?;
@@ -868,10 +789,10 @@ async fn upload_media(
     if data.len() as u64 > limit {
         return Err(size_error(data.len() as u64, limit, "image", "images"));
     }
-    let (media, data, _slot) = state
+    let (media, data) = state
         .run_io(move || {
             let media = media::upload_ref(&data, name, edge)?;
-            Ok((media, data, slot))
+            Ok((media, data))
         })
         .await?;
     let bytes = data.len();
@@ -893,7 +814,6 @@ async fn read_media(State(state): State<RouteState>, query: RawQuery) -> HttpRes
     if !media::valid_id(&id) {
         return Err(RouteError::missing("media not found"));
     }
-    let permit = permit(&state.media_reads, "media read")?;
     let path = session
         .files
         .path(&id, &cancel)
@@ -920,10 +840,10 @@ async fn read_media(State(state): State<RouteState>, query: RawQuery) -> HttpRes
     let task = state.host.admit()?;
     let (mime, len, body) = if let Some(path) = path {
         let opened = path.clone();
-        let (file, len, mime, permit, task) = state
-            .blocking(&state.media_open, "media open", move || {
+        let (file, len, mime, task) = state
+            .run_io(move || {
                 let (file, len, mime) = open_media(&opened)?;
-                Ok((file, len, mime, permit, task))
+                Ok((file, len, mime, task))
             })
             .await?;
         if session
@@ -936,11 +856,7 @@ async fn read_media(State(state): State<RouteState>, query: RawQuery) -> HttpRes
         {
             return Err(RouteError::missing("media not found"));
         }
-        (
-            mime,
-            len,
-            workspace::asset_body(file, len, permit, task, state.media_read_io),
-        )
+        (mime, len, workspace::asset_body(file, len, task))
     } else {
         let data = session
             .files
@@ -951,7 +867,7 @@ async fn read_media(State(state): State<RouteState>, query: RawQuery) -> HttpRes
         let mime = media::mime(&data).unwrap_or("application/octet-stream");
         let len = data.len();
         let body = Body::from_stream(async_stream::stream! {
-            let (_permit, _task) = (permit, task);
+            let _task = task;
             for start in (0..len).step_by(UPLOAD_CHUNK) {
                 yield Ok::<_, io::Error>(data.slice(start..(start + UPLOAD_CHUNK).min(len)));
             }

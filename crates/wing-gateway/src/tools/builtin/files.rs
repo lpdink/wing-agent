@@ -17,10 +17,6 @@ use super::{
 
 const READ_MAX: usize = 64 << 20;
 const LINE_MAX: usize = 1 << 20;
-const MUTATION_MAX: usize = 16 << 20;
-const EDIT_DIFF_MAX: usize = 16 << 20;
-const MAX_EDIT_FACTS: usize = 8192;
-const WRITE_PREVIEW: usize = 64 * 1024;
 
 pub(super) async fn execute(
     state: Arc<State>,
@@ -37,9 +33,17 @@ pub(super) async fn execute(
     }
     let path = path_for(request.workspace.as_deref(), raw)?;
     if tool == Tool::Read {
+        let scan = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(super::cancelled().into()),
+            scan = state.read_scans.clone().acquire_owned() => scan.expect("Read scan pool stays open"),
+        };
         let active = cancel.clone();
         let content = state
-            .blocking(cancel, move || read(&path, &args, &active))
+            .blocking(cancel, move || {
+                let _scan = scan;
+                read(&path, &args, &active)
+            })
             .await?;
         check_cancel(cancel)?;
         return Ok(output(content, true));
@@ -480,27 +484,19 @@ fn mutate(
     let shown = path.to_string_lossy();
     let (mutation, text) = if tool == Tool::Write {
         let new = args.text("content");
-        if new.len() > MUTATION_MAX {
-            return Err(rejected("write: content exceeds 16 MiB"));
-        }
         let bytes = new.len();
         let lines = python_lines(new).count();
         let old = snapshot
             .as_mut()
-            .map(|file| file.write_preview(path, cancel))
+            .map(|file| file.write_previous(path, cancel))
             .transpose()?
             .flatten();
-        let mut content = if snapshot.is_some() {
+        let content = if snapshot.is_some() {
             let count = old.as_ref().map_or(0, |old| old.lines);
             format!("write: ok (overwritten)\n  {count} → {lines} lines, {bytes} bytes")
         } else {
             format!("write: ok (created)\n  {lines} lines, {bytes} bytes")
         };
-        if old.as_ref().is_some_and(|old| old.partial) {
-            content.push_str(
-                "\n  Diff shows only the first 64 KiB of the previous file (at a UTF-8 boundary).",
-            );
-        }
         let before = old.as_ref().map(|old| old.text.as_str());
         (
             Mutation {
@@ -533,9 +529,6 @@ fn special_write(
 ) -> ToolResult<Mutation> {
     use std::os::unix::fs::FileTypeExt;
 
-    if text.len() > MUTATION_MAX {
-        return Err(rejected("write: content exceeds 16 MiB"));
-    }
     if !expected.file_type().is_fifo() {
         return write_special_descriptor(path, target, expected, text, id, cancel);
     }
@@ -585,9 +578,8 @@ fn write_special_descriptor(
         fd::AsRawFd,
         unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     };
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
-    const WAIT: Duration = Duration::from_secs(1);
     const RETRY: Duration = Duration::from_millis(5);
     let error = |error: io::Error| write_error(path, &error);
     let pinned = OpenOptions::new()
@@ -614,7 +606,6 @@ fn write_special_descriptor(
         )));
     }
     let descriptor = format!("/proc/thread-self/fd/{}", pinned.as_raw_fd());
-    let deadline = Instant::now() + WAIT;
     let mut file = loop {
         check_cancel(cancel)?;
         match OpenOptions::new()
@@ -623,11 +614,7 @@ fn write_special_descriptor(
             .open(&descriptor)
         {
             Ok(file) => break file,
-            Err(io)
-                if file_type.is_fifo()
-                    && io.raw_os_error() == Some(libc::ENXIO)
-                    && Instant::now() < deadline =>
-            {
+            Err(io) if file_type.is_fifo() && io.raw_os_error() == Some(libc::ENXIO) => {
                 std::thread::park_timeout(RETRY);
             }
             Err(io) => return Err(error(io)),
@@ -644,17 +631,6 @@ fn write_special_descriptor(
             interrupted = Some("cancelled".into());
             break;
         }
-        if Instant::now() >= deadline {
-            let reason = "timed out waiting for special file to accept bytes";
-            if written == 0 {
-                return Err(rejected(format!(
-                    "write: cannot write '{}': {reason}",
-                    path.display()
-                )));
-            }
-            interrupted = Some(reason.into());
-            break;
-        }
         let end = (written + 65_536).min(bytes.len());
         match file.write(&bytes[written..end]) {
             Ok(size) if size > 0 => written += size,
@@ -662,7 +638,7 @@ fn write_special_descriptor(
                 if matches!(
                     io.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) && Instant::now() < deadline =>
+                ) =>
             {
                 std::thread::park_timeout(RETRY);
             }
@@ -772,9 +748,6 @@ impl Snapshot {
     }
 
     fn edit_text(&mut self, path: &Path, cancel: &CancellationToken) -> ToolResult<String> {
-        if self.revision.len() > MUTATION_MAX as u64 {
-            return Err(rejected("edit: previous file exceeds 16 MiB"));
-        }
         let mut bytes = Vec::new();
         let mut input = (&mut self.file).take(self.revision.len());
         let mut chunk = [0; 65_536];
@@ -796,26 +769,19 @@ impl Snapshot {
         Ok(normalize_newlines(text))
     }
 
-    fn write_preview(
+    fn write_previous(
         &mut self,
         path: &Path,
         cancel: &CancellationToken,
-    ) -> ToolResult<Option<Preview>> {
+    ) -> ToolResult<Option<Previous>> {
         if !self.readable {
             return Ok(None);
         }
-        let partial = self.revision.len() > MUTATION_MAX as u64;
-        let cap = if partial {
-            WRITE_PREVIEW
-        } else {
-            self.revision.len() as usize
-        };
         let mut input = (&mut self.file).take(self.revision.len());
         let mut bytes = [0; 65_536 + 3];
         let mut trailing = 0;
         let mut scanned = 0;
-        let mut prefix = String::new();
-        let mut prefix_complete = false;
+        let mut previous = String::new();
         let mut lines = 0;
         let mut last = None;
         loop {
@@ -835,12 +801,7 @@ impl Snapshot {
                 }
                 Err(_) => return Ok(None),
             };
-            if !prefix_complete {
-                let end =
-                    text.floor_char_boundary(cap.saturating_sub(prefix.len()).min(text.len()));
-                prefix.push_str(&text[..end]);
-                prefix_complete = end < text.len() || prefix.len() == cap;
-            }
+            previous.push_str(text);
             for ch in text.chars() {
                 if line_end(ch) && !(ch == '\n' && last == Some('\r')) {
                     lines += 1;
@@ -860,18 +821,16 @@ impl Snapshot {
         if last.is_some_and(|ch| !line_end(ch)) {
             lines += 1;
         }
-        Ok(Some(Preview {
-            text: normalize_newlines(prefix),
+        Ok(Some(Previous {
+            text: normalize_newlines(previous),
             lines,
-            partial,
         }))
     }
 }
 
-struct Preview {
+struct Previous {
     text: String,
     lines: usize,
-    partial: bool,
 }
 
 fn normalize_newlines(text: String) -> String {
@@ -1002,12 +961,16 @@ fn edit(
             "edit: ambiguous ({count} matches) at lines: {lines} — use replace_all=True"
         )));
     }
-    let size =
-        (old.len() - count * needle.len()).saturating_add(count.saturating_mul(replacement.len()));
-    if size > MUTATION_MAX {
-        return Err(rejected("edit: resulting file exceeds 16 MiB"));
-    }
-    let mut text = String::with_capacity(size);
+    let mut text = String::new();
+    let growth = replacement
+        .len()
+        .checked_mul(count)
+        .ok_or_else(|| rejected("edit: resulting file size cannot be represented"))?;
+    let size = (old.len() - count * needle.len())
+        .checked_add(growth)
+        .ok_or_else(|| rejected("edit: resulting file size cannot be represented"))?;
+    text.try_reserve_exact(size)
+        .map_err(|error| rejected(format!("edit: cannot allocate resulting file: {error}")))?;
     let mut previous = 0;
     for (at, _) in old.match_indices(needle) {
         check_cancel(cancel)?;
@@ -1016,35 +979,25 @@ fn edit(
         previous = at + needle.len();
     }
     text.push_str(&old[previous..]);
+    let new_lines = LineIndex::new(&text);
     let mut facts = Vec::new();
-    if count <= MAX_EDIT_FACTS {
-        let new_lines = LineIndex::new(&text);
-        let mut bytes = 0usize;
-        let mut delta = 0isize;
-        for (at, _) in old.match_indices(needle) {
-            check_cancel(cancel)?;
-            let new_at = at.saturating_add_signed(delta);
-            delta += replacement.len() as isize - needle.len() as isize;
-            let (before, old_line) = old_lines.window(at, needle.len());
-            let (after, new_line) = new_lines.window(new_at, replacement.len());
-            bytes += before.len() + after.len();
-            if bytes > EDIT_DIFF_MAX {
-                return Err(rejected(
-                    "edit: too many replacements for the diff budget (total diff windows exceed 16 MiB)",
-                ));
-            }
-            facts.push(diff(
-                path,
-                id,
-                Some(&diff_text(before)),
-                &diff_text(after),
-                old_line,
-                new_line,
-            ));
-        }
-    }
-    if facts.is_empty() {
-        facts.push(diff(path, id, Some(old), &text, 1, 1));
+    let mut new_at = 0;
+    let mut old_end = 0;
+    for (at, _) in old.match_indices(needle) {
+        check_cancel(cancel)?;
+        new_at += at - old_end;
+        let (before, old_line) = old_lines.window(at, needle.len());
+        let (after, new_line) = new_lines.window(new_at, replacement.len());
+        facts.push(diff(
+            path,
+            id,
+            Some(&diff_text(before)),
+            &diff_text(after),
+            old_line,
+            new_line,
+        ));
+        old_end = at + needle.len();
+        new_at += replacement.len();
     }
     let old_total = python_lines(old).count();
     let new_total = python_lines(&text).count();
@@ -1072,28 +1025,25 @@ fn edit(
 
 struct LineIndex<'a> {
     text: &'a str,
-    starts: Vec<u32>,
+    starts: Vec<usize>,
 }
 
 impl<'a> LineIndex<'a> {
     fn new(text: &'a str) -> Self {
         let mut starts = vec![0];
-        starts.extend(memchr::memchr_iter(b'\n', text.as_bytes()).map(|at| (at + 1) as u32));
+        starts.extend(memchr::memchr_iter(b'\n', text.as_bytes()).map(|at| at + 1));
         Self { text, starts }
     }
 
     fn line(&self, at: usize) -> usize {
-        self.starts.partition_point(|start| *start as usize <= at)
+        self.starts.partition_point(|start| *start <= at)
     }
 
     fn window(&self, at: usize, len: usize) -> (&'a str, usize) {
         let first = self.line(at).saturating_sub(4);
         let last = self.line(at + len.saturating_sub(1)) + 3;
-        let start = self.starts[first] as usize;
-        let end = self
-            .starts
-            .get(last)
-            .map_or(self.text.len(), |end| *end as usize);
+        let start = self.starts[first];
+        let end = self.starts.get(last).map_or(self.text.len(), |end| *end);
         (&self.text[start..end], first + 1)
     }
 }

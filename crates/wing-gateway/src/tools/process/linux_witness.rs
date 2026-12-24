@@ -13,19 +13,18 @@ pub(super) fn empty_session(mut proc_root: File, session: i32) -> io::Result<boo
     let mut stat = Vec::new();
     let mut counter = File::open(format!("{proc_path}/stat"))?;
     let mut counts = String::new();
-    let mut entries = vec![0; 64 * 1024];
+    let mut entries = Vec::new();
     let mut pids = Vec::new();
-    let limit = witness_limit()?;
     for _ in 0..12 {
         proc_root.rewind()?;
         let before = generation(&mut counter, &mut counts)?;
         publication_barrier()?;
-        let Some(size) = directory_snapshot(&proc_root, &mut entries)? else {
-            return Ok(false);
-        };
+        directory_snapshot(&proc_root, &mut entries)?;
         publication_barrier()?;
         let stable = before == generation(&mut counter, &mut counts)?;
-        snapshot_pids(&entries[..size], &mut pids)?;
+        snapshot_pids(&entries, &mut pids)?;
+        pids.sort_unstable();
+        witnesses.retain(|pid, _| pids.binary_search(pid).is_ok());
 
         if stable && pids.iter().all(|pid| witnesses.contains_key(pid)) {
             let invalid = pids.iter().rev().find(|&pid| {
@@ -43,9 +42,6 @@ pub(super) fn empty_session(mut proc_root: File, session: i32) -> io::Result<boo
             if witnesses.contains_key(&pid) {
                 continue;
             }
-            if witnesses.len() >= limit {
-                return Ok(false);
-            }
             match read_candidate(&proc_path, pid, &mut stat) {
                 Ok(file) if negative(&stat, pid, session)? => {
                     witnesses.insert(pid, file);
@@ -57,15 +53,6 @@ pub(super) fn empty_session(mut proc_root: File, session: i32) -> io::Result<boo
         }
     }
     Ok(false)
-}
-
-fn witness_limit() -> io::Result<usize> {
-    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    let limit = unsafe { limit.assume_init() }.rlim_cur;
-    Ok((limit / 8).min(1024) as usize)
 }
 
 fn read_candidate(proc_path: &str, pid: i32, stat: &mut Vec<u8>) -> io::Result<File> {
@@ -105,26 +92,26 @@ fn publication_barrier() -> io::Result<()> {
     Err(io::Error::other("unexpected process group at PID limit"))
 }
 
-fn directory_snapshot(dir: &File, mut space: &mut [u8]) -> io::Result<Option<usize>> {
-    let capacity = space.len();
-    while !space.is_empty() {
+fn directory_snapshot(dir: &File, entries: &mut Vec<u8>) -> io::Result<()> {
+    entries.clear();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
         let size = unsafe {
             libc::syscall(
                 libc::SYS_getdents64,
                 dir.as_raw_fd(),
-                space.as_mut_ptr(),
-                space.len(),
+                chunk.as_mut_ptr(),
+                chunk.len(),
             )
         };
         if size < 0 {
             return Err(io::Error::last_os_error());
         }
         if size == 0 {
-            return Ok(Some(capacity - space.len()));
+            return Ok(());
         }
-        space = &mut space[size as usize..];
+        entries.extend_from_slice(&chunk[..size as usize]);
     }
-    Ok(None)
 }
 
 fn snapshot_pids(mut entries: &[u8], pids: &mut Vec<i32>) -> io::Result<()> {

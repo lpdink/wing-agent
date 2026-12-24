@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 
-use indexmap::IndexMap;
 use serde_json::Value;
 
 use super::{
@@ -8,10 +7,7 @@ use super::{
     python_space, python_string, python_text, python_truthy, rejected,
 };
 
-pub(super) type Sessions = IndexMap<String, Vec<Item>>;
-const SESSION_CAPACITY: usize = 1024;
-const MAX_TODOS: usize = 256;
-const MAX_TEXT: usize = 1024;
+pub(super) type Sessions = HashMap<String, Vec<Item>>;
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Status {
@@ -33,9 +29,6 @@ pub(super) fn execute(
     cancel: &CancellationToken,
 ) -> ToolResult<ToolOutput> {
     let raw = args.array("todos");
-    if raw.len() > MAX_TODOS {
-        return Err(rejected("TodoWrite accepts at most 256 items"));
-    }
     let mut warnings = Vec::new();
     let mut items = Vec::new();
     for (i, item) in raw.iter().enumerate() {
@@ -67,9 +60,6 @@ pub(super) fn execute(
             .map(|text| text.trim_matches(python_space))
             .filter(|text| !text.is_empty())
             .unwrap_or(content);
-        if content.len() > MAX_TEXT || active.len() > MAX_TEXT {
-            return Err(rejected("TodoWrite item text exceeds 1024 bytes"));
-        }
         items.push(Item {
             content: content.into(),
             status,
@@ -116,7 +106,7 @@ pub(super) fn execute(
     let batch = {
         let mut sessions = state.todos.lock().unwrap();
         check_cancel(cancel)?;
-        let old = sessions.shift_remove(session).unwrap_or_default();
+        let old = sessions.remove(session).unwrap_or_default();
         let previous: HashMap<_, _> = old
             .iter()
             .map(|item| (item.content.as_str(), item.status))
@@ -132,9 +122,6 @@ pub(super) fn execute(
             })
             .count();
         if !all_done {
-            if sessions.len() >= SESSION_CAPACITY {
-                sessions.shift_remove_index(0);
-            }
             sessions.insert(session.clone(), items);
         }
         batch
