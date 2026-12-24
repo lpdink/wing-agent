@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, Weak},
+};
 
 use axum::{
     Json,
@@ -72,6 +75,14 @@ impl HttpError {
     fn symbolic_session(error: &GatewayError) -> bool {
         error.kind == ErrorKind::Conflict
             && error.detail == "storage directory is occupied by a symbolic link"
+    }
+
+    pub(super) fn compact(error: GatewayError) -> Self {
+        let mut response = Self::missing_session(error);
+        if response.status == StatusCode::INTERNAL_SERVER_ERROR {
+            response.detail = "compact failed".into();
+        }
+        response
     }
 
     pub(super) fn snapshot_size() -> Self {
@@ -281,44 +292,69 @@ impl<T: super::dto::Input + Send + 'static> FromRequest<HttpState> for Body<T> {
 #[derive(Clone)]
 pub(super) struct Encoder {
     read: Arc<Semaphore>,
+    history: Arc<Semaphore>,
+    history_sessions: Arc<Mutex<HashMap<String, Weak<Semaphore>>>>,
     work: Arc<Semaphore>,
     mutation: Arc<Semaphore>,
 }
 
 pub(super) struct Encoding {
-    permit: OwnedSemaphorePermit,
-    bounded: bool,
+    _permit: OwnedSemaphorePermit,
+    limit: Option<usize>,
+    _session: Option<OwnedSemaphorePermit>,
 }
 
 impl Default for Encoder {
     fn default() -> Self {
         Self {
             read: Arc::new(Semaphore::new(4)),
+            history: Arc::new(Semaphore::new(4)),
+            history_sessions: Arc::default(),
             work: Arc::new(Semaphore::new(4)),
             mutation: Arc::new(Semaphore::new(4)),
         }
     }
 }
 
-fn acquire(pool: &Arc<Semaphore>, bounded: bool) -> HttpResult<Encoding> {
+fn acquire(pool: &Arc<Semaphore>, limit: Option<usize>) -> HttpResult<Encoding> {
     pool.clone()
         .try_acquire_owned()
-        .map(|permit| Encoding { permit, bounded })
-        .map_err(|_| {
-            HttpError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "session response encoder is busy",
-            )
+        .map(|permit| Encoding {
+            _permit: permit,
+            limit,
+            _session: None,
         })
+        .map_err(|_| encoder_busy())
+}
+
+fn encoder_busy() -> HttpError {
+    HttpError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "session response encoder is busy",
+    )
 }
 
 impl Encoder {
     pub(super) fn reserve_read(&self) -> HttpResult<Encoding> {
-        acquire(&self.read, true)
+        acquire(&self.read, Some(super::budget::MAX_SNAPSHOT_BYTES))
+    }
+
+    pub(super) fn reserve_history(&self, sid: &str) -> HttpResult<Encoding> {
+        let mut output = acquire(&self.history, Some(super::budget::MAX_HTTP_HISTORY_BYTES))?;
+        let mut sessions = self.history_sessions.lock().unwrap();
+        sessions.retain(|_, permit| permit.strong_count() != 0);
+        let entry = sessions.entry(sid.to_owned()).or_default();
+        let pool = entry.upgrade().unwrap_or_else(|| {
+            let pool = Arc::new(Semaphore::new(2));
+            *entry = Arc::downgrade(&pool);
+            pool
+        });
+        output._session = Some(pool.try_acquire_owned().map_err(|_| encoder_busy())?);
+        Ok(output)
     }
 
     pub(super) fn reserve_mutation(&self) -> HttpResult<Encoding> {
-        acquire(&self.mutation, false)
+        acquire(&self.mutation, None)
     }
 
     pub(super) async fn work<T, F>(&self, task: F) -> HttpResult<T>
@@ -326,7 +362,7 @@ impl Encoder {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        acquire(&self.work, false)?
+        acquire(&self.work, None)?
             .work(task)
             .await
             .map(|(_, value)| value)
@@ -355,12 +391,12 @@ impl Encoding {
         self,
         value: F,
     ) -> HttpResult {
-        let bounded = self.bounded;
+        let limit = self.limit;
         let (encoding, json) = self
             .work(move || {
                 let value = value();
-                if bounded {
-                    super::budget::encode(&value)
+                if let Some(limit) = limit {
+                    super::budget::encode(&value, limit)
                 } else {
                     serde_json::to_vec(&value).map_err(|error| {
                         tracing::error!(%error, "Session response could not be encoded");
@@ -375,7 +411,7 @@ impl Encoding {
     pub(super) fn respond(self, bytes: Vec<u8>) -> Response {
         struct ReadBody {
             bytes: Vec<u8>,
-            _permit: OwnedSemaphorePermit,
+            _encoding: Encoding,
         }
 
         impl AsRef<[u8]> for ReadBody {
@@ -384,10 +420,10 @@ impl Encoding {
             }
         }
 
-        let bytes = if self.bounded {
+        let bytes = if self.limit.is_some() {
             Bytes::from_owner(ReadBody {
                 bytes,
-                _permit: self.permit,
+                _encoding: self,
             })
         } else {
             Bytes::from(bytes)

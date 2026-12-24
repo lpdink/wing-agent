@@ -1098,23 +1098,28 @@ async fn composed_session_long_json_events_preserve_live_order_and_other_session
     let result = gateway
         .call(Method::GET, "get?session_id=long-input", None, "active")
         .await;
-    assert_eq!(result.0, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        result.1["detail"],
-        "session snapshot exceeds its byte budget"
+    assert_eq!(result.0, StatusCode::OK);
+    let messages = result.1["messages"].as_array().unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|row| row["content"].as_str() == Some(escaped.as_str()))
     );
+    let mut replay = gateway.connect("replay", ADMIN).await.unwrap();
+    frame(&mut replay, "connected").await;
     let result = gateway
         .post(
             "subscribe",
             json!({"session_id":"long-input","replay":true}),
-            "active",
+            "replay",
         )
         .await;
-    assert_eq!(result.0, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        result.1["detail"],
-        "session snapshot exceeds its byte budget"
+    assert_eq!(result.0, StatusCode::OK);
+    assert!(
+        chunked_frame(&mut replay, "sync_session").await["messages"].as_array() == Some(messages)
     );
+    frame(&mut replay, "session_init").await;
+    frame(&mut replay, "context_stats").await;
     let mut refresh = gateway.connect("refresh", ADMIN).await.unwrap();
     frame(&mut refresh, "connected").await;
     gateway
@@ -1140,13 +1145,10 @@ async fn composed_session_long_json_events_preserve_live_order_and_other_session
             ),
         )
         .unwrap();
-    let close = timeout(WAIT, refresh.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(matches!(close, Message::Close(Some(frame)) if u16::from(frame.code) == 1011));
-    assert_eq!(gateway.post("send", json!({"session_id":"long-input","request_id":"after-rejected-replay","content":"still subscribed"}), "writer").await.0, StatusCode::OK);
+    let replay = chunked_frame(&mut refresh, "session_history_refreshed").await;
+    assert_eq!(replay["request_id"], "refresh-large");
+    assert!(replay["messages"].as_array() == Some(messages));
+    assert_eq!(gateway.post("send", json!({"session_id":"long-input","request_id":"after-refresh","content":"still subscribed"}), "writer").await.0, StatusCode::OK);
     for kind in [
         "delivered",
         "user_message_queued",
@@ -1156,9 +1158,37 @@ async fn composed_session_long_json_events_preserve_live_order_and_other_session
     ] {
         assert_eq!(
             frame(&mut active, kind).await["request_id"],
-            "after-rejected-replay"
+            "after-refresh"
         );
     }
     gateway.end().await;
     owner.shutdown().await.unwrap();
+}
+
+async fn chunked_frame(peer: &mut Peer, expected: &str) -> Value {
+    let mut joined = String::new();
+    let mut index = 0;
+    let mut identity = None;
+    loop {
+        let message = timeout(WAIT, peer.next()).await.unwrap().unwrap().unwrap();
+        let Message::Text(text) = message else {
+            panic!("expected a text chunk");
+        };
+        assert!(text.len() <= 16 * 1024 * 1024);
+        let frame: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(frame["type"], "_chunk");
+        assert_eq!(frame["of_type"], expected);
+        assert_eq!(frame["index"], index);
+        let count = frame["count"].as_u64().unwrap();
+        assert!((2..=32).contains(&count));
+        let key = (frame["id"].as_str().unwrap().to_owned(), count);
+        assert_eq!(identity.get_or_insert_with(|| key.clone()), &key);
+        joined.push_str(frame["data"].as_str().unwrap());
+        index += 1;
+        if index == count {
+            let event: Value = serde_json::from_str(&joined).unwrap();
+            assert_eq!(event["type"], expected);
+            return event;
+        }
+    }
 }

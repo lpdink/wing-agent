@@ -478,6 +478,7 @@ impl SessionHttp for Owner {
         match context.session_id.as_str() {
             "timeout" => Err(error(ErrorKind::TimedOut, "deadline")),
             "cancelled" => Err(error(ErrorKind::Cancelled, "interrupted")),
+            "provider-error" => Err(error(ErrorKind::Internal, "private upstream details")),
             "hold" => std::future::pending().await,
             sid => {
                 known(sid)?;

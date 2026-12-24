@@ -497,6 +497,15 @@ async fn session_http_filters_and_operation_errors() {
     );
     assert_eq!(
         harness
+            .post("compact", json!({"session_id":"provider-error"}))
+            .await,
+        (
+            500,
+            json!({"error":"internal_error","detail":"compact failed"})
+        ),
+    );
+    assert_eq!(
+        harness
             .post("aside", json!({"session_id":"cancelled","content":"q"}))
             .await
             .0,
@@ -1567,7 +1576,11 @@ async fn session_http_read_admission_precedes_owner_and_survives_until_body_drop
     let harness = Harness::new();
     let mut jobs = Vec::new();
     let mut gates = Vec::new();
-    for _ in 0..4 {
+    let refused = (
+        503,
+        json!({"error":"service_unavailable","detail":"session response encoder is busy"}),
+    );
+    for sid in ["held", "held", "another", "another"] {
         let gate = Arc::new(Gate::default());
         harness
             .owner
@@ -1576,17 +1589,17 @@ async fn session_http_read_admission_precedes_owner_and_survives_until_body_drop
             .unwrap()
             .push_back(gate.clone());
         let request = Request::builder()
-            .uri("/api/session/get?session_id=held")
+            .uri(format!("/api/session/get?session_id={sid}"))
             .body(AxumBody::empty())
             .unwrap();
         jobs.push(tokio::spawn(harness.router.clone().oneshot(request)));
         timeout(LIMIT, gate.entered.notified()).await.unwrap();
         gates.push(gate);
+        if gates.len() == 2 {
+            assert_eq!(harness.get("get?session_id=held").await, refused);
+            assert_eq!(harness.owner.get_calls.load(Ordering::SeqCst), 2);
+        }
     }
-    let refused = (
-        503,
-        json!({"error":"service_unavailable","detail":"session response encoder is busy"}),
-    );
     assert_eq!(harness.get("get?session_id=unadmitted").await, refused);
     assert_eq!(harness.owner.get_calls.load(Ordering::SeqCst), 4);
     assert_eq!(harness.get("status?session_id=other").await.0, 200);

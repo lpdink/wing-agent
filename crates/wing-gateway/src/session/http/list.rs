@@ -215,11 +215,14 @@ pub(super) async fn subscribe(
         let visible = rows.iter().map(|row| row.id.clone()).collect();
         let sessions = rows.into_iter().map(|row| project(row, true)).collect();
         (
-            super::budget::encode(&Snapshot {
-                generation,
-                seq: 0,
-                sessions,
-            }),
+            super::budget::encode(
+                &Snapshot {
+                    generation,
+                    seq: 0,
+                    sessions,
+                },
+                super::budget::MAX_SNAPSHOT_BYTES,
+            ),
             visible,
         )
     });

@@ -14,7 +14,10 @@ use crate::boundary::{
 };
 use crate::session::{
     api::{SessionIdentity, SessionListRow},
-    http::budget::{JsonBudget, MAX_SNAPSHOT_BYTES},
+    http::budget::{
+        JsonBudget, MAX_HTTP_HISTORY_BYTES, MAX_PROJECTION_SOURCE_BYTES, MAX_RESIDENT_EVENT_BYTES,
+        MAX_SNAPSHOT_BYTES, check_replay_event, event_resident_bytes,
+    },
 };
 
 use super::{
@@ -354,10 +357,12 @@ impl Snapshot {
     }
 
     fn get_with_chain(&self, id: &str, agent: &AgentView, chain: &[Arc<Document>]) -> Document {
-        object(
+        let mut result = object(
             json!({"session_id":id,"name":self.meta.get("session_name"),"template_name":self.template_name,
-            "workspace":self.settings.workspace,"status":status_name(self.status),"messages":projected_messages(chain),"agent":self.agent(agent)}),
-        )
+            "workspace":self.settings.workspace,"status":status_name(self.status),"agent":self.agent(agent)}),
+        );
+        result.insert("messages".into(), document_array(projected_messages(chain)));
+        result
     }
 
     pub(super) fn info(
@@ -417,10 +422,21 @@ impl Snapshot {
         draft: Option<String>,
     ) -> Event {
         let (uncommitted, tools_in_progress) = self.draft(chain);
+        let timings: Document = self
+            .timings
+            .iter()
+            .filter(|(_, timing)| timing.get("running").and_then(Value::as_bool) == Some(true))
+            .map(|(id, timing)| (id.clone(), timing.clone()))
+            .collect();
         let mut fields = object(
-            json!({"messages":projected_messages(chain),"events":history::facts(chain,&self.asks),"uncommitted":uncommitted,
-            "uncommitted_tools":tools_in_progress,"tool_execution_timings":self.timings,"pending_user_messages":self.pending,
+            json!({"uncommitted":uncommitted,"uncommitted_tools":tools_in_progress,
+            "tool_execution_timings":timings,"pending_user_messages":self.pending,
             "status":status_name(self.status),"turn_started_at":self.started,"usage":self.usage,"draft":draft}),
+        );
+        fields.insert("messages".into(), document_array(projected_messages(chain)));
+        fields.insert(
+            "events".into(),
+            document_array(history::facts(chain, &self.asks)),
         );
         if agent {
             fields.insert("agent".into(), Value::Object(self.agent(view)));
@@ -528,6 +544,9 @@ impl Snapshot {
         cancel: &CancellationToken,
         budget: &mut JsonBudget,
     ) -> Result<Vec<Arc<Document>>> {
+        budget
+            .spend(self.history.replay_bytes(self.tip.as_deref()))
+            .map_err(|_| projection_size())?;
         let mut seen = HashSet::new();
         let mut chain = Vec::new();
         let mut cursor = self.tip.clone();
@@ -539,10 +558,6 @@ impl Snapshot {
             let Some(record) = self.history.get(&id) else {
                 break;
             };
-            budget
-                .spend(128)
-                .and_then(|()| budget.charge(record.as_ref()))
-                .map_err(|_| projection_size())?;
             cursor = str_field(&record, "parent_uuid").map(str::to_owned);
             chain.push(record);
         }
@@ -574,7 +589,11 @@ impl Snapshot {
                 ))
             })
             .map_err(|_| projection_size())?;
-        Ok(budget)
+        let mut source = JsonBudget::new(MAX_PROJECTION_SOURCE_BYTES);
+        source
+            .spend(MAX_SNAPSHOT_BYTES - budget.remaining())
+            .map_err(|_| projection_size())?;
+        Ok(source)
     }
     pub(super) fn checked_get(
         &self,
@@ -585,7 +604,7 @@ impl Snapshot {
         check_projection_cancel(cancel)?;
         let chain = self.checked_chain(cancel, &mut self.capture_budget(view)?)?;
         let result = self.get_with_chain(id, view, &chain);
-        JsonBudget::new(MAX_SNAPSHOT_BYTES)
+        JsonBudget::new(MAX_HTTP_HISTORY_BYTES)
             .charge(&result)
             .map_err(|_| projection_size())?;
         Ok(result)
@@ -604,10 +623,9 @@ impl Snapshot {
             None
         };
         let initial = self.initial_with_chain(id, view, chain.as_deref());
-        let mut budget = JsonBudget::new(MAX_SNAPSHOT_BYTES);
         initial
             .iter()
-            .try_for_each(|event| budget.charge_event(event))
+            .try_for_each(check_replay_event)
             .map_err(|_| projection_size())?;
         Ok(initial)
     }
@@ -622,7 +640,7 @@ impl Snapshot {
         let mut permit = limits
             .retained
             .clone()
-            .try_acquire_many_owned(MAX_SNAPSHOT_BYTES as u32)
+            .try_acquire_many_owned(MAX_RESIDENT_EVENT_BYTES as u32)
             .map_err(|_| {
                 error(
                     ErrorKind::Overloaded,
@@ -640,9 +658,10 @@ impl Snapshot {
         );
         frame.kind.clone_from(&event.kind);
         frame.created_at = event.created_at;
-        let mut budget = JsonBudget::new(MAX_SNAPSHOT_BYTES);
-        budget.charge_event(&frame).map_err(|_| projection_size())?;
-        drop(permit.split(budget.remaining()));
+        check_replay_event(&frame).map_err(|_| projection_size())?;
+        let bytes =
+            event_resident_bytes(&frame, MAX_RESIDENT_EVENT_BYTES).ok_or_else(projection_size)?;
+        drop(permit.split(MAX_RESIDENT_EVENT_BYTES - bytes));
         Ok(MaterializedRefresh {
             event: frame,
             _permit: permit,
@@ -682,10 +701,9 @@ impl Snapshot {
                 false,
             ),
         ];
-        let mut budget = JsonBudget::new(MAX_SNAPSHOT_BYTES);
         events
             .iter()
-            .try_for_each(|event| budget.charge_event(event))
+            .try_for_each(check_replay_event)
             .map_err(|_| projection_size())?;
         Ok(events)
     }
@@ -713,7 +731,7 @@ impl Default for ProjectionLimits {
     fn default() -> Self {
         Self {
             workers: Arc::new(Semaphore::new(2)),
-            retained: Arc::new(Semaphore::new(4 * MAX_SNAPSHOT_BYTES)),
+            retained: Arc::new(Semaphore::new(2 * MAX_RESIDENT_EVENT_BYTES)),
         }
     }
 }
@@ -753,6 +771,10 @@ impl ProjectionPermit {
 pub(super) struct MaterializedRefresh {
     pub(super) event: Event,
     _permit: OwnedSemaphorePermit,
+}
+
+fn document_array(documents: Vec<Document>) -> Value {
+    Value::Array(documents.into_iter().map(Value::Object).collect())
 }
 
 fn projected_messages(chain: &[Arc<Document>]) -> Vec<Document> {

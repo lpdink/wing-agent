@@ -127,7 +127,6 @@ pub(super) async fn subscribe(
         .connections
         .lookup(&client_id)
         .map_err(HttpError::connection)?;
-    let response = state.encoder.reserve_read()?;
     let change =
         state
             .bindings
@@ -182,13 +181,13 @@ pub(super) async fn subscribe(
         }
         initial.push(first);
     }
+    let response = state.encoder.reserve_read()?;
     let (_response, initial) = tokio::select! {
         biased;
         () = request.token.cancelled() => return Err(HttpError::new(StatusCode::SERVICE_UNAVAILABLE, "request cancelled")),
         () = stream_cancel.cancelled() => return Err(subscription_cancelled(&connection.closed)),
         result = response.work(move || {
-            let mut budget = super::budget::JsonBudget::new(super::budget::MAX_SNAPSHOT_BYTES);
-            initial.iter().try_for_each(|event| budget.charge_event(event))
+            initial.iter().try_for_each(super::budget::check_replay_event)
                 .map_err(|_| HttpError::snapshot_size())?;
             Ok::<_, HttpError>(initial)
         }) => result?,
@@ -206,9 +205,7 @@ pub(super) async fn subscribe(
                 Some(Ok(event)) => {
                     let event = if matches!(event.kind.as_str(), "sync_session" | "session_history_refreshed") {
                         let check = encoder.work(move || {
-                            super::budget::JsonBudget::new(super::budget::MAX_SNAPSHOT_BYTES)
-                                .charge_event(&event)
-                                .map(|()| event)
+                            super::budget::check_replay_event(&event).map(|()| event)
                         });
                         match tokio::select! {
                             biased;
@@ -310,7 +307,7 @@ pub(super) async fn get_session(
     OriginalUri(uri): OriginalUri,
 ) -> HttpResult {
     let sid = dto::query_sid(&uri)?;
-    let response = state.encoder.reserve_read()?;
+    let response = state.encoder.reserve_history(&sid)?;
     let result = state
         .sessions
         .get(&sid, &request.token)
@@ -325,13 +322,12 @@ pub(super) async fn info(
     OriginalUri(uri): OriginalUri,
 ) -> HttpResult {
     let sid = dto::query_sid(&uri)?;
-    let response = state.encoder.reserve_read()?;
     let result = state
         .sessions
         .info(&sid, &request.token)
         .await
         .map_err(HttpError::session_read)?;
-    response.json(result).await
+    state.encoder.reserve_read()?.json(result).await
 }
 
 pub(super) async fn status(
@@ -511,7 +507,7 @@ pub(super) async fn compact(
             ErrorKind::Cancelled if !request.token.is_cancelled() => {
                 HttpError::new(StatusCode::CONFLICT, error.detail)
             }
-            _ => HttpError::missing_session(error),
+            _ => HttpError::compact(error),
         })?,
         Err(_) => {
             request.token.cancel();
