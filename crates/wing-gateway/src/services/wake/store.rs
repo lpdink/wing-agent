@@ -1,18 +1,21 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
 
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use crate::boundary::{CancellationToken, ErrorKind, GatewayError, Result, storage::Database};
+use crate::{
+    boundary::{CancellationToken, ErrorKind, GatewayError, Result, storage::Database},
+    storage::database::sqlite_error,
+};
 
 use super::{LOSS_LIMIT, SignalKind, unavailable};
 
@@ -143,51 +146,90 @@ pub(super) struct ArchiveStartup {
     pub(super) frozen: HashMap<String, (Uuid, i64)>,
 }
 
-pub(super) struct Store(pub(super) Arc<dyn Database>);
+pub(super) struct Store {
+    pub(super) writer: Arc<dyn Database>,
+    reader: OnceLock<Arc<dyn Database>>,
+}
 
 impl Store {
+    pub(super) fn new(writer: Arc<dyn Database>) -> Self {
+        Self {
+            writer,
+            reader: OnceLock::new(),
+        }
+    }
+
+    pub(super) fn bind_reads(&self, reader: Arc<dyn Database>) -> Result<()> {
+        self.reader
+            .set(reader)
+            .map_err(|_| GatewayError::new(ErrorKind::Conflict, "Wake read port already bound"))
+    }
+
     async fn execute<T: Send + 'static>(
-        &self,
-        job: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
+        database: &dyn Database,
+        job: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
         cancel: &CancellationToken,
     ) -> Result<T> {
         let (reply, confirmed) = oneshot::channel();
-        self.0
+        database
             .execute(
                 Box::new(move |conn| {
-                    let value = job(conn).map_err(|error| GatewayError {
-                        source: Some(error.into()),
-                        ..unavailable("wing.db read or write failed")
-                    })?;
+                    let value = job(conn)?;
                     let _ = reply.send(value);
                     Ok(())
                 }),
                 cancel,
             )
             .await?;
-        confirmed
-            .await
-            .map_err(|_| unavailable("wing.db did not confirm the result"))
+        confirmed.await.map_err(|_| {
+            GatewayError::new(
+                ErrorKind::WriteUncertain,
+                "wing.db did not confirm the result",
+            )
+        })
+    }
+
+    async fn read<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
+        cancel: &CancellationToken,
+    ) -> Result<T> {
+        let reader = self.reader.get().unwrap_or(&self.writer);
+        Self::execute(
+            reader.as_ref(),
+            move |conn| job(conn).map_err(read_error),
+            cancel,
+        )
+        .await
+    }
+
+    async fn owner_read<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
+        cancel: &CancellationToken,
+    ) -> Result<T> {
+        Self::execute(
+            self.writer.as_ref(),
+            move |conn| job(conn).map_err(read_error),
+            cancel,
+        )
+        .await
     }
 
     async fn write<T: Send + 'static>(
         &self,
         job: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T> {
-        self.execute(
-            move |conn| {
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let value = job(&tx)?;
-                tx.commit()?;
-                Ok(value)
-            },
+        Self::execute(
+            self.writer.as_ref(),
+            move |conn| write_transaction(conn, job),
             &CancellationToken::new(),
         )
         .await
     }
 
     pub(super) async fn ready(&self, cancel: &CancellationToken) -> Result<()> {
-        self.execute(|conn| check_trigger_table(conn), cancel).await
+        self.read(|conn| check_trigger_table(conn), cancel).await
     }
 
     pub(super) async fn create(
@@ -262,7 +304,7 @@ impl Store {
         upper: i64,
         cancel: &CancellationToken,
     ) -> Result<Vec<Trigger>> {
-        self.execute(move |conn| {
+        self.read(move |conn| {
             let filter = if all { "" } else { "AND state='active'" };
             let mut statement = conn.prepare(&format!(
                 "SELECT *, (length(CAST(target_session_id AS BLOB))
@@ -322,7 +364,7 @@ impl Store {
         cancel: &CancellationToken,
     ) -> Result<ArchiveStartup> {
         let index_cancel = cancel.clone();
-        self.execute(
+        self.owner_read(
             move |conn| {
                 check_trigger_table(conn)?;
                 if !conn.is_readonly("main")? {
@@ -347,7 +389,7 @@ impl Store {
         cancel: &CancellationToken,
     ) -> Result<bool> {
         let sid = sid.to_owned();
-        self.execute(move |conn| {
+        self.read(move |conn| {
             let active = conn.prepare("SELECT 1 FROM wake_trigger WHERE state='active' AND (target_session_id=?1 OR source_session_id=?1) LIMIT 1")?.exists([&sid])?;
             let pending = archive_table_exists(conn, "wake_archive_cancellation")?
                 && conn.prepare("SELECT 1 FROM wake_archive_cancellation WHERE session_id=?1 LIMIT 1")?.exists([&sid])?;
@@ -364,7 +406,7 @@ impl Store {
     ) -> Result<ArchiveFreeze> {
         let sid = archive.sid.clone();
         let generation = archive.generation.clone();
-        self.execute(move |conn| archive_freeze(conn, &sid, &generation), cancel)
+        self.owner_read(move |conn| archive_freeze(conn, &sid, &generation), cancel)
             .await
     }
 
@@ -375,7 +417,7 @@ impl Store {
     ) -> Result<ArchiveFreeze> {
         let sid = archive.sid.clone();
         let operation = archive.generation.clone();
-        self.execute(
+        self.read(
             move |conn| {
                 if let Some((owner, through, _)) = archive_completion(conn, &operation)? {
                     return Ok(if owner == sid {
@@ -389,6 +431,23 @@ impl Store {
             cancel,
         )
         .await
+    }
+
+    pub(super) async fn rollback_archive_cutoff(
+        &self,
+        archive: &ArchiveCancellation,
+        cancel: &CancellationToken,
+    ) -> Result<ArchiveFreeze> {
+        let sid = archive.sid.clone();
+        let operation = archive.generation.clone();
+        self.owner_read(move |conn| {
+            if archive_completion(conn, &operation)?.is_some() || (archive_table_exists(conn, ARCHIVE_TABLE)?
+                && conn.prepare("SELECT 1 FROM wake_archive_cancellation WHERE session_id=?1 OR generation=?2 LIMIT 1")?
+                    .exists(params![sid, operation])?) {
+                return Ok(ArchiveFreeze::Conflict);
+            }
+            archive_freeze(conn, &sid, &operation)
+        }, cancel).await
     }
 
     pub(super) async fn freeze_archive(
@@ -482,7 +541,7 @@ impl Store {
     ) -> Result<Option<i64>> {
         let sid = archive.sid.clone();
         let generation = archive.generation.clone();
-        self.execute(
+        self.read(
             move |conn| {
                 archive_cutoff(conn, &sid, &generation)?
                     .map(|through| check_cutoff(through, newest_trigger(conn)?))
@@ -500,7 +559,7 @@ impl Store {
     ) -> Result<bool> {
         let sid = archive.sid.clone();
         let generation = archive.generation.clone();
-        self.execute(
+        self.read(
             move |conn| archive_settled(conn, &sid, &generation, through),
             &CancellationToken::new(),
         )
@@ -508,7 +567,7 @@ impl Store {
     }
 
     pub(super) async fn archive_wake_cutoff(&self, cancel: &CancellationToken) -> Result<i64> {
-        self.execute(|conn| newest_trigger(conn), cancel).await
+        self.read(|conn| newest_trigger(conn), cancel).await
     }
 
     pub(super) async fn verified_archive(
@@ -518,7 +577,7 @@ impl Store {
     ) -> Result<VerifiedArchive> {
         let sid = archive.sid.clone();
         let generation = archive.generation.clone();
-        self.execute(
+        self.read(
             move |conn| verified_archive(conn, &sid, &generation, through),
             &CancellationToken::new(),
         )
@@ -614,7 +673,7 @@ impl Store {
         superseded: bool,
         cancel: &CancellationToken,
     ) -> Result<Option<i64>> {
-        self.execute(
+        self.read(
             move |conn| {
                 conn.query_row(
                     "SELECT max(id) FROM wake_trigger WHERE source_session_id=?1 AND state='active'
@@ -636,7 +695,7 @@ impl Store {
         through: i64,
         cancel: &CancellationToken,
     ) -> Result<Vec<(i64, String)>> {
-        self.execute(move |conn| {
+        self.read(move |conn| {
             let mut statement = conn.prepare(
                 "SELECT id,target_session_id FROM wake_trigger WHERE source_session_id=?1 AND state='active'
                  AND kind='session' AND on_events IN (?2,'done,ask')
@@ -655,7 +714,7 @@ impl Store {
         cancel: &CancellationToken,
     ) -> Result<Vec<(String, bool)>> {
         let graph_cancel = cancel.clone();
-        self.execute(
+        self.read(
             move |conn| {
                 graph_budget(
                     conn,
@@ -677,7 +736,7 @@ impl Store {
         archives: HashSet<String>,
         cancel: &CancellationToken,
     ) -> Result<Vec<(i64, i64, String)>> {
-        self.execute(move |conn| {
+        self.read(move |conn| {
             let excluded = serde_json::to_string(&excluded).expect("i64 set is JSON serializable");
             let archives = serde_json::to_string(&archives).expect("string set is JSON serializable");
             let mut statement = conn.prepare(
@@ -695,11 +754,30 @@ impl Store {
         id: i64,
         cancel: &CancellationToken,
     ) -> Result<Option<String>> {
-        self.execute(
+        self.read(
             move |conn| {
                 conn.query_row("SELECT state FROM wake_trigger WHERE id=?1", [id], |row| {
                     row.get(0)
                 })
+                .optional()
+            },
+            cancel,
+        )
+        .await
+    }
+
+    pub(super) async fn endpoints(
+        &self,
+        id: i64,
+        cancel: &CancellationToken,
+    ) -> Result<Option<(String, Option<String>)>> {
+        self.read(
+            move |conn| {
+                conn.query_row(
+                    "SELECT target_session_id,source_session_id FROM wake_trigger WHERE id=?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
                 .optional()
             },
             cancel,
@@ -712,7 +790,7 @@ impl Store {
         id: i64,
         cancel: &CancellationToken,
     ) -> Result<Option<Trigger>> {
-        self.execute(
+        self.read(
             move |conn| {
                 conn.query_row(
                     "SELECT * FROM wake_trigger WHERE id=?1 AND state='active'",
@@ -762,6 +840,14 @@ impl Store {
         }).await
     }
 
+    pub(super) async fn confirmed_fire(&self, id: i64, count: i64, at: i64) -> Result<bool> {
+        self.read(move |conn| {
+            let Some(expected) = count.checked_add(1) else { return Err(rusqlite::Error::InvalidQuery) };
+            conn.prepare("SELECT 1 FROM wake_trigger WHERE id=?1 AND fire_count=?2 AND last_fire_at_ms=?3")?
+                .exists(params![id, expected, at])
+        }, &CancellationToken::new()).await
+    }
+
     pub(super) async fn failed(&self, id: i64, reason: String) -> Result<()> {
         let reason: String = reason.chars().take(MAX_ERROR_CHARS).collect();
         self.write(move |tx| {
@@ -807,7 +893,7 @@ impl Store {
     }
 
     pub(super) async fn confirmed_realign(&self, id: i64, next: i64) -> Result<bool> {
-        self.execute(move |conn| {
+        self.read(move |conn| {
             conn.prepare("SELECT 1 FROM wake_trigger WHERE id=?1 AND kind='timer'
                 AND (state IN ('done','failed','canceled') OR (state='active' AND next_fire_at_ms=?2))")?
                 .exists(params![id, next])
@@ -838,6 +924,44 @@ impl Store {
             Ok(changed)
         }).await
     }
+}
+
+fn read_error(error: rusqlite::Error) -> GatewayError {
+    GatewayError {
+        source: Some(error.into()),
+        ..unavailable("wing.db read or write failed")
+    }
+}
+
+fn write_transaction<T>(
+    conn: &Connection,
+    job: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+) -> Result<T> {
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(sqlite_error)?;
+    let result = match job(conn) {
+        Ok(value) => match conn.execute_batch("COMMIT") {
+            Ok(()) => return Ok(value),
+            Err(error) if conn.is_autocommit() => {
+                return Err(GatewayError {
+                    kind: ErrorKind::WriteUncertain,
+                    detail: "wing.db commit could not be confirmed".into(),
+                    source: Some(error.into()),
+                });
+            }
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    if !conn.is_autocommit() {
+        conn.execute_batch("ROLLBACK")
+            .map_err(|error| GatewayError {
+                kind: ErrorKind::WriteUncertain,
+                detail: "wing.db rollback could not be confirmed".into(),
+                source: Some(error.into()),
+            })?;
+    }
+    result.map_err(sqlite_error)
 }
 
 fn known_terminal(state: &str) -> bool {

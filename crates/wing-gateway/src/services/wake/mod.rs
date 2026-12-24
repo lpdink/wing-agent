@@ -1,6 +1,7 @@
 mod archive;
 mod dispatch;
 mod envelope;
+mod operations;
 mod routes;
 mod spec;
 mod store;
@@ -19,6 +20,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use serde_json::Value;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use uuid::Uuid;
@@ -31,12 +33,14 @@ use crate::boundary::{
     storage::Database,
 };
 
+use self::operations::{Operations, Resource};
 use self::store::{ArchiveCancellation, Created, Kind, Registration, Store, Trigger};
 
 const EVENT_LIMIT: usize = 256;
 const EVENT_BYTES: usize = 512 * 1024;
 const QUEUE_BYTES: usize = 16 * 1024 * 1024;
 const CONTROL_LIMIT: usize = 64;
+const CONTROL_WORKERS: usize = 8;
 const LOSS_LIMIT: usize = 256;
 const STALL_LIMIT: usize = 4096;
 const MAX_SESSION_ID_BYTES: usize = 128;
@@ -166,7 +170,7 @@ struct Local {
     checking: HashMap<Uuid, PendingCreate>,
     archives: HashMap<String, ArchiveFence>,
     archive_registrations: HashMap<String, (Uuid, i64)>,
-    archive_freezing: HashMap<String, Uuid>,
+    archive_freezing: HashMap<String, archive::FreezeAttempt>,
     archive_quarantine: HashSet<String>,
     in_flight: HashMap<i64, InFlight>,
     stalled: HashSet<i64>,
@@ -304,7 +308,7 @@ pub struct WakeService {
     event_slots: Arc<Semaphore>,
     event_bytes: Arc<Semaphore>,
     requests: Arc<Semaphore>,
-    mutation: tokio::sync::Mutex<()>,
+    operations: Operations,
     timers_changed: Notify,
     losses_changed: Notify,
     activity: Arc<Activity>,
@@ -319,7 +323,7 @@ pub fn new_wake(_config: Arc<dyn ConfigSource>, db: Arc<dyn Database>) -> Result
     let (archives, archived) = mpsc::channel(CONTROL_LIMIT);
     Ok(Arc::new(WakeService {
         sessions: OnceLock::new(),
-        store: Store(db),
+        store: Store::new(db),
         local: Arc::default(),
         signals,
         controls,
@@ -335,7 +339,7 @@ pub fn new_wake(_config: Arc<dyn ConfigSource>, db: Arc<dyn Database>) -> Result
         event_slots: Arc::new(Semaphore::new(EVENT_LIMIT)),
         event_bytes: Arc::new(Semaphore::new(QUEUE_BYTES)),
         requests: Arc::new(Semaphore::new(CONTROL_LIMIT)),
-        mutation: tokio::sync::Mutex::new(()),
+        operations: Operations::default(),
         timers_changed: Notify::new(),
         losses_changed: Notify::new(),
         activity: Arc::default(),
@@ -346,7 +350,7 @@ pub fn new_wake(_config: Arc<dyn ConfigSource>, db: Arc<dyn Database>) -> Result
 
 impl WakeService {
     pub(super) fn uses_database(&self, database: &Arc<dyn Database>) -> bool {
-        Arc::ptr_eq(&self.store.0, database)
+        Arc::ptr_eq(&self.store.writer, database)
     }
 
     /// The assembly root retains Sessions. Wake holds a weak reference to break the ownership cycle.
@@ -493,6 +497,10 @@ impl WakeService {
             .ok_or_else(|| unavailable("sessions are not attached"))
     }
 
+    pub(super) fn bind_reads(&self, reads: Arc<dyn Database>) -> Result<()> {
+        self.store.bind_reads(reads)
+    }
+
     fn check_create(&self, target: &str, source: Option<&str>) -> Result<CreateCheck> {
         let mut local = self.local();
         if !self.running.load(Ordering::Acquire) || local.disabled || local.dispatch_quiescing {
@@ -564,7 +572,11 @@ impl WakeService {
         wake: Registration,
         cancel: &CancellationToken,
     ) -> Result<(Trigger, bool)> {
-        let _serial = self.mutation.lock().await;
+        let source = wake.source.clone();
+        let target = wake.target.clone();
+        let mut endpoints = vec![Resource::Session(&target)];
+        endpoints.extend(source.as_deref().map(Resource::Session));
+        let _operation = self.operation(&endpoints, cancel).await?;
         if let Some(source) = &wake.source {
             let losses = self.local().losses.clone();
             for (scope, loss) in losses {
@@ -604,8 +616,6 @@ impl WakeService {
             }
             local.last_sequence
         };
-        let source = wake.source.clone();
-        let target = wake.target.clone();
         match self.store.create(wake, cancel).await? {
             Created::Saved(trigger, created) => {
                 {
@@ -639,7 +649,14 @@ impl WakeService {
     }
 
     async fn commit_cancel(&self, id: i64) -> Result<bool> {
-        let _serial = self.mutation.lock().await;
+        let cancel = CancellationToken::new();
+        let endpoints = self.store.endpoints(id, &cancel).await?;
+        let mut resources = vec![Resource::Trigger(id)];
+        if let Some((target, source)) = &endpoints {
+            resources.push(Resource::Session(target));
+            resources.extend(source.as_deref().map(Resource::Session));
+        }
+        let _operation = self.operation(&resources, &cancel).await?;
         let attempted = Arc::new(AtomicBool::new(false));
         let result = self.store.cancel(id, attempted.clone()).await;
         if result.is_err() && attempted.load(Ordering::Acquire) {
@@ -674,7 +691,9 @@ impl WakeService {
     }
 
     async fn commit_archive(&self, sid: String, generation: Uuid) -> Result<usize> {
-        let _serial = self.mutation.lock().await;
+        let _operation = self
+            .operation(&[Resource::Session(&sid)], &CancellationToken::new())
+            .await?;
         if self.local().archives.get(&sid) != Some(&ArchiveFence::Confirmed(generation)) {
             return Ok(0);
         }
@@ -724,7 +743,11 @@ impl WakeService {
             if local.archive_registrations.get(sid) == Some(&(operation, through)) {
                 local.archive_registrations.remove(sid);
             }
-            if local.archive_freezing.get(sid) == Some(&operation) {
+            if local
+                .archive_freezing
+                .get(sid)
+                .is_some_and(|attempt| attempt.operation == operation)
+            {
                 local.archive_freezing.remove(sid);
             }
         }
@@ -756,17 +779,22 @@ impl WakeService {
     }
 
     async fn run_controls(&self, mut controls: mpsc::Receiver<Control>, stop: &CancellationToken) {
-        loop {
+        let mut work = FuturesUnordered::<BoxFuture<'_, ()>>::new();
+        let mut closing = false;
+        let mut drained = false;
+        while !drained || !work.is_empty() {
             tokio::select! {
                 biased;
-                () = stop.cancelled() => break,
-                Some(command) = controls.recv() => self.run_control(command).await,
-                else => return,
+                () = stop.cancelled(), if !closing => {
+                    controls.close();
+                    closing = true;
+                }
+                Some(()) = work.next() => {},
+                command = controls.recv(), if !drained && work.len() < CONTROL_WORKERS => match command {
+                    Some(command) => work.push(Box::pin(self.run_control(command))),
+                    None => drained = true,
+                },
             }
-        }
-        controls.close();
-        while let Some(command) = controls.recv().await {
-            self.run_control(command).await;
         }
     }
 
@@ -1126,11 +1154,6 @@ pub(crate) struct WakeStartup {
 impl WakeService {
     pub(crate) async fn prepare_start(&self, stop: &CancellationToken) -> Result<WakeStartup> {
         self.sessions()?;
-        let _serial = tokio::select! {
-            biased;
-            () = stop.cancelled() => return Err(GatewayError::new(ErrorKind::Cancelled, "wake startup cancelled")),
-            serial = self.mutation.lock() => serial,
-        };
         let pending_archives = self.store.startup_archives(stop).await;
         if stop.is_cancelled() {
             return Err(GatewayError::new(
@@ -1163,6 +1186,7 @@ impl WakeService {
             }
             Err(error) => {
                 tracing::error!(?error, "wake disabled: wing.db startup inspection failed");
+                self.local().startup_disabled = true;
                 Ok(WakeStartup { disabled: true })
             }
         }
