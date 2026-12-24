@@ -77,6 +77,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_running_work_keeps_its_lifetime_through_result_disposal() {
+        struct Output {
+            entered: Option<oneshot::Sender<()>>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+        impl Drop for Output {
+            fn drop(&mut self) {
+                let _ = self.entered.take().unwrap().send(());
+                let _ = self.release.recv();
+            }
+        }
+
+        let jobs = TaskTracker::new();
+        let (running, started) = oneshot::channel();
+        let (finish, executing) = std::sync::mpsc::channel();
+        let (dropping, dropped) = oneshot::channel();
+        let (dispose, disposing) = std::sync::mpsc::channel();
+        let work = spawn(jobs.token(), move || {
+            running.send(()).unwrap();
+            executing.recv().unwrap();
+            Output {
+                entered: Some(dropping),
+                release: disposing,
+            }
+        });
+        started.await.unwrap();
+        drop(work);
+        jobs.close();
+        finish.send(()).unwrap();
+        dropped.await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        dispose.send(()).unwrap();
+        jobs.wait().await;
+    }
+
+    #[tokio::test]
     async fn dropping_work_before_native_start_reclaims_inputs() {
         struct Input(Option<oneshot::Sender<()>>);
         impl Drop for Input {
