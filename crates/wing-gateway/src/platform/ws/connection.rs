@@ -45,6 +45,7 @@ const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 const SHUTDOWN_DRAIN: Duration = Duration::from_millis(500);
 const PEER_MESSAGE: Close = Close::new(1002, "invalid WebSocket message");
 const INPUT_LIMIT: Close = Close::new(1009, "WebSocket input exceeds transport limits");
+const EVENT_LIMIT: Close = Close::new(1009, "WebSocket event exceeds transport limits");
 const PROCESS_PRESSURE: Close = Close::new(1013, "gateway WebSocket output capacity exhausted");
 const SUBSCRIPTION_FAILED: Close = Close::new(1011, "session subscription ended");
 
@@ -286,7 +287,14 @@ async fn writer(
                 }
                 if !client.closed.is_cancelled() {
                     tracing::warn!(kind = ?error.kind, "WebSocket event encoding failed");
-                    client.stop(SLOW);
+                    if error.kind == ErrorKind::Overloaded {
+                        if let Some(metrics) = state.metrics.as_deref() {
+                            metrics.error(ErrorSignal::OversizedWsFrame);
+                        }
+                        client.stop(EVENT_LIMIT);
+                    } else {
+                        client.stop(WRITE_FAILED);
+                    }
                 }
                 break;
             }
@@ -512,7 +520,7 @@ async fn wire_charge<'a>(
 async fn encode_cancelled(client: &Client, ordinary: bool) {
     client.closed.cancelled().await;
     if ordinary && client.close_reason().code == SHUTDOWN.code {
-        std::future::pending::<()>().await;
+        tokio::time::sleep(SHUTDOWN_DRAIN).await;
     }
 }
 
@@ -545,7 +553,7 @@ async fn prepare(
     let tokens = (state.registry.cpu_job(), cpu.token());
     let limits = state.limits;
     let single = receipt.is_some();
-    let result = tokio::task::spawn_blocking(move || {
+    let encode = tokio::task::spawn_blocking(move || {
         let _tokens = tokens;
         encode(
             &payload.payload,
@@ -557,8 +565,12 @@ async fn prepare(
             let first_split = payload.first_split(frames.len());
             (frames, permit, first_split)
         })
-    })
-    .await;
+    });
+    let result = tokio::select! {
+        biased;
+        result = encode => result,
+        () = encode_cancelled(client, receipt.is_none()), if !draining => return Err(Pressure::Closed.gateway()),
+    };
     result.map_err(|error| GatewayError::new(ErrorKind::Internal, error.to_string()))?
 }
 

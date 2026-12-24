@@ -1910,3 +1910,27 @@ async fn process_overflow_retires_only_the_lagging_feed() {
     assert_eq!(gateway.registry.metrics().backlog_exceeded, 0);
     gateway.end().await;
 }
+
+#[tokio::test]
+async fn reassembled_event_limit_is_distinct_from_connection_pressure() {
+    let gateway = Harness::start(Limits::default(), None, None).await;
+    let (mut peer, _) = gateway.peer("?client_id=too-large", "user").await;
+    gateway
+        .registry
+        .publish(
+            Audience::Client("too-large".into()),
+            record(
+                "sync_session",
+                Some("s1"),
+                "x".repeat(crate::boundary::event::WS_EVENT_BYTES),
+            ),
+        )
+        .unwrap();
+    let Message::Close(Some(close)) = next(&mut peer).await else {
+        panic!("expected event limit close");
+    };
+    assert_eq!(u16::from(close.code), 1009);
+    assert_eq!(close.reason, "WebSocket event exceeds transport limits");
+    assert_eq!(gateway.registry.metrics().backlog_exceeded, 0);
+    gateway.end().await;
+}
