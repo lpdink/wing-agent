@@ -1,10 +1,12 @@
 mod append;
 mod archive_index;
 mod fork;
+mod metadata;
 mod movement;
 mod publication;
 pub(super) use append::check_cutback_append;
 pub(super) use archive_index::{check_cutback_index, check_cutback_stamp};
+pub(super) use metadata::INTENT as METADATA_INTENT;
 pub(super) use movement::check_cutback_moves;
 pub use movement::{MoveDirection, MoveDisposition, MoveReceipt, MoveSettlement};
 pub(super) use publication::check_cutback_publication;
@@ -162,6 +164,7 @@ struct Lane {
     queue: Arc<Semaphore>,
     order: Arc<AsyncMutex<()>>,
     data: Mutex<State>,
+    metadata_cut: metadata::Slot,
     retained: AtomicBool,
 }
 
@@ -192,6 +195,7 @@ impl Drop for LaneLease {
 #[derive(Default)]
 pub(super) struct State {
     entries: [Option<Generation>; 2],
+    metadata_cut: metadata::Slot,
     pub confirmed: Option<u64>,
     pub lineage: Option<(String, String)>,
     memory: Memory,
@@ -344,14 +348,18 @@ impl Store {
             return Err(overloaded());
         }
         let order = self.namespace.order(id)?;
-        let entry = lanes.entry(id.into()).or_insert_with(|| LaneEntry {
-            lane: Arc::new(Lane {
-                queue: Arc::new(Semaphore::new(SESSION_ADMITTED)),
-                order,
-                data: Mutex::default(),
-                retained: AtomicBool::default(),
-            }),
-            leases: 0,
+        let entry = lanes.entry(id.into()).or_insert_with(|| {
+            let state = State::default();
+            LaneEntry {
+                lane: Arc::new(Lane {
+                    queue: Arc::new(Semaphore::new(SESSION_ADMITTED)),
+                    order,
+                    metadata_cut: state.metadata_cut.clone(),
+                    data: Mutex::new(state),
+                    retained: AtomicBool::default(),
+                }),
+                leases: 0,
+            }
         });
         entry.leases += 1;
         Ok(LaneLease {
@@ -645,23 +653,14 @@ async fn save_metadata(
     cap.run(cancel, true, move |state, path| {
         data.retain(|_, value| !value.is_null());
         if let Some(path) = path {
+            if !scope.staging || state.stage.is_none() {
+                return metadata::save(&scope, state, path, data);
+            }
             let target = path.join(METADATA);
             let previous = disk::json_object(&target)?;
             publication::preserve_creation(previous.as_ref(), &mut data);
-            if previous.is_none() {
-                if data.is_empty() {
-                    return Ok(());
-                }
-                if !scope.staging || state.stage.is_none() {
-                    return publication::save_first(
-                        &scope.store,
-                        state,
-                        path,
-                        &scope.id,
-                        scope.generation,
-                        &data,
-                    );
-                }
+            if previous.is_none() && data.is_empty() {
+                return Ok(());
             }
             disk::write_object(&target, &data)?;
             disk::sync_directory(path).map_err(write_uncertain)
@@ -870,7 +869,7 @@ impl SessionStore for Store {
     ) -> Result<Option<Document>> {
         self.cap(session)?
             .run(cancel, false, |state, path| match path {
-                Some(path) => disk::json_object(&path.join(METADATA)),
+                Some(path) => metadata::read(path),
                 None => Ok(state.memory.metadata.clone()),
             })
             .await

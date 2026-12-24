@@ -391,12 +391,13 @@ impl Store {
                 let owner = store.clone();
                 let name = id.clone();
                 let hints = hints.clone();
-                let result = store.at(&id, &cancel, move |state| {
+                let ordinary = store.at(&id, &cancel, move |state| {
                     if state.stage.is_some() || !owner.move_catalog_visible(state, &name)? { return Ok(None); }
                     let mut hint = None;
                     let (identity, metadata) = if let Some((path, info)) = owner.owned_dir(&name, area)? {
                         if incomplete(state, &path, &name)? { return Ok(None); }
                         if append::initial_hidden(&path)? { return Ok(None); }
+                        super::metadata::settle(&path)?;
                         let metadata = match disk::read_bytes(&path.join(disk::METADATA))? {
                             Some(bytes) => match crate::storage::json::decode(&bytes) {
                                 Ok(Some(metadata)) => Some(metadata),
@@ -430,7 +431,12 @@ impl Store {
                         (metadata, _) => StoredSummary { session, metadata: metadata.unwrap_or_default(), first_user_message: None },
                     };
                     Ok(Some(summary))
-                }).await;
+                });
+                let result = store.with_metadata_cut(
+                    super::metadata::Query { id: &id, area, generation: None, view: super::metadata::View::Creation, cancel: &cancel },
+                    ordinary,
+                    std::convert::identity,
+                ).await;
                 match result { Ok(Some(summary)) => yield Ok(summary), Ok(None) => {}, Err(error) => yield Err(error) }
                 if cancel.is_cancelled() || store.jobs.stop.is_cancelled() { break; }
             }

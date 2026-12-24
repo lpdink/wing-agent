@@ -171,6 +171,12 @@ impl Store {
         result.map_err(write_uncertain)
     }
 
+    pub(super) fn has_explicit_move(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .read_move(id)?
+            .is_some_and(|record| !record.receipt.legacy))
+    }
+
     fn write_move(
         &self,
         record: &Record,
@@ -491,7 +497,7 @@ impl Store {
                 if state.confirmed.is_some() {
                     return Err(append::fenced("pending tail repair before archive"));
                 }
-                let metadata = disk::json_object(&path.join(disk::METADATA))?.unwrap_or_default();
+                let metadata = super::metadata::read(&path)?.unwrap_or_default();
                 if !content_on_disk(&path, Some(&metadata))? {
                     return Ok(None);
                 }
