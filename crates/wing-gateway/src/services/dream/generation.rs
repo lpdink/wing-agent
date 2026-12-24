@@ -15,9 +15,12 @@ use tokio::time::{Instant, sleep_until};
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, Result,
     model::{ContentBlock, ModelContent, ModelMessage},
-    provider::{CacheObservation, FailureClass, ModelFrame, ModelRequest, ProviderFrame, Usage},
+    provider::{CacheObservation, ModelFrame, ModelRequest, ProviderFrame, Usage},
 };
-use crate::services::memory::{DreamNote, DreamOrigin, NoteText};
+use crate::{
+    provider::observe_generation,
+    services::memory::{DreamNote, DreamOrigin, NoteText},
+};
 
 use super::{
     DreamSnapshot, Execution, QueueBlock,
@@ -190,28 +193,23 @@ impl Batch<'_> {
             stream: snapshot.stream,
             cache_probe: snapshot.cache_probe,
         };
-        let mut call = lease
-            .generate_observed(request, Some(self.request.clone()), cancel.clone())
-            .await
-            .map_err(safe_provider_error)?;
+        let (call, evidence) = observe_generation(lease.generate_observed(
+            request,
+            Some(self.request.clone()),
+            cancel.clone(),
+        ))
+        .await;
+        let mut call = call.map_err(safe_provider_error)?;
         let mut completed = None;
         let mut saw_tool = false;
-        let mut retry_unverified = false;
+        let mut retried = false;
         let mut failure = None;
         // EOF includes the Provider owner's settlement. Keep consuming even after a terminal frame.
         while let Some(frame) = call.frames.next().await {
             let frame = match frame {
                 Ok(ProviderFrame::Model(frame)) => frame,
                 Ok(ProviderFrame::Retry(delivery)) => {
-                    // The leased stream omits opaque tool attempts from discarded responses.
-                    // Only retry classes rejected before generation establish an empty attempt.
-                    retry_unverified |= !matches!(
-                        delivery.notice.class,
-                        FailureClass::HeaderTimeout
-                            | FailureClass::Http429
-                            | FailureClass::Http4xx
-                            | FailureClass::Http5xx
-                    );
+                    retried = true;
                     delivery.acknowledge();
                     continue;
                 }
@@ -221,7 +219,10 @@ impl Batch<'_> {
                 }
             };
             match frame {
-                ModelFrame::AttemptStarted(_) => completed = None,
+                ModelFrame::AttemptStarted(attempt) => {
+                    retried |= attempt > 1;
+                    completed = None;
+                }
                 ModelFrame::Text(text) => self.delta(cancel, "text", text),
                 ModelFrame::Reasoning(text) => self.delta(cancel, "reasoning", text),
                 ModelFrame::ToolDelta(_) => saw_tool = true,
@@ -249,6 +250,10 @@ impl Batch<'_> {
                 "provider did not emit authoritative content_blocks",
             )
         })?;
+        let retry_unverified = evidence.get().map_or(retried, |facts| {
+            saw_tool |= facts.tool_attempted;
+            !facts.verified
+        });
         let duration = started.elapsed().as_millis() as u64;
         let reply = tokio::task::spawn_blocking(move || {
             Reply::from_blocks(
@@ -547,9 +552,7 @@ impl Reply {
 
     fn notes(&self) -> Result<Vec<DreamNote>> {
         if self.retry_unverified {
-            return Err(invalid(
-                "Dream could not verify tool use in a failed attempt.",
-            ));
+            return Err(invalid("Dream could not verify tool use in the response."));
         }
         if self.tool_attempted
             || self.fields["tools_ignored"]

@@ -18,7 +18,7 @@ use tokio_util::task::TaskTracker;
 use crate::boundary::{
     ErrorKind, GatewayError, Result,
     config::{ProviderConfig, ProviderProtocol},
-    provider::ModelFrame,
+    provider::{ModelFrame, Usage},
 };
 
 use super::{
@@ -27,7 +27,7 @@ use super::{
     decode::{
         Attempt, Pending, Progress, UsagePatch, anthropic_input, parse_response, usage_patch,
     },
-    observe::Observation,
+    observe::{GenerationEvidence, Observation},
     wire::Payload,
 };
 
@@ -185,8 +185,12 @@ impl Transport {
             })
     }
 
-    pub(super) async fn run(&self, call: Call<'_>) -> Result<CompletedCall> {
+    pub(super) async fn run(&self, call: Call<'_>) -> Result<(CompletedCall, GenerationEvidence)> {
         let mut attempt = 1;
+        let mut evidence = GenerationEvidence {
+            verified: true,
+            tool_attempted: false,
+        };
         loop {
             let budget = Arc::new(ResponseBudget::new(call.incoming_bytes.clone()));
             let slot = call.reserve().await?;
@@ -203,8 +207,17 @@ impl Transport {
                     _budget: budget.clone(),
                 });
             }
-            match self.attempt(&call, &budget).await {
-                Ok(completed) => return Ok(completed),
+            let mut verified = true;
+            let result = self.attempt(&call, &budget, &mut verified).await;
+            evidence.verified &= verified;
+            evidence.tool_attempted |= call
+                .progress
+                .0
+                .lock()
+                .expect("model progress lock")
+                .tool_attempted;
+            match result {
+                Ok(completed) => return Ok((completed, evidence)),
                 Err(failure) if failure.retry && attempt <= self.retry_policy.max_retries => {
                     // Cancellation can win while the retry frame waits for queue space.
                     call.progress
@@ -247,6 +260,7 @@ impl Transport {
         &self,
         call: &Call<'_>,
         budget: &Arc<ResponseBudget>,
+        verified: &mut bool,
     ) -> AttemptResult<CompletedCall> {
         // Pool wait contributes to upstream timing and the header or sync deadline.
         let protocol = if self.config.protocol == ProviderProtocol::Anthropic {
@@ -287,7 +301,10 @@ impl Transport {
         let response = timeout_at(deadline, request.send())
             .await
             .map_err(|_| Failure::timeout(stage))?
-            .map_err(Failure::transport)?;
+            .map_err(|error| {
+                *verified = error.is_connect();
+                Failure::transport(error)
+            })?;
         let headers_arrived = Instant::now();
         if response.status().is_client_error() || response.status().is_server_error() {
             let status = response.status().as_u16();
@@ -327,8 +344,13 @@ impl Transport {
                 .into();
         }
         let finished = if call.streaming {
-            stream_response(response, call, budget, anthropic, sent, headers_arrived).await?
+            let timing = ResponseTiming {
+                sent,
+                headers: headers_arrived,
+            };
+            stream_response(response, call, budget, anthropic, timing, verified).await?
         } else {
+            *verified = false;
             let data = timeout_at(deadline, collect(response, budget))
                 .await
                 .map_err(|_| Failure::timeout(stage))??;
@@ -353,21 +375,23 @@ impl Transport {
                     state.record_usage(usage, anthropic)?;
                 }
                 state.sync(&parsed, raw, anthropic, &decode_budget)?;
-                if let Some(error) = event_failure("", &parsed) {
+                let error = event_failure("", &parsed);
+                if let Some(error) = &error {
                     tracing::warn!(detail = %error.error.detail, "upstream sent an error in a successful model response");
                 }
                 if !state.checked_sync(PROGRESS_BYTES) {
                     return Err(progress_limit());
                 }
                 let blocks = state.blocks();
-                Ok((state, blocks))
+                Ok((state, blocks, error.is_none()))
             });
-            let (mut parsed, blocks) = timeout_at(deadline, decode)
+            let (mut parsed, blocks, decoded) = timeout_at(deadline, decode)
                 .await
                 .map_err(|_| Failure::timeout(stage))???;
             let finished = Instant::now();
             tracing::info!("[DONE] {protocol} sync call");
-            parsed.usage_at = has_usage(&parsed.usage).then_some(finished);
+            *verified = decoded;
+            parsed.usage_at = has_reported_usage(&parsed.usage).then_some(finished);
             {
                 let mut state = call.progress.0.lock().expect("model progress lock");
                 parsed.number = state.number;
@@ -382,9 +406,12 @@ impl Transport {
                 budget,
                 &call.progress.seal(),
                 blocks,
-                sent,
+                ResponseTiming {
+                    sent,
+                    headers: finished,
+                },
                 finished,
-                finished,
+                true,
             ));
         };
         drop(permit);
@@ -466,11 +493,20 @@ pub(super) struct CompletedCall {
     cache_parts: Vec<crate::boundary::model::CachePart>,
     started: Instant,
     usage_elapsed: Option<Duration>,
+    report_final_usage: bool,
     budget: Arc<ResponseBudget>,
 }
 
 impl CompletedCall {
     pub(super) fn publish(self, observation: &Observation<'_>) -> QueuedFrame {
+        if self.report_final_usage
+            && let Some(elapsed) = self.usage_elapsed
+        {
+            observation.report(CallObservation::Usage {
+                usage: &self.usage,
+                elapsed,
+            });
+        }
         observation.report(CallObservation::Completed {
             usage: &self.usage,
             elapsed: self.started.elapsed(),
@@ -506,7 +542,16 @@ async fn complete(
     let copy = state.clone();
     let blocks = call.offload(budget, move || copy.blocks()).await?;
     Ok(completed_call(
-        call, budget, &state, blocks, sent, fallback, sample,
+        call,
+        budget,
+        &state,
+        blocks,
+        ResponseTiming {
+            sent,
+            headers: fallback,
+        },
+        sample,
+        final_usage_at_terminal,
     ))
 }
 
@@ -515,10 +560,14 @@ fn completed_call(
     budget: &Arc<ResponseBudget>,
     state: &Attempt,
     blocks: Vec<crate::boundary::model::ContentBlock>,
-    sent: Instant,
-    fallback: Instant,
+    timing: ResponseTiming,
     sample: Instant,
+    report_final_usage: bool,
 ) -> CompletedCall {
+    let ResponseTiming {
+        sent,
+        headers: fallback,
+    } = timing;
     let mut usage = state.usage.clone();
     let first = state.first;
     usage.first_chunk_rt_ms = first.unwrap_or(fallback).duration_since(sent).as_secs_f64() * 1000.0;
@@ -533,7 +582,12 @@ fn completed_call(
         0.0
     };
     let started = call.observation.started;
-    let usage_elapsed = has_usage(&usage).then(|| sample.duration_since(started));
+    let reported = if report_final_usage {
+        has_reported_usage(&usage)
+    } else {
+        state.usage_at.is_some()
+    };
+    let usage_elapsed = reported.then(|| sample.duration_since(started));
     CompletedCall {
         blocks,
         usage,
@@ -543,15 +597,15 @@ fn completed_call(
         cache_parts: call.payload.parts.to_vec(),
         started,
         usage_elapsed,
+        report_final_usage,
         budget: budget.clone(),
     }
 }
 
-fn has_usage(usage: &crate::boundary::provider::Usage) -> bool {
+fn has_reported_usage(usage: &Usage) -> bool {
     usage.prompt_tokens != 0
         || usage.completion_tokens != 0
-        || usage.cached_tokens != 0
-        || usage.exact_counts.iter().any(Option::is_some)
+        || usage.exact_counts[..2].iter().any(Option::is_some)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -594,6 +648,7 @@ pub(super) fn classified_error(
 struct Failure {
     error: GatewayError,
     retry: bool,
+    terminal_event: bool,
 }
 
 type AttemptResult<T> = std::result::Result<T, Failure>;
@@ -603,6 +658,7 @@ impl From<GatewayError> for Failure {
         Self {
             error,
             retry: false,
+            terminal_event: false,
         }
     }
 }
@@ -612,6 +668,7 @@ impl Failure {
         Self {
             error: GatewayError::new(kind, detail),
             retry,
+            terminal_event: false,
         }
     }
 
@@ -624,6 +681,7 @@ impl Failure {
         Self {
             error: classified_error(kind, detail, class),
             retry,
+            terminal_event: false,
         }
     }
 
@@ -1019,14 +1077,21 @@ impl Event {
     }
 }
 
+struct ResponseTiming {
+    sent: Instant,
+    headers: Instant,
+}
+
 async fn stream_response(
     response: Response,
     call: &Call<'_>,
     budget: &Arc<ResponseBudget>,
     anthropic: bool,
-    sent: Instant,
-    headers: Instant,
+    timing: ResponseTiming,
+    verified: &mut bool,
 ) -> AttemptResult<Instant> {
+    *verified = false;
+    let mut prefix_verified = true;
     let mut lines = Lines::new(response);
     let mut event = Event::default();
     let mut progress_bytes = 0usize;
@@ -1038,6 +1103,7 @@ async fn stream_response(
         .await
         .map_err(|_| Failure::timeout("stream idle"))??
     {
+        prefix_verified &= std::str::from_utf8(&line).is_ok();
         let Some(event) = event.feed(&line)? else {
             continue;
         };
@@ -1045,6 +1111,7 @@ async fn stream_response(
             if anthropic {
                 break;
             }
+            *verified = prefix_verified;
             return Ok(Instant::now());
         }
         let raw_bytes = event.data.len();
@@ -1063,7 +1130,8 @@ async fn stream_response(
             call.offload(budget, parse).await?
         } else {
             parse()
-        }?;
+        }
+        .inspect_err(|failure| *verified = prefix_verified && failure.terminal_event)?;
         let Some(ParsedEvent {
             data,
             kind,
@@ -1071,11 +1139,14 @@ async fn stream_response(
             usage,
         }) = parsed
         else {
+            prefix_verified = false;
             continue;
         };
         if anthropic && kind == "message_stop" {
+            *verified = prefix_verified;
             return Ok(Instant::now());
         }
+        let mut sample = (!anthropic && usage.has_counts()).then(|| usage.openai_sample());
         let mut frames = Vec::new();
         let finals = {
             let mut state = call.progress.0.lock().expect("model progress lock");
@@ -1102,12 +1173,15 @@ async fn stream_response(
             };
             if report_usage {
                 let sampled = Instant::now();
-                if !anthropic && has_usage(&state.usage) {
-                    state.usage_at = Some(sampled);
-                }
                 let first = state.first;
-                state.usage.first_chunk_rt_ms =
-                    first.unwrap_or(headers).duration_since(sent).as_secs_f64() * 1000.0;
+                state.usage.first_chunk_rt_ms = first
+                    .unwrap_or(timing.headers)
+                    .duration_since(timing.sent)
+                    .as_secs_f64()
+                    * 1000.0;
+                if let Some(sample) = &mut sample {
+                    sample.first_chunk_rt_ms = state.usage.first_chunk_rt_ms;
+                }
                 if let Some(first) = first {
                     let elapsed = sampled.duration_since(first).as_secs_f64();
                     if elapsed > 0.0 {
@@ -1163,12 +1237,31 @@ async fn stream_response(
                     "upstream deltas exceed the agent stream budget",
                 ));
             }
-            call.send(ProviderFrame::Model(frame), budget).await?;
+            let slot = call.reserve().await?;
+            if matches!(frame, ModelFrame::Usage(_))
+                && let Some(sample) = sample.take().filter(has_reported_usage)
+            {
+                let sampled = Instant::now();
+                call.progress
+                    .0
+                    .lock()
+                    .expect("model progress lock")
+                    .usage_at = Some(sampled);
+                call.observation.report(CallObservation::Usage {
+                    usage: &sample,
+                    elapsed: sampled.duration_since(call.observation.started),
+                });
+            }
+            slot.send(QueuedFrame {
+                frame: ProviderFrame::Model(frame),
+                _budget: budget.clone(),
+            });
         }
     }
     if anthropic {
         Err(Failure::incomplete())
     } else {
+        *verified = prefix_verified && event.lines == 0 && lines.partial.is_empty();
         Ok(Instant::now())
     }
 }
@@ -1198,7 +1291,11 @@ fn parse_event(event: Event, anthropic: bool) -> AttemptResult<Option<ParsedEven
     if !data.is_object() {
         return Err(Failure::protocol("upstream SSE data must be a JSON object"));
     }
-    if let Some(error) = event_failure(&event.kind, &data) {
+    if let Some(mut error) = event_failure(&event.kind, &data) {
+        error.terminal_event = (data["error"].is_object() || data["error"].is_string())
+            && data["choices"].is_null()
+            && data["content_block"].is_null()
+            && data["delta"].is_null();
         return Err(error);
     }
     if data["choices"][0]["delta"]["tool_calls"]

@@ -1398,6 +1398,8 @@ async fn provisional_usage_audits_attempts_but_only_provider_completion_counts_a
         Duration::from_millis(6),
     );
 
+    ops.metrics.llm_finished("stop");
+
     sample.fields.insert("prompt_tokens".into(), json!(1e30));
     ops.observe_agent_event(&sample, true);
     sample

@@ -373,6 +373,19 @@ pub(super) fn usage_patch(
 }
 
 impl UsagePatch {
+    pub(super) fn openai_sample(&self) -> Usage {
+        let mut usage = Usage::default();
+        for (index, count) in [&self.prompt, &self.completion, &self.cached]
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(count) = count {
+                usage.set_token_count(index, count.clone());
+            }
+        }
+        usage
+    }
+
     pub(super) fn has_counts(&self) -> bool {
         self.prompt.is_some()
             || self.completion.is_some()
