@@ -23,6 +23,8 @@ use tower::ServiceExt;
 use super::{routes, wire::offload};
 use crate::boundary::{CancellationToken, ErrorKind, session::SessionStatus};
 
+mod json_ingress;
+mod list_wire;
 mod ports;
 mod resources;
 use ports::{Gate, Notice, Owner, Registry, TOKEN};

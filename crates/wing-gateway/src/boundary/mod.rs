@@ -8,6 +8,7 @@ use thiserror::Error;
 pub mod agent;
 pub mod config;
 pub mod event;
+pub(crate) mod json;
 pub mod message;
 pub mod model;
 pub mod provider;

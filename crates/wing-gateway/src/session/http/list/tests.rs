@@ -41,9 +41,10 @@ fn session_http_ascii_frame_bound_and_ordered_split() {
     assert!(!complete);
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0]["upsert"][0]["id"], "valid");
-    let mut size = AsciiSize::default();
-    serde_json::to_writer(&mut size, "\u{7f}\\\n🌱界").unwrap();
-    assert_eq!(size.0, 2 + 6 + 2 + 2 + 12 + 6);
+    assert_eq!(
+        compact_len(&"\u{7f}\\\n🌱界").unwrap(),
+        2 + 1 + 2 + 2 + 12 + 6
+    );
 }
 
 #[tokio::test]

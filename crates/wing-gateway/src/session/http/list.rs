@@ -1,6 +1,5 @@
 use std::{
     collections::{HashSet, VecDeque},
-    io::{self, Write},
     sync::Arc,
     time::Duration,
 };
@@ -24,13 +23,13 @@ use crate::{
     boundary::{
         CancellationToken, Document, ErrorKind, ResultStream,
         event::{Connection, ConnectionKey},
+        json::{SOFT_FRAME_BYTES, compact_len},
     },
     session::api::{SessionHttp, SessionListChange, SessionListRow, SessionListWatch},
 };
 
 const COALESCE: Duration = Duration::from_millis(25);
 const ROWS_PER_BATCH: usize = 8;
-const FRAME_LIMIT: usize = 8 * 1024 * 1024;
 
 struct Reservation {
     bindings: Arc<Bindings>,
@@ -423,7 +422,7 @@ fn frames(
                 }
             };
             if delta.upsert.is_empty() && delta.remove.is_empty() && !delta.archive { continue; }
-            let encoded = wire::offload(move || build_deltas(generation, seq, delta, FRAME_LIMIT));
+            let encoded = wire::offload(move || build_deltas(generation, seq, delta, SOFT_FRAME_BYTES));
             let result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
@@ -452,29 +451,6 @@ fn frames(
     })
 }
 
-// BASE measures delta size with ASCII escaping before the WS writer takes ownership.
-#[derive(Default)]
-struct AsciiSize(usize);
-
-impl Write for AsciiSize {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 += bytes
-            .iter()
-            .map(|byte| match byte {
-                0..=0x7e => 1,
-                0x7f | 0xc0..=0xef => 6,
-                0xf0..=0xff => 12,
-                _ => 0,
-            })
-            .sum::<usize>();
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 fn build_deltas(generation: u64, seq: u64, delta: Delta, limit: usize) -> (Vec<Document>, bool) {
     let mut stack = vec![(
         delta
@@ -497,11 +473,10 @@ fn build_deltas(generation: u64, seq: u64, delta: Delta, limit: usize) -> (Vec<D
         if archive {
             frame.insert("archive_changed".to_owned(), Value::Bool(true));
         }
-        let mut size = AsciiSize::default();
-        if serde_json::to_writer(&mut size, &frame).is_err() {
+        let Ok(size) = compact_len(&frame) else {
             return (batch, false);
-        }
-        if size.0 <= limit {
+        };
+        if size <= limit {
             batch.push(frame);
             continue;
         }

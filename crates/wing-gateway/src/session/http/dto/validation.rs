@@ -1,15 +1,9 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt,
-};
+use std::collections::{BTreeSet, HashMap};
 
-use serde::{
-    Deserialize, Deserializer,
-    de::{MapAccess, Visitor},
-};
 use serde_json::{Value, value::RawValue};
 
 use super::super::wire::{HttpError, HttpResult};
+use crate::boundary::json::{self, DecodeError, RawObject};
 
 const INVALID_OBJECT: &str = "Input should be a valid dictionary or object to extract fields from";
 
@@ -18,8 +12,14 @@ pub(in crate::session::http) trait Input: Sized {
 }
 
 pub(in crate::session::http) fn decode<T: Input>(body: &[u8]) -> HttpResult<T> {
+    let text = json::http_text(body).map_err(|error| match error {
+        DecodeError::Syntax => HttpError::validation("JSON decode error"),
+        DecodeError::Encoding | DecodeError::RuntimeLimit => {
+            HttpError::bad("There was an error parsing the body")
+        }
+    })?;
     let raw: &RawValue =
-        serde_json::from_slice(body).map_err(|_| HttpError::validation("JSON decode error"))?;
+        serde_json::from_str(&text).map_err(|_| HttpError::validation("JSON decode error"))?;
     let mut issues = Issues::default();
     let field = Field {
         raw: (raw.get() != "null").then_some(raw),
@@ -87,7 +87,7 @@ impl<'a> Field<'a> {
 
     pub(super) fn object(self, issues: &mut Issues) -> Option<Object<'a>> {
         let raw = self.required(issues)?;
-        let Ok(RawMembers(members)) = serde_json::from_str(raw.get()) else {
+        let Ok(RawObject(members)) = serde_json::from_str(raw.get()) else {
             return issues.invalid(INVALID_OBJECT);
         };
         Some(Object {
@@ -97,62 +97,8 @@ impl<'a> Field<'a> {
     }
 }
 
-struct ObjectKey(Option<String>);
-
-impl<'de> Deserialize<'de> for ObjectKey {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct KeyVisitor;
-        impl Visitor<'_> for KeyVisitor {
-            type Value = ObjectKey;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a JSON member name")
-            }
-
-            fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<ObjectKey, E> {
-                Ok(ObjectKey(
-                    std::str::from_utf8(bytes).ok().map(str::to_owned),
-                ))
-            }
-        }
-        deserializer.deserialize_bytes(KeyVisitor)
-    }
-}
-
-struct RawMembers<'a>(BTreeMap<String, &'a RawValue>);
-
-impl<'de> Deserialize<'de> for RawMembers<'de> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct MembersVisitor;
-        impl<'de> Visitor<'de> for MembersVisitor {
-            type Value = RawMembers<'de>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a JSON object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(
-                self,
-                mut access: A,
-            ) -> Result<RawMembers<'de>, A::Error> {
-                let mut members = BTreeMap::new();
-                while let Some((ObjectKey(key), value)) =
-                    access.next_entry::<ObjectKey, &RawValue>()?
-                {
-                    // Invalid UTF-8 cannot name a known protocol field.
-                    if let Some(key) = key {
-                        members.insert(key, value);
-                    }
-                }
-                Ok(RawMembers(members))
-            }
-        }
-        deserializer.deserialize_map(MembersVisitor)
-    }
-}
-
 pub(super) struct Object<'a> {
-    members: BTreeMap<String, &'a RawValue>,
+    members: HashMap<String, &'a RawValue>,
     path: String,
 }
 

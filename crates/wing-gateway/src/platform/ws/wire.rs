@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    io::{self, Write},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -16,12 +15,13 @@ use crate::provider::token_count::{RECEIPT_KEYS, Reports, serialize_field};
 use crate::boundary::{
     Document, ErrorKind, GatewayError, Result,
     event::{DELIVERY_FENCE, Event},
+    json::{AsciiJson, DecodeError, RawObject, websocket_text},
     message::RequestContext,
     storage::MediaRef,
     tools::RemoteResult,
 };
 
-pub(super) const SOFT_FRAME_BYTES: usize = 8 * 1024 * 1024;
+pub(super) use crate::boundary::json::SOFT_FRAME_BYTES;
 pub(super) const HARD_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) fn opaque_id() -> String {
@@ -137,58 +137,6 @@ pub(super) fn coded_error_frame(
     })
 }
 
-struct AsciiJson {
-    spaced: bool,
-}
-
-impl serde_json::ser::Formatter for AsciiJson {
-    fn begin_array_value<W: Write + ?Sized>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> io::Result<()> {
-        if first {
-            Ok(())
-        } else if self.spaced {
-            writer.write_all(b", ")
-        } else {
-            writer.write_all(b",")
-        }
-    }
-
-    fn begin_object_key<W: Write + ?Sized>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> io::Result<()> {
-        self.begin_array_value(writer, first)
-    }
-
-    fn begin_object_value<W: Write + ?Sized>(&mut self, writer: &mut W) -> io::Result<()> {
-        writer.write_all(if self.spaced { b": " } else { b":" })
-    }
-
-    fn write_string_fragment<W: Write + ?Sized>(
-        &mut self,
-        writer: &mut W,
-        fragment: &str,
-    ) -> io::Result<()> {
-        if fragment.is_ascii() && (!self.spaced || !fragment.as_bytes().contains(&127)) {
-            return writer.write_all(fragment.as_bytes());
-        }
-        let mut start = 0;
-        let last_literal = if self.spaced { '~' } else { '\u{7f}' };
-        for (offset, ch) in fragment.char_indices().filter(|&(_, ch)| ch > last_literal) {
-            writer.write_all(&fragment.as_bytes()[start..offset])?;
-            for unit in ch.encode_utf16(&mut [0; 2]) {
-                write!(writer, "\\u{unit:04x}")?;
-            }
-            start = offset + ch.len_utf8();
-        }
-        writer.write_all(&fragment.as_bytes()[start..])
-    }
-}
-
 fn serialization(error: serde_json::Error) -> GatewayError {
     GatewayError {
         kind: ErrorKind::Internal,
@@ -252,8 +200,9 @@ pub(super) fn encode(payload: &Payload, frame_bytes: usize) -> Result<Vec<Utf8By
     payload
         .serialize(&mut serde_json::Serializer::with_formatter(
             &mut buffer,
-            AsciiJson {
-                spaced: matches!(payload, Payload::Event(_)),
+            match payload {
+                Payload::Event(_) => AsciiJson::Spaced,
+                Payload::Document(_) => AsciiJson::Compact,
             },
         ))
         .map_err(serialization)?;
@@ -448,21 +397,18 @@ pub(super) enum Inbound {
 }
 
 pub(super) fn decode(text: &str, tool_only: bool) -> Inbound {
-    let Ok(fields) = serde_json::from_str::<HashMap<String, &RawValue>>(text) else {
-        if serde_json::from_str::<&RawValue>(text).is_err() {
-            return Inbound::Malformed;
-        }
-        return if exceeds_integer_limit(text) {
-            Inbound::IntegerLimit
-        } else if tool_only {
+    let text = match websocket_text(text) {
+        Ok(text) => text,
+        Err(DecodeError::RuntimeLimit) => return Inbound::IntegerLimit,
+        Err(DecodeError::Syntax | DecodeError::Encoding) => return Inbound::Malformed,
+    };
+    let Ok(RawObject(fields)) = serde_json::from_str(&text) else {
+        return if tool_only {
             Inbound::ToolOnly
         } else {
             Inbound::Invalid("invalid client request frame".into())
         };
     };
-    if exceeds_integer_limit(text) {
-        return Inbound::IntegerLimit;
-    }
     if fields.contains_key("call_id") {
         let result = decode_fields(&fields, &["type", "call_id", "result", "is_error"])
             .and_then(|fields| serde_json::from_value::<ToolResult>(Value::Object(fields)));
@@ -494,13 +440,13 @@ pub(super) fn decode(text: &str, tool_only: bool) -> Inbound {
         return Inbound::Invalid("invalid client request frame".into());
     };
     if let Some(media) = fields.get("media") {
-        let media = serde_json::from_str::<Option<Vec<HashMap<String, &RawValue>>>>(media.get())
-            .and_then(|items| {
+        let media =
+            serde_json::from_str::<Option<Vec<RawObject<'_>>>>(media.get()).and_then(|items| {
                 items
                     .map(|items| {
                         items
                             .iter()
-                            .map(|fields| {
+                            .map(|RawObject(fields)| {
                                 decode_fields(
                                     fields,
                                     &["id", "mime", "bytes", "width", "height", "name"],
@@ -538,52 +484,6 @@ pub(super) fn decode(text: &str, tool_only: bool) -> Inbound {
         None => true,
     };
     client_request(Value::Object(request), valid_content)
-}
-
-fn exceeds_integer_limit(text: &str) -> bool {
-    // CPython 3.12 json.loads uses the interpreter's decimal integer conversion limit.
-    const MAX_INTEGER_DIGITS: usize = 4300;
-    if text.len() <= MAX_INTEGER_DIGITS {
-        return false;
-    }
-    let mut remaining = text.as_bytes();
-    while let Some((&byte, rest)) = remaining.split_first() {
-        remaining = rest;
-        match byte {
-            b'"' => {
-                while let Some(index) = memchr::memchr2(b'"', b'\\', remaining) {
-                    if remaining[index] == b'"' {
-                        remaining = &remaining[index + 1..];
-                        break;
-                    }
-                    remaining = &remaining[index + 2..];
-                }
-            }
-            b'-' | b'0'..=b'9' => {
-                let digits = remaining
-                    .iter()
-                    .take_while(|value| value.is_ascii_digit())
-                    .count();
-                remaining = &remaining[digits..];
-                if remaining
-                    .first()
-                    .is_some_and(|value| matches!(value, b'.' | b'e' | b'E'))
-                {
-                    let len = remaining
-                        .iter()
-                        .take_while(|value| {
-                            matches!(value, b'.' | b'e' | b'E' | b'+' | b'-' | b'0'..=b'9')
-                        })
-                        .count();
-                    remaining = &remaining[len..];
-                } else if digits + usize::from(byte != b'-') > MAX_INTEGER_DIGITS {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
 }
 
 fn decode_fields(
@@ -624,3 +524,6 @@ fn client_request(payload: Value, valid_content: bool) -> Inbound {
         _ => Inbound::Invalid("invalid client request frame".into()),
     }
 }
+
+#[cfg(test)]
+mod tests;
