@@ -1,3 +1,5 @@
+use std::{future::Future, pin::Pin};
+
 use super::{CancellationToken, Document, ErrorKind, GatewayError, Result, ResultStream};
 
 #[derive(Clone, Debug)]
@@ -38,6 +40,15 @@ pub struct EventSubscription {
     pub events: ResultStream<Event>,
 }
 
+/// A bounded wait for the selected connection instances to flush an event to their sockets.
+pub type DeliveryFence = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+
+/// Limit of one reassembled event in the BASE client, distinct from a WebSocket frame limit.
+pub const WS_EVENT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Internal routing metadata excluded from the WebSocket projection.
+pub(crate) const DELIVERY_FENCE: &str = "_wing_delivery_fence";
+
 pub trait ConnectionRegistry: EventSink {
     fn lookup(&self, client_id: &str) -> Result<Connection>;
     fn authorize_list(&self, client_id: &str, token: &str) -> Result<Connection>;
@@ -56,6 +67,23 @@ pub trait ConnectionRegistry: EventSink {
         Err(GatewayError::new(
             ErrorKind::Unavailable,
             "initial session frame admission is unavailable",
+        ))
+    }
+
+    /// Register against the exact filtered recipients before publishing this event.
+    /// Drop the returned fence on cancellation. No socket I/O happens at registration.
+    fn fence_delivery(
+        &self,
+        _event: &mut Event,
+        recipients: &[ConnectionKey],
+        _deadline: tokio::time::Instant,
+    ) -> Result<DeliveryFence> {
+        if recipients.is_empty() {
+            return Ok(Box::pin(async { Ok(()) }));
+        }
+        Err(GatewayError::new(
+            ErrorKind::Unavailable,
+            "WebSocket delivery fences are unavailable",
         ))
     }
 

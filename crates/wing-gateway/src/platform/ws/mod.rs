@@ -31,6 +31,7 @@ use crate::boundary::{CancellationToken, Result, session::SessionPort, tools::To
 use super::policy::AuthorizedUpgrade;
 
 mod connection;
+mod delivery;
 mod io;
 mod queue;
 mod registry;
@@ -88,6 +89,8 @@ struct Transport {
     metrics: Option<Arc<crate::services::ops::Metrics>>,
     registry: Arc<Registry>,
     encode: Arc<Semaphore>,
+    live_encode: Arc<Semaphore>,
+    tool_encode: Arc<Semaphore>,
     decode: Arc<Semaphore>,
     limits: Limits,
     reuse_request_policy: bool,
@@ -151,6 +154,8 @@ fn mount(
         metrics,
         registry,
         encode: Arc::new(Semaphore::new(2)),
+        live_encode: Arc::new(Semaphore::new(1)),
+        tool_encode: Arc::new(Semaphore::new(1)),
         decode: Arc::new(Semaphore::new(2)),
         limits,
         reuse_request_policy,
