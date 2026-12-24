@@ -1,5 +1,6 @@
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeSet, HashSet, VecDeque},
+    ops::Deref,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -34,14 +35,11 @@ use super::{
 };
 use crate::session::{
     api::SessionListChange,
-    http::budget::event_resident_bytes_bounded,
     wake_write::{Attempt, WakeWrite},
 };
 
 const RECENT_IDS: usize = 1024;
 const STREAM_CHUNK_BYTES: usize = 32 * 1024;
-const INLINE_EVENT_VISITS: usize = 128;
-const INLINE_SNAPSHOT_BYTES: usize = 16 * 1024;
 pub(super) const UNCONFIRMED_TURN: &str = "error_during_execution";
 
 pub(super) type ListHub = Hub<SessionListChange, ()>;
@@ -78,8 +76,7 @@ pub(super) struct State {
     pub(super) pending: IndexMap<String, Arc<Document>>,
     pending_inputs: IndexMap<String, PendingInput>,
     pub(super) preparing: Vec<String>,
-    pub(super) steering: bool,
-    pub(super) steer_rejection: Option<(ErrorKind, String)>,
+    pub(super) steer_batch: Option<SteerReceipt>,
     admitting: IndexSet<String>,
     pub(super) history_cut: Option<Option<String>>,
     pub(super) sanitize_history: bool,
@@ -91,11 +88,11 @@ pub(super) struct State {
     pub(super) asks: IndexSet<String>,
     pub(super) text: StreamText,
     pub(super) reasoning: StreamText,
-    pub(super) assistant: Option<Arc<AssistantDraft>>,
+    pub(super) assistant: Option<Arc<Event>>,
     pub(super) tools: IndexMap<Arc<str>, ToolDraft>,
     pub(super) timings: Document,
     timing_started: IndexMap<String, TimingClock>,
-    pub(super) stats: Arc<Document>,
+    pub(super) stats: Stats,
     pub(super) draft_reset: u64,
     pub(super) usage: Document,
     pub(super) dirty: bool,
@@ -183,8 +180,7 @@ impl State {
             pending: IndexMap::new(),
             pending_inputs: IndexMap::new(),
             preparing: Vec::new(),
-            steering: false,
-            steer_rejection: None,
+            steer_batch: None,
             admitting: IndexSet::new(),
             history_cut: None,
             sanitize_history: false,
@@ -200,7 +196,7 @@ impl State {
             tools: IndexMap::new(),
             timings: Document::new(),
             timing_started: IndexMap::new(),
-            stats: Arc::default(),
+            stats: Stats::default(),
             draft_reset: 0,
             usage,
             dirty: false,
@@ -223,13 +219,6 @@ impl State {
     }
 
     fn observe_tool(&mut self, event: &Arc<Event>, id: Arc<str>) {
-        if self
-            .assistant
-            .as_ref()
-            .is_some_and(|draft| draft.tools.contains(&id))
-        {
-            return;
-        }
         let draft = self.tools.entry(id).or_default();
         if str_field(&event.fields, "tool_name").is_some() {
             draft.name = Some(event.clone());
@@ -281,6 +270,10 @@ impl State {
         if self.recent.contains(request_id)
             || self.pending.contains_key(request_id)
             || self.admitting.contains(request_id)
+            || self
+                .steer_batch
+                .as_ref()
+                .is_some_and(|batch| batch.confirmed.contains(request_id))
         {
             return Err(error(
                 ErrorKind::InvalidInput,
@@ -358,8 +351,6 @@ impl State {
 
     fn take_batch(&mut self) -> Vec<InboundMessage> {
         self.draft_reset = 0;
-        self.steering = false;
-        self.steer_rejection = None;
         let messages: Vec<_> = self.queue.drain(..).collect();
         self.preparing = messages
             .iter()
@@ -370,10 +361,10 @@ impl State {
 
     pub(super) fn commit_preparing(&mut self) {
         let ids = std::mem::take(&mut self.preparing);
-        for id in &ids {
-            self.settle_pending(id, Ok(()));
+        if let Some(batch) = &mut self.steer_batch {
+            batch.confirmed.extend(ids.iter().cloned());
         }
-        self.remember(ids);
+        self.settle_confirmed_inputs(ids);
     }
 
     pub(super) fn begin_wake_writes(&self, ids: &[String]) -> Vec<Attempt> {
@@ -391,10 +382,24 @@ impl State {
     }
 
     pub(super) fn commit_confirmed_inputs(&mut self, ids: Vec<String>) {
+        if !ids.is_empty() && !self.preparing.is_empty() {
+            let confirmed: HashSet<&str> = ids.iter().map(String::as_str).collect();
+            if let Some(batch) = &mut self.steer_batch {
+                batch.confirmed.extend(
+                    self.preparing
+                        .extract_if(.., |id| confirmed.contains(id.as_str())),
+                );
+            } else {
+                self.preparing.retain(|id| !confirmed.contains(id.as_str()));
+            }
+        }
+        self.settle_confirmed_inputs(ids);
+    }
+
+    fn settle_confirmed_inputs(&mut self, ids: Vec<String>) {
         for id in &ids {
             self.settle_pending(id, Ok(()));
         }
-        self.preparing.retain(|id| !ids.contains(id));
         self.remember(ids);
     }
 
@@ -531,9 +536,33 @@ impl State {
     }
 }
 
-pub(super) struct AssistantDraft {
-    pub(super) event: Arc<Event>,
-    tools: BTreeSet<Arc<str>>,
+#[derive(Clone)]
+pub(super) enum Stats {
+    Document(Arc<Document>),
+    Published(Arc<Event>),
+}
+
+impl From<Document> for Stats {
+    fn from(value: Document) -> Self {
+        Self::Document(Arc::new(value))
+    }
+}
+
+impl Default for Stats {
+    fn default() -> Self {
+        Document::new().into()
+    }
+}
+
+impl Deref for Stats {
+    type Target = Document;
+
+    fn deref(&self) -> &Document {
+        match self {
+            Self::Document(fields) => fields,
+            Self::Published(event) => &event.fields,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -710,9 +739,17 @@ impl Drop for InputClaim {
     }
 }
 
+pub(super) struct SteerReceipt {
+    pub(super) id: uuid::Uuid,
+    pub(super) rejection: Option<(ErrorKind, String)>,
+    // Durability and RID ownership stay with this reservation until its handle settles.
+    confirmed: HashSet<String>,
+}
+
 struct Inbox(Arc<Mutex<State>>);
 struct Batch {
     state: Arc<Mutex<State>>,
+    id: uuid::Uuid,
     messages: Vec<InboundMessage>,
     settled: bool,
 }
@@ -735,17 +772,23 @@ impl Inbox {
                 "steer turn is no longer active",
             ));
         }
-        if !state.preparing.is_empty() {
+        if state.steer_batch.is_some() || !state.preparing.is_empty() {
             return Err(error(
                 ErrorKind::Conflict,
                 "an input batch is already in preparation",
             ));
         }
         let messages = state.take_batch();
-        state.steering = !messages.is_empty();
         Ok((!messages.is_empty()).then(|| {
+            let id = uuid::Uuid::new_v4();
+            state.steer_batch = Some(SteerReceipt {
+                id,
+                rejection: None,
+                confirmed: HashSet::new(),
+            });
             Box::new(Batch {
                 state: self.0.clone(),
+                id,
                 messages,
                 settled: false,
             }) as Box<dyn SteerBatch>
@@ -756,15 +799,18 @@ impl Inbox {
 impl Batch {
     fn finish(&mut self, disposition: SteerDisposition) -> Result<()> {
         let mut state = self.state.lock().unwrap();
-        let committed = self
-            .messages
-            .iter()
-            .filter(|message| state.recent.contains(&message.context.request_id))
-            .count();
-        state.steering = false;
-        let rejection = state.steer_rejection.take();
+        self.settled = true;
+        let receipt = state
+            .steer_batch
+            .take_if(|batch| batch.id == self.id)
+            .ok_or_else(|| {
+                error(
+                    ErrorKind::WriteUncertain,
+                    "steer input receipt lost its reservation",
+                )
+            })?;
+        let committed = receipt.confirmed.len();
         if committed == self.messages.len() {
-            self.settled = true;
             return if disposition == SteerDisposition::Committed {
                 Ok(())
             } else {
@@ -776,13 +822,12 @@ impl Batch {
         }
         if disposition == SteerDisposition::Committed || committed != 0 {
             state.fenced = true;
-            self.settled = true;
             return Err(error(
                 ErrorKind::WriteUncertain,
                 "steer input has no observed commit",
             ));
         }
-        let proven_rejection = rejection.filter(|(kind, _)| {
+        let proven_rejection = receipt.rejection.filter(|(kind, _)| {
             !state.fenced
                 && (disposition == SteerDisposition::Uncertain
                     || disposition == SteerDisposition::Retry
@@ -794,7 +839,6 @@ impl Batch {
                 active.prepend_preparing(dropped);
                 active.steer_terminal_error = Some(rejection);
             }
-            self.settled = true;
             return Ok(());
         }
         match disposition {
@@ -842,7 +886,6 @@ impl Batch {
             }
             SteerDisposition::Uncertain => state.fenced = true,
         }
-        self.settled = true;
         Ok(())
     }
 }
@@ -871,10 +914,10 @@ impl Drop for Batch {
     fn drop(&mut self) {
         if !self.settled {
             let mut state = self.state.lock().unwrap();
-            if self
-                .messages
-                .iter()
-                .any(|message| !state.recent.contains(&message.context.request_id))
+            if state
+                .steer_batch
+                .take_if(|batch| batch.id == self.id)
+                .is_some_and(|batch| batch.confirmed.len() != self.messages.len())
             {
                 state.fenced = true;
             }
@@ -1075,17 +1118,6 @@ impl Bus {
     }
 }
 
-fn prepare_event<T: Send>(work: impl FnOnce() -> T + Send) -> Result<T> {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            Ok(tokio::task::block_in_place(work))
-        }
-        Ok(_) => std::thread::scope(|scope| scope.spawn(work).join())
-            .map_err(|_| error(ErrorKind::Internal, "session event preparation failed")),
-        Err(_) => Ok(work()),
-    }
-}
-
 #[cfg(test)]
 fn json_string_bytes(text: &str) -> usize {
     text.bytes().fold(2, |size, byte| {
@@ -1095,70 +1127,6 @@ fn json_string_bytes(text: &str) -> usize {
             _ => 1,
         }
     })
-}
-
-enum SnapshotChange {
-    None,
-    Tool(Arc<str>),
-    Assistant(Option<Arc<AssistantDraft>>),
-    Stats(Arc<Document>),
-}
-
-impl Bus {
-    fn prepare_snapshot(&self, event: &Arc<Event>) -> Result<SnapshotChange> {
-        let prepare = || match event.kind.as_str() {
-            "tool_call" | "tool_call_stream" => str_field(&event.fields, "tool_call_id")
-                .map(|id| SnapshotChange::Tool(Arc::from(id)))
-                .unwrap_or(SnapshotChange::None),
-            "assistant_turn" => {
-                let tools: BTreeSet<Arc<str>> = event
-                    .fields
-                    .get("content_blocks")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
-                    .filter_map(|block| block.get("id").and_then(Value::as_str).map(Arc::from))
-                    .collect();
-                SnapshotChange::Assistant((!tools.is_empty()).then(|| {
-                    Arc::new(AssistantDraft {
-                        event: event.clone(),
-                        tools,
-                    })
-                }))
-            }
-            "context_stats" => SnapshotChange::Stats(Arc::new(event.fields.clone())),
-            _ => SnapshotChange::None,
-        };
-        if !matches!(
-            event.kind.as_str(),
-            "tool_call" | "tool_call_stream" | "assistant_turn" | "context_stats"
-        ) {
-            return Ok(SnapshotChange::None);
-        }
-        if event.kind == "assistant_turn"
-            && event
-                .fields
-                .get("content_blocks")
-                .and_then(Value::as_array)
-                .is_some_and(|blocks| {
-                    blocks.len() <= INLINE_EVENT_VISITS
-                        && !blocks.iter().any(|block| {
-                            block.get("type").and_then(Value::as_str) == Some("tool_use")
-                        })
-                })
-        {
-            return Ok(SnapshotChange::Assistant(None));
-        }
-        if matches!(
-            event_resident_bytes_bounded(event, INLINE_SNAPSHOT_BYTES, INLINE_EVENT_VISITS),
-            Ok(Some(_))
-        ) {
-            Ok(prepare())
-        } else {
-            prepare_event(prepare)
-        }
-    }
 }
 
 pub(super) struct AsideEvents {
@@ -1227,7 +1195,6 @@ impl Bus {
     ) -> Result<Option<DeliveryFence>> {
         event.session_id = Some(self.id.clone());
         let event = Arc::new(event);
-        let snapshot = self.prepare_snapshot(&event)?;
         let mut ask_epoch = (event.kind == "ask").then(|| self.ask_epoch.lock().unwrap());
         let mut state = self.state.lock().unwrap();
         state.touched = Instant::now();
@@ -1266,23 +1233,23 @@ impl Bus {
             }
             state.asks.insert(id.into());
         }
-        match snapshot {
-            SnapshotChange::None => {}
-            SnapshotChange::Tool(id) => state.observe_tool(&event, id),
-            SnapshotChange::Assistant(draft) => {
-                state.clear_stream();
-                if let Some(draft) = draft
-                    && state
-                        .active
-                        .as_ref()
-                        .is_some_and(|active| active.request == event.request_id)
-                {
-                    state.assistant = Some(draft);
+        match event.kind.as_str() {
+            "tool_call" | "tool_call_stream" => {
+                if let Some(id) = str_field(&event.fields, "tool_call_id") {
+                    state.observe_tool(&event, Arc::from(id));
                 }
             }
-            SnapshotChange::Stats(stats) => state.stats = stats,
-        }
-        match event.kind.as_str() {
+            "assistant_turn" => {
+                state.clear_stream();
+                if state
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.request == event.request_id)
+                {
+                    state.assistant = Some(event.clone());
+                }
+            }
+            "context_stats" => state.stats = Stats::Published(event.clone()),
             "ask_settled" => {
                 if let Some(ops) = &self.ops
                     && let Some(settlement) = str_field(&event.fields, "state")

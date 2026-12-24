@@ -85,14 +85,29 @@ pub(super) async fn clone_event(event: Arc<Event>) -> Result<Event> {
 }
 
 async fn copy<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(work)
+    super::projection::settle(move || Ok(work()))
         .await
-        .map_err(|_| error(ErrorKind::Internal, "session event copy failed"))
+        .map_err(|mut err| {
+            err.detail = format!("session event copy failed: {}", err.detail);
+            err
+        })
 }
 
-async fn take_item<T: Queued>(value: Arc<T>) -> Result<T::Output> {
+async fn take_item<T: Queued>(
+    value: Arc<T>,
+    #[cfg(test)] copy_gate: &Mutex<Option<super::tests::BlockingGate>>,
+) -> Result<T::Output> {
     if value.needs_offload(Arc::strong_count(&value) > 1) {
-        return copy(move || Arc::unwrap_or_clone(value).into_output()).await;
+        #[cfg(test)]
+        let gate = copy_gate.lock().unwrap().take();
+        return copy(move || {
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                gate.wait();
+            }
+            Arc::unwrap_or_clone(value).into_output()
+        })
+        .await;
     }
     Ok(Arc::unwrap_or_clone(value).into_output())
 }
@@ -108,6 +123,8 @@ type Subscribers<T, F> = Mutex<HashMap<uuid::Uuid, Subscriber<T, F>>>;
 
 pub(super) struct Hub<T, F> {
     members: Arc<Subscribers<T, F>>,
+    #[cfg(test)]
+    pub(super) copy_gate: Arc<Mutex<Option<super::tests::BlockingGate>>>,
     closed: AtomicBool,
     list_reset: OnceLock<Arc<Mutex<CancellationToken>>>,
 }
@@ -116,6 +133,8 @@ impl<T, F> Default for Hub<T, F> {
     fn default() -> Self {
         Self {
             members: Arc::default(),
+            #[cfg(test)]
+            copy_gate: Arc::default(),
             closed: AtomicBool::default(),
             list_reset: OnceLock::new(),
         }
@@ -166,6 +185,8 @@ impl<T: Queued, F: Send + 'static> Hub<T, F> {
                 failure: failure.clone(),
             },
         );
+        #[cfg(test)]
+        let copy_gate = self.copy_gate.clone();
         Ok(Box::pin(async_stream::stream! {
             let _lifetime = lifetime;
             loop {
@@ -180,7 +201,7 @@ impl<T: Queued, F: Send + 'static> Hub<T, F> {
                 let value = tokio::select! {
                     biased;
                     () = cancel.cancelled() => break,
-                    value = take_item(item) => value,
+                    value = take_item(item, #[cfg(test)] &copy_gate) => value,
                 };
                 if failure.get().is_some() { break; }
                 yield value;
@@ -232,6 +253,7 @@ impl<T: Queued, F: Send + 'static> Hub<T, F> {
         self.members.lock().unwrap().retain(|_, member| {
             if accepts(&member.filter) {
                 let _ = member.failure.set((kind, detail.into()));
+                member.cancel.cancel();
                 false
             } else {
                 true

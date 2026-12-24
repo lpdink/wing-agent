@@ -727,7 +727,7 @@ impl Core {
                 }
             }
             if let Some(stats) = stats {
-                state.lock().unwrap().stats = Arc::new(stats);
+                state.lock().unwrap().stats = stats.into();
             }
         }
         let live = Arc::new(Live {

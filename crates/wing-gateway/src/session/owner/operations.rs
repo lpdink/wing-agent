@@ -2287,7 +2287,7 @@ impl Core {
             })
             .await
             {
-                live.state.lock().unwrap().stats = Arc::new(stats);
+                live.state.lock().unwrap().stats = stats.into();
             }
             return aux_failure.map_or(Ok(Some(draft)), Err);
         }
@@ -2309,7 +2309,7 @@ impl Core {
         match refresh {
             Ok((events, stats)) => {
                 let mut state = live.state.lock().unwrap();
-                state.stats = Arc::new(stats);
+                state.stats = stats.into();
                 for event in events {
                     live.bus.send_prepared(&Audience::Session, event);
                 }
@@ -2431,7 +2431,7 @@ impl Core {
                     false,
                 ));
                 let mut state = live.state.lock().unwrap();
-                state.stats = Arc::new(stats);
+                state.stats = stats.into();
                 live.bus.send_prepared(&Audience::Session, outbound);
             }
         }

@@ -3492,3 +3492,152 @@ async fn independent_interrupt_jobs_enter_past_old_control_quota() {
     assert_eq!(live.state.lock().unwrap().idle_interrupts, 0);
     owner.shutdown().await.unwrap();
 }
+
+mod steer_batch;
+
+#[test]
+fn subscription_copy_does_not_hold_up_owner_append_or_peer_tool() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(subscription_copy_progress());
+}
+
+async fn subscription_copy_progress() {
+    let f = Real::open().await;
+    let owner = f.owner(f.agents.clone());
+    let id = "slow-copy";
+    owner.create(create(id), &f.cancel).await.unwrap();
+    let peer_id = "copy-peer-tool";
+    let mut request = create(peer_id);
+    request.agent = Some(AgentOverrides {
+        tools: Some(vec!["AskUserQuestion".into()]),
+        ..Default::default()
+    });
+    owner.create(request, &f.cancel).await.unwrap();
+    let mut peer = f.sub(&owner, peer_id).await;
+    let live = owner.core.live(id).unwrap();
+    let mut slow = f.sub(&owner, id).await;
+    let mut quick = f.sub(&owner, id).await;
+    take(&mut slow, "context_stats").await;
+    take(&mut quick, "context_stats").await;
+    let (blocking, blocking_entered, blocking_release) = BlockingGate::new();
+    let blocking = tokio::task::spawn_blocking(move || blocking.wait());
+    bounded(blocking_entered).await.unwrap();
+    let (gate, entered, release) = BlockingGate::new();
+    *live.bus.subscribers.copy_gate.lock().unwrap() = Some(gate);
+    let text = "s".repeat(1024 * 1024);
+    let allocation = text.as_ptr();
+    let stats = [
+        ("message_count".into(), 41.into()),
+        (
+            "system_prompt_parts".into(),
+            Value::Array(vec![Value::String(text)]),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    live.bus
+        .publish(
+            Audience::Session,
+            event(id, "big-stats", "context_stats", stats, false),
+        )
+        .unwrap();
+    assert_eq!(
+        live.state.lock().unwrap().stats["system_prompt_parts"][0]
+            .as_str()
+            .unwrap()
+            .as_ptr(),
+        allocation
+    );
+    let mut first = Box::pin(slow.events.next());
+    assert!(futures_util::poll!(&mut first).is_pending());
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("copy must start while the Tokio blocking worker is held")
+        .unwrap();
+    println!("subscriber copy entered with the default Tokio blocking worker still held");
+    let row =
+        object(json!({"uuid":"published-during-copy","role":"user","content":"same SID append"}));
+    bounded(live.log.append(vec![row], &f.cancel))
+        .await
+        .unwrap();
+    let mut cut = f.sub(&owner, id).await;
+    assert_eq!(
+        take(&mut cut, "sync_session").await.fields["messages"][0]["content"],
+        "same SID append"
+    );
+    assert!(futures_util::poll!(&mut first).is_pending());
+    println!("same SID confirmed append and new replay completed while both gates were held");
+    blocking_release.send(()).unwrap();
+    blocking.await.unwrap();
+    f.provider
+        .0
+        .lock()
+        .unwrap()
+        .extend([Script::Ask, Script::Text("peer reply")]);
+    owner
+        .post(input(peer_id, "peer", "peer ask"), &f.cancel)
+        .await
+        .unwrap();
+    let ask = take(&mut peer, "ask").await;
+    assert_eq!(ask.fields["tool_call_id"], "ask-real");
+    let mut answer = input(peer_id, "answer", "yes");
+    answer.tool_call_id = Some("ask-real".into());
+    owner.post(answer, &f.cancel).await.unwrap();
+    assert_eq!(take(&mut peer, "done").await.request_id, "peer");
+    println!("peer Ask, answer and done completed before releasing the slow subscription copy");
+    assert!(futures_util::poll!(&mut first).is_pending());
+    live.bus
+        .publish(
+            Audience::Session,
+            event(
+                id,
+                "after",
+                "text",
+                object(json!({"content":"tail"})),
+                false,
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        take(&mut quick, "context_stats").await.request_id,
+        "big-stats"
+    );
+    assert_eq!(take(&mut quick, "text").await.fields["content"], "tail");
+    release.send(()).unwrap();
+    assert_eq!(
+        bounded(first).await.unwrap().unwrap().request_id,
+        "big-stats"
+    );
+    assert_eq!(take(&mut slow, "text").await.fields["content"], "tail");
+    let (gate, entered, release) = BlockingGate::new();
+    *live.bus.subscribers.copy_gate.lock().unwrap() = Some(gate);
+    live.bus
+        .publish(
+            Audience::Session,
+            event(
+                id,
+                "lost",
+                "text",
+                object(json!({"content":"x".repeat(1024*1024)})),
+                false,
+            ),
+        )
+        .unwrap();
+    let mut interrupted = Box::pin(slow.events.next());
+    assert!(futures_util::poll!(&mut interrupted).is_pending());
+    bounded(entered).await.unwrap();
+    live.bus
+        .subscribers
+        .fail(ErrorKind::HistoryChanged, "test cut retired");
+    let failure = bounded(interrupted).await.unwrap().unwrap_err();
+    assert_eq!(failure.kind, ErrorKind::HistoryChanged);
+    assert_eq!(failure.detail, "test cut retired");
+    assert!(slow.events.next().await.is_none());
+    release.send(()).unwrap();
+    owner.shutdown().await.unwrap();
+    f.close().await;
+}

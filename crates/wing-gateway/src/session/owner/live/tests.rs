@@ -172,6 +172,101 @@ async fn inbox_keeps_all_inputs_past_local_and_process_limits_through_retry_and_
     }
 }
 
+#[tokio::test]
+async fn durable_steer_drop_releases_evicted_rids_only_after_its_receipt() {
+    let owner = state();
+    let cancel = CancellationToken::new();
+    let ids: Vec<_> = (0..=RECENT_IDS)
+        .map(|index| format!("batch-{index}"))
+        .collect();
+    for id in &ids {
+        enqueue(&owner, id);
+    }
+    let (reply, response) = oneshot::channel();
+    let wake_cancel = cancel.child_token();
+    owner.lock().unwrap().pending_inputs[&ids[0]].wake = Some(WakeInput {
+        write: None,
+        cancel: wake_cancel.clone(),
+        reply,
+    });
+    let mut inbox = Inbox(owner.clone());
+    let batch = inbox.try_reserve(&cancel).await.unwrap().unwrap();
+    wake_cancel.cancel();
+    {
+        let mut state = owner.lock().unwrap();
+        assert!(!state.cancel_queued_wake(&ids[0]));
+        state.commit_confirmed_inputs(ids.clone());
+        assert_eq!(state.recent.len(), RECENT_IDS);
+        assert!(!state.recent.contains(&ids[0]));
+        assert_eq!(
+            state.check_request_id(&ids[0]).unwrap_err().kind,
+            ErrorKind::InvalidInput
+        );
+        assert!(state.pending.is_empty());
+    }
+    assert_eq!(
+        inbox.try_reserve(&cancel).await.err().unwrap().kind,
+        ErrorKind::Conflict
+    );
+    response.await.unwrap().unwrap();
+    drop(batch);
+    let state = owner.lock().unwrap();
+    assert!(state.require_open().is_ok());
+    assert!(state.check_request_id(&ids[0]).is_ok());
+    assert!(state.check_request_id(&ids[1]).is_err());
+}
+
+#[tokio::test]
+async fn partial_and_unknown_steer_settlement_fence_unconfirmed_inputs_without_retry() {
+    for disposition in [SteerDisposition::Retry, SteerDisposition::Uncertain] {
+        let owner = state();
+        let cancel = CancellationToken::new();
+        enqueue(&owner, "first");
+        enqueue(&owner, "second");
+        let (reply, mut response) = oneshot::channel();
+        owner.lock().unwrap().pending_inputs["second"].wake = Some(WakeInput {
+            write: None,
+            cancel: cancel.child_token(),
+            reply,
+        });
+        let mut inbox = Inbox(owner.clone());
+        let batch = inbox.try_reserve(&cancel).await.unwrap().unwrap();
+        if disposition == SteerDisposition::Retry {
+            owner
+                .lock()
+                .unwrap()
+                .commit_confirmed_inputs(vec!["first".into()]);
+            assert_eq!(
+                batch.settle(disposition).await.unwrap_err().kind,
+                ErrorKind::WriteUncertain
+            );
+        } else {
+            batch.settle(disposition).await.unwrap();
+        }
+        let mut state = owner.lock().unwrap();
+        assert!(state.fenced);
+        assert!(state.queue.is_empty());
+        assert!(!state.recent.contains("second"));
+        assert_eq!(
+            state.recent.contains("first"),
+            disposition == SteerDisposition::Retry
+        );
+        assert!(state.pending.contains_key("second"));
+        assert!(matches!(
+            response.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        state.settle_pending(
+            "second",
+            Err(error(ErrorKind::WriteUncertain, "unconfirmed write")),
+        );
+        assert_eq!(
+            response.try_recv().unwrap().unwrap_err().kind,
+            ErrorKind::WriteUncertain
+        );
+    }
+}
+
 #[test]
 fn bash_clock_snapshot_advances_and_removes_only_the_finishing_call() {
     let state = state();
@@ -296,25 +391,8 @@ fn pressure_bus(id: &str) -> (Arc<Bus>, mpsc::UnboundedReceiver<WakeHandoff>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn session_event_preparation_enters_past_old_worker_and_waiter_counts() {
+async fn session_event_publication_keeps_complete_shared_snapshot_and_event_order() {
     use futures_util::StreamExt;
-    let mut jobs = Vec::new();
-    let mut releases = Vec::new();
-    for _ in 0..19 {
-        let (started, entered) = tokio::sync::oneshot::channel();
-        let (release, finish) = std::sync::mpsc::channel();
-        jobs.push(tokio::spawn(async move {
-            prepare_event(move || {
-                started.send(()).unwrap();
-                finish.recv_timeout(Duration::from_secs(15)).unwrap();
-            })
-        }));
-        tokio::time::timeout(Duration::from_secs(2), entered)
-            .await
-            .unwrap()
-            .unwrap();
-        releases.push(release);
-    }
     let (large_tool, _) = pressure_bus("large-tool");
     let waiting = tokio::spawn(async move {
         let args = json!({"tree":vec![json!({"key":[1, 2, 3]}); 4096]});
@@ -374,6 +452,12 @@ async fn session_event_preparation_enters_past_old_worker_and_waiter_counts() {
             json!({"tool_call_id":"choice","questions":[{"question":"Choose?"}]}),
         )
         .unwrap();
+        emit(
+            "context_stats",
+            json!({"system_prompt_parts":["s".repeat(1024 * 1024)],"message_count":42}),
+        )
+        .unwrap();
+        emit("tool_call", json!({"tool_call_id":"choice","tool_name":"stale duplicate","tool_args":{"color":"red"}})).unwrap();
         let reply = "abc\"雪".repeat(620_000);
         one.publish(
             Audience::Session,
@@ -414,17 +498,34 @@ async fn session_event_preparation_enters_past_old_worker_and_waiter_counts() {
             args
         );
         assert_eq!(events[0].fields["uncommitted"]["content"], "Choose");
+        assert_eq!(
+            events[0].fields["uncommitted"]["tool_calls"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(events[2].fields["message_count"], 42);
+        assert_eq!(
+            events[2].fields["system_prompt_parts"][0]
+                .as_str()
+                .unwrap()
+                .len(),
+            1024 * 1024
+        );
     });
-    let result = tokio::time::timeout(Duration::from_secs(2), producer).await;
-    for release in releases {
-        release.send(()).unwrap();
-    }
-    result.unwrap().unwrap();
-    for job in jobs {
-        job.await.unwrap().unwrap();
-    }
+    tokio::time::timeout(Duration::from_secs(5), producer)
+        .await
+        .unwrap()
+        .unwrap();
     waiting.await.unwrap();
-    for kind in ["assistant_turn", "tool_call", "ask"] {
+    for kind in [
+        "assistant_turn",
+        "tool_call",
+        "ask",
+        "context_stats",
+        "tool_call",
+    ] {
         let Delivery::Event(event) = existing.next().await.unwrap().unwrap() else {
             panic!("expected live event");
         };
