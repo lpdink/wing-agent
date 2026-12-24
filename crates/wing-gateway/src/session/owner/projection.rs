@@ -285,7 +285,7 @@ impl Snapshot {
             .values()
             .fold(0usize, |total, (_, bytes)| total.saturating_add(*bytes));
         let text = state.text.len().saturating_add(state.reasoning.len());
-        if state.snapshot_overflow || pending.saturating_add(text) > MAX_SNAPSHOT_BYTES {
+        if pending.saturating_add(text) > MAX_SNAPSHOT_BYTES {
             return Err(projection_size());
         }
         Ok(Self::capture(state))

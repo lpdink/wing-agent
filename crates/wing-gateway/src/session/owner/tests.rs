@@ -514,12 +514,14 @@ struct Factory {
     opens: AtomicUsize,
     closes: Arc<AtomicUsize>,
     panic_at_close: Mutex<Option<String>>,
+    close_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
 }
 struct TestAgent {
     owned: AgentSession,
     control: Arc<Control>,
     closes: Arc<AtomicUsize>,
     panic_at_close: bool,
+    close_barrier: Option<Arc<tokio::sync::Barrier>>,
 }
 struct Control {
     settings: Mutex<AgentSettings>,
@@ -541,6 +543,7 @@ impl AgentFactory for Factory {
             control,
             closes: self.closes.clone(),
             panic_at_close,
+            close_barrier: self.close_barrier.lock().unwrap().clone(),
         }))
     }
     async fn aside(&self, request: AsideRequest, cancel: CancellationToken) -> Result<Document> {
@@ -718,6 +721,9 @@ impl Agent for TestAgent {
         Ok(object(json!({"original_tokens":7,"compressed_tokens":3})))
     }
     async fn close(self: Box<Self>) -> Result<()> {
+        if let Some(barrier) = &self.close_barrier {
+            barrier.wait().await;
+        }
         self.closes.fetch_add(1, Ordering::Relaxed);
         assert!(!self.panic_at_close, "injected close panic");
         Ok(())
@@ -1043,36 +1049,20 @@ async fn ask_steer_backlog_interrupt_and_dropped_ids() {
         .await
         .unwrap();
     take(&mut watch, "ask").await;
-    for index in 0..64 {
-        f.send(
-            &sessions,
-            "ask-session",
-            &format!("queued-{index}"),
-            "queued",
-        )
-        .await
-        .unwrap();
+    let queued: Vec<_> = (0..66).map(|index| format!("queued-{index}")).collect();
+    for id in &queued {
+        f.send(&sessions, "ask-session", id, "queued")
+            .await
+            .unwrap();
+        assert_eq!(take(&mut watch, "delivered").await.request_id, *id);
         assert_eq!(
             take(&mut watch, "user_message_queued").await.request_id,
-            format!("queued-{index}")
+            *id
         );
     }
-    assert_eq!(
-        f.send(&sessions, "ask-session", "overflow", "queued")
-            .await
-            .unwrap_err()
-            .kind,
-        ErrorKind::Overloaded
-    );
     sessions.interrupt("ask-session", &f.cancel).await.unwrap();
     let interrupted = take(&mut watch, "interrupted").await;
-    assert_eq!(
-        interrupted.fields["dropped_request_ids"]
-            .as_array()
-            .unwrap()
-            .len(),
-        64
-    );
+    assert_eq!(interrupted.fields["dropped_request_ids"], json!(queued));
     assert_eq!(
         sessions
             .status("ask-session", &f.cancel)
@@ -1167,7 +1157,7 @@ async fn write_failure_retries_and_unknown_append_is_fenced() {
 }
 
 #[tokio::test]
-async fn backpressure_and_drop_detach_only_the_affected_subscriptions() {
+async fn slow_subscription_retains_order_and_drop_detaches_only_that_subscription() {
     let f = Fixture::new();
     let sessions = f.sessions();
     f.create(&sessions, "stream").await;
@@ -1189,10 +1179,11 @@ async fn backpressure_and_drop_detach_only_the_affected_subscriptions() {
         );
         assert_eq!(take(&mut healthy, "text").await.fields["index"], index);
     }
-    assert_eq!(
-        slow.events.next().await.unwrap().unwrap_err().kind,
-        ErrorKind::Lagged
-    );
+    for index in 0..160 {
+        assert_eq!(take(&mut slow, "text").await.fields["index"], index);
+    }
+    assert!(futures_util::poll!(slow.events.next()).is_pending());
+    drop(slow);
     assert_eq!(
         sessions
             .release("stream", &f.cancel)
@@ -1585,15 +1576,17 @@ async fn stream_cut_keeps_pending_tool_arguments_and_filters_only_live_events() 
         ErrorKind::Conflict
     );
     drop(quiet);
-    publish("text", object(json!({"content":"x".repeat(4*1024*1024)}))).unwrap();
-    assert_eq!(
-        sessions
-            .subscribe(watch(None), f.cancel.child_token())
-            .await
-            .err()
-            .unwrap()
-            .kind,
-        ErrorKind::Overloaded
+    let long = "x".repeat(4 * 1024 * 1024);
+    publish("text", object(json!({"content":long}))).unwrap();
+    publish("text", object(json!({"content":"tail"}))).unwrap();
+    let mut replay = sessions
+        .subscribe(watch(None), f.cancel.child_token())
+        .await
+        .unwrap();
+    let full = take(&mut replay, "sync_session").await;
+    assert!(
+        full.fields["uncommitted"]["content"].as_str()
+            == Some(&format!("partial included{long}tail"))
     );
     sessions.shutdown().await.unwrap();
 }
@@ -2167,4 +2160,20 @@ async fn archive_sweep_only_reopens_manual_prepared_moves_without_a_freeze() {
             .is_none()
     );
     disk.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_starts_all_session_closes_before_waiting_for_any_one() {
+    let f = Fixture::new();
+    let sessions = f.sessions();
+    *f.factory.close_barrier.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(18)));
+    for index in 0..18 {
+        f.create(&sessions, &format!("close-{index}")).await;
+    }
+    tokio::time::timeout(Duration::from_secs(5), sessions.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(f.factory.closes.load(Ordering::Relaxed), 18);
+    assert!(sessions.core.live.lock().unwrap().is_empty());
 }

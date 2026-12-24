@@ -206,7 +206,7 @@ impl Sessions {
         cancel: &CancellationToken,
     ) -> Result<()> {
         let context = context.clone();
-        self.admit(cancel, true, move |core, cancel| async move {
+        self.job(cancel, move |core, cancel| async move {
             let live = core.require_live(&context.session_id, &cancel).await?;
             let _gate = live.gate.lock(&cancel).await?;
             let generation = live.state.lock().unwrap().dream_generation;

@@ -68,16 +68,12 @@ pub(super) struct DreamAttachment {
 impl Sessions {
     pub fn install_dream(&self, port: Arc<dyn DreamBridge>) -> Result<()> {
         let _admission = self.core.admission.lock().unwrap();
-        let _requests = self
-            .core
-            .requests
-            .try_acquire_many(256)
-            .map_err(|_| error(ErrorKind::Conflict, "session requests already in flight"))?;
-        let _controls = self
-            .core
-            .controls
-            .try_acquire_many(64)
-            .map_err(|_| error(ErrorKind::Conflict, "session controls already in flight"))?;
+        if !self.core.jobs.is_empty() {
+            return Err(error(
+                ErrorKind::Conflict,
+                "session operations already in flight",
+            ));
+        }
         if self.core.stop.is_cancelled() || !self.core.live.lock().unwrap().is_empty() {
             return Err(error(
                 ErrorKind::Conflict,
