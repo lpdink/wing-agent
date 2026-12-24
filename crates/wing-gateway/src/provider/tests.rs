@@ -165,6 +165,7 @@ fn managed(snapshot: Arc<Snap>) -> Managed<dyn ModelProvider> {
 struct Reply {
     status: u16,
     content_type: &'static str,
+    interrupted: bool,
     location: Option<String>,
     chunks: Vec<Bytes>,
     after_first: Option<Arc<Notify>>,
@@ -176,16 +177,25 @@ impl Reply {
         Self {
             status: 200,
             content_type: "text/event-stream",
+            interrupted: false,
             location: None,
             chunks: chunks.into_iter().map(Bytes::from).collect(),
             after_first: None,
             before_headers: None,
         }
     }
+    fn interrupted(chunks: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            interrupted: true,
+            ..Self::sse(chunks)
+        }
+    }
+
     fn json(data: Value, status: u16) -> Self {
         Self {
             status,
             content_type: "application/json",
+            interrupted: false,
             location: None,
             chunks: vec![Bytes::from(data.to_string())],
             after_first: None,
@@ -242,6 +252,11 @@ impl Server {
                 for (index, chunk) in reply.chunks.into_iter().enumerate() {
                     if index == 1 && let Some(gate) = &reply.after_first { gate.notified().await; }
                     yield Ok::<_, std::io::Error>(chunk);
+                }
+                if reply.interrupted {
+                    // Flush the emitted prefix before closing the chunked HTTP body.
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    yield Err(std::io::Error::other("fixture interrupted response"));
                 }
             });
             let mut response = Response::builder();
@@ -696,9 +711,9 @@ async fn midstream_cancellation_preserves_snapshot_and_releases_connection() {
 
 #[tokio::test]
 async fn retry_resets_progress_after_partial_stream_and_reports_terminal_errors() {
-    let mut broken = Reply::sse([
+    let mut broken = Reply::interrupted([
         delta(json!({"content":"discarded"})),
-        event(json!({"error":{"type":"overloaded_error","message":SECRET}})),
+        ": interrupted after first delta\n\n".into(),
     ]);
     let broken_gate = Arc::new(Notify::new());
     broken.after_first = Some(broken_gate.clone());
@@ -1171,7 +1186,6 @@ async fn provider_uses_generation_eof_class_and_preserves_nonempty_usage() {
     );
     let mut discarded = delta(json!({"content":"prior attempt"}));
     discarded += &event(json!({"usage":{"prompt_tokens":100}}));
-    discarded += &event(json!({"error":{"type":"overloaded_error"}}));
     let usage = Reply::sse([
         delta(json!({"content":"kept"})),
         event(
@@ -1186,7 +1200,7 @@ async fn provider_uses_generation_eof_class_and_preserves_nonempty_usage() {
         broken,
         sync,
         usage,
-        Reply::sse([discarded]),
+        Reply::interrupted([discarded]),
         final_text("new"),
     ])
     .await;
@@ -1407,10 +1421,7 @@ async fn provider_consumer_cut_and_cancellation_settle_a_full_frame_queue() {
 #[tokio::test]
 async fn provider_cancel_during_retry_backoff_and_after_large_tool_finality() {
     let gate = Arc::new(Notify::new());
-    let arm = Reply::sse([
-        delta(json!({"content":"partial"})),
-        event(json!({"error":{"type":"overloaded_error"}})),
-    ]);
+    let arm = Reply::interrupted([delta(json!({"content":"partial"}))]);
     let tool_json = json!({"payload":"x".repeat(50_000)}).to_string();
     let mut eventual = Reply::sse([
         [delta(json!({"tool_calls":[{"id":"tool","function":{"name":"ReadFile","arguments":tool_json}}]})), stop("tool_calls")].concat(),

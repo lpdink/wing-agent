@@ -799,14 +799,15 @@ async fn read_only_retry_retains_tool_attempt_without_a_local_delta() {
             final_text("retried text"),
         ),
     ] {
-        let mut server = Server::start([
+        let interrupted = if protocol == Protocol::Anthropic {
             Reply::sse([
                 attempted,
                 event(json!({"type":"error","error":{"type":"overloaded_error"}})),
-            ]),
-            done,
-        ])
-        .await;
+            ])
+        } else {
+            Reply::interrupted([attempted])
+        };
+        let mut server = Server::start([interrupted, done]).await;
         let provider = managed(config(
             &server.url(""),
             protocol,

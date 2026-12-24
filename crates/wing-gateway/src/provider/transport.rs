@@ -1335,7 +1335,8 @@ fn parse_event(event: Event, anthropic: bool) -> AttemptResult<Option<ParsedEven
     if !data.is_object() {
         return Err(Failure::protocol("upstream SSE data must be a JSON object"));
     }
-    if let Some(mut error) = event_failure(&event.kind, &data) {
+    // OpenAI consumes valid JSON events through [DONE] or EOF, including error envelopes.
+    if anthropic && let Some(mut error) = event_failure(&event.kind, &data) {
         error.terminal_event = (data["error"].is_object() || data["error"].is_string())
             && data["choices"].is_null()
             && data["content_block"].is_null()
