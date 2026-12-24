@@ -7,7 +7,7 @@ use crate::boundary::{
     message::RequestContext, model::ToolDefinition,
 };
 
-use super::{Runtime, SessionControl, check_cancel};
+use super::{Runtime, SessionControl, check_cancel, prompt::Prompt};
 
 /// A change to apply on the session writer's next safe boundary.
 pub enum ConfigurationUpdate {
@@ -67,19 +67,32 @@ pub(super) struct Pending {
     receipt: oneshot::Sender<Result<()>>,
 }
 
+#[derive(Clone)]
+pub(crate) struct PreparedOwnerSettings {
+    pub(super) settings: AgentSettings,
+    pub(super) tools: Arc<[ToolDefinition]>,
+    pub(super) prompt: Prompt,
+    pub(super) steer: bool,
+}
+
 #[derive(Default)]
-pub(super) struct Updates(Mutex<UpdateState>);
+pub(super) struct Updates {
+    state: Mutex<UpdateState>,
+    serial: tokio::sync::Mutex<()>,
+}
 
 #[derive(Default)]
 struct UpdateState {
     closed: bool,
     pending: Option<Pending>,
+    committed: Option<(RequestContext, PreparedOwnerSettings)>,
 }
 
 impl Updates {
     pub(super) fn close(&self) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         state.closed = true;
+        state.committed = None;
         if let Some(pending) = state.pending.take() {
             let _ = pending.receipt.send(Err(closed()));
         }
@@ -87,6 +100,61 @@ impl Updates {
 }
 
 impl SessionControl {
+    pub(crate) async fn lock_owner_settings(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(GatewayError::new(ErrorKind::Cancelled, "configuration update cancelled")),
+            guard = self.updates.serial.lock() => Ok(guard),
+        }
+    }
+
+    pub(crate) fn commit_owner_settings(
+        &self,
+        context: RequestContext,
+        settings: PreparedOwnerSettings,
+    ) {
+        let mut state = self.updates.state.lock().unwrap();
+        if let Some(pending) = state.pending.take() {
+            let _ = pending.receipt.send(Err(GatewayError::new(
+                ErrorKind::Conflict,
+                "configuration was superseded",
+            )));
+        }
+        if !state.closed {
+            state.committed = Some((context, settings));
+        }
+    }
+
+    pub(crate) async fn prepare_restriction(
+        &self,
+        previous: &AgentSettings,
+        settings: AgentSettings,
+        cancel: &CancellationToken,
+    ) -> Result<PreparedOwnerSettings> {
+        let resources = self.resources.as_ref().ok_or_else(closed)?;
+        resources
+            .factory
+            .prepare_owner_settings(previous, settings, cancel)
+            .await
+    }
+
+    pub(crate) fn owner_settings_view(
+        &self,
+    ) -> Option<(Arc<[ToolDefinition]>, InstalledResources)> {
+        let state = self.updates.state.lock().unwrap();
+        state
+            .committed
+            .as_ref()
+            .map(|(_, prepared)| (prepared.tools.clone(), prepared.prompt.resources.clone()))
+    }
+
+    pub(crate) fn discard_owner_settings(&self) {
+        self.updates.state.lock().unwrap().committed = None;
+    }
+
     /// Admission reserves one slot. Only the writer's receipt confirms application.
     pub fn queue_configuration(
         &self,
@@ -101,7 +169,7 @@ impl SessionControl {
                 "configuration request does not match the agent",
             ));
         }
-        let mut state = self.updates.0.lock().unwrap();
+        let mut state = self.updates.state.lock().unwrap();
         if state.closed {
             return Err(closed());
         }
@@ -129,7 +197,37 @@ impl Runtime {
     }
 
     pub(super) async fn take_configuration(&mut self, idle: bool) -> Result<()> {
-        let pending = self.control.updates.0.lock().unwrap().pending.take();
+        let control = self.control.clone();
+        let _serial = control.updates.serial.lock().await;
+        let committed = control.updates.state.lock().unwrap().committed.clone();
+        if let Some((context, prepared)) = committed {
+            let cancel = CancellationToken::new();
+            if let Err(error) = self
+                .apply_owner_settings(&context, prepared, idle, &cancel)
+                .await
+            {
+                if error.kind == ErrorKind::WriteUncertain {
+                    self.fence();
+                }
+                self.publish_failure(&context, &error);
+                return Err(error);
+            }
+            control.discard_owner_settings();
+        }
+        self.take_queued_configuration(idle).await
+    }
+
+    pub(super) async fn take_configuration_before_tools(&mut self) -> Result<()> {
+        if self.control.updates.state.lock().unwrap().pending.is_none() {
+            return Ok(());
+        }
+        let control = self.control.clone();
+        let _serial = control.updates.serial.lock().await;
+        self.take_queued_configuration(false).await
+    }
+
+    async fn take_queued_configuration(&mut self, idle: bool) -> Result<()> {
+        let pending = self.control.updates.state.lock().unwrap().pending.take();
         if let Some(pending) = pending {
             let result = self
                 .apply_configuration(pending.context, pending.update, idle, &pending.cancel)
