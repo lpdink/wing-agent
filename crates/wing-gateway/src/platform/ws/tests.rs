@@ -2579,7 +2579,7 @@ async fn keepalive_and_tool_dispatch_run_between_frames_after_a_slow_write() {
     let gateway = Harness::start(
         Limits {
             ping_interval: Duration::from_millis(50),
-            ping_timeout: Duration::from_millis(100),
+            ping_timeout: Duration::from_secs(2),
             ..Limits::default()
         },
         None,
@@ -2883,4 +2883,349 @@ async fn shutdown_can_discard_unread_events_without_a_delivery_fence() {
     );
     gateway.end().await;
     assert_abandoned_frame(&mut peer).await;
+}
+
+#[tokio::test]
+async fn keepalive_expires_while_an_earlier_frame_is_backpressured() {
+    let gateway = Harness::start(
+        Limits {
+            ping_interval: Duration::from_millis(200),
+            ping_timeout: Duration::from_millis(300),
+            ..Limits::default()
+        },
+        None,
+        None,
+    )
+    .await;
+    let (mut peer, _) = gateway.peer("?client_id=keepalive-stalled", "user").await;
+    let target = gateway.registry.lookup("keepalive-stalled").unwrap();
+    let mut event = record("text", None, "x".repeat(12 * 1024 * 1024));
+    let fence = gateway
+        .registry
+        .fence_delivery(&mut event, &[target.key], Instant::now() + WAIT)
+        .unwrap();
+    gateway
+        .registry
+        .publish(Audience::Client("keepalive-stalled".into()), event)
+        .unwrap();
+    loop {
+        let MaybeTlsStream::Plain(socket) = peer.get_ref() else {
+            unreachable!();
+        };
+        let mut op = [0];
+        assert_eq!(
+            timeout(WAIT, socket.peek(&mut op)).await.unwrap().unwrap(),
+            1
+        );
+        if op[0] & 0x0f == 1 {
+            break;
+        }
+        assert!(matches!(next(&mut peer).await, Message::Ping(_)));
+        peer.flush().await.unwrap();
+    }
+    timeout(Duration::from_secs(2), target.closed.cancelled())
+        .await
+        .expect("keepalive deadline must run while the socket is backpressured");
+    assert_eq!(fence.await.unwrap_err().kind, ErrorKind::Unavailable);
+    assert_abandoned_frame(&mut peer).await;
+    assert_eq!(gateway.registry.metrics().write_timeout, 0);
+    gateway.end().await;
+}
+
+#[tokio::test]
+async fn recycling_waits_for_close_echo_after_application_and_control_frames() {
+    use tokio::io::AsyncWriteExt;
+
+    let gateway = Harness::start(
+        Limits {
+            outbound_bytes: 8,
+            ..Limits::default()
+        },
+        None,
+        None,
+    )
+    .await;
+    let (flow, observed) = tokio::sync::oneshot::channel();
+    *gateway.registry.connection_hooks.read_flow.lock().unwrap() = Some(flow);
+    let (mut peer, _) = gateway.peer("?client_id=echo-follower", "user").await;
+    let flow = timeout(WAIT, observed).await.unwrap().unwrap();
+    let paused = flow.pause();
+    let key = gateway.registry.lookup("echo-follower").unwrap().key;
+    let terminated = gateway.registry.termination(&key).unwrap();
+    assert_eq!(
+        gateway
+            .registry
+            .publish(
+                Audience::Client("echo-follower".into()),
+                record("text", None, "overflow")
+            )
+            .unwrap_err()
+            .kind,
+        ErrorKind::Overloaded
+    );
+    let Message::Close(Some(close)) = next(&mut peer).await else {
+        panic!("expected 1013");
+    };
+    assert_eq!(u16::from(close.code), 1013);
+    let (mut replacement, _) = gateway.peer("?client_id=echo-follower", "user").await;
+    let MaybeTlsStream::Plain(socket) = peer.get_mut() else {
+        unreachable!();
+    };
+    // Masked client Text and Pong followed later by a masked Close echo.
+    socket
+        .write_all(&[0x81, 0x81, 0, 0, 0, 0, b'x', 0x8a, 0x81, 0, 0, 0, 0, 42])
+        .await
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(200), terminated.cancelled())
+            .await
+            .is_err(),
+        "non-Close frame completed the old handshake"
+    );
+    peer.flush().await.unwrap();
+    timeout(WAIT, terminated.cancelled()).await.unwrap();
+    drop(paused);
+    assert_ne!(gateway.registry.lookup("echo-follower").unwrap().key, key);
+    replacement
+        .send(Message::Ping(vec![4].into()))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut replacement).await, Message::Pong(vec![4].into()));
+    gateway.end().await;
+}
+
+#[tokio::test]
+async fn tool_cancelled_before_sink_poll_leaves_the_same_connection_usable() {
+    let hosts = Arc::new(Hosts::default());
+    let gateway = Harness::start(Limits::default(), None, Some(hosts.clone())).await;
+    let (mut peer, _) = gateway.peer("?client_id=tool-before-write", "user").await;
+    let key = gateway.registry.lookup("tool-before-write").unwrap().key;
+    let endpoint = hosts.attached.lock().unwrap()["tool-before-write"].clone();
+    let cancelled = CancellationToken::new();
+    *gateway
+        .registry
+        .connection_hooks
+        .before_tool_write
+        .lock()
+        .unwrap() = Some(Box::new({
+        let cancelled = cancelled.clone();
+        move || cancelled.cancel()
+    }));
+    let receipt = endpoint
+        .try_send(remote(
+            "cancelled",
+            Instant::now() + WAIT,
+            cancelled,
+            json!({}),
+        ))
+        .unwrap();
+    assert_eq!(
+        timeout(WAIT, receipt)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err()
+            .kind,
+        ErrorKind::Cancelled
+    );
+    assert_eq!(
+        gateway.registry.lookup("tool-before-write").unwrap().key,
+        key
+    );
+    let receipt = endpoint
+        .try_send(remote(
+            "next",
+            Instant::now() + WAIT,
+            CancellationToken::new(),
+            json!({}),
+        ))
+        .unwrap();
+    assert_eq!(value(&mut peer).await["call_id"], "next");
+    timeout(WAIT, receipt).await.unwrap().unwrap().unwrap();
+    gateway
+        .registry
+        .publish(
+            Audience::Client("tool-before-write".into()),
+            record("text", None, "still connected"),
+        )
+        .unwrap();
+    assert_eq!(value(&mut peer).await["content"], "still connected");
+    gateway.end().await;
+}
+
+#[test]
+fn queued_tool_encoding_and_decode_release_the_gateway_before_the_pool_is_unblocked() {
+    use tokio::sync::oneshot;
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (entered, blocked) = oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                entered.send(()).unwrap();
+                let _ = wait.recv();
+            });
+            timeout(WAIT, blocked).await.unwrap().unwrap();
+
+            let (posted, mut posts) = mpsc::unbounded_channel();
+            let hosts = Arc::new(Hosts::default());
+            let gateway = Harness::start(
+                Limits::default(),
+                Some(Arc::new(Sessions { posted, gate: None })),
+                Some(hosts.clone()),
+            )
+            .await;
+            let (mut peer, _) = gateway.peer("?client_id=queued-input", "user").await;
+            let (_tool, _) = gateway.peer("?client_id=queued-tool", "tool_runtime").await;
+            let (submitted, enqueued) = oneshot::channel();
+            *gateway
+                .registry
+                .connection_hooks
+                .after_cpu_submission
+                .lock()
+                .unwrap() = Some(Box::new(move || submitted.send(()).unwrap()));
+            send(
+                &mut peer,
+                json!({"session_id":"test","content":"must never reach the owner"}),
+            )
+            .await;
+            timeout(WAIT, enqueued).await.unwrap().unwrap();
+
+            let (submitted, enqueued) = oneshot::channel();
+            *gateway
+                .registry
+                .connection_hooks
+                .after_cpu_submission
+                .lock()
+                .unwrap() = Some(Box::new(move || submitted.send(()).unwrap()));
+            let endpoint = hosts.attached.lock().unwrap()["queued-tool"].clone();
+            let cancelled = CancellationToken::new();
+            let write = endpoint
+                .try_send(remote(
+                    "queued",
+                    Instant::now() + WAIT,
+                    cancelled.clone(),
+                    json!({}),
+                ))
+                .unwrap();
+            timeout(WAIT, enqueued).await.unwrap().unwrap();
+            cancelled.cancel();
+            assert_eq!(
+                timeout(WAIT, write)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::Cancelled
+            );
+            gateway.end().await;
+            assert!(!blocker.is_finished());
+            assert!(posts.try_recv().is_err());
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+        });
+}
+
+#[tokio::test]
+async fn subscription_encoding_leaves_tcp_controls_live_and_running_work_remains_tracked() {
+    use tokio::sync::oneshot;
+
+    let (posted, mut posts) = mpsc::unbounded_channel();
+    let gateway = Harness::start(
+        Limits::default(),
+        Some(Arc::new(Sessions { posted, gate: None })),
+        None,
+    )
+    .await;
+    let (mut peer, _) = gateway.peer("?client_id=encode-blocked", "user").await;
+    let connection = gateway.registry.lookup("encode-blocked").unwrap();
+    let terminated = gateway.registry.termination(&connection.key).unwrap();
+    let (feed, events) = items();
+    gateway
+        .registry
+        .bind_session(
+            &connection.key,
+            EventSubscription {
+                session_id: "s1".into(),
+                events,
+            },
+        )
+        .unwrap();
+    let (later, events) = items();
+    gateway
+        .registry
+        .bind_session(
+            &connection.key,
+            EventSubscription {
+                session_id: "s2".into(),
+                events,
+            },
+        )
+        .unwrap();
+    let (entered, blocked) = oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    *gateway
+        .registry
+        .connection_hooks
+        .before_event_encoding
+        .lock()
+        .unwrap() = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        let _ = wait.recv();
+    }));
+    feed.send(Ok(record("text", Some("s1"), "x".repeat(9 * 1024 * 1024))))
+        .await
+        .unwrap();
+    timeout(WAIT, blocked).await.unwrap().unwrap();
+    later
+        .send(Ok(record("text", Some("s2"), "second feed")))
+        .await
+        .unwrap();
+    peer.send(Message::Ping(vec![27].into())).await.unwrap();
+    assert_eq!(next(&mut peer).await, Message::Pong(vec![27].into()));
+    let (mut healthy, _) = gateway.peer("", "user").await;
+    send(
+        &mut healthy,
+        json!({"session_id":"test","content":"healthy"}),
+    )
+    .await;
+    assert_eq!(
+        timeout(WAIT, posts.recv()).await.unwrap().unwrap().content,
+        "healthy"
+    );
+    release.send(()).unwrap();
+    let first = value(&mut peer).await;
+    assert_eq!(first["index"], 0);
+    for index in 1..first["count"].as_u64().unwrap() {
+        assert_eq!(value(&mut peer).await["index"], index);
+    }
+    assert_eq!(value(&mut peer).await["session_id"], "s2");
+
+    let (entered, blocked) = oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    *gateway
+        .registry
+        .connection_hooks
+        .before_event_encoding
+        .lock()
+        .unwrap() = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        let _ = wait.recv();
+    }));
+    feed.send(Ok(record("text", Some("s1"), "running on close")))
+        .await
+        .unwrap();
+    timeout(WAIT, blocked).await.unwrap().unwrap();
+    drop(peer);
+    timeout(WAIT, terminated.cancelled()).await.unwrap();
+    let mut shutdown = Box::pin(gateway.registry.shutdown());
+    assert!(futures_util::poll!(&mut shutdown).is_pending());
+    release.send(()).unwrap();
+    timeout(WAIT, shutdown).await.unwrap().unwrap();
+    gateway.end().await;
 }
