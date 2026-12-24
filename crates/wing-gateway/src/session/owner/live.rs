@@ -98,7 +98,6 @@ pub(super) struct State {
     pub(super) history_cut: Option<Option<String>>,
     pub(super) sanitize_history: bool,
     pub(super) idle_interrupts: usize,
-    pub(super) revision: u64,
     pub(super) recent: IndexSet<String>,
     wake_pending: usize,
     pub(super) dream_source: Option<super::dream::DreamSource>,
@@ -210,7 +209,6 @@ impl State {
             history_cut: None,
             sanitize_history: false,
             idle_interrupts: 0,
-            revision: 0,
             recent: IndexSet::new(),
             wake_pending: 0,
             dream_source: None,
@@ -429,7 +427,6 @@ impl State {
                 "Wake canceled before input preparation",
             )),
         );
-        self.revision = self.revision.wrapping_add(1);
         true
     }
 
@@ -1028,11 +1025,22 @@ impl Publication {
 }
 
 pub(super) struct Refresh {
-    pub(super) event: Event,
-    pub(super) snapshot: Arc<Snapshot>,
-    pub(super) agent: AgentView,
+    event: Event,
+    snapshot: Arc<Snapshot>,
+    agent: Option<AgentView>,
     pub(super) frame: OnceCell<Arc<Event>>,
     bytes: usize,
+}
+
+impl Refresh {
+    pub(super) fn materialize(&self, cancel: &CancellationToken) -> Result<Arc<Event>> {
+        if let Some(agent) = &self.agent {
+            self.snapshot
+                .materialize_refresh(&self.event, agent, cancel)
+        } else {
+            self.snapshot.materialize_rewind(&self.event, cancel)
+        }
+    }
 }
 
 type Control = Arc<Mutex<super::native::InstalledControl>>;
@@ -1136,11 +1144,40 @@ impl Bus {
         let refresh = Arc::new(Refresh {
             event,
             snapshot: Arc::new(Snapshot::capture(state)),
-            agent,
+            agent: Some(agent),
             frame: OnceCell::new(),
             bytes,
         });
         self.send_prepared(audience, Publication::Refresh(refresh));
+    }
+
+    pub(super) fn refresh_current(
+        &self,
+        state: &State,
+        request: &str,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        const KINDS: [&str; 3] = ["context_stats", "sync_session", "branch_targets"];
+        let audience = Audience::Session;
+        if !KINDS.iter().any(|kind| self.has_recipient(&audience, kind)) {
+            return Ok(());
+        }
+        let snapshot = Arc::new(Snapshot::capture_replay(state, cancel)?);
+        // Queue the cut while State serializes stream updates; each subscriber offloads materialization.
+        for kind in KINDS {
+            let event = event(&self.id, request, kind, Document::new(), false);
+            let bytes = event_resident_bytes(&event, MAX_RESIDENT_EVENT_BYTES)
+                .unwrap_or(MAX_RESIDENT_EVENT_BYTES + 1);
+            let refresh = Refresh {
+                event,
+                snapshot: snapshot.clone(),
+                agent: None,
+                frame: OnceCell::new(),
+                bytes,
+            };
+            self.send_prepared(&audience, Publication::Refresh(Arc::new(refresh)));
+        }
+        Ok(())
     }
 
     pub(super) fn send_prepared(&self, audience: &Audience, publication: Publication) {
@@ -1376,7 +1413,6 @@ impl Bus {
             bytes = Some(self.measure_delivery(&event)?);
         };
         state.touched = Instant::now();
-        state.revision = state.revision.wrapping_add(1);
         if event.kind == "session_history_refreshed" && event.fields.is_empty() {
             state.clear_stream();
             self.refresh(&audience, &state, Arc::unwrap_or_clone(event));
@@ -1745,7 +1781,6 @@ impl Live {
                     let context = messages[0].context.clone();
                     let cancel = self.stop.child_token();
                     let finished = CancellationToken::new();
-                    state.revision = state.revision.wrapping_add(1);
                     state.active = Some(Active {
                         cancel: cancel.clone(),
                         tool_epoch: cancel.child_token(),
@@ -2455,7 +2490,6 @@ impl Live {
         state.asks.clear();
         state.clear_stream();
         state.touched = Instant::now();
-        state.revision = state.revision.wrapping_add(1);
         self.notify_list();
         (dropped, interrupted)
     }

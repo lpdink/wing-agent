@@ -1192,3 +1192,22 @@ async fn chunked_frame(peer: &mut Peer, expected: &str) -> Value {
         }
     }
 }
+
+#[tokio::test]
+async fn missing_rewind_target_preserves_the_public_error_detail() {
+    let f = Fixture::new();
+    let owner = f.sessions();
+    f.create(&owner, "rewind-missing").await;
+    let gateway = Gateway::start(&owner).await;
+    let (status, body) = gateway
+        .post(
+            "rewind",
+            json!({"session_id":"rewind-missing","target_uuid":"absent"}),
+            "caller",
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["detail"], "uuid \"absent\" not found");
+    gateway.end().await;
+    owner.shutdown().await.unwrap();
+}

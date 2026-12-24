@@ -17,6 +17,13 @@ pub(super) struct ForkSource {
     target: Option<(usize, String)>,
 }
 
+#[cfg(test)]
+impl ForkSource {
+    pub(super) fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+}
+
 #[derive(Default)]
 struct SourceRow {
     id: Option<String>,

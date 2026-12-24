@@ -1887,7 +1887,7 @@ impl Core {
             .publish(SessionListChange::ArchiveChanged, |_| 16, |_| true);
     }
 
-    async fn fork(
+    pub(super) async fn fork(
         self: &Arc<Self>,
         id: &str,
         target: &str,
@@ -1896,7 +1896,7 @@ impl Core {
         let live = self.require_live(id, cancel).await?;
         let _gate = live.gate.lock(cancel).await?;
         let (tip, parent, mut settings, visibility, guard, source, copying) = {
-            let _writer = live.log.writer.lock().await;
+            let _writer = live.log.lock_writer(cancel).await?;
             let state = live.state.clone();
             let (tip, parent, settings, visibility) = self
                 .project(cancel, move || {
@@ -1921,6 +1921,14 @@ impl Core {
             let copying = live.log.physical_records(cancel.child_token()).await?;
             (tip, parent, settings, visibility, guard, source, copying)
         };
+        #[cfg(test)]
+        {
+            let held = self.fork_cut.lock().unwrap().take();
+            if let Some(super::ForkCutGate { captured, release }) = held {
+                captured.send(()).unwrap();
+                release.await.unwrap();
+            }
+        }
         let indexed = fork::index_source(source, target, Some(&visibility), cancel).await?;
         let target = target.to_owned();
         let plan = self
@@ -1994,7 +2002,7 @@ impl Core {
                     }
                 }
                 if let Some(tracked) = &live.log.tracked {
-                    let _writer = live.log.writer.lock().await;
+                    let _writer = live.log.lock_writer(cancel).await?;
                     tracked.verify_physical(cancel).await?;
                 }
                 live.state.lock().unwrap().require_open()
@@ -2112,35 +2120,37 @@ impl Core {
                     "session is compacting; wait for it to finish before rewinding",
                 ));
             }
-            if target != "current" {
-                if state.compact_tool_update {
-                    return Err(error(ErrorKind::Conflict, "session settings are changing"));
-                }
-                if !state.preparing.is_empty() {
-                    return Err(error(
-                        ErrorKind::Conflict,
-                        "session is preparing user input; wait or interrupt before rewinding",
-                    ));
-                }
-                if state.active.is_some() || state.idle_interrupts != 0 {
-                    return Err(error(
-                        ErrorKind::Conflict,
-                        "session has a running turn; wait or interrupt before rewinding",
-                    ));
-                }
-                if !state.queue.is_empty() {
-                    return Err(error(
-                        ErrorKind::Conflict,
-                        "session has queued input; wait or interrupt before rewinding",
-                    ));
-                }
+            if target == "current" {
+                check_cancel(cancel)?;
+                live.bus
+                    .refresh_current(&state, &context.request_id, cancel)?;
+                return Ok(None);
+            }
+            if state.compact_tool_update {
+                return Err(error(ErrorKind::Conflict, "session settings are changing"));
+            }
+            if !state.preparing.is_empty() {
+                return Err(error(
+                    ErrorKind::Conflict,
+                    "session is preparing user input; wait or interrupt before rewinding",
+                ));
+            }
+            if state.active.is_some() || state.idle_interrupts != 0 {
+                return Err(error(
+                    ErrorKind::Conflict,
+                    "session has a running turn; wait or interrupt before rewinding",
+                ));
+            }
+            if !state.queue.is_empty() {
+                return Err(error(
+                    ErrorKind::Conflict,
+                    "session has queued input; wait or interrupt before rewinding",
+                ));
             }
         }
         let snapshot = Snapshot::capture_read(&live.state.lock().unwrap());
         let mut aux_failure = None;
-        let draft = if target == "current" {
-            None
-        } else {
+        let draft = {
             let (mut node, draft) = self
                 .project(cancel, move || rewind_node(&snapshot.history, &target))
                 .await??;
@@ -2224,80 +2234,53 @@ impl Core {
                 close_replaced(live, previous).await;
             }
             live.attach_dream(self.dream.get());
-            Some(draft)
+            draft
         };
         let durable = CancellationToken::new();
-        let cancel = if draft.is_some() { &durable } else { cancel };
+        let cancel = &durable;
         // The caller holds the SID gate, so a new subscriber will take its own cut later.
         if !live.bus.subscribers.has_subscribers() {
-            if draft.is_some() {
-                let (history, tip) = {
-                    let state = live.state.lock().unwrap();
-                    (state.history.clone(), state.tip.clone())
-                };
-                if let Ok(stats) = self
-                    .project(cancel, move || projection::cold_stats(&history, tip))
-                    .await
-                {
-                    live.state.lock().unwrap().stats = Arc::new(stats);
-                }
-            }
-            return aux_failure.map_or(Ok(draft), Err);
-        }
-        for _ in 0..4 {
-            let projected = async {
-                let (snapshot, revision) = {
-                    let state = live.state.lock().unwrap();
-                    (Snapshot::capture_replay(&state, cancel)?, state.revision)
-                };
-                let id = live.id().to_owned();
-                let request = context.request_id.clone();
-                let captured = draft.clone();
-                #[cfg(test)]
-                let pending = self.rewind_projection.lock().unwrap().take();
-                projection::run(cancel, move |token| {
-                    #[cfg(test)]
-                    if let Some(pending) = pending {
-                        pending();
-                    }
-                    let mut snapshot = snapshot;
-                    let stats = captured.as_ref().map(|_| snapshot.recompute_stats());
-                    Ok((
-                        snapshot
-                            .rewind(&id, &request, captured, token)?
-                            .map(super::live::Publication::measure),
-                        stats,
-                        revision,
-                    ))
-                })
-                .await
-            }
-            .await;
-            let (events, stats, revision) = match projected {
-                Ok(projected) => projected,
-                Err(err) if draft.is_some() => {
-                    tracing::warn!(session_id=live.id(), %err, "rewind committed but refresh preparation failed");
-                    live.bus.subscribers.retire_lagged();
-                    return aux_failure.map_or(Ok(draft), Err);
-                }
-                Err(err) => return Err(err),
+            let (history, tip) = {
+                let state = live.state.lock().unwrap();
+                (state.history.clone(), state.tip.clone())
             };
-            let mut state = live.state.lock().unwrap();
-            if state.revision != revision && draft.is_none() {
-                continue;
+            if let Ok(stats) = self
+                .project(cancel, move || projection::cold_stats(&history, tip))
+                .await
+            {
+                live.state.lock().unwrap().stats = Arc::new(stats);
             }
-            if let Some(stats) = stats {
-                state.stats = Arc::new(stats);
-            }
-            for event in events {
-                live.bus.send_prepared(&Audience::Session, event);
-            }
-            return aux_failure.map_or(Ok(draft), Err);
+            return aux_failure.map_or(Ok(Some(draft)), Err);
         }
-        Err(error(
-            ErrorKind::Conflict,
-            "session changed while preparing refresh",
-        ))
+        let refresh = async {
+            let mut snapshot = Snapshot::capture_replay(&live.state.lock().unwrap(), cancel)?;
+            let id = live.id().to_owned();
+            let request = context.request_id;
+            let draft = draft.clone();
+            projection::run(cancel, move |token| {
+                let stats = snapshot.recompute_stats();
+                let events = snapshot
+                    .rewind(&id, &request, Some(draft), token)?
+                    .map(super::live::Publication::measure);
+                Ok((events, stats))
+            })
+            .await
+        }
+        .await;
+        match refresh {
+            Ok((events, stats)) => {
+                let mut state = live.state.lock().unwrap();
+                state.stats = Arc::new(stats);
+                for event in events {
+                    live.bus.send_prepared(&Audience::Session, event);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(session_id = live.id(), %err, "rewind committed but refresh preparation failed");
+                live.bus.subscribers.retire_lagged();
+            }
+        }
+        aux_failure.map_or(Ok(Some(draft)), Err)
     }
 
     async fn compact(
@@ -2975,7 +2958,7 @@ fn remap(mut records: Vec<Document>) -> (Vec<Document>, HashSet<String>) {
 fn rewind_node(history: &history::History, target: &str) -> Result<(Document, String)> {
     let target = history
         .get(target)
-        .ok_or_else(|| invalid(format!("rewind target {target:?} not found")))?;
+        .ok_or_else(|| invalid(format!("uuid {target:?} not found")))?;
     if str_field(&target, "role") == Some("event") {
         return Err(invalid(format!(
             "uuid {:?} is not a message node",

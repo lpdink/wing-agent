@@ -24,8 +24,8 @@ use super::{
 #[cfg(test)]
 mod fork;
 mod topology;
-pub(super) use topology::History;
 use topology::PreparedRow;
+pub(super) use topology::{History, HistoryCut};
 
 pub(super) struct ObservedLog {
     pub(super) storage: Arc<dyn HistoryLog>,
@@ -603,7 +603,6 @@ impl ObservedLog {
         if let Some(tip) = state.history.commit_append(prepared) {
             state.tip = Some(tip);
         }
-        state.revision = state.revision.wrapping_add(1);
         if stream_committed {
             state.clear_stream();
         }
@@ -638,6 +637,17 @@ fn is_input(record: &Document) -> bool {
 }
 
 impl ObservedLog {
+    pub(super) async fn lock_writer(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(error(ErrorKind::Cancelled, "history request cancelled")),
+            guard = self.writer.lock() => Ok(guard),
+        }
+    }
+
     pub(super) async fn physical_records(
         &self,
         cancel: CancellationToken,

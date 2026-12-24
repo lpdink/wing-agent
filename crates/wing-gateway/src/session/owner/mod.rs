@@ -72,7 +72,7 @@ struct Core {
     requests: Arc<Semaphore>,
     controls: Arc<Semaphore>,
     #[cfg(test)]
-    rewind_projection: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    fork_cut: Mutex<Option<ForkCutGate>>,
 }
 
 struct Gate {
@@ -155,6 +155,12 @@ struct Resolved {
     entry: StoredSession,
 }
 
+#[cfg(test)]
+struct ForkCutGate {
+    captured: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
 struct ForkOpening {
     template: String,
     settings: AgentSettings,
@@ -201,7 +207,7 @@ fn build(
             requests: Arc::new(Semaphore::new(256)),
             controls: Arc::new(Semaphore::new(64)),
             #[cfg(test)]
-            rewind_projection: Mutex::default(),
+            fork_cut: Mutex::default(),
         }),
     })
 }
@@ -1396,18 +1402,19 @@ impl Sessions {
                                 .frame
                                 .get_or_try_init(|| async {
                                     projection::run(&cancel, move |token| {
-                                        captured.snapshot.materialize_refresh(
-                                            &captured.event,
-                                            &captured.agent,
-                                            token,
-                                        )
+                                        captured.materialize(token)
                                     })
                                     .await
                                 })
                                 .await?
                                 .clone();
                             projection::run(&cancel, move |_| {
-                                Ok(((*frame).clone(), Some(projection::replayed_facts(&frame))))
+                                let facts = matches!(
+                                    frame.kind.as_str(),
+                                    "sync_session" | "session_history_refreshed"
+                                )
+                                .then(|| projection::replayed_facts(&frame));
+                                Ok(((*frame).clone(), facts))
                             })
                             .await
                         }

@@ -53,8 +53,8 @@ async fn state(contents: Vec<String>) -> State {
 
 #[tokio::test]
 async fn session_projection_keeps_three_large_refreshes_complete() {
-    let body = "x".repeat(18 * 1024 * 1024);
-    let mut state = state(vec![body.clone()]).await;
+    let body = "x".repeat(25 * 1024 * 1024);
+    let mut state = state(vec![body.clone(), body.clone()]).await;
     state.pending.insert(
         "pending".into(),
         (Arc::new(object(json!({"content":"unsent"}))), 6),
@@ -88,10 +88,11 @@ async fn session_projection_keeps_three_large_refreshes_complete() {
         assert_eq!(frame.request_id, "refresh-request");
         assert_eq!(frame.kind, "session_history_refreshed");
         assert_eq!(frame.fields, initial[0].fields);
-        assert_eq!(
-            frame.fields["messages"][0]["content"].as_str(),
-            Some(body.as_str())
-        );
+        let messages = frame.fields["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        for message in messages {
+            assert_eq!(message["content"].as_str(), Some(body.as_str()));
+        }
     }
     cancel.cancel();
     assert_eq!(

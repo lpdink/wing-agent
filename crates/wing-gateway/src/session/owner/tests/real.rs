@@ -1172,6 +1172,11 @@ async fn native_request_ids_share_http_and_ws_admission_during_fsync(
     })
     .await
     .expect("tracked history append did not reach fsync");
+    let probe = cancel.child_token();
+    let mut fork = Box::pin(owner.core.fork(id, "current", &probe));
+    assert!(futures_util::poll!(&mut fork).is_pending());
+    probe.cancel();
+    assert_eq!(fork.await.unwrap_err().kind, ErrorKind::Cancelled);
     assert_eq!(live.state.lock().unwrap().preparing, [first.as_str()]);
     assert_duplicate_http(&first).await;
     assert_duplicate_ws(&mut peer, "queued").await;
@@ -2062,8 +2067,13 @@ async fn integrated_tracked_owner_case(
     native_release_waits_for_terminal_append(&owner, &provider, &paths.sessions, &token).await;
     native_compaction_visibility(&owner, &storage, &provider, &token).await;
     #[cfg(target_os = "linux")]
-    native_steer_refuses_a_definitely_unwritten_batch(&owner, &provider, &paths.sessions, &token)
-        .await;
+    native_steer_requeues_a_definitely_rolled_back_batch(
+        &owner,
+        &provider,
+        &paths.sessions,
+        &token,
+    )
+    .await;
     #[cfg(target_os = "linux")]
     native_done_sync_failure_never_enters_wake(&owner, &provider, &paths.sessions, &wake, &token)
         .await;
@@ -2792,7 +2802,7 @@ async fn native_compaction_visibility(
 }
 
 #[cfg(target_os = "linux")]
-async fn native_steer_refuses_a_definitely_unwritten_batch(
+async fn native_steer_requeues_a_definitely_rolled_back_batch(
     owner: &Sessions,
     provider: &Provider,
     sessions: &Path,
@@ -2801,7 +2811,6 @@ async fn native_steer_refuses_a_definitely_unwritten_batch(
     let id = "tracked-steer-budget";
     owner.create(create(id), token).await.unwrap();
     let live = owner.core.live(id).unwrap();
-    let generation = live.state.lock().unwrap().dream_generation;
     let mut watch = owner
         .subscribe(
             SessionSubscription {
@@ -2820,10 +2829,12 @@ async fn native_steer_refuses_a_definitely_unwritten_batch(
         .await
         .unwrap();
     take(&mut watch, "ask").await;
-    owner
-        .post(input(id, "heavy", &"x".repeat(48 * 1024)), token)
-        .await
-        .unwrap();
+    let heavy = "x".repeat(48 * 1024);
+    owner.post(input(id, "heavy", &heavy), token).await.unwrap();
+    provider.0.lock().unwrap().push_back(Script::CheckText(
+        "recovered without release",
+        vec!["ask a question".into(), heavy.clone()],
+    ));
     if Path::new("append-target").exists() {
         std::fs::remove_file("append-target").unwrap();
     }
@@ -2832,16 +2843,24 @@ async fn native_steer_refuses_a_definitely_unwritten_batch(
     let mut answer = input(id, "reply", "yes");
     answer.tool_call_id = Some("ask-real".into());
     owner.post(answer, token).await.unwrap();
-    assert_eq!(
-        take(&mut watch, "user_messages_dropped").await.fields["origin_request_ids"],
-        json!(["heavy"])
-    );
     let failed = take(&mut watch, "turn_result").await;
+    assert_eq!(failed.request_id, "asking");
     assert_eq!(failed.fields["is_error"], true);
+    assert!(
+        failed.fields["errors"]
+            .to_string()
+            .contains("Input/output error")
+    );
+    assert_eq!(take(&mut watch, "error").await.request_id, "asking");
+    assert_eq!(take(&mut watch, "done").await.request_id, "asking");
     assert!(Path::new("append-steer-hit").is_file());
+    assert!(!Path::new("append-steer-error").exists());
     std::fs::remove_file("append-steer-hit").unwrap();
     std::fs::remove_file("append-target").unwrap();
-    take(&mut watch, "done").await;
+    let retried = take(&mut watch, "turn_result").await;
+    assert_eq!(retried.request_id, "heavy");
+    assert_eq!(retried.fields["result"], "recovered without release");
+    assert_eq!(take(&mut watch, "done").await.request_id, "heavy");
     assert!(live.state.lock().unwrap().require_open().is_ok());
     assert!(
         live.log
@@ -2850,29 +2869,49 @@ async fn native_steer_refuses_a_definitely_unwritten_batch(
             .unwrap()
             .is_none()
     );
-    assert_ne!(live.state.lock().unwrap().dream_generation, generation);
-    provider.0.lock().unwrap().push_back(Script::CheckText(
-        "recovered without release",
-        vec!["ask a question".into(), "small".into()],
-    ));
-    owner
-        .post(input(id, "heavy", "small"), token)
-        .await
-        .unwrap();
+    let records = std::fs::read_to_string(sessions.join(id).join("history.jsonl")).unwrap();
+    let rows: Vec<Value> = records
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let accepted = rows
+        .iter()
+        .filter(|row| row["type"] == "user_message_accepted" && row["origin_request_id"] == "heavy")
+        .collect::<Vec<_>>();
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0]["request_id"], "heavy");
     assert_eq!(
-        take(&mut watch, "turn_result").await.fields["result"],
-        "recovered without release"
+        rows.iter()
+            .filter(|row| row["role"] == "user" && row["content"] == heavy)
+            .count(),
+        1
     );
-    take(&mut watch, "done").await;
     drop(watch);
     assert!(owner.release(id, token).await.unwrap().0);
     owner.resume(id, None, token).await.unwrap();
+    let mut replay = owner
+        .subscribe(
+            SessionSubscription {
+                session_id: id.into(),
+                client_id: "steer-replay".into(),
+                replay: true,
+                kinds: None,
+            },
+            token.child_token(),
+        )
+        .await
+        .unwrap();
+    let sync = take(&mut replay, "sync_session").await;
+    let messages = sync.fields["messages"].as_array().unwrap();
     assert_eq!(
-        owner.get(id, token).await.unwrap()["messages"]
-            .as_array()
-            .unwrap()
-            .last()
-            .unwrap()["content"],
+        messages
+            .iter()
+            .filter(|row| row["role"] == "user" && row["content"] == heavy)
+            .count(),
+        1
+    );
+    assert_eq!(
+        messages.last().unwrap()["content"],
         "recovered without release"
     );
 }

@@ -15,7 +15,7 @@ use crate::session::api::{SessionIdentity, SessionListRow};
 
 use super::{
     error,
-    history::{self, History},
+    history::{self, History, HistoryCut},
     invalid,
     live::{Live, State, event},
     metadata::{object, sort_time, status_name, str_field, tag_meta, tags},
@@ -237,6 +237,7 @@ pub(super) struct Snapshot {
     pub(super) template_name: Option<String>,
     pub(super) settings: AgentSettings,
     pub(super) history: Arc<History>,
+    cut: HistoryCut,
     pub(super) tip: Option<String>,
     status: SessionStatus,
     started: Option<String>,
@@ -275,6 +276,7 @@ impl Snapshot {
             template_name: str_field(&state.meta, "template_name").map(str::to_owned),
             settings: state.settings.clone(),
             history: state.history.clone(),
+            cut: state.history.cut(),
             tip: state.tip.clone(),
             status: state.status(),
             started: None,
@@ -377,7 +379,7 @@ impl Snapshot {
             .get("message_count")
             .and_then(Value::as_u64)
             .is_none()
-            .then(|| self.history.chain(self.tip.clone(), false));
+            .then(|| self.history.chain_at(self.tip.as_deref(), false, self.cut));
         let stats = self.stats(chain.as_deref());
         let model = &self.settings.model;
         let tags = tags(&self.meta);
@@ -394,7 +396,7 @@ impl Snapshot {
 
     pub(super) fn branches(&self, cancel: &CancellationToken) -> Result<Document> {
         let mut targets = Vec::new();
-        for record in self.history.chain(self.tip.clone(), true) {
+        for record in self.history.chain_at(self.tip.as_deref(), true, self.cut) {
             check_projection_cancel(cancel)?;
             if str_field(&record, "role") == Some("user")
                 && let Some(content) = str_field(&record, "content").filter(|s| !s.is_empty())
@@ -538,7 +540,7 @@ impl Snapshot {
             if !seen.insert(id.clone()) {
                 break;
             }
-            let Some(record) = self.history.get(&id) else {
+            let Some(record) = self.history.get_at(&id, self.cut) else {
                 break;
             };
             cursor = str_field(&record, "parent_uuid").map(str::to_owned);
@@ -589,6 +591,32 @@ impl Snapshot {
         frame.kind.clone_from(&event.kind);
         frame.created_at = event.created_at;
         Ok(Arc::new(frame))
+    }
+
+    pub(super) fn materialize_rewind(
+        &self,
+        marker: &Event,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<Event>> {
+        let mut event = marker.clone();
+        let sid = event.session_id.as_deref().unwrap_or_default();
+        event.fields = match event.kind.as_str() {
+            "context_stats" => self.stats(Some(&self.chain(cancel)?)),
+            "sync_session" => {
+                self.sync(
+                    sid,
+                    &event.request_id,
+                    &AgentView::default(),
+                    &self.chain(cancel)?,
+                    false,
+                    None,
+                )
+                .fields
+            }
+            "branch_targets" => self.branches(cancel)?,
+            _ => unreachable!("rewind refresh marker"),
+        };
+        Ok(Arc::new(event))
     }
 
     pub(super) fn recompute_stats(&mut self) -> Document {

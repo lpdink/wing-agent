@@ -383,7 +383,6 @@ impl Live {
             state.meta = Arc::new(meta);
             state.settings = settings;
             state.dream_source = None;
-            state.revision = state.revision.wrapping_add(1);
         }
     }
 }
@@ -700,7 +699,6 @@ impl Owner {
         }
         state.clear_stream();
         state.stats = Arc::new(stats(&cut.stats));
-        state.revision = state.revision.wrapping_add(1);
         live.bus.refresh(
             &Audience::Session,
             &state,

@@ -3192,6 +3192,8 @@ sessions:
     )
     .await;
     native_fork_ignores_torn_compaction_branches(&sessions, &storage, &provider, &cancel).await;
+    native_fork_preserves_the_confirmed_cut_while_source_advances(&sessions, &storage, &cancel)
+        .await;
     native_fork_streams_long_physical_history(&sessions, &storage, &boot.paths.sessions, &cancel)
         .await;
 
@@ -4159,6 +4161,78 @@ async fn tool_intent_recovery_requires_confirmed_bound_history_and_is_idempotent
     f.storage.shutdown.shutdown().await.unwrap();
 }
 
+async fn native_fork_preserves_the_confirmed_cut_while_source_advances(
+    sessions: &Arc<Sessions>,
+    storage: &storage::Storage,
+    cancel: &CancellationToken,
+) {
+    let id = "fork-live-cut";
+    sessions
+        .create(
+            CreateSession {
+                session_id: Some(id.into()),
+                title: Some("Fork cut".into()),
+                ..Default::default()
+            },
+            cancel,
+        )
+        .await
+        .unwrap();
+    let live = sessions.core.live(id).unwrap();
+    let row = |id: &str, parent: Option<&str>| {
+        object(json!({"uuid":id,"parent_uuid":parent,"role":"user","content":id}))
+    };
+    live.log
+        .append(vec![row("before", None)], cancel)
+        .await
+        .unwrap();
+    let writer = live.log.writer.lock().await;
+    let waiting = cancel.child_token();
+    let mut blocked = Box::pin(sessions.core.fork(id, "current", &waiting));
+    assert!(futures_util::poll!(&mut blocked).is_pending());
+    waiting.cancel();
+    assert_eq!(blocked.await.unwrap_err().kind, ErrorKind::Cancelled);
+
+    let (captured, reached) = tokio::sync::oneshot::channel();
+    let (release, parked) = tokio::sync::oneshot::channel();
+    *sessions.core.fork_cut.lock().unwrap() = Some(super::super::ForkCutGate {
+        captured,
+        release: parked,
+    });
+    let mut fork = Box::pin(sessions.core.fork(id, "current", cancel));
+    assert!(futures_util::poll!(&mut fork).is_pending());
+    drop(writer);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::select! {
+            result = &mut fork => panic!("published before copying: {result:?}"),
+            captured = reached => captured.unwrap(),
+        }
+    })
+    .await
+    .unwrap();
+    live.log
+        .append(vec![row("after", Some("before"))], cancel)
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    let (child, _) = fork.await.unwrap();
+    let source = sessions.get(id, cancel).await.unwrap();
+    assert_eq!(source["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(source["messages"][1]["content"], "after");
+    let child_entry = storage.file.resolve(&child, cancel).await.unwrap().unwrap();
+    let history = storage.file.open_log(&child_entry, cancel).await.unwrap();
+    let rows = history
+        .records(cancel.child_token())
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(rows.len(), 1);
+    let first = rows[0].as_ref().unwrap();
+    assert_eq!(first["content"], "before");
+    assert_ne!(first["uuid"], "before");
+}
+
 async fn native_fork_streams_long_physical_history(
     sessions: &Sessions,
     storage: &storage::Storage,
@@ -4299,20 +4373,39 @@ async fn fork_plan_validates_the_compaction_receipt_and_detects_a_changed_copy()
 #[tokio::test]
 async fn fork_indexes_all_rows_and_preserves_large_drafts() {
     let stop = CancellationToken::new();
-    let size = 33 * 1024 * 1024;
-    let target = object(json!({"uuid":"large-target","role":"user","content":"L".repeat(size)}));
-    let stream = Box::pin(futures_util::stream::iter(
-        (0..262_145)
-            .map(|_| Ok(Document::new()))
-            .chain([Ok(target)]),
-    ));
-    let indexed = fork::index_source(stream, "large-target", None, &stop)
-        .await
-        .unwrap();
-    let plan = fork::plan(indexed, None, "large-target", None, &HashSet::new()).unwrap();
-    let draft = plan.draft.unwrap();
-    assert_eq!(draft.len(), size);
-    assert!(draft.bytes().all(|byte| byte == b'L'));
+    for size in [17, 33] {
+        let size = size * 1024 * 1024;
+        let target =
+            object(json!({"uuid":"large-target","role":"user","content":"L".repeat(size)}));
+        let stream = Box::pin(futures_util::stream::iter([Ok(target)]));
+        let indexed = fork::index_source(stream, "large-target", None, &stop)
+            .await
+            .unwrap();
+        let plan = fork::plan(indexed, None, "large-target", None, &HashSet::new()).unwrap();
+        let draft = plan.draft.unwrap();
+        assert_eq!(draft.len(), size);
+        assert!(draft.bytes().all(|byte| byte == b'L'));
+    }
+    let topology = (0..257).map(|i| Ok(object(json!({"uuid":format!("{i}-{}", "x".repeat(128 * 1024)), "role":"user", "content":"indexed"}))));
+    let indexed = fork::index_source(
+        Box::pin(futures_util::stream::iter(topology)),
+        "current",
+        None,
+        &stop,
+    )
+    .await
+    .unwrap();
+    assert_eq!(indexed.row_count(), 257);
+    let rows = (0..262_145).map(|_| Ok(Document::new()));
+    let indexed = fork::index_source(
+        Box::pin(futures_util::stream::iter(rows)),
+        "current",
+        None,
+        &stop,
+    )
+    .await
+    .unwrap();
+    assert_eq!(indexed.row_count(), 262_145);
     stop.cancel();
     let source = Box::pin(futures_util::stream::iter([Ok(Document::new())]));
     assert!(

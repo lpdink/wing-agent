@@ -187,3 +187,27 @@ async fn resident_histories_keep_full_payloads_past_the_previous_byte_budgets() 
         }
     }
 }
+
+#[test]
+fn captured_history_cut_preserves_old_visibility_and_excludes_later_rows() {
+    let history = History::default();
+    history.scan_record(object(
+        json!({"uuid":"root","role":"user","content":"at capture"}),
+    ));
+    let cut = history.cut();
+    history.scan_record(object(
+        json!({"uuid":"late","role":"user","parent_uuid":"root","content":"after capture"}),
+    ));
+    history.reject_roots(&["root".into()]);
+    assert!(history.get("root").is_none());
+    assert!(history.get_at("late", cut).is_none());
+    assert_eq!(
+        history.chain_at(Some("root"), false, cut)[0]["content"],
+        "at capture"
+    );
+    assert!(
+        history
+            .chain_at(Some("root"), false, history.cut())
+            .is_empty()
+    );
+}

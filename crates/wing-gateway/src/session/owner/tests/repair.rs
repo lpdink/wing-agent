@@ -289,48 +289,43 @@ async fn refresh_keeps_streaming_delta_and_subscribe_deduplicates_persisted_fact
     f.create(&sessions, "watermark").await;
     let mut watch = f.sub(&sessions, "watermark", false).await;
     let live = sessions.core.live("watermark").unwrap();
-    let (entered, captured) = tokio::sync::oneshot::channel();
-    let (release, wait) = std::sync::mpsc::channel();
-    *sessions.core.rewind_projection.lock().unwrap() = Some(Box::new(move || {
-        entered.send(()).unwrap();
-        wait.recv_timeout(Duration::from_secs(5)).unwrap();
-    }));
-    let refreshing = {
-        let sessions = sessions.clone();
-        tokio::spawn(async move {
-            sessions
-                .rewind(
-                    context("watermark", "refresh"),
-                    "current",
-                    &CancellationToken::new(),
-                )
-                .await
-        })
-    };
-    bounded(captured).await.unwrap();
-    live.bus
-        .publish(
-            Audience::Session,
-            event(
-                "watermark",
-                "stream",
-                "text",
-                object(json!({"content":"arrived during projection"})),
-                false,
-            ),
+    take(&mut watch, "context_stats").await;
+    let delta = |text| {
+        event(
+            "watermark",
+            "stream",
+            "text",
+            object(json!({"content":text})),
+            false,
         )
+    };
+    live.bus
+        .publish(Audience::Session, delta("before cut"))
         .unwrap();
     assert_eq!(
         take(&mut watch, "text").await.fields["content"],
-        "arrived during projection"
+        "before cut"
     );
-    release.send(()).unwrap();
-    bounded(refreshing).await.unwrap().unwrap();
-    let sync = take(&mut watch, "sync_session").await;
-    assert_eq!(
-        sync.fields["uncommitted"]["content"],
-        "arrived during projection"
-    );
+    sessions
+        .rewind(context("watermark", "refresh"), "current", &f.cancel)
+        .await
+        .unwrap();
+    for text in ["after-1", "after-2", "after-3", "after-4"] {
+        live.bus.publish(Audience::Session, delta(text)).unwrap();
+    }
+    for kind in ["context_stats", "sync_session", "branch_targets"] {
+        let next = bounded(watch.events.next()).await.unwrap().unwrap();
+        assert_eq!(next.kind, kind);
+        assert_eq!(next.request_id, "refresh");
+        if kind == "sync_session" {
+            assert_eq!(next.fields["uncommitted"]["content"], "before cut");
+        }
+    }
+    for text in ["after-1", "after-2", "after-3", "after-4"] {
+        let next = bounded(watch.events.next()).await.unwrap().unwrap();
+        assert_eq!(next.kind, "text");
+        assert_eq!(next.fields["content"], text);
+    }
     let fact = event(
         "watermark",
         "stream",
@@ -1488,5 +1483,74 @@ async fn initialization_and_idle_interrupts_allocate_a_request_id_per_fact() {
             json!(notification.uuid)
         );
     }
+    sessions.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shared_refresh_deduplicates_confirmed_facts_in_each_subscription() {
+    let f = Fixture::new();
+    let sessions = f.sessions();
+    let id = "shared-refresh";
+    f.create(&sessions, id).await;
+    let live = sessions.core.live(id).unwrap();
+    let mut first = f.sub(&sessions, id, false).await;
+    let mut peer = f.sub(&sessions, id, false).await;
+    for subscription in [&mut first, &mut peer] {
+        take(subscription, "context_stats").await;
+    }
+    let fact = |text| {
+        event(
+            id,
+            "stream",
+            "diff_content",
+            object(json!({"content":text})),
+            true,
+        )
+    };
+    let old = fact("already in cut");
+    live.persist_event(&old).await.unwrap();
+    let cause = |request| {
+        event(
+            id,
+            request,
+            "session_history_refreshed",
+            Document::new(),
+            false,
+        )
+    };
+    live.bus
+        .publish(Audience::Session, cause("batch-1"))
+        .unwrap();
+    live.bus.publish(Audience::Session, old.clone()).unwrap();
+    let new = fact("after cut");
+    live.persist_event(&new).await.unwrap();
+    live.bus.publish(Audience::Session, new.clone()).unwrap();
+    for subscription in [&mut first, &mut peer] {
+        let refresh = bounded(subscription.events.next()).await.unwrap().unwrap();
+        assert_eq!(refresh.kind, "session_history_refreshed");
+        assert_eq!(refresh.fields["events"].as_array().unwrap().len(), 1);
+        assert_eq!(refresh.fields["events"][0]["uuid"], json!(old.uuid));
+        let next = bounded(subscription.events.next()).await.unwrap().unwrap();
+        assert_eq!(next.uuid, new.uuid);
+    }
+    live.bus
+        .publish(Audience::Session, cause("batch-2"))
+        .unwrap();
+    drop(first);
+    live.bus.publish(Audience::Session, new.clone()).unwrap();
+    let delta = event(
+        id,
+        "stream",
+        "text",
+        object(json!({"content":"live tail"})),
+        false,
+    );
+    live.bus.publish(Audience::Session, delta).unwrap();
+    let refresh = bounded(peer.events.next()).await.unwrap().unwrap();
+    assert_eq!(refresh.request_id, "batch-2");
+    assert_eq!(refresh.fields["events"][1]["uuid"], json!(new.uuid));
+    let next = bounded(peer.events.next()).await.unwrap().unwrap();
+    assert_eq!(next.kind, "text");
+    assert_eq!(next.fields["content"], "live tail");
     sessions.shutdown().await.unwrap();
 }

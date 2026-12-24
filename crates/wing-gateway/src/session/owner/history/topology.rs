@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
 };
 
@@ -26,9 +26,15 @@ pub(in crate::session::owner) struct History {
 struct Index {
     by_id: HashMap<String, Node>,
     tip: Option<String>,
-    rejected: HashSet<usize>,
+    rejected: HashMap<usize, usize>,
     rows: usize,
     tail: VecDeque<Option<String>>,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::session::owner) struct HistoryCut {
+    rows: usize,
+    rejected: usize,
 }
 
 struct Node {
@@ -138,7 +144,8 @@ impl History {
         let mut index = self.index.lock().unwrap();
         for id in rejected {
             if let Some(root) = index.by_id.get(id).map(|node| node.row) {
-                index.rejected.insert(root);
+                let next = index.rejected.len() + 1;
+                index.rejected.entry(root).or_insert(next);
             }
         }
     }
@@ -148,7 +155,7 @@ impl History {
         index
             .by_id
             .get(id)
-            .is_some_and(|node| index.rejected.contains(&node.root))
+            .is_some_and(|node| index.rejected.contains_key(&node.root))
     }
 
     pub(in crate::session::owner) fn latest_visible_tip(&self) -> Option<String> {
@@ -156,7 +163,7 @@ impl History {
         index
             .by_id
             .iter()
-            .filter(|(_, node)| node.readable && !index.rejected.contains(&node.root))
+            .filter(|(_, node)| node.readable && !index.rejected.contains_key(&node.root))
             .max_by_key(|(_, node)| node.row)
             .map(|(id, _)| id.clone())
     }
@@ -166,19 +173,42 @@ impl History {
         index.visible(id)?.document.clone()
     }
 
+    pub(in crate::session::owner) fn cut(&self) -> HistoryCut {
+        self.index.lock().unwrap().cut()
+    }
+
+    pub(in crate::session::owner) fn get_at(
+        &self,
+        id: &str,
+        cut: HistoryCut,
+    ) -> Option<Arc<Document>> {
+        self.index
+            .lock()
+            .unwrap()
+            .visible_at(id, cut)?
+            .document
+            .clone()
+    }
+
     pub(in crate::session::owner) fn chain(
         &self,
         tip: Option<String>,
         across_compaction: bool,
     ) -> Vec<Arc<Document>> {
         let index = self.index.lock().unwrap();
-        let mut chain = index
-            .chain(tip.as_deref(), across_compaction)
-            .into_iter()
-            .filter_map(|node| node.document.clone())
-            .collect::<Vec<_>>();
-        chain.reverse();
-        chain
+        index.chain(tip.as_deref(), across_compaction, index.cut())
+    }
+
+    pub(in crate::session::owner) fn chain_at(
+        &self,
+        tip: Option<&str>,
+        across_compaction: bool,
+        cut: HistoryCut,
+    ) -> Vec<Arc<Document>> {
+        self.index
+            .lock()
+            .unwrap()
+            .chain(tip, across_compaction, cut)
     }
 
     pub(in crate::session::owner) fn last_result(
@@ -194,7 +224,7 @@ impl History {
                     .terminal
                     .as_ref()
                     .filter(|terminal| terminal.sid == sid)?;
-                (!index.rejected.contains(&node.root)).then_some((node.row, terminal))
+                (!index.rejected.contains_key(&node.root)).then_some((node.row, terminal))
             })
             .max_by_key(|(row, _)| *row)
             .map(|(_, terminal)| {
@@ -238,7 +268,7 @@ impl History {
         let index = self.index.lock().unwrap();
         let mut rows = vec![None; index.rows];
         for node in index.by_id.values() {
-            rows[node.row - 1] = if index.rejected.contains(&node.root) {
+            rows[node.row - 1] = if index.rejected.contains_key(&node.root) {
                 Some(false)
             } else {
                 node.readable.then_some(true)
@@ -250,7 +280,7 @@ impl History {
     pub(super) fn visibility_at(&self, row: usize, id: &str) -> Option<bool> {
         let index = self.index.lock().unwrap();
         let node = index.by_id.get(id).filter(|node| node.row == row)?;
-        if index.rejected.contains(&node.root) {
+        if index.rejected.contains_key(&node.root) {
             Some(false)
         } else {
             node.readable.then_some(true)
@@ -403,21 +433,39 @@ impl Index {
         Some(id)
     }
 
-    fn visible(&self, id: &str) -> Option<&Node> {
-        self.by_id
-            .get(id)
-            .filter(|node| node.readable && !self.rejected.contains(&node.root))
+    fn cut(&self) -> HistoryCut {
+        HistoryCut {
+            rows: self.rows,
+            rejected: self.rejected.len(),
+        }
     }
 
-    fn chain<'a>(&'a self, tip: Option<&'a str>, across: bool) -> Vec<&'a Node> {
+    fn visible(&self, id: &str) -> Option<&Node> {
+        self.visible_at(id, self.cut())
+    }
+
+    fn visible_at(&self, id: &str, cut: HistoryCut) -> Option<&Node> {
+        self.by_id.get(id).filter(|node| {
+            node.readable
+                && node.row <= cut.rows
+                && self
+                    .rejected
+                    .get(&node.root)
+                    .is_none_or(|at| *at > cut.rejected)
+        })
+    }
+
+    fn chain(&self, tip: Option<&str>, across: bool, cut: HistoryCut) -> Vec<Arc<Document>> {
         let mut chain = Vec::new();
         let mut cursor = tip;
-        let mut last = self.rows.saturating_add(1);
+        let mut last = cut.rows.saturating_add(1);
         while let Some(node) = cursor
-            .and_then(|id| self.visible(id))
+            .and_then(|id| self.visible_at(id, cut))
             .filter(|node| node.row < last)
         {
-            chain.push(node);
+            if let Some(document) = &node.document {
+                chain.push(document.clone());
+            }
             last = node.row;
             cursor = node
                 .unzip
@@ -425,6 +473,7 @@ impl Index {
                 .filter(|_| across)
                 .or(node.parent.as_deref());
         }
+        chain.reverse();
         chain
     }
 }
