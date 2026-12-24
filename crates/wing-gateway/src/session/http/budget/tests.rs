@@ -20,18 +20,15 @@ fn session_replay_budget_checks_the_complete_escaped_ws_event() {
         "request_id": "rid", "session_id": "sid", "content": "",
     });
     let room = MAX_WS_EVENT_BYTES - serde_json::to_vec(&envelope).unwrap().len();
-    let mut text = "\0".repeat(room / 6);
-    text.push_str(&"x".repeat(room % 6));
+    let mut text = String::with_capacity(room / 6 + room % 6 + 1);
+    text.extend(std::iter::repeat_n('\0', room / 6));
+    text.extend(std::iter::repeat_n('x', room % 6));
     event.fields.insert("content".into(), text.into());
     assert!(check_replay_event(&event).is_ok());
     assert!(event_resident_bytes(&event, MAX_SNAPSHOT_BYTES).is_some());
-    let mut text = event
-        .fields
-        .remove("content")
-        .unwrap()
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let Some(Value::String(mut text)) = event.fields.remove("content") else {
+        panic!("expected a text body");
+    };
     text.push('x');
     event.fields.insert("content".into(), text.into());
     assert!(check_replay_event(&event).is_err());
