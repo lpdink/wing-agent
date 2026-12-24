@@ -238,16 +238,19 @@ async fn openai_completion_keeps_sample_timing_across_delayed_done() {
 }
 
 #[tokio::test]
-async fn structural_limits_precede_json_allocation_and_release_the_shared_budget() {
+async fn nested_and_dense_json_reach_protocol_decoders() {
     let deep = "[".repeat(97) + "0" + &"]".repeat(97);
     let dense = format!("[{}0]", "0,".repeat(66_000));
     let mut server = Server::start([
-        Reply::sse([format!("data: {{\"unknown\":{deep}}}\n\n")]),
+        Reply::sse([format!(
+            "data: {{\"unknown\":{deep},\"choices\":[{{\"delta\":{{\"content\":\"deep\"}}}}]}}\n\n"
+        )]),
         Reply {
-            chunks: vec![Bytes::from(format!("{{\"unknown\":{dense}}}"))],
+            chunks: vec![Bytes::from(format!(
+                "{{\"unknown\":{dense},\"choices\":[{{\"message\":{{\"content\":\"dense\"}}}}]}}"
+            ))],
             ..Reply::json(Value::Null, 200)
         },
-        final_text("usable"),
     ])
     .await;
     let provider = managed(config(
@@ -255,35 +258,15 @@ async fn structural_limits_precede_json_allocation_and_release_the_shared_budget
         Protocol::OpenAi,
         json!({"max_retries":0}),
     ));
-    for stream in [true, false] {
-        let mut req = request("dense", vec![]);
+    for (stream, expected) in [(true, "deep"), (false, "dense")] {
+        let mut req = request(expected, vec![]);
         req.stream = stream;
+        let mut call = start(&provider, req, CancellationToken::new()).await;
         assert!(
-            failure(&mut start(&provider, req, CancellationToken::new()).await)
-                .await
-                .detail
-                .contains("structure limit")
+            matches!(completed(&mut call).await.0.as_slice(), [ContentBlock::Text(text)] if text == expected)
         );
-        server.seen().await;
+        assert_eq!(server.seen().await.body["model"], expected);
     }
-    let (blocks, _, _, _) = completed(
-        &mut start(
-            &provider,
-            request("usable", vec![]),
-            CancellationToken::new(),
-        )
-        .await,
-    )
-    .await;
-    assert!(matches!(blocks.as_slice(), [ContentBlock::Text(text)] if text == "usable"));
-    let small = budget::ResponseBudget::new(Arc::new(Semaphore::new(1)));
-    assert!(
-        small
-            .charge_json(&format!("[{}0]", "0,".repeat(500)))
-            .unwrap_err()
-            .detail
-            .contains("response byte budget")
-    );
 }
 
 struct CountingMedia(AtomicUsize);
@@ -300,7 +283,7 @@ impl MediaReader for CountingMedia {
 }
 
 #[tokio::test]
-async fn media_is_not_read_without_projection_reservation_and_each_reference_is_verified() {
+async fn media_reads_shared_bytes_once_and_verifies_each_reference() {
     let mut server = Server::start([final_text("usable")]).await;
     let config = config(&server.url(""), Protocol::OpenAi, json!({}));
     let media = Arc::new(CountingMedia(AtomicUsize::new(0)));
@@ -324,22 +307,8 @@ async fn media_is_not_read_without_projection_reservation_and_each_reference_is_
         req.media = Some(media.clone());
         req
     };
-    let provider = bounded_test_provider(config.clone(), 2, 1, 16);
-    let mut oversized = start(
-        &provider,
-        make(&"\n".repeat(budget::UNIT)),
-        CancellationToken::new(),
-    )
-    .await;
-    assert!(
-        failure(&mut oversized)
-            .await
-            .detail
-            .contains("request byte budget")
-    );
-    assert_eq!(media.0.load(Ordering::SeqCst), 0);
-    assert!(server.seen.try_recv().is_err());
-    let mut usable = start(&provider, make("good budget"), CancellationToken::new()).await;
+    let provider = managed(config);
+    let mut usable = start(&provider, make("good media"), CancellationToken::new()).await;
     completed(&mut usable).await;
     let sent = server.seen().await;
     let parts = sent.body["messages"][0]["content"].as_array().unwrap();
@@ -350,7 +319,7 @@ async fn media_is_not_read_without_projection_reservation_and_each_reference_is_
 }
 
 #[tokio::test]
-async fn retained_slow_consumer_releases_the_only_transport_permit() {
+async fn retained_slow_consumer_resumes_the_stream_and_releases_its_connection() {
     let mut server = Server::start([
         Reply::sse((0..24).map(|_| delta(json!({"content":"slow"})))),
         final_text("light"),
@@ -363,20 +332,37 @@ async fn retained_slow_consumer_releases_the_only_transport_permit() {
     ));
     let token = CancellationToken::new();
     let mut stalled = start(&provider, request("slow", vec![]), token.clone()).await;
-    server.seen().await;
-    let mut light = start(&provider, request("light", vec![]), token).await;
-    timeout(Duration::from_secs(9), server.seen.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    assert!(matches!(
+        next(&mut stalled).await.unwrap().unwrap(),
+        ModelFrame::AttemptStarted(1)
+    ));
     assert!(
-        matches!(completed(&mut light).await.0.as_slice(),[ContentBlock::Text(text)] if text == "light")
+        matches!(next(&mut stalled).await.unwrap().unwrap(), ModelFrame::Text(text) if text == "slow")
     );
+    assert_eq!(server.seen().await.body["model"], "slow");
+    let mut light = start(&provider, request("light", vec![]), token).await;
+    assert!(matches!(
+        next(&mut light).await.unwrap().unwrap(),
+        ModelFrame::AttemptStarted(1)
+    ));
+    assert!(server.seen.try_recv().is_err());
     assert!(
-        failure(&mut stalled)
-            .await
-            .detail
-            .contains("frame delivery stalled")
+        matches!(stalled.progress.snapshot().blocks.as_slice(), [ContentBlock::Text(text)] if text == "slow")
+    );
+    let mut deltas = vec!["slow".to_owned()];
+    while let Some(frame) = next(&mut stalled).await {
+        match frame.unwrap() {
+            ModelFrame::Text(text) => deltas.push(text),
+            ModelFrame::Completed { blocks, .. } => assert!(
+                matches!(blocks.as_slice(), [ContentBlock::Text(text)] if text == &"slow".repeat(24))
+            ),
+            _ => (),
+        }
+    }
+    assert_eq!(deltas, vec!["slow"; 24]);
+    assert_eq!(server.seen().await.body["model"], "light");
+    assert!(
+        matches!(completed(&mut light).await.0.as_slice(), [ContentBlock::Text(text)] if text == "light")
     );
     provider.shutdown.shutdown().await.unwrap();
 }
@@ -656,7 +642,7 @@ async fn provider_lease_pins_metadata_and_real_transport_across_reload() {
 }
 
 #[tokio::test]
-async fn tool_capacity_failure_is_visible_and_distinct_from_bad_arguments() {
+async fn large_and_nested_tool_arguments_retain_the_paired_call() {
     for stream in [false, true] {
         let hold = Arc::new(Notify::new());
         let mut active = final_text("hold one response permit");
@@ -673,11 +659,11 @@ async fn tool_capacity_failure_is_visible_and_distinct_from_bad_arguments() {
                 Reply::json(json!({"choices":[{"message":{"tool_calls":[tool]}}]}), 200)
             }
         };
-        let valid = format!("{{\"items\":[{}0]}}", "0,".repeat(450));
+        let valid = json!({"items": ["x".repeat((1 << 20) + 1)]}).to_string();
         let deep = format!("{{\"items\":{}0{}}}", "[".repeat(97), "]".repeat(97));
         let mut server = Server::start([active, reply(&valid), reply(&valid), reply(&deep)]).await;
         let cfg = config(&server.url(""), Protocol::OpenAi, json!({"max_retries":0}));
-        let provider = bounded_test_provider(cfg, 2, 4, 2);
+        let provider = managed(cfg);
         let hold_stop = CancellationToken::new();
         let mut holder = start(&provider, request("hold", vec![]), hold_stop.clone()).await;
         assert!(matches!(
@@ -695,13 +681,12 @@ async fn tool_capacity_failure_is_visible_and_distinct_from_bad_arguments() {
             req
         };
         let token = CancellationToken::new();
-        let mut overloaded = start(&provider, make(), token.clone()).await;
-        let error = failure(&mut overloaded).await;
-        assert_eq!(error.kind, ErrorKind::Overloaded);
-        assert_eq!(error.detail, "model provider response byte budget is full");
-        assert!(overloaded.progress.snapshot().blocks.is_empty());
+        let mut parallel = start(&provider, make(), token.clone()).await;
+        let (blocks, _, _, _) = completed(&mut parallel).await;
+        assert!(matches!(blocks.as_slice(), [ContentBlock::ToolUse(call)]
+            if call.id == "paired" && call.arguments_error.is_none()
+            && call.arguments["items"][0].as_str().unwrap().len() == (1 << 20) + 1));
         server.seen().await;
-        drop(overloaded);
         hold_stop.cancel();
         assert_eq!(failure(&mut holder).await.kind, ErrorKind::Cancelled);
         drop(holder);
@@ -709,14 +694,13 @@ async fn tool_capacity_failure_is_visible_and_distinct_from_bad_arguments() {
         let (blocks, _, _, _) = completed(&mut recovered).await;
         assert!(matches!(blocks.as_slice(), [ContentBlock::ToolUse(call)]
             if call.id == "paired" && call.arguments_error.is_none()
-            && call.arguments["items"].as_array().unwrap().len() == 451));
+            && call.arguments["items"][0].as_str().unwrap().len() == (1 << 20) + 1));
         assert!(next(&mut recovered).await.is_none());
         server.seen().await;
         drop(recovered);
         let (blocks, _, _, _) = completed(&mut start(&provider, make(), token).await).await;
         assert!(matches!(blocks.as_slice(), [ContentBlock::ToolUse(call)]
-            if call.id == "paired" && call.arguments.is_empty()
-            && call.arguments_error.as_deref() == Some(budget::JSON_STRUCTURE_LIMIT)));
+            if call.id == "paired" && call.arguments["items"].is_array() && call.arguments_error.is_none()));
         server.seen().await;
         assert!(server.seen.try_recv().is_err());
         provider.shutdown.shutdown().await.unwrap();
@@ -724,7 +708,7 @@ async fn tool_capacity_failure_is_visible_and_distinct_from_bad_arguments() {
 }
 
 #[tokio::test]
-async fn projection_reserves_encoded_bytes_only_for_retained_images() {
+async fn projection_loads_only_retained_images() {
     let mut server = Server::start([
         final_text("text only"),
         final_text("size limit"),
@@ -741,7 +725,7 @@ async fn projection_reserves_encoded_bytes_only_for_retained_images() {
         Arc::get_mut(&mut cfg).unwrap().effective.insert(
             "images".into(),
             json!({
-                "request_budget_bytes": MAX_REQUEST_BYTES,
+                "request_budget_bytes": 128 << 20,
                 "max_images": count,
                 "count_quantum": 1,
             }),
@@ -760,7 +744,7 @@ async fn projection_reserves_encoded_bytes_only_for_retained_images() {
         let mut req = request("media", vec![user("u", "keep the text", references)]);
         req.model.vision = vision;
         req.media = Some(reader.clone());
-        let provider = bounded_test_provider(cfg, 1, 4, 4);
+        let provider = managed(cfg);
         let mut call = start(&provider, req, CancellationToken::new()).await;
         completed(&mut call).await;
         let sent = server.seen().await;
@@ -1001,4 +985,40 @@ async fn token_counts_preserve_both_protocols_and_replace_only_reported_fields()
         }
         provider.shutdown.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn media_policy_accepts_configured_budget_above_128_mib() {
+    let mut server = Server::start([final_text("retained")]).await;
+    let mut cfg = config(&server.url(""), Protocol::OpenAi, json!({}));
+    Arc::get_mut(&mut cfg)
+        .unwrap()
+        .effective
+        .insert("images".into(), json!({"request_budget_bytes":256 << 20}));
+    let media = Arc::new(CountingMedia(AtomicUsize::new(0)));
+    let refs = (0..2)
+        .map(|i| MediaRef {
+            id: format!("fixture-{i}"),
+            mime: "image/png".into(),
+            bytes: 50 << 20,
+            width: 1,
+            height: 1,
+            name: None,
+        })
+        .collect();
+    let mut req = request("media", vec![user("u", "text", refs)]);
+    req.media = Some(media.clone());
+    let provider = managed(cfg);
+    let mut call = start(&provider, req, CancellationToken::new()).await;
+    completed(&mut call).await;
+    let sent = server.seen().await;
+    let parts = sent.body["messages"][0]["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 3);
+    assert_eq!(media.0.load(Ordering::SeqCst), 2);
+    assert!(parts[1..].iter().all(|part| {
+        part["text"]
+            .as_str()
+            .unwrap()
+            .contains("stored image bytes could not be read")
+    }));
 }

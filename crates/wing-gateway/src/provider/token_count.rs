@@ -48,7 +48,7 @@ impl TokenCount {
         if let Some(count) = Self::integer(text) {
             return Some(count);
         }
-        if !text.contains(['.', 'e', 'E']) || text.len() > MAX_DIGITS {
+        if !text.contains(['.', 'e', 'E']) {
             return None;
         }
         let value: f64 = text.parse().ok()?;
@@ -317,6 +317,11 @@ mod tests {
             let raw = RawValue::from_string(raw.into()).unwrap();
             assert!(TokenCount::from_provider(&raw).is_none(), "{raw}");
         }
+        let long_float = RawValue::from_string(format!("1.{}", "0".repeat(MAX_DIGITS))).unwrap();
+        assert_eq!(
+            TokenCount::from_provider(&long_float).unwrap().as_u64(),
+            Some(1)
+        );
         assert!(TokenCount::integer("-").is_none());
         assert!(TokenCount::integer(&"9".repeat(MAX_DIGITS + 1)).is_none());
         let largest = TokenCount::integer(&"9".repeat(MAX_DIGITS)).unwrap();

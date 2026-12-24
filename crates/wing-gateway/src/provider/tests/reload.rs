@@ -260,7 +260,7 @@ async fn terminal_cancellation_failure_and_unfinished_generation_report_once() {
 }
 
 #[tokio::test]
-async fn prepared_reload_rejects_concurrent_stale_cancelled_and_after_shutdown_tickets() {
+async fn prepared_reload_competes_at_publication_and_checks_cancellation_and_shutdown() {
     let cfg = config("http://127.0.0.1/v1", Protocol::OpenAi, json!({}));
     let provider = new_with_admin(cfg.clone(), 1, None);
     let stop = CancellationToken::new();
@@ -269,20 +269,15 @@ async fn prepared_reload_rejects_concurrent_stale_cancelled_and_after_shutdown_t
         .prepare_reload(1, 2, cfg.clone(), &child)
         .await
         .unwrap();
-    assert_eq!(
-        provider
-            .prepare_reload(1, 3, cfg.clone(), &stop)
-            .await
-            .err()
-            .unwrap()
-            .kind,
-        ErrorKind::Overloaded
-    );
-    child.cancel();
+    let superseded = provider
+        .prepare_reload(1, 4, cfg.clone(), &stop)
+        .await
+        .unwrap();
     let replacement = provider
         .prepare_reload(1, 3, cfg.clone(), &stop)
         .await
         .unwrap();
+    child.cancel();
     assert_eq!(ticket.commit().unwrap_err().kind, ErrorKind::Cancelled);
     assert_eq!(
         provider
@@ -294,6 +289,7 @@ async fn prepared_reload_rejects_concurrent_stale_cancelled_and_after_shutdown_t
         ErrorKind::Conflict
     );
     assert_eq!(replacement.commit().unwrap(), 1);
+    assert_eq!(superseded.commit().unwrap_err().kind, ErrorKind::Conflict);
     assert_eq!(
         provider
             .prepare_reload(1, 4, cfg.clone(), &stop)
@@ -492,14 +488,6 @@ async fn abandoned_reload_future_cancels_catalog_build_before_next_provider() {
     task.abort();
     assert!(task.await.err().unwrap().is_cancelled());
     assert!(!cancel.is_cancelled());
-    release.send(()).unwrap();
-    drop(
-        timeout(WAIT, provider.reload.acquire())
-            .await
-            .unwrap()
-            .unwrap(),
-    );
-    assert_eq!(candidate.looked_up.load(Ordering::SeqCst), 1);
     assert_eq!(
         provider
             .prepare_reload(1, 3, initial, &cancel)
@@ -509,6 +497,9 @@ async fn abandoned_reload_future_cancels_catalog_build_before_next_provider() {
             .unwrap(),
         1
     );
+    release.send(()).unwrap();
+    provider.shutdown().await.unwrap();
+    assert_eq!(candidate.looked_up.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -694,19 +685,19 @@ async fn anthropic_usage_through_message_stop_and_session_only_logs_are_authorit
 }
 
 #[tokio::test]
-async fn progress_limits_keep_previous_legal_snapshot_and_bound_sync_blocks() {
+async fn large_progress_and_tool_counts_complete_and_match_the_snapshot() {
     let pair = delta(json!({"content":"x","reasoning_content":"y"}));
-    let stream = Reply::sse([pair.repeat(131_072), "data: [DONE]\n\n".into()]);
-    let start_tools: Vec<_> = (0..4096)
+    let stream = Reply::sse([pair.repeat(131_073), "data: [DONE]\n\n".into()]);
+    let start_tools: Vec<_> = (0..4097)
         .map(|index| json!({"index":index,"id":format!("tool-{index}"),"function":{"name":"Demo"}}))
         .collect();
     let blocks = Reply::sse([
         delta(json!({"tool_calls":start_tools})),
-        delta(json!({"content":"unaccepted block"})),
+        delta(json!({"content":"after tools"})),
         "data: [DONE]\n\n".into(),
     ]);
     let sync_large = Reply::json(
-        json!({"choices":[{"message":{"content":"z".repeat(16 << 20)}}]}),
+        json!({"choices":[{"message":{"content":"z".repeat((16 << 20) + 1)}}]}),
         200,
     );
     let sync_blocks = Reply::json(
@@ -726,37 +717,54 @@ async fn progress_limits_keep_previous_legal_snapshot_and_bound_sync_blocks() {
     )
     .await;
     let mut count = 0;
+    let mut terminal = false;
     while let Some(frame) = next(&mut call).await {
-        match frame {
-            Err(error) => {
-                assert!(error.detail.contains("progress exceeds"));
-                break;
+        match frame.unwrap() {
+            ModelFrame::Reasoning(text) => {
+                assert_eq!(text, "y");
+                count += 1;
             }
-            Ok(ModelFrame::Completed { .. }) => panic!("over-limit completion"),
-            _ => count += 1,
+            ModelFrame::Text(text) => {
+                assert_eq!(text, "x");
+                count += 1;
+            }
+            ModelFrame::Completed { blocks, .. } => {
+                assert!(
+                    matches!(&blocks[1], ContentBlock::Text(text) if text == &"x".repeat(131_073))
+                );
+                terminal = true;
+            }
+            _ => (),
         }
     }
-    assert_eq!(count, 262_143);
-    let snapshot = call.progress.snapshot();
-    assert!(matches!(&snapshot.blocks[1], ContentBlock::Text(text) if text.len() == 131_071));
-    drop(call);
+    assert!(terminal);
+    assert_eq!(count, 2 * 131_073);
+    assert!(
+        matches!(&call.progress.snapshot().blocks[1], ContentBlock::Text(text) if text.len() == 131_073)
+    );
     server.seen().await;
     let mut call = start(
         &provider,
-        request("block-bound", vec![]),
+        request("block-count", vec![]),
         CancellationToken::new(),
     )
     .await;
-    assert!(failure(&mut call).await.detail.contains("progress exceeds"));
-    assert_eq!(call.progress.snapshot().unfinished_tool_calls, 4096);
-    assert!(call.progress.snapshot().blocks.is_empty());
+    assert!(
+        matches!(completed(&mut call).await.0.as_slice(), [ContentBlock::Text(text)] if text == "after tools")
+    );
+    assert_eq!(call.progress.snapshot().unfinished_tool_calls, 4097);
     server.seen().await;
-    for model in ["sync-large", "sync-blocks"] {
+    for (model, block_count) in [("sync-large", 1), ("sync-blocks", 4099)] {
         let mut req = request(model, vec![]);
         req.stream = false;
         let mut call = start(&provider, req, CancellationToken::new()).await;
-        assert!(failure(&mut call).await.detail.contains("progress exceeds"));
-        assert!(call.progress.snapshot().blocks.is_empty());
+        let blocks = completed(&mut call).await.0;
+        assert_eq!(blocks.len(), block_count);
+        if model == "sync-large" {
+            assert!(matches!(&blocks[0], ContentBlock::Text(text) if text.len() == (16 << 20) + 1));
+        } else {
+            assert!(matches!(&blocks[4098], ContentBlock::ToolUse(tool) if tool.id == "tool-4096"));
+        }
         server.seen().await;
     }
 }
@@ -1084,77 +1092,56 @@ async fn public_call_paths_preserve_sid_rid_and_settle_once() {
 }
 
 #[tokio::test]
-async fn retained_retry_delivery_and_full_queue_settle_without_retrying() {
-    async fn check(hold_ack: bool) {
-        let packets = if hold_ack {
-            Vec::new()
-        } else {
-            (1..FRAME_CAPACITY)
-                .map(|_| delta(json!({"content":"prefix"})))
-                .collect()
-        };
-        let mut server = Server::start([Reply::interrupted(packets)]).await;
-        let observations = Arc::new(ObservationLog::default());
-        let cfg = config(
-            &server.url("/v1"),
-            Protocol::OpenAi,
-            json!({"max_connections":1,"max_retries":1,"max_retry_delay":0}),
-        );
-        let mut provider = Provider::make(None, Registry::new(cfg, 1), Some(observations.clone()));
-        provider.admission = Arc::new(Semaphore::new(1));
-        let provider = Arc::new(provider);
-        let mut call = observed(&provider, "stalled-retry", CancellationToken::new()).await;
-        server.seen().await;
-        let delivery = if hold_ack {
-            assert!(matches!(
-                next_observed(&mut call).await.unwrap().unwrap(),
-                ProviderFrame::Model(ModelFrame::AttemptStarted(1))
-            ));
-            let ProviderFrame::Retry(delivery) = next_observed(&mut call).await.unwrap().unwrap()
-            else {
-                panic!("missing retry delivery");
-            };
-            Some(delivery)
-        } else {
-            None
-        };
-        assert_eq!(provider.inflight()["test-provider"], 1);
-        let slot = timeout(Duration::from_secs(10), provider.admission.acquire())
-            .await
-            .expect("stalled call retained its admission slot")
-            .unwrap();
-        assert_eq!(provider.inflight()["test-provider"], 0);
-        assert!(server.seen.try_recv().is_err());
-        if !hold_ack {
-            assert!(matches!(
-                next_observed(&mut call).await.unwrap().unwrap(),
-                ProviderFrame::Model(ModelFrame::AttemptStarted(1))
-            ));
-            for _ in 1..FRAME_CAPACITY {
-                assert!(matches!(
-                    next_observed(&mut call).await.unwrap().unwrap(),
-                    ProviderFrame::Model(ModelFrame::Text(text)) if text == "prefix"
-                ));
-            }
-        }
-        let error = next_observed(&mut call).await.unwrap().err().unwrap();
-        assert_eq!(error.kind, ErrorKind::TimedOut);
-        assert_eq!(
-            error.detail,
-            if hold_ack {
-                "model retry acknowledgement stalled"
-            } else {
-                "model frame delivery stalled"
-            }
-        );
-        assert!(next_observed(&mut call).await.is_none());
+async fn ordered_retry_waits_for_ack_and_cancellation_settles_without_retrying() {
+    let packets = (0..24).map(|index| delta(json!({"content":index.to_string()})));
+    let mut server = Server::start([Reply::interrupted(packets), final_text("independent")]).await;
+    let observations = Arc::new(ObservationLog::default());
+    let cfg = config(
+        &server.url("/v1"),
+        Protocol::OpenAi,
+        json!({"max_connections":1,"max_retries":1,"max_retry_delay":0}),
+    );
+    let provider = Arc::new(Provider::make(
+        None,
+        Registry::new(cfg, 1),
+        Some(observations.clone()),
+    ));
+    let cancel = CancellationToken::new();
+    let mut call = observed(&provider, "stalled-retry", cancel.clone()).await;
+    server.seen().await;
+    assert!(matches!(
+        next_observed(&mut call).await.unwrap().unwrap(),
+        ProviderFrame::Model(ModelFrame::AttemptStarted(1))
+    ));
+    for index in 0..24 {
         assert!(
-            matches!(observations.0.lock().unwrap().as_slice(), [Seen::Failed(model, _)] if model == "stalled-retry")
+            matches!(next_observed(&mut call).await.unwrap().unwrap(), ProviderFrame::Model(ModelFrame::Text(text)) if text == index.to_string())
         );
-        drop(delivery);
-        drop(slot);
-        provider.shutdown().await.unwrap();
     }
-
-    tokio::join!(check(false), check(true));
+    let ProviderFrame::Retry(delivery) = next_observed(&mut call).await.unwrap().unwrap() else {
+        panic!("missing retry delivery");
+    };
+    assert_eq!(provider.inflight()["test-provider"], 1);
+    let mut independent = observed(&provider, "independent", CancellationToken::new()).await;
+    assert_eq!(server.seen().await.body["model"], "independent");
+    text_result(&mut independent, "independent").await;
+    assert_eq!(provider.inflight()["test-provider"], 1);
+    cancel.cancel();
+    assert_eq!(
+        next_observed(&mut call).await.unwrap().err().unwrap().kind,
+        ErrorKind::Cancelled
+    );
+    assert!(next_observed(&mut call).await.is_none());
+    assert!(server.seen.try_recv().is_err());
+    assert_eq!(provider.inflight()["test-provider"], 0);
+    assert!(
+        observations
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|seen| matches!(seen, Seen::Cancelled(model) if model == "stalled-retry"))
+    );
+    drop(delivery);
+    provider.shutdown().await.unwrap();
 }

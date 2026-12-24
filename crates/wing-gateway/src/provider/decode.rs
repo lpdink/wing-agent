@@ -1,6 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    io,
+    collections::BTreeMap,
     sync::{Arc, Mutex, OnceLock},
     time::Instant,
 };
@@ -9,10 +8,7 @@ use indexmap::IndexMap;
 use serde::de::Error as _;
 use serde_json::{Value, value::RawValue};
 
-use super::{
-    budget::{JSON_STRUCTURE_LIMIT, ResponseBudget, json_nodes},
-    token_count::TokenCount,
-};
+use super::token_count::TokenCount;
 
 use crate::boundary::{
     Document, Result,
@@ -29,7 +25,6 @@ pub(super) struct Progress(
 #[derive(Default)]
 pub(super) struct Attempt {
     pub(super) number: Option<u32>,
-    pub(super) budget: Option<Arc<ResponseBudget>>,
     pub(super) discarded: bool,
     sealed: Option<Arc<Attempt>>,
     reasoning: String,
@@ -47,7 +42,6 @@ pub(super) struct Attempt {
     cache_creation: TokenCount,
 }
 
-const MAX_TOOL_BYTES: usize = 1 << 20;
 const TOOL_NUMBER_RANGE: &str = "Tool call contains an integer outside the supported 64-bit range";
 
 #[derive(Clone, Default)]
@@ -57,7 +51,6 @@ pub(super) struct Pending {
     args: Arc<String>,
     emitted: usize,
     initial: Option<Arc<Document>>,
-    initial_bytes: usize,
     error: Option<&'static str>,
     initial_error: Option<&'static str>,
 }
@@ -66,13 +59,7 @@ impl Pending {
     fn append(&mut self, value: &Value) {
         match value {
             Value::Null => (),
-            Value::String(text) if text.len() <= MAX_TOOL_BYTES - self.args.len() => {
-                Arc::make_mut(&mut self.args).push_str(text);
-            }
-            Value::String(_) => {
-                self.error
-                    .get_or_insert("Tool call arguments exceed the provider byte limit");
-            }
+            Value::String(text) => Arc::make_mut(&mut self.args).push_str(text),
             _ => {
                 self.error
                     .get_or_insert("Tool call arguments fragment must be a JSON string");
@@ -99,7 +86,6 @@ impl Pending {
             },
             error: error.filter(|error| *error != TOOL_UTF8),
             initial_error: error.filter(|error| *error == TOOL_UTF8),
-            initial_bytes: raw.map_or(0, |value| value.get().len()),
             ..Self::default()
         }
     }
@@ -118,7 +104,7 @@ impl Pending {
         }))
     }
 
-    fn finish(self, budget: &ResponseBudget) -> Result<ContentBlock> {
+    fn finish(self) -> ContentBlock {
         let (arguments, arguments_error) = if let Some(error) = self.error {
             (Document::new(), Some(error.into()))
         } else if self.args.trim().is_empty() {
@@ -127,14 +113,14 @@ impl Pending {
                 self.initial_error.map(str::to_owned),
             )
         } else {
-            parse_tool_arguments(&self.args, budget)?
+            parse_tool_arguments(&self.args)
         };
-        Ok(ContentBlock::ToolUse(ToolCall {
+        ContentBlock::ToolUse(ToolCall {
             id: self.id,
             name: self.name,
             arguments,
             arguments_error,
-        }))
+        })
     }
 }
 
@@ -143,7 +129,6 @@ pub(super) struct ToolFinal(u64, Pending);
 pub(super) struct FinalTool {
     index: u64,
     block: Option<ContentBlock>,
-    pub(super) extra_bytes: usize,
 }
 
 impl FinalTool {
@@ -156,48 +141,18 @@ impl FinalTool {
 }
 
 impl ToolFinal {
-    pub(super) fn parse(self, budget: &ResponseBudget) -> Result<FinalTool> {
-        if self.1.id.is_empty() {
+    pub(super) fn parse(self) -> FinalTool {
+        let block = if self.1.id.is_empty() {
             tracing::warn!("upstream returned a tool call without a pairing ID");
-            return Ok(FinalTool {
-                index: self.0,
-                block: None,
-                extra_bytes: 0,
-            });
-        }
-        let raw_bytes = if self.1.args.trim().is_empty() {
-            self.1.initial_bytes
+            None
         } else {
-            self.1.args.len()
+            Some(self.1.finish())
         };
-        let block = self.1.finish(budget)?;
-        let bytes = tool_arg_size(&block);
-        Ok(FinalTool {
+        FinalTool {
             index: self.0,
-            block: Some(block),
-            extra_bytes: bytes.saturating_sub(raw_bytes),
-        })
-    }
-}
-
-fn tool_arg_size(block: &ContentBlock) -> usize {
-    let ContentBlock::ToolUse(call) = block else {
-        return 0;
-    };
-    struct Count(usize);
-    impl io::Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
+            block,
         }
     }
-    let mut count = Count(0);
-    serde_json::to_writer(&mut count, &call.arguments)
-        .expect("infallible tool argument byte count");
-    count.0 + call.arguments_error.as_ref().map_or(0, String::len)
 }
 
 type RawObject<'a> = IndexMap<String, &'a RawValue>;
@@ -218,8 +173,6 @@ fn input_error(raw: &RawValue) -> Option<&'static str> {
         None
     } else if !input.starts_with('{') {
         Some("Tool call arguments must be a JSON object")
-    } else if input.len() > MAX_TOOL_BYTES {
-        Some("Tool call arguments exceed the provider byte limit")
     } else if oversized_integer(input) {
         Some(TOOL_NUMBER_RANGE)
     } else if has_lone_surrogate(input) {
@@ -454,15 +407,11 @@ fn oversized_integer(raw: &str) -> bool {
     false
 }
 
-fn parse_tool_arguments(raw: &str, budget: &ResponseBudget) -> Result<(Document, Option<String>)> {
-    let Some(nodes) = json_nodes(raw) else {
-        return Ok((Document::new(), Some(JSON_STRUCTURE_LIMIT.into())));
-    };
-    budget.charge_nodes(nodes)?;
+fn parse_tool_arguments(raw: &str) -> (Document, Option<String>) {
     if raw.trim_start().starts_with('{') && oversized_integer(raw) {
-        return Ok((Document::new(), Some(TOOL_NUMBER_RANGE.into())));
+        return (Document::new(), Some(TOOL_NUMBER_RANGE.into()));
     }
-    Ok(match serde_json::from_str::<Value>(raw) {
+    match serde_json::from_str::<Value>(raw) {
         Ok(Value::Object(fields)) => (fields, None),
         Ok(_) => (
             Document::new(),
@@ -480,7 +429,7 @@ fn parse_tool_arguments(raw: &str, budget: &ResponseBudget) -> Result<(Document,
             };
             (Document::new(), Some(description))
         }
-    })
+    }
 }
 
 impl Progress {
@@ -564,14 +513,6 @@ fn anthropic_block(value: &Value) -> Option<ContentBlock> {
     }
 }
 
-fn identity_fits(id: &Value, function: &Value) -> bool {
-    str_field(id, "id").len() <= 4096 && str_field(function, "name").len() <= 4096
-}
-
-fn pending_delta_bytes(call: &Pending) -> usize {
-    call.id.len() + call.name.len() + call.args.len() - call.emitted
-}
-
 impl Attempt {
     fn snapshot(&self) -> StreamSnapshot {
         let mut pending: Vec<_> = self.pending.iter().collect();
@@ -604,108 +545,6 @@ impl Attempt {
                 }
             }
         }
-    }
-
-    fn block_count(&self) -> usize {
-        self.pending.len()
-            + self.openai_tools.len()
-            + self.anthropic_blocks.len()
-            + usize::from(!self.text.is_empty())
-            + usize::from(!self.reasoning.is_empty())
-    }
-
-    pub(super) fn checked_sync(&self, cap: usize) -> bool {
-        if self.block_count() > 4096 {
-            return false;
-        }
-        let mut bytes = self.text.len() + self.reasoning.len();
-        for block in self
-            .openai_tools
-            .iter()
-            .chain(self.anthropic_blocks.values())
-        {
-            bytes = bytes.saturating_add(match block {
-                ContentBlock::Text(text) => text.len(),
-                ContentBlock::Thinking {
-                    text, signature, ..
-                } => text.len() + signature.as_ref().map_or(0, String::len),
-                ContentBlock::ToolUse(tool) => {
-                    if tool.id.len() > 4096 || tool.name.len() > 4096 {
-                        return false;
-                    }
-                    tool.id.len() + tool.name.len() + tool_arg_size(block)
-                }
-            });
-            if bytes > cap {
-                return false;
-            }
-        }
-        bytes <= cap
-    }
-
-    pub(super) fn estimate_delta(
-        &self,
-        anthropic: bool,
-        kind: &str,
-        data: &Value,
-    ) -> Option<(usize, usize)> {
-        let mut blocks = self.block_count();
-        let (frames, carried) = if anthropic {
-            let index = data["index"].as_u64().unwrap_or_default();
-            let block = &data["content_block"];
-            let starts = kind == "content_block_start"
-                && matches!(
-                    block["type"].as_str(),
-                    Some("text" | "thinking" | "redacted_thinking" | "tool_use")
-                );
-            if starts
-                && !self.pending.contains_key(&index)
-                && !self.anthropic_blocks.contains_key(&index)
-            {
-                blocks += 1;
-            }
-            if starts && !identity_fits(block, block) {
-                return None;
-            }
-            let carry = self.pending.get(&index).map_or(0, pending_delta_bytes);
-            (
-                usize::from(starts || matches!(kind, "content_block_delta" | "content_block_stop")),
-                carry,
-            )
-        } else {
-            let choice = &data["choices"][0];
-            let delta = &choice["delta"];
-            let text = !str_field(delta, "content").is_empty();
-            let thinking = !str_field(delta, "reasoning_content").is_empty();
-            blocks += usize::from(text && self.text.is_empty())
-                + usize::from(thinking && self.reasoning.is_empty());
-            let tools = array(&delta["tool_calls"]);
-            if tools
-                .iter()
-                .any(|tool| !identity_fits(tool, &tool["function"]))
-            {
-                return None;
-            }
-            let indexes: BTreeSet<_> = tools
-                .iter()
-                .map(|tool| tool["index"].as_u64().unwrap_or_default())
-                .filter(|index| !self.pending.contains_key(index))
-                .collect();
-            blocks += indexes.len();
-            let tool_frames = !tools.is_empty() || choice["finish_reason"] == "tool_calls";
-            let count = if tool_frames {
-                self.pending.len() + indexes.len()
-            } else {
-                0
-            };
-            let carry = if tool_frames {
-                self.pending.values().map(pending_delta_bytes).sum()
-            } else {
-                0
-            };
-            (usize::from(text) + usize::from(thinking) + count, carry)
-        };
-        (blocks <= 4096).then_some((frames, carried))
     }
 
     pub(super) fn blocks(&self) -> Vec<ContentBlock> {
@@ -769,13 +608,7 @@ impl Attempt {
         Ok(())
     }
 
-    pub(super) fn sync(
-        &mut self,
-        data: &Value,
-        raw: &str,
-        anthropic: bool,
-        budget: &ResponseBudget,
-    ) -> Result<()> {
+    pub(super) fn sync(&mut self, data: &Value, raw: &str, anthropic: bool) {
         if anthropic {
             self.usage.stop_reason = data["stop_reason"].as_str().map(str::to_owned);
             let inputs = anthropic_inputs(raw);
@@ -785,10 +618,8 @@ impl Attempt {
                 } else if block["type"] == "tool_use" {
                     self.tool_attempted = true;
                     let raw_input = inputs.get(index).and_then(|raw| block_input(raw));
-                    self.anthropic_blocks.insert(
-                        index as u64,
-                        Pending::with_input(block, raw_input).finish(budget)?,
-                    );
+                    self.anthropic_blocks
+                        .insert(index as u64, Pending::with_input(block, raw_input).finish());
                 } else if block["type"] == "server_tool_use" {
                     self.tool_attempted = true;
                 }
@@ -808,11 +639,10 @@ impl Attempt {
                     ..Pending::default()
                 };
                 pending.append(&function["arguments"]);
-                self.openai_tools.push(pending.finish(budget)?);
+                self.openai_tools.push(pending.finish());
             }
             self.usage.stop_reason = choice["finish_reason"].as_str().map(str::to_owned);
         }
-        Ok(())
     }
 
     pub(super) fn openai(&mut self, data: &Value, frames: &mut Vec<ModelFrame>) -> Vec<ToolFinal> {
