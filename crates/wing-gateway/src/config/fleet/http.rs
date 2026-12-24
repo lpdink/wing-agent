@@ -1,4 +1,4 @@
-use std::{io, sync::Arc, time::Duration};
+use std::{error::Error as _, io, sync::Arc, time::Duration};
 
 use axum::{
     body::{Body, HttpBody},
@@ -8,14 +8,39 @@ use axum::{
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version, header};
 use http_body_util::BodyExt;
 use hyper::{body::Incoming, client::conn::http1};
-use hyper_util::rt::TokioIo;
-use tokio::{net::TcpStream, sync::OwnedSemaphorePermit, time::timeout};
-use tokio_util::sync::CancellationToken;
+use hyper_util::{
+    client::legacy::{Client, connect::HttpConnector},
+    rt::{TokioExecutor, TokioIo, TokioTimer},
+};
+use tokio::{
+    net::TcpStream,
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::timeout,
+};
 
 use super::{FleetHealth, Host, Target, offline, ssh};
 use crate::platform::error_response;
 
-const HEALTH_LIMIT: usize = 16 * 1024;
+pub(super) struct ProxyClient {
+    client: Client<HttpConnector, Body>,
+    active: Arc<Semaphore>,
+}
+
+impl ProxyClient {
+    pub fn new(connect_timeout: Duration) -> Self {
+        let mut connector = HttpConnector::new();
+        connector.set_connect_timeout(Some(connect_timeout));
+        connector.set_nodelay(true);
+        Self {
+            client: Client::builder(TokioExecutor::new())
+                .pool_timer(TokioTimer::new())
+                .pool_idle_timeout(Duration::from_secs(5))
+                .pool_max_idle_per_host(20)
+                .build(connector),
+            active: Arc::new(Semaphore::new(100)),
+        }
+    }
+}
 
 type Driver = http1::Connection<TokioIo<TcpStream>, Body>;
 
@@ -114,6 +139,8 @@ enum TransferError {
     Io(#[from] io::Error),
     #[error(transparent)]
     Http(#[from] hyper::Error),
+    #[error(transparent)]
+    Proxy(#[from] hyper_util::client::legacy::Error),
     #[error("Fleet connection closed")]
     Closed,
 }
@@ -180,10 +207,6 @@ pub(super) async fn health(port: u16, wait: Duration) -> anyhow::Result<FleetHea
         let mut bytes = Vec::new();
         while let Some(frame) = next_frame(&mut exchange).await? {
             if let Ok(chunk) = frame.into_data() {
-                anyhow::ensure!(
-                    bytes.len() + chunk.len() <= HEALTH_LIMIT,
-                    "Remote Gateway health exceeds its size limit"
-                );
                 bytes.extend_from_slice(&chunk);
             }
         }
@@ -202,7 +225,16 @@ pub(super) async fn health(port: u16, wait: Duration) -> anyhow::Result<FleetHea
 fn request_for_remote(request: Request, raw: Uri, target: &Target) -> Request {
     let (mut parts, body) = request.into_parts();
     parts.version = Version::HTTP_11;
-    parts.uri = raw;
+    parts.uri = Uri::builder()
+        .scheme("http")
+        .authority(ssh::address(target.port).to_string())
+        .path_and_query(
+            raw.path_and_query()
+                .expect("origin-form Fleet request")
+                .clone(),
+        )
+        .build()
+        .expect("loopback Fleet URI");
     parts.headers = upstream_headers(parts.headers, target.authorization.as_ref());
     parts.headers.remove("x-forwarded-proto");
     parts.headers.insert(
@@ -228,7 +260,6 @@ pub(super) async fn proxy(
     raw: Uri,
     host: Arc<Host>,
     target: Arc<Target>,
-    permit: (OwnedSemaphorePermit, OwnedSemaphorePermit),
 ) -> Response {
     let alias = &host.spec.alias;
     let connect = request.method() == Method::CONNECT;
@@ -236,12 +267,17 @@ pub(super) async fn proxy(
     let result = tokio::select! {
         biased;
         () = target.stop.cancelled() => Err(TransferError::Closed),
-        result = send(request, target.port, target.timeout) => result,
+        result = async {
+            let permit = target.http.active.clone().acquire_owned().await
+                .map_err(|_| TransferError::Closed)?;
+            let response = target.http.client.request(request).await?;
+            Ok((response, permit))
+        } => result,
     };
     match result {
-        Ok(exchange)
-            if exchange.response.status().is_informational()
-                || (connect && exchange.response.status().is_success()) =>
+        Ok((upstream, _))
+            if upstream.status().is_informational()
+                || (connect && upstream.status().is_success()) =>
         {
             error_response(
                 StatusCode::BAD_GATEWAY,
@@ -249,17 +285,22 @@ pub(super) async fn proxy(
                 Some("Unexpected Fleet upstream upgrade"),
             )
         }
-        Ok(mut exchange) => {
+        Ok((mut upstream, permit)) => {
             let mut response = Response::new(Body::empty());
-            *response.status_mut() = exchange.response.status();
-            *response.headers_mut() = std::mem::take(exchange.response.headers_mut());
+            *response.status_mut() = upstream.status();
+            *response.headers_mut() = std::mem::take(upstream.headers_mut());
             downstream_headers(response.headers_mut(), alias, target.port);
-            if !exchange.response.body().is_end_stream() {
-                *response.body_mut() = body_stream(exchange, host, target, permit);
+            if !upstream.body().is_end_stream() {
+                *response.body_mut() = body_stream(upstream.into_body(), host, target, permit);
             }
             response
         }
-        Err(TransferError::Http(error)) if error.is_user() => {
+        Err(TransferError::Proxy(error))
+            if error
+                .source()
+                .and_then(|source| source.downcast_ref::<hyper::Error>())
+                .is_some_and(hyper::Error::is_user) =>
+        {
             tracing::debug!(%error, "Fleet client upload ended early");
             error_response(StatusCode::from_u16(499).unwrap(), None, None)
         }
@@ -273,15 +314,24 @@ pub(super) async fn proxy(
 }
 
 fn body_stream(
-    mut exchange: Exchange,
+    mut body: Incoming,
     host: Arc<Host>,
     target: Arc<Target>,
-    permit: (OwnedSemaphorePermit, OwnedSemaphorePermit),
+    permit: OwnedSemaphorePermit,
 ) -> Body {
     let stream = async_stream::stream! {
         let _permit = permit;
         loop {
-            match read_frame(&mut exchange, &host, &target, &target.stop).await {
+            let frame: anyhow::Result<_> = tokio::select! {
+                biased;
+                () = target.stop.cancelled() => Err(TransferError::Closed.into()),
+                result = body.frame() => result.transpose().map_err(|error| {
+                    tracing::debug!(alias = %host.spec.alias, %error, "Fleet HTTP response interrupted");
+                    host.lost(&target);
+                    error.into()
+                }),
+            };
+            match frame {
                 Ok(Some(frame)) => {
                     if let Ok(data) = frame.into_data() { yield Ok(data); }
                 }
@@ -291,21 +341,4 @@ fn body_stream(
         }
     };
     Body::from_stream(stream)
-}
-
-async fn read_frame(
-    exchange: &mut Exchange,
-    host: &Host,
-    target: &Target,
-    stop: &CancellationToken,
-) -> anyhow::Result<Option<hyper::body::Frame<axum::body::Bytes>>> {
-    tokio::select! {
-        biased;
-        () = stop.cancelled() => Err(TransferError::Closed.into()),
-        result = next_frame(exchange) => result.map_err(|error| {
-            tracing::debug!(alias = %host.spec.alias, %error, "Fleet HTTP response interrupted");
-            host.lost(target);
-            error.into()
-        })
-    }
 }

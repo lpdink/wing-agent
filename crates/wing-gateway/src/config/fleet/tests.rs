@@ -189,7 +189,7 @@ async fn eventually<T>(mut sample: impl FnMut() -> Option<T>) -> T {
 }
 
 #[test]
-fn ssh_discovery_uses_static_order_file_bounds_and_host_overrides() {
+fn ssh_discovery_uses_static_order_large_files_and_host_overrides() {
     let fixture = Sandbox::new(concat!(
         "User root-first# comment\nInclude parts/*\nMatch final\n Include condition\n",
         "Host other no-name local . ..\n User fallback\nHost DEV dev\n User late\n",
@@ -256,8 +256,18 @@ fn ssh_discovery_uses_static_order_file_bounds_and_host_overrides() {
             .is_empty()
     );
     assert!(discovery::hosts(Some(&parts.join("broken")), &settings).is_err());
-    fs::write(parts.join("first"), vec![b'x'; 1024 * 1024 + 1]).unwrap();
-    assert!(discovery::hosts(Some(&fixture.config), &settings).is_err());
+    let first = parts.join("first");
+    let entries = fs::read_to_string(&first).unwrap();
+    fs::write(
+        &first,
+        format!("#{}\n{entries}", "x".repeat(1024 * 1024 + 1)),
+    )
+    .unwrap();
+    let large = discovery::hosts(Some(&fixture.config), &settings).unwrap();
+    assert_eq!(
+        large.iter().map(|host| &host.alias).collect::<Vec<_>>(),
+        hosts.iter().map(|host| &host.alias).collect::<Vec<_>>()
+    );
     for fleet in [
         json!([]),
         json!({"probe_interval_seconds":0}),
@@ -362,13 +372,15 @@ async fn reconciles_refreshes_rolls_back_and_cancels_each_host() {
         &working.target().unwrap()
     ));
     effective["fleet"]["include"] = json!(["working"]);
-    fs::write(&fixture.config, vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    fs::remove_file(&fixture.config).unwrap();
+    fs::create_dir(&fixture.config).unwrap();
     assert!(fleet.reconcile(Some(&effective)).await.is_err());
     assert!(fleet.refresh().await.is_err());
     assert!(Arc::ptr_eq(
         &original.upgrade().unwrap(),
         &working.target().unwrap()
     ));
+    fs::remove_dir(&fixture.config).unwrap();
     fs::write(
         &fixture.config,
         "Host working\nHostName changed.test\nPort 2222\nHost fails\nHostName fails.test\n",
@@ -390,6 +402,96 @@ async fn reconciles_refreshes_rolls_back_and_cancels_each_host() {
     assert!(fleet.reconcile(Some(&effective)).await.is_err());
     assert!(fleet.refresh().await.is_err());
     remote.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fleet_http_enters_over_512_across_independent_tunnels() {
+    const HOSTS: usize = 6;
+    const PER_HOST: usize = 86;
+    let (entered, mut entries) = tokio::sync::mpsc::unbounded_channel();
+    let release = CancellationToken::new();
+    let upstream = Router::new().merge(platform::health_router()).route(
+        "/hold/{id}",
+        get({
+            let release = release.clone();
+            move |axum::extract::Path(id): axum::extract::Path<usize>| {
+                let (entered, release) = (entered.clone(), release.clone());
+                async move {
+                    entered.send(id).unwrap();
+                    release.cancelled().await;
+                    id.to_string()
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let remote_port = listener.local_addr().unwrap().port();
+    let remote = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let stanzas = (0..HOSTS)
+        .map(|i| format!("Host worker{i}\n HostName synthetic.test\n"))
+        .collect::<String>();
+    let fixture = Sandbox::new(&stanzas);
+    let stop = CancellationToken::new();
+    let fleet = fixture.fleet(&stop);
+    fleet.reconcile(Some(&config(remote_port))).await.unwrap();
+    fleet.refresh().await.unwrap();
+    assert!(
+        fleet
+            .hosts()
+            .iter()
+            .all(|host| host.status == HostStatus::Online)
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = routes(fleet.clone(), local_health);
+    // Exercise the Fleet route independently of the platform's transport admission budget.
+    let hub_stop = stop.clone();
+    let hub = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(hub_stop.cancelled_owned())
+            .await
+            .unwrap();
+    });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(25))
+        .build()
+        .unwrap();
+    let mut clients = tokio::task::JoinSet::new();
+    for id in 0..HOSTS * PER_HOST {
+        let client = client.clone();
+        clients.spawn(async move {
+            let response = client
+                .get(format!("http://{addr}/m/worker{}/hold/{id}", id % HOSTS))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.text().await.unwrap(), id.to_string());
+        });
+    }
+    let result = timeout(Duration::from_secs(15), async {
+        let mut observed = std::collections::BTreeSet::new();
+        for _ in 0..HOSTS * PER_HOST {
+            assert!(observed.insert(entries.recv().await.unwrap()));
+        }
+        observed
+    })
+    .await;
+    release.cancel();
+    while let Some(result) = clients.join_next().await {
+        result.unwrap();
+    }
+    stop.cancel();
+    fleet.shutdown().await.unwrap();
+    hub.await.unwrap();
+    remote.abort();
+    assert!(remote.await.unwrap_err().is_cancelled());
+    fixture.reaped();
+    assert_eq!(
+        result.unwrap().into_iter().collect::<Vec<_>>(),
+        (0..HOSTS * PER_HOST).collect::<Vec<_>>()
+    );
 }
 
 async fn inspect(request: Request) -> Response {
@@ -615,23 +717,9 @@ async fn proxies_real_http_streams_gzip_and_downstream_disconnect() {
         assert_eq!(proxied.status(), 200);
         assert_eq!(proxied.text().await.unwrap(), models);
     }
-    let host = fleet.host("working").unwrap();
-    for limit in [&fleet.http_limit, &host.http_limit] {
-        let limits = limit
-            .acquire_many(u32::try_from(limit.available_permits()).unwrap())
-            .await
-            .unwrap();
-        let response = client
-            .get(hub.url("/m/working/asset"))
-            .bearer_auth(HUB_KEY)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 503);
-        drop(limits);
-    }
     let original_ssh = fs::read_to_string(&fixture.config).unwrap();
-    fs::write(&fixture.config, vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    fs::remove_file(&fixture.config).unwrap();
+    fs::create_dir(&fixture.config).unwrap();
     let failed = client
         .post(hub.url("/api/fleet/refresh"))
         .bearer_auth(HUB_KEY)
@@ -639,6 +727,7 @@ async fn proxies_real_http_streams_gzip_and_downstream_disconnect() {
         .await
         .unwrap();
     assert_eq!(failed.status(), 503);
+    fs::remove_dir(&fixture.config).unwrap();
     fs::write(&fixture.config, original_ssh).unwrap();
     for method in [
         "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "REPORT",
@@ -899,32 +988,11 @@ async fn upgrades_real_websockets_negotiates_and_relays_both_close_directions() 
         denial(&hub, "/m/working/ws?api_key=hub-key&mode=reject", 429).await["error"],
         "fleet_upstream_rejected"
     );
-    let capacity = fleet
-        .ws_limit
-        .acquire_many(u32::try_from(fleet.ws_limit.available_permits()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(
-        denial(&hub, "/m/working/ws?api_key=hub-key", 503).await["error"],
-        "service_unavailable"
-    );
-    drop(capacity);
-    let one = fleet.host("working").unwrap();
-    let per_host = one
-        .ws_limit
-        .acquire_many(one.ws_limit.available_permits() as u32)
-        .await
-        .unwrap();
-    assert_eq!(
-        denial(&hub, "/m/working/ws?api_key=hub-key", 503).await["error"],
-        "service_unavailable"
-    );
     let other = format!("ws://{}/m/other/ws?api_key=hub-key&mode=upstream", hub.addr);
     let (mut independent, _) = connect_async(other).await.unwrap();
     assert!(independent.next().await.unwrap().unwrap().is_text());
     assert!(independent.next().await.unwrap().unwrap().is_close());
     let _ = independent.flush().await;
-    drop(per_host);
 
     let mut request = ws_request(&hub, "/m/working/ws/future");
     request.headers_mut().insert(
@@ -1087,7 +1155,7 @@ async fn repair_mode_disables_fleet_without_discovering_or_starting_ssh() {
 }
 
 #[tokio::test]
-async fn rejects_invalid_oversized_and_delayed_gateway_health() {
+async fn distinguishes_large_valid_health_from_invalid_and_delayed_health() {
     for (response, reason) in [
         ((503, "unavailable".into()), "HTTP 503"),
         (
@@ -1106,7 +1174,7 @@ async fn rejects_invalid_oversized_and_delayed_gateway_health() {
             ),
             "Invalid remote Gateway health",
         ),
-        ((200, "a".repeat(17000)), "exceeds its size limit"),
+        ((200, "a".repeat(17000)), "Invalid remote Gateway health"),
     ] {
         let remote = Server::new(
             Router::new().route(
@@ -1120,6 +1188,22 @@ async fn rejects_invalid_oversized_and_delayed_gateway_health() {
         assert!(error.to_string().contains(reason), "{error}");
         remote.stop().await;
     }
+    let large = "v".repeat(17_000);
+    let remote = Server::new(
+        Router::new().route("/api/health", get({
+            let version = large.clone();
+            move || async move { axum::Json(json!({"service":"wing-gateway", "status":"ok", "version": version, "commit":null, "uptime":1})) }
+        })),
+        CancellationToken::new(),
+    ).await;
+    assert_eq!(
+        http::health(remote.addr.port(), WAIT)
+            .await
+            .unwrap()
+            .version,
+        large
+    );
+    remote.stop().await;
     let remote = Server::new(
         Router::new().route(
             "/api/health",

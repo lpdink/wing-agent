@@ -11,7 +11,6 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::OwnedSemaphorePermit,
     time::timeout,
 };
 use tokio_tungstenite::{
@@ -29,7 +28,6 @@ use crate::platform::error_response;
 use super::{Fleet, Host, Target, http as transport, offline};
 
 const CLOSE_WAIT: Duration = Duration::from_secs(1);
-const WRITE_WAIT: Duration = Duration::from_secs(15);
 const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 
 pub(super) fn requested(headers: &HeaderMap) -> bool {
@@ -64,13 +62,12 @@ fn protocols(headers: &HeaderMap) -> Option<Vec<&str>> {
     Some(ordered)
 }
 
-fn configuration() -> WebSocketConfig {
+fn configuration(max_message_size: Option<usize>) -> WebSocketConfig {
     WebSocketConfig::default()
         .read_buffer_size(16 * 1024)
         .write_buffer_size(0)
-        .max_write_buffer_size(MAX_MESSAGE + 32)
-        .max_message_size(Some(MAX_MESSAGE))
-        .max_frame_size(Some(MAX_MESSAGE))
+        .max_message_size(max_message_size)
+        .max_frame_size(max_message_size)
 }
 
 fn client_key(request: &Request) -> Option<&HeaderValue> {
@@ -147,7 +144,6 @@ pub(super) async fn proxy(
     fleet: Arc<Fleet>,
     host: Arc<Host>,
     target: Arc<Target>,
-    permit: (OwnedSemaphorePermit, OwnedSemaphorePermit),
 ) -> Response {
     let alias = &host.spec.alias;
     let bad_request = || {
@@ -200,7 +196,6 @@ pub(super) async fn proxy(
     let upgrade = hyper::upgrade::on(&mut request);
     let stop = fleet.stop().clone();
     if let Err(error) = fleet.upgrade(async move {
-        let _permit = permit;
         let upgraded = tokio::select! {
             biased;
             () = target.stop.cancelled() => return,
@@ -211,13 +206,13 @@ pub(super) async fn proxy(
                 let local = WebSocketStream::from_raw_socket(
                     TokioIo::new(socket),
                     Role::Server,
-                    Some(configuration()),
+                    Some(configuration(Some(MAX_MESSAGE))),
                 )
                 .await;
                 let remote = WebSocketStream::from_raw_socket(
                     TokioIo::new(remote),
                     Role::Client,
-                    Some(configuration()),
+                    Some(configuration(None)),
                 )
                 .await;
                 bridge(local, remote, &stop, &target.stop).await;
@@ -289,7 +284,6 @@ enum End {
     Close(Option<CloseFrame>),
     Lost,
     WriteFailed,
-    Stalled,
 }
 
 async fn relay(
@@ -299,16 +293,9 @@ async fn relay(
     while let Some(frame) = from.next().await {
         match frame {
             Ok(message @ (Message::Text(_) | Message::Binary(_))) => {
-                match timeout(WRITE_WAIT, to.send(message)).await {
-                    Ok(Ok(())) => (),
-                    Ok(Err(error)) => {
-                        tracing::debug!(%error, "Fleet WebSocket write failed");
-                        return End::WriteFailed;
-                    }
-                    Err(_) => {
-                        tracing::warn!("Fleet WebSocket write timed out");
-                        return End::Stalled;
-                    }
+                if let Err(error) = to.send(message).await {
+                    tracing::debug!(%error, "Fleet WebSocket write failed");
+                    return End::WriteFailed;
                 }
             }
             Ok(Message::Close(frame)) => return End::Close(frame),
@@ -409,20 +396,6 @@ async fn bridge<L, R>(
                     close_peer(&mut local, close(CloseCode::Away, "Gateway shutting down")),
                     close_peer(&mut remote, close(CloseCode::Away, "Gateway shutting down")),
                 );
-            }
-            Side::Local(End::Stalled) => {
-                close_peer(
-                    &mut local,
-                    close(CloseCode::Again, "Upstream write timed out"),
-                )
-                .await;
-            }
-            Side::Remote(End::Stalled) => {
-                close_peer(
-                    &mut remote,
-                    close(CloseCode::Again, "Downstream write timed out"),
-                )
-                .await;
             }
         }
     })

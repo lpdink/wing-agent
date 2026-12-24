@@ -48,17 +48,17 @@ impl Problem {
             path: None,
             public_message: None,
             kind: "invalid_value",
-            message: clamp(&message.into(), 4096).into_owned(),
+            message: message.into(),
             hint: Some("修复 config.yaml（或从 config.yaml.bak 恢复）后重试"),
         }
     }
 
     pub(super) fn field(path: &str, kind: &'static str, message: impl Into<String>) -> Self {
         Self {
-            path: Some(clamp(path, 512).into_owned()),
+            path: Some(path.to_owned()),
             public_message: None,
             kind,
-            message: clamp(&message.into(), 4096).into_owned(),
+            message: message.into(),
             hint: match kind {
                 "unknown_reference" => Some("把 agents[].model 改成上面列出的某个 id"),
                 _ => None,
@@ -70,7 +70,7 @@ impl Problem {
 #[derive(Default)]
 pub(super) struct Problems {
     items: Vec<Problem>,
-    omitted: usize,
+    seen: std::collections::HashSet<(Option<String>, &'static str)>,
     model_catalog_empty: bool,
 }
 
@@ -79,24 +79,12 @@ impl Problems {
         if problem.kind == "unknown_reference" && self.model_catalog_empty {
             return;
         }
-        if self.items.len() >= 128 {
-            self.omitted += 1;
-        } else if !self
-            .items
-            .iter()
-            .any(|item| item.path == problem.path && item.kind == problem.kind)
-        {
+        if self.seen.insert((problem.path.clone(), problem.kind)) {
             self.items.push(problem);
         }
     }
 
-    pub(super) fn into_items(mut self) -> Vec<Problem> {
-        if self.omitted != 0 {
-            self.items.push(Problem::document(format!(
-                "另有 {} 条配置问题，诊断已截断",
-                self.omitted
-            )));
-        }
+    pub(super) fn into_items(self) -> Vec<Problem> {
         self.items
     }
 }

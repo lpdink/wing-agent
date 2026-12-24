@@ -7,7 +7,7 @@ use std::{
 use async_trait::async_trait;
 use axum::Router;
 use futures_util::{FutureExt, future::BoxFuture};
-use tokio::sync::Semaphore;
+use tokio::sync::Mutex;
 use tokio_util::task::TaskTracker;
 
 use super::{
@@ -29,8 +29,6 @@ use crate::{
     },
     platform::{AccessMode, AuthPolicy, SetupProblem},
 };
-
-pub(super) const SETTINGS_CAPACITY: usize = 8;
 
 const CONFIG: &str = "config.yaml";
 const LOG: &str = "log level";
@@ -207,12 +205,6 @@ impl RuntimeScope {
     }
 
     fn push(&mut self, handle: RuntimeHandle) -> Result<()> {
-        if self.handles.len() >= 64 {
-            return Err(GatewayError::new(
-                ErrorKind::Overloaded,
-                "runtime shutdown registration is full",
-            ));
-        }
         self.handles.push(handle);
         check_stop(self.stop())
     }
@@ -295,17 +287,15 @@ impl State {
 }
 
 pub(super) struct Control {
-    pub(super) transaction: Arc<Semaphore>,
-    pub(super) settings_slots: Arc<Semaphore>,
+    transaction: Arc<Mutex<()>>,
     pub(super) stop: CancellationToken,
-    tasks: TaskTracker,
+    pub(super) tasks: TaskTracker,
 }
 
 impl Control {
     pub(super) fn new() -> Self {
         Self {
-            transaction: Arc::new(Semaphore::new(1)),
-            settings_slots: Arc::new(Semaphore::new(SETTINGS_CAPACITY)),
+            transaction: Arc::new(Mutex::new(())),
             stop: CancellationToken::new(),
             tasks: TaskTracker::new(),
         }
@@ -629,61 +619,23 @@ impl ConfigService {
         .await
     }
 
-    async fn serial<T, F, Fut>(self: &Arc<Self>, job: F) -> Result<T>
+    pub(super) async fn serial<T, F, Fut>(self: &Arc<Self>, job: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(Arc<Self>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T>> + Send + 'static,
     {
-        self.submit(false, job).await
-    }
-
-    pub(super) async fn submit<T, F, Fut>(self: &Arc<Self>, wait: bool, job: F) -> Result<T>
-    where
-        T: Send + 'static,
-        F: FnOnce(Arc<Self>) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<T>> + Send + 'static,
-    {
+        let transaction = tokio::select! {
+            biased;
+            () = self.control.stop.cancelled() => return Err(stopping()),
+            guard = self.control.transaction.clone().lock_owned() => guard,
+        };
         let task = {
             let _state = self.state.read().map_err(|_| state_error())?;
             check_stop(&self.control.stop)?;
-            let (slot, permit) = if wait {
-                let slot = self
-                    .control
-                    .settings_slots
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| {
-                        GatewayError::new(ErrorKind::Overloaded, "settings save capacity exhausted")
-                    })?;
-                (Some(slot), None)
-            } else {
-                let permit = self
-                    .control
-                    .transaction
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| {
-                        GatewayError::new(
-                            ErrorKind::Overloaded,
-                            "configuration activation is already in progress",
-                        )
-                    })?;
-                (None, Some(permit))
-            };
             let service = self.clone();
             self.control.tasks.spawn(async move {
-                let _slot = slot;
-                let _permit = match permit {
-                    Some(permit) => permit,
-                    None => service
-                        .control
-                        .transaction
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .map_err(|_| state_error())?,
-                };
+                let _transaction = transaction;
                 job(service).await
             })
         };
@@ -1179,17 +1131,7 @@ impl ConfigService {
     pub async fn drain_runtime(&self) -> Result<Option<GatewayError>> {
         self.begin_shutdown()?;
         self.control.tasks.wait().await;
-        let _serial = self
-            .control
-            .transaction
-            .acquire()
-            .await
-            .map_err(|_| state_error())?;
-        let _workers = self
-            .workers
-            .acquire_many(super::MAX_BLOCKING_JOBS as u32)
-            .await
-            .map_err(|_| state_error())?;
+        let _serial = self.control.transaction.lock().await;
         let old = {
             let mut state = self.state.write().map_err(|_| state_error())?;
             state.mode = BootMode::Setup {
@@ -1228,12 +1170,13 @@ impl Shutdown for ConfigService {
 
 pub(super) fn check_stop(stop: &CancellationToken) -> Result<()> {
     if stop.is_cancelled() {
-        return Err(GatewayError::new(
-            ErrorKind::Unavailable,
-            "configuration service is stopping",
-        ));
+        return Err(stopping());
     }
     Ok(())
+}
+
+fn stopping() -> GatewayError {
+    GatewayError::new(ErrorKind::Unavailable, "configuration service is stopping")
 }
 
 pub(super) async fn invoke<T>(operation: impl Future<Output = Result<T>>) -> Result<T> {

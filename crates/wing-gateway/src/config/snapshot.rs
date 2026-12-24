@@ -288,11 +288,7 @@ impl ConfigSnapshot for Snapshot {
         let template = self.templates.get(name).ok_or_else(|| {
             invalid(format!(
                 "Agent 模板 '{name}' 不存在。可用模板: {:?}",
-                self.templates
-                    .keys()
-                    .take(11)
-                    .map(|key| clamp(key, 128))
-                    .collect::<Vec<_>>()
+                self.templates.keys().collect::<Vec<_>>()
             ))
         })?;
         Ok(AgentTemplate {
@@ -527,32 +523,23 @@ fn validate_provider<'a>(
 
 struct ModelHints {
     available: String,
-    calls: HashMap<String, CallHints>,
-}
-
-#[derive(Default)]
-struct CallHints {
-    entries: Vec<(String, String)>,
-    more: bool,
+    calls: HashMap<String, Vec<(String, String)>>,
 }
 
 impl ModelHints {
     fn new<'a>(refs: impl Iterator<Item = (&'a str, &'a str, &'a str)>) -> Self {
         let mut ids = Vec::new();
-        let mut calls: HashMap<String, CallHints> = HashMap::new();
+        let mut calls: HashMap<String, Vec<_>> = HashMap::new();
         for (id, name, provider) in refs {
             if ids.len() < 10 {
-                ids.push(clamp(id, 96));
+                ids.push(id);
             } else if ids.len() == 10 {
-                ids.push("…".into());
+                ids.push("…");
             }
-            let call = calls.entry(name.to_owned()).or_default();
-            if call.entries.len() < 8 {
-                call.entries
-                    .push((clamp(id, 96).into_owned(), clamp(provider, 64).into_owned()));
-            } else {
-                call.more = true;
-            }
+            calls
+                .entry(name.to_owned())
+                .or_default()
+                .push((id.to_owned(), provider.to_owned()));
         }
         Self {
             available: ids.join(", "),
@@ -561,29 +548,21 @@ impl ModelHints {
     }
 
     fn unknown(&self, id: &str) -> String {
-        let shown = clamp(id, 128);
-        let mut message = format!(
-            "unknown model id '{shown}'; available ids: {}",
-            self.available
-        );
-        if let Some(call) = self.calls.get(id.trim()) {
-            let single = call.entries.len() == 1;
+        let mut message = format!("unknown model id '{id}'; available ids: {}", self.available);
+        if let Some(entries) = self.calls.get(id.trim()) {
+            let single = entries.len() == 1;
             let noun = if single { "model id" } else { "model ids" };
             let target = if single {
-                format!("send '{}'", call.entries[0].0)
+                format!("send '{}'", entries[0].0)
             } else {
                 "send one of those ids".into()
             };
-            let mut described = call
-                .entries
+            let described = entries
                 .iter()
                 .map(|(id, provider)| format!("'{id}' (provider '{provider}')"))
                 .collect::<Vec<_>>()
                 .join(" and ");
-            if call.more {
-                described.push_str(" and …");
-            }
-            message.push_str(&format!("; note: '{shown}' is the call name of {noun} {described} — declare an explicit id or {target}"));
+            message.push_str(&format!("; note: '{id}' is the call name of {noun} {described} — declare an explicit id or {target}"));
         }
         message
     }
