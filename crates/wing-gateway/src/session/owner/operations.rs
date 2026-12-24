@@ -803,6 +803,23 @@ fn list_read_error(mut err: GatewayError) -> GatewayError {
     err
 }
 
+async fn read_list_cut<T, F>(cancel: &CancellationToken, mut read: impl FnMut() -> F) -> Result<T>
+where
+    F: Future<Output = Result<T>> + Send,
+{
+    let first = read().await;
+    // A concurrent metadata install can invalidate the cut while the owner remains live.
+    if let Err(err) = &first
+        && matches!(err.kind, ErrorKind::Conflict | ErrorKind::HistoryChanged)
+        && !directory_unavailable(err)
+    {
+        check_cancel(cancel)?;
+        tracing::debug!(%err, "Session list cut changed during projection");
+        return read().await;
+    }
+    first
+}
+
 impl Core {
     async fn lifecycle_resolve(
         &self,
@@ -845,10 +862,12 @@ impl Core {
         cancel: &CancellationToken,
     ) -> Result<Option<StoredSummary>> {
         if let Some(native) = &self.native {
-            return match native
-                .storage
-                .summary(stored.backend(), &stored.entry, cancel)
-                .await
+            return match read_list_cut(cancel, || {
+                native
+                    .storage
+                    .summary(stored.backend(), &stored.entry, cancel)
+            })
+            .await
             {
                 Ok(summary) => Ok(summary.map(|entry| entry.stored)),
                 Err(err) if stored.backend == "file" && directory_unavailable(&err) => {
