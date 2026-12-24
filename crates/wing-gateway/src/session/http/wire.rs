@@ -300,16 +300,12 @@ pub(super) async fn offload<T: Send + 'static>(
     jobs: &Jobs,
     task: impl FnOnce() -> T + Send + 'static,
 ) -> HttpResult<T> {
-    let token = jobs.0.token();
-    blocking::spawn(move || {
-        let _token = token;
-        task()
-    })
-    .await
-    .map_err(|error| {
-        tracing::error!(%error, "Session encoding task failed");
-        HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
-    })
+    blocking::spawn(jobs.0.token(), task)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "Session encoding task failed");
+            HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+        })
 }
 
 pub(super) fn encode(value: &impl Serialize) -> HttpResult<Vec<u8>> {

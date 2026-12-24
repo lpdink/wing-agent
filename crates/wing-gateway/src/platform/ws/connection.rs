@@ -86,15 +86,12 @@ struct Cpu<'a> {
 impl Cpu<'_> {
     async fn run<T: Send + 'static>(self, job: impl FnOnce() -> T + Send + 'static) -> Result<T> {
         let tokens = (self.registry.cpu_job(), self.upgrades.token());
-        let work = move || {
-            let _tokens = tokens;
-            job()
-        };
         #[cfg(not(test))]
-        let work = crate::platform::blocking::spawn(work);
+        let work = crate::platform::blocking::spawn(tokens, job);
         #[cfg(test)]
         let work = crate::platform::blocking::spawn_paused(
-            work,
+            tokens,
+            job,
             self.registry
                 .connection_hooks
                 .before_cpu_start

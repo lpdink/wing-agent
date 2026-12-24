@@ -20,16 +20,18 @@ impl<T> Drop for Pending<T> {
 }
 
 pub(crate) fn spawn<T: Send + 'static>(
+    lifetime: impl Send + 'static,
     job: impl FnOnce() -> T + Send + 'static,
 ) -> impl Future<Output = io::Result<T>> {
-    start(job, || {})
+    start(lifetime, job, || {})
 }
 
 fn start<T: Send + 'static>(
+    lifetime: impl Send + 'static,
     job: impl FnOnce() -> T + Send + 'static,
     before_start: impl FnOnce() + Send + 'static,
 ) -> impl Future<Output = io::Result<T>> {
-    let pending = Pending(Arc::new(Mutex::new(Some(job))));
+    let pending = Pending(Arc::new(Mutex::new(Some((lifetime, job)))));
     let worker = pending.0.clone();
     let (send, receive) = oneshot::channel();
     // Dispatch each job directly. There is no shared queue between independent requests.
@@ -38,7 +40,7 @@ fn start<T: Send + 'static>(
         .spawn(move || {
             before_start();
             let job = worker.lock().unwrap().take();
-            if let Some(job) = job {
+            if let Some((_lifetime, job)) = job {
                 let _ = send.send(job());
             }
         });
@@ -52,10 +54,11 @@ fn start<T: Send + 'static>(
 
 #[cfg(test)]
 pub(crate) fn spawn_paused<T: Send + 'static>(
+    lifetime: impl Send + 'static,
     job: impl FnOnce() -> T + Send + 'static,
     before_start: Option<Box<dyn FnOnce() + Send>>,
 ) -> impl Future<Output = io::Result<T>> {
-    start(job, move || {
+    start(lifetime, job, move || {
         if let Some(before_start) = before_start {
             before_start();
         }
@@ -68,9 +71,9 @@ mod tests {
 
     #[tokio::test]
     async fn native_worker_panic_reaches_the_waiter_as_an_error() {
-        let result: io::Result<()> = spawn(|| panic!("wire fixture worker panic")).await;
+        let result: io::Result<()> = spawn((), || panic!("wire fixture worker panic")).await;
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Other);
-        assert_eq!(spawn(|| 42).await.unwrap(), 42);
+        assert_eq!(spawn((), || 42).await.unwrap(), 42);
     }
 
     #[tokio::test]
@@ -87,6 +90,7 @@ mod tests {
         let (dropped, mut reclaimed) = oneshot::channel();
         let input = Input(Some(dropped));
         let work = start(
+            (),
             move || {
                 drop(input);
                 panic!("cancelled job started");
