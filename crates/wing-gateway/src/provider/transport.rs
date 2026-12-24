@@ -21,7 +21,7 @@ use tokio_util::task::TaskTracker;
 use crate::boundary::{
     ErrorKind, GatewayError, Result,
     config::{ProviderConfig, ProviderProtocol},
-    provider::{ModelFrame, Usage},
+    provider::{ModelFrame, Usage, wait_retry},
 };
 
 use super::{
@@ -52,27 +52,29 @@ pub(super) struct Transport {
 }
 
 struct Connections {
-    available: AtomicU64,
+    available: Option<AtomicU64>,
     first_waiter: Mutex<()>,
     released: Notify,
 }
 
 impl Connections {
-    fn new(max: u64) -> Self {
+    fn new(max: Option<u64>) -> Self {
         Self {
-            available: AtomicU64::new(max),
+            available: max.map(AtomicU64::new),
             first_waiter: Mutex::new(()),
             released: Notify::new(),
         }
     }
 
     async fn acquire(&self) -> Connection<'_> {
-        // A cancelled head waiter releases its place so the next request can claim the slot.
-        let _head = self.first_waiter.lock().await;
-        while self.available.load(Ordering::Relaxed) == 0 {
-            self.released.notified().await;
+        if let Some(available) = &self.available {
+            // A cancelled head waiter releases its place for the next request.
+            let _head = self.first_waiter.lock().await;
+            while available.load(Ordering::Relaxed) == 0 {
+                self.released.notified().await;
+            }
+            available.fetch_sub(1, Ordering::Relaxed);
         }
-        self.available.fetch_sub(1, Ordering::Relaxed);
         Connection(self)
     }
 }
@@ -81,8 +83,10 @@ struct Connection<'a>(&'a Connections);
 
 impl Drop for Connection<'_> {
     fn drop(&mut self) {
-        self.0.available.fetch_add(1, Ordering::Relaxed);
-        self.0.released.notify_one();
+        if let Some(available) = &self.0.available {
+            available.fetch_add(1, Ordering::Relaxed);
+            self.0.released.notify_one();
+        }
     }
 }
 
@@ -162,16 +166,22 @@ impl Transport {
         headers.insert(name, credential);
         headers.insert("content-type", HeaderValue::from_static("application/json"));
         let options = &config.options;
+        // A cap beyond u64 cannot be reached by addressable connection leases.
         let connections = match options.get("max_connections") {
-            Some(Value::Null) => 100,
-            Some(value) => value
-                .as_u64()
-                .filter(|&value| value > 0)
-                .ok_or_else(|| config_error("max_connections"))?,
-            None => 2000,
+            Some(Value::Null) => Some(100),
+            Some(value) if crate::config::provider_values::wide_positive(value) => None,
+            Some(value) => Some(
+                value
+                    .as_u64()
+                    .filter(|&value| value > 0)
+                    .ok_or_else(|| config_error("max_connections"))?,
+            ),
+            None => Some(2000),
         };
         let image_max_bytes = match options.get("image_max_bytes") {
+            // Media references carry i64 lengths, so a wider positive limit admits all of them.
             None | Some(Value::Null) => None,
+            Some(value) if crate::config::provider_values::wide_positive(value) => None,
             Some(value) => Some(
                 value
                     .as_u64()
@@ -185,7 +195,7 @@ impl Transport {
             headers,
             client: OnceLock::new(),
             connections: Connections::new(connections),
-            keepalive: connections.min(20) as usize,
+            keepalive: connections.map_or(20, |count| count.min(20) as usize),
             image_max_bytes,
             first_chunk: seconds(&config, "timeout_first_chunk", 300.0)?,
             total: seconds(&config, "timeout_total", 600.0)?,
@@ -230,6 +240,7 @@ impl Transport {
     }
 
     pub(super) async fn run(&self, call: Call<'_>) -> Result<(CompletedCall, GenerationEvidence)> {
+        self.retry_policy.check_initial()?;
         let mut attempt = 1;
         let mut evidence = GenerationEvidence {
             verified: true,
@@ -260,13 +271,15 @@ impl Transport {
             };
             match result {
                 Ok(completed) => return Ok((completed, evidence)),
-                Err(failure) if failure.retry && attempt <= self.retry_policy.max_retries => {
+                Err(failure)
+                    if failure.retry && u64::from(attempt) <= self.retry_policy.max_retries =>
+                {
                     call.progress
                         .0
                         .lock()
                         .expect("model progress lock")
                         .discarded = true;
-                    let delay = self.retry_policy.delay_after(attempt);
+                    let delay = self.retry_policy.delay_after(attempt)?;
                     let notice = RetryNotice {
                         attempt,
                         max_attempts: self.retry_policy.max_retries,
@@ -280,8 +293,8 @@ impl Transport {
                         accepted.await.map_err(|_| disconnected())?;
                     }
                     call.observation.report(CallObservation::Retry(&notice));
-                    tracing::warn!(attempt, retries = self.retry_policy.max_retries, delay_seconds = delay.as_secs_f64(), class = notice.class.as_str(), error = %notice.detail, "upstream model request will retry");
-                    tokio::time::sleep(delay).await;
+                    tracing::warn!(attempt, retries = self.retry_policy.max_retries, delay_seconds = delay, class = notice.class.as_str(), error = %notice.detail, "upstream model request will retry");
+                    wait_retry(delay).await;
                     attempt += 1;
                 }
                 Err(failure) => return Err(failure.error),
@@ -1320,7 +1333,15 @@ mod tests {
                         }),
                 );
             }
-            assert_eq!(transport.connections.available.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                transport
+                    .connections
+                    .available
+                    .as_ref()
+                    .unwrap()
+                    .load(Ordering::Relaxed),
+                0
+            );
             let mut cancelled = Box::pin(transport.connections.acquire());
             assert!(futures_util::poll!(&mut cancelled).is_pending());
             let mut waiting = pin!(transport.connections.acquire());

@@ -110,7 +110,7 @@ async fn retry_is_offered_before_backoff_and_retired_pool_keeps_the_same_call() 
             notice.class,
             notice.delay
         ),
-        (1, 2, FailureClass::Http429, Duration::from_millis(800))
+        (1, 2, FailureClass::Http429, 0.8)
     );
     assert!(notice.detail.contains("rate limited") && !notice.detail.contains(SECRET));
     let first = old.seen().await;
@@ -1152,5 +1152,78 @@ async fn ordered_retry_waits_for_ack_and_cancellation_settles_without_retrying()
             .any(|seen| matches!(seen, Seen::Cancelled(model) if model == "stalled-retry"))
     );
     drop(delivery);
+    provider.shutdown().await.unwrap();
+}
+
+#[test]
+fn retry_policy_uses_python_defaults_and_binary64_backoff() {
+    let policy = |options| {
+        let config = config("http://127.0.0.1:1", Protocol::OpenAi, options);
+        RetryPolicy::from_config(&config.config)
+    };
+    let default = policy(json!({})).unwrap();
+    assert_eq!(default.max_retries, 10);
+    assert_eq!(default.delay_after(1).unwrap(), 3.0);
+    assert_eq!(default.delay_after(10).unwrap(), 180.0);
+    assert!(policy(json!({"max_retries":null})).is_err());
+    assert!(policy(json!({"max_retry_delay":null})).is_err());
+    assert!(
+        policy(json!({"max_retries":-1}))
+            .unwrap()
+            .check_initial()
+            .is_err()
+    );
+    let zero = policy(json!({"max_retries":0,"max_retry_delay":0})).unwrap();
+    assert!(zero.check_initial().is_ok());
+    assert_eq!(zero.max_retries, 0);
+    assert_eq!(zero.delay_after(1).unwrap(), 0.0);
+    let policy = policy(json!({"max_retries":u64::MAX,"max_retry_delay":1e100})).unwrap();
+    assert_eq!(policy.max_retries, u64::MAX);
+    assert_eq!(policy.delay_after(42).unwrap(), 6_597_069_766_656.0);
+    assert_eq!(policy.delay_after(1024).unwrap(), 1e100);
+    assert!(policy.delay_after(1025).is_err());
+}
+
+#[tokio::test]
+async fn wide_retry_notice_remains_exact_and_cancel_stops_the_actual_backoff() {
+    let mut server = Server::start([Reply::json(json!({"error":"slow down"}), 429)]).await;
+    let observations = Arc::new(ObservationLog::default());
+    let cfg = config(
+        &server.url("/v1"),
+        Protocol::OpenAi,
+        json!({"max_retries":4_294_967_295_u64,"max_retry_delay":2_147_483_648.0}),
+    );
+    let provider = Provider::make(None, Registry::new(cfg, 1), Some(observations.clone()));
+    let cancel = CancellationToken::new();
+    let mut call = observed(&provider, "wide-delay", cancel.clone()).await;
+    assert_eq!(server.seen().await.body["model"], "wide-delay");
+    assert!(matches!(
+        next_observed(&mut call).await.unwrap().unwrap(),
+        ProviderFrame::Model(ModelFrame::AttemptStarted(1))
+    ));
+    let ProviderFrame::Retry(delivery) = next_observed(&mut call).await.unwrap().unwrap() else {
+        panic!("missing retry delivery");
+    };
+    assert_eq!(delivery.notice.attempt, 1);
+    assert_eq!(delivery.notice.max_attempts, 4_294_967_295);
+    assert_eq!(delivery.notice.class, FailureClass::Http429);
+    assert_eq!(delivery.notice.delay, 3.0);
+    assert!(observations.0.lock().unwrap().is_empty());
+    delivery.acknowledge();
+    assert!(
+        timeout(Duration::from_millis(75), call.frames.next())
+            .await
+            .is_err()
+    );
+    assert!(
+        matches!(observations.0.lock().unwrap().as_slice(), [Seen::Retry(model, 1, FailureClass::Http429)] if model == "wide-delay")
+    );
+    cancel.cancel();
+    assert_eq!(
+        next_observed(&mut call).await.unwrap().err().unwrap().kind,
+        ErrorKind::Cancelled
+    );
+    assert!(next_observed(&mut call).await.is_none());
+    assert!(server.seen.try_recv().is_err());
     provider.shutdown().await.unwrap();
 }

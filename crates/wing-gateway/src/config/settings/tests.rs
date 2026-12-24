@@ -596,8 +596,8 @@ async fn a_disconnected_writer_finishes_and_shutdown_drains_before_returning() {
         peers.push(peer);
     }
     release.send(()).unwrap();
-    for peer in peers {
-        assert_eq!(peer.await.0, 409);
+    for response in futures_util::future::join_all(peers).await {
+        assert_eq!(response.0, 409);
     }
     assert_eq!(get(&router, "status").await["setup_mode"], false);
     service.shutdown().await.unwrap();
@@ -1461,7 +1461,7 @@ async fn provider_wide_integers_round_trip_through_settings_and_runtime_reload()
         json!(0),
         json!(-1),
         json!("9223372036854775808.01"),
-        json!("18446744073709551616"),
+        json!({"$wing::provider_integer":"18446744073709551616"}),
         json!("1e2"),
     ] {
         document["providers"][0]["max_connections"] = value;
@@ -1472,39 +1472,43 @@ async fn provider_wide_integers_round_trip_through_settings_and_runtime_reload()
             "providers[0].max_connections"
         );
     }
-    document["providers"][0]["max_connections"] = json!("wide-placeholder");
-    let body = json!({"base":current["fingerprint"],"document":document})
-        .to_string()
-        .replace("\"wide-placeholder\"", "18446744073709551616");
-    let (status, rejected) = request(
-        &router,
-        "POST",
-        "/api/settings/set",
-        Some("application/json"),
-        body,
-    )
-    .await;
-    assert_eq!(status, 200, "{rejected}");
-    assert_eq!(rejected["ok"], false, "{rejected}");
-    document["providers"][0]["max_connections"] = json!(u64::MAX);
-    document["providers"][0]["max_tokens"] = json!("wide-placeholder");
-    let body = json!({"base":current["fingerprint"],"document":document})
-        .to_string()
-        .replace("\"wide-placeholder\"", "-9223372036854775809");
-    let (status, rejected) = request(
-        &router,
-        "POST",
-        "/api/settings/set",
-        Some("application/json"),
-        body,
-    )
-    .await;
-    assert_eq!(status, 200, "{rejected}");
-    assert_eq!(rejected["ok"], false, "{rejected}");
-    assert_eq!(rejected["problems"][0]["path"], "providers[0].max_tokens");
     assert_eq!(fs::read(&sandbox.path).unwrap(), before);
     assert_eq!(fs::read(sandbox.backup()).unwrap(), backup);
     assert_eq!(options().options["max_connections"], json!(u64::MAX));
+
+    document["providers"][0]["max_connections"] = json!("wide-connections");
+    document["providers"][0]["max_tokens"] = json!("wide-tokens");
+    document["providers"][0]["image_max_bytes"] = json!("wide-image");
+    let body = json!({"base":current["fingerprint"],"document":document})
+        .to_string()
+        .replace("\"wide-connections\"", "18446744073709551616")
+        .replace("\"wide-tokens\"", "-9223372036854775809")
+        .replace("\"wide-image\"", "18446744073709551617");
+    let (status, saved) = request(
+        &router,
+        "POST",
+        "/api/settings/set",
+        Some("application/json"),
+        body,
+    )
+    .await;
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["ok"], true, "{saved}");
+    assert_eq!(saved["reload"]["ok"], true, "{saved}");
+    assert_eq!(fs::read(sandbox.backup()).unwrap(), before);
+    let provider = options();
+    let disk = fs::read_to_string(&sandbox.path).unwrap();
+    for (key, literal) in [
+        ("max_connections", "18446744073709551616"),
+        ("max_tokens", "-9223372036854775809"),
+        ("image_max_bytes", "18446744073709551617"),
+    ] {
+        assert_eq!(
+            super::super::provider_values::wide_literal(&provider.options[key]),
+            Some(literal)
+        );
+        assert!(disk.contains(&format!("{key}: {literal}\n")), "{disk}");
+    }
     sandbox.config.drain_runtime().await.unwrap();
 }
 

@@ -5,6 +5,7 @@ use serde_json::{Number, Value, json};
 
 use super::{
     input::{YamlKey, YamlMap, YamlValue},
+    provider_values::{encode_wide, is_wide_field, oversized_literal, wide_literal},
     public_url,
 };
 use crate::boundary::Document;
@@ -96,6 +97,13 @@ pub(super) fn project_yaml(
     problems: &mut Problems,
 ) -> Value {
     match value {
+        YamlValue::RawScalar(text)
+            if schema.is_some_and(|node| node.kind == Kind::Int && is_wide_field(&node.key))
+                && let Some(value) =
+                    oversized_literal(&schema.expect("integer field").key, &text) =>
+        {
+            encode_wide(value)
+        }
         YamlValue::Tagged(..) | YamlValue::RawScalar(_) | YamlValue::Merge => {
             problems.push(Problem::field(
                 path,
@@ -129,6 +137,11 @@ pub(super) fn project_yaml(
                     })
                     .collect(),
             )
+        }
+        YamlValue::Mapping(_)
+            if schema.is_some_and(|node| node.kind == Kind::Int && is_wide_field(&node.key)) =>
+        {
+            Value::Object(Document::new())
         }
         YamlValue::Mapping(map)
             if schema.is_some_and(|node| node.kind == Kind::Map && node.element.is_none()) =>
@@ -382,13 +395,17 @@ impl Node {
                 }
             }
             Kind::Bool => boolean(value, path == "memory.index_history")?.into(),
-            Kind::Int
-                if matches!(
-                    self.key.as_str(),
-                    "max_connections" | "max_tokens" | "image_max_bytes"
-                ) =>
-            {
-                Value::Number(wide_provider_integer(value)?)
+            Kind::Int if is_wide_field(&self.key) => {
+                if wide_literal(value).is_some() {
+                    value.clone()
+                } else if let Some(wide) = value
+                    .as_str()
+                    .and_then(|text| oversized_literal(&self.key, text))
+                {
+                    encode_wide(wide)
+                } else {
+                    Value::Number(wide_provider_integer(value)?)
+                }
             }
             Kind::Int => integer(value)?.into(),
             Kind::Float => number(value, path == "memory.dream_idle_seconds")?.into(),
@@ -530,6 +547,7 @@ impl Node {
             _ if self.key == "base_url" => value
                 .as_str()
                 .map_or(Value::Null, |url| public_url(url).into()),
+            Kind::Int if wide_literal(value).is_some() => value.clone(),
             _ if value.is_object() || value.is_array() => Value::Null,
             _ => value.clone(),
         })

@@ -219,8 +219,12 @@ async fn provider_real_config_storage_seam() {
     assert!(candidate.provider("removed").is_err());
     assert_eq!(provider.retry_policy("removed").unwrap().max_retries, 0);
     assert_eq!(
-        provider.retry_policy("extra").unwrap().delay_after(1),
-        Duration::from_secs(3)
+        provider
+            .retry_policy("extra")
+            .unwrap()
+            .delay_after(1)
+            .unwrap(),
+        3.0
     );
     let mut req = request(
         "main-model",

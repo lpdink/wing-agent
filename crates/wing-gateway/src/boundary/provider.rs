@@ -145,10 +145,11 @@ impl FailureClass {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RetryPolicy {
-    pub max_retries: u32,
-    pub max_delay: Duration,
+    pub max_retries: u64,
+    max_delay: f64,
+    skip_initial: bool,
 }
 
 impl RetryPolicy {
@@ -159,42 +160,83 @@ impl RetryPolicy {
                 format!("invalid upstream provider configuration ({field})"),
             )
         };
-        let retries = config
-            .options
-            .get("max_retries")
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(10)
-            .max(0);
-        let max_retries = u32::try_from(retries)
-            .ok()
-            .filter(|&count| count < u32::MAX)
-            .ok_or_else(|| invalid("max_retries"))?;
-        let delay = config
-            .options
-            .get("max_retry_delay")
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(180.0);
-        let max_delay = Duration::try_from_secs_f64(delay.max(0.0))
-            .ok()
-            .filter(|delay| delay.as_secs() <= i32::MAX as u64)
-            .ok_or_else(|| invalid("max_retry_delay"))?;
+        let (max_retries, skip_initial) = match config.options.get("max_retries") {
+            None => (10, false),
+            Some(value)
+                if value.as_i64().is_some_and(|count| count < 0)
+                    || crate::config::provider_values::wide_literal(value)
+                        .is_some_and(|count| count.starts_with('-')) =>
+            {
+                (0, true)
+            }
+            Some(value) => (value.as_u64().ok_or_else(|| invalid("max_retries"))?, false),
+        };
+        let max_delay = match config.options.get("max_retry_delay") {
+            None => 180.0,
+            Some(value) => value
+                .as_f64()
+                .filter(|delay| delay.is_finite())
+                .ok_or_else(|| invalid("max_retry_delay"))?,
+        };
         Ok(Self {
             max_retries,
             max_delay,
+            skip_initial,
         })
     }
 
-    pub fn delay_after(self, attempt: u32) -> Duration {
-        Duration::from_secs(3u64 << attempt.saturating_sub(1).min(40)).min(self.max_delay)
+    pub(crate) fn check_initial(self) -> Result<()> {
+        if self.skip_initial {
+            return Err(GatewayError::new(
+                ErrorKind::Unavailable,
+                "negative max_retries leaves no upstream attempts",
+            ));
+        }
+        Ok(())
     }
+
+    pub fn delay_after(self, attempt: u32) -> Result<f64> {
+        let exponent = attempt.saturating_sub(1);
+        // Python converts 2**exponent to binary64 before applying the configured maximum.
+        if exponent > f64::MAX_EXP as u32 - 1 {
+            return Err(GatewayError::new(
+                ErrorKind::Unavailable,
+                "retry backoff exponent cannot be represented as a float",
+            ));
+        }
+        Ok((3.0 * 2.0_f64.powi(exponent as i32)).min(self.max_delay))
+    }
+}
+
+pub(crate) async fn wait_retry(delay: f64) {
+    if delay <= 0.0 {
+        tokio::task::yield_now().await;
+        return;
+    }
+    if let Some(deadline) = retry_deadline(delay) {
+        tokio::time::sleep_until(deadline).await;
+        return;
+    }
+    // A deadline outside the clock range still waits the full configured interval.
+    let started = tokio::time::Instant::now();
+    loop {
+        match retry_deadline(delay - started.elapsed().as_secs_f64()) {
+            Some(deadline) => return tokio::time::sleep_until(deadline).await,
+            None => tokio::time::sleep(Duration::from_secs(i32::MAX as u64)).await,
+        }
+    }
+}
+
+fn retry_deadline(delay: f64) -> Option<tokio::time::Instant> {
+    tokio::time::Instant::now().checked_add(Duration::try_from_secs_f64(delay.max(0.0)).ok()?)
 }
 
 #[derive(Clone, Debug)]
 pub struct RetryNotice {
     pub attempt: u32,
     /// BASE notice counts retries available, excluding the initial request.
-    pub max_attempts: u32,
-    pub delay: Duration,
+    pub max_attempts: u64,
+    pub delay: f64,
     pub class: FailureClass,
     pub detail: String,
 }
@@ -216,6 +258,10 @@ impl RetryDelivery {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the frequent model delta inline instead of allocating for each frame."
+)]
 pub enum ProviderFrame {
     Model(ModelFrame),
     Retry(RetryDelivery),

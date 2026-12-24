@@ -212,31 +212,67 @@ async fn settings_status(State(config): State<Arc<ConfigService>>) -> ApiResult 
 
 async fn settings_read(config: Arc<ConfigService>, include_values: bool) -> ApiResult {
     let service = config.clone();
-    let response = config.work(move || {
-        let Disk { raw, fingerprint, mut problems, .. } = Disk::read(service.config_path());
-        let (mode, last_failure) = service.settings_diagnostics()?;
-        let setup_mode = matches!(&mode, BootMode::Setup { .. });
-        if let BootMode::Setup { problems: boot_problems, .. } = mode {
-            merge_problems(&mut problems, &boot_problems);
-        }
-        if let Some(failure) = last_failure {
-            if failure.revision_unconfirmed || (!setup_mode && failure.fingerprint == fingerprint) {
-                merge_problems(&mut problems, &failure.activation);
+    let response = config
+        .work(move || {
+            let Disk {
+                raw,
+                fingerprint,
+                mut problems,
+                ..
+            } = Disk::read(service.config_path());
+            let (mode, last_failure) = service.settings_diagnostics()?;
+            let setup_mode = matches!(&mode, BootMode::Setup { .. });
+            if let BootMode::Setup {
+                problems: boot_problems,
+                ..
+            } = mode
+            {
+                merge_problems(&mut problems, &boot_problems);
             }
-            if failure.fingerprint == fingerprint && let Some(kind) = failure.notification {
-                problems.push(Problem::document(format!("settings_changed event failed ({kind:?})")));
+            if let Some(failure) = last_failure {
+                if failure.revision_unconfirmed
+                    || (!setup_mode && failure.fingerprint == fingerprint)
+                {
+                    merge_problems(&mut problems, &failure.activation);
+                }
+                if failure.fingerprint == fingerprint
+                    && let Some(kind) = failure.notification
+                {
+                    problems.push(Problem::document(format!(
+                        "settings_changed event failed ({kind:?})"
+                    )));
+                }
             }
-        }
-        if include_values {
-            let mut secrets = Document::new();
-            let values = catalog::root().masked(raw.as_ref(), "", &mut secrets).unwrap_or_else(|| json!({}));
-            encode(&json!({"values": values, "secrets": secrets, "problems": problems, "setup_mode": setup_mode,
-                "fingerprint": fingerprint, "config_path": service.config_path().to_string_lossy()}))
-        } else {
-            encode(&json!({"valid": !setup_mode && problems.is_empty(), "setup_mode": setup_mode,
-                "problems": problems, "fingerprint": fingerprint}))
-        }
-    }).await?;
+            if include_values {
+                let mut secrets = Document::new();
+                let values = catalog::root()
+                    .masked(raw.as_ref(), "", &mut secrets)
+                    .unwrap_or_else(|| json!({}));
+                #[derive(Serialize)]
+                struct SettingsRead<'a> {
+                    values: super::provider_values::SettingsValues<'a>,
+                    secrets: Document,
+                    problems: Vec<Problem>,
+                    setup_mode: bool,
+                    fingerprint: String,
+                    config_path: std::borrow::Cow<'a, str>,
+                }
+                encode(&SettingsRead {
+                    values: super::provider_values::SettingsValues(&values),
+                    secrets,
+                    problems,
+                    setup_mode,
+                    fingerprint,
+                    config_path: service.config_path().to_string_lossy(),
+                })
+            } else {
+                encode(
+                    &json!({"valid": !setup_mode && problems.is_empty(), "setup_mode": setup_mode,
+                "problems": problems, "fingerprint": fingerprint}),
+                )
+            }
+        })
+        .await?;
     Ok(response)
 }
 
