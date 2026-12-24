@@ -125,6 +125,10 @@ async fn query<T: Send + 'static>(
     })
 }
 
+fn sqlite_count(value: u64) -> rusqlite::Result<i64> {
+    i64::try_from(value).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
+
 fn sql(error: rusqlite::Error) -> GatewayError {
     crate::storage::database::sqlite_error(error)
 }

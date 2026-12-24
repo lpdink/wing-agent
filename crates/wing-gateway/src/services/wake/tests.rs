@@ -1039,7 +1039,7 @@ async fn unavailable_and_unconfirmed_db_operations_stay_distinct_from_absence() 
     run.stop().await;
     db.offline.store(false, Ordering::Release);
     db.drop_receipt.store(true, Ordering::Release);
-    let store = Store(db);
+    let store = Store::new(db);
     let error = store
         .cancel(101, Arc::new(AtomicBool::new(false)))
         .await
@@ -2088,7 +2088,7 @@ async fn corrupted_archive_cutoff_disarms_wake_and_preserves_the_receipt() {
     let first = Running::launch(db.clone(), &sessions).await;
     let wake = create(&first.service, session("source", "target")).await;
     first.stop().await;
-    let store = Store(db.clone());
+    let store = Store::new(db.clone());
     store
         .remember_archive(&ArchiveCancellation::new("target", Uuid::new_v4()))
         .await
@@ -2188,7 +2188,7 @@ async fn ignored_receipt_insert_or_delete_keeps_the_archive_fenced() {
     let sessions = Sessions::standard();
     let run = Running::launch(db.clone(), &sessions).await;
     let wake = create(&run.service, session("source", "target")).await;
-    let store = Store(db.clone());
+    let store = Store::new(db.clone());
     store
         .remember_archive(&ArchiveCancellation::new("other", Uuid::new_v4()))
         .await
@@ -2548,7 +2548,7 @@ async fn verified_archive_concurrent_settlement_observes_one_completion() {
             .unwrap(),
         store::VerifiedArchive::Pending
     ));
-    let reopened = Store(FileDb::open(&dir.path().join("wing.db")));
+    let reopened = Store::new(FileDb::open(&dir.path().join("wing.db")));
     let (first, second) = tokio::join!(
         run.service.store.settle_archive(&archive, cutoff, true),
         reopened.settle_archive(&archive, cutoff, true),
@@ -3337,5 +3337,343 @@ async fn prepared_archive_recovers_a_rolled_back_first_receipt_after_restart() {
             .await,
         0
     );
+    run.stop().await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiptFault {
+    Nominal,
+    BeforeWrite,
+    HoldCommitted,
+    LoseCommitted,
+}
+
+struct ReceiptWriter {
+    owner: Arc<dyn Database>,
+    next: Mutex<ReceiptFault>,
+    offline: AtomicBool,
+    entered: Notify,
+    release: Semaphore,
+}
+
+impl ReceiptWriter {
+    fn new(owner: Arc<dyn Database>) -> Arc<Self> {
+        Arc::new(Self {
+            owner,
+            next: Mutex::new(ReceiptFault::Nominal),
+            offline: AtomicBool::new(false),
+            entered: Notify::new(),
+            release: Semaphore::new(0),
+        })
+    }
+
+    fn arm(&self, next: ReceiptFault) {
+        *self.next.lock().unwrap() = next;
+    }
+}
+
+#[async_trait]
+impl Database for ReceiptWriter {
+    fn readiness(&self) -> Option<bool> {
+        self.owner.readiness()
+    }
+
+    async fn execute(&self, job: SqliteJob, cancel: &CancellationToken) -> Result<()> {
+        if self.offline.load(Ordering::Acquire) {
+            return Err(unavailable("test owner offline"));
+        }
+        let fault = std::mem::replace(&mut *self.next.lock().unwrap(), ReceiptFault::Nominal);
+        if fault == ReceiptFault::BeforeWrite {
+            return Err(GatewayError::new(
+                ErrorKind::TimedOut,
+                "test queue expired before the job started",
+            ));
+        }
+        self.owner.execute(job, cancel).await?;
+        match fault {
+            ReceiptFault::HoldCommitted => {
+                self.entered.notify_one();
+                self.release.acquire().await.unwrap().forget();
+            }
+            ReceiptFault::LoseCommitted => {
+                self.offline.store(true, Ordering::Release);
+                return Err(GatewayError::new(
+                    ErrorKind::WriteUncertain,
+                    "test receipt and verification connection lost",
+                ));
+            }
+            ReceiptFault::Nominal | ReceiptFault::BeforeWrite => {}
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn archive_waiting_for_a_real_commit_receipt_does_not_block_other_sources() {
+    use crate::{boundary::config::Paths, storage};
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        core: dir.path().join("core"),
+        sessions: dir.path().join("sessions"),
+    };
+    let cancel = CancellationToken::new();
+    let disk = storage::open(paths, cancel.clone()).await.unwrap();
+    let writer = ReceiptWriter::new(disk.db.clone());
+    let sessions = Sessions::standard();
+    let wake = new_wake(Arc::new(NoConfig), writer.clone()).unwrap();
+    wake.bind_reads(disk.usage_reads.clone()).unwrap();
+    wake.attach_sessions(sessions.clone()).unwrap();
+    let run = Running::start(wake).await;
+    let related = create(&run.service, session("target", "leaf")).await;
+    let independent = create(&run.service, session("source", "other")).await;
+    let operation = Uuid::new_v4();
+    writer.arm(ReceiptFault::HoldCommitted);
+    let waiting = tokio::spawn({
+        let service = run.service.clone();
+        let cancel = cancel.clone();
+        async move {
+            service
+                .freeze_archive_registrations("target", operation, &cancel)
+                .await
+        }
+    });
+    tokio::time::timeout(TIMEOUT, writer.entered.notified())
+        .await
+        .unwrap();
+    assert!(!waiting.is_finished());
+    writer.arm(ReceiptFault::BeforeWrite);
+    emit(&run.service, "done", "target").await;
+    emit(&run.service, "done", "source").await;
+    until_row(&run.service, id(&independent), |row| row["fire_count"] == 1).await;
+    assert_eq!(row(&run.service, id(&related)).await["fire_count"], 0);
+    assert!(!waiting.is_finished());
+    writer.release.add_permits(1);
+    let cutoff = waiting.await.unwrap().unwrap();
+    assert_eq!(cutoff, id(&independent));
+    run.service
+        .release_rolled_back_archive("target", operation, cutoff)
+        .await
+        .unwrap();
+    until_row(&run.service, id(&related), |row| row["fire_count"] == 1).await;
+    assert_eq!(sessions.contents().len(), 2);
+    run.stop().await;
+    disk.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn archive_cancel_distinguishes_unstarted_freeze_from_unknown_past_a_cold_open() {
+    use crate::{
+        boundary::config::Paths,
+        storage::{self, MoveDirection},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        core: root.path().join("core"),
+        sessions: root.path().join("sessions"),
+    };
+    let cancel = CancellationToken::new();
+    let disk = storage::open(paths.clone(), cancel.clone()).await.unwrap();
+    let writer = ReceiptWriter::new(disk.db.clone());
+    let sessions = Sessions::standard();
+    let service = new_wake(Arc::new(NoConfig), writer.clone()).unwrap();
+    service.bind_reads(disk.usage_reads.clone()).unwrap();
+    service.attach_sessions(sessions.clone()).unwrap();
+    service.prepare_start(&cancel).await.unwrap();
+    let live = disk.file.claim("target", &cancel).await.unwrap();
+    disk.file
+        .save_metadata(
+            &live,
+            serde_json::from_value(
+                json!({"session_name":"target", "creation":{"created_at":"2020-01-01T00:00:00"}}),
+            )
+            .unwrap(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let reservation = service
+        .reserve_archive_preparation("target", &cancel)
+        .await
+        .unwrap();
+    let receipt = disk
+        .begin_move_with_operation(
+            &live,
+            MoveDirection::Archive,
+            reservation.operation(),
+            false,
+            &cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    reservation.retain();
+    writer.arm(ReceiptFault::BeforeWrite);
+    assert_eq!(
+        service
+            .prepare_archive_move(&receipt, &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::TimedOut
+    );
+    writer.offline.store(true, Ordering::Release);
+    assert_eq!(
+        service
+            .rollback_archive_cutoff(&receipt, &cancel)
+            .await
+            .unwrap(),
+        None
+    );
+    writer.offline.store(false, Ordering::Release);
+    writer.arm(ReceiptFault::LoseCommitted);
+    assert_eq!(
+        service
+            .prepare_archive_move(&receipt, &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    service.clear_archive_preparation("target", receipt.operation());
+    assert!(service.local().archive_preparing("target"));
+    assert!(
+        service
+            .rollback_archive_cutoff(&receipt, &cancel)
+            .await
+            .is_err()
+    );
+    drop(service);
+    drop(writer);
+    disk.shutdown.shutdown().await.unwrap();
+    drop(disk);
+
+    let disk = storage::open(paths, cancel.clone()).await.unwrap();
+    let service = new_wake(Arc::new(NoConfig), disk.db.clone()).unwrap();
+    service.bind_reads(disk.usage_reads.clone()).unwrap();
+    service.attach_sessions(sessions.clone()).unwrap();
+    service.prepare_start(&cancel).await.unwrap();
+    let cold = disk.pending_move("target", &cancel).await.unwrap().unwrap();
+    assert_eq!(cold, receipt);
+    let cutoff = service
+        .rollback_archive_cutoff(&cold, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    disk.retain_move_cancellation(&cold, &cancel).await.unwrap();
+    service
+        .release_rolled_back_archive("target", cold.operation(), cutoff)
+        .await
+        .unwrap();
+    disk.acknowledge_move_cancellation(&cold, &cancel)
+        .await
+        .unwrap();
+    assert!(
+        disk.file
+            .resolve("target", &cancel)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(!service.local().archive_preparing("target"));
+    disk.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn uncertain_fire_receipt_uses_persisted_count_and_next_signal_charges_once() {
+    let (_dir, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    let run = Running::launch(db.clone(), &sessions).await;
+    let wake = create(&run.service, json!({"kind":"session","source_session_id":"source","target_session_id":"target","times":2})).await;
+    db.drop_write_receipt.store(true, Ordering::Release);
+    emit(&run.service, "done", "source").await;
+    until_row(&run.service, id(&wake), |row| row["fire_count"] == 1).await;
+    wait_for(|| run.service.local().in_flight.is_empty()).await;
+    assert!(!run.service.local().stalled.contains(&id(&wake)));
+    emit(&run.service, "done", "source").await;
+    let settled = until_row(&run.service, id(&wake), |row| row["state"] == "done").await;
+    assert_eq!(settled["fire_count"], 2);
+    assert_eq!(sessions.contents().len(), 2);
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn intersecting_scope_wait_does_not_reserve_a_free_endpoint_or_block_other_readers() {
+    let (_dir, db) = empty_db().await;
+    let service = new_wake(Arc::new(NoConfig), db).unwrap();
+    let read = [Resource::ReadSession("source")];
+    let first = service.try_operation(&read).unwrap();
+    let second = service.try_operation(&read).unwrap();
+    let cancel = CancellationToken::new();
+    let endpoints = [Resource::Session("source"), Resource::Session("target")];
+    let waiter = service.operation(&endpoints, &cancel);
+    tokio::pin!(waiter);
+    assert!(futures_util::poll!(&mut waiter).is_pending());
+    assert!(service.try_operation(&read).is_none());
+    let independent = service
+        .try_operation(&[Resource::Session("target"), Resource::Trigger(42)])
+        .unwrap();
+    let mut ids = HashSet::new();
+    let mut targets = HashSet::new();
+    service.operations.exclude_timers(&mut ids, &mut targets);
+    assert_eq!(ids, HashSet::from([42]));
+    assert_eq!(targets, HashSet::from(["source".into(), "target".into()]));
+    cancel.cancel();
+    assert!(matches!(waiter.await, Err(error) if error.kind == ErrorKind::Cancelled));
+    drop(independent);
+    drop(first);
+    drop(second);
+    assert!(service.try_operation(&endpoints).is_some());
+}
+
+#[tokio::test]
+async fn legacy_archive_isolation_releases_only_after_its_database_obligations_are_clear() {
+    let (_root, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    let run = Running::launch(db, &sessions).await;
+    let cancel = CancellationToken::new();
+    let old = create(&run.service, session("source", "target")).await;
+    run.service.quarantine_archive("target").await.unwrap();
+    assert_eq!(
+        run.service
+            .verify_legacy_archive_idle("target", &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    let (status, _) = request(
+        &run.service,
+        "/api/wake/cancel",
+        Some(json!({"id":id(&old)})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let operation = Uuid::new_v4();
+    let receipt = ArchiveCancellation::new("target", operation);
+    let cutoff = run.service.store.remember_archive(&receipt).await.unwrap();
+    assert_eq!(
+        run.service
+            .verify_legacy_archive_idle("target", &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(
+        run.service
+            .replay_verified_archive("target", operation, cutoff)
+            .await
+            .unwrap(),
+        0
+    );
+    run.service
+        .verify_legacy_archive_idle("target", &cancel)
+        .await
+        .unwrap();
+    let fresh = create(&run.service, session("source", "other")).await;
+    run.service.release_archive_quarantine("target");
+    assert!(id(&create(&run.service, session("source", "target")).await) > id(&fresh));
     run.stop().await;
 }

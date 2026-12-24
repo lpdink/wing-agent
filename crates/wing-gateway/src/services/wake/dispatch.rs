@@ -19,7 +19,7 @@ use crate::boundary::{
 };
 
 use super::{
-    InFlight, PORT_DEADLINE, Scope, Signal, SignalKind, WakeService, envelope,
+    InFlight, PORT_DEADLINE, Resource, Scope, Signal, SignalKind, WakeService, envelope,
     spec::{Spec, now_ms},
     store::Trigger,
 };
@@ -170,6 +170,10 @@ impl WakeService {
             return Some(signal);
         }
         if signal.delivery.is_none() {
+            let Some(read_scope) = self.try_operation(&[Resource::ReadSession(&scope.source)])
+            else {
+                return Some(signal);
+            };
             let superseded = self.local().superseded_done(scope, number);
             let through = match self
                 .store
@@ -192,6 +196,7 @@ impl WakeService {
                     return None;
                 }
             };
+            drop(read_scope);
             if scope.kind == SignalKind::Done {
                 match self.quiescence(scope, signal.sequence.number, stop).await {
                     Ok(quiescence @ (Quiescence::Running | Quiescence::WaitingForWake)) => {
@@ -327,7 +332,10 @@ impl WakeService {
                     if revoked.load(Ordering::Acquire) {
                         return (true, Vec::new());
                     }
-                    match self.claim(id, Some((scope, number, held)), stop).await {
+                    match self
+                        .claim(id, &target, Some((scope, number, held)), stop)
+                        .await
+                    {
                         Ok(claim) => {
                             let message = claim
                                 .trigger
@@ -507,14 +515,23 @@ impl WakeService {
     async fn claim<'a>(
         &'a self,
         id: i64,
+        target: &str,
         signal: Option<(&Scope, u64, bool)>,
         stop: &CancellationToken,
     ) -> std::result::Result<Claim<'a>, ClaimUnavailable> {
-        let _serial = self.mutation.lock().await;
         if stop.is_cancelled()
             || self.local().disabled
             || signal.is_some_and(|(scope, number, held)| self.scope_blocked(scope, number, held))
         {
+            return Err(ClaimUnavailable::Skipped);
+        }
+        let source = signal.map(|(scope, ..)| scope.source.as_str());
+        let mut resources = vec![Resource::Trigger(id), Resource::ReadSession(target)];
+        resources.extend(source.map(Resource::ReadSession));
+        let Some(_operation) = self.try_operation(&resources) else {
+            return Err(ClaimUnavailable::Frozen);
+        };
+        if self.local().in_flight.contains_key(&id) {
             return Err(ClaimUnavailable::Skipped);
         }
         let trigger = match self.store.active(id, stop).await {
@@ -529,6 +546,9 @@ impl WakeService {
                 return Err(ClaimUnavailable::Skipped);
             }
         };
+        if trigger.target != target || trigger.source.as_deref() != source {
+            return Err(ClaimUnavailable::Skipped);
+        }
         let mut local = self.local();
         if stop.is_cancelled() || local.blocks(&trigger, signal) {
             return Err(ClaimUnavailable::Skipped);
@@ -601,13 +621,10 @@ impl WakeService {
         {
             return false;
         }
-        let _serial = self.mutation.lock().await;
         match result {
             Ok(()) => {
                 self.metrics.count(trigger.kind, true);
-                if let Err(error) = self.store.fired(trigger.id, now_ms(), charge, next).await {
-                    self.note_stall(trigger.id, "record fire", &error);
-                }
+                self.record_fire(trigger, charge, next).await;
             }
             Err(error) => {
                 self.metrics.count(trigger.kind, false);
@@ -623,6 +640,33 @@ impl WakeService {
             }
         }
         true
+    }
+
+    async fn record_fire(&self, trigger: &Trigger, charge: i64, next: Option<i64>) {
+        let at = now_ms();
+        let mut result = self.store.fired(trigger.id, at, charge, next).await;
+        if matches!(&result, Err(error) if matches!(error.kind, ErrorKind::TimedOut | ErrorKind::Overloaded))
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            result = self.store.fired(trigger.id, at, charge, next).await;
+        }
+        if let Err(error) = result {
+            self.metrics.write_lost();
+            if error.kind == ErrorKind::WriteUncertain
+                && self
+                    .store
+                    .confirmed_fire(trigger.id, trigger.count, at)
+                    .await
+                    .unwrap_or(false)
+            {
+                tracing::warn!(
+                    trigger_id = trigger.id,
+                    "Wake confirmed fire after a lost write receipt"
+                );
+            } else {
+                self.stall(trigger.id, "record fire", &error);
+            }
+        }
     }
 
     async fn fail(&self, id: i64, reason: String) {
@@ -653,7 +697,7 @@ impl WakeService {
                 () = self.timers_changed.notified(), if work.len() < TIMER_WORKERS => {},
                 () = tokio::time::sleep(delay), if work.len() < TIMER_WORKERS => {},
             }
-            let (stalled, blocked) = {
+            let (mut stalled, mut blocked) = {
                 let local = self.local();
                 let mut blocked: HashSet<_> = local.archives.keys().cloned().collect();
                 blocked.extend(local.archive_registrations.keys().cloned());
@@ -662,6 +706,7 @@ impl WakeService {
                 blocked.extend(busy.iter().cloned());
                 (local.stalled.clone(), blocked)
             };
+            self.operations.exclude_timers(&mut stalled, &mut blocked);
             let batch = match self.store.timer_batch(stalled, blocked, stop).await {
                 Ok(batch) => {
                     backoff = DB_BACKOFF;
@@ -689,7 +734,7 @@ impl WakeService {
                 }
                 if busy.insert(target.clone()) {
                     work.push(Box::pin(async move {
-                        if let Ok(claim) = self.claim(id, None, stop).await {
+                        if let Ok(claim) = self.claim(id, &target, None, stop).await {
                             self.dispatch_timer(&claim, startup).await;
                         }
                         target
@@ -720,13 +765,11 @@ impl WakeService {
         let (missed, next) = match schedule {
             Ok(schedule) => schedule,
             Err(error) => {
-                let _serial = self.mutation.lock().await;
                 self.fail(trigger.id, error.detail).await;
                 return;
             }
         };
         if missed && let Some(next) = next {
-            let _serial = self.mutation.lock().await;
             if let Err(error) = self.store.reschedule(trigger.id, at, next).await {
                 self.metrics.write_lost();
                 if error.kind == ErrorKind::WriteUncertain
@@ -757,7 +800,6 @@ impl WakeService {
                 self.deliver(claim, content, 1, next).await;
             }
             Err(error) => {
-                let _serial = self.mutation.lock().await;
                 self.fail(trigger.id, format!("wake timer renderer failed: {error}"))
                     .await;
             }
@@ -779,10 +821,24 @@ impl WakeService {
                 continue;
             }
             let mut failure = None;
-            for (scope, loss) in losses {
-                let _serial = self.mutation.lock().await;
-                if let Err(error) = self.settle_loss(&scope, loss).await {
-                    tracing::error!(session_id = scope.source, error = ?error, "wake: lost signal remains suppressed after wing.db failure");
+            let work = losses.into_iter().map(|(scope, loss)| async move {
+                let _operation = self
+                    .operation(
+                        &[Resource::Session(&scope.source)],
+                        &CancellationToken::new(),
+                    )
+                    .await?;
+                self.settle_loss(&scope, loss).await.inspect_err(|error| {
+                    tracing::error!(
+                        session_id = scope.source,
+                        ?error,
+                        "wake: lost signal remains suppressed after wing.db failure"
+                    );
+                })
+            });
+            let mut work = stream::iter(work).buffer_unordered(super::CONTROL_WORKERS);
+            while let Some(result) = work.next().await {
+                if let Err(error) = result {
                     failure.get_or_insert(error);
                 }
             }

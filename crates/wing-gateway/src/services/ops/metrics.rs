@@ -18,6 +18,7 @@ use super::{
 
 const SERIES_LIMIT: usize = 512;
 const LABEL_LIMIT: usize = 256;
+const MAX_EXACT_TOKEN_SAMPLE: u64 = 1 << 53;
 const DEFAULT_BUCKETS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1., 2.5, 5., 10., 30., 60.,
 ];
@@ -460,7 +461,9 @@ impl Metrics {
         );
     }
 
+    /// Record usage and the stop reason from the Provider's authoritative completion.
     pub fn llm_usage(&self, provider: &str, model: &str, usage: &Usage, elapsed: Duration) {
+        self.llm_finished(usage.stop_reason.as_deref().unwrap_or_default());
         let config = self.config.snapshot();
         let (provider, model) = config.as_ref().map_or(("other", "other"), |cfg| {
             let config = cfg.effective();
@@ -530,7 +533,11 @@ impl Metrics {
             self.increment(Family::CacheVerdicts, &[verdict], 1);
         }
         if let Some(tokens) = expected_tokens {
-            self.increment(Family::CacheExpected, &[], tokens);
+            if tokens <= MAX_EXACT_TOKEN_SAMPLE {
+                self.increment(Family::CacheExpected, &[], tokens);
+            } else {
+                tracing::warn!("expected cache token count outside [0, 2^53]");
+            }
         }
     }
 
@@ -702,7 +709,7 @@ impl Metrics {
             ("completion", usage.completion_tokens),
             ("cached", usage.cached_tokens),
         ] {
-            if (1..=1 << 53).contains(&value) {
+            if (1..=MAX_EXACT_TOKEN_SAMPLE).contains(&value) {
                 let mut all = labels.to_vec();
                 all.push(kind);
                 self.increment(family, &all, value);
