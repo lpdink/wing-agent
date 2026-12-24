@@ -18,7 +18,6 @@ use crate::boundary::{
 use super::{io::Probe, registry::Client};
 
 pub(super) type Sender = oneshot::Sender<Result<Option<Probe>>>;
-const MAX_FENCES: usize = 256;
 
 #[derive(Default)]
 pub(super) struct Deliveries(Mutex<HashMap<String, HashMap<ConnectionKey, Sender>>>);
@@ -29,13 +28,6 @@ impl Deliveries {
         clients: Vec<Arc<Client>>,
         deadline: Instant,
     ) -> Result<(String, DeliveryFence)> {
-        let mut entries = self.0.lock().unwrap();
-        if entries.len() >= MAX_FENCES {
-            return Err(GatewayError::new(
-                ErrorKind::Overloaded,
-                "WebSocket delivery fence limit exceeded",
-            ));
-        }
         let unique: std::collections::HashSet<_> =
             clients.iter().map(|client| &client.key).collect();
         if unique.len() != clients.len() {
@@ -52,11 +44,12 @@ impl Deliveries {
                 let (send, wait) = oneshot::channel::<Result<Option<Probe>>>();
                 senders.insert(client.key.clone(), send);
                 let closed = client.closed.clone();
+                let terminated = client.terminated.clone();
                 async move {
                     let written = tokio::select! {
                         biased;
                         result = wait => result.map_err(|_| lost())??,
-                        () = closed.cancelled() => return Err(lost()),
+                        () = terminated.cancelled() => return Err(lost()),
                     };
                     // Once the write is settled, closing the socket ends optional confirmation.
                     if let Some(probe) = written {
@@ -69,7 +62,7 @@ impl Deliveries {
                 }
             })
             .collect();
-        entries.insert(id.clone(), senders);
+        self.0.lock().unwrap().insert(id.clone(), senders);
         let guard = Registration {
             deliveries: self.clone(),
             id: id.clone(),

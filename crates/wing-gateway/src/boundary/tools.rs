@@ -99,7 +99,7 @@ impl RemoteWrite {
 }
 
 pub trait ToolHostWriter: Send + Sync {
-    /// Bounded admission. The receiver reports the actual socket write or its failure.
+    /// Queues a call for the connection writer. The receiver reports the socket write or its failure.
     fn try_send(&self, write: RemoteWrite) -> Result<oneshot::Receiver<Result<()>>>;
 }
 

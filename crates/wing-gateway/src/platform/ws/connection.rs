@@ -7,7 +7,7 @@ use futures_util::{
 use hyper_util::rt::TokioIo;
 use serde_json::json;
 use tokio::{
-    sync::{Notify, OwnedSemaphorePermit, mpsc},
+    sync::{Notify, mpsc, oneshot},
     time::{Instant, sleep_until, timeout},
 };
 use tokio_tungstenite::{
@@ -30,27 +30,28 @@ use crate::{
 
 use super::{
     Transport,
-    io::{GuardedIo, WriteGate},
-    queue::{Budget, Charge, Pending, Pressure, QueuedPayload, Receipt},
+    io::{GuardedIo, QueuedRead, WriteGate},
+    queue::{EventWrite, PendingCount, Receipt, ToolWrite, Write, disconnected},
     registry::{
-        Channels, Client, Close, Feed, Lease, PEER_CLOSE, SHUTDOWN, SLOW, Subscription,
+        Channels, Client, Close, Feed, Lease, PEER_CLOSE, SEND_FAILED, SHUTDOWN, Subscription,
         WRITE_FAILED, WRITE_TIMEOUT,
     },
-    wire::{Inbound, Payload, coded_error_frame, decode, encode, error_frame},
+    wire::{
+        HARD_FRAME_BYTES, Inbound, Payload, coded_error_frame, decode, direct_frame, error_frame,
+    },
 };
 
 type Socket = WebSocketStream<GuardedIo<TokioIo<hyper::upgrade::Upgraded>>>;
-type InboundFrame = (Utf8Bytes, Charge);
-const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
-const SHUTDOWN_DRAIN: Duration = Duration::from_millis(500);
+type InboundFrame = (Utf8Bytes, PendingCount, QueuedRead);
+const RECYCLE_TIMEOUT: Duration = Duration::from_secs(5);
+const CLOSE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROGRESS_BURST_IDLE: Duration = Duration::from_millis(150);
 const PROGRESS_BURST_BYTES: usize = 64 * 1024;
 const PROGRESS_MAX_FRAME_BYTES: usize = 16 * 1024;
 const PEER_MESSAGE: Close = Close::new(1002, "invalid WebSocket message");
 const INPUT_LIMIT: Close = Close::new(1009, "WebSocket input exceeds transport limits");
-const EVENT_LIMIT: Close = Close::new(1009, "WebSocket event exceeds transport limits");
-const PROCESS_PRESSURE: Close = Close::new(1013, "gateway WebSocket output capacity exhausted");
 const SUBSCRIPTION_FAILED: Close = Close::new(1011, "session subscription ended");
+const KEEPALIVE_FAILED: Close = Close::new(1011, "keepalive ping timeout");
 
 pub(super) async fn run(
     socket: Socket,
@@ -60,8 +61,9 @@ pub(super) async fn run(
     stop: CancellationToken,
     (cpu, gate): (TaskTracker, Arc<WriteGate>),
 ) {
-    let client = &lease.client;
-    let (mut sink, stream) = socket.split();
+    let client = lease.client.clone();
+    let client = client.as_ref();
+    let (mut sink, mut stream) = socket.split();
     let mut hello = Document::from_iter([
         ("type".into(), "connected".into()),
         ("client_id".into(), client.key.client_id.clone().into()),
@@ -70,20 +72,19 @@ pub(super) async fn run(
         hello.insert("session_list_watch".into(), 1.into());
         hello.insert("session_list_token".into(), token.clone().into());
     }
-    if client.send(Payload::Document(hello)).is_err() {
-        close_socket(&mut sink, client.close_reason(), CLOSE_TIMEOUT).await;
+    if client.hello(hello).is_err() {
+        close_socket(&mut sink, client.close_reason()).await;
         return;
     }
     if client.declared
         && let Some(hosts) = &state.dependencies.tool_hosts
     {
-        let writer: Arc<dyn ToolHostWriter> = client.clone();
+        let writer: Arc<dyn ToolHostWriter> = lease.client.clone();
         if let Err(error) = hosts.attach(&client.key.client_id, writer) {
             tracing::warn!(kind = ?error.kind, "WebSocket tool host attachment failed");
             close_socket(
                 &mut sink,
                 Close::new(1011, "tool host attachment unavailable"),
-                CLOSE_TIMEOUT,
             )
             .await;
             return;
@@ -101,12 +102,7 @@ pub(super) async fn run(
     }
     client.activate();
 
-    let (incoming, requests) = mpsc::channel(state.limits.inbound_slots);
-    let input_budget = Budget::with_shared(
-        state.limits.inbound_slots,
-        state.limits.inbound_bytes,
-        Some(state.registry.input.clone()),
-    );
+    let (incoming, requests) = mpsc::unbounded_channel();
     let control = Notify::new();
     let attached = lease.hosts.is_some();
     let shutdown = async {
@@ -114,28 +110,53 @@ pub(super) async fn run(
             () = client.closed.cancelled() => {},
             () = stop.cancelled() => client.stop(SHUTDOWN),
         }
-        if let Some(hosts) = lease.hosts.take() {
-            hosts.detach(&client.key.client_id, client.close_reason().reason);
+        lease.detach();
+    };
+    let keepalive = async {
+        tokio::select! {
+            biased;
+            () = client.closed.cancelled() => {},
+            () = gate.heartbeat.run(state.limits.ping_interval, state.limits.ping_timeout) => client.stop(KEEPALIVE_FAILED),
         }
     };
-    tokio::join!(
-        shutdown,
+    let (close_sent, await_close) = oneshot::channel();
+    let receive = async {
         reader(
-            stream,
+            &mut stream,
             client,
-            input_budget,
+            &state.registry.input_bytes,
             incoming,
             &control,
             &gate,
-            state.metrics.as_deref()
-        ),
-        writer(
+            state.metrics.as_deref(),
+        )
+        .await;
+        if matches!(await_close.await, Ok(true)) {
+            tokio::select! {
+                () = stop.cancelled() => {},
+                _ = timeout(CLOSE_HANDSHAKE_TIMEOUT, gate.read(stream.next())) => {},
+            }
+        }
+    };
+    let send = async {
+        let sent = Writer {
             sink,
             client,
-            &state,
-            channels.writes,
-            (&control, &cpu, &gate)
-        ),
+            state: &state,
+            control: &control,
+            cpu: &cpu,
+            gate: &gate,
+            clean: true,
+        }
+        .run(channels.writes, channels.tools)
+        .await;
+        let _ = close_sent.send(sent);
+    };
+    tokio::join!(
+        shutdown,
+        keepalive,
+        receive,
+        send,
         application(requests, client, &state, attached, &cpu),
         subscriptions(client, channels.streams),
     );
@@ -144,10 +165,10 @@ pub(super) async fn run(
 }
 
 async fn reader(
-    mut stream: SplitStream<Socket>,
+    stream: &mut SplitStream<Socket>,
     client: &Client,
-    budget: Arc<Budget>,
-    incoming: mpsc::Sender<InboundFrame>,
+    input_bytes: &Arc<std::sync::atomic::AtomicUsize>,
+    incoming: mpsc::UnboundedSender<InboundFrame>,
     control: &Notify,
     gate: &WriteGate,
     metrics: Option<&Metrics>,
@@ -159,22 +180,23 @@ async fn reader(
             frame = gate.read(stream.next()) => frame,
         };
         let close = match frame {
-            Some(Ok(Message::Text(text))) => match budget.reserve(text.len()) {
-                Ok(charge) => {
-                    if incoming.try_send((text, charge)).is_ok() {
-                        continue;
-                    }
-                    Close::new(1013, "WebSocket input queue full")
+            Some(Ok(Message::Text(text))) => {
+                let charge = PendingCount::add(input_bytes, text.len());
+                if incoming
+                    .send((text, charge, gate.read_flow.pause()))
+                    .is_err()
+                {
+                    return;
                 }
-                Err(Pressure::Process) => Close::new(1013, "gateway WebSocket input queue full"),
-                _ => Close::new(1013, "WebSocket input queue full"),
-            },
+                continue;
+            }
             Some(Ok(Message::Ping(_))) => {
                 control.notify_one();
                 continue;
             }
             Some(Ok(Message::Pong(payload))) => {
                 gate.progress.pong(&payload);
+                gate.heartbeat.pong(&payload);
                 continue;
             }
             Some(Ok(Message::Close(_)))
@@ -196,8 +218,11 @@ async fn reader(
     }
 }
 
-async fn close_socket(sink: &mut SplitSink<Socket, Message>, close: Close, grace: Duration) {
-    let _ = timeout(grace, async {
+async fn close_socket(sink: &mut SplitSink<Socket, Message>, close: Close) -> bool {
+    if close.code == 1006 {
+        return false;
+    }
+    let send = async {
         if close.code == PEER_CLOSE.code {
             // Tungstenite queued the peer's close response during the read.
             sink.flush().await
@@ -208,240 +233,326 @@ async fn close_socket(sink: &mut SplitSink<Socket, Message>, close: Close, grace
             })))
             .await
         }
-    })
-    .await;
+    };
+    if close.recycling() {
+        matches!(timeout(RECYCLE_TIMEOUT, send).await, Ok(Ok(())))
+    } else {
+        let _ = send.await;
+        false
+    }
 }
 
-async fn writer(
-    mut sink: SplitSink<Socket, Message>,
-    client: &Client,
-    state: &Transport,
-    mut outgoing: mpsc::Receiver<Pending>,
-    (control, cpu, gate): (&Notify, &TaskTracker, &WriteGate),
-) {
-    let mut drain_until = None;
-    let mut last_write = Instant::now();
-    let mut burst_bytes = 0usize;
-    loop {
-        let entry = if let Some(deadline) = drain_until {
-            if Instant::now() >= deadline {
-                break;
-            }
-            match outgoing.try_recv() {
-                Ok(entry) if entry.receipt.is_none() => Some(entry),
-                Ok(_) => continue,
-                Err(_) => break,
-            }
-        } else {
-            tokio::select! {
-                biased;
-                () = client.closed.cancelled() => {
-                    if client.close_reason().code == SHUTDOWN.code {
-                        drain_until = Some(Instant::now() + SHUTDOWN_DRAIN);
-                        continue;
-                    }
-                    break;
-                },
-                entry = outgoing.recv() => entry,
-                () = control.notified() => {
-                    let deadline = Instant::now() + state.limits.write_timeout;
-                    if let Err(error) = during_write(client, None, deadline, sink.flush()).await {
-                        if client.close_reason().code == SHUTDOWN.code { continue; }
-                        client.stop(write_close(&error));
-                        return;
-                    }
-                    continue;
-                }
-            }
-        };
-        let Some(Pending {
-            payload,
-            mut charge,
-            mut receipt,
-            delivery,
-            queued,
-        }) = entry
-        else {
-            client.stop(WRITE_FAILED);
-            break;
-        };
-        let measure = payload.payload.is_counted_event();
-        let preparation = prepare(
-            client,
-            state,
-            payload,
-            receipt.as_ref(),
-            charge.priority(),
-            cpu,
-            drain_until.is_some(),
-        );
-        let frames = if let Some(deadline) = drain_until {
-            match tokio::time::timeout_at(deadline, preparation).await {
-                Ok(frames) => frames,
-                Err(_) => break,
-            }
-        } else {
-            preparation.await
-        };
-        let (frames, encoder, first_split) = match frames {
-            Ok(frames) => frames,
-            Err(error) => {
-                if let Some(receipt) = &mut receipt {
-                    receipt.finish(Err(error));
-                    continue;
-                }
-                if drain_until.is_none() && client.close_reason().code == SHUTDOWN.code {
+struct Writer<'a> {
+    sink: SplitSink<Socket, Message>,
+    client: &'a Client,
+    state: &'a Transport,
+    control: &'a Notify,
+    cpu: &'a TaskTracker,
+    gate: &'a WriteGate,
+    clean: bool,
+}
+
+impl Writer<'_> {
+    async fn run(
+        mut self,
+        mut outgoing: mpsc::UnboundedReceiver<Write>,
+        mut tools: mpsc::UnboundedReceiver<ToolWrite>,
+    ) -> bool {
+        let mut initial = Vec::<EventWrite>::new().into_iter();
+        let mut draining = false;
+        let mut last_write = Instant::now();
+        let mut burst_bytes = 0usize;
+        loop {
+            let entry = if draining {
+                // A fenced write still needs its FIFO prefix after admissions stop.
+                if !self.client.draining_deliveries() {
                     break;
                 }
-                if !client.closed.is_cancelled() {
-                    tracing::warn!(kind = ?error.kind, "WebSocket event encoding failed");
-                    if error.kind == ErrorKind::Overloaded {
-                        if let Some(metrics) = state.metrics.as_deref() {
-                            metrics.error(ErrorSignal::OversizedWsFrame);
+                initial
+                    .next()
+                    .map(Write::Event)
+                    .or_else(|| outgoing.try_recv().ok())
+            } else {
+                tokio::select! {
+                    biased;
+                    () = self.client.closed.cancelled() => {
+                        if self.client.draining_deliveries() {
+                            draining = true;
+                            tools.close();
+                            while let Ok(pending) = tools.try_recv() { drop(pending); }
+                            continue;
                         }
-                        client.stop(EVENT_LIMIT);
-                    } else {
-                        client.stop(WRITE_FAILED);
-                    }
+                        break;
+                    },
+                    Some(ping) = self.gate.heartbeat.next_ping() => {
+                        if self.ping(ping).await.is_err() { break; }
+                        continue;
+                    },
+                    () = self.control.notified() => {
+                        if self.frame(None).await.is_err() { break; }
+                        continue;
+                    },
+                    entry = async {
+                        if let Some(event) = initial.next() { Some(Write::Event(event)) }
+                        else { outgoing.recv().await }
+                    } => entry,
+                    Some(call) = tools.recv() => {
+                        if self.tool(call).await.is_err() { break; }
+                        continue;
+                    },
                 }
+            };
+            let Some(entry) = entry else {
+                break;
+            };
+            let (frames, delivery, reply, queued, charge) = match entry {
+                Write::Event(event) => (
+                    event.frames,
+                    event.delivery,
+                    event.reply,
+                    Some(event.queued),
+                    Some(event.charge),
+                ),
+                Write::Initial(batch) => {
+                    initial = batch.into_iter();
+                    continue;
+                }
+                Write::Hello(frames) => (frames, None, None, None, None),
+            };
+            let metrics = self.state.metrics.as_deref().filter(|_| queued.is_some());
+            if let Some(metrics) = metrics
+                && frames.first_split()
+            {
+                metrics.ws_event_chunked();
+            }
+            let result = self
+                .event(&frames.texts, queued.is_some(), metrics, &mut tools)
+                .await;
+            drop(charge);
+            if let Some(reply) = reply {
+                let _ = reply.send(());
+            }
+            let complete = matches!(result, Ok(true));
+            if let Some(metrics) = metrics
+                && let Some(queued) = queued
+                && complete
+            {
+                metrics.ws_event_delivered(queued.elapsed());
+            }
+            let now = Instant::now();
+            if now.duration_since(last_write) >= PROGRESS_BURST_IDLE {
+                burst_bytes = 0;
+            }
+            if complete {
+                last_write = now;
+                burst_bytes = burst_bytes.saturating_add(frames.bytes);
+            }
+            let failed = result.is_err();
+            if let Some((delivery, _pending)) = delivery {
+                let probe = if complete
+                    && !self.client.closed.is_cancelled()
+                    && burst_bytes >= PROGRESS_BURST_BYTES
+                    && frames.bytes <= PROGRESS_MAX_FRAME_BYTES
+                    && !delivery.is_closed()
+                {
+                    self.gate.progress.probe().filter(|probe| {
+                        self.sink
+                            .feed(Message::Ping(probe.payload().into()))
+                            .now_or_never()
+                            .is_some_and(|feed| feed.is_ok())
+                    })
+                } else {
+                    None
+                };
+                if probe.is_some() {
+                    self.control.notify_one();
+                }
+                let written = match result {
+                    Ok(true) => Ok(probe),
+                    Ok(false) => Err(GatewayError::new(
+                        ErrorKind::Unavailable,
+                        "WebSocket event had an oversized frame",
+                    )),
+                    Err(error) => Err(error),
+                };
+                let _ = delivery.send(written);
+            }
+            if failed {
                 break;
             }
+        }
+        drop((initial, outgoing, tools));
+        self.clean && close_socket(&mut self.sink, self.client.close_reason()).await
+    }
+
+    async fn event(
+        &mut self,
+        texts: &[Utf8Bytes],
+        counted: bool,
+        metrics: Option<&Metrics>,
+        tools: &mut mpsc::UnboundedReceiver<ToolWrite>,
+    ) -> Result<bool> {
+        let mut complete = true;
+        for (index, frame) in texts.iter().enumerate() {
+            if index != 0 {
+                tokio::task::yield_now().await;
+            }
+            if counted && !self.client.closed.is_cancelled() {
+                if let Some(Some(ping)) = self.gate.heartbeat.next_ping().now_or_never() {
+                    self.ping(ping).await?;
+                }
+                if self.control.notified().now_or_never().is_some() {
+                    self.frame(None).await?;
+                }
+                if let Ok(call) = tools.try_recv() {
+                    self.tool(call).await?;
+                }
+            }
+            let length = frame.len();
+            if counted && length > HARD_FRAME_BYTES {
+                if let Some(metrics) = metrics {
+                    metrics.error(ErrorSignal::OversizedWsFrame);
+                }
+                tracing::warn!(%length, "Dropping oversized WebSocket output frame");
+                complete = false;
+                continue;
+            }
+            self.frame(Some(Message::Text(frame.clone()))).await?;
+            if let Some(metrics) = metrics {
+                metrics.ws_frame_sent(length as u64);
+            }
+        }
+        Ok(complete)
+    }
+
+    async fn ping(&mut self, token: uuid::Uuid) -> Result<()> {
+        self.frame(Some(Message::Ping(token.as_bytes().to_vec().into())))
+            .await?;
+        self.gate.heartbeat.sent(token);
+        Ok(())
+    }
+
+    async fn frame(&mut self, message: Option<Message>) -> Result<()> {
+        let mut started = false;
+        let write = async {
+            started = true;
+            let send = async {
+                match message {
+                    Some(message) => self.sink.send(message).await,
+                    None => self.sink.flush().await,
+                }
+            };
+            flush_frame(self.state.limits.write_timeout, send).await
         };
-        if let Some(receipt) = &mut receipt
-            && let Err(error) = active(receipt)
-        {
-            receipt.finish(Err(error));
-            continue;
+        let result = during_event_write(self.client, write).await;
+        if let Err(error) = &result {
+            tracing::debug!(%error, "WebSocket frame write failed");
+            if started {
+                // A control flush or Close would commit bytes left in the cancelled send.
+                self.gate.finish(false);
+                self.clean = false;
+            }
+            self.client.stop(write_close(error));
         }
-        let metrics = state.metrics.as_deref().filter(|_| measure);
-        if let Some(metrics) = metrics
-            && first_split
-        {
-            metrics.ws_event_chunked();
-        }
-        let bytes = frames.iter().map(|frame| frame.len()).sum();
-        let expansion = match wire_charge(
-            client,
-            state,
-            &mut charge,
-            frames.len(),
-            bytes,
-            receipt.as_ref(),
+        result
+    }
+
+    async fn tool(&mut self, ToolWrite(document, mut receipt): ToolWrite) -> Result<()> {
+        if write_tool(
+            &mut self.sink,
+            self.client,
+            self.state,
+            document,
+            &mut receipt,
+            self.cpu,
+            self.gate,
         )
         .await
         {
-            Ok(expansion) => expansion,
-            Err(error) => {
-                if let Some(receipt) = &mut receipt {
-                    receipt.finish(Err(error));
-                    continue;
-                }
-                if !client.closed.is_cancelled() {
-                    client.stop(if Pressure::process(&error) {
-                        PROCESS_PRESSURE
-                    } else {
-                        SLOW
-                    });
-                }
-                break;
-            }
-        };
-        let deadline = Instant::now() + state.limits.write_timeout;
-        let deadline = receipt
-            .as_ref()
-            .map_or(deadline, |receipt| deadline.min(receipt.deadline));
-        drop(encoder);
-        if let Some(receipt) = &receipt {
-            gate.begin(deadline, receipt.cancel.clone(), client.closed.clone());
-        }
-        let write = async {
-            for frame in frames {
-                let length = frame.len();
-                sink.send(Message::Text(frame)).await?;
-                if let Some(metrics) = metrics {
-                    metrics.ws_frame_sent(length as u64);
-                }
-            }
             Ok(())
-        };
-        let result = if let Some(deadline) = drain_until {
-            match tokio::time::timeout_at(deadline, write).await {
-                Ok(result) => result.map_err(|_| Pressure::Closed.gateway()),
-                Err(_) => Err(timed_out()),
-            }
         } else {
-            during_write(client, receipt.as_ref(), deadline, write).await
-        };
-        drop(charge);
-        drop(expansion);
-        let failed = result.is_err();
-        if let Some(metrics) = metrics
-            && !failed
-        {
-            metrics.ws_event_delivered(queued.elapsed());
-        }
-        if receipt.is_some() {
-            gate.finish(!failed);
-        }
-        if let Err(error) = &result {
-            client.stop(write_close(error));
-        }
-        let now = Instant::now();
-        if now.duration_since(last_write) >= PROGRESS_BURST_IDLE {
-            burst_bytes = 0;
-        }
-        if !failed {
-            last_write = now;
-            burst_bytes = burst_bytes.saturating_add(bytes);
-        }
-        if let Some(delivery) = delivery {
-            let probe = if !failed
-                && drain_until.is_none()
-                && receipt.is_none()
-                && burst_bytes >= PROGRESS_BURST_BYTES
-                && bytes <= PROGRESS_MAX_FRAME_BYTES
-                && !delivery.is_closed()
-            {
-                gate.progress.probe().filter(|probe| {
-                    sink.feed(Message::Ping(probe.payload().into()))
-                        .now_or_never()
-                        .is_some_and(|feed| feed.is_ok())
-                })
-            } else {
-                None
-            };
-            if probe.is_some() {
-                // Flush the ordered Ping with the next write or on the control wake.
-                control.notify_one();
-            }
-            let _ = delivery.send(
-                result
-                    .as_ref()
-                    .map(|_| probe)
-                    .map_err(|error| GatewayError::new(error.kind, error.detail.clone())),
-            );
-        }
-        if let Some(receipt) = &mut receipt {
-            receipt.finish(result);
-        }
-        if failed {
-            if receipt.is_none()
-                && (client.close_reason().backlog() || client.close_reason().code == SHUTDOWN.code)
-            {
-                break;
-            }
-            // A failed tool write may have buffered data that must not be flushed later.
-            return;
+            self.clean = false;
+            Err(disconnected())
         }
     }
-    drop(outgoing);
-    let close = client.close_reason();
-    let grace = if close.backlog() {
-        Duration::from_secs(5).min(state.limits.write_timeout)
-    } else {
-        CLOSE_TIMEOUT
+}
+
+async fn write_tool(
+    sink: &mut SplitSink<Socket, Message>,
+    client: &Client,
+    state: &Transport,
+    document: Document,
+    receipt: &mut Receipt,
+    cpu: &TaskTracker,
+    gate: &WriteGate,
+) -> bool {
+    let encode = async {
+        active(receipt)?;
+        let tokens = (state.registry.cpu_job(), cpu.token());
+        tokio::task::spawn_blocking(move || {
+            let _tokens = tokens;
+            direct_frame(&document)
+        })
+        .await
+        .map_err(|error| GatewayError::new(ErrorKind::Internal, error.to_string()))?
     };
-    close_socket(&mut sink, close, grace).await;
+    let frame = match during_tool_write(client, receipt, encode).await {
+        Ok(frame) => frame,
+        Err(error) => {
+            receipt.finish(Err(error));
+            return true;
+        }
+    };
+    if let Err(error) = active(receipt) {
+        receipt.finish(Err(error));
+        return true;
+    }
+    gate.begin(
+        receipt.deadline,
+        receipt.cancel.clone(),
+        client.closed.clone(),
+    );
+    let result = during_tool_write(client, receipt, async {
+        sink.send(Message::Text(frame))
+            .await
+            .map_err(|error| match error {
+                WsError::Io(error) if error.kind() == std::io::ErrorKind::TimedOut => timed_out(),
+                WsError::Io(error)
+                    if error.kind() == std::io::ErrorKind::ConnectionAborted
+                        && receipt.cancel.is_cancelled() =>
+                {
+                    cancelled()
+                }
+                error => socket_error(error),
+            })
+    })
+    .await;
+    let written = result.is_ok();
+    gate.finish(written);
+    if let Err(error) = &result {
+        client.stop(write_close(error));
+    }
+    receipt.finish(result);
+    // A failed tool write may have buffered data that must not be flushed later.
+    written
+}
+
+async fn flush_frame(
+    timeout_duration: Duration,
+    write: impl Future<Output = std::result::Result<(), WsError>>,
+) -> Result<()> {
+    timeout(timeout_duration, write)
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(socket_error)
+}
+
+fn socket_error(error: WsError) -> GatewayError {
+    GatewayError {
+        kind: ErrorKind::Unavailable,
+        detail: "WebSocket socket write failed".into(),
+        source: Some(error.into()),
+    }
 }
 
 fn timed_out() -> GatewayError {
@@ -462,155 +573,44 @@ fn active(receipt: &Receipt) -> Result<()> {
     Ok(())
 }
 
-async fn remote_cancel(receipt: Option<&Receipt>) {
-    match receipt {
-        Some(receipt) => receipt.cancel.cancelled().await,
-        None => std::future::pending().await,
-    }
-}
-
-async fn remote_deadline(receipt: Option<&Receipt>) {
-    match receipt {
-        Some(receipt) => sleep_until(receipt.deadline).await,
-        None => std::future::pending().await,
-    }
-}
-
 fn write_close(error: &GatewayError) -> Close {
     if error.kind == ErrorKind::TimedOut {
         WRITE_TIMEOUT
     } else {
-        WRITE_FAILED
+        SEND_FAILED
     }
 }
 
-async fn during_write(
+async fn during_tool_write<T>(
     client: &Client,
-    receipt: Option<&Receipt>,
-    deadline: Instant,
-    write: impl Future<Output = std::result::Result<(), WsError>>,
-) -> Result<()> {
+    receipt: &Receipt,
+    write: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        () = client.closed.cancelled() => Err(disconnected()),
+        () = receipt.cancel.cancelled() => Err(cancelled()),
+        () = sleep_until(receipt.deadline) => Err(timed_out()),
+        result = write => result,
+    }
+}
+
+async fn during_event_write<T>(
+    client: &Client,
+    write: impl Future<Output = Result<T>>,
+) -> Result<T> {
     let mut write = std::pin::pin!(write);
-    let result = tokio::select! {
+    tokio::select! {
         biased;
         () = client.closed.cancelled() => {
-            if receipt.is_none() && client.close_reason().code == SHUTDOWN.code {
-                tokio::time::timeout_at(deadline.min(Instant::now() + SHUTDOWN_DRAIN), &mut write).await.map_err(|_| timed_out())?
-            } else {
-                return Err(Pressure::Closed.gateway());
-            }
+            if client.draining_deliveries() { write.await } else { Err(disconnected()) }
         },
-        () = remote_cancel(receipt) => return Err(cancelled()),
-        () = sleep_until(deadline) => return Err(timed_out()),
         result = &mut write => result,
-    };
-    result.map_err(|error| match error {
-        WsError::Io(error) if error.kind() == std::io::ErrorKind::TimedOut => timed_out(),
-        WsError::Io(error)
-            if error.kind() == std::io::ErrorKind::ConnectionAborted
-                && receipt.is_some_and(|receipt| receipt.cancel.is_cancelled()) =>
-        {
-            cancelled()
-        }
-        _ => GatewayError::new(ErrorKind::Unavailable, "WebSocket socket write failed"),
-    })
-}
-
-async fn wire_charge<'a>(
-    client: &Client,
-    state: &'a Transport,
-    charge: &mut Charge,
-    slots: usize,
-    bytes: usize,
-    receipt: Option<&Receipt>,
-) -> Result<Option<tokio::sync::SemaphorePermit<'a>>> {
-    match charge.resize(slots, bytes) {
-        Ok(()) => return Ok(None),
-        Err(Pressure::Process) => {}
-        Err(error) => {
-            client.stop(SLOW);
-            return Err(error.gateway());
-        }
     }
-    // Hold the encoder permit while waiting: only bounded encoded batches can wait for expansion.
-    let permit = tokio::select! {
-        biased;
-        () = client.closed.cancelled() => return Err(Pressure::Closed.gateway()),
-        () = remote_cancel(receipt) => return Err(cancelled()),
-        () = remote_deadline(receipt) => return Err(timed_out()),
-        permit = state.registry.output.expand.acquire() => permit.expect("expansion semaphore stays open"),
-    };
-    match charge.resize(slots, bytes) {
-        Ok(()) => Ok(None),
-        Err(Pressure::Process) => {
-            charge
-                .resize_with_expansion(slots, bytes, &state.registry.output)
-                .map_err(Pressure::gateway)?;
-            Ok(Some(permit))
-        }
-        Err(error) => Err(error.gateway()),
-    }
-}
-
-async fn encode_cancelled(client: &Client, ordinary: bool) {
-    client.closed.cancelled().await;
-    if ordinary && client.close_reason().code == SHUTDOWN.code {
-        tokio::time::sleep(SHUTDOWN_DRAIN).await;
-    }
-}
-
-async fn prepare(
-    client: &Client,
-    state: &Transport,
-    payload: Arc<QueuedPayload>,
-    receipt: Option<&Receipt>,
-    priority: bool,
-    cpu: &TaskTracker,
-    draining: bool,
-) -> Result<(Vec<Utf8Bytes>, OwnedSemaphorePermit, bool)> {
-    let worker = if receipt.is_some() {
-        &state.tool_encode
-    } else if priority {
-        &state.live_encode
-    } else {
-        &state.encode
-    };
-    let permit = tokio::select! {
-        biased;
-        () = encode_cancelled(client, receipt.is_none()), if !draining => return Err(GatewayError::new(ErrorKind::Unavailable, "WebSocket disconnected")),
-        () = remote_cancel(receipt) => return Err(cancelled()),
-        () = remote_deadline(receipt) => return Err(timed_out()),
-        permit = worker.clone().acquire_owned() => permit.expect("encoder semaphore stays open"),
-    };
-    if let Some(receipt) = receipt {
-        active(receipt)?;
-    }
-    let tokens = (state.registry.cpu_job(), cpu.token());
-    let limits = state.limits;
-    let single = receipt.is_some();
-    let encode = tokio::task::spawn_blocking(move || {
-        let _tokens = tokens;
-        encode(
-            &payload.payload,
-            limits.frame_bytes,
-            limits.outbound_bytes,
-            single,
-        )
-        .map(|frames| {
-            let first_split = payload.first_split(frames.len());
-            (frames, permit, first_split)
-        })
-    });
-    let result = tokio::select! {
-        biased;
-        result = encode => result,
-        () = encode_cancelled(client, receipt.is_none()), if !draining => return Err(Pressure::Closed.gateway()),
-    };
-    result.map_err(|error| GatewayError::new(ErrorKind::Internal, error.to_string()))?
 }
 
 async fn application(
-    mut requests: mpsc::Receiver<InboundFrame>,
+    mut requests: mpsc::UnboundedReceiver<InboundFrame>,
     client: &Client,
     state: &Transport,
     attached: bool,
@@ -618,22 +618,17 @@ async fn application(
 ) {
     let tool_only = client.list_token.is_none();
     loop {
-        let Some((text, _charge)) = (tokio::select! {
+        let Some((text, _charge, read_pause)) = (tokio::select! {
             biased;
             () = client.closed.cancelled() => return,
             frame = requests.recv() => frame,
         }) else {
             return;
         };
-        let permit = tokio::select! {
-            biased;
-            () = client.closed.cancelled() => return,
-            permit = state.decode.clone().acquire_owned() => permit.expect("decoder semaphore stays open"),
-        };
+        drop(read_pause);
         let tokens = (state.registry.cpu_job(), cpu.token());
         let decoded = tokio::task::spawn_blocking(move || {
             let _tokens = tokens;
-            let _permit = permit;
             decode(&text, tool_only)
         })
         .await;
@@ -644,6 +639,16 @@ async fn application(
             Err(error) => {
                 tracing::warn!(%error, "WebSocket decoder task failed");
                 client.stop(WRITE_FAILED);
+                return;
+            }
+            Ok(Inbound::IntegerLimit) => {
+                if let Some(metrics) = &state.metrics {
+                    metrics.error(ErrorSignal::InvalidWsFrame);
+                }
+                client.stop(Close::new(
+                    1006,
+                    "WebSocket JSON integer conversion limit exceeded",
+                ));
                 return;
             }
             Ok(Inbound::Malformed) => {
@@ -691,10 +696,15 @@ async fn application(
                 valid_content,
             }) => post(client, state, request, valid_content).await,
         };
-        if let Some(reply) = reply
-            && client.send(reply).is_err()
-        {
-            return;
+        if let Some(reply) = reply {
+            let Ok(settled) = client.reply(reply) else {
+                return;
+            };
+            tokio::select! {
+                biased;
+                () = client.closed.cancelled() => return,
+                _ = settled => {},
+            }
         }
     }
 }
@@ -759,7 +769,6 @@ fn domain_error(context: Option<&RequestContext>, error: GatewayError) -> Payloa
     let status = match error.kind {
         ErrorKind::InvalidInput => 400,
         ErrorKind::Conflict => 409,
-        ErrorKind::Overloaded | ErrorKind::Unavailable => 503,
         _ => 500,
     };
     let code = error.code().filter(|_| status == 400);
@@ -778,7 +787,7 @@ fn domain_error(context: Option<&RequestContext>, error: GatewayError) -> Payloa
     coded_error_frame(context, status, detail, code)
 }
 
-async fn subscriptions(client: &Client, mut jobs: mpsc::Receiver<Subscription>) {
+async fn subscriptions(client: &Client, mut jobs: mpsc::UnboundedReceiver<Subscription>) {
     let mut active = FuturesUnordered::new();
     loop {
         tokio::select! {
@@ -810,13 +819,7 @@ async fn forward_subscription(client: &Client, mut job: Subscription) {
                         if event.session_id.is_none() {
                             event.session_id = Some(session_id.clone());
                         }
-                        let request_id = event.request_id.clone();
-                        let result = client.forward(cancel, Payload::Event(event));
-                        if result.as_ref().is_err_and(Pressure::process) {
-                            client.retire_session(cancel, session_id, request_id);
-                            return;
-                        }
-                        result
+                        client.forward(cancel, Payload::Event(event))
                     }
                     failed => {
                         if let Some(Err(error)) = failed {
@@ -847,11 +850,6 @@ async fn forward_subscription(client: &Client, mut job: Subscription) {
                             == Some("session_list_changed") =>
                     {
                         let result = client.forward(cancel, Payload::Document(frame));
-                        if result.as_ref().is_err_and(Pressure::process) {
-                            let _ = client.forward(cancel, list_reset(*generation, next_seq));
-                            client.retire_list(*generation);
-                            return;
-                        }
                         *seq = next_seq;
                         result
                     }
