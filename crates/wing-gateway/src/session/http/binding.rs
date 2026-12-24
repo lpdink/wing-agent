@@ -101,6 +101,7 @@ struct Ordinary {
     order: u64,
     pending: HashMap<u64, Pending>,
     applied: HashMap<String, u64>,
+    active: HashMap<String, CancellationToken>,
 }
 
 struct Pending {
@@ -153,6 +154,7 @@ impl Bindings {
 
 impl Ordinary {
     fn prune(&mut self) {
+        self.active.retain(|_, stream| !stream.is_cancelled());
         if self.applied.len() > MAX_FENCES {
             // A stuck older request cannot retain an unbounded history of later binds and unbinds.
             if let Some(oldest_fence) = self.applied.values().copied().min() {
@@ -197,6 +199,14 @@ impl Change {
         if let Err(error) = action() {
             state.prune();
             return Err(error);
+        }
+        let previous = if bind {
+            state.active.insert(canonical.to_owned(), operation.cancel)
+        } else {
+            state.active.remove(canonical)
+        };
+        if let Some(previous) = previous {
+            previous.cancel();
         }
         if !bind {
             for (order, pending) in &state.pending {

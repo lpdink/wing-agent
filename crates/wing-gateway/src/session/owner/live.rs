@@ -18,7 +18,7 @@ use crate::boundary::{
     agent::{
         Agent, AgentSettings, SteerBatch, SteerDisposition, TurnInbox, TurnInput, TurnOutcome,
     },
-    event::{Audience, Event, EventSink},
+    event::{Audience, ConnectionKey, ConnectionRegistry, DeliveryFence, Event, EventSink},
     message::{InboundMessage, MessageSender},
     services::{WakeEvents, WakeSessionState},
     session::SessionStatus,
@@ -58,6 +58,24 @@ pub(super) type ListHub = Hub<SessionListChange, ()>;
 pub(super) struct Filter {
     pub(super) client_id: String,
     pub(super) kinds: Option<BTreeSet<String>>,
+    pub(super) socket: Option<SocketFilter>,
+}
+
+#[derive(Clone)]
+pub(super) struct SocketFilter {
+    pub(super) key: ConnectionKey,
+    pub(super) binding: uuid::Uuid,
+    pub(super) active: bool,
+}
+
+impl SocketFilter {
+    pub(super) fn new(key: ConnectionKey) -> Self {
+        Self {
+            key,
+            binding: uuid::Uuid::new_v4(),
+            active: false,
+        }
+    }
 }
 
 pub(super) struct State {
@@ -892,6 +910,7 @@ pub(super) enum Delivery {
 #[derive(Clone)]
 pub(super) enum Publication {
     Event(Arc<Event>, usize),
+    Fenced(Arc<Event>, usize, Arc<str>),
     Refresh(Arc<Refresh>),
 }
 
@@ -904,14 +923,14 @@ impl Publication {
 
     pub(super) fn size(&self) -> usize {
         match self {
-            Self::Event(_, bytes) => *bytes,
+            Self::Event(_, bytes) | Self::Fenced(_, bytes, _) => *bytes,
             Self::Refresh(refresh) => refresh.bytes,
         }
     }
 
     fn kind(&self) -> &str {
         match self {
-            Self::Event(event, _) => &event.kind,
+            Self::Event(event, _) | Self::Fenced(event, _, _) => &event.kind,
             Self::Refresh(refresh) => &refresh.event.kind,
         }
     }
@@ -1226,8 +1245,53 @@ impl Bus {
     }
 }
 
+pub(super) struct AsideEvents {
+    bus: Arc<Bus>,
+    connections: Arc<dyn ConnectionRegistry>,
+    fence: Mutex<Option<DeliveryFence>>,
+}
+
+impl AsideEvents {
+    pub(super) fn new(bus: Arc<Bus>, connections: Arc<dyn ConnectionRegistry>) -> Self {
+        Self {
+            bus,
+            connections,
+            fence: Mutex::default(),
+        }
+    }
+
+    pub(super) fn take_fence(&self) -> Option<DeliveryFence> {
+        self.fence.lock().unwrap().take()
+    }
+}
+
+impl EventSink for AsideEvents {
+    fn publish(&self, audience: Audience, event: Event) -> Result<()> {
+        if event.kind == "aside_done" {
+            let fence = self
+                .bus
+                .publish_event(audience, event, Some(&*self.connections))?;
+            *self.fence.lock().unwrap() = fence;
+            Ok(())
+        } else {
+            self.bus.publish(audience, event)
+        }
+    }
+}
+
 impl EventSink for Bus {
-    fn publish(&self, audience: Audience, mut event: Event) -> Result<()> {
+    fn publish(&self, audience: Audience, event: Event) -> Result<()> {
+        self.publish_event(audience, event, None).map(|_| ())
+    }
+}
+
+impl Bus {
+    fn publish_event(
+        &self,
+        audience: Audience,
+        mut event: Event,
+        connections: Option<&dyn ConnectionRegistry>,
+    ) -> Result<Option<DeliveryFence>> {
         event.session_id = Some(self.id.clone());
         let event = Arc::new(event);
         let snapshot = self.prepare_snapshot(&event)?;
@@ -1250,7 +1314,7 @@ impl EventSink for Bus {
         if event.kind == "session_history_refreshed" && event.fields.is_empty() {
             state.clear_stream();
             self.refresh(&audience, &state, Arc::unwrap_or_clone(event));
-            return Ok(());
+            return Ok(None);
         }
         let status = state.status();
         let ask = if let Some(epoch) = ask_epoch.as_mut() {
@@ -1391,15 +1455,32 @@ impl EventSink for Bus {
                 .is_none_or(|database| database.is_ready());
             ops.observe_agent_event(&event, durable);
         }
-        if let Some(bytes) = bytes {
-            self.send_prepared(&audience, Publication::Event(event, bytes));
-        } else if event.kind != "llm_call_finished" {
-            self.unobserved(&event.kind);
-        }
+        let fence = if let Some(bytes) = bytes {
+            if let Some(connections) = connections {
+                let event = Arc::unwrap_or_clone(event);
+                let kind = event.kind.clone();
+                let started = Instant::now();
+                let (rejected, fence) =
+                    self.subscribers
+                        .publish_aside(event, bytes, connections, |filter| {
+                            Self::accepts(filter, &audience, &kind)
+                        });
+                self.observe_publication(&kind, started, rejected);
+                fence
+            } else {
+                self.send_prepared(&audience, Publication::Event(event, bytes));
+                Ok(None)
+            }
+        } else {
+            if event.kind != "llm_call_finished" {
+                self.unobserved(&event.kind);
+            }
+            Ok(None)
+        };
         if let Some((slot, signal)) = ask {
             slot.send(signal);
         }
-        Ok(())
+        fence
     }
 }
 

@@ -1362,11 +1362,22 @@ impl Sessions {
     async fn subscribe_session(
         &self,
         request: SessionSubscription,
+        socket: Option<crate::boundary::event::ConnectionKey>,
         cancel: CancellationToken,
-    ) -> Result<EventSubscription> {
+    ) -> Result<(EventSubscription, crate::session::api::ActivateSubscription)> {
         projection::validate_kinds(request.kinds.as_ref())?;
         self.job(&cancel, move |core, cancel| async move {
             let (live, _gate) = core.load_locked(&request.session_id, &cancel).await?;
+            let socket = socket.map(live::SocketFilter::new);
+            let activate: crate::session::api::ActivateSubscription = {
+                let bus = live.bus.clone();
+                let socket = socket.clone();
+                Box::new(move || {
+                    if let Some(socket) = socket {
+                        bus.subscribers.activate_socket(&socket);
+                    }
+                })
+            };
             let (cut, agent, stream, buffer, history) = {
                 let state = live.state.lock().unwrap();
                 if state.closing {
@@ -1381,6 +1392,7 @@ impl Sessions {
                     Filter {
                         client_id: request.client_id,
                         kinds: request.kinds,
+                        socket,
                     },
                     cancel.clone(),
                 )?;
@@ -1471,18 +1483,21 @@ impl Sessions {
                 }
                 ready(Some(item))
             });
-            Ok(EventSubscription {
-                session_id,
-                events: Box::pin(
-                    async_stream::stream! {
-                        let _buffer = buffer;
-                        for event in events {
-                            yield Ok(event);
+            Ok((
+                EventSubscription {
+                    session_id,
+                    events: Box::pin(
+                        async_stream::stream! {
+                            let _buffer = buffer;
+                            for event in events {
+                                yield Ok(event);
+                            }
                         }
-                    }
-                    .chain(stream),
-                ),
-            })
+                        .chain(stream),
+                    ),
+                },
+                activate,
+            ))
         })
         .await
     }
@@ -1754,7 +1769,9 @@ impl SessionPort for Sessions {
         request: SessionSubscription,
         cancel: CancellationToken,
     ) -> Result<EventSubscription> {
-        self.subscribe_session(request, cancel).await
+        self.subscribe_session(request, None, cancel)
+            .await
+            .map(|(subscription, _)| subscription)
     }
 }
 

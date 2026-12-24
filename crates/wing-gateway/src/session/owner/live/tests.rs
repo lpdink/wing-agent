@@ -327,6 +327,7 @@ async fn session_event_pressure_keeps_third_tool_ask_and_text_snapshots() {
             Filter {
                 client_id: "existing".into(),
                 kinds: None,
+                socket: None,
             },
             cancel.child_token(),
         )
@@ -425,6 +426,7 @@ async fn session_event_work_admission_failure_does_not_poison_the_cut() {
             Filter {
                 client_id: "observing".into(),
                 kinds: None,
+                socket: None,
             },
             CancellationToken::new(),
         )
