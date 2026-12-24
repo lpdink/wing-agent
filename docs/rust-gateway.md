@@ -74,12 +74,21 @@ ROOT=$(mktemp -d)
 TRIAL=$ROOT/trial
 cp -a -- "$BACKUP" "$TRIAL"
 SESSIONS_REL=$(cat -- "$TRIAL/sessions-relative")
-case "$SESSIONS_REL" in wing/core/sessions|sessions) ;; *) exit 1 ;; esac
-printf '%s\n' "$SESSIONS_REL" > "$ROOT/sessions-relative"
+case "$SESSIONS_REL" in
+  wing/core/sessions)
+    test ! -e "$TRIAL/sessions"
+    test ! -L "$TRIAL/sessions"
+    mv -T -- "$TRIAL/$SESSIONS_REL" "$TRIAL/sessions"
+    ;;
+  sessions) ;;
+  *) exit 1 ;;
+esac
+printf '%s\n' sessions > "$TRIAL/sessions-relative"
+printf '%s\n' sessions > "$ROOT/sessions-relative"
 printf 'ROOT=%s\nTRIAL=%s\n' "$ROOT" "$TRIAL"
 ```
 
-在试验机上检查并调整 **`TRIAL` 中的副本**，完成后才进入下一节。
+试验统一使用独立会话根。来源若采用默认布局，复制后将在副本内移动整个会话根。旧备份仍保持原布局。在试验机上检查并调整 **`TRIAL` 中的副本**，完成后才启动网关。
 
 - 若副本带有 `wing/venv`，离线移出试验树，使用试验机独立安装的原版 Python launcher。Python 生成的 `wing/core/logs/new.log` 若为符号链接，下面会把它移到试验树外。检查链接、硬链接来源、挂载点、Git worktree 指针和工具配置。绝对或相对引用都须落在已审计的试验数据、独立安装或系统目录。示例拒绝留下任何符号链接和特殊文件。
 - 核对目标会话 `metadata.json` 保存的 `workspace` 与其他路径，将要使用的工作区映射到 `$TRIAL/workspace`。核对历史、附件、压缩归档、模板、技能、规则、命令及其他可执行文件或路径。路径可能藏在持久化数据中，单改 `WING_HOME` 或 `cd` 无法改写它们。无法安全审计和映射的会话改用全新合成会话演练。
@@ -96,7 +105,7 @@ umask 077
 ROOT=$(realpath -e "${ROOT:?填入原试验 ROOT}")
 TRIAL=$ROOT/trial
 SESSIONS_REL=$(cat -- "$ROOT/sessions-relative")
-case "$SESSIONS_REL" in wing/core/sessions|sessions) ;; *) exit 1 ;; esac
+test "$SESSIONS_REL" = sessions
 WING=$(realpath -e '/试验机/原版/wing')
 PY_GATEWAY=$(realpath -e '/试验机/原版环境/bin/wing-gateway')
 RUST_GATEWAY=$(realpath -e '/试验机/候选/wing-gateway')
@@ -153,6 +162,9 @@ listener_pid() {
 start_trial() {
   local log=$1 started
   require_free || return 1
+  if [ "$WING_GATEWAY_CMD" = "$RUST_GATEWAY" ]; then
+    touch -- "$EVIDENCE/rust-used" || return 1
+  fi
   "$WING" start --host 127.0.0.1 --port "$PORT" 2>&1 | tee "$EVIDENCE/$log.start" || return 1
   started=$(sed -n 's/^Gateway started (PID \([0-9][0-9]*\),.*/\1/p' "$EVIDENCE/$log.start")
   PID=$(listener_pid) || return 1
@@ -283,11 +295,45 @@ PYTHON
 
 snapshot_tar() {
   test -d "$1" && test ! -L "$1" || return 1
-  tar --sort=name --format=gnu --numeric-owner -C "$1" -cf - .
+  tar --sort=name --format=gnu --numeric-owner --anchored \
+    --exclude='./wing/core/gateway.lock' --exclude='./sessions/.gateway.lock' -C "$1" -cf - .
 }
 
 verify_snapshot() {
   snapshot_tar "$1" | sha256sum -c "$EVIDENCE/baseline.sha256"
+}
+
+check_cutback_trial() {
+  local receipt status core sessions expected
+  require_free || return 1
+  core="$WING_HOME/core"
+  sessions="$WING_SESSIONS_PATH"
+  test "$core" = "$TRIAL/wing/core" && test "$sessions" = "$TRIAL/sessions" || return 1
+  if [ "$(realpath -e -- "$core")" != "$core" ] || [ "$(realpath -e -- "$sessions")" != "$sessions" ]; then
+    echo '检查根不存在或经链接解析，保持停写' >&2
+    return 1
+  fi
+  printf '%s  %s\n' "$RUST_SHA256" "$RUST_GATEWAY" | sha256sum -c - || return 1
+  receipt=$(mktemp "$EVIDENCE/cutback.XXXXXXXX") || return 1
+  if WING_HOME="$WING_HOME" WING_SESSIONS_PATH="$sessions" \
+    "$RUST_GATEWAY" --check-cutback > "$receipt" 2> "$receipt.stderr"; then
+    status=0
+  else
+    status=$?
+  fi
+  printf '%s\n' "$status" > "$receipt.exit" || return 1
+  printf '回切检查退出 %s，回执 %s\n' "$status" "$receipt"
+  cat -- "$receipt" || return 1
+  cat -- "$receipt.stderr" >&2 || return 1
+  if [ "$status" -ne 0 ]; then
+    echo '保持停写，禁止启动 Python' >&2
+    return "$status"
+  fi
+  expected=$(python3 -c 'import json,sys; a,b=map(lambda p:json.dumps(p,ensure_ascii=False),sys.argv[1:]); print(f"Cutback check passed for core {a} and sessions {b}.")' "$core" "$sessions") || return 1
+  if [ -s "$receipt.stderr" ] || [ "$(cat -- "$receipt")" != "$expected" ]; then
+    echo '回执未确认所选的 core 与 sessions，保持停写' >&2
+    return 1
+  fi
 }
 
 wait_trial_exit() {
@@ -317,6 +363,8 @@ stop_trial() {
 选择已审计工作区中的普通短会话，或把 `SID` 留空新建合成会话。已有会话应在最近 100 条中有一条成功助手消息，其完整正文等于 `BASELINE_MARKER`；选足够短的会话，使本次追加后仍能比较完整的已采样前缀。下面先启动并确认 Python 进程，随后才允许新建会话。`live_wing` 只连接已核对的监听 PID，禁止单条命令隐式启动网关。
 
 ```bash
+test ! -e "$EVIDENCE/rust-used"
+test ! -L "$EVIDENCE/rust-used"
 export WING_GATEWAY_CMD="$PY_GATEWAY"
 start_trial python-before
 verify_python | tee "$EVIDENCE/python-before.image"
@@ -348,7 +396,7 @@ cp -a -- "$TRIAL" "$ROOT/baseline"
 verify_snapshot "$ROOT/baseline"
 ```
 
-`baseline` 是已校验且停写的试验备份。将它与摘要留作只读。切换后先比较历史，再用明确的 `Write` 工具完成一次试验文件写入。目标须原先不存在，回执、历史和磁盘上的内容都应一致。
+`baseline` 是首次 Rust 启动前、由已退出的 Python 网关写成的完整试验备份。将它与摘要留作只读。摘要只排除两个会被实例锁重写的状态文件，完整备份仍保留两份锁文件。切换后先比较历史，再用明确的 `Write` 工具完成一次试验文件写入。目标须原先不存在，回执、历史和磁盘上的内容都应一致。
 
 ```bash
 export WING_GATEWAY_CMD="$RUST_GATEWAY"
@@ -387,9 +435,22 @@ stop_trial
 
 ## 5. 回切 Python 或从备份还原
 
-只有在 Rust 确认退出、写入结果已核对时，才在试验数据上回切 Python。查看同 SID 的历史，做一次无工具副作用的续聊并核对新增轮次。切回时显式指定 Python，避免自动发现再次找到候选 ELF。
+Rust 使用过的数据，每次打开给 Python 前都要重新做离线原生检查。先结束旧轮次、退出 Rust 和 Python，关闭能自动重启的客户端和任务，并排除备份、SQLite 工具等其他直接写入者。用启动回执核对旧 PID 已退出，再确认端口空闲。空端口不代表数据已停写。检查、查看回执和启动 Python 之间保持独占，检查退出会释放实例锁。
+
+`check_cutback_trial` 直接执行同版 Rust ELF 的 `--check-cutback`，不启动网关、不监听、不修复业务数据，可能更新实例锁的占用元数据。两个根必须是本机真实目录且与切回启动使用的根相同。`WING_HOME` 指包含 `core` 的外层目录。实际部署未设置会话覆盖时，省略 `WING_SESSIONS_PATH` 的默认值是 `WING_HOME/core/sessions`；本例始终显式传入已审计的外置会话根。调用只带 `--check-cutback`，不要加端口等启动参数。
+
+| 退出码 | 处置 |
+|---|---|
+| `0` | 核对 `Cutback check passed` 回执里的 `core` 和 `sessions` 都是这次将打开的根。保持停写，才允许启动 Python。 |
+| `1` | 拒绝或无法确认。保存回执和原数据。路径正确却有未决写入、发布、移动、SQLite 等问题时，走下方 Rust 恢复重检或完整备份还原。 |
+| `2` | 参数错误，按本节单一参数命令重检。 |
+| `75` | 实例锁被占用。查清占用者并等它完全退出后重检。 |
+
+任一非零、回执缺失或根不符都保持停写。确认检查通过后，显式指定 Python，查看同 SID 历史，做一次无工具副作用的续聊并核对新增轮次。
 
 ```bash
+check_cutback_trial
+SID=$(cat -- "$EVIDENCE/session-id")
 export WING_GATEWAY_CMD="$PY_GATEWAY"
 start_trial python-return
 verify_python
@@ -407,7 +468,7 @@ stop_trial
 
 ### 故障退出后重新进入试验环境
 
-若干净 shell 已退出，在试验机用原 `ROOT`、原端口和原可执行路径重跑第 3 节的两个代码块。它们可重复执行，遇到 `trial` 正等待换入时会停留在 `ROOT`。核对最近一次启动回执和 `ss`，必要时检查看似已不监听但仍存活的 PID。只在已核实该 PID 属于这个试验的情况下执行下面的分支。已经停机则跳过该分支。若 PID、目录或程序身份无法确认，暂停切换与恢复，先通过试验机的进程管理确认状态。
+若干净 shell 已退出，在试验机用原 `ROOT`、原端口和原可执行路径重跑第 3 节的两个代码块。它们可重复执行，遇到 `trial` 正等待换入时会停留在 `ROOT`。核对最近一次启动回执和 `ss`，必要时检查看似已不监听但仍存活的 PID。只在已核实该 PID 属于这个试验的情况下执行下面的分支。已经停机则跳过该分支。若 PID、目录或程序身份无法确认，暂停切换与恢复。重入后仍须执行新的离线检查，先前回执不能用于本次启动。
 
 ```bash
 PID='替换为启动回执中的仍存活 PID'
@@ -424,9 +485,34 @@ kill -TERM "$PID"
 wait_trial_exit
 ```
 
+### 拒绝后由 Rust 恢复再重检
+
+进程已退出且其他写入者保持关闭时，先复制完整故障树留证。用同版 Rust 正常启动恢复，在本例读取受影响 SID 触发会话打开。先核对保全前的记录、恢复后的历史和外部副作用；会话显示成功或网关健康均不能替代回切检查。若有多处未决，按报错定位并处理受影响对象。停止 Rust，完整退出后重检。仍不能确认时保持停写，使用下面的已验完整备份；禁止手删 `.append-pending.json`、其他凭据、SQLite 附属文件或历史尾部，也不要在故障树上试启 Python。
+
+```bash
+require_free
+INCIDENT=$(mktemp -d "$ROOT/incident.XXXXXXXX")
+cp -a -- "$TRIAL" "$INCIDENT/trial"
+snapshot_tar "$TRIAL" | sha256sum > "$INCIDENT/snapshot.sha256"
+snapshot_tar "$INCIDENT/trial" | sha256sum -c "$INCIDENT/snapshot.sha256"
+printf '故障现场保存在 %s\n' "$INCIDENT"
+SID=$(cat -- "$EVIDENCE/session-id")
+export WING_GATEWAY_CMD="$RUST_GATEWAY"
+start_trial rust-recovery
+verify_rust
+live_wing tail "$SID" -n 100 --json > "$EVIDENCE/rust-recovery.history.json"
+stop_trial
+if [ -f "$EVIDENCE/rust-resumed.history.json" ]; then
+  check_history anchor "$EVIDENCE/rust-recovery.history.json" 'WING-POC-RUST' "$EVIDENCE/rust-resumed.history.json"
+fi
+check_cutback_trial
+```
+
+核对恢复后的会话后，再按本节的 Python 回切段执行。历史应与确认的试验前缀一致；无法确认时保持停写。试验成功后若再开 Rust，下一次切回 Python 仍按同一根配对重新检查。
+
 ### 从已核验的试验备份恢复
 
-停止所有写入者并确认旧 PID 已退出。下面先验证原基线，再验证暂存树，之后才移动目录。正常恢复会先把 `trial` 保留为 `result`，再把暂存副本换回试验路径。两次移动之间中断时，重新进入试验环境后运行同一段。若 `result` 和 `trial` 都在，本段只确认 `trial` 仍是已换入的快照。任一摘要不符时保持停机，将现有目录、摘要和日志原样留存供审计，避免覆盖或启动 Python。
+停止所有写入者并确认旧 PID 已退出。`baseline` 是已确认的旧备份，故障留档 `incident.*` 或此次保全的 `result` 供排查。用 `baseline` 恢复会失去它之后的本地变更。下面先验证原基线，再验证暂存树，之后才移动目录。正常恢复会先把 `trial` 保留为 `result`，再把暂存副本换回试验路径。两次移动之间中断时，重新进入试验环境后运行同一段。若 `result` 和 `trial` 都在，本段只确认 `trial` 仍是已换入的快照。任一摘要不符时保持停机，将现有目录、摘要和日志原样留存供审计，避免覆盖或启动 Python。
 
 ```bash
 cd "$ROOT"
@@ -462,6 +548,7 @@ test -d "$ROOT/result"
 test ! -L "$ROOT/result"
 verify_snapshot "$ROOT/baseline"
 verify_snapshot "$TRIAL"
+check_cutback_trial
 SID=$(cat -- "$EVIDENCE/session-id")
 BASELINE_MARKER=$(cat -- "$EVIDENCE/baseline-marker")
 cd "$TRIAL/workspace"
@@ -473,7 +560,7 @@ check_history anchor "$EVIDENCE/python-restored.history.json" "$BASELINE_MARKER"
 stop_trial
 ```
 
-核对还原后的会话、文件与快照时点一致。保留原始离线备份、`result`、`baseline` 和私有证据。原环境需要灾难恢复时，先停所有写入者，保留当时的数据，再按原路径对应关系恢复整套停机备份，验证后用原 Python 网关复开。试验目录不用于覆盖原环境。
+核对还原后的会话、文件与快照时点一致。保留原始离线备份、`result`、`baseline` 和私有证据。原环境需要灾难恢复时，先停所有写入者，保留当时的数据，再按原路径对应关系恢复整套停机备份，保持停写，用同版原生检查核对恢复后的实际根，只有匹配的成功回执才允许用原 Python 网关复开。检查拒绝的备份也保持停机。试验目录不用于覆盖原环境。
 
 ## 写入结果未知或存量无法识别
 
