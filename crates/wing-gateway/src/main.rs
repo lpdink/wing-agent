@@ -1,13 +1,16 @@
 use std::{ffi::OsString, process::ExitCode};
 
 use clap::Parser;
-use wing_gateway::platform::{BindAddress, run};
+use wing_gateway::platform::{BindAddress, ShutdownReason, StartupError, run_with_shutdown_reason};
 
 fn main() -> ExitCode {
-    entry(std::env::args_os())
+    entry(std::env::args_os(), process_exit)
 }
 
-fn entry(args: impl IntoIterator<Item = impl Into<OsString> + Clone>) -> ExitCode {
+fn entry(
+    args: impl IntoIterator<Item = impl Into<OsString> + Clone>,
+    finish: fn(ShutdownReason) -> ExitCode,
+) -> ExitCode {
     let mut args = args.into_iter().map(Into::into).peekable();
     let program = args.next();
     if args.peek().is_some_and(|value| value == "--check-cutback") {
@@ -18,7 +21,10 @@ fn entry(args: impl IntoIterator<Item = impl Into<OsString> + Clone>) -> ExitCod
         }
         return check_cutback();
     }
-    start(BindAddress::parse_from(program.into_iter().chain(args)))
+    match start(BindAddress::parse_from(program.into_iter().chain(args))) {
+        Ok(reason) => finish(reason),
+        Err(error) => ExitCode::from(error.exit_code()),
+    }
 }
 
 fn check_cutback() -> ExitCode {
@@ -50,17 +56,39 @@ fn check_cutback() -> ExitCode {
 }
 
 #[tokio::main]
-async fn start(address: BindAddress) -> ExitCode {
-    match run(address).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => ExitCode::from(error.exit_code()),
+async fn start(address: BindAddress) -> Result<ShutdownReason, StartupError> {
+    run_with_shutdown_reason(address).await
+}
+
+fn process_exit(reason: ShutdownReason) -> ExitCode {
+    match reason {
+        #[cfg(unix)]
+        ShutdownReason::Http => terminate_after_http(nix::sys::signal::raise),
+        _ => ExitCode::SUCCESS,
     }
+}
+
+#[cfg(unix)]
+fn terminate_after_http(deliver: fn(nix::sys::signal::Signal) -> nix::Result<()>) -> ExitCode {
+    use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
+
+    let signal = Signal::SIGTERM;
+    let action = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
+    // This process-only path runs after the gateway runtime has finished and been dropped.
+    let result = unsafe { sigaction(signal, &action) }
+        .and_then(|_| SigSet::from(signal).thread_unblock())
+        .and_then(|()| deliver(signal));
+    eprintln!(
+        "wing-gateway: SIGTERM did not terminate the process after HTTP shutdown ({result:?})"
+    );
+    ExitCode::FAILURE
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use std::{
         net::TcpListener,
+        os::unix::process::ExitStatusExt,
         process::Command,
         time::{Duration, Instant},
     };
@@ -74,6 +102,119 @@ mod tests {
 
     const CHILD: &str = "WING_BOOT_ENTRY_TEST_CASE";
     const MINIMAL: &str = include_str!("config/fixtures/minimal.yaml");
+
+    fn entry(args: impl IntoIterator<Item = impl Into<OsString> + Clone>) -> ExitCode {
+        super::entry(args, |_| ExitCode::SUCCESS)
+    }
+
+    #[test]
+    fn http_shutdown_terminates_process_after_cleanup_with_sigterm() {
+        const PORT: &str = "WING_HTTP_EXIT_TEST_PORT";
+        if let Ok(port) = std::env::var(PORT) {
+            nix::sys::signal::SigSet::from(Signal::SIGTERM)
+                .thread_block()
+                .unwrap();
+            let outcome = super::entry(["wing-gateway", "-p", &port], process_exit);
+            panic!("HTTP shutdown returned {outcome:?}");
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let wing = root.path().join("wing");
+        let paths = wing_gateway::boundary::config::Paths {
+            core: wing.join("core"),
+            sessions: root.path().join("sessions"),
+        };
+        std::fs::create_dir_all(&paths.core).unwrap();
+        std::fs::write(paths.core.join("config.yaml"), MINIMAL).unwrap();
+        let held = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        drop(held);
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::http_shutdown_terminates_process_after_cleanup_with_sigterm",
+                "--nocapture",
+            ])
+            .env(PORT, port.to_string())
+            .env("HOME", root.path())
+            .env("WING_HOME", wing)
+            .env("WING_SESSIONS_PATH", &paths.sessions)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let ready = http_request(port, "GET", "/api/tools");
+        assert!(ready.starts_with("HTTP/1.1 200"), "{ready}");
+        for sidecar in ["wing.db-wal", "wing.db-shm"] {
+            assert!(paths.core.join(sidecar).is_file(), "missing {sidecar}");
+        }
+        let shutdown = http_request(port, "POST", "/api/shutdown");
+        assert!(shutdown.starts_with("HTTP/1.1 200") && shutdown.contains("shutting_down"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("HTTP shutdown did not terminate the gateway process");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.signal(),
+            Some(Signal::SIGTERM as i32),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("shutdown finished (reason=http, settled=true)"),
+            "{stderr}"
+        );
+        for sidecar in ["wing.db-wal", "wing.db-shm"] {
+            assert!(!paths.core.join(sidecar).exists(), "left hot {sidecar}");
+        }
+        assert!(TcpListener::bind(("127.0.0.1", port)).is_ok());
+        assert!(wing_gateway::platform::InstanceLock::acquire(&paths, "127.0.0.1", port).is_ok());
+    }
+
+    #[test]
+    fn undeliverable_sigterm_returns_a_reported_failure() {
+        use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, sigaction};
+
+        const CHILD: &str = "WING_EXIT_SIGNAL_FAILURE_TEST";
+        if std::env::var_os(CHILD).is_some() {
+            let signal = Signal::SIGTERM;
+            let ignored = SigAction::new(SigHandler::SigIgn, SaFlags::empty(), SigSet::empty());
+            unsafe { sigaction(signal, &ignored) }.unwrap();
+            SigSet::from(signal).thread_block().unwrap();
+            let outcome = terminate_after_http(|signal| {
+                assert_eq!(signal, Signal::SIGTERM);
+                assert!(!SigSet::thread_get_mask().unwrap().contains(signal));
+                let default = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
+                assert!(matches!(
+                    unsafe { sigaction(signal, &default) }.unwrap().handler(),
+                    SigHandler::SigDfl
+                ));
+                Err(nix::errno::Errno::EPERM)
+            });
+            assert_eq!(outcome, ExitCode::FAILURE);
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::undeliverable_sigterm_returns_a_reported_failure",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stderr.contains("EPERM"),
+            "{stderr}"
+        );
+    }
 
     #[test]
     fn storage_cutback_entry_checks_without_starting_a_gateway() {
