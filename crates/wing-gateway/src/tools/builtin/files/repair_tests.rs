@@ -300,7 +300,7 @@ fn unrelated_fork_cannot_inherit_a_private_fifo_writer() {
         .unwrap();
     std::thread::scope(|scope| {
         let (ready, writer) = mpsc::channel();
-        let (release, finish) = mpsc::channel();
+        let (release, finish) = mpsc::channel::<()>();
         let fifo = &fifo;
         let thread = scope.spawn(move || {
             isolate_fifo_descriptors().unwrap();
