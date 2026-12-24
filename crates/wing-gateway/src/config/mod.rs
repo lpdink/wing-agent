@@ -190,9 +190,8 @@ pub async fn boot() -> Result<Boot> {
     blocking(|| {
         let cwd = env::current_dir()
             .map_err(|error| io_failure("resolve the gateway working directory", &error))?;
-        let home = dirs::home_dir().ok_or_else(|| {
-            GatewayError::new(ErrorKind::Unavailable, "user home directory is unavailable")
-        })?;
+        let home = input::home_dir()
+            .map_err(|error| io_failure("resolve the gateway user home directory", &error))?;
         let paths = resolve_paths(
             &cwd,
             &home,

@@ -125,36 +125,67 @@ pub(super) fn expand_home(path: &Path, home: &Path) -> io::Result<PathBuf> {
     })
 }
 
+pub(super) fn home_dir() -> io::Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+            return Ok(home.into());
+        }
+        passwd_home(None)
+    }
+    #[cfg(not(unix))]
+    dirs::home_dir().ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+}
+
 #[cfg(unix)]
 fn account_home(account: &[u8]) -> io::Result<PathBuf> {
+    let account = std::ffi::CString::new(account)?;
+    passwd_home(Some(&account))
+}
+
+#[cfg(unix)]
+fn passwd_home(account: Option<&std::ffi::CStr>) -> io::Result<PathBuf> {
     use std::{
-        ffi::{CStr, CString, OsStr},
+        ffi::{CStr, OsStr},
         mem::MaybeUninit,
         os::unix::ffi::OsStrExt,
         ptr,
     };
-    let account =
-        CString::new(account).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let mut buffer = vec![0_u8; 64 * 1024];
+
+    let mut buffer = vec![0_u8; 4096];
     let mut record = MaybeUninit::<libc::passwd>::uninit();
     let mut result = ptr::null_mut();
-    // POSIX writes a passwd record only on success. Its strings borrow `buffer`.
     loop {
+        let bytes = buffer.as_mut_ptr().cast();
+        // POSIX fills the caller's record and backs its strings with this buffer.
         let status = unsafe {
-            libc::getpwnam_r(
-                account.as_ptr(),
-                record.as_mut_ptr(),
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                &mut result,
-            )
+            if let Some(account) = account {
+                libc::getpwnam_r(
+                    account.as_ptr(),
+                    record.as_mut_ptr(),
+                    bytes,
+                    buffer.len(),
+                    &mut result,
+                )
+            } else {
+                libc::getpwuid_r(
+                    libc::getuid(),
+                    record.as_mut_ptr(),
+                    bytes,
+                    buffer.len(),
+                    &mut result,
+                )
+            }
         };
         match status {
             0 => break,
             libc::ERANGE => {
                 let growth = buffer.len();
+                let next = growth
+                    .checked_mul(2)
+                    .ok_or_else(|| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
                 buffer.try_reserve_exact(growth).map_err(io::Error::other)?;
-                buffer.resize(growth * 2, 0);
+                buffer.resize(next, 0);
             }
             error => return Err(io::Error::from_raw_os_error(error)),
         }
@@ -162,7 +193,7 @@ fn account_home(account: &[u8]) -> io::Result<PathBuf> {
     if result.is_null() {
         return Err(io::Error::from(io::ErrorKind::NotFound));
     }
-    // A successful lookup points to the initialized record and a NUL-terminated directory.
+    // The record is initialized and its NUL-terminated directory is valid until buffer drop.
     let directory = unsafe { record.assume_init().pw_dir };
     if directory.is_null() {
         return Err(io::Error::from(io::ErrorKind::NotFound));
