@@ -171,23 +171,18 @@ pub fn actual_name(path: &Path, identity: &Metadata) -> Result<String> {
         .and_then(|name| name.to_str())
         .ok_or_else(|| invalid("invalid storage name"))?;
     let parent = path.parent().expect("storage entry has a parent");
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
-        let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
-        if let Ok(handle) = OpenOptions::new().read(true).custom_flags(flags).open(path)
-            && let Ok(actual) = fs::read_link(format!("/proc/self/fd/{}", handle.as_raw_fd()))
-            && actual.parent() == Some(parent)
-            && let Some(name) = actual.file_name().and_then(|name| name.to_str())
-        {
-            return Ok(name.to_owned());
-        }
-    }
     let mut alias = None;
     for entry in fs::read_dir(parent).map_err(io)? {
         let entry = entry.map_err(io)?;
         if entry.file_name() == name {
             return Ok(name.to_owned());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirEntryExt, MetadataExt};
+            if entry.ino() != 0 && entry.ino() != identity.ino() {
+                continue;
+            }
         }
         if let Some(metadata) = optional(fs::symlink_metadata(entry.path()))?
             && entry_id(&metadata) == entry_id(identity)

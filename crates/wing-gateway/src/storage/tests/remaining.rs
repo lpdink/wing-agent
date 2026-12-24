@@ -978,3 +978,83 @@ async fn two_sided_presence_uses_real_directories_and_restore_preserves_corrupt_
     assert!(live.is_dir());
     storage.shutdown.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn native_name_aliases_share_the_file_generation_and_reservation() {
+    let (root, mut paths, storage, _token) = fixture().await;
+    storage.shutdown.shutdown().await.unwrap();
+    let alias_root = std::env::var_os("WING_STORAGE_TEST_NATIVE_ALIAS_ROOT");
+    paths.sessions = alias_root
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.path().join("alias-sessions"));
+    let storage = open(paths.clone(), CancellationToken::new()).await.unwrap();
+    let token = CancellationToken::new();
+    let actual = "NativeCase";
+    let alias = "nativecase";
+    let staged = storage
+        .begin_fork(SessionBackend::File, actual, &token)
+        .await
+        .unwrap();
+    let has_alias = paths
+        .sessions
+        .join(".fork-staging/names")
+        .join(alias)
+        .is_dir();
+    if alias_root.is_some() {
+        assert!(has_alias, "the alias fixture must resolve both spellings");
+    }
+    if has_alias {
+        assert!(
+            storage
+                .begin_fork(SessionBackend::Memory, alias, &token)
+                .await
+                .is_err()
+        );
+        assert!(storage.file.claim(alias, &token).await.is_err());
+    }
+    staged
+        .save_metadata(metadata("native"), &token)
+        .await
+        .unwrap();
+    staged
+        .history
+        .append(vec![row("native value")], &token)
+        .await
+        .unwrap();
+    let entry = staged.publish(&token).await.unwrap();
+    if has_alias {
+        let resolved = storage.file.resolve(alias, &token).await.unwrap().unwrap();
+        assert_eq!(resolved.id, actual);
+        assert_eq!(resolved.generation, entry.generation);
+        let claim = storage.file.claim(alias, &token).await.unwrap();
+        assert_eq!(
+            (claim.id.as_str(), claim.generation),
+            (actual, entry.generation)
+        );
+        assert!(storage.memory.claim(alias, &token).await.is_err());
+        let mut snapshot = storage
+            .history
+            .open_reader(alias, &token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            snapshot.read(256, 4, &token).await.unwrap().lines[0].record,
+            Some(row("native value"))
+        );
+        storage.file.archive(alias, &token).await.unwrap();
+        let archive = storage.file.resolve(alias, &token).await.unwrap().unwrap();
+        assert_eq!(archive.id, actual);
+        assert_eq!(archive.area, StorageArea::Archived);
+        storage.file.restore(alias, &token).await.unwrap();
+        let recovered = storage.file.resolve(alias, &token).await.unwrap().unwrap();
+        assert_eq!(recovered.id, actual);
+        assert_ne!(recovered.generation, entry.generation);
+    } else {
+        assert!(storage.file.resolve(alias, &token).await.unwrap().is_none());
+        let sibling = storage.file.claim(alias, &token).await.unwrap();
+        assert_ne!(sibling.generation, entry.generation);
+    }
+    storage.shutdown.shutdown().await.unwrap();
+}

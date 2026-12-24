@@ -1618,12 +1618,15 @@ async fn resolve_and_history_open_are_stable_during_archive_moves() {
         .unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
         let move_sessions = async {
+            let started = std::time::Instant::now();
             for _ in 0..300 {
                 storage.file.archive("moving", &cancel).await.unwrap();
                 storage.file.restore("moving", &cancel).await.unwrap();
             }
+            eprintln!("300 archive/restore pairs: {:?}", started.elapsed());
         };
         let resolve = async {
+            let started = std::time::Instant::now();
             for _ in 0..600 {
                 assert_eq!(
                     storage
@@ -1644,6 +1647,7 @@ async fn resolve_and_history_open_are_stable_during_archive_moves() {
                         .is_some()
                 );
             }
+            eprintln!("600 resolve/open_reader pairs: {:?}", started.elapsed());
         };
         tokio::join!(move_sessions, resolve);
     })

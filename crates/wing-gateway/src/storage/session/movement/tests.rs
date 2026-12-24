@@ -542,3 +542,105 @@ async fn trace_never_turns_a_move_receipt_with_missing_placement_into_absence() 
     storage.cancel_move(&ticket, &cancel).await.unwrap();
     storage.shutdown.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn readers_wait_for_a_placed_move_to_confirm_and_keep_the_old_snapshot() {
+    use std::{sync::mpsc, time::Duration};
+    let (_tmp, paths, storage, cancel) = fixture().await;
+    let id = "cut-moving";
+    let first = storage.file.claim(id, &cancel).await.unwrap();
+    let log = storage.file.open_log(&first, &cancel).await.unwrap();
+    let saved =
+        serde_json::from_value(json!({"uuid":"saved","role":"user","content":"saved"})).unwrap();
+    log.append(vec![saved], &cancel).await.unwrap();
+    let mut before = log.records(cancel.clone()).await.unwrap();
+    let receipt = storage
+        .begin_move(&first, MoveDirection::Archive, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(paths.sessions.join(id).is_dir());
+    assert!(!paths.sessions.join(".archive").join(id).exists());
+    assert!(
+        storage
+            .history
+            .open_reader(id, &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let (entered, placed) = tokio::sync::oneshot::channel();
+    let (release, gate) = mpsc::channel();
+    let store = storage.file_backend.clone();
+    let ticket = receipt.clone();
+    let command = cancel.clone();
+    let moving = tokio::spawn(async move {
+        let owner = store.clone();
+        store
+            .at_move(id, &command.clone(), move |state| {
+                let entered = Cell::new(Some(entered));
+                owner.settle_disk_with(&ticket, state, &command, |path| {
+                    if let Some(entered) = entered.take() {
+                        entered.send(()).unwrap();
+                        gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
+                    disk::sync_directory(path)
+                })
+            })
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), placed)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(paths.sessions.join(".archive").join(id).is_dir());
+    assert!(!paths.sessions.join(id).exists());
+    let mut reading = Box::pin(storage.history.open_reader(id, &cancel));
+    assert!(futures_util::poll!(&mut reading).is_pending());
+    let aborted = CancellationToken::new();
+    let mut drop_reader = Box::pin(storage.history.open_reader(id, &aborted));
+    assert!(futures_util::poll!(&mut drop_reader).is_pending());
+    aborted.cancel();
+    assert_eq!(drop_reader.await.err().unwrap().kind, ErrorKind::Cancelled);
+    assert_eq!(before.try_next().await.unwrap().unwrap()["uuid"], "saved");
+    assert!(before.try_next().await.unwrap().is_none());
+    let different = storage
+        .file
+        .claim("independent-cut", &cancel)
+        .await
+        .unwrap();
+    storage
+        .file
+        .save_metadata(&different, meta(), &cancel)
+        .await
+        .unwrap();
+    assert!(futures_util::poll!(&mut reading).is_pending());
+    release.send(()).unwrap();
+    let archived = moving.await.unwrap().unwrap();
+    let mut reader = reading.await.unwrap().unwrap();
+    assert_eq!(
+        reader.read(1024, 1, &cancel).await.unwrap().lines[0]
+            .record
+            .as_ref()
+            .unwrap()["uuid"],
+        "saved"
+    );
+    assert!(
+        storage
+            .settle_move(&receipt, &cancel)
+            .await
+            .unwrap()
+            .index_updated
+    );
+    assert!(storage.acknowledge_move(&receipt, &cancel).await.unwrap());
+    assert!(storage.pending_move(id, &cancel).await.unwrap().is_none());
+    assert_ne!(archived.generation, first.generation);
+    assert_eq!(
+        log.append(vec![crate::boundary::Document::new()], &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::SessionArchived
+    );
+    storage.shutdown.shutdown().await.unwrap();
+}
