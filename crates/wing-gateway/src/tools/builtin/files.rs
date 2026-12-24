@@ -531,6 +531,56 @@ fn special_write(
     id: &str,
     cancel: &CancellationToken,
 ) -> ToolResult<Mutation> {
+    use std::os::unix::fs::FileTypeExt;
+
+    if text.len() > MUTATION_MAX {
+        return Err(rejected("write: content exceeds 16 MiB"));
+    }
+    if !expected.file_type().is_fifo() {
+        return write_special_descriptor(path, target, expected, text, id, cancel);
+    }
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .spawn_scoped(scope, || {
+                isolate_fifo_descriptors().map_err(|error| write_error(path, &error))?;
+                write_special_descriptor(path, target, expected, text, id, cancel)
+            })
+            .map_err(|error| write_error(path, &error))?
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn isolate_fifo_descriptors() -> io::Result<()> {
+    // An unrelated fork can inherit a CLOEXEC writer until its exec completes.
+    // Detach this short-lived thread's fd table before opening the writer.
+    let result = unsafe { libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_UNSHARE as i32) };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if !matches!(
+        error.raw_os_error(),
+        Some(libc::ENOSYS | libc::EINVAL | libc::EPERM)
+    ) {
+        return Err(error);
+    }
+    if unsafe { libc::unshare(libc::CLONE_FILES) } == 0 {
+        return Ok(());
+    }
+    Err(io::Error::last_os_error())
+}
+
+#[cfg(target_os = "linux")]
+fn write_special_descriptor(
+    path: &Path,
+    target: &Path,
+    expected: &Metadata,
+    text: &str,
+    id: &str,
+    cancel: &CancellationToken,
+) -> ToolResult<Mutation> {
     use std::os::{
         fd::AsRawFd,
         unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
@@ -539,9 +589,6 @@ fn special_write(
 
     const WAIT: Duration = Duration::from_secs(1);
     const RETRY: Duration = Duration::from_millis(5);
-    if text.len() > MUTATION_MAX {
-        return Err(rejected("write: content exceeds 16 MiB"));
-    }
     let error = |error: io::Error| write_error(path, &error);
     let pinned = OpenOptions::new()
         .read(true)
@@ -566,7 +613,7 @@ fn special_write(
             path.display()
         )));
     }
-    let descriptor = format!("/proc/self/fd/{}", pinned.as_raw_fd());
+    let descriptor = format!("/proc/thread-self/fd/{}", pinned.as_raw_fd());
     let deadline = Instant::now() + WAIT;
     let mut file = loop {
         check_cancel(cancel)?;

@@ -7,6 +7,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 pub(super) enum Members {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Session(i32),
+    #[cfg(target_os = "linux")]
+    SessionLeaderGroup(i32),
     Group(i32),
 }
 
@@ -15,6 +17,8 @@ impl Members {
         match self {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Session(sid) => (unsafe { libc::getsid(pid) }) == sid,
+            #[cfg(target_os = "linux")]
+            Self::SessionLeaderGroup(pgid) => (unsafe { libc::getpgid(pid) }) == pgid,
             Self::Group(pgid) => (unsafe { libc::getpgid(pid) }) == pgid,
         }
     }
@@ -114,13 +118,14 @@ fn parse_fork_count(stat: &str) -> io::Result<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn verify_proc_view() -> io::Result<()> {
+fn verify_proc_view() -> io::Result<std::fs::File> {
     let status = std::fs::read_to_string("/proc/self/status")?;
     verify_pid_namespace(&status, std::process::id())?;
     let proc_root = std::fs::File::open("/proc")?;
     let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", proc_root.as_raw_fd()))?;
     let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
-    verify_proc_mount(&fdinfo, &mounts)
+    verify_proc_mount(&fdinfo, &mounts)?;
+    Ok(proc_root)
 }
 
 #[cfg(target_os = "linux")]
@@ -183,7 +188,7 @@ pub(super) fn verify_membership(owner: Members) -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn scan_members(owner: Members, signal: Option<i32>) -> io::Result<Scan> {
-    verify_proc_view()?;
+    let proc_root = verify_proc_view()?;
     // Taking a second fork count prevents a parent exit from hiding a newly born child.
     let generation = fork_count()?;
     let mut live = 0;
@@ -203,8 +208,21 @@ fn scan_members(owner: Members, signal: Option<i32>) -> io::Result<Scan> {
         }
         live += 1;
     }
-    confirm_empty(live, generation, fork_count)
+    let scan = confirm_empty(live, generation, fork_count)?;
+    let session = match owner {
+        Members::Session(id) | Members::SessionLeaderGroup(id) => id,
+        Members::Group(_) => return Ok(scan),
+    };
+    if matches!(scan, Scan::Changed)
+        && linux_witness::empty_session(proc_root, session).unwrap_or(false)
+    {
+        return Ok(Scan::Count(0));
+    }
+    Ok(scan)
 }
+
+#[cfg(target_os = "linux")]
+mod linux_witness;
 
 #[cfg(target_os = "linux")]
 fn linux_member(pid: i32, owner: Members) -> io::Result<bool> {
@@ -223,24 +241,34 @@ fn linux_member(pid: i32, owner: Members) -> io::Result<bool> {
 
 #[cfg(target_os = "linux")]
 pub(super) fn linux_stat_member(stat: &[u8], owner: Members) -> io::Result<bool> {
-    let end = stat
-        .iter()
-        .rposition(|&byte| byte == b')')
-        .ok_or_else(bad_stat)?;
-    let mut fields = stat[end + 1..]
-        .split(|byte| byte.is_ascii_whitespace())
-        .filter(|field| !field.is_empty());
+    let mut fields = proc_stat_fields(stat)?;
     let state = fields.next().ok_or_else(bad_stat)?;
     let (position, leader) = match owner {
-        Members::Group(id) => (1, id),
+        Members::Group(id) | Members::SessionLeaderGroup(id) => (1, id),
         Members::Session(id) => (2, id),
     };
     let member = proc_number(fields.clone().nth(position))?;
     if member != leader {
         return Ok(false);
     }
+    proc_stat_live(state, fields.nth(16))
+}
+
+#[cfg(target_os = "linux")]
+fn proc_stat_fields(stat: &[u8]) -> io::Result<impl Iterator<Item = &[u8]> + Clone> {
+    let end = stat
+        .iter()
+        .rposition(|&byte| byte == b')')
+        .ok_or_else(bad_stat)?;
+    Ok(stat[end + 1..]
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|field| !field.is_empty()))
+}
+
+#[cfg(target_os = "linux")]
+fn proc_stat_live(state: &[u8], threads: Option<&[u8]>) -> io::Result<bool> {
     // A dead thread-group leader can still have live threads in the applicable process group.
-    Ok(!matches!(state, b"Z" | b"X" | b"x") || proc_number(fields.nth(16))? > 1)
+    Ok(!matches!(state, b"Z" | b"X" | b"x") || proc_number(threads)? > 1)
 }
 
 #[cfg(target_os = "linux")]
@@ -300,6 +328,8 @@ pub(super) struct Group {
     id: i32,
     #[cfg(target_os = "linux")]
     handle: Option<OwnedFd>,
+    #[cfg(target_os = "linux")]
+    session_leader: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -307,12 +337,20 @@ const PIDFD_SIGNAL_PROCESS_GROUP: u32 = 1 << 2;
 
 impl Group {
     pub(super) fn new(id: i32) -> Self {
+        #[cfg(target_os = "linux")]
+        let handle = pidfd(id)
+            .ok()
+            .filter(|handle| signal_fd(handle, 0, PIDFD_SIGNAL_PROCESS_GROUP).is_ok());
+        #[cfg(target_os = "linux")]
+        let session_leader = handle.as_ref().is_some_and(|handle| {
+            (unsafe { libc::getsid(id) }) == id && signal_fd(handle, 0, 0).unwrap_or(false)
+        });
         Self {
             id,
             #[cfg(target_os = "linux")]
-            handle: pidfd(id)
-                .ok()
-                .filter(|handle| signal_fd(handle, 0, PIDFD_SIGNAL_PROCESS_GROUP).is_ok()),
+            handle,
+            #[cfg(target_os = "linux")]
+            session_leader,
         }
     }
 
@@ -342,7 +380,12 @@ impl Group {
             if !signal_fd(handle, 0, PIDFD_SIGNAL_PROCESS_GROUP)? {
                 return Ok(true);
             }
-            let census = live_members(Members::Group(self.id), None).await;
+            let owner = if self.session_leader {
+                Members::SessionLeaderGroup(self.id)
+            } else {
+                Members::Group(self.id)
+            };
+            let census = live_members(owner, None).await;
             if !signal_fd(handle, 0, PIDFD_SIGNAL_PROCESS_GROUP)? {
                 return Ok(true);
             }

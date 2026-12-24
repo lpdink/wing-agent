@@ -273,3 +273,72 @@ fn abandoned_write_preserves_an_external_file_in_a_staged_directory() {
         b"external revision"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unrelated_fork_cannot_inherit_a_private_fifo_writer() {
+    use nix::{sys::stat::Mode, unistd::mkfifo};
+    use std::{
+        os::{
+            fd::AsRawFd,
+            unix::{
+                fs::{MetadataExt, OpenOptionsExt},
+                process::CommandExt,
+            },
+        },
+        process::Command,
+        sync::mpsc,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let fifo = directory.path().join("fifo");
+    mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+    let mut reader = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo)
+        .unwrap();
+    std::thread::scope(|scope| {
+        let (ready, writer) = mpsc::channel();
+        let (release, finish) = mpsc::channel::<()>();
+        let fifo = &fifo;
+        let thread = scope.spawn(move || {
+            isolate_fifo_descriptors().unwrap();
+            let mut file = OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(fifo)
+                .unwrap();
+            file.write_all(b"marker").unwrap();
+            ready.send(file.as_raw_fd()).unwrap();
+            let _ = finish.recv();
+        });
+        let descriptor = writer.recv().unwrap();
+        let expected = reader.metadata().unwrap();
+        let (device, inode) = (expected.dev(), expected.ino());
+        let mut command = Command::new("/bin/true");
+        unsafe {
+            command.pre_exec(move || {
+                let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+                if libc::fstat(descriptor, stat.as_mut_ptr()) == 0 {
+                    let stat = stat.assume_init();
+                    let flags = libc::fcntl(descriptor, libc::F_GETFL);
+                    if (stat.st_dev, stat.st_ino) == (device, inode)
+                        && flags >= 0
+                        && flags & libc::O_ACCMODE == libc::O_WRONLY
+                    {
+                        return Err(io::Error::from_raw_os_error(libc::EBUSY));
+                    }
+                }
+                Ok(())
+            });
+        }
+        let status = command.status();
+        drop(release);
+        thread.join().unwrap();
+        assert!(status.unwrap().success());
+    });
+    let mut contents = Vec::new();
+    reader.read_to_end(&mut contents).unwrap();
+    assert_eq!(contents, b"marker");
+}

@@ -51,7 +51,11 @@ async fn fallback_group_census_and_signals_stay_with_the_original_group() {
     command.arg("10").process_group(0).kill_on_drop(true);
     let mut child = command.spawn().unwrap();
     let id = child.id().unwrap() as i32;
-    let group = Group { id, handle: None };
+    let group = Group {
+        id,
+        handle: None,
+        session_leader: false,
+    };
     assert!(!group.is_empty().await.unwrap());
     group.signal(libc::SIGTERM).unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {

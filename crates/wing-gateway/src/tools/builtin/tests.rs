@@ -230,7 +230,11 @@ impl SpillStore for Spills {
             .prefix("spill-")
             .suffix(".txt")
             .tempfile_in(&self.path)
-            .unwrap()
+            .map_err(|io| {
+                let mut error = GatewayError::new(ErrorKind::Unavailable, io.to_string());
+                error.source = Some(io.into());
+                error
+            })?
             .into_parts();
         Ok(Box::new(Spill {
             path,
@@ -3402,4 +3406,28 @@ async fn public_write_rechecks_a_symlink_after_awaiting_the_resolved_path_lock()
     assert_eq!(std::fs::read(first).unwrap(), b"first revision");
     assert_eq!(std::fs::read(link).unwrap(), b"external retarget");
     assert!(rig.ports.facts.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_bash_spill_preserves_the_public_truncation_marker_and_kept_output() {
+    let rig = Rig::new(
+        json!({"tool_result_truncate":{"max_length":8,"keep_chars":4}}),
+        Ports::default(),
+    );
+    std::fs::remove_dir(&rig.spills.path).unwrap();
+    std::fs::write(&rig.spills.path, b"blocks spill creation").unwrap();
+    let result = rig
+        .call("Bash", json!({"command":"printf '0123456789abcdef'"}))
+        .await;
+    let (_, body) = result.content.split_once('\n').unwrap();
+    assert!(result.success);
+    assert_eq!(
+        body,
+        "0123\n... [truncated, original length: 16 chars, full result could not be saved to disk.]\ncdef"
+    );
+    assert_eq!(
+        std::fs::read(&rig.spills.path).unwrap(),
+        b"blocks spill creation"
+    );
 }
