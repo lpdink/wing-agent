@@ -185,7 +185,10 @@ impl Core {
                         match wake.rollback_archive_cutoff(receipt, &recovery).await {
                             Ok(None) => {
                                 self.cancel_prepared_move(storage, wake, receipt, None, &recovery)
-                                    .await?
+                                    .await?;
+                                if failure.kind == ErrorKind::TimedOut {
+                                    return Err(error(ErrorKind::Unavailable, failure.detail));
+                                }
                             }
                             Ok(Some(_)) => (),
                             Err(err) => {
