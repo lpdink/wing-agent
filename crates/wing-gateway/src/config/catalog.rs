@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Number, Value, json};
 
 use super::{
     input::{YamlKey, YamlMap, YamlValue},
@@ -382,6 +382,9 @@ impl Node {
                 }
             }
             Kind::Bool => boolean(value, path == "memory.index_history")?.into(),
+            Kind::Int if matches!(self.key.as_str(), "max_connections" | "max_tokens") => {
+                Value::Number(wide_provider_integer(value)?)
+            }
             Kind::Int => integer(value)?.into(),
             Kind::Float => number(value, path == "memory.dream_idle_seconds")?.into(),
             Kind::Str | Kind::Secret | Kind::Enum => {
@@ -571,6 +574,38 @@ pub(super) fn integer(value: &Value) -> Option<i64> {
         .or_else(|| {
             let f = number(value, false)?;
             (f.fract() == 0.0 && f >= i64::MIN as f64 && f < -(i64::MIN as f64)).then_some(f as i64)
+        })
+}
+
+fn wide_provider_integer(value: &Value) -> Option<Number> {
+    if let Some(text) = value.as_str() {
+        let text = text.trim();
+        let (whole, fraction) = text.split_once('.').unwrap_or((text, "0"));
+        let digits = whole.strip_prefix(['+', '-']).unwrap_or(whole);
+        if fraction.is_empty()
+            || !fraction.bytes().all(|byte| byte == b'0')
+            || !digits
+                .split('_')
+                .all(|group| !group.is_empty() && group.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            return None;
+        }
+        let decimal = whole.replace('_', "");
+        return decimal
+            .parse::<i64>()
+            .map(Number::from)
+            .or_else(|_| decimal.parse::<u64>().map(Number::from))
+            .ok();
+    }
+    // Integer literals keep their unsigned representation. Float coercion keeps Pydantic's signed range.
+    value
+        .as_u64()
+        .map(Number::from)
+        .or_else(|| value.as_i64().map(Number::from))
+        .or_else(|| {
+            let float = number(value, false)?;
+            (float.fract() == 0.0 && float.abs() < -(i64::MIN as f64))
+                .then(|| Number::from(float as i64))
         })
 }
 

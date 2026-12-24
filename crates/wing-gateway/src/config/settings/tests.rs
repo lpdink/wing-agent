@@ -1407,3 +1407,98 @@ async fn settings_delete_visible_options_and_keep_masks_until_the_url_is_edited(
     }
     sandbox.config.drain_runtime().await.unwrap();
 }
+
+#[tokio::test]
+async fn provider_wide_integers_round_trip_through_settings_and_runtime_reload() {
+    let sandbox = Sandbox::new(MINIMAL);
+    install(&sandbox, Arc::new(Recorder::default())).await;
+    let router = super::super::routes(sandbox.config.clone(), Arc::new(NoTools));
+    let options = || sandbox.config.current().unwrap().provider("probe").unwrap();
+    assert_eq!(options().options["max_connections"], 2000);
+
+    for (value, expected) in [
+        (Value::Null, Value::Null),
+        (json!(1), json!(1)),
+        (json!(1_u64 << 63), json!(1_u64 << 63)),
+        (json!(u64::MAX), json!(u64::MAX)),
+        (json!("+18_446_744_073_709_551_615.00"), json!(u64::MAX)),
+    ] {
+        let view = get(&router, "get").await;
+        let mut document = view["values"].clone();
+        document["providers"][0]["max_connections"] = value.clone();
+        document["providers"][0]["max_tokens"] = json!(u64::MAX);
+        let before = fs::read(&sandbox.path).unwrap();
+        let saved = set(&router, &view["fingerprint"], &document).await;
+        assert_eq!(saved["ok"], true, "{saved}");
+        assert_eq!(saved["reload"]["ok"], true, "{saved}");
+        assert_eq!(fs::read(sandbox.backup()).unwrap(), before);
+        assert_eq!(
+            parsed(&sandbox.path)["providers"][0]["max_connections"],
+            value
+        );
+        assert_eq!(
+            get(&router, "get").await["fingerprint"],
+            saved["fingerprint"]
+        );
+        assert_eq!(options().options["max_connections"], expected);
+        assert_eq!(options().options["max_tokens"].as_u64(), Some(u64::MAX));
+        let (status, report) = post(&router, "/api/system/reload", json!({})).await;
+        assert_eq!(status, 200);
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(options().options["max_connections"], expected);
+    }
+
+    let current = get(&router, "get").await;
+    let mut document = current["values"].clone();
+    let before = fs::read(&sandbox.path).unwrap();
+    let backup = fs::read(sandbox.backup()).unwrap();
+    for value in [
+        json!(0),
+        json!(-1),
+        json!("9223372036854775808.01"),
+        json!("18446744073709551616"),
+        json!("1e2"),
+    ] {
+        document["providers"][0]["max_connections"] = value;
+        let rejected = set(&router, &current["fingerprint"], &document).await;
+        assert_eq!(rejected["ok"], false, "{rejected}");
+        assert_eq!(
+            rejected["problems"][0]["path"],
+            "providers[0].max_connections"
+        );
+    }
+    document["providers"][0]["max_connections"] = json!("wide-placeholder");
+    let body = json!({"base":current["fingerprint"],"document":document})
+        .to_string()
+        .replace("\"wide-placeholder\"", "18446744073709551616");
+    let (status, rejected) = request(
+        &router,
+        "POST",
+        "/api/settings/set",
+        Some("application/json"),
+        body,
+    )
+    .await;
+    assert_eq!(status, 200, "{rejected}");
+    assert_eq!(rejected["ok"], false, "{rejected}");
+    document["providers"][0]["max_connections"] = json!(u64::MAX);
+    document["providers"][0]["max_tokens"] = json!("wide-placeholder");
+    let body = json!({"base":current["fingerprint"],"document":document})
+        .to_string()
+        .replace("\"wide-placeholder\"", "-9223372036854775809");
+    let (status, rejected) = request(
+        &router,
+        "POST",
+        "/api/settings/set",
+        Some("application/json"),
+        body,
+    )
+    .await;
+    assert_eq!(status, 200, "{rejected}");
+    assert_eq!(rejected["ok"], false, "{rejected}");
+    assert_eq!(rejected["problems"][0]["path"], "providers[0].max_tokens");
+    assert_eq!(fs::read(&sandbox.path).unwrap(), before);
+    assert_eq!(fs::read(sandbox.backup()).unwrap(), backup);
+    assert_eq!(options().options["max_connections"], json!(u64::MAX));
+    sandbox.config.drain_runtime().await.unwrap();
+}
