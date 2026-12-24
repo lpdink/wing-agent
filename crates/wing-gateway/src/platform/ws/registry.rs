@@ -16,15 +16,16 @@ use uuid::Uuid;
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, Result, ResultStream, Shutdown,
     event::{
-        Audience, Connection, ConnectionKey, ConnectionRegistry, Event, EventSink,
-        EventSubscription,
+        Audience, Connection, ConnectionKey, ConnectionRegistry, DELIVERY_FENCE, DeliveryFence,
+        Event, EventSink, EventSubscription,
     },
     tools::{RemoteWrite, ToolHostWriter, ToolHosts},
 };
 
 use super::{
     Limits,
-    queue::{Budget, Outbox, Pending, QueuedPayload, Receipt},
+    delivery::Deliveries,
+    queue::{Budget, Outbox, Pending, Pressure, ProcessOutput, QueuedPayload, Receipt},
     wire::{Payload, opaque_id},
 };
 
@@ -101,7 +102,8 @@ pub struct Registry {
     jobs: TaskTracker,
     recycled: Arc<Recycled>,
     limits: Limits,
-    output: Arc<Budget>,
+    pub(super) output: Arc<ProcessOutput>,
+    deliveries: Arc<Deliveries>,
     pub(super) input: Arc<Budget>,
 }
 
@@ -115,7 +117,8 @@ impl Registry {
             jobs: TaskTracker::new(),
             recycled: Arc::default(),
             limits,
-            output: Budget::new(0, limits.global_outbound_bytes),
+            output: ProcessOutput::new(limits.global_outbound_bytes, limits.connections),
+            deliveries: Arc::default(),
             input: Budget::new(0, limits.global_inbound_bytes),
         }
     }
@@ -158,6 +161,7 @@ impl Registry {
             subscription_state: Mutex::default(),
             subscriptions,
             outbox,
+            deliveries: self.deliveries.clone(),
             outbound_bytes: self.limits.outbound_bytes,
         });
         entries.clients.insert(client_id, client.clone());
@@ -252,13 +256,13 @@ impl Registry {
             && let Err(error) = client.outbox.push_initial(batch)
         {
             cancel.cancel();
-            return Err(
-                if error.kind == ErrorKind::Overloaded || client.closed.is_cancelled() {
-                    client.recycle_subscription()
-                } else {
-                    error
-                },
-            );
+            return Err(match error {
+                Pressure::Connection => client.recycle_subscription(),
+                Pressure::Closed => {
+                    GatewayError::new(ErrorKind::InvalidInput, "client not connected")
+                }
+                Pressure::Process => error.gateway(),
+            });
         }
         if let Some(old) = bindings.sessions.insert(session_id, cancel) {
             old.cancel();
@@ -314,6 +318,7 @@ impl Shutdown for Registry {
             client.stop(SHUTDOWN);
         }
         self.jobs.wait().await;
+        self.deliveries.clear();
         Ok(())
     }
 }
@@ -404,6 +409,45 @@ impl ConnectionRegistry for Registry {
 
     fn unbind_list_through(&self, key: &ConnectionKey, generation: u64) -> Result<()> {
         Registry::unbind_list_through(self, key, generation)
+    }
+
+    fn fence_delivery(
+        &self,
+        event: &mut Event,
+        recipients: &[ConnectionKey],
+        deadline: tokio::time::Instant,
+    ) -> Result<DeliveryFence> {
+        let entries = self.entries.lock().unwrap();
+        if !entries.open || recipients.len() > self.limits.connections {
+            return Err(GatewayError::new(
+                ErrorKind::Unavailable,
+                "invalid WebSocket delivery recipients",
+            ));
+        }
+        let clients = recipients
+            .iter()
+            .map(|key| {
+                entries
+                    .clients
+                    .get(&key.client_id)
+                    .filter(|client| {
+                        client.key == *key && client.visible() && client.list_token.is_some()
+                    })
+                    .cloned()
+                    .ok_or_else(|| {
+                        GatewayError::new(
+                            ErrorKind::Unavailable,
+                            "WebSocket delivery recipient disconnected",
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if clients.is_empty() {
+            return Ok(Box::pin(async { Ok(()) }));
+        }
+        let (id, wait) = self.deliveries.register(clients, deadline)?;
+        event.fields.insert(DELIVERY_FENCE.into(), id.into());
+        Ok(wait)
     }
 
     fn unbind_session(&self, key: &ConnectionKey, session_id: &str) {
@@ -542,6 +586,7 @@ pub(super) struct Client {
     subscription_state: Mutex<Bindings>,
     subscriptions: mpsc::Sender<Subscription>,
     outbox: Outbox,
+    deliveries: Arc<Deliveries>,
     outbound_bytes: usize,
 }
 
@@ -632,12 +677,17 @@ impl Client {
         receipt: Option<Receipt>,
     ) -> Result<()> {
         self.check_live(ErrorKind::Unavailable)?;
+        let delivery = payload
+            .payload
+            .delivery_id()
+            .and_then(|id| self.deliveries.take(id, &self.key));
         self.outbox
-            .push(payload, bytes, receipt)
-            .inspect_err(|error| {
-                if error.kind == ErrorKind::Overloaded {
+            .push(payload, bytes, receipt, delivery)
+            .map_err(|error| {
+                if matches!(error, Pressure::Connection) {
                     self.stop(SLOW);
                 }
+                error.gateway()
             })
     }
 
@@ -649,6 +699,33 @@ impl Client {
         }
         let bytes = bytes.inspect_err(|_| self.stop(SLOW))?;
         self.push(QueuedPayload::new(payload), bytes, None)
+    }
+
+    pub(super) fn retire_session(
+        &self,
+        cancel: &CancellationToken,
+        session_id: &str,
+        request_id: String,
+    ) {
+        let mut bindings = self.subscription_state.lock().unwrap();
+        if !cancel.is_cancelled() {
+            let context = crate::boundary::message::RequestContext {
+                session_id: session_id.into(),
+                request_id,
+                client_id: None,
+            };
+            let notice = super::wire::error_frame(
+                Some(&context),
+                503,
+                "session subscription ended: gateway output capacity exhausted".into(),
+            );
+            if let Err(error) = self.send(notice) {
+                tracing::warn!(kind = ?error.kind, %session_id, "WebSocket subscription overflow notice was rejected");
+            }
+            if let Some(cancel) = bindings.sessions.remove(session_id) {
+                cancel.cancel();
+            }
+        }
     }
 
     pub(super) fn fail_subscription(&self, cancel: &CancellationToken, close: Close) {

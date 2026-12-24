@@ -1,10 +1,11 @@
 use std::{
+    collections::HashMap,
     fmt::Write as _,
     io,
     net::SocketAddr,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
@@ -30,9 +31,9 @@ use hyper_util::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
-    sync::{OwnedSemaphorePermit, Semaphore},
-    task::JoinSet,
-    time::{Instant, Sleep, sleep, timeout_at},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore},
+    task::{Id, JoinSet},
+    time::{Instant, Sleep, sleep, sleep_until, timeout_at},
 };
 use tokio_util::{
     sync::{CancellationToken, WaitForCancellationFutureOwned},
@@ -41,6 +42,10 @@ use tokio_util::{
 
 use super::ws::UpgradeOwner;
 
+// Extra sockets classify one request when the normal budget is occupied.
+const CONTROL_SOCKETS: usize = 16;
+const CLASSIFY_TIMEOUT: Duration = Duration::from_secs(2);
+const PRESSURE_IDLE: Duration = Duration::from_secs(1);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
@@ -70,6 +75,7 @@ impl Default for ConnectionLimits {
 pub(super) struct TransportCounts {
     connections: AtomicUsize,
     refused: AtomicU64,
+    reclaimed: AtomicU64,
     headers: AtomicU64,
     body: AtomicU64,
     writes: AtomicU64,
@@ -82,6 +88,11 @@ impl TransportCounts {
             "# TYPE wing_http_connections gauge\nwing_http_connections {}\n# TYPE wing_http_admission_rejections_total counter\nwing_http_admission_rejections_total {}\n# TYPE wing_http_transport_timeouts_total counter",
             self.connections.load(Ordering::Relaxed),
             self.refused.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            output,
+            "# TYPE wing_http_pressure_reclaims_total counter\nwing_http_pressure_reclaims_total {}",
+            self.reclaimed.load(Ordering::Relaxed)
         );
         for (phase, count) in [
             ("headers", &self.headers),
@@ -97,11 +108,14 @@ impl TransportCounts {
     }
 }
 
-struct OpenConnection<'a>(&'a AtomicUsize);
+struct OpenConnection {
+    counts: Arc<TransportCounts>,
+    _socket: OwnedSemaphorePermit,
+}
 
-impl Drop for OpenConnection<'_> {
+impl Drop for OpenConnection {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.counts.connections.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -163,10 +177,14 @@ async fn serve_owned(
     limits: ConnectionLimits,
     begin_shutdown: impl FnOnce(),
 ) -> io::Result<()> {
+    let normal = Arc::new(Semaphore::new(limits.http));
+    let socket_cap = limits.http + CONTROL_SOCKETS;
+    let sockets = Arc::new(Semaphore::new(socket_cap));
     let router = router
         .layer(Extension(ListenerAddress(listener.local_addr()?)))
         .layer(middleware::from_fn_with_state(
             Ingress {
+                normal: normal.clone(),
                 data: Arc::new(Semaphore::new(limits.data.min(limits.http))),
                 feedback: Arc::new(Semaphore::new(8)),
                 stop: stop.clone(),
@@ -176,22 +194,38 @@ async fn serve_owned(
             admit,
         ));
     let mut connections = JoinSet::new();
+    let mut activity = HashMap::<Id, Arc<ConnectionActivity>>::new();
+    let changed = Arc::new(Notify::new());
     let upgrades = TaskTracker::new();
     let accepting = loop {
         tokio::select! {
             biased;
             () = stop.cancelled() => break Ok(()),
-            result = connections.join_next(), if !connections.is_empty() => {
-                if let Some(Err(error)) = result {
-                    break Err(io::Error::other(error));
+            result = connections.join_next_with_id(), if !connections.is_empty() => {
+                match result {
+                    Some(Ok((id, ()))) => { activity.remove(&id); }
+                    Some(Err(error)) => break Err(io::Error::other(error)),
+                    None => unreachable!("connection set is nonempty"),
                 }
             }
-            result = listener.accept(), if connections.len() < limits.http => match result {
-                Ok((socket, peer)) => {
-                    connections.spawn(serve_connection(socket, peer, router.clone(), stop.clone(), upgrades.clone(), limits.clone()));
+            accepted = async {
+                let slot = sockets.clone().acquire_owned().await.expect("open socket budget");
+                listener.accept().await.map(|(socket, peer)| (socket, peer, slot))
+            } => match accepted {
+                Ok((socket, peer, slot)) => {
+                    let progress = Arc::new(ConnectionActivity::new(changed.clone(), normal.clone().try_acquire_owned().ok()));
+                    limits.counts.connections.fetch_add(1, Ordering::Relaxed);
+                    let lifetime = OpenConnection { counts: limits.counts.clone(), _socket: slot };
+                    let job = connections.spawn(serve_connection(
+                        (socket, peer), router.clone(), stop.clone(), upgrades.clone(), limits.clone(), progress.clone(), lifetime,
+                    ));
+                    activity.insert(job.id(), progress);
                 }
                 Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset) => {},
                 Err(error) => break Err(error),
+            },
+            () = reclaim_under_pressure(&activity, &changed, limits.counts.connections.load(Ordering::Relaxed) == socket_cap), if normal.available_permits() == 0 => {
+                limits.counts.reclaimed.fetch_add(1, Ordering::Relaxed);
             }
         }
     };
@@ -234,39 +268,238 @@ async fn serve_owned(
     result
 }
 
+struct ConnectionActivity {
+    state: Mutex<Progress>,
+    changed: Arc<Notify>,
+    reclaim: CancellationToken,
+    output_changed: Notify,
+    reclaim_requested: AtomicBool,
+}
+
+struct Progress {
+    normal: Option<OwnedSemaphorePermit>,
+    admitted: bool,
+    request: bool,
+    read: Instant,
+    body_wait: Option<Instant>,
+    write_wait: Option<Instant>,
+}
+
+impl Progress {
+    fn idle_since(&self) -> Option<Instant> {
+        self.normal.as_ref()?;
+        self.write_wait
+            .or(self.body_wait)
+            .or((!self.request).then_some(self.read))
+    }
+}
+
+impl ConnectionActivity {
+    fn new(changed: Arc<Notify>, normal: Option<OwnedSemaphorePermit>) -> Self {
+        Self {
+            state: Mutex::new(Progress {
+                normal,
+                admitted: false,
+                request: false,
+                read: Instant::now(),
+                body_wait: None,
+                write_wait: None,
+            }),
+            changed,
+            reclaim: CancellationToken::new(),
+            output_changed: Notify::new(),
+            reclaim_requested: AtomicBool::new(false),
+        }
+    }
+
+    fn is_reserve(&self) -> bool {
+        self.state.lock().unwrap().normal.is_none()
+    }
+
+    async fn promote(&self, ingress: &Ingress) -> bool {
+        self.reclaim_requested.store(true, Ordering::Relaxed);
+        self.changed.notify_one();
+        let limit = tokio::time::sleep(CLASSIFY_TIMEOUT);
+        let promoted = tokio::select! {
+            permit = ingress.normal.clone().acquire_owned() => {
+                self.state.lock().unwrap().normal = Some(permit.expect("open normal socket budget"));
+                true
+            }
+            () = ingress.stop.cancelled() => false,
+            () = limit => false,
+        };
+        self.reclaim_requested.store(false, Ordering::Relaxed);
+        promoted
+    }
+
+    fn begin(self: &Arc<Self>) -> Option<ActiveHttpRequest> {
+        let mut state = self.state.lock().unwrap();
+        if self.reclaim.is_cancelled() {
+            return None;
+        }
+        state.admitted = true;
+        state.request = true;
+        Some(ActiveHttpRequest(self.clone()))
+    }
+
+    fn wait_for_io(&self, body: bool, waiting: bool) {
+        let mut state = self.state.lock().unwrap();
+        let field = if body {
+            &mut state.body_wait
+        } else {
+            &mut state.write_wait
+        };
+        if waiting && field.is_none() {
+            *field = Some(Instant::now());
+            self.changed.notify_one();
+            if !body {
+                self.output_changed.notify_one();
+            }
+        } else if !waiting && field.take().is_some() && !body {
+            self.output_changed.notify_one();
+        }
+    }
+
+    async fn stalled_output(&self) {
+        loop {
+            let deadline = self
+                .state
+                .lock()
+                .unwrap()
+                .write_wait
+                .map(|time| time + PRESSURE_IDLE);
+            if let Some(deadline) = deadline {
+                if deadline <= Instant::now() {
+                    return;
+                }
+                tokio::select! {
+                    () = self.output_changed.notified() => {},
+                    () = sleep_until(deadline) => {},
+                }
+            } else {
+                self.output_changed.notified().await;
+            }
+        }
+    }
+}
+
+struct ActiveHttpRequest(Arc<ConnectionActivity>);
+
+impl Drop for ActiveHttpRequest {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap();
+        state.request = false;
+        state.body_wait = None;
+        state.read = Instant::now();
+        self.0.changed.notify_one();
+    }
+}
+
+async fn reclaim_under_pressure(
+    connections: &HashMap<Id, Arc<ConnectionActivity>>,
+    changed: &Notify,
+    reserve_full: bool,
+) {
+    loop {
+        let waiter = connections
+            .values()
+            .find(|connection| connection.reclaim_requested.load(Ordering::Relaxed));
+        if waiter.is_none() && !reserve_full {
+            changed.notified().await;
+            continue;
+        }
+        // Wait for a reclaimed socket to actually leave before reclaiming another one.
+        if connections
+            .values()
+            .any(|connection| connection.reclaim.is_cancelled())
+        {
+            std::future::pending::<()>().await;
+        }
+        let next = connections
+            .values()
+            .filter_map(|connection| {
+                let since = connection.state.lock().unwrap().idle_since()?;
+                Some((since + PRESSURE_IDLE, connection))
+            })
+            .min_by_key(|(deadline, _)| *deadline);
+        if let Some((deadline, connection)) = next {
+            if deadline <= Instant::now() {
+                let state = connection.state.lock().unwrap();
+                if state
+                    .idle_since()
+                    .is_some_and(|since| since + PRESSURE_IDLE <= Instant::now())
+                {
+                    if let Some(waiter) = waiter {
+                        waiter.reclaim_requested.store(false, Ordering::Relaxed);
+                    }
+                    connection.reclaim.cancel();
+                    return;
+                }
+                continue;
+            }
+            tokio::select! {
+                () = changed.notified() => {},
+                () = sleep_until(deadline) => {},
+            }
+        } else {
+            changed.notified().await;
+        }
+    }
+}
+
 async fn serve_connection(
-    socket: TcpStream,
-    peer: SocketAddr,
+    (socket, peer): (TcpStream, SocketAddr),
     router: Router,
     stop: CancellationToken,
     upgrades: TaskTracker,
     limits: ConnectionLimits,
+    progress: Arc<ConnectionActivity>,
+    lifetime: OpenConnection,
 ) {
-    let count = &limits.counts.connections;
-    count.fetch_add(1, Ordering::Relaxed);
-    let _active = OpenConnection(count);
+    let reserve = progress.is_reserve();
     let upgrade = UpgradeOwner::new(stop.clone(), upgrades.clone());
     let router = router
         .layer(Extension(ConnectInfo(peer)))
-        .layer(Extension(upgrade.clone()));
+        .layer(Extension(upgrade.clone()))
+        .layer(Extension(progress.clone()));
     let upgraded = Arc::new(AtomicBool::new(false));
     let socket = WritingSocket {
         socket,
         upgraded: upgraded.clone(),
-        idle: IdleDeadline::new(limits.write_idle),
+        idle: IdleDeadline::new(if reserve {
+            limits.write_idle.min(CLASSIFY_TIMEOUT)
+        } else {
+            limits.write_idle
+        }),
+        _lifetime: lifetime,
         counts: limits.counts.clone(),
+        progress: progress.clone(),
     };
     let connection = http1::Builder::new()
         .timer(TokioTimer::new())
-        .header_read_timeout(limits.head)
+        .header_read_timeout(if reserve {
+            limits.head.min(CLASSIFY_TIMEOUT)
+        } else {
+            limits.head
+        })
+        .keep_alive(!reserve)
         .serve_connection(TokioIo::new(socket), TowerToHyperService::new(router))
         .with_upgrades();
     tokio::pin!(connection);
     let result = tokio::select! {
+        biased;
         result = &mut connection => result,
+        () = progress.reclaim.cancelled() => return,
         () = stop.cancelled() => {
+            if !progress.state.lock().unwrap().admitted {
+                return;
+            }
             connection.as_mut().graceful_shutdown();
-            connection.await
+            tokio::select! {
+                biased;
+                result = &mut connection => result,
+                () = progress.stalled_output() => return,
+            }
         }
     };
     if let Err(error) = result {
@@ -285,6 +518,7 @@ async fn serve_connection(
 
 #[derive(Clone)]
 struct Ingress {
+    normal: Arc<Semaphore>,
     data: Arc<Semaphore>,
     feedback: Arc<Semaphore>,
     stop: CancellationToken,
@@ -292,14 +526,15 @@ struct Ingress {
     counts: Arc<TransportCounts>,
 }
 
-fn control_path(path: &str) -> bool {
+fn control_path(method: &Method, path: &str) -> bool {
     let path = path
         .strip_prefix("/m/")
         .and_then(|path| path.split_once('/'))
         .map_or(path, |(_, tail)| tail);
     matches!(
-        path.trim_start_matches('/'),
-        "api/health" | "api/shutdown" | "api/session/interrupt"
+        (method, path.trim_start_matches('/')),
+        (&Method::GET | &Method::HEAD, "api/health")
+            | (&Method::POST, "api/shutdown" | "api/session/interrupt")
     )
 }
 
@@ -315,26 +550,45 @@ async fn admit(State(ingress): State<Ingress>, mut request: Request, next: Next)
     if ingress.stop.is_cancelled() {
         return unavailable("gateway is shutting down");
     }
+    let progress = request
+        .extensions()
+        .get::<Arc<ConnectionActivity>>()
+        .cloned()
+        .expect("owned HTTP connection");
+    let Some(active) = progress.begin() else {
+        return unavailable("HTTP connection reclaimed under pressure");
+    };
     let is_send = request.method() == Method::POST && request.uri().path() == "/api/session/send";
     if is_send {
         request.extensions_mut().insert(ingress.stop.clone());
     }
-    let controls = control_path(request.uri().path());
+    let controls = control_path(request.method(), request.uri().path());
     let capacity = || {
         ingress.counts.refused.fetch_add(1, Ordering::Relaxed);
         unavailable("HTTP data requests at capacity")
     };
+    if progress.is_reserve() && !controls && !is_send && !progress.promote(&ingress).await {
+        return capacity();
+    }
+    // A send on a reserve socket must qualify as feedback regardless of data availability.
+    let control_reserve = progress.is_reserve();
+    let body_idle = if control_reserve {
+        ingress.body_idle.min(CLASSIFY_TIMEOUT)
+    } else {
+        ingress.body_idle
+    };
     let mut request = request.map(|body| {
         Body::new(ReadingBody {
             body,
-            idle: IdleDeadline::new(ingress.body_idle),
+            idle: IdleDeadline::new(body_idle),
             stopped: Box::pin(ingress.stop.cancelled_owned()),
             counts: ingress.counts.clone(),
+            progress,
         })
     });
     let permit = if controls {
         None
-    } else if let Ok(permit) = ingress.data.try_acquire_owned() {
+    } else if !control_reserve && let Ok(permit) = ingress.data.try_acquire_owned() {
         Some(permit)
     } else if is_send && let Ok(permit) = ingress.feedback.try_acquire_owned() {
         let (parts, body) = request.into_parts();
@@ -361,21 +615,19 @@ async fn admit(State(ingress): State<Ingress>, mut request: Request, next: Next)
         return capacity();
     };
     let response = next.run(request).await;
-    if let Some(permit) = permit {
-        response.map(|body| {
-            Body::new(AdmittedBody {
-                body,
-                _permit: permit,
-            })
+    response.map(|body| {
+        Body::new(AdmittedBody {
+            body,
+            _permit: permit,
+            _active: active,
         })
-    } else {
-        response
-    }
+    })
 }
 
 struct AdmittedBody {
     body: Body,
-    _permit: OwnedSemaphorePermit,
+    _permit: Option<OwnedSemaphorePermit>,
+    _active: ActiveHttpRequest,
 }
 
 impl HttpBody for AdmittedBody {
@@ -475,6 +727,7 @@ struct ReadingBody {
     body: Body,
     idle: IdleDeadline,
     stopped: Pin<Box<WaitForCancellationFutureOwned>>,
+    progress: Arc<ConnectionActivity>,
     counts: Arc<TransportCounts>,
 }
 
@@ -501,7 +754,9 @@ impl HttpBody for ReadingBody {
                 "gateway is shutting down",
             )))));
         }
-        match Pin::new(&mut self.body).poll_frame(cx) {
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        self.progress.wait_for_io(true, frame.is_pending());
+        match frame {
             frame @ Poll::Ready(_) => {
                 self.idle.reset();
                 frame
@@ -519,11 +774,19 @@ impl HttpBody for ReadingBody {
     }
 }
 
+impl Drop for ReadingBody {
+    fn drop(&mut self) {
+        self.progress.wait_for_io(true, false);
+    }
+}
+
 struct WritingSocket<T> {
     socket: T,
     upgraded: Arc<AtomicBool>,
     idle: IdleDeadline,
+    _lifetime: OpenConnection,
     counts: Arc<TransportCounts>,
+    progress: Arc<ConnectionActivity>,
 }
 
 impl<T: AsyncRead + Unpin> AsyncRead for WritingSocket<T> {
@@ -532,7 +795,13 @@ impl<T: AsyncRead + Unpin> AsyncRead for WritingSocket<T> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.socket).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.socket).poll_read(cx, buf);
+        if !self.upgraded.load(Ordering::Relaxed) && read.is_ready() && buf.filled().len() > before
+        {
+            self.progress.state.lock().unwrap().read = Instant::now();
+        }
+        read
     }
 }
 
@@ -542,12 +811,16 @@ impl<T> WritingSocket<T> {
         cx: &mut Context<'_>,
         result: Poll<io::Result<R>>,
     ) -> Poll<io::Result<R>> {
+        if self.upgraded.load(Ordering::Relaxed) {
+            return result;
+        }
+        self.progress.wait_for_io(false, result.is_pending());
         match result {
             ready @ Poll::Ready(_) => {
                 self.idle.reset();
                 ready
             }
-            Poll::Pending if !self.upgraded.load(Ordering::Relaxed) && self.idle.expired(cx) => {
+            Poll::Pending if self.idle.expired(cx) => {
                 self.counts.writes.fetch_add(1, Ordering::Relaxed);
                 Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -1023,6 +1296,88 @@ mod tests {
         upload.read_to_string(&mut response).await.unwrap();
         assert!(response.starts_with("HTTP/1.1 503"), "{response}");
         server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn listener_pressure_reclaims_partial_headers_and_keeps_active_work() {
+        let (entered, active) = oneshot::channel();
+        let (release, proceed) = oneshot::channel();
+        let hold = Arc::new(Mutex::new(Some((entered, proceed))));
+        let router = Router::new()
+            .route("/api/health", get(|| async { "healthy" }))
+            .route(
+                "/work",
+                get(move || async move {
+                    let (entered, proceed) = hold.lock().unwrap().take().unwrap();
+                    entered.send(()).unwrap();
+                    proceed.await.unwrap();
+                    "settled"
+                }),
+            );
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let counts = Arc::new(TransportCounts::default());
+        let server = tokio::spawn(serve_owned(
+            listener,
+            router,
+            stop.clone(),
+            SHUTDOWN_TIMEOUT,
+            ConnectionLimits {
+                http: 3,
+                counts: counts.clone(),
+                ..Default::default()
+            },
+            || {},
+        ));
+        let mut work = TcpStream::connect(address).await.unwrap();
+        work.write_all(b"GET /work HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), active)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut partial = TcpStream::connect(address).await.unwrap();
+        partial.write_all(b"GET / HTTP/1.1\r\nHost:").await.unwrap();
+        let spare = TcpStream::connect(address).await.unwrap();
+        let mut control = TcpStream::connect(address).await.unwrap();
+        control
+            .write_all(b"GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            control.read_to_string(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200") && response.ends_with("healthy"));
+        let mut ordinary = TcpStream::connect(address).await.unwrap();
+        ordinary
+            .write_all(b"GET /api/health/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        response.clear();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            ordinary.read_to_string(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(response.starts_with("HTTP/1.1 404"));
+        assert_eq!(counts.reclaimed.load(Ordering::Relaxed), 1);
+        release.send(()).unwrap();
+        response.clear();
+        work.read_to_string(&mut response).await.unwrap();
+        assert!(response.ends_with("settled"));
+        drop(spare);
+        stop.cancel();
+        server.await.unwrap().unwrap();
+        assert_eq!(counts.connections.load(Ordering::Relaxed), 0);
     }
 
     #[cfg(unix)]

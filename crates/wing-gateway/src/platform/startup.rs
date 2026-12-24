@@ -3,7 +3,7 @@ use std::{
     io,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, Instant},
 };
 
@@ -32,7 +32,7 @@ use crate::{
 };
 
 use super::{
-    BindAddress, DEFAULT_HOST, DEFAULT_PORT, ShutdownSignal, cors, error, gzip,
+    BindAddress, DEFAULT_HOST, DEFAULT_PORT, ShutdownReason, ShutdownSignal, cors, error, gzip,
     health::health_router_since,
     instance::{INSTANCE_LOCKED, InstanceLock, LockError},
     logging::report,
@@ -487,7 +487,11 @@ fn read_endpoint(path: &Path) -> Option<Endpoint> {
 pub fn app_router(policy: RequestPolicy, stop: CancellationToken, routers: Vec<Router>) -> Router {
     app_router_at(
         policy,
-        ShutdownIntent { stop, config: None },
+        ShutdownIntent {
+            stop,
+            config: None,
+            reason: Arc::default(),
+        },
         routers,
         Instant::now(),
     )
@@ -566,10 +570,12 @@ struct ShutdownResponse {
 struct ShutdownIntent {
     stop: CancellationToken,
     config: Option<Arc<ConfigService>>,
+    reason: Arc<OnceLock<ShutdownReason>>,
 }
 
 impl ShutdownIntent {
-    fn begin(&self) {
+    fn begin(&self, reason: ShutdownReason) {
+        let _ = self.reason.set(reason);
         if let Some(config) = &self.config
             && let Err(error) = config.begin_shutdown()
         {
@@ -580,7 +586,7 @@ impl ShutdownIntent {
 }
 
 async fn shutdown(State(intent): State<ShutdownIntent>) -> Json<ShutdownResponse> {
-    intent.begin();
+    intent.begin(ShutdownReason::Http);
     Json(ShutdownResponse {
         status: "shutting_down",
     })
@@ -595,7 +601,9 @@ where
     F: FnOnce(PlatformContext) -> Fut,
     Fut: Future<Output = boundary::Result<PlatformRoutes>>,
 {
-    run_gateway_with_config(address, boot, None, assemble).await
+    run_gateway_with_config(address, boot, None, assemble)
+        .await
+        .map(drop)
 }
 
 pub(super) async fn run_gateway_with_config<F, Fut>(
@@ -603,7 +611,7 @@ pub(super) async fn run_gateway_with_config<F, Fut>(
     boot: PlatformBoot,
     config: Option<Arc<ConfigService>>,
     assemble: F,
-) -> Result<(), StartupError>
+) -> Result<ShutdownReason, StartupError>
 where
     F: FnOnce(PlatformContext) -> Fut,
     Fut: Future<Output = boundary::Result<PlatformRoutes>>,
@@ -614,7 +622,7 @@ where
         address,
         boot,
         assemble,
-        signals.wait(),
+        signals.wait_reason(),
         Duration::from_secs(5),
         config,
     )
@@ -628,26 +636,34 @@ async fn run_with_signal<F, Fut, S>(
     signal: S,
     startup_grace: Duration,
     config: Option<Arc<ConfigService>>,
-) -> Result<(), StartupError>
+) -> Result<ShutdownReason, StartupError>
 where
     F: FnOnce(PlatformContext) -> Fut,
     Fut: Future<Output = boundary::Result<PlatformRoutes>>,
-    S: Future<Output = io::Result<()>>,
+    S: Future<Output = io::Result<ShutdownReason>>,
 {
     let intent = ShutdownIntent {
         stop: CancellationToken::new(),
         config,
+        reason: Arc::default(),
     };
     let running = run_until_stopped(address, boot, assemble, intent.clone(), startup_grace);
     tokio::pin!(running);
-    tokio::select! {
+    let result = tokio::select! {
         result = &mut running => result,
         signal = signal => {
-            intent.begin();
+            intent.begin(signal.as_ref().copied().unwrap_or(ShutdownReason::StartupOrTransport));
             let settled = running.await;
             signal.map_err(StartupError::from).and(settled)
         }
-    }
+    };
+    result.map(|()| {
+        intent
+            .reason
+            .get()
+            .copied()
+            .unwrap_or(ShutdownReason::StartupOrTransport)
+    })
 }
 
 async fn run_until_stopped<F, Fut>(
@@ -779,13 +795,13 @@ where
                     router,
                     stop.clone(),
                     transport_counts,
-                    move || on_stop.begin(),
+                    move || on_stop.begin(ShutdownReason::Listener),
                 );
                 tokio::pin!(serving);
                 tokio::select! {
                     biased;
                     () = background_failed.cancelled() => {
-                        intent.begin();
+                        intent.begin(ShutdownReason::BackgroundFailure);
                         if let Err(error) = serving.await {
                             tracing::error!(%error, "HTTP shutdown after background failure");
                         }
@@ -810,7 +826,7 @@ where
             }
         }
     };
-    intent.begin();
+    intent.begin(ShutdownReason::StartupOrTransport);
     let result = if let Some(config) = &intent.config {
         result.and(drain_config(config).await)
     } else {
@@ -818,7 +834,13 @@ where
     };
     let result = close_services(shutdown, result).await;
     drop(lock);
-    close_services(log_cleanup.take(), result).await
+    let result = close_services(log_cleanup.take(), result).await;
+    let reason = intent.reason.get().expect("shutdown has begun").label();
+    report(format_args!(
+        "shutdown finished (reason={reason}, settled={})",
+        result.is_ok()
+    ));
+    result
 }
 
 async fn drain_config(config: &ConfigService) -> Result<(), StartupError> {
@@ -1071,7 +1093,7 @@ mod tests {
                 },
                 async {
                     let _ = received.await;
-                    Ok(())
+                    Ok(ShutdownReason::Terminate)
                 },
                 if stalled {
                     Duration::ZERO
@@ -1204,20 +1226,138 @@ mod boot_tests {
             check_config_reload_and_ports(Path::new(&root)).await;
             return;
         }
+        isolated_boot_test("config_generations_drive_requests_and_commands_with_startup_cors");
+    }
+
+    fn isolated_boot_test(name: &str) {
         let root = tempfile::tempdir().unwrap();
         let result = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "platform::startup::boot_tests::config_generations_drive_requests_and_commands_with_startup_cors", "--nocapture"])
+            .args([
+                "--exact",
+                &format!("platform::startup::boot_tests::{name}"),
+                "--nocapture",
+            ])
             .env(CHILD, root.path())
             .env("HOME", root.path())
             .env("WING_HOME", root.path().join("wing"))
             .env("WING_SESSIONS_PATH", root.path().join("sessions"))
-            .output().unwrap();
+            .output()
+            .unwrap();
         assert!(
             result.status.success(),
             "{} {}",
             String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
         );
+    }
+
+    #[tokio::test]
+    async fn session_info_retains_accepted_metadata_across_reload() {
+        let Some(root) = std::env::var_os(CHILD) else {
+            isolated_boot_test("session_info_retains_accepted_metadata_across_reload");
+            return;
+        };
+        let file = Path::new(&root).join("wing/core/config.yaml");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let initial = MINIMAL.replace(
+            "  - name: probe/default",
+            "  - name: probe/default\n    display_name: Original",
+        );
+        std::fs::write(&file, &initial).unwrap();
+        let reserved = std::net::TcpListener::bind((DEFAULT_HOST, 0)).unwrap();
+        let address = reserved.local_addr().unwrap();
+        drop(reserved);
+        let serving = tokio::spawn(super::super::run_with_shutdown_reason(BindAddress {
+            host: Some(DEFAULT_HOST.into()),
+            port: Some(address.port()),
+        }));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = |path: &str| format!("http://{address}{path}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if client
+                    .get(url("/api/tools"))
+                    .send()
+                    .await
+                    .is_ok_and(|res| res.status().is_success())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let post = |path: &str| client.post(url(path)).json(&serde_json::json!({}));
+        let opened: serde_json::Value = post("/api/session/create")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id = opened["session_id"].as_str().unwrap();
+        let info = || async {
+            client
+                .get(url("/api/session/info"))
+                .query(&[("session_id", id)])
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        };
+        let reload = |document: String| async {
+            std::fs::write(&file, document).unwrap();
+            post("/api/system/reload")
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        };
+        let original = info().await;
+        assert_eq!(original["model_display_name"], "Original");
+        assert_eq!(original["api_url"], "http://127.0.0.1:38441/v1");
+        let next = initial
+            .replace("Original", "Accepted")
+            .replace("38441/v1", "38441/v2?key=synthetic#private");
+        assert_eq!(reload(next.clone()).await["ok"], true);
+        let accepted = info().await;
+        assert_eq!(accepted["model_display_name"], "Accepted");
+        assert_eq!(accepted["api_url"], "http://127.0.0.1:38441/v2");
+        let invalid = next
+            .replace("Accepted", "Rejected")
+            .replace("http://127.0.0.1:38441/v2?key=synthetic#private", "':::'");
+        assert_eq!(reload(invalid).await["ok"], false);
+        let retained = info().await;
+        assert_eq!(
+            retained["model_display_name"],
+            accepted["model_display_name"]
+        );
+        assert_eq!(retained["api_url"], accepted["api_url"]);
+        let replacement = initial
+            .replace("name: probe\n", "name: replacement\n")
+            .replace("probe/default", "other/model");
+        assert_eq!(reload(replacement).await["ok"], true);
+        let removed = info().await;
+        assert_eq!(removed["provider_name"], "probe");
+        assert_eq!(removed["api_url"], accepted["api_url"]);
+        post("/api/shutdown")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(serving.await.unwrap().unwrap(), ShutdownReason::Http);
     }
 
     async fn check_config_reload_and_ports(root: &Path) {

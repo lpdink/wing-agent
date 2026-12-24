@@ -8,12 +8,14 @@ use serde_json::{Value, json, value::RawValue};
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 
 use crate::boundary::{
-    Document, ErrorKind, GatewayError, Result, event::Event, message::RequestContext,
-    storage::MediaRef, tools::RemoteResult,
+    Document, ErrorKind, GatewayError, Result,
+    event::{DELIVERY_FENCE, Event, WS_EVENT_BYTES},
+    message::RequestContext,
+    storage::MediaRef,
+    tools::RemoteResult,
 };
 
 pub(super) const HARD_FRAME_BYTES: usize = 16 * 1024 * 1024;
-const MAX_EVENT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_FIELDS: usize = 512 * 1024;
 
 pub(super) fn opaque_id() -> String {
@@ -30,6 +32,13 @@ impl Payload {
         match self {
             Self::Event(event) => &event.kind,
             Self::Document(fields) => fields.get("type").and_then(Value::as_str).unwrap_or(""),
+        }
+    }
+
+    pub(super) fn delivery_id(&self) -> Option<&str> {
+        match self {
+            Self::Event(event) => event.fields.get(DELIVERY_FENCE).and_then(Value::as_str),
+            Self::Document(_) => None,
         }
     }
 
@@ -128,6 +137,7 @@ impl Serialize for Payload {
                         | "target"
                         | "parent_uuid"
                         | "unzip_last_uuid"
+                        | DELIVERY_FENCE
                 )
             {
                 map.serialize_entry(name, value)?;
@@ -214,7 +224,7 @@ pub(super) fn encode(
     let limit = if single {
         HARD_FRAME_BYTES
     } else {
-        MAX_EVENT_BYTES
+        WS_EVENT_BYTES
     };
     let mut buffer = Capped {
         bytes: Vec::new(),
