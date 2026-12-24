@@ -17,7 +17,6 @@ use std::{
 
 use serde::Serialize;
 use serde_json::Value;
-use tokio::sync::Semaphore;
 
 use crate::{
     boundary::{
@@ -49,7 +48,6 @@ use resources::Commands;
 use snapshot::texts;
 
 const TEMPLATE: &str = include_str!("template.yaml");
-const MAX_BLOCKING_JOBS: usize = 4;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Endpoint {
@@ -123,7 +121,6 @@ pub struct ConfigService {
     cwd: PathBuf,
     home: PathBuf,
     state: RwLock<reload::State>,
-    workers: Arc<Semaphore>,
     control: reload::Control,
 }
 
@@ -279,7 +276,6 @@ fn boot_with(paths: Paths, cwd: PathBuf, home: PathBuf) -> Boot {
         cwd,
         home,
         state: RwLock::new(reload::State::new(current, mode.clone())),
-        workers: Arc::new(Semaphore::new(MAX_BLOCKING_JOBS)),
         control: reload::Control::new(),
     });
     Boot {
@@ -393,19 +389,13 @@ impl ConfigService {
         &self,
         job: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        reload::check_stop(&self.control.stop)?;
-        let permit = self.workers.clone().try_acquire_owned().map_err(|_| {
-            GatewayError::new(
-                ErrorKind::Overloaded,
-                "configuration I/O capacity exhausted",
-            )
-        })?;
-        reload::check_stop(&self.control.stop)?;
-        blocking(move || {
-            let _permit = permit;
-            job()
-        })
-        .await
+        let task = {
+            let _state = self.state.read().map_err(|_| state_error())?;
+            reload::check_stop(&self.control.stop)?;
+            self.control.tasks.spawn_blocking(job)
+        };
+        task.await
+            .map_err(|_| GatewayError::new(ErrorKind::Internal, "configuration worker failed"))?
     }
 }
 
@@ -466,15 +456,7 @@ impl Disk {
         let Some(file) = file else {
             return Self::parse(b"", "absent".into());
         };
-        if let Some(bytes) = &file.bytes {
-            Self::parse(bytes, file.fingerprint.clone())
-        } else {
-            Self::failed(
-                BootFailure::ParseError,
-                &file.fingerprint,
-                "config.yaml exceeds the 8 MiB YAML parsing limit",
-            )
-        }
+        Self::parse(&file.bytes, file.fingerprint.clone())
     }
 
     fn parse(bytes: &[u8], fingerprint: String) -> Self {
@@ -500,7 +482,7 @@ impl Disk {
                 return Self::failed(
                     BootFailure::ParseError,
                     fingerprint,
-                    format!("config.yaml 不是合法 YAML{location}，或超出解析限制"),
+                    format!("config.yaml 不是合法 YAML{location}"),
                 );
             }
         };
@@ -649,7 +631,6 @@ fn reload_detail(
     };
     let detail = problems
         .iter()
-        .take(10)
         .map(|p| match &p.path {
             Some(path) => format!("{path}: {}", p.message),
             None => p.message.clone(),
@@ -684,9 +665,9 @@ fn io_failure(action: &str, error: &io::Error) -> GatewayError {
 fn warn_in_background(message: String) {
     use std::sync::{OnceLock, mpsc};
 
-    static SENDER: OnceLock<Option<mpsc::SyncSender<String>>> = OnceLock::new();
+    static SENDER: OnceLock<Option<mpsc::Sender<String>>> = OnceLock::new();
     let sender = SENDER.get_or_init(|| {
-        let (sender, receiver) = mpsc::sync_channel::<String>(32);
+        let (sender, receiver) = mpsc::channel::<String>();
         std::thread::Builder::new()
             .name("config warnings".into())
             .spawn(move || {
@@ -699,7 +680,7 @@ fn warn_in_background(message: String) {
     });
     if sender
         .as_ref()
-        .is_none_or(|sender| sender.try_send(message).is_err())
+        .is_none_or(|sender| sender.send(message).is_err())
     {
         crate::services::ops::LogSink::ConfigWarnings.record_drop();
     }

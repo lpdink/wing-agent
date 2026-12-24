@@ -57,7 +57,7 @@ async fn unexpected_worker_exit_settles_pending_refresh_and_restarts() {
 }
 
 #[tokio::test]
-async fn configuration_reaches_fleet_with_a_full_refresh_queue() {
+async fn configuration_and_refresh_commands_serialize_without_a_queue_limit() {
     let root = tempfile::tempdir().unwrap();
     let ssh_config = root.path().join("config");
     std::fs::write(&ssh_config, "Host managed\n HostName 127.0.0.1\n Port 1\n").unwrap();
@@ -67,78 +67,94 @@ async fn configuration_reaches_fleet_with_a_full_refresh_queue() {
         "/bin/false".into(),
     );
     let valid = json!({"fleet":{"connect_timeout_seconds":0.2}});
-    let mut refreshes = Vec::new();
-    for _ in 0..COMMANDS {
-        let (reply, result) = oneshot::channel();
-        fleet.refreshes.try_send(reply).unwrap();
-        refreshes.push(result);
-    }
-    assert_eq!(fleet.refreshes.capacity(), 0);
     fleet.reconcile(valid.as_object()).await.unwrap();
-    assert_eq!(fleet.hosts()[0].alias, "managed");
-    for refresh in refreshes {
-        assert_eq!(refresh.await.unwrap().unwrap().len(), 1);
+    let mut refreshes = Vec::new();
+    for _ in 0..20 {
+        let mut refresh = Box::pin(fleet.refresh());
+        assert!(futures_util::poll!(&mut refresh).is_pending());
+        refreshes.push(refresh);
     }
-    std::fs::write(&ssh_config, vec![b'x'; 1024 * 1024 + 1]).unwrap();
-    let changed = json!({"fleet":{"include":["newer"],"connect_timeout_seconds":0.2}});
-    assert!(fleet.reconcile(changed.as_object()).await.is_err());
+    let (first, next) = (
+        json!({"fleet":{"include":["absent"],"connect_timeout_seconds":0.2}}),
+        json!({"fleet":{"include":["managed"],"connect_timeout_seconds":0.2}}),
+    );
+    let mut remove = Box::pin(fleet.reconcile(first.as_object()));
+    let mut restore = Box::pin(fleet.reconcile(next.as_object()));
+    assert!(futures_util::poll!(&mut remove).is_pending());
+    assert!(futures_util::poll!(&mut restore).is_pending());
+    for refresh in refreshes {
+        refresh.await.unwrap();
+    }
+    remove.await.unwrap();
+    restore.await.unwrap();
     assert_eq!(fleet.hosts()[0].alias, "managed");
+    std::fs::remove_file(&ssh_config).unwrap();
+    std::fs::create_dir(&ssh_config).unwrap();
+    assert!(fleet.reconcile(next.as_object()).await.is_err());
+    assert_eq!(fleet.hosts()[0].alias, "managed");
+    std::fs::remove_dir(&ssh_config).unwrap();
     std::fs::write(&ssh_config, "Host newer\n HostName 127.0.0.1\n Port 1\n").unwrap();
+    fleet.reconcile(valid.as_object()).await.unwrap();
     fleet.refresh().await.unwrap();
     assert_eq!(fleet.hosts()[0].alias, "newer");
     fleet.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn cancellation_joins_pending_discovery_before_dequeueing_new_config() {
-    for stopping in [false, true] {
-        let (sender, mut commands) = mpsc::channel(1);
-        let stop = CancellationToken::new();
-        let cancel = stop.child_token();
-        let worker_cancel = cancel.clone();
-        let (begun, started) = oneshot::channel();
-        let (retired, mut finished) = oneshot::channel();
-        let job = tokio::task::spawn_blocking(move || {
-            begun.send(()).unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            while !worker_cancel.is_cancelled() {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "discovery was left running"
-                );
-                std::thread::park_timeout(Duration::from_millis(5));
-            }
-            retired.send(()).unwrap();
-            Ok(Vec::new())
-        });
-        started.await.unwrap();
-        if stopping {
-            stop.cancel();
-        } else {
-            let (reply, _) = oneshot::channel();
-            sender
-                .send(Reconcile {
-                    settings: None,
-                    reply,
-                })
+async fn shutdown_joins_pending_discovery() {
+    let stop = CancellationToken::new();
+    let cancel = CancellationToken::new();
+    let worker_cancel = cancel.clone();
+    let (begun, started) = oneshot::channel();
+    let (retired, mut finished) = oneshot::channel();
+    let job = tokio::task::spawn_blocking(move || {
+        begun.send(()).unwrap();
+        tokio::runtime::Handle::current().block_on(async {
+            timeout(Duration::from_secs(2), worker_cancel.cancelled())
                 .await
-                .ok()
                 .unwrap();
-        }
-        let mut next = None;
-        let error = finish_discovery(job, &stop, &cancel, &mut commands, &mut next)
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(
-            error.kind,
-            if stopping {
-                ErrorKind::Unavailable
-            } else {
-                ErrorKind::Conflict
+        });
+        retired.send(()).unwrap();
+        Ok(Vec::new())
+    });
+    started.await.unwrap();
+    stop.cancel();
+    let error = finish_discovery(job, &stop, &cancel).await.err().unwrap();
+    assert_eq!(error.kind, ErrorKind::Unavailable);
+    finished.try_recv().unwrap();
+}
+
+#[tokio::test]
+async fn refresh_uses_published_settings_and_skips_cancelled_waiters() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config");
+    std::fs::write(&path, "Host old new\n HostName synthetic.test\n").unwrap();
+    let snapshot = Arc::new(Mutex::new(json!({"fleet":{"include":["old"]}})));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let fleet = Fleet::assemble(
+        Some(path),
+        CancellationToken::new(),
+        "/bin/false".into(),
+        Some(Box::new({
+            let snapshot = snapshot.clone();
+            let reads = reads.clone();
+            move || {
+                reads.fetch_add(1, Ordering::SeqCst);
+                settings_from(snapshot.lock().unwrap().as_object())
             }
-        );
-        assert_eq!(next.is_none(), stopping);
-        finished.try_recv().unwrap();
-    }
+        })),
+    );
+    let old = snapshot.lock().unwrap().clone();
+    fleet.reconcile(old.as_object()).await.unwrap();
+    assert_eq!(fleet.hosts()[0].alias, "old");
+    let mut cancelled = Box::pin(fleet.refresh());
+    assert!(futures_util::poll!(&mut cancelled).is_pending());
+    drop(cancelled);
+    let mut refresh = Box::pin(fleet.refresh());
+    assert!(futures_util::poll!(&mut refresh).is_pending());
+    *snapshot.lock().unwrap() = json!({"fleet":{"include":["new"]}});
+    refresh.await.unwrap();
+    assert_eq!(fleet.hosts()[0].alias, "new");
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    fleet.shutdown().await.unwrap();
 }

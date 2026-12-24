@@ -2,7 +2,9 @@ use std::{collections::HashSet, io};
 
 use glob::Pattern;
 
-use super::{Budget, limit};
+use tokio_util::sync::CancellationToken;
+
+use super::check_cancelled;
 
 pub(super) enum NamePattern {
     Literal(String),
@@ -12,17 +14,13 @@ pub(super) enum NamePattern {
 pub(super) struct Piece {
     pattern: Pattern,
     width: usize,
-    cost: usize,
 }
 
 impl NamePattern {
-    pub fn compile(value: &str, classes: bool, budget: &mut Budget<'_>) -> io::Result<Self> {
-        budget.charge(1 + value.len())?;
+    pub fn compile(value: &str, classes: bool, stop: &CancellationToken) -> io::Result<Self> {
+        check_cancelled(stop)?;
         if !value.contains(['*', '?']) && !(classes && value.contains('[')) {
             return Ok(Self::Literal(value.into()));
-        }
-        if value.len() > 4096 {
-            return Err(limit("Fleet SSH wildcard pattern exceeds the size limit"));
         }
         let chars = value.chars().collect::<Vec<_>>();
         let classes = classes && valid_classes(&chars);
@@ -56,8 +54,8 @@ impl NamePattern {
         Ok(Self::Glob(segments))
     }
 
-    pub fn matches(&self, value: &str, budget: &mut Budget<'_>) -> io::Result<bool> {
-        budget.charge(value.len().max(1))?;
+    pub fn matches(&self, value: &str, stop: &CancellationToken) -> io::Result<bool> {
+        check_cancelled(stop)?;
         let Self::Glob(parts) = self else {
             return Ok(matches!(self, Self::Literal(word) if word == value));
         };
@@ -65,7 +63,7 @@ impl NamePattern {
             return Ok(false);
         };
         let Some((last, middle)) = tail.split_last() else {
-            budget.charge(first.cost)?;
+            check_cancelled(stop)?;
             return Ok(first.pattern.matches(value));
         };
         let Some((head, rest)) = first.split(value) else {
@@ -74,14 +72,14 @@ impl NamePattern {
         let Some((mut remaining, end)) = last.split_back(rest) else {
             return Ok(false);
         };
-        budget.charge(first.cost + last.cost)?;
+        check_cancelled(stop)?;
         if !first.pattern.matches(head) || !last.pattern.matches(end) {
             return Ok(false);
         }
         // Each piece has fixed width. The earliest match leaves the most input for later pieces.
         for part in middle {
             loop {
-                budget.charge(part.cost)?;
+                check_cancelled(stop)?;
                 let Some((prefix, rest)) = part.split(remaining) else {
                     return Ok(false);
                 };
@@ -104,7 +102,6 @@ impl Piece {
         Self {
             pattern: Pattern::new(source).expect("validated glob piece contains no free stars"),
             width,
-            cost: source.len().max(1),
         }
     }
 
@@ -166,9 +163,9 @@ impl Names {
         &mut self,
         pattern: &str,
         classes: bool,
-        budget: &mut Budget<'_>,
+        stop: &CancellationToken,
     ) -> io::Result<()> {
-        match NamePattern::compile(pattern, classes, budget)? {
+        match NamePattern::compile(pattern, classes, stop)? {
             NamePattern::Literal(word) => {
                 self.literal.insert(word);
             }
@@ -181,13 +178,13 @@ impl Names {
         self.literal.contains(value)
     }
 
-    pub fn matches(&self, value: &str, budget: &mut Budget<'_>) -> io::Result<bool> {
-        budget.charge(value.len().max(1))?;
+    pub fn matches(&self, value: &str, stop: &CancellationToken) -> io::Result<bool> {
+        check_cancelled(stop)?;
         if self.contains_literal(value) {
             return Ok(true);
         }
         for pattern in &self.wildcard {
-            if pattern.matches(value, budget)? {
+            if pattern.matches(value, stop)? {
                 return Ok(true);
             }
         }
@@ -205,7 +202,7 @@ impl HostPatterns {
     pub fn compile<'a>(
         patterns: impl Iterator<Item = &'a str>,
         case_sensitive: bool,
-        budget: &mut Budget<'_>,
+        stop: &CancellationToken,
     ) -> io::Result<Self> {
         let mut result = Self::default();
         for pattern in patterns {
@@ -214,9 +211,9 @@ impl HostPatterns {
                 None => (&mut result.positive, pattern),
             };
             if case_sensitive {
-                set.insert(pattern, false, budget)?;
+                set.insert(pattern, false, stop)?;
             } else {
-                set.insert(&pattern.to_ascii_lowercase(), false, budget)?;
+                set.insert(&pattern.to_ascii_lowercase(), false, stop)?;
             }
         }
         Ok(result)
@@ -226,11 +223,11 @@ impl HostPatterns {
         self.positive.contains_literal(value)
     }
 
-    pub fn excluded(&self, value: &str, budget: &mut Budget<'_>) -> io::Result<bool> {
-        self.negative.matches(value, budget)
+    pub fn excluded(&self, value: &str, stop: &CancellationToken) -> io::Result<bool> {
+        self.negative.matches(value, stop)
     }
 
-    pub fn matches(&self, value: &str, budget: &mut Budget<'_>) -> io::Result<bool> {
-        Ok(self.positive.matches(value, budget)? && !self.excluded(value, budget)?)
+    pub fn matches(&self, value: &str, stop: &CancellationToken) -> io::Result<bool> {
+        Ok(self.positive.matches(value, stop)? && !self.excluded(value, stop)?)
     }
 }

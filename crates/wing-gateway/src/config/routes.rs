@@ -46,7 +46,7 @@ pub fn settings_routes(config: Arc<ConfigService>) -> Router {
         .route("/api/settings/status/", any(canonical))
         .route("/api/settings/set", post(settings_set))
         .route("/api/settings/set/", any(canonical))
-        .layer(DefaultBodyLimit::max(super::input::MAX_HTTP_BODY_BYTES))
+        .layer(DefaultBodyLimit::disable())
         .with_state(config)
 }
 
@@ -67,7 +67,7 @@ pub(super) fn runtime_routes(config: Weak<ConfigService>, tools: Arc<dyn ToolExe
         .route("/api/agent/resolve/", any(canonical))
         .route("/api/system/reload", post(reload))
         .route("/api/system/reload/", any(canonical))
-        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(DefaultBodyLimit::disable())
         .with_state(RouteState { config, tools })
 }
 
@@ -249,8 +249,10 @@ async fn settings_set(
         Ok(body) => body,
         Err(error) => return error.response(),
     };
-    let Some(request) = SetRequest::decode(&body) else {
-        return invalid_body("Invalid settings save request");
+    let request = match config.work(move || Ok(SetRequest::decode(&body))).await {
+        Ok(Some(request)) => request,
+        Ok(None) => return invalid_body("Invalid settings save request"),
+        Err(error) => return ApiError(error).into_response(),
     };
     match config.set(request).await {
         Ok(receipt) => encode(&receipt).unwrap_or_else(|error| ApiError(error).into_response()),
@@ -259,7 +261,6 @@ async fn settings_set(
 }
 
 enum BodyError {
-    TooLarge,
     Unreadable,
     Mime,
 }
@@ -267,11 +268,6 @@ enum BodyError {
 impl BodyError {
     fn response(self) -> Response {
         match self {
-            Self::TooLarge => failure(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "payload_too_large",
-                "Request body exceeds the byte limit".into(),
-            ),
             Self::Unreadable => invalid_body("Could not read the request body"),
             Self::Mime => invalid_body("Expected a JSON request body"),
         }
@@ -282,13 +278,7 @@ fn json_body(
     headers: &HeaderMap,
     body: std::result::Result<Bytes, BytesRejection>,
 ) -> std::result::Result<Bytes, BodyError> {
-    let body = body.map_err(|error| {
-        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            BodyError::TooLarge
-        } else {
-            BodyError::Unreadable
-        }
-    })?;
+    let body = body.map_err(|_| BodyError::Unreadable)?;
     let is_json = headers.get(header::CONTENT_TYPE).is_none_or(|header| {
         header
             .to_str()
@@ -436,26 +426,26 @@ async fn resolve_agent(
         Ok(body) => body,
         Err(error) => return error.response(),
     };
-    if body
-        .iter()
-        .copied()
-        .find(|byte| !byte.is_ascii_whitespace())
-        != Some(b'{')
-    {
-        return invalid_body("Invalid agent resolution request");
-    }
-    let body = match serde_json::from_slice::<ResolveAgent>(&body) {
-        Ok(body) => body,
-        Err(_) => {
-            return match invalid_preview_text(&body) {
-                Some(field) => failure(StatusCode::BAD_REQUEST, "bad_request", field),
-                None => invalid_body("Invalid agent resolution request"),
-            };
-        }
-    };
     let paths = service.clone();
     match service
         .work(move || {
+            if body
+                .iter()
+                .copied()
+                .find(|byte| !byte.is_ascii_whitespace())
+                != Some(b'{')
+            {
+                return Ok(invalid_body("Invalid agent resolution request"));
+            }
+            let body = match serde_json::from_slice::<ResolveAgent>(&body) {
+                Ok(body) => body,
+                Err(_) => {
+                    return Ok(match invalid_preview_text(&body) {
+                        Some(field) => failure(StatusCode::BAD_REQUEST, "bad_request", field),
+                        None => invalid_body("Invalid agent resolution request"),
+                    });
+                }
+            };
             encode(&resolve(
                 &paths,
                 &snapshot,
@@ -553,7 +543,7 @@ fn resolve(
         &service.cwd,
         &service.home,
     )?;
-    let system_prompt = resources.checked_system_prompt(
+    let system_prompt = resources.system_prompt(
         overrides
             .system_prompt
             .as_deref()
@@ -562,7 +552,7 @@ fn resolve(
             .append_system_prompt
             .as_deref()
             .unwrap_or_default(),
-    )?;
+    );
     let provider = provider_view(&provider, body.thinking, overrides.effort.as_deref());
     let yolo = snapshot.effective_yolo(template.yolo, overrides.yolo);
     Ok(json!({

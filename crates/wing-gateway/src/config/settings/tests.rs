@@ -586,44 +586,21 @@ async fn a_disconnected_writer_finishes_and_shutdown_drains_before_returning() {
     assert_eq!(sandbox.config.current().unwrap().generation(), 1);
     assert!(events.events.lock().unwrap().is_empty());
     let mut peers = Vec::new();
-    for _ in 1..reload::SETTINGS_CAPACITY {
-        let router = router.clone();
-        let stale = stale.clone();
-        peers.push(tokio::spawn(async move {
-            post(
-                &router,
-                "/api/settings/set",
-                json!({"base":stale,"document":minimal()}),
-            )
-            .await
-        }));
-    }
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while service.control.settings_slots.available_permits() != 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        post(
+    for _ in 0..12 {
+        let mut peer = Box::pin(post(
             &router,
             "/api/settings/set",
-            json!({"base":stale,"document":minimal()})
-        )
-        .await
-        .0,
-        503
-    );
-    assert_eq!(get(&router, "status").await["setup_mode"], false);
-    let closing = service.shutdown();
-    tokio::pin!(closing);
-    assert!(futures_util::poll!(&mut closing).is_pending());
+            json!({"base":stale,"document":minimal()}),
+        ));
+        assert!(futures_util::poll!(&mut peer).is_pending());
+        peers.push(peer);
+    }
     release.send(()).unwrap();
     for peer in peers {
-        assert_eq!(peer.await.unwrap().0, 409);
+        assert_eq!(peer.await.0, 409);
     }
-    closing.await.unwrap();
+    assert_eq!(get(&router, "status").await["setup_mode"], false);
+    service.shutdown().await.unwrap();
     assert!(sandbox.config.current().is_err());
     assert_eq!(events.events.lock().unwrap().len(), 1);
     let (status, closed) =
@@ -633,7 +610,62 @@ async fn a_disconnected_writer_finishes_and_shutdown_drains_before_returning() {
 }
 
 #[tokio::test]
-async fn body_limits_and_preview_decoding_keep_existing_route_shapes() {
+async fn tcp_disconnect_during_activation_preserves_commit_and_single_notification() {
+    use tokio::{
+        io::AsyncWriteExt,
+        net::{TcpListener, TcpStream},
+    };
+
+    let sandbox = Sandbox::new(MINIMAL);
+    let recorder = Arc::new(Recorder::default());
+    let trace = install(&sandbox, recorder.clone()).await;
+    let config = sandbox.config.clone();
+    let router = settings_routes(config.clone());
+    let current = get(&router, "get").await;
+    let mut document = current["values"].clone();
+    document["yolo"] = json!(true);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = CancellationToken::new();
+    let server = tokio::spawn(crate::platform::serve(listener, router, stop.clone()));
+    let body = json!({"base":current["fingerprint"], "document":document}).to_string();
+    let (entered, release) = trace.pause_at("provider");
+    let mut socket = TcpStream::connect(addr).await.unwrap();
+    socket.write_all(format!("POST /api/settings/set HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(parsed(&sandbox.path)["yolo"], true);
+    assert_eq!(fs::read(sandbox.backup()).unwrap(), MINIMAL.as_bytes());
+    assert!(recorder.events.lock().unwrap().is_empty());
+    drop(socket);
+    release.send(()).unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let response = client
+        .post(format!("http://{addr}/api/settings/set"))
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(recorder.events.lock().unwrap().len(), 1);
+    assert_eq!(
+        recorder.events.lock().unwrap()[0].fields["fingerprint"],
+        super::super::input::fingerprint(&fs::read(&sandbox.path).unwrap())
+    );
+    stop.cancel();
+    server.await.unwrap().unwrap();
+    config.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn large_bodies_and_preview_decoding_keep_existing_route_shapes() {
     let sandbox = Sandbox::new(MINIMAL);
     let router = super::super::routes(sandbox.config.clone(), Arc::new(NoTools));
     for (body, ct) in [
@@ -651,10 +683,10 @@ async fn body_limits_and_preview_decoding_keep_existing_route_shapes() {
         "POST",
         "/api/settings/set",
         None,
-        " ".repeat(super::super::input::MAX_HTTP_BODY_BYTES + 1),
+        " ".repeat(1024 * 1024 + 1),
     )
     .await;
-    assert_eq!(status, 413);
+    assert_eq!(status, 422);
     let path = "/api/agent/resolve";
     let (status, preview) = request(
         &router,
@@ -1084,7 +1116,7 @@ async fn fleet_is_reconciled_through_setup_save_reload_and_shutdown() {
     assert!(!startup.setup_mode_exited);
     assert!(access.active_runtime().unwrap().is_none());
 
-    fs::write(&ssh, vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    fs::create_dir(&ssh).unwrap();
     let settings = settings_routes(access.clone());
     let mut values = minimal();
     values["fleet"] = json!({"enabled":true,"include":["first"],"connect_timeout_seconds":0.2});
@@ -1107,6 +1139,7 @@ async fn fleet_is_reconciled_through_setup_save_reload_and_shutdown() {
             .map(|host| host["alias"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
+    fs::remove_dir(&ssh).unwrap();
     fs::write(&ssh, "Host first second\n HostName 127.0.0.1\n Port 1\n").unwrap();
     let (status, hosts) = post(&active.router, "/api/fleet/refresh", json!({})).await;
     assert_eq!(status, 200);
@@ -1272,13 +1305,11 @@ async fn settings_http_keeps_the_live_revision_when_an_editor_replaces_the_commi
 
 #[tokio::test]
 async fn settings_preserve_large_legacy_values_and_stream_a_large_previous_backup() {
-    let value = "x".repeat(super::super::input::MAX_HTTP_BODY_BYTES + 1);
+    let value = "x".repeat(1024 * 1024 + 1);
     let initial = format!("{MINIMAL}legacy: '{value}'\n");
     let sandbox = Sandbox::new(&initial);
     let prior_backup = fs::File::create(sandbox.backup()).unwrap();
-    prior_backup
-        .set_len(super::super::input::MAX_DOCUMENT_BYTES as u64 + 1)
-        .unwrap();
+    prior_backup.set_len(8 * 1024 * 1024 + 1).unwrap();
     let router = settings_routes(sandbox.config.clone());
     let view = get(&router, "get").await;
     assert_eq!(view["setup_mode"], false);
@@ -1296,20 +1327,16 @@ async fn settings_preserve_large_legacy_values_and_stream_a_large_previous_backu
 
 #[tokio::test]
 async fn settings_repair_an_unparsable_large_main_and_preserve_its_exact_bytes() {
-    use super::super::input::{MAX_DOCUMENT_BYTES, fingerprint};
+    use super::super::input::fingerprint;
 
-    let initial = format!("providers: [\n#{}", "z".repeat(MAX_DOCUMENT_BYTES));
+    let initial = format!("providers: [\n#{}", "z".repeat(8 * 1024 * 1024));
     let sandbox = Sandbox::new(&initial);
     install(&sandbox, Arc::new(Recorder::default())).await;
     let router = settings_routes(sandbox.config.clone());
     let view = get(&router, "get").await;
     assert_eq!(view["setup_mode"], true);
     assert_eq!(view["fingerprint"], fingerprint(initial.as_bytes()));
-    assert!(
-        view["problems"]
-            .to_string()
-            .contains("8 MiB YAML parsing limit")
-    );
+    assert!(view["problems"].to_string().contains("不是合法 YAML"));
     let (code, _) = post(
         &router,
         "/api/settings/set",

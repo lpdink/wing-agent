@@ -48,8 +48,7 @@ impl ConfigService {
     }
 
     pub(super) async fn set(self: &Arc<Self>, request: SetRequest) -> Result<SetResponse> {
-        self.submit(true, |service| service.apply_settings(request))
-            .await
+        self.serial(|service| service.apply_settings(request)).await
     }
 
     async fn apply_settings(self: Arc<Self>, request: SetRequest) -> Result<SetResponse> {

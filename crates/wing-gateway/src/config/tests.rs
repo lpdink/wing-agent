@@ -395,17 +395,12 @@ async fn config_io_and_yaml_errors_have_safe_reports() {
         assert_eq!(doc["values"], json!({}));
         assert_eq!(doc["fingerprint"].as_str().unwrap().len(), 64);
     }
-    sandbox.config(vec![b' '; input::MAX_DOCUMENT_BYTES + 1]);
-    let oversized = sandbox.boot().await;
-    assert!(match oversized.mode {
-        BootMode::Setup {
-            reason: BootFailure::ParseError,
-            problems,
-        } => problems[0].message.contains("8 MiB YAML parsing limit"),
-        _ => false,
-    });
-    fs::remove_file(oversized.service.config_path()).unwrap();
-    fs::create_dir(oversized.service.config_path()).unwrap();
+    let large = format!("{MINIMAL}#{}", "x".repeat(8 * 1024 * 1024 + 1));
+    sandbox.config(large);
+    let boot = sandbox.boot().await;
+    assert_eq!(boot.mode, BootMode::Normal);
+    fs::remove_file(boot.service.config_path()).unwrap();
+    fs::create_dir(boot.service.config_path()).unwrap();
     assert!(matches!(
         sandbox.boot().await.mode,
         BootMode::Setup {
@@ -426,7 +421,7 @@ async fn config_io_and_yaml_errors_have_safe_reports() {
 }
 
 #[test]
-fn yaml_merges_and_expansion_limits() {
+fn yaml_merges_literals_and_large_flat_documents() {
     let (doc, bad) = yaml(
         b"defaults: &defaults {port: 1234, host: localhost}\ngateway: {<<: *defaults, port: 45}\n",
     )
@@ -441,15 +436,11 @@ fn yaml_merges_and_expansion_limits() {
     assert!(yaml(b"first: 1\n---\nsecond: 2").is_err());
     assert!(yaml(b"a: &a [*a]").is_err());
     assert!(yaml(b"a: !invalid tagged").is_err());
-    let mut bomb = "a: &a ['a']\n".to_owned();
-    let mut previous = 'a';
-    for name in 'b'..='i' {
-        bomb.push_str(&format!("{name}: &{name} ["));
-        bomb.push_str(&vec![format!("*{previous}"); 10].join(","));
-        bomb.push_str("]\n");
-        previous = name;
-    }
-    assert!(yaml(bomb.as_bytes()).is_err());
+    let repeated = format!("a: &unit 'value'\nb: [{}]", "*unit, ".repeat(66_000));
+    let (doc, _) = yaml(repeated.as_bytes()).unwrap();
+    let sequence = doc.json()["b"].as_array().unwrap().clone();
+    assert_eq!(sequence.len(), 66_000);
+    assert!(sequence.iter().all(|item| item == "value"));
 }
 
 #[test]
@@ -612,34 +603,47 @@ async fn reload_keeps_old_config_on_parse_error_and_clears_failed_commands() {
 }
 
 #[tokio::test]
-async fn reload_and_disk_work_reject_excess_admission() {
+async fn configuration_reads_enter_beyond_four_running_workers() {
     let sandbox = Sandbox::new();
     sandbox.config(MINIMAL);
-    let boot = sandbox.boot().await;
-    let permit = boot
-        .service
-        .control
-        .transaction
-        .clone()
-        .try_acquire_owned()
-        .unwrap();
-    assert!(
-        matches!(boot.service.reload().await, Err(error) if error.kind == ErrorKind::Overloaded)
-    );
-    drop(permit);
-    let work = boot
-        .service
-        .workers
-        .clone()
-        .try_acquire_many_owned(MAX_BLOCKING_JOBS as u32)
-        .unwrap();
-    let router = routes(boot.service.clone(), Arc::new(Registry));
+    let service = sandbox.boot().await.service;
+    let mut releases = Vec::new();
+    let mut tasks = Vec::new();
+    for _ in 0..6 {
+        let (entered, observed) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        releases.push(release);
+        tasks.push(tokio::spawn({
+            let service = service.clone();
+            async move {
+                service
+                    .work(move || {
+                        entered.send(()).unwrap();
+                        blocked
+                            .recv_timeout(std::time::Duration::from_secs(5))
+                            .unwrap();
+                        Ok(())
+                    })
+                    .await
+            }
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(2), observed)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let router = routes(service.clone(), Arc::new(Registry));
     let (status, body) = http(&router, "GET", "/api/settings/get", Value::Null).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body["error"], "service_unavailable");
-    assert_eq!(boot.service.current().unwrap().generation(), 1);
-    drop(work);
-    assert!(boot.service.reload().await.unwrap().results[0].ok);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["setup_mode"], false);
+    assert_eq!(service.current().unwrap().generation(), 1);
+    for release in releases {
+        release.send(()).unwrap();
+    }
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+    assert!(service.reload().await.unwrap().results[0].ok);
 }
 
 #[tokio::test]
@@ -774,24 +778,32 @@ async fn command_resolution_obeys_primary_names_late_aliases_and_scan_bounds() {
         Some(" /help please <user_input>please</user_input>")
     );
     assert!(snapshot.expand_prompt("old", "").is_none());
-    assert!(
-        snapshot
-            .expand_prompt("shared", &"a".repeat(4 * 1024 * 1024))
-            .is_none()
+    let long = "a".repeat(4 * 1024 * 1024);
+    assert_eq!(
+        snapshot.expand_prompt("shared", &long).unwrap(),
+        format!(" /help {long} <user_input>{long}</user_input>")
     );
     let router = routes(boot.service.clone(), Arc::new(Registry));
     let (_, body) = http(&router, "GET", "/api/commands", Value::Null).await;
     assert_eq!(body["commands"][0]["aliases"], json!(["go"]));
     assert_eq!(body["commands"][1]["name"], "mycommand");
     assert_eq!(body["commands"][1]["aliases"], json!(["shared"]));
-    sandbox.write("rules/huge.md", vec![b'x'; 256 * 1024 + 1]);
-    assert!(
-        matches!(boot.service.load_resources(None, Vec::new(), vec!["rules/*.md".into()]).await, Err(error) if error.kind == ErrorKind::Overloaded)
-    );
-    let deep = (0..65).map(|_| "x").collect::<Vec<_>>().join("/");
-    assert!(
-        matches!(boot.service.load_resources(None, Vec::new(), vec![deep]).await, Err(error) if error.kind == ErrorKind::Overloaded)
-    );
+    let contents = "x".repeat(256 * 1024 + 1);
+    sandbox.write("rules/huge.md", &contents);
+    let loaded = boot
+        .service
+        .load_resources(None, Vec::new(), vec!["rules/*.md".into()])
+        .await
+        .unwrap();
+    assert_eq!(loaded.rules[0].content, contents);
+    let deep = (0..65).map(|_| "x").collect::<Vec<_>>().join("/") + "/deep.md";
+    sandbox.write(&deep, "tail");
+    let loaded = boot
+        .service
+        .load_resources(None, Vec::new(), vec![deep])
+        .await
+        .unwrap();
+    assert_eq!(loaded.rules[0].content, "tail");
 }
 
 #[tokio::test]
@@ -860,10 +872,6 @@ async fn dropping_a_request_does_not_release_its_worker_while_it_is_running() {
     entered_rx.await.unwrap();
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
-    assert_eq!(
-        boot.service.workers.available_permits(),
-        MAX_BLOCKING_JOBS - 1
-    );
     let (_, status) = http(
         &routes(boot.service.clone(), Arc::new(Registry)),
         "GET",
@@ -872,8 +880,13 @@ async fn dropping_a_request_does_not_release_its_worker_while_it_is_running() {
     )
     .await;
     assert_eq!(status["valid"], true);
+    use crate::boundary::Shutdown;
+    let shutdown = boot.service.shutdown();
+    tokio::pin!(shutdown);
+    assert!(futures_util::poll!(&mut shutdown).is_pending());
     release_tx.send(()).unwrap();
     settled_rx.await.unwrap();
+    shutdown.await.unwrap();
 }
 
 const REVIEW_BASE: &str = include_str!("fixtures/review-base.json");
@@ -982,8 +995,14 @@ async fn send_expansion_uses_current_bytes_with_frozen_names() {
         expected["command_recreated"]
     );
     sandbox.write("command.md", "---\nname: renamed\n---\n$ARGUMENTS");
-    assert!(
-        matches!(service.expand_prompt("pl".into(), "x".repeat(4 * 1024 * 1024)).await, Err(error) if error.kind == ErrorKind::Overloaded)
+    let long = "x".repeat(4 * 1024 * 1024);
+    assert_eq!(
+        service
+            .expand_prompt("pl".into(), long.clone())
+            .await
+            .unwrap()
+            .unwrap(),
+        format!("{long} <user_input>{long}</user_input>")
     );
     assert!(service.reload().await.unwrap().results[1].ok);
     assert!(expand("pl").await.unwrap().is_none());
@@ -1196,7 +1215,7 @@ async fn extension_credentials_never_roundtrip_through_public_settings() {
 }
 
 #[tokio::test]
-async fn unknown_model_diagnostics_are_bounded_for_many_matching_call_names() {
+async fn unknown_model_diagnostics_list_all_matching_call_names_and_problems() {
     let sandbox = Sandbox::new();
     sandbox.config(MINIMAL);
     let boot = sandbox.boot().await;
@@ -1213,22 +1232,20 @@ async fn unknown_model_diagnostics_are_bounded_for_many_matching_call_names() {
     let router = routes(boot.service.clone(), Arc::new(Registry));
     let (_, settings) = http(&router, "GET", "/api/settings/status", Value::Null).await;
     let problems = settings["problems"].as_array().unwrap();
-    assert_eq!(problems.len(), 129);
+    assert_eq!(problems.len(), 220);
     assert!(
         problems[0]["message"]
             .as_str()
             .unwrap()
             .contains("model-9, …")
     );
-    assert!(problems[0]["message"].as_str().unwrap().contains("and …"));
     assert!(
-        !problems[0]["message"]
+        problems[0]["message"]
             .as_str()
             .unwrap()
-            .contains("model-159")
+            .contains("'model-159' (provider 'p159')")
     );
-    assert!(problems[128]["message"].as_str().unwrap().contains("92"));
-    assert!(settings.to_string().len() < 100_000);
+    assert_eq!(problems[219]["path"], "agents[219].model");
     assert!(!boot.service.reload().await.unwrap().ok);
     assert!(Arc::ptr_eq(&original, &boot.service.current().unwrap()));
 }
@@ -1926,15 +1943,19 @@ async fn settings_serialization_survives_disconnect_and_reports_external_replace
         }
     });
     entered.await.unwrap();
-    assert!(matches!(service.reload().await, Err(error) if error.kind == ErrorKind::Overloaded));
-    assert!(
-        matches!(service.save_and_activate(|_| -> Result<SettingsWrite<()>> { panic!("overload must not write") }).await, Err(error) if error.kind == ErrorKind::Overloaded)
-    );
+    let mut queued_reload = Box::pin(service.reload());
+    assert!(futures_util::poll!(&mut queued_reload).is_pending());
+    let mut queued_write = Box::pin(service.save_and_activate(|_| -> Result<SettingsWrite<()>> {
+        panic!("a cancelled waiter must not write")
+    }));
+    assert!(futures_util::poll!(&mut queued_write).is_pending());
+    drop(queued_write);
     client.abort();
     assert!(matches!(client.await, Err(error) if error.is_cancelled()));
     let close = crate::boundary::Shutdown::shutdown(service.as_ref());
     tokio::pin!(close);
     assert!(futures_util::poll!(&mut close).is_pending());
+    assert!(matches!(queued_reload.await, Err(error) if error.kind == ErrorKind::Unavailable));
     release.send(()).unwrap();
     close.await.unwrap();
     let events = trace.take_events();
@@ -2508,14 +2529,17 @@ async fn settings_event_completes_after_disconnect_and_before_a_later_commit() {
     });
     observed.await.unwrap();
     let first_fingerprint = Disk::read(service.config_path()).fingerprint;
-    assert!(matches!(service.save_and_activate_with(
-        |_| -> Result<SettingsWrite<()>> { panic!("second write cannot cross publication") },
-        |_, _, _| Box::pin(async { panic!("second event cannot cross publication") }),
-    ).await, Err(error) if error.kind == ErrorKind::Overloaded));
+    let mut queued = Box::pin(service.save_and_activate_with(
+        |_| -> Result<SettingsWrite<()>> { panic!("cancelled write entered") },
+        |_, _, _| Box::pin(async { panic!("cancelled publication entered") }),
+    ));
+    assert!(futures_util::poll!(&mut queued).is_pending());
+    drop(queued);
     first.abort();
     assert!(matches!(first.await, Err(error) if error.is_cancelled()));
     release.send(()).unwrap();
-    drop(service.control.transaction.acquire().await.unwrap());
+    service.control.tasks.close();
+    service.control.tasks.wait().await;
     trace.configure_failures(&[]);
     let approval = events.clone();
     let second = service
@@ -2741,7 +2765,7 @@ async fn normal_and_setup_auth_warning_wire_matches_actual_base() {
 }
 
 #[tokio::test]
-async fn resolve_counts_the_final_utf8_prompt_with_rule_paths_and_separators() {
+async fn resolve_keeps_the_full_utf8_prompt_with_rule_paths_and_separators() {
     const LIMIT: usize = 4 * 1024 * 1024;
     const FILE_LIMIT: usize = 256 * 1024;
     let sandbox = Sandbox::new();
@@ -2778,18 +2802,15 @@ async fn resolve_counts_the_final_utf8_prompt_with_rule_paths_and_separators() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(preview["system_prompt"].as_str(), Some(expected.as_str()));
-    let (status, failure) = http(
+    let (status, preview) = http(
         &router,
         "POST",
         path,
         json!({"agent":{"append_system_prompt":"  补a \n"}}),
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        failure,
-        json!({"error":"service_unavailable","detail":"agent system prompt resources exceed their budget"})
-    );
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(preview["system_prompt"], expected.replacen("补", "补a", 1));
 }
 
 #[tokio::test]
@@ -2878,4 +2899,47 @@ fn shared_tool_selection_and_yolo_keep_base_precedence() {
     assert!(!snapshot.effective_yolo(Some(false), None));
     assert!(!snapshot.effective_yolo(Some(true), Some(false)));
     assert!(snapshot.effective_yolo(Some(false), Some(true)));
+}
+
+#[tokio::test]
+async fn rules_with_extremely_long_literal_paths_reach_the_os_without_stack_recursion() {
+    let sandbox = Sandbox::new();
+    sandbox.config(MINIMAL);
+    let service = sandbox.boot().await.service;
+    let path = "dir/".repeat(30_000) + "rule.md";
+    assert!(
+        service
+            .load_resources(None, Vec::new(), vec![path])
+            .await
+            .unwrap()
+            .rules
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn settings_preserve_diagnostics_for_long_keys_with_common_prefixes() {
+    let sandbox = Sandbox::new();
+    let prefix = "same".repeat(150);
+    let first = format!("{prefix}a");
+    let second = format!("{prefix}b");
+    sandbox.config(format!(
+        "{MINIMAL}fleet:\n  hosts:\n    {first}: {{port: []}}\n    {second}: {{port: []}}\n"
+    ));
+    let router = routes(sandbox.boot().await.service, Arc::new(Registry));
+    let (_, status) = http(&router, "GET", "/api/settings/status", Value::Null).await;
+    let paths = status["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|problem| problem["path"].as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        paths.contains(&format!("fleet.hosts.{first}.port").as_str()),
+        "{paths:?}"
+    );
+    assert!(
+        paths.contains(&format!("fleet.hosts.{second}.port").as_str()),
+        "{paths:?}"
+    );
 }

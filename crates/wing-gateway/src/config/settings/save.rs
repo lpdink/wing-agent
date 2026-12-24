@@ -90,7 +90,7 @@ pub(super) fn save(path: &Path, request: SetRequest) -> Result<Outcome> {
     let old = Disk::from_file(prior.as_ref());
     let raw = prior
         .as_ref()
-        .and_then(|file| file.bytes.as_deref())
+        .map(|file| file.bytes.as_slice())
         .and_then(|bytes| {
             old.raw.as_ref()?;
             yaml(bytes).ok().map(|(value, _)| value)

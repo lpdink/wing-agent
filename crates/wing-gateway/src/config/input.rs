@@ -14,27 +14,16 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use yaml_edit::{YamlFile, YamlNode};
 
-pub(super) const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
-
-pub(super) const MAX_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
-const MAX_LEGACY_BYTES: usize = 64 * 1024 * 1024;
-
 pub(super) struct ConfigFile {
-    pub bytes: Option<Vec<u8>>,
+    pub bytes: Vec<u8>,
     pub fingerprint: String,
     pub permissions: Permissions,
 }
 
 pub(super) fn config_file(path: &Path) -> io::Result<Option<ConfigFile>> {
-    let mut bytes = Some(Vec::new());
+    let mut bytes = Vec::new();
     scan_config(path, |chunk| {
-        if let Some(buffer) = &mut bytes {
-            if buffer.len() + chunk.len() <= MAX_DOCUMENT_BYTES {
-                buffer.extend_from_slice(chunk);
-            } else {
-                bytes = None;
-            }
-        }
+        bytes.extend_from_slice(chunk);
         Ok(())
     })
     .map(|file| {
@@ -60,20 +49,12 @@ pub(super) fn scan_config(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    if metadata.len() > MAX_LEGACY_BYTES as u64 {
-        return Err(config_too_large());
-    }
     let mut digest = Sha256::new();
-    let mut total = 0;
     let mut buffer = [0; 16 * 1024];
     loop {
         let count = file.read(&mut buffer)?;
         if count == 0 {
             break;
-        }
-        total += count;
-        if total > MAX_LEGACY_BYTES {
-            return Err(config_too_large());
         }
         digest.update(&buffer[..count]);
         consume(&buffer[..count])?;
@@ -97,23 +78,10 @@ fn hex_digest(digest: Sha256) -> String {
     hex
 }
 
-fn config_too_large() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "configuration exceeds the 64 MiB file limit",
-    )
-}
-
-pub(super) fn read_file(path: &Path, limit: usize) -> io::Result<(Vec<u8>, std::fs::Metadata)> {
-    let (file, metadata) = open_regular(path)?;
+pub(super) fn read_file(path: &Path) -> io::Result<(Vec<u8>, Metadata)> {
+    let (mut file, metadata) = open_regular(path)?;
     let mut bytes = Vec::new();
-    file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "file exceeds the byte limit",
-        ));
-    }
+    file.read_to_end(&mut bytes)?;
     Ok((bytes, metadata))
 }
 
@@ -171,17 +139,25 @@ fn account_home(account: &[u8]) -> io::Result<PathBuf> {
     let mut record = MaybeUninit::<libc::passwd>::uninit();
     let mut result = ptr::null_mut();
     // POSIX writes a passwd record only on success. Its strings borrow `buffer`.
-    let status = unsafe {
-        libc::getpwnam_r(
-            account.as_ptr(),
-            record.as_mut_ptr(),
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-            &mut result,
-        )
-    };
-    if status != 0 {
-        return Err(io::Error::from_raw_os_error(status));
+    loop {
+        let status = unsafe {
+            libc::getpwnam_r(
+                account.as_ptr(),
+                record.as_mut_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut result,
+            )
+        };
+        match status {
+            0 => break,
+            libc::ERANGE => {
+                let growth = buffer.len();
+                buffer.try_reserve_exact(growth).map_err(io::Error::other)?;
+                buffer.resize(growth * 2, 0);
+            }
+            error => return Err(io::Error::from_raw_os_error(error)),
+        }
     }
     if result.is_null() {
         return Err(io::Error::from(io::ErrorKind::NotFound));
@@ -253,9 +229,8 @@ pub(super) fn yaml(bytes: &[u8]) -> Result<(YamlValue, bool), serde_yaml_ng::Err
     let original =
         std::str::from_utf8(bytes).map_err(<serde_yaml_ng::Error as de::Error>::custom)?;
     let source = source_for_serde(original)?;
-    let remaining = Cell::new(65_536);
     let non_string_top_key = Cell::new(false);
-    // The CST supplies plain-scalar spans. Serde decodes the values and caps alias expansion.
+    // The CST supplies plain-scalar spans for PyYAML scalar compatibility.
     let mut styles = HashMap::new();
     walk_yaml(&source, &mut |node| {
         if let YamlNode::Scalar(_) = node {
@@ -271,7 +246,6 @@ pub(super) fn yaml(bytes: &[u8]) -> Result<(YamlValue, bool), serde_yaml_ng::Err
         }
     });
     let reader = YamlReader {
-        remaining: &remaining,
         non_string_top_key: &non_string_top_key,
         source_start: source.as_ptr() as usize,
         styles: &styles,
@@ -514,7 +488,6 @@ fn underscored_float(value: &str) -> Option<Plain> {
 
 #[derive(Clone, Copy)]
 struct YamlReader<'a> {
-    remaining: &'a Cell<usize>,
     non_string_top_key: &'a Cell<bool>,
     source_start: usize,
     styles: &'a HashMap<usize, Plain>,
@@ -525,12 +498,6 @@ impl<'de> DeserializeSeed<'de> for YamlReader<'_> {
     type Value = YamlValue;
 
     fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<YamlValue, D::Error> {
-        let capacity = self
-            .remaining
-            .get()
-            .checked_sub(1)
-            .ok_or_else(|| de::Error::custom("expanded YAML exceeds the node limit"))?;
-        self.remaining.set(capacity);
         deserializer.deserialize_any(self)
     }
 }
@@ -610,12 +577,6 @@ impl<'de> Visitor<'de> for YamlReader<'_> {
     }
 
     fn visit_str<E: de::Error>(self, value: &str) -> Result<YamlValue, E> {
-        let available = self
-            .remaining
-            .get()
-            .checked_sub(value.len().div_ceil(64))
-            .ok_or_else(|| E::custom("expanded YAML exceeds the scalar byte limit"))?;
-        self.remaining.set(available);
         Ok(YamlValue::Scalar(Value::String(value.to_owned())))
     }
 

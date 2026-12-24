@@ -1,4 +1,14 @@
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    task::Context,
+    time::{Duration, Instant},
+};
 
 use axum::{
     body::{Body, HttpBody},
@@ -9,19 +19,121 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version,
 use http_body_util::BodyExt;
 use hyper::{body::Incoming, client::conn::http1};
 use hyper_util::rt::TokioIo;
-use tokio::{net::TcpStream, sync::OwnedSemaphorePermit, time::timeout};
-use tokio_util::sync::CancellationToken;
+use tokio::{
+    net::TcpStream,
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::timeout,
+};
 
-use super::{FleetHealth, Host, Target, offline, ssh};
+use super::{FleetHealth, Host, Target, headers, offline, ssh};
 use crate::platform::error_response;
 
-const HEALTH_LIMIT: usize = 16 * 1024;
+const POOL_CONNECTIONS: usize = 100;
+const POOL_IDLE: usize = 20;
+const KEEP_ALIVE: Duration = Duration::from_secs(5);
 
-type Driver = http1::Connection<TokioIo<TcpStream>, Body>;
+type Driver = http1::Connection<TokioIo<headers::TunnelStream>, Body>;
+
+struct Wire {
+    sender: http1::SendRequest<Body>,
+    driver: Driver,
+    next_response: Arc<AtomicBool>,
+    slot: Option<ConnectionSlot>,
+}
+
+struct ConnectionSlot {
+    id: u64,
+    count: Arc<AtomicUsize>,
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct Lease {
+    wire: Option<Wire>,
+    _permit: Option<OwnedSemaphorePermit>,
+}
 
 struct Exchange {
     response: http::Response<Incoming>,
-    driver: Option<Driver>,
+    lease: Lease,
+}
+
+pub(super) struct ProxyClient {
+    active: Arc<Semaphore>,
+    idle: Mutex<BTreeMap<u64, (Instant, Wire)>>,
+    open: Arc<AtomicUsize>,
+    next_id: AtomicU64,
+}
+
+impl ProxyClient {
+    pub fn new() -> Self {
+        Self {
+            active: Arc::new(Semaphore::new(POOL_CONNECTIONS)),
+            idle: Mutex::new(BTreeMap::new()),
+            open: Arc::default(),
+            next_id: AtomicU64::new(0),
+        }
+    }
+
+    pub fn close(&self) {
+        self.active.close();
+        self.idle.lock().unwrap().clear();
+    }
+
+    async fn checkout(&self, port: u16, wait: Duration) -> Result<Lease, TransferError> {
+        let permit = self
+            .active
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| TransferError::Closed)?;
+        let mut lease = Lease {
+            wire: None,
+            _permit: Some(permit),
+        };
+        let cached = {
+            let mut idle = self.idle.lock().unwrap();
+            self.evict_idle(&mut idle);
+            idle.pop_first().map(|(_, (_, wire))| wire)
+        };
+        if let Some(wire) = cached {
+            lease.wire = Some(wire);
+            return Ok(lease);
+        }
+        self.open.fetch_add(1, Ordering::Relaxed);
+        let slot = ConnectionSlot {
+            id: self.next_id.fetch_add(1, Ordering::Relaxed),
+            count: self.open.clone(),
+        };
+        let mut wire = connect(port, wait).await?;
+        wire.slot = Some(slot);
+        lease.wire = Some(wire);
+        Ok(lease)
+    }
+
+    fn recycle(&self, wire: Wire) {
+        let mut idle = self.idle.lock().unwrap();
+        if self.active.is_closed() {
+            return;
+        }
+        let id = wire.slot.as_ref().expect("pooled connection").id;
+        idle.insert(id, (Instant::now(), wire));
+        self.evict_idle(&mut idle);
+    }
+
+    fn evict_idle(&self, idle: &mut BTreeMap<u64, (Instant, Wire)>) {
+        let mut context = Context::from_waker(futures_util::task::noop_waker_ref());
+        idle.retain(|_, (since, wire)| {
+            since.elapsed() <= KEEP_ALIVE
+                && Pin::new(&mut wire.driver).poll(&mut context).is_pending()
+        });
+        // Locked HTTPcore measures surplus against all entries when iterating idle sockets.
+        while self.open.load(Ordering::Relaxed) > POOL_IDLE && idle.pop_first().is_some() {}
+    }
 }
 
 pub(super) fn strip_hop_headers(headers: &mut HeaderMap) {
@@ -124,35 +236,72 @@ pub(super) async fn dial(port: u16, deadline: Duration) -> io::Result<TcpStream>
     Ok(socket)
 }
 
-async fn send(request: Request, port: u16, deadline: Duration) -> Result<Exchange, TransferError> {
-    let socket = dial(port, deadline).await?;
-    let (mut sender, mut driver) = http1::handshake(TokioIo::new(socket)).await?;
-    let mut sent = std::pin::pin!(sender.send_request(request));
-    let exchange = tokio::select! {
-        biased;
-        response = &mut sent => Exchange { response: response?, driver: Some(driver) },
-        done = &mut driver => {
-            done?;
-            Exchange { response: sent.await?, driver: None }
-        }
-    };
-    Ok(exchange)
+async fn connect(port: u16, wait: Duration) -> Result<Wire, TransferError> {
+    let socket = dial(port, wait).await?;
+    let (socket, next_response) = headers::TunnelStream::new(socket, headers::Rules::Http);
+    let (sender, driver) = http1::Builder::new()
+        .max_headers(headers::HTTP_HEADER_MAP_ENTRIES)
+        .read_buf_exact_size(Some(headers::HTTP_READ_BYTES))
+        .handshake(TokioIo::new(socket))
+        .await?;
+    Ok(Wire {
+        sender,
+        driver,
+        next_response,
+        slot: None,
+    })
 }
 
-async fn next_frame(
-    exchange: &mut Exchange,
-) -> Result<Option<hyper::body::Frame<axum::body::Bytes>>, hyper::Error> {
-    loop {
-        let body = exchange.response.body_mut();
-        let Some(driver) = exchange.driver.as_mut() else {
-            return body.frame().await.transpose();
+async fn send(request: Request, mut lease: Lease) -> Result<Exchange, TransferError> {
+    let wire = lease.wire.as_mut().expect("leased HTTP connection");
+    wire.next_response.store(true, Ordering::Relaxed);
+    let mut sent = std::pin::pin!(wire.sender.send_request(request));
+    let response = tokio::select! {
+        biased;
+        response = &mut sent => response?,
+        done = &mut wire.driver => {
+            lease.wire = None;
+            done?;
+            sent.await?
+        }
+    };
+    Ok(Exchange { response, lease })
+}
+
+impl Exchange {
+    async fn next_frame(
+        &mut self,
+    ) -> Result<Option<hyper::body::Frame<axum::body::Bytes>>, hyper::Error> {
+        loop {
+            let body = self.response.body_mut();
+            let Some(wire) = self.lease.wire.as_mut() else {
+                return body.frame().await.transpose();
+            };
+            tokio::select! {
+                biased;
+                frame = body.frame() => return frame.transpose(),
+                result = &mut wire.driver => {
+                    self.lease.wire = None;
+                    result?;
+                }
+            }
+        }
+    }
+
+    async fn finish(&mut self, target: &Target) -> Result<(), TransferError> {
+        let Some(mut wire) = self.lease.wire.take() else {
+            return Ok(());
         };
+        // Readiness requires the response and the upload to finish their HTTP/1 cycle.
         tokio::select! {
             biased;
-            frame = body.frame() => return frame.transpose(),
-            result = driver => {
-                exchange.driver = None;
-                result?;
+            () = target.stop.cancelled() => Err(TransferError::Closed),
+            done = &mut wire.driver => done.map_err(TransferError::from),
+            ready = wire.sender.ready() => {
+                if ready.is_ok() {
+                    target.http.recycle(wire);
+                }
+                Ok(())
             }
         }
     }
@@ -171,19 +320,19 @@ pub(super) async fn health(port: u16, wait: Duration) -> anyhow::Result<FleetHea
             .uri("/api/health")
             .header(header::HOST, ssh::address(port).to_string())
             .body(Body::empty())?;
-        let mut exchange = send(request, port, wait).await?;
+        let lease = Lease {
+            wire: Some(connect(port, wait).await?),
+            _permit: None,
+        };
+        let mut exchange = send(request, lease).await?;
         let status = exchange.response.status();
         anyhow::ensure!(
             status.is_success(),
             "Remote Gateway health returned HTTP {status}"
         );
         let mut bytes = Vec::new();
-        while let Some(frame) = next_frame(&mut exchange).await? {
+        while let Some(frame) = exchange.next_frame().await? {
             if let Ok(chunk) = frame.into_data() {
-                anyhow::ensure!(
-                    bytes.len() + chunk.len() <= HEALTH_LIMIT,
-                    "Remote Gateway health exceeds its size limit"
-                );
                 bytes.extend_from_slice(&chunk);
             }
         }
@@ -228,7 +377,6 @@ pub(super) async fn proxy(
     raw: Uri,
     host: Arc<Host>,
     target: Arc<Target>,
-    permit: (OwnedSemaphorePermit, OwnedSemaphorePermit),
 ) -> Response {
     let alias = &host.spec.alias;
     let connect = request.method() == Method::CONNECT;
@@ -236,7 +384,17 @@ pub(super) async fn proxy(
     let result = tokio::select! {
         biased;
         () = target.stop.cancelled() => Err(TransferError::Closed),
-        result = send(request, target.port, target.timeout) => result,
+        result = async {
+            let lease = target.http.checkout(target.port, target.timeout).await?;
+            let mut exchange = send(request, lease).await?;
+            let status = exchange.response.status();
+            if exchange.response.body().is_end_stream()
+                && !(status.is_informational() || connect && status.is_success())
+            {
+                exchange.finish(&target).await?;
+            }
+            Ok(exchange)
+        } => result,
     };
     match result {
         Ok(exchange)
@@ -255,7 +413,7 @@ pub(super) async fn proxy(
             *response.headers_mut() = std::mem::take(exchange.response.headers_mut());
             downstream_headers(response.headers_mut(), alias, target.port);
             if !exchange.response.body().is_end_stream() {
-                *response.body_mut() = body_stream(exchange, host, target, permit);
+                *response.body_mut() = body_stream(exchange, host, target);
             }
             response
         }
@@ -272,40 +430,37 @@ pub(super) async fn proxy(
     }
 }
 
-fn body_stream(
-    mut exchange: Exchange,
-    host: Arc<Host>,
-    target: Arc<Target>,
-    permit: (OwnedSemaphorePermit, OwnedSemaphorePermit),
-) -> Body {
+fn body_stream(mut exchange: Exchange, host: Arc<Host>, target: Arc<Target>) -> Body {
     let stream = async_stream::stream! {
-        let _permit = permit;
         loop {
-            match read_frame(&mut exchange, &host, &target, &target.stop).await {
+            let frame: Result<_, TransferError> = tokio::select! {
+                biased;
+                () = target.stop.cancelled() => Err(TransferError::Closed),
+                result = exchange.next_frame() => result.map_err(TransferError::Http),
+            };
+            let result = match frame {
                 Ok(Some(frame)) => {
-                    if let Ok(data) = frame.into_data() { yield Ok(data); }
+                    if exchange.response.body().is_end_stream() {
+                        let result = exchange.finish(&target).await;
+                        if let Ok(data) = frame.into_data() { yield Ok(data); }
+                        result
+                    } else {
+                        if let Ok(data) = frame.into_data() { yield Ok(data); }
+                        continue;
+                    }
                 }
-                Ok(None) => break,
-                Err(error) => { yield Err(error); break; }
+                Ok(None) => exchange.finish(&target).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                if !matches!(error, TransferError::Closed) {
+                    tracing::debug!(alias = %host.spec.alias, %error, "Fleet HTTP response interrupted");
+                    host.lost(&target);
+                }
+                yield Err(error);
             }
+            break;
         }
     };
     Body::from_stream(stream)
-}
-
-async fn read_frame(
-    exchange: &mut Exchange,
-    host: &Host,
-    target: &Target,
-    stop: &CancellationToken,
-) -> anyhow::Result<Option<hyper::body::Frame<axum::body::Bytes>>> {
-    tokio::select! {
-        biased;
-        () = stop.cancelled() => Err(TransferError::Closed.into()),
-        result = next_frame(exchange) => result.map_err(|error| {
-            tracing::debug!(alias = %host.spec.alias, %error, "Fleet HTTP response interrupted");
-            host.lost(target);
-            error.into()
-        })
-    }
 }

@@ -25,20 +25,19 @@ fn large_host_declaration_filters_before_evaluation_without_quadratic_matching()
     assert_eq!(hosts.len(), 10);
     assert_eq!(hosts[0].alias, "h00002");
     assert_eq!(hosts[9].hostname, "h24988.loopback");
-    let error = discover(
+    let all = discover(
         Some(&config),
         &Settings::default(),
         &CancellationToken::new(),
     )
-    .err()
     .unwrap();
-    assert!(error.to_string().contains("exceeds 256 hosts"), "{error}");
+    assert_eq!(all.len(), 24_989);
+    assert_eq!(all.last().unwrap().alias, "h24989");
 }
 
 #[test]
-fn wildcard_matching_keeps_glob_classes_unicode_and_work_limits() {
+fn wildcard_matching_keeps_glob_classes_unicode_and_cancellation() {
     let stop = CancellationToken::new();
-    let mut budget = Budget::new(&stop);
     for (pattern, text, classes, matched) in [
         ("**a*[!0-9]?é", "a_界é", true, true),
         ("a[[]?", "a[z", true, true),
@@ -51,40 +50,34 @@ fn wildcard_matching_keeps_glob_classes_unicode_and_work_limits() {
         ("prefix*longsuffix", "pre", true, false),
         ("*notsuffix", "xwrong", true, false),
     ] {
-        let compiled = NamePattern::compile(pattern, classes, &mut budget).unwrap();
+        let compiled = NamePattern::compile(pattern, classes, &stop).unwrap();
         assert_eq!(
-            compiled.matches(text, &mut budget).unwrap(),
+            compiled.matches(text, &stop).unwrap(),
             matched,
             "{pattern} {text}"
         );
     }
-    assert!(NamePattern::compile(&format!("{}*", "a".repeat(4096)), true, &mut budget).is_err());
-    let candidate = NamePattern::compile("*needle*tail", true, &mut budget).unwrap();
-    budget.steps = 50;
-    let error = candidate
-        .matches("aaaaaaaaaaaaaaaaaaatail", &mut budget)
-        .unwrap_err();
-    assert!(error.to_string().contains("work budget"));
-    budget.steps = 4096;
+    let large = "a".repeat(4096);
+    let long = NamePattern::compile(&format!("{large}*"), true, &stop).unwrap();
+    assert!(long.matches(&format!("{large}tail"), &stop).unwrap());
+    let candidate = NamePattern::compile("*needle*tail", true, &stop).unwrap();
+    assert!(!candidate.matches("aaaaaaaaaaaaaaaaaaatail", &stop).unwrap());
     let detailed_class = format!("*[{}]x*tail", "a".repeat(256));
-    let detailed_class = NamePattern::compile(&detailed_class, true, &mut budget).unwrap();
-    budget.steps = 300;
-    let error = detailed_class
-        .matches("baaaaaaaaaaaaaaaaatail", &mut budget)
-        .unwrap_err();
-    assert!(error.to_string().contains("work budget"));
+    let detailed_class = NamePattern::compile(&detailed_class, true, &stop).unwrap();
+    assert!(
+        !detailed_class
+            .matches("baaaaaaaaaaaaaaaaatail", &stop)
+            .unwrap()
+    );
     stop.cancel();
     assert_eq!(
-        candidate
-            .matches("needle-tail", &mut budget)
-            .unwrap_err()
-            .kind(),
+        candidate.matches("needle-tail", &stop).unwrap_err().kind(),
         io::ErrorKind::Interrupted
     );
 }
 
 #[test]
-fn include_enumerates_sparse_matches_under_shared_directory_limit() {
+fn include_enumerates_sparse_matches_beyond_old_scan_limit() {
     let folder = tempfile::tempdir().unwrap();
     let dir = folder.path().join("parts");
     fs::create_dir(&dir).unwrap();
@@ -94,7 +87,7 @@ fn include_enumerates_sparse_matches_under_shared_directory_limit() {
         format!("Include {}/selected-*.ssh\n", dir.display()),
     )
     .unwrap();
-    for n in 0..32 {
+    for n in 0..8200 {
         fs::write(dir.join(format!("irrelevant-{n}")), "").unwrap();
     }
     for (suffix, value) in [("20", "late"), ("10", "early")] {
@@ -109,11 +102,11 @@ fn include_enumerates_sparse_matches_under_shared_directory_limit() {
         discover(Some(&config), &Settings::default(), &stop).unwrap()[0].hostname,
         "early.test"
     );
-    let mut budget = Budget::new(&stop);
-    budget.entries = 33;
-    let error = include_paths(&dir.join("no-matches-*.ssh"), &mut budget).unwrap_err();
-    assert!(error.to_string().contains("directory scan limit"));
-    assert_eq!(budget.entries, 0);
+    assert!(
+        include_paths(&dir.join("no-matches-*.ssh"), &stop)
+            .unwrap()
+            .is_empty()
+    );
     stop.cancel();
     let error = discover(Some(&config), &Settings::default(), &stop)
         .err()
@@ -122,10 +115,49 @@ fn include_enumerates_sparse_matches_under_shared_directory_limit() {
 }
 
 #[test]
-fn included_path_depth_budget_reports_before_walking() {
-    let stop = CancellationToken::new();
-    let mut budget = Budget::new(&stop);
-    let input = PathBuf::from("nested/".repeat(MAX_PATH_DEPTH + 1));
-    let error = include_paths(&input, &mut budget).unwrap_err();
-    assert!(error.to_string().contains("path depth limit"));
+fn included_path_beyond_old_depth_limit_is_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let deep = temp.path().join("nested/".repeat(65));
+    fs::create_dir_all(&deep).unwrap();
+    let selected = deep.join("target");
+    fs::write(&selected, "Host deep\n HostName deep.test\n").unwrap();
+    let input = temp.path().join("config");
+    fs::write(&input, format!("Include {}/*\n", deep.display())).unwrap();
+    let hosts = discover(
+        Some(&input),
+        &Settings::default(),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert_eq!(hosts[0].alias, "deep");
+}
+
+#[test]
+fn discovery_reads_over_the_old_include_count_and_aggregate_byte_limits() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("parts");
+    fs::create_dir(&dir).unwrap();
+    for index in 0..1030 {
+        let contents = if index < 9 {
+            format!("#{}\n", "x".repeat(1024 * 1024 + 1))
+        } else {
+            String::new()
+        };
+        fs::write(dir.join(format!("{index:04}.ssh")), contents).unwrap();
+    }
+    fs::write(
+        dir.join("last.ssh"),
+        "Host expected\n HostName expected.test\n",
+    )
+    .unwrap();
+    let config = temp.path().join("config");
+    fs::write(&config, format!("Include {}/*.ssh\n", dir.display())).unwrap();
+    let hosts = discover(
+        Some(&config),
+        &Settings::default(),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].hostname, "expected.test");
 }

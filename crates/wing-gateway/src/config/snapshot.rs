@@ -7,7 +7,7 @@ use indexmap::IndexMap;
 use serde_json::{Value, json};
 
 use super::{
-    catalog::{Problem, Problems, clamp},
+    catalog::{Problem, Problems},
     resources::Commands,
 };
 use crate::boundary::{
@@ -179,7 +179,7 @@ impl Snapshot {
             let warning = id.map(|id| {
                 format!(
                     "recorded model id '{}' is not in config; restoring recorded model",
-                    clamp(id, 128)
+                    id
                 )
             });
             return RestoredModel {
@@ -288,11 +288,7 @@ impl ConfigSnapshot for Snapshot {
         let template = self.templates.get(name).ok_or_else(|| {
             invalid(format!(
                 "Agent 模板 '{name}' 不存在。可用模板: {:?}",
-                self.templates
-                    .keys()
-                    .take(11)
-                    .map(|key| clamp(key, 128))
-                    .collect::<Vec<_>>()
+                self.templates.keys().collect::<Vec<_>>()
             ))
         })?;
         Ok(AgentTemplate {
@@ -463,7 +459,7 @@ fn validate_provider<'a>(
             problems.push(Problem::field(
                 &format!("{path}.name"),
                 "duplicate",
-                format!("duplicate model name: '{}'", clamp(call_name, 128)),
+                format!("duplicate model name: '{}'", call_name),
             ));
         }
         let explicit = spec["id"].as_str();
@@ -478,9 +474,9 @@ fn validate_provider<'a>(
             problems.push(Problem::field(&id_path, "invalid_value", "model id must be non-empty, at most 128 characters, and contain no control characters or surrounding whitespace"));
         }
         if let Some((_, owner)) = models.get(id) {
-            let shown_id = clamp(id, 128);
-            let shown_name = clamp(name, 128);
-            let shown_owner = clamp(owner, 128);
+            let shown_id = id;
+            let shown_name = name;
+            let shown_owner = owner;
             let message = if *owner == name {
                 format!(
                     "duplicate model id '{shown_id}' declared twice by provider '{shown_name}'."
@@ -490,7 +486,7 @@ fn validate_provider<'a>(
                     "duplicate model id '{shown_id}': declared by provider '{shown_owner}' and provider '{shown_name}'."
                 )
             };
-            let shown_call = clamp(call_name, 128);
+            let shown_call = call_name;
             let mut problem = Problem::field(
                 &id_path,
                 "duplicate",
@@ -520,39 +516,30 @@ fn validate_provider<'a>(
         if let (Some(window), Some(keep)) = (window, keep)
             && keep >= window
         {
-            problems.push(Problem::field(&format!("{path}.keep_recent_tokens"), "invalid_value", format!("model '{}': keep_recent_tokens ({keep}) must be less than context_window_tokens ({window})", clamp(call_name, 128))));
+            problems.push(Problem::field(&format!("{path}.keep_recent_tokens"), "invalid_value", format!("model '{}': keep_recent_tokens ({keep}) must be less than context_window_tokens ({window})", call_name)));
         }
     }
 }
 
 struct ModelHints {
     available: String,
-    calls: HashMap<String, CallHints>,
-}
-
-#[derive(Default)]
-struct CallHints {
-    entries: Vec<(String, String)>,
-    more: bool,
+    calls: HashMap<String, Vec<(String, String)>>,
 }
 
 impl ModelHints {
     fn new<'a>(refs: impl Iterator<Item = (&'a str, &'a str, &'a str)>) -> Self {
         let mut ids = Vec::new();
-        let mut calls: HashMap<String, CallHints> = HashMap::new();
+        let mut calls: HashMap<String, Vec<_>> = HashMap::new();
         for (id, name, provider) in refs {
             if ids.len() < 10 {
-                ids.push(clamp(id, 96));
+                ids.push(id);
             } else if ids.len() == 10 {
-                ids.push("…".into());
+                ids.push("…");
             }
-            let call = calls.entry(name.to_owned()).or_default();
-            if call.entries.len() < 8 {
-                call.entries
-                    .push((clamp(id, 96).into_owned(), clamp(provider, 64).into_owned()));
-            } else {
-                call.more = true;
-            }
+            calls
+                .entry(name.to_owned())
+                .or_default()
+                .push((id.to_owned(), provider.to_owned()));
         }
         Self {
             available: ids.join(", "),
@@ -561,29 +548,21 @@ impl ModelHints {
     }
 
     fn unknown(&self, id: &str) -> String {
-        let shown = clamp(id, 128);
-        let mut message = format!(
-            "unknown model id '{shown}'; available ids: {}",
-            self.available
-        );
-        if let Some(call) = self.calls.get(id.trim()) {
-            let single = call.entries.len() == 1;
+        let mut message = format!("unknown model id '{id}'; available ids: {}", self.available);
+        if let Some(entries) = self.calls.get(id.trim()) {
+            let single = entries.len() == 1;
             let noun = if single { "model id" } else { "model ids" };
             let target = if single {
-                format!("send '{}'", call.entries[0].0)
+                format!("send '{}'", entries[0].0)
             } else {
                 "send one of those ids".into()
             };
-            let mut described = call
-                .entries
+            let described = entries
                 .iter()
                 .map(|(id, provider)| format!("'{id}' (provider '{provider}')"))
                 .collect::<Vec<_>>()
                 .join(" and ");
-            if call.more {
-                described.push_str(" and …");
-            }
-            message.push_str(&format!("; note: '{shown}' is the call name of {noun} {described} — declare an explicit id or {target}"));
+            message.push_str(&format!("; note: '{id}' is the call name of {noun} {described} — declare an explicit id or {target}"));
         }
         message
     }

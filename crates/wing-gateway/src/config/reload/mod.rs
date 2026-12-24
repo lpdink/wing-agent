@@ -7,7 +7,7 @@ use std::{
 use async_trait::async_trait;
 use axum::Router;
 use futures_util::{FutureExt, future::BoxFuture};
-use tokio::sync::Semaphore;
+use tokio::sync::Mutex;
 use tokio_util::task::TaskTracker;
 
 use super::{
@@ -29,8 +29,6 @@ use crate::{
     },
     platform::{AccessMode, AuthPolicy, SetupProblem},
 };
-
-pub(super) const SETTINGS_CAPACITY: usize = 8;
 
 const CONFIG: &str = "config.yaml";
 const LOG: &str = "log level";
@@ -207,12 +205,6 @@ impl RuntimeScope {
     }
 
     fn push(&mut self, handle: RuntimeHandle) -> Result<()> {
-        if self.handles.len() >= 64 {
-            return Err(GatewayError::new(
-                ErrorKind::Overloaded,
-                "runtime shutdown registration is full",
-            ));
-        }
         self.handles.push(handle);
         check_stop(self.stop())
     }
@@ -276,6 +268,13 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn effective_snapshot(&self) -> Option<Arc<Snapshot>> {
+        match self.mode {
+            BootMode::Normal => self.snapshot.clone(),
+            BootMode::Setup { .. } => None,
+        }
+    }
+
     pub(super) fn new(snapshot: Option<Arc<Snapshot>>, mode: BootMode) -> Self {
         let last_generation = snapshot
             .as_ref()
@@ -295,17 +294,15 @@ impl State {
 }
 
 pub(super) struct Control {
-    pub(super) transaction: Arc<Semaphore>,
-    pub(super) settings_slots: Arc<Semaphore>,
+    transaction: Arc<Mutex<()>>,
     pub(super) stop: CancellationToken,
-    tasks: TaskTracker,
+    pub(super) tasks: TaskTracker,
 }
 
 impl Control {
     pub(super) fn new() -> Self {
         Self {
-            transaction: Arc::new(Semaphore::new(1)),
-            settings_slots: Arc::new(Semaphore::new(SETTINGS_CAPACITY)),
+            transaction: Arc::new(Mutex::new(())),
             stop: CancellationToken::new(),
             tasks: TaskTracker::new(),
         }
@@ -512,7 +509,11 @@ impl ConfigService {
                     ssh_config,
                     local_health,
                 }) => {
-                    let owner = Fleet::new(ssh_config, service.control.stop.clone());
+                    let owner = Fleet::with_config(
+                        ssh_config,
+                        service.control.stop.clone(),
+                        Arc::downgrade(&service),
+                    );
                     let router = fleet::routes(owner.clone(), move || local_health());
                     (Some((owner, router)), Some(events))
                 }
@@ -578,7 +579,7 @@ impl ConfigService {
             .await
     }
 
-    /// Publish the committed settings event before releasing the activation permit.
+    /// Publish the committed settings event before releasing the configuration transaction.
     /// The publication callback runs even if activation failed or the HTTP waiter disappeared.
     pub async fn save_and_activate_with<T, F, P>(
         self: &Arc<Self>,
@@ -629,61 +630,23 @@ impl ConfigService {
         .await
     }
 
-    async fn serial<T, F, Fut>(self: &Arc<Self>, job: F) -> Result<T>
+    pub(super) async fn serial<T, F, Fut>(self: &Arc<Self>, job: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(Arc<Self>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T>> + Send + 'static,
     {
-        self.submit(false, job).await
-    }
-
-    pub(super) async fn submit<T, F, Fut>(self: &Arc<Self>, wait: bool, job: F) -> Result<T>
-    where
-        T: Send + 'static,
-        F: FnOnce(Arc<Self>) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<T>> + Send + 'static,
-    {
+        let transaction = tokio::select! {
+            biased;
+            () = self.control.stop.cancelled() => return Err(stopping()),
+            guard = self.control.transaction.clone().lock_owned() => guard,
+        };
         let task = {
             let _state = self.state.read().map_err(|_| state_error())?;
             check_stop(&self.control.stop)?;
-            let (slot, permit) = if wait {
-                let slot = self
-                    .control
-                    .settings_slots
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| {
-                        GatewayError::new(ErrorKind::Overloaded, "settings save capacity exhausted")
-                    })?;
-                (Some(slot), None)
-            } else {
-                let permit = self
-                    .control
-                    .transaction
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| {
-                        GatewayError::new(
-                            ErrorKind::Overloaded,
-                            "configuration activation is already in progress",
-                        )
-                    })?;
-                (None, Some(permit))
-            };
             let service = self.clone();
             self.control.tasks.spawn(async move {
-                let _slot = slot;
-                let _permit = match permit {
-                    Some(permit) => permit,
-                    None => service
-                        .control
-                        .transaction
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .map_err(|_| state_error())?,
-                };
+                let _transaction = transaction;
                 job(service).await
             })
         };
@@ -1179,17 +1142,7 @@ impl ConfigService {
     pub async fn drain_runtime(&self) -> Result<Option<GatewayError>> {
         self.begin_shutdown()?;
         self.control.tasks.wait().await;
-        let _serial = self
-            .control
-            .transaction
-            .acquire()
-            .await
-            .map_err(|_| state_error())?;
-        let _workers = self
-            .workers
-            .acquire_many(super::MAX_BLOCKING_JOBS as u32)
-            .await
-            .map_err(|_| state_error())?;
+        let _serial = self.control.transaction.lock().await;
         let old = {
             let mut state = self.state.write().map_err(|_| state_error())?;
             state.mode = BootMode::Setup {
@@ -1228,12 +1181,13 @@ impl Shutdown for ConfigService {
 
 pub(super) fn check_stop(stop: &CancellationToken) -> Result<()> {
     if stop.is_cancelled() {
-        return Err(GatewayError::new(
-            ErrorKind::Unavailable,
-            "configuration service is stopping",
-        ));
+        return Err(stopping());
     }
     Ok(())
+}
+
+fn stopping() -> GatewayError {
+    GatewayError::new(ErrorKind::Unavailable, "configuration service is stopping")
 }
 
 pub(super) async fn invoke<T>(operation: impl Future<Output = Result<T>>) -> Result<T> {
@@ -1309,4 +1263,33 @@ fn load_commands(effective: &Document, cwd: &Path, home: &Path) -> Result<Comman
             .and_then(|section| section.get("paths")),
     );
     Commands::load(&paths, cwd, home)
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    struct Owner(usize, Arc<std::sync::Mutex<Vec<usize>>>);
+
+    #[async_trait]
+    impl Shutdown for Owner {
+        async fn shutdown(&self) -> Result<()> {
+            self.1.lock().unwrap().push(self.0);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_drains_more_than_64_registered_owners_in_reverse_order() {
+        let mut scope = RuntimeScope::new(CancellationToken::new());
+        let closed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        for index in 0..68 {
+            scope
+                .register(Arc::new(Owner(index, closed.clone())))
+                .unwrap();
+        }
+        assert!(scope.close().await.unwrap().is_none());
+        assert!(scope.stop().is_cancelled());
+        assert_eq!(*closed.lock().unwrap(), (0..68).rev().collect::<Vec<_>>());
+    }
 }

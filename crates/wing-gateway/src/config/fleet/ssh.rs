@@ -21,7 +21,6 @@ use super::discovery::HostSpec;
 const CONTROL_POLL: Duration = Duration::from_millis(50);
 const EXIT_GRACE: Duration = Duration::from_secs(1);
 const PORT_ATTEMPTS: usize = 3;
-const STDERR_LIMIT: usize = 8192;
 
 pub(super) const fn address(port: u16) -> SocketAddrV4 {
     SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)
@@ -61,8 +60,7 @@ impl Process {
                 };
                 match read {
                     Ok(0) => break,
-                    Ok(count) => retained
-                        .extend_from_slice(&buffer[..count.min(STDERR_LIMIT - retained.len())]),
+                    Ok(count) => retained.extend_from_slice(&buffer[..count]),
                     Err(error) => {
                         tracing::warn!(%error, "Could not read SSH diagnostics");
                         break;
@@ -217,7 +215,7 @@ fn master_command(ssh: &Path, control: &Path, host: &HostSpec) -> Command {
         ])
         .arg(format!(
             "ConnectTimeout={}",
-            host.timeout.as_secs_f64().ceil().min(i32::MAX as f64) as u32
+            host.timeout.as_secs_f64().ceil()
         ));
     if let Some(hostname) = &host.hostname_override {
         command.arg("-o").arg(format!("HostName={hostname}"));
@@ -245,13 +243,20 @@ async fn control_ready(control: &Path) -> bool {
 
 async fn until<T>(
     stop: &CancellationToken,
-    deadline: Instant,
+    deadline: Option<Instant>,
     work: impl Future<Output = io::Result<T>>,
 ) -> io::Result<T> {
     tokio::select! {
         biased;
         () = stop.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "Fleet SSH connection cancelled")),
-        result = timeout_at(deadline, work) => result.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "Timed out connecting to the SSH host or Gateway"))),
+        result = async {
+            match deadline {
+                Some(deadline) => timeout_at(deadline, work).await.unwrap_or_else(|_| {
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "Timed out connecting to the SSH host or Gateway"))
+                }),
+                None => work.await,
+            }
+        } => result,
     }
 }
 
@@ -260,7 +265,7 @@ async fn forward(
     control: &Path,
     host: &HostSpec,
     stop: &CancellationToken,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> io::Result<u16> {
     for _ in 0..PORT_ATTEMPTS {
         let listener = until(stop, deadline, TcpListener::bind(address(0))).await?;
@@ -300,7 +305,7 @@ pub(super) async fn open(
     host: &HostSpec,
     stop: &CancellationToken,
 ) -> io::Result<Tunnel> {
-    let deadline = Instant::now() + host.timeout;
+    let deadline = Instant::now().checked_add(host.timeout);
     let directory = tokio::task::spawn_blocking(control_directory)
         .await
         .map_err(io::Error::other)??;

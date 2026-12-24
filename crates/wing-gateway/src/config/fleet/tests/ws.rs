@@ -18,6 +18,7 @@ async fn upstream_cannot_return_duplicate_accept_or_select_an_unoffered_protocol
             timeout: Duration::from_secs(2),
             authorization: None,
             stop: CancellationToken::new(),
+            http: transport::ProxyClient::new(),
         };
         let fixed_key = "dGhlIHNhbXBsZSBub25jZQ==";
         let peer = tokio::spawn(async move {
@@ -87,8 +88,8 @@ async fn empty_close_normalizes_and_bridge_waits_for_delayed_peer_ack() {
 }
 
 #[tokio::test]
-async fn stalled_writes_close_the_healthy_peer_in_either_direction() {
-    async fn stalls(local_stalled: bool) {
+async fn websocket_resume_delivers_backpressured_payload_in_both_directions() {
+    for local_stalled in [true, false] {
         let (local, gateway_local) = duplex(if local_stalled { 128 } else { 8192 });
         let (gateway_remote, remote) = duplex(if local_stalled { 8192 } else { 128 });
         let local = WebSocketStream::from_raw_socket(local, Role::Client, None).await;
@@ -97,37 +98,81 @@ async fn stalled_writes_close_the_healthy_peer_in_either_direction() {
             WebSocketStream::from_raw_socket(gateway_local, Role::Server, None).await;
         let gateway_remote =
             WebSocketStream::from_raw_socket(gateway_remote, Role::Client, None).await;
-        let job = tokio::spawn(async move {
-            let stop = CancellationToken::new();
-            bridge(gateway_local, gateway_remote, &stop, &stop).await;
-        });
-        let (mut healthy, _stalled) = if local_stalled {
+        let stop = CancellationToken::new();
+        let mut bridge = Box::pin(bridge(gateway_local, gateway_remote, &stop, &stop));
+        let (mut sender, mut receiver) = if local_stalled {
             (remote, local)
         } else {
             (local, remote)
         };
-        healthy
-            .send(Message::Binary(vec![42; 4096].into()))
-            .await
-            .unwrap();
-        let message = timeout(WRITE_WAIT + Duration::from_secs(3), healthy.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            message,
-            close(
-                CloseCode::Again,
-                if local_stalled {
-                    "Downstream write timed out"
-                } else {
-                    "Upstream write timed out"
-                }
-            )
-        );
-        let _ = healthy.flush().await;
-        timeout(Duration::from_secs(2), job).await.unwrap().unwrap();
+        let messages = [
+            Message::Binary(vec![42; 4096].into()),
+            Message::Text("after backpressure".into()),
+        ];
+        for message in &messages {
+            sender.send(message.clone()).await.unwrap();
+        }
+        assert!(futures_util::poll!(&mut bridge).is_pending());
+        assert!(timeout(Duration::from_secs(16), &mut bridge).await.is_err());
+        for message in messages {
+            tokio::select! {
+                biased;
+                () = &mut bridge => panic!("bridge closed a stalled connection"),
+                received = receiver.next() => assert_eq!(received.unwrap().unwrap(), message),
+            }
+        }
+        stop.cancel();
+        let ((), local, remote) = tokio::join!(bridge, sender.next(), receiver.next());
+        assert!(local.unwrap().unwrap().is_close());
+        assert!(remote.unwrap().unwrap().is_close());
     }
-    tokio::join!(stalls(true), stalls(false));
+}
+
+#[tokio::test]
+async fn fragmented_client_message_over_16_mib_closes_with_1009() {
+    use tungstenite::protocol::frame::{
+        Frame,
+        coding::{Data, OpCode},
+    };
+    let (local, gateway_local) = duplex(16 * 1024);
+    let (gateway_remote, remote) = duplex(4096);
+    let mut local = WebSocketStream::from_raw_socket(local, Role::Client, None).await;
+    let mut remote = WebSocketStream::from_raw_socket(remote, Role::Server, None).await;
+    let gateway_local = WebSocketStream::from_raw_socket(
+        gateway_local,
+        Role::Server,
+        Some(configuration(Some(MAX_MESSAGE))),
+    )
+    .await;
+    let gateway_remote =
+        WebSocketStream::from_raw_socket(gateway_remote, Role::Client, Some(configuration(None)))
+            .await;
+    let stop = CancellationToken::new();
+    let clients = async {
+        for (opcode, size, last) in [
+            (Data::Binary, MAX_MESSAGE / 2, false),
+            (Data::Continue, MAX_MESSAGE / 2, false),
+            (Data::Continue, 1, true),
+        ] {
+            local
+                .send(Message::Frame(Frame::message(
+                    vec![b'x'; size],
+                    OpCode::Data(opcode),
+                    last,
+                )))
+                .await
+                .unwrap();
+        }
+        let (local_msg, remote_msg) = tokio::join!(local.next(), remote.next());
+        assert_eq!(
+            local_msg.unwrap().unwrap(),
+            close(CloseCode::Size, "Message exceeds 16 MiB")
+        );
+        assert_eq!(remote_msg.unwrap().unwrap(), close(CloseCode::Normal, ""));
+    };
+    timeout(Duration::from_secs(10), async {
+        tokio::join!(bridge(gateway_local, gateway_remote, &stop, &stop), clients);
+    })
+    .await
+    .unwrap();
 }

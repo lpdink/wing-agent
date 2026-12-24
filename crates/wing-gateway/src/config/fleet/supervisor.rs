@@ -10,7 +10,7 @@ use std::{
 use axum::http::HeaderValue;
 use futures_util::{FutureExt, future::join_all};
 use tokio::{
-    sync::{Semaphore, mpsc, oneshot, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
     time::sleep,
 };
@@ -24,15 +24,11 @@ use super::{
     http, ssh,
 };
 
-const COMMANDS: usize = 16;
-const MAX_HTTP: usize = 512;
-const MAX_HOST_HTTP: usize = 100;
-const MAX_WS: usize = 128;
-const MAX_HOST_WS: usize = 32;
 const FAILURE_STREAK: u32 = 6;
 const MAX_FAILURES: u32 = 16;
 
 type HostMap = Arc<RwLock<BTreeMap<String, Arc<Host>>>>;
+type PublishedSettings = Box<dyn Fn() -> boundary::Result<Option<Arc<Settings>>> + Send + Sync>;
 
 /// Owns Fleet discovery, host workers and upgraded WebSocket connections.
 /// Register it with the platform before the first reconciliation.
@@ -40,16 +36,12 @@ pub struct Fleet {
     hosts: HostMap,
     stop: CancellationToken,
     tasks: TaskTracker,
-    configuration: mpsc::Sender<Reconcile>,
-    refreshes: mpsc::Sender<Refresh>,
+    commands: mpsc::UnboundedSender<Work>,
     admission: Mutex<Admission>,
-    refresh_limit: Semaphore,
-    pub(super) http_limit: Arc<Semaphore>,
-    pub(super) ws_limit: Arc<Semaphore>,
 }
 
 struct Admission {
-    actor: Option<(Actor, Receivers)>,
+    actor: Option<(Actor, mpsc::UnboundedReceiver<Work>)>,
     closed: bool,
 }
 
@@ -60,52 +52,73 @@ struct Reconcile {
 
 type Refresh = oneshot::Sender<boundary::Result<Vec<Pending>>>;
 
-struct Receivers {
-    configuration: mpsc::Receiver<Reconcile>,
-    refreshes: mpsc::Receiver<Refresh>,
-}
-
 impl Fleet {
     /// Use the default OpenSSH configuration, or an explicit user SSH config path.
     /// `stop` should be the platform ingress cancellation token.
     pub fn new(ssh_config: Option<PathBuf>, stop: CancellationToken) -> Arc<Self> {
-        Self::with_ssh(ssh_config, stop, PathBuf::from("ssh"))
+        Self::assemble(ssh_config, stop, PathBuf::from("ssh"), None)
     }
 
+    pub(in crate::config) fn with_config(
+        ssh_config: Option<PathBuf>,
+        stop: CancellationToken,
+        service: std::sync::Weak<super::super::ConfigService>,
+    ) -> Arc<Self> {
+        let published = move || {
+            let Some(service) = service.upgrade() else {
+                return Err(closing());
+            };
+            let snapshot = service
+                .state
+                .read()
+                .map_err(|_| super::super::state_error())?
+                .effective_snapshot();
+            settings_from(snapshot.as_ref().map(|snapshot| &snapshot.effective))
+        };
+        Self::assemble(
+            ssh_config,
+            stop,
+            PathBuf::from("ssh"),
+            Some(Box::new(published)),
+        )
+    }
+
+    #[cfg(test)]
     pub(super) fn with_ssh(
         ssh_config: Option<PathBuf>,
         stop: CancellationToken,
         ssh: PathBuf,
     ) -> Arc<Self> {
+        Self::assemble(ssh_config, stop, ssh, None)
+    }
+
+    fn assemble(
+        ssh_config: Option<PathBuf>,
+        stop: CancellationToken,
+        ssh: PathBuf,
+        published: Option<PublishedSettings>,
+    ) -> Arc<Self> {
         let stop = stop.child_token();
         let hosts = HostMap::default();
-        let (configuration, config_commands) = mpsc::channel(1);
-        let (refreshes, refresh_commands) = mpsc::channel(COMMANDS);
-        let receivers = Receivers {
-            configuration: config_commands,
-            refreshes: refresh_commands,
-        };
+        let (commands, receiver) = mpsc::unbounded_channel();
         let actor = Actor {
             hosts: hosts.clone(),
             ssh_config,
             ssh,
             stop: stop.clone(),
             settings: None,
+            published,
             workers: BTreeMap::new(),
         };
         Arc::new(Self {
             hosts,
             stop,
             tasks: TaskTracker::new(),
-            configuration,
-            refreshes,
+            commands,
             admission: Mutex::new(Admission {
-                actor: Some((actor, receivers)),
+                actor: Some((actor, receiver)),
                 closed: false,
             }),
-            refresh_limit: Semaphore::new(COMMANDS),
-            http_limit: Arc::new(Semaphore::new(MAX_HTTP)),
-            ws_limit: Arc::new(Semaphore::new(MAX_WS)),
         })
     }
 
@@ -113,19 +126,14 @@ impl Fleet {
     /// Pass `None` in repair mode. Discovery failure keeps the last applied host set,
     /// and a manual refresh retries the requested configuration.
     pub async fn reconcile(&self, effective: Option<&Document>) -> boundary::Result<()> {
-        let settings = effective
-            .map(Settings::parse)
-            .transpose()?
-            .filter(|settings| settings.enabled)
-            .map(Arc::new);
-        self.submit(&self.configuration, |reply| Reconcile { settings, reply })
+        let settings = settings_from(effective)?;
+        self.submit(|reply| Work::Configure(Reconcile { settings, reply }))
             .await
     }
 
     /// Rediscover aliases and wait for a fresh probe of each currently configured host.
     pub async fn refresh(&self) -> boundary::Result<()> {
-        let _permit = self.refresh_limit.try_acquire().map_err(|_| overloaded())?;
-        let pending = self.submit(&self.refreshes, |reply| reply).await?;
+        let pending = self.submit(Work::Refresh).await?;
         tokio::select! {
             biased;
             () = self.stop.cancelled() => Err(closing()),
@@ -162,10 +170,9 @@ impl Fleet {
         Ok(())
     }
 
-    async fn submit<T, C>(
+    async fn submit<T>(
         &self,
-        queue: &mpsc::Sender<C>,
-        command: impl FnOnce(oneshot::Sender<boundary::Result<T>>) -> C,
+        command: impl FnOnce(oneshot::Sender<boundary::Result<T>>) -> Work,
     ) -> boundary::Result<T> {
         let (reply, result) = oneshot::channel();
         {
@@ -176,12 +183,8 @@ impl Fleet {
             if let Some((actor, receiver)) = admission.actor.take() {
                 self.tasks.spawn(actor.run(receiver));
             }
-            queue.try_send(command(reply)).map_err(|error| {
-                if matches!(error, mpsc::error::TrySendError::Full(_)) {
-                    overloaded()
-                } else {
-                    GatewayError::new(ErrorKind::Unavailable, "Fleet supervisor stopped")
-                }
+            self.commands.send(command(reply)).map_err(|_| {
+                GatewayError::new(ErrorKind::Unavailable, "Fleet supervisor stopped")
             })?;
         }
         result
@@ -211,11 +214,12 @@ impl Shutdown for Fleet {
     }
 }
 
-fn overloaded() -> GatewayError {
-    GatewayError::new(
-        ErrorKind::Overloaded,
-        "Fleet reconciliation capacity exceeded",
-    )
+fn settings_from(effective: Option<&Document>) -> boundary::Result<Option<Arc<Settings>>> {
+    Ok(effective
+        .map(Settings::parse)
+        .transpose()?
+        .filter(|value| value.enabled)
+        .map(Arc::new))
 }
 
 fn closing() -> GatewayError {
@@ -233,6 +237,7 @@ struct Actor {
     ssh: PathBuf,
     stop: CancellationToken,
     settings: Option<Arc<Settings>>,
+    published: Option<PublishedSettings>,
     workers: BTreeMap<String, Worker>,
 }
 
@@ -242,26 +247,27 @@ enum Work {
 }
 
 impl Actor {
-    async fn run(mut self, mut pending: Receivers) {
-        let mut queued = None;
-        while !self.stop.is_cancelled() {
-            let work = if let Some(config) = queued.take() {
-                Some(Work::Configure(config))
-            } else {
-                tokio::select! {
-                    biased;
-                    () = self.stop.cancelled() => break,
-                    request = pending.configuration.recv() => request.map(Work::Configure),
-                    refresh = pending.refreshes.recv() => refresh.map(Work::Refresh),
+    async fn run(mut self, mut pending: mpsc::UnboundedReceiver<Work>) {
+        while let Some(work) = tokio::select! {
+            biased;
+            () = self.stop.cancelled() => None,
+            command = pending.recv() => command,
+        } {
+            let settings = match &work {
+                Work::Configure(request) => {
+                    self.settings.clone_from(&request.settings);
+                    Ok(request.settings.clone())
                 }
+                Work::Refresh(reply) if reply.is_closed() => continue,
+                Work::Refresh(_) => self
+                    .published
+                    .as_ref()
+                    .map_or_else(|| Ok(self.settings.clone()), |snapshot| snapshot()),
             };
-            let Some(work) = work else { break };
-            if let Work::Configure(request) = &work {
-                self.settings.clone_from(&request.settings);
-            }
-            let result = self
-                .reconcile(&mut pending.configuration, &mut queued)
-                .await;
+            let result = match settings {
+                Ok(settings) => self.reconcile(settings).await,
+                Err(error) => Err(error),
+            };
             match work {
                 Work::Configure(request) => {
                     let _ = request.reply.send(result);
@@ -282,14 +288,10 @@ impl Actor {
         join_workers(std::mem::take(&mut self.workers).into_values().collect()).await;
     }
 
-    async fn reconcile(
-        &mut self,
-        commands: &mut mpsc::Receiver<Reconcile>,
-        next: &mut Option<Reconcile>,
-    ) -> boundary::Result<()> {
+    async fn reconcile(&mut self, settings: Option<Arc<Settings>>) -> boundary::Result<()> {
         let mut desired = Vec::new();
         let mut interval = Duration::ZERO;
-        if let Some(settings) = self.settings.clone() {
+        if let Some(settings) = settings {
             interval = settings.interval();
             let config = self.ssh_config.clone();
             let cancel = self.stop.child_token();
@@ -297,7 +299,7 @@ impl Actor {
             let scan = tokio::task::spawn_blocking(move || {
                 discovery::discover(config.as_deref(), &settings, &scan_stop)
             });
-            desired = finish_discovery(scan, &self.stop, &cancel, commands, next).await?;
+            desired = finish_discovery(scan, &self.stop, &cancel).await?;
         }
         if self.stop.is_cancelled() {
             return Err(closing());
@@ -347,25 +349,19 @@ async fn finish_discovery(
     mut job: JoinHandle<io::Result<Vec<HostSpec>>>,
     stop: &CancellationToken,
     scan: &CancellationToken,
-    commands: &mut mpsc::Receiver<Reconcile>,
-    next: &mut Option<Reconcile>,
 ) -> boundary::Result<Vec<HostSpec>> {
-    let result = tokio::select! {
+    tokio::select! {
         biased;
-        () = stop.cancelled() => Err(closing()),
-        request = commands.recv() => {
-            *next = request;
-            Err(GatewayError::new(ErrorKind::Conflict, "Fleet discovery superseded by configuration"))
-        }
+        () = stop.cancelled() => (),
         result = &mut job => return result
             .map_err(|error| GatewayError::new(ErrorKind::Internal, format!("Fleet discovery stopped: {error}")))?
             .map_err(|error| GatewayError::new(ErrorKind::Unavailable, format!("Fleet discovery failed: {error}"))),
-    };
+    }
     scan.cancel();
     if let Err(error) = job.await {
         tracing::error!(%error, "Could not join cancelled Fleet discovery");
     }
-    result
+    Err(closing())
 }
 
 async fn join_workers(workers: Vec<Worker>) {
@@ -406,8 +402,6 @@ pub(super) struct Host {
     state: Mutex<HostState>,
     requested: watch::Sender<Probe>,
     completed: watch::Sender<u64>,
-    pub http_limit: Arc<Semaphore>,
-    pub ws_limit: Arc<Semaphore>,
 }
 
 struct HostState {
@@ -433,6 +427,14 @@ pub(super) struct Target {
     pub timeout: Duration,
     pub authorization: Option<HeaderValue>,
     pub stop: CancellationToken,
+    pub http: http::ProxyClient,
+}
+
+impl Target {
+    fn close(&self) {
+        self.stop.cancel();
+        self.http.close();
+    }
 }
 
 impl Host {
@@ -452,8 +454,6 @@ impl Host {
                 interval,
             }),
             completed: watch::Sender::new(0),
-            http_limit: Arc::new(Semaphore::new(MAX_HOST_HTTP)),
-            ws_limit: Arc::new(Semaphore::new(MAX_HOST_WS)),
         })
     }
 
@@ -515,7 +515,7 @@ impl Host {
             .is_some_and(|active| std::ptr::eq(active, target))
         {
             state.offline("Could not reach the remote Gateway through SSH".into());
-            target.stop.cancel();
+            target.close();
         }
     }
 
@@ -564,7 +564,7 @@ async fn supervise_worker<F: Future<Output = ()>>(host: &Host, mut run: impl FnM
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(target) = state.target.as_ref() {
-                target.stop.cancel();
+                target.close();
             }
             state.offline(error.into());
             host.state.clear_poison();
@@ -599,6 +599,7 @@ async fn watch_host(host: &Host, ssh: &std::path::Path) {
                     timeout: host.spec.timeout,
                     authorization: host.spec.authorization.clone(),
                     stop: host.stop.child_token(),
+                    http: http::ProxyClient::new(),
                 });
                 let outcome = AssertUnwindSafe(watch_tunnel(
                     host,
@@ -615,7 +616,7 @@ async fn watch_host(host: &Host, ssh: &std::path::Path) {
                     tracing::error!(alias = %host.spec.alias, "{message}");
                     (*requested.borrow(), message.into())
                 });
-                target.stop.cancel();
+                target.close();
                 {
                     let mut state = host
                         .state

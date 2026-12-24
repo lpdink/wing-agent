@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use serde_json::Value;
 
 use super::super::{
-    catalog::{Kind, Node, Problem, child_path, clamp, extension_map, map_path, mask_extensions},
+    catalog::{Kind, Node, Problem, child_path, extension_map, map_path, mask_extensions},
     input::{YamlKey, YamlMap, YamlValue},
 };
 
@@ -95,7 +95,6 @@ impl<'a> Previous<'a> {
     }
 
     fn secret(self, path: &str, notices: &mut Notices) -> Option<YamlValue> {
-        let path = clamp(path, 512);
         let value = self.previous();
         let has_value =
             value.is_some_and(|v| *v != YamlValue::Scalar(Value::Null) && text(v) != Some(""));

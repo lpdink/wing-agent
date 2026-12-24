@@ -19,15 +19,6 @@ mod pattern;
 use pattern::{HostPatterns, NamePattern, Names};
 
 pub(super) const LOCAL_ALIAS: &str = "local";
-const MAX_HOSTS: usize = 256;
-const MAX_FILES: usize = 1024;
-const MAX_BYTES: usize = 8 * 1024 * 1024;
-const MAX_FILE_BYTES: usize = 1024 * 1024;
-const MAX_STEPS: usize = 8 * 1024 * 1024;
-const MAX_DIRECTORY_ENTRIES: usize = 8192;
-const MAX_PATH_DEPTH: usize = 64;
-const MAX_TIMER: Duration = Duration::from_secs(365 * 24 * 60 * 60);
-
 #[derive(Deserialize)]
 #[serde(default)]
 pub(super) struct Settings {
@@ -117,7 +108,7 @@ fn valid_seconds(seconds: f64) -> bool {
 }
 
 fn duration(seconds: f64) -> Duration {
-    Duration::from_secs_f64(seconds.min(MAX_TIMER.as_secs_f64())).max(Duration::from_nanos(1))
+    Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX)
 }
 
 static DIRECTIVE: LazyLock<Regex> =
@@ -128,7 +119,6 @@ struct Directive {
     name: String,
     args: Vec<String>,
     kind: DirectiveKind,
-    size: usize,
 }
 
 enum DirectiveKind {
@@ -144,11 +134,11 @@ enum Criterion {
     Patterns(String, HostPatterns),
 }
 
-fn match_criteria(args: &[String], budget: &mut Budget<'_>) -> io::Result<Vec<(bool, Criterion)>> {
+fn match_criteria(args: &[String], stop: &CancellationToken) -> io::Result<Vec<(bool, Criterion)>> {
     let mut result = Vec::new();
     let mut args = args.iter();
     while let Some(raw) = args.next() {
-        budget.charge(1 + raw.len())?;
+        check_cancelled(stop)?;
         let (negate, field) = raw
             .strip_prefix('!')
             .map_or((false, raw.as_str()), |field| (true, field));
@@ -159,7 +149,7 @@ fn match_criteria(args: &[String], budget: &mut Budget<'_>) -> io::Result<Vec<(b
             "host" | "originalhost" | "user" | "localuser" | "tagged" => {
                 let tokens = args.next().map_or("", String::as_str).split(',');
                 let case_sensitive = !matches!(field.as_str(), "host" | "originalhost");
-                let patterns = HostPatterns::compile(tokens, case_sensitive, budget)?;
+                let patterns = HostPatterns::compile(tokens, case_sensitive, stop)?;
                 Criterion::Patterns(field, patterns)
             }
             _ => {
@@ -197,16 +187,16 @@ impl Directives {
     fn aliases<'a>(
         &'a self,
         result: &mut BTreeSet<&'a str>,
-        budget: &mut Budget<'_>,
+        stop: &CancellationToken,
     ) -> io::Result<()> {
         for entry in &self.all {
-            budget.charge(1)?;
+            check_cancelled(stop)?;
             match &entry.kind {
                 DirectiveKind::Host(patterns) => {
                     for alias in &entry.args {
-                        budget.charge(1 + alias.len())?;
+                        check_cancelled(stop)?;
                         if valid_alias(alias)
-                            && !patterns.excluded(&alias.to_ascii_lowercase(), budget)?
+                            && !patterns.excluded(&alias.to_ascii_lowercase(), stop)?
                         {
                             result.insert(alias);
                         }
@@ -214,7 +204,7 @@ impl Directives {
                 }
                 DirectiveKind::Include(includes) => {
                     for include in includes {
-                        include.aliases(result, budget)?;
+                        include.aliases(result, stop)?;
                     }
                 }
                 _ => (),
@@ -232,41 +222,13 @@ fn valid_alias(alias: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
-struct Budget<'a> {
-    stop: &'a CancellationToken,
-    steps: usize,
-    entries: usize,
-}
-
-impl<'a> Budget<'a> {
-    fn new(stop: &'a CancellationToken) -> Self {
-        Self {
-            stop,
-            steps: MAX_STEPS,
-            entries: MAX_DIRECTORY_ENTRIES,
-        }
-    }
-
-    fn charge(&mut self, cost: usize) -> io::Result<()> {
-        if self.stop.is_cancelled() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Fleet SSH discovery cancelled",
-            ));
-        }
-        self.steps = self
-            .steps
-            .checked_sub(cost)
-            .ok_or_else(|| limit("Fleet SSH discovery exceeded the work budget"))?;
-        Ok(())
-    }
-
-    fn directory_entry(&mut self) -> io::Result<()> {
-        self.charge(1)?;
-        self.entries = self
-            .entries
-            .checked_sub(1)
-            .ok_or_else(|| limit("Fleet SSH Include directory scan limit exceeded"))?;
+fn check_cancelled(stop: &CancellationToken) -> io::Result<()> {
+    if stop.is_cancelled() {
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Fleet SSH discovery cancelled",
+        ))
+    } else {
         Ok(())
     }
 }
@@ -274,26 +236,16 @@ impl<'a> Budget<'a> {
 struct Reader<'a> {
     root: PathBuf,
     home: &'a Path,
-    files: usize,
-    bytes: usize,
-    budget: Budget<'a>,
-}
-
-fn limit(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
+    stop: &'a CancellationToken,
 }
 
 impl Reader<'_> {
     fn read(&mut self, path: &Path, parents: &mut Vec<PathBuf>) -> io::Result<Directives> {
-        self.budget.charge(1)?;
+        check_cancelled(self.stop)?;
         if parents.len() > 16 {
             return Ok(Directives::default());
         }
-        self.files += 1;
-        if self.files > MAX_FILES {
-            return Err(limit("Fleet SSH config includes too many files"));
-        }
-        let (path, text) = match read_file(path, parents, &mut self.budget) {
+        let (path, text) = match read_file(path, parents, self.stop) {
             Ok(Some(result)) => result,
             Ok(None) => return Ok(Directives::default()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -311,10 +263,6 @@ impl Reader<'_> {
             }
             Err(error) => return Err(error),
         };
-        self.bytes += text.len();
-        if self.bytes > MAX_BYTES {
-            return Err(limit("Fleet SSH config includes exceed the read budget"));
-        }
         parents.push(path);
         let result = self.parse(&String::from_utf8_lossy(&text), parents);
         parents.pop();
@@ -325,7 +273,7 @@ impl Reader<'_> {
         let mut result = Directives::default();
         let mut exact = None;
         for line in text.lines() {
-            self.budget.charge(1 + line.len())?;
+            check_cancelled(self.stop)?;
             let Some(captures) = DIRECTIVE.captures(line) else {
                 continue;
             };
@@ -342,21 +290,21 @@ impl Reader<'_> {
                     DirectiveKind::Host(HostPatterns::compile(
                         args.iter().map(String::as_str),
                         false,
-                        &mut self.budget,
+                        self.stop,
                     )?)
                 }
                 "match" => {
                     exact = None;
-                    DirectiveKind::Match(match_criteria(&args, &mut self.budget)?)
+                    DirectiveKind::Match(match_criteria(&args, self.stop)?)
                 }
                 "include" => {
                     let mut includes = Vec::new();
                     for arg in &args {
-                        self.budget.charge(1)?;
+                        check_cancelled(self.stop)?;
                         let Some(pattern) = self.include_path(arg) else {
                             continue;
                         };
-                        for path in include_paths(&pattern, &mut self.budget)? {
+                        for path in include_paths(&pattern, self.stop)? {
                             includes.push(self.read(&path, parents)?);
                         }
                     }
@@ -369,12 +317,7 @@ impl Reader<'_> {
                 None => &mut result.common,
             };
             positions.push(result.all.len());
-            result.all.push(Directive {
-                name,
-                args,
-                kind,
-                size: line.len(),
-            });
+            result.all.push(Directive { name, args, kind });
         }
         Ok(result)
     }
@@ -408,21 +351,18 @@ enum Segment {
     Wildcard(NamePattern, bool),
 }
 
-fn include_paths(pattern: &Path, budget: &mut Budget<'_>) -> io::Result<Vec<PathBuf>> {
+fn include_paths(pattern: &Path, stop: &CancellationToken) -> io::Result<Vec<PathBuf>> {
     let mut prefix = PathBuf::new();
     let mut segments = Vec::new();
     for component in pattern.components() {
-        budget.charge(1)?;
-        if segments.len() == MAX_PATH_DEPTH {
-            return Err(limit("Fleet SSH Include exceeds the path depth limit"));
-        }
+        check_cancelled(stop)?;
         if matches!(component, Component::RootDir | Component::Prefix(_)) {
             prefix.push(component.as_os_str());
         } else if let Some(part) = component.as_os_str().to_str()
             && part.contains(['*', '?', '['])
         {
             segments.push(Segment::Wildcard(
-                NamePattern::compile(part, true, budget)?,
+                NamePattern::compile(part, true, stop)?,
                 part.starts_with('.'),
             ));
         } else {
@@ -430,61 +370,49 @@ fn include_paths(pattern: &Path, budget: &mut Budget<'_>) -> io::Result<Vec<Path
         }
     }
     let mut found = Vec::new();
-    walk_include(&prefix, &segments, &mut found, budget)?;
-    found.sort_unstable();
-    Ok(found)
-}
-
-fn walk_include(
-    prefix: &Path,
-    segments: &[Segment],
-    found: &mut Vec<PathBuf>,
-    budget: &mut Budget<'_>,
-) -> io::Result<()> {
-    budget.charge(1)?;
-    match segments.split_first() {
-        None => match fs::symlink_metadata(prefix) {
-            Ok(_) if found.len() >= MAX_FILES => {
-                return Err(limit("Fleet SSH config includes too many files"));
-            }
-            Ok(_) => found.push(prefix.to_owned()),
-            Err(error) if absent(&error) => (),
-            Err(error) => {
-                tracing::warn!(path = %prefix.display(), %error, "Could not resolve SSH include")
-            }
-        },
-        Some((Segment::Literal(part), tail)) => {
-            walk_include(&prefix.join(part), tail, found, budget)?
-        }
-        Some((Segment::Wildcard(pattern, hidden), tail)) => {
-            let entries = match fs::read_dir(prefix) {
-                Ok(entries) => entries,
-                Err(error) if absent(&error) => return Ok(()),
+    let mut pending = vec![(prefix, segments.as_slice())];
+    while let Some((prefix, segments)) = pending.pop() {
+        check_cancelled(stop)?;
+        match segments.split_first() {
+            None => match fs::symlink_metadata(&prefix) {
+                Ok(_) => found.push(prefix),
+                Err(error) if absent(&error) => (),
                 Err(error) => {
-                    tracing::warn!(path = %prefix.display(), %error, "Could not scan SSH include directory");
-                    return Ok(());
+                    tracing::warn!(path = %prefix.display(), %error, "Could not resolve SSH include")
                 }
-            };
-            for entry in entries {
-                budget.directory_entry()?;
-                match entry {
-                    Ok(entry) => {
-                        let name = entry.file_name();
-                        if let Some(name) = name.to_str()
-                            && (*hidden || !name.starts_with('.'))
-                            && pattern.matches(name, budget)?
-                        {
-                            walk_include(&entry.path(), tail, found, budget)?;
-                        }
-                    }
+            },
+            Some((Segment::Literal(part), tail)) => pending.push((prefix.join(part), tail)),
+            Some((Segment::Wildcard(pattern, hidden), tail)) => {
+                let entries = match fs::read_dir(&prefix) {
+                    Ok(entries) => entries,
+                    Err(error) if absent(&error) => continue,
                     Err(error) => {
-                        tracing::warn!(path = %prefix.display(), %error, "Could not read SSH include entry")
+                        tracing::warn!(path = %prefix.display(), %error, "Could not scan SSH include directory");
+                        continue;
+                    }
+                };
+                for entry in entries {
+                    check_cancelled(stop)?;
+                    match entry {
+                        Ok(entry) => {
+                            let name = entry.file_name();
+                            if let Some(name) = name.to_str()
+                                && (*hidden || !name.starts_with('.'))
+                                && pattern.matches(name, stop)?
+                            {
+                                pending.push((entry.path(), tail));
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(path = %prefix.display(), %error, "Could not read SSH include entry")
+                        }
                     }
                 }
             }
         }
     }
-    Ok(())
+    found.sort_unstable();
+    Ok(found)
 }
 
 fn absent(error: &io::Error) -> bool {
@@ -497,7 +425,7 @@ fn absent(error: &io::Error) -> bool {
 fn read_file(
     path: &Path,
     parents: &[PathBuf],
-    budget: &mut Budget<'_>,
+    stop: &CancellationToken,
 ) -> io::Result<Option<(PathBuf, Vec<u8>)>> {
     let path = path.canonicalize()?;
     if parents.contains(&path) {
@@ -510,23 +438,19 @@ fn read_file(
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK);
     }
-    let file = options.open(&path)?;
+    let mut file = options.open(&path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("SSH config is not a regular file"));
     }
     let mut bytes = Vec::new();
-    let mut limited = file.take((MAX_FILE_BYTES + 1) as u64);
     let mut chunk = [0; 8192];
     loop {
-        budget.charge(1)?;
-        let size = limited.read(&mut chunk)?;
+        check_cancelled(stop)?;
+        let size = file.read(&mut chunk)?;
         if size == 0 {
             break;
         }
         bytes.extend_from_slice(&chunk[..size]);
-    }
-    if bytes.len() > MAX_FILE_BYTES {
-        return Err(limit("Fleet SSH config file exceeds the read budget"));
     }
     Ok(Some((path, bytes)))
 }
@@ -571,11 +495,11 @@ impl<'a> Effective<'a> {
         &self,
         terms: &[(bool, Criterion)],
         alias: &str,
-        budget: &mut Budget<'_>,
+        stop: &CancellationToken,
     ) -> io::Result<Active> {
         let mut state = Active::Yes;
         for (negate, criterion) in terms {
-            budget.charge(1)?;
+            check_cancelled(stop)?;
             let matched = match criterion {
                 Criterion::All => true,
                 Criterion::Dynamic => {
@@ -585,16 +509,16 @@ impl<'a> Effective<'a> {
                 Criterion::Patterns(field, patterns) => match field.as_str() {
                     "host" => {
                         let host = self.values.get("hostname").copied().unwrap_or(alias);
-                        let host = expand_hostname(host, alias, budget)?.to_ascii_lowercase();
-                        patterns.matches(&host, budget)?
+                        let host = expand_hostname(host, alias).to_ascii_lowercase();
+                        patterns.matches(&host, stop)?
                     }
-                    "originalhost" => patterns.matches(&alias.to_ascii_lowercase(), budget)?,
+                    "originalhost" => patterns.matches(&alias.to_ascii_lowercase(), stop)?,
                     "user" => patterns.matches(
                         self.values.get("user").copied().unwrap_or(self.local_user),
-                        budget,
+                        stop,
                     )?,
-                    "localuser" => patterns.matches(self.local_user, budget)?,
-                    _ => patterns.matches(self.values.get("tag").copied().unwrap_or(""), budget)?,
+                    "localuser" => patterns.matches(self.local_user, stop)?,
+                    _ => patterns.matches(self.values.get("tag").copied().unwrap_or(""), stop)?,
                 },
             };
             if matched == *negate {
@@ -620,14 +544,14 @@ impl<'a> Effective<'a> {
         alias: &str,
         normalized: &str,
         enclosing: Active,
-        budget: &mut Budget<'_>,
+        stop: &CancellationToken,
     ) -> io::Result<()> {
         let mut active = enclosing;
         for entry in directives.for_alias(alias) {
-            budget.charge(1)?;
+            check_cancelled(stop)?;
             match &entry.kind {
                 DirectiveKind::Host(patterns) => {
-                    active = if patterns.matches(normalized, budget)? {
+                    active = if patterns.matches(normalized, stop)? {
                         enclosing
                     } else {
                         Active::No
@@ -635,24 +559,22 @@ impl<'a> Effective<'a> {
                     self.declared |= active == Active::Yes && patterns.declared(normalized);
                 }
                 DirectiveKind::Match(terms) => {
-                    active = match (enclosing, self.criteria(terms, alias, budget)?) {
+                    active = match (enclosing, self.criteria(terms, alias, stop)?) {
                         (Active::No, _) | (_, Active::No) => Active::No,
                         (Active::Yes, Active::Yes) => Active::Yes,
                         _ => Active::Dynamic,
                     };
                     if active == Active::Dynamic {
-                        budget.charge(entry.size)?;
                         self.record(entry);
                     }
                 }
                 DirectiveKind::Include(includes) if active != Active::No => {
                     for include in includes {
-                        self.apply(include, alias, normalized, active, budget)?;
+                        self.apply(include, alias, normalized, active, stop)?;
                     }
                 }
                 DirectiveKind::Option if active != Active::No => {
                     if let Some(value) = entry.args.first() {
-                        budget.charge(entry.size)?;
                         self.record(entry);
                         if active == Active::Yes {
                             self.values.entry(&entry.name).or_insert(value);
@@ -666,11 +588,8 @@ impl<'a> Effective<'a> {
     }
 }
 
-fn expand_hostname(host: &str, alias: &str, budget: &mut Budget<'_>) -> io::Result<String> {
-    budget.charge(1 + host.len())?;
-    let added = host.matches("%h").count().saturating_mul(alias.len());
-    budget.charge(added)?;
-    Ok(host.replace("%h", alias))
+fn expand_hostname(host: &str, alias: &str) -> String {
+    host.replace("%h", alias)
 }
 
 #[cfg(unix)]
@@ -706,7 +625,7 @@ fn account(name: Option<&str>) -> Option<(String, PathBuf)> {
                 )
             }
         };
-        if code == libc::ERANGE && buffer.len() < 1024 * 1024 {
+        if code == libc::ERANGE && buffer.len() <= isize::MAX as usize / 2 {
             buffer.resize(buffer.len() * 2, 0);
             continue;
         }
@@ -741,8 +660,7 @@ pub(super) fn discover(
     settings: &Settings,
     stop: &CancellationToken,
 ) -> io::Result<Vec<HostSpec>> {
-    let mut budget = Budget::new(stop);
-    budget.charge(1)?;
+    check_cancelled(stop)?;
     let (local_user, login_home) = match account(None) {
         Some((user, home)) => (user, Some(home)),
         None => (std::env::var("USER").unwrap_or_default(), None),
@@ -767,29 +685,26 @@ pub(super) fn discover(
     let mut reader = Reader {
         root,
         home: &home,
-        files: 0,
-        bytes: 0,
-        budget,
+        stop,
     };
     let directives = reader.read(&path_on_disk, &mut Vec::new())?;
-    let mut budget = reader.budget;
     let mut aliases = BTreeSet::new();
-    directives.aliases(&mut aliases, &mut budget)?;
+    directives.aliases(&mut aliases, stop)?;
     let mut include = Names::default();
     let mut exclude = Names::default();
     for pattern in &settings.include {
-        include.insert(pattern, true, &mut budget)?;
+        include.insert(pattern, true, stop)?;
     }
     for pattern in &settings.exclude {
-        exclude.insert(pattern, true, &mut budget)?;
+        exclude.insert(pattern, true, stop)?;
     }
     let home = Arc::<Path>::from(home.as_path());
     let mut result = Vec::new();
     for alias in aliases {
-        budget.charge(1 + alias.len())?;
+        check_cancelled(stop)?;
         if matches!(alias, LOCAL_ALIAS | "." | "..")
-            || (!settings.include.is_empty() && !include.matches(alias, &mut budget)?)
-            || exclude.matches(alias, &mut budget)?
+            || (!settings.include.is_empty() && !include.matches(alias, stop)?)
+            || exclude.matches(alias, stop)?
         {
             continue;
         }
@@ -811,7 +726,7 @@ pub(super) fn discover(
             alias,
             &alias.to_ascii_lowercase(),
             Active::Yes,
-            &mut budget,
+            stop,
         )?;
         let Some(hostname) = effective
             .values
@@ -820,11 +735,6 @@ pub(super) fn discover(
         else {
             continue;
         };
-        if result.len() == MAX_HOSTS {
-            return Err(limit(
-                "Fleet SSH discovery exceeds 256 hosts; configure fleet.include or fleet.exclude",
-            ));
-        }
         let authorization = (!overrides.api_key.is_empty()).then(|| {
             let mut header = HeaderValue::from_str(&format!("Bearer {}", overrides.api_key))
                 .expect("validated Fleet API key");
@@ -833,7 +743,7 @@ pub(super) fn discover(
         });
         result.push(HostSpec {
             alias: alias.into(),
-            hostname: expand_hostname(hostname, alias, &mut budget)?,
+            hostname: expand_hostname(hostname, alias),
             user: effective.values.get("user").map(|user| (*user).into()),
             port: overrides.port.unwrap_or(settings.remote_port),
             hostname_override: overrides.hostname.clone(),

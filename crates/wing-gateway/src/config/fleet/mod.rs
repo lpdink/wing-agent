@@ -1,6 +1,7 @@
 //! Fleet discovery and loopback proxying. Mount routes under the platform request policy.
 
 mod discovery;
+mod headers;
 mod http;
 mod ssh;
 mod supervisor;
@@ -194,30 +195,10 @@ async fn proxy(State(routes): State<Routes>, request: Request) -> Response {
         return offline(&alias);
     };
     if websocket {
-        let Ok(global) = routes.fleet.ws_limit.clone().try_acquire_owned() else {
-            return capacity();
-        };
-        let Ok(local) = host.ws_limit.clone().try_acquire_owned() else {
-            return capacity();
-        };
-        ws::proxy(request, raw, routes.fleet, host, target, (global, local)).await
+        ws::proxy(request, raw, routes.fleet, host, target).await
     } else {
-        let Ok(global) = routes.fleet.http_limit.clone().try_acquire_owned() else {
-            return capacity();
-        };
-        let Ok(local) = host.http_limit.clone().try_acquire_owned() else {
-            return capacity();
-        };
-        http::proxy(request, raw, host, target, (global, local)).await
+        http::proxy(request, raw, host, target).await
     }
-}
-
-fn capacity() -> Response {
-    error_response(
-        StatusCode::SERVICE_UNAVAILABLE,
-        None,
-        Some("Fleet proxy capacity exceeded"),
-    )
 }
 
 fn offline(alias: &str) -> Response {
