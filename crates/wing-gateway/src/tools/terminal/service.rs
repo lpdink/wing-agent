@@ -917,9 +917,14 @@ impl Terminal {
     async fn io(
         &self,
         pty: &mut process::Pty,
-        mut ports: WorkerPorts,
+        ports: WorkerPorts,
         stop: &CancellationToken,
     ) -> io::Result<()> {
+        let WorkerPorts {
+            input,
+            resize: mut sizes,
+        } = ports;
+        let mut incoming = Some(input);
         let mut status = interval(Duration::from_millis(20));
         status.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut staged: Option<Input> = None;
@@ -929,7 +934,8 @@ impl Terminal {
             if let Some(exit) = exit.filter(|_| !output_open) {
                 self.finish_output(exit);
                 pty.master.take();
-                drop(ports);
+                drop(incoming);
+                drop(sizes);
                 drop(staged);
                 tokio::select! { () = stop.cancelled() => {}, () = self.close.cancelled() => {} }
                 return Ok(());
@@ -942,13 +948,12 @@ impl Terminal {
                 _ = status.tick(), if exit.is_none() => {
                     exit = pty.status()?;
                     if let Some(exit) = exit {
-                        self.record_exit(exit, &mut ports.resize);
-                        // No new chunk starts after exit, but the slave may still be draining the staged one.
-                        ports.input.close();
-                        while ports.input.try_recv().is_ok() {}
+                        self.record_exit(exit, &mut sizes);
+                        // The slave can still drain the staged chunk, even though no new chunks can start.
+                        incoming = None;
                     }
                 }
-                Some(resize) = ports.resize.recv() => {
+                Some(resize) = sizes.recv() => {
                     let size = resize.size.unwrap_or_else(|| {
                         let screen = self.screen();
                         Size { cols: screen.info.cols, rows: screen.info.rows }
@@ -961,7 +966,7 @@ impl Terminal {
                         read = self.read_output(master, exit.is_some()), if output_open => {
                             output_open = read?;
                         }
-                        Some(input) = ports.input.recv(), if staged.is_none() && exit.is_none() => {
+                        Some(input) = async { incoming.as_mut()?.recv().await }, if staged.is_none() => {
                             if !input.lease.stop.is_cancelled() { staged = Some(input); }
                         }
                         written = write_chunk(master, staged.as_ref()), if staged.is_some() => {
