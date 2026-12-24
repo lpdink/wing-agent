@@ -488,3 +488,69 @@ async fn shutdown_releases_a_tool_registration_still_receiving_its_body() {
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(tools.remote_tool_host_count(), 0);
 }
+
+#[tokio::test]
+async fn workspace_routes_and_stream_steps_borrow_the_same_python_workers() {
+    let (dir, storage, state) = setup().await;
+    let router = router(state.clone());
+    let path = dir.path().join("workspace.txt");
+    fs::write(&path, b"workspace data").unwrap();
+    let read = uri("/api/workspace/read", &[("path", path.to_str().unwrap())]);
+    let mut download = response(&router, request("GET", &read, Body::empty()))
+        .await
+        .into_body();
+    let mut jobs = Vec::new();
+    let mut releases = Vec::new();
+    for _ in 0..40 {
+        let (release, hold) = std::sync::mpsc::channel();
+        let (ready, entered) = tokio::sync::oneshot::channel();
+        let work = state.clone();
+        jobs.push(tokio::spawn(async move {
+            work.workspace_io(move || {
+                ready.send(()).unwrap();
+                let _ = hold.recv();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }));
+        releases.push(release);
+        tokio::time::timeout(Duration::from_secs(3), entered)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let next = download.frame();
+    tokio::pin!(next);
+    assert!(futures_util::poll!(&mut next).is_pending());
+    let independent = tokio::time::timeout(
+        Duration::from_secs(3),
+        response(&router, request("GET", "/api/tools", Body::empty())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(independent.status(), StatusCode::OK);
+    assert!(futures_util::poll!(&mut next).is_pending());
+    releases.pop().unwrap().send(()).unwrap();
+    let chunk = tokio::time::timeout(Duration::from_secs(3), next)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    assert_eq!(chunk, b"workspace data".as_slice());
+    let head = tokio::time::timeout(
+        Duration::from_secs(3),
+        response(&router, request("HEAD", &read, Body::empty())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    drop(download);
+    drop(releases);
+    for job in jobs {
+        job.await.unwrap();
+    }
+    storage.shutdown.shutdown().await.unwrap();
+}

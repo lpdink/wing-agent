@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs::{File, OpenOptions},
     io::{self, Read, Seek},
     path::Path,
@@ -14,7 +15,7 @@ use axum::{
     routing::{get, post},
 };
 use bytes::{Bytes, BytesMut};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use tokio::sync::Semaphore;
 
 use crate::boundary::{
@@ -299,7 +300,7 @@ fn parse_definitions(
     body: Bytes,
     json_content: bool,
 ) -> HttpResult<(String, Vec<ToolDefinition>)> {
-    let decoded: Option<Value> = if !body.is_empty() && json_content {
+    let decoded: Option<&RawValue> = if !body.is_empty() && json_content {
         Some(
             serde_json::from_slice(&body)
                 .map_err(|_| RouteError::validation("JSON decode error"))?,
@@ -316,14 +317,16 @@ fn parse_definitions(
             "Input should be a valid dictionary or object to extract fields from",
         )
     })?;
-    let specs = object(&body)?
-        .get("tools")
-        .ok_or_else(|| RouteError::validation("Field required"))?
-        .as_array()
-        .ok_or_else(|| RouteError::validation("Input should be a valid list"))?;
+    let fields = object(body)?;
+    let specs = array(
+        fields
+            .get("tools")
+            .copied()
+            .ok_or_else(|| RouteError::validation("Field required"))?,
+    )?;
     let mut errors = Validation::default();
     let definitions = specs
-        .iter()
+        .into_iter()
         .filter_map(|spec| parse_definition(&client_id, spec, &mut errors))
         .collect();
     errors.finish()?;
@@ -353,23 +356,35 @@ impl Validation {
     }
 }
 
-fn object(value: &Value) -> HttpResult<&crate::boundary::Document> {
-    value.as_object().ok_or_else(|| {
-        RouteError::validation(
+fn object(value: &RawValue) -> HttpResult<HashMap<String, &RawValue>> {
+    if !value.get().starts_with('{') {
+        return Err(RouteError::validation(
             "Input should be a valid dictionary or object to extract fields from",
-        )
-    })
+        ));
+    }
+    serde_json::from_str(value.get()).map_err(|_| RouteError::validation("JSON decode error"))
 }
 
-fn text(value: Option<&Value>, default: Option<&str>) -> HttpResult<String> {
+fn array(value: &RawValue) -> HttpResult<Vec<&RawValue>> {
+    serde_json::from_str(value.get())
+        .map_err(|_| RouteError::validation("Input should be a valid list"))
+}
+
+fn text(value: Option<&RawValue>, default: Option<&str>) -> HttpResult<String> {
     match value {
-        Some(value) => value
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| RouteError::validation("Input should be a valid string")),
+        Some(value) => serde_json::from_str(value.get())
+            .map_err(|_| RouteError::validation("Input should be a valid string")),
         None => default
             .map(str::to_owned)
             .ok_or_else(|| RouteError::validation("Field required")),
+    }
+}
+
+fn schema_value(value: Option<&RawValue>) -> HttpResult<Value> {
+    match value {
+        Some(value) => serde_json::from_str(value.get())
+            .map_err(|_| RouteError::validation("JSON decode error")),
+        None => Ok(Value::Null),
     }
 }
 
@@ -382,12 +397,12 @@ fn provider_name(name: &str) -> bool {
 
 fn parse_definition(
     namespace: &str,
-    value: &Value,
+    value: &RawValue,
     errors: &mut Validation,
 ) -> Option<ToolDefinition> {
     let spec = errors.record(object(value))?;
     let error_count = errors.0.len();
-    let name = errors.record(text(spec.get("name"), None).and_then(|name| {
+    let name = errors.record(text(spec.get("name").copied(), None).and_then(|name| {
         let invalid = |msg| RouteError::validation(format!("Value error, {msg}"));
         if name.trim().is_empty() {
             return Err(invalid("tool name must not be empty"));
@@ -402,10 +417,11 @@ fn parse_definition(
         }
         Ok(name)
     }));
-    let description = errors.record(text(spec.get("description"), Some("")));
+    let description = errors.record(text(spec.get("description").copied(), Some("")));
     let llm_name = errors.record(
         spec.get("llm_name")
-            .filter(|name| !name.is_null())
+            .copied()
+            .filter(|name| name.get() != "null")
             .map(|name| {
                 let name = text(Some(name), None)?;
                 if !provider_name(&name) {
@@ -420,13 +436,13 @@ fn parse_definition(
     );
     let mut params = Vec::new();
     if let Some(input) = spec.get("params")
-        && let Some(items) = errors.record(
-            input
-                .as_array()
-                .ok_or_else(|| RouteError::validation("Input should be a valid list")),
-        )
+        && let Some(items) = errors.record(array(input))
     {
-        params.extend(items.iter().filter_map(|param| parse_param(param, errors)));
+        params.extend(
+            items
+                .into_iter()
+                .filter_map(|param| parse_param(param, errors)),
+        );
     }
     if errors.0.len() != error_count {
         return None;
@@ -455,53 +471,54 @@ fn schema_type(value: &str) -> bool {
     )
 }
 
-fn parse_param(value: &Value, errors: &mut Validation) -> Option<crate::boundary::Document> {
+fn parse_param(value: &RawValue, errors: &mut Validation) -> Option<crate::boundary::Document> {
     let param = errors.record(object(value))?;
     let error_count = errors.0.len();
-    let name = errors.record(text(param.get("name"), None));
+    let name = errors.record(text(param.get("name").copied(), None));
     let types = "Input should be 'string', 'integer', 'number', 'boolean', 'array' or 'object'";
-    let kind = errors.record(
-        param
-            .get("type")
-            .ok_or_else(|| RouteError::validation("Field required"))
-            .and_then(|kind| {
-                if kind.as_str().is_some_and(schema_type) {
-                    Ok(kind)
-                } else {
-                    Err(RouteError::validation(types))
-                }
-            }),
+    let kind = errors.record(match param.get("type") {
+        None => Err(RouteError::validation("Field required")),
+        Some(kind) => text(Some(kind), None)
+            .ok()
+            .filter(|kind| schema_type(kind))
+            .ok_or_else(|| RouteError::validation(types)),
+    });
+    let description = errors.record(text(param.get("description").copied(), Some("")));
+    let default = errors.record(schema_value(param.get("default").copied()));
+    let required = errors.record(
+        schema_value(param.get("required").copied()).and_then(|value| parse_required(&value)),
     );
-    let description = errors.record(text(param.get("description"), Some("")));
-    let default = param.get("default").cloned().unwrap_or(Value::Null);
-    let required = errors.record(parse_required(
-        param.get("required").unwrap_or(&Value::Null),
-    ));
-    let choices = param.get("enum").cloned().unwrap_or(Value::Null);
-    if let Some(items) = choices.as_array() {
-        for choice in items {
-            errors.record(text(Some(choice), None));
+    let choices = param
+        .get("enum")
+        .filter(|raw| raw.get() != "null")
+        .and_then(|raw| {
+            errors.record(array(raw)).map(|items| {
+                items
+                    .into_iter()
+                    .filter_map(|choice| errors.record(text(Some(choice), None)))
+                    .collect::<Vec<_>>()
+            })
+        });
+    let items = errors.record(schema_value(param.get("items").copied()).and_then(|items| {
+        if items.is_null() || items.is_object() || items.as_str().is_some_and(schema_type) {
+            Ok(items)
+        } else {
+            Err(RouteError::validation(format!(
+                "Input should be a valid dictionary; {types}"
+            )))
         }
-    } else if !choices.is_null() {
-        errors.0.push("Input should be a valid list".into());
-    }
-    let items = param.get("items").cloned().unwrap_or(Value::Null);
-    if !(items.is_null() || items.is_object() || items.as_str().is_some_and(schema_type)) {
-        errors
-            .0
-            .push(format!("Input should be a valid dictionary; {types}"));
-    }
+    }));
     if errors.0.len() != error_count {
         return None;
     }
     Some(crate::boundary::Document::from_iter([
         ("name".into(), json!(name?)),
-        ("type".into(), kind?.clone()),
+        ("type".into(), json!(kind?)),
         ("description".into(), json!(description?)),
-        ("default".into(), default),
+        ("default".into(), default?),
         ("required".into(), required?),
-        ("enum".into(), choices),
-        ("items".into(), items),
+        ("enum".into(), json!(choices)),
+        ("items".into(), items?),
     ]))
 }
 
@@ -581,22 +598,14 @@ async fn read_body(host: &Host, request: Request) -> HttpResult<Bytes> {
 async fn stage_upload(
     state: &RouteState,
     request: Request,
-    max: u64,
-    too_large: impl Fn(u64) -> RouteError,
+    declared: Option<u64>,
 ) -> HttpResult<Bytes> {
-    let declared = declared_size(&request);
-    if let Some(declared) = declared.filter(|&size| size > max) {
-        return Err(too_large(declared));
-    }
     let mut body = request.into_body().into_data_stream();
     let mut content = payload::Payload::default();
     let mut pending = BytesMut::with_capacity(UPLOAD_CHUNK);
     let mut size = 0u64;
     while let Some(bytes) = body_chunk(&state.host, &mut body).await? {
         size = size.saturating_add(bytes.len() as u64);
-        if size > max {
-            return Err(too_large(size));
-        }
         for chunk in bytes.chunks(UPLOAD_CHUNK) {
             pending.extend_from_slice(chunk);
             if pending.len() >= UPLOAD_CHUNK {
@@ -745,15 +754,18 @@ async fn upload_file(
     let initial = resources(&state, &session_id, &cancel).await?;
     let name = file_name(query_value(&query, "name"))?;
     let limit = upload_config(&*state.config, "files", "max_bytes", 67_108_864)?;
-    let data = stage_upload(&state, request, limit, |size| {
-        size_error(size, limit, "file", "files")
-    })
-    .await?;
+    let declared = declared_size(&request);
+    if let Some(size) = declared.filter(|&size| size > limit) {
+        return Err(size_error(size, limit, "file", "files"));
+    }
+    let data = stage_upload(&state, request, declared).await?;
     recheck_resources(&state, &session_id, &initial, &cancel).await?;
     if data.is_empty() {
         return Err(RouteError::bad("empty request body: expected file bytes"));
     }
-    let limit = upload_config(&*state.config, "files", "max_bytes", 67_108_864)?;
+    // The HTTP request keeps its initial generation while the body is in flight.
+    let snapshot = state.config.latest_snapshot()?;
+    let limit = setting(snapshot.effective(), "files", "max_bytes", 67_108_864);
     if data.len() as u64 > limit {
         return Err(size_error(data.len() as u64, limit, "file", "files"));
     }
@@ -778,12 +790,13 @@ async fn upload_media(
     let _cancel_on_drop = cancel.clone().drop_guard();
     let initial = resources(&state, &session_id, &cancel).await?;
     let limit = upload_config(&*state.config, "images", "max_bytes", 4_718_592)?;
-    let data = stage_upload(&state, request, limit, |size| {
-        size_error(size, limit, "image", "images")
-    })
-    .await?;
+    let declared = declared_size(&request);
+    if let Some(size) = declared.filter(|&size| size > limit) {
+        return Err(size_error(size, limit, "image", "images"));
+    }
+    let data = stage_upload(&state, request, declared).await?;
     recheck_resources(&state, &session_id, &initial, &cancel).await?;
-    let snapshot = state.config.snapshot()?;
+    let snapshot = state.config.latest_snapshot()?;
     let limit = setting(snapshot.effective(), "images", "max_bytes", 4_718_592);
     let edge = setting(snapshot.effective(), "images", "max_edge", 8000);
     if data.len() as u64 > limit {
