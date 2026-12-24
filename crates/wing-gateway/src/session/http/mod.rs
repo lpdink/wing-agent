@@ -4,7 +4,6 @@ use std::sync::{Arc, Mutex};
 
 use axum::{
     Router,
-    extract::DefaultBodyLimit,
     routing::{get, post},
 };
 
@@ -28,7 +27,6 @@ struct HttpState {
     connections: Arc<dyn ConnectionRegistry>,
     bindings: binding::Connections,
     list_reset: Arc<Mutex<CancellationToken>>,
-    encoder: wire::Encoder,
 }
 
 /// Registers the session business endpoints for a shared owner and connection registry.
@@ -55,7 +53,6 @@ fn routes_with_list_reset(
         connections,
         bindings: binding::Connections::default(),
         list_reset,
-        encoder: wire::Encoder::default(),
     })
 }
 
@@ -64,10 +61,7 @@ fn router(state: HttpState) -> Router {
         .route("/api/session/create", post(routes::create))
         .route("/api/session/resume", post(routes::resume))
         .route("/api/session/fork", post(routes::fork))
-        .route(
-            "/api/session/send",
-            post(routes::send).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
-        )
+        .route("/api/session/send", post(routes::send))
         .route("/api/session/subscribe", post(routes::subscribe))
         .route("/api/session/unsubscribe", post(routes::unsubscribe))
         .route("/api/session/list", get(list::list))

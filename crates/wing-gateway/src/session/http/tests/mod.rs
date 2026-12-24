@@ -7,8 +7,7 @@ use std::{
 use axum::{
     Router,
     body::Body as AxumBody,
-    http::{Method, Request, StatusCode},
-    response::IntoResponse,
+    http::{Method, Request},
 };
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
@@ -21,13 +20,14 @@ use tokio::{
 };
 use tower::ServiceExt;
 
-use super::{routes, wire::Encoder};
+use super::{routes, wire::offload};
 use crate::boundary::{CancellationToken, ErrorKind, session::SessionStatus};
 
 mod ports;
+mod resources;
 use ports::{Gate, Notice, Owner, Registry, TOKEN};
 
-const LIMIT: Duration = Duration::from_secs(5);
+pub(super) const LIMIT: Duration = Duration::from_secs(5);
 
 struct Harness {
     router: Router,
@@ -75,14 +75,14 @@ impl Harness {
     }
 }
 
-struct LiveServer {
-    address: SocketAddr,
+pub(super) struct LiveServer {
+    pub(super) address: SocketAddr,
     stop: CancellationToken,
     task: Option<JoinHandle<std::io::Result<()>>>,
 }
 
 impl LiveServer {
-    async fn start(router: Router) -> Self {
+    pub(super) async fn start(router: Router) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let stop = CancellationToken::new();
@@ -93,7 +93,7 @@ impl LiveServer {
             task: Some(task),
         }
     }
-    async fn close(mut self) {
+    pub(super) async fn close(mut self) {
         self.stop.cancel();
         timeout(LIMIT, self.task.as_mut().unwrap())
             .await
@@ -1168,7 +1168,7 @@ async fn session_http_base_wire_differential() {
 }
 
 #[tokio::test]
-async fn session_http_extension_parent_and_encoding_admission() {
+async fn session_http_extension_parent_and_concurrent_encoding() {
     let harness = Harness::new();
     let token = CancellationToken::new();
     token.cancel();
@@ -1179,35 +1179,30 @@ async fn session_http_extension_parent_and_encoding_admission() {
     request.extensions_mut().insert(token);
     assert_eq!(send_request(harness.router, request).await.0, 503);
 
-    let encoder = Encoder::default();
     let (release, _) = tokio::sync::broadcast::channel::<()>(1);
     let (entered, mut enters) = tokio::sync::mpsc::channel(4);
     let mut jobs = Vec::new();
     for _ in 0..4 {
-        let encoder = encoder.clone();
         let mut open = release.subscribe();
         let entered = entered.clone();
         jobs.push(tokio::spawn(async move {
-            encoder
-                .work(move || {
-                    entered.blocking_send(()).unwrap();
-                    open.blocking_recv().unwrap();
-                })
-                .await
-                .unwrap();
+            offload(move || {
+                entered.blocking_send(()).unwrap();
+                open.blocking_recv().unwrap();
+            })
+            .await
+            .unwrap();
         }));
     }
     for _ in 0..4 {
         timeout(LIMIT, enters.recv()).await.unwrap().unwrap();
     }
     assert_eq!(
-        encoder
-            .work(|| ())
+        timeout(LIMIT, offload(|| "independent"))
             .await
-            .unwrap_err()
-            .into_response()
-            .status(),
-        StatusCode::SERVICE_UNAVAILABLE
+            .unwrap()
+            .unwrap(),
+        "independent"
     );
     release.send(()).unwrap();
     for job in jobs {
@@ -1347,70 +1342,7 @@ async fn session_http_same_connection_unsubscribe_fences_old_binds() {
 }
 
 #[tokio::test]
-async fn session_http_mutating_routes_reserve_response_before_owner_calls() {
-    let harness = Harness::new();
-    let state = super::HttpState {
-        sessions: harness.owner.clone(),
-        connections: harness.connections.clone(),
-        bindings: super::binding::Connections::default(),
-        encoder: Encoder::default(),
-        list_reset: Arc::default(),
-    };
-    let permits: Vec<_> = (0..4)
-        .map(|_| state.encoder.reserve_mutation().unwrap())
-        .collect();
-    let router = super::router(state);
-    let cases = [
-        (
-            "fork",
-            json!({"source_session_id":"wire-review","target_uuid":"current"}),
-            &harness.owner.fork_calls,
-        ),
-        (
-            "rewind",
-            json!({"session_id":"wire-review","target_uuid":"current"}),
-            &harness.owner.rewind_calls,
-        ),
-        (
-            "aside",
-            json!({"session_id":"wire-review","content":"aside"}),
-            &harness.owner.aside_calls,
-        ),
-    ];
-    for (path, body, count) in &cases {
-        assert_eq!(
-            call(router.clone(), Method::POST, path, Some(body.clone()), None)
-                .await
-                .0,
-            503
-        );
-        assert_eq!(count.load(Ordering::SeqCst), 0);
-    }
-    assert_eq!(
-        call(
-            router.clone(),
-            Method::GET,
-            "status?session_id=wire-review",
-            None,
-            None
-        )
-        .await
-        .0,
-        200
-    );
-    drop(permits);
-    for (path, body, count) in cases {
-        let (status, response) = call(router.clone(), Method::POST, path, Some(body), None).await;
-        assert_eq!(status, 200);
-        assert_eq!(count.load(Ordering::SeqCst), 1);
-        if path == "fork" {
-            assert_eq!(response["session_id"], "forked");
-        }
-    }
-}
-
-#[tokio::test]
-async fn session_http_send_accepts_long_base_body_and_applies_explicit_bound() {
+async fn session_http_json_routes_accept_bodies_past_the_old_axum_limits() {
     let harness = Harness::new();
     let live = harness.serve().await;
     let content = "x".repeat(2 * 1024 * 1024);
@@ -1421,18 +1353,21 @@ async fn session_http_send_accepts_long_base_body_and_applies_explicit_bound() {
             .0,
         200
     );
-    let rejected =
-        json!({"session_id":"wire-review","content":"x".repeat(16 * 1024 * 1024)}).to_string();
+    let large_content = "z".repeat(16 * 1024 * 1024 + 1);
+    let send = json!({"session_id":"wire-review","content":large_content}).to_string();
     assert_eq!(
-        live.call(Method::POST, "send", Some(&rejected), None)
-            .await
-            .0,
-        413
+        live.call(Method::POST, "send", Some(&send), None).await.0,
+        200
     );
+    let aside = json!({"session_id":"wire-review","content":content}).to_string();
+    let (status, answer) = live.call(Method::POST, "aside", Some(&aside), None).await;
+    assert_eq!(status, 200);
+    assert_eq!(answer["content"].as_str(), Some(content.as_str()));
     {
         let posts = harness.owner.posts.lock().unwrap();
-        assert_eq!(posts.len(), 1);
-        assert_eq!(posts[0].content.len(), content.len());
+        assert_eq!(posts.len(), 2);
+        assert!(posts[0].content == content);
+        assert!(posts[1].content == large_content);
     }
     live.close().await;
 }
@@ -1480,12 +1415,8 @@ async fn session_http_uses_last_duplicate_and_aggregates_validation_in_field_ord
     let body = json!({"add":vec![false; 65],"session_id":"sid"});
     let error = harness.post("tag", body).await;
     assert_eq!(error.0, 422);
-    assert!(
-        error.1["detail"]
-            .as_str()
-            .unwrap()
-            .ends_with("additional validation errors omitted")
-    );
+    let details: Vec<_> = error.1["detail"].as_str().unwrap().split("; ").collect();
+    assert_eq!(details, ["Input should be a valid string"; 65]);
 }
 
 #[tokio::test]
@@ -1569,70 +1500,4 @@ async fn session_http_reload_cancels_blocked_scan_and_resets_only_the_bound_gene
     assert_eq!(delta["archive_changed"], true);
     peer.close(None).await.unwrap();
     Arc::try_unwrap(live).ok().unwrap().close().await;
-}
-
-#[tokio::test]
-async fn session_http_read_admission_precedes_owner_and_survives_until_body_drop() {
-    let harness = Harness::new();
-    let mut jobs = Vec::new();
-    let mut gates = Vec::new();
-    let refused = (
-        503,
-        json!({"error":"service_unavailable","detail":"session response encoder is busy"}),
-    );
-    for sid in ["held", "held", "another", "another"] {
-        let gate = Arc::new(Gate::default());
-        harness
-            .owner
-            .get_gates
-            .lock()
-            .unwrap()
-            .push_back(gate.clone());
-        let request = Request::builder()
-            .uri(format!("/api/session/get?session_id={sid}"))
-            .body(AxumBody::empty())
-            .unwrap();
-        jobs.push(tokio::spawn(harness.router.clone().oneshot(request)));
-        timeout(LIMIT, gate.entered.notified()).await.unwrap();
-        gates.push(gate);
-        if gates.len() == 2 {
-            assert_eq!(harness.get("get?session_id=held").await, refused);
-            assert_eq!(harness.owner.get_calls.load(Ordering::SeqCst), 2);
-        }
-    }
-    assert_eq!(harness.get("get?session_id=unadmitted").await, refused);
-    assert_eq!(harness.owner.get_calls.load(Ordering::SeqCst), 4);
-    assert_eq!(harness.get("status?session_id=other").await.0, 200);
-    assert_eq!(
-        harness
-            .post(
-                "update",
-                json!({"session_id":"working","agent":"default","thinking":true})
-            )
-            .await
-            .0,
-        200
-    );
-    {
-        let updates = harness.owner.updates.lock().unwrap();
-        assert_eq!(updates[0].0.session_id, "working");
-        assert_eq!(updates[0].1.agent.as_deref(), Some("default"));
-        assert_eq!(updates[0].1.thinking, Some(true));
-    }
-    let abandoned = jobs.pop().unwrap();
-    abandoned.abort();
-    assert!(abandoned.await.unwrap_err().is_cancelled());
-    let request = Request::builder()
-        .uri("/api/session/get?session_id=accepted")
-        .body(AxumBody::empty())
-        .unwrap();
-    let response = harness.router.clone().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(harness.get("get?session_id=unadmitted").await, refused);
-    drop(response);
-    assert_eq!(harness.get("get?session_id=reclaimed").await.0, 200);
-    for (job, gate) in jobs.into_iter().zip(gates) {
-        gate.release.notify_one();
-        assert_eq!(job.await.unwrap().unwrap().status(), StatusCode::OK);
-    }
 }

@@ -12,7 +12,6 @@ use serde_json::{Value, value::RawValue};
 use super::super::wire::{HttpError, HttpResult};
 
 const INVALID_OBJECT: &str = "Input should be a valid dictionary or object to extract fields from";
-const MAX_ISSUES: usize = 64;
 
 pub(in crate::session::http) trait Input: Sized {
     fn read(field: Field<'_>, issues: &mut Issues) -> Option<Self>;
@@ -33,34 +32,23 @@ pub(in crate::session::http) fn decode<T: Input>(body: &[u8]) -> HttpResult<T> {
 pub(in crate::session::http) struct Issues {
     validation: Vec<&'static str>,
     unencodable: Vec<(String, String)>,
-    truncated: bool,
 }
 
 impl Issues {
     pub(super) fn invalid<T>(&mut self, detail: &'static str) -> Option<T> {
-        if self.validation.len() < MAX_ISSUES {
-            self.validation.push(detail);
-        } else {
-            self.truncated = true;
-        }
+        self.validation.push(detail);
         None
     }
 
     fn non_utf8(&mut self, path: String, raw: &str) -> Option<String> {
-        if self.unencodable.len() < MAX_ISSUES {
-            self.unencodable
-                .push((path, raw[1..raw.len() - 1].to_owned()));
-        }
+        self.unencodable
+            .push((path, raw[1..raw.len() - 1].to_owned()));
         None
     }
 
     fn into_error(self) -> HttpError {
         if !self.validation.is_empty() {
-            let mut detail = self.validation.join("; ");
-            if self.truncated {
-                detail.push_str("; additional validation errors omitted");
-            }
-            return HttpError::validation(detail);
+            return HttpError::validation(self.validation.join("; "));
         }
         let Some((path, raw)) = self.unencodable.first() else {
             return HttpError::validation(INVALID_OBJECT);
@@ -288,3 +276,6 @@ pub(super) fn parse_int_text(value: &str) -> Option<i64> {
     };
     value.parse().ok()
 }
+
+#[cfg(test)]
+mod tests;

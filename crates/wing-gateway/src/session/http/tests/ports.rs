@@ -47,6 +47,7 @@ pub(super) fn error(kind: ErrorKind, detail: &str) -> GatewayError {
 pub(super) struct Gate {
     pub(super) entered: Notify,
     pub(super) release: Notify,
+    pub(super) request: Mutex<Option<CancellationToken>>,
 }
 
 impl Gate {
@@ -69,9 +70,12 @@ pub(super) struct Owner {
     pub(super) interrupt: Mutex<Vec<String>>,
     pub(super) subscribe_inputs: Mutex<Vec<(SessionSubscription, CancellationToken)>>,
     pub(super) subscribe_gate: Mutex<Option<Arc<Gate>>>,
+    pub(super) refresh_taken: Arc<Notify>,
     pub(super) resolve_gate: Mutex<Option<Arc<Gate>>>,
     pub(super) get_gates: Mutex<VecDeque<Arc<Gate>>>,
     pub(super) get_calls: AtomicUsize,
+    pub(super) aside_gates: Mutex<VecDeque<Arc<Gate>>>,
+    pub(super) list_gates: Mutex<VecDeque<Arc<Gate>>>,
     pub(super) watch_gates: Mutex<VecDeque<Arc<Gate>>>,
     pub(super) held_post: Mutex<Option<CancellationToken>>,
     pub(super) post_entered: Notify,
@@ -104,9 +108,12 @@ impl Default for Owner {
             interrupt: Mutex::default(),
             subscribe_inputs: Mutex::default(),
             subscribe_gate: Mutex::default(),
+            refresh_taken: Arc::default(),
             resolve_gate: Mutex::default(),
             get_gates: Mutex::default(),
             get_calls: AtomicUsize::new(0),
+            aside_gates: Mutex::default(),
+            list_gates: Mutex::default(),
             watch_gates: Mutex::default(),
             held_post: Mutex::default(),
             post_entered: Notify::new(),
@@ -143,14 +150,35 @@ fn identity(id: &str) -> SessionIdentity {
     }
 }
 
+pub(super) const LARGE_LIST_BYTES: usize = 17 * 1024 * 1024;
+
 fn row(id: String, sort_time: f64) -> SessionListRow {
+    let name = if id == "large-list" {
+        "r".repeat(LARGE_LIST_BYTES)
+    } else {
+        "wire title".to_owned()
+    };
     SessionListRow {
         id,
         sort_time,
-        fields: doc(
-            json!({"name": "wire title", "status": "idle", "tags": [], "parent_session_id": null}),
-        ),
+        fields: doc(json!({"name": name, "status": "idle", "tags": [], "parent_session_id": null})),
     }
+}
+
+pub(super) const LARGE_HISTORY_BYTES: usize = 65 * 1024 * 1024;
+pub(super) const WIRE_HISTORY_BYTES: usize = 17 * 1024 * 1024;
+
+fn large_snapshot(sid: &str, kind: &str) -> Event {
+    let mut snapshot = event(sid, kind);
+    let size = if sid == "wire-replay" {
+        WIRE_HISTORY_BYTES
+    } else {
+        LARGE_HISTORY_BYTES
+    };
+    snapshot.fields = doc(json!({"messages":[{
+        "role":"user", "content":"x".repeat(size) + "界\n\"\\end"
+    }]}));
+    snapshot
 }
 
 fn event(sid: &str, kind: &str) -> Event {
@@ -176,6 +204,19 @@ impl Owner {
 
     pub(super) fn emit(&self, sid: &str, kind: &str) {
         let _ = self.events_for(sid).send(event(sid, kind));
+    }
+
+    pub(super) fn emit_with_fields(&self, sid: &str, kind: &str, request: &str, fields: Value) {
+        let mut event = event(sid, kind);
+        event.request_id = request.to_owned();
+        event.fields = doc(fields);
+        self.events_for(sid).send(event).unwrap();
+    }
+
+    pub(super) fn emit_snapshot(&self, sid: &str, kind: &str) {
+        self.events_for(sid)
+            .send(large_snapshot(sid, kind))
+            .unwrap();
     }
 }
 
@@ -235,7 +276,12 @@ impl SessionPort for Owner {
             Ok(event(&sid, "context_stats")),
         ];
         if request.replay {
-            prefix.insert(0, Ok(event(&sid, "sync_session")));
+            let sync = if matches!(sid.as_str(), "large-replay" | "wire-replay") {
+                large_snapshot(&sid, "sync_session")
+            } else {
+                event(&sid, "sync_session")
+            };
+            prefix.insert(0, Ok(sync));
         }
         let receiver = self.events_for(&sid).subscribe();
         let kinds = request.kinds.clone();
@@ -247,6 +293,7 @@ impl SessionPort for Owner {
         if let Some(gate) = gate {
             gate.hold().await;
         }
+        let refresh_taken = self.refresh_taken.clone();
         let live = BroadcastStream::new(receiver).filter_map(move |item| {
             let selected = match item {
                 Ok(event)
@@ -254,6 +301,9 @@ impl SessionPort for Owner {
                         .as_ref()
                         .is_none_or(|kinds| kinds.contains(&event.kind)) =>
                 {
+                    if event.kind == "session_history_refreshed" {
+                        refresh_taken.notify_one();
+                    }
                     Some(Ok(event))
                 }
                 Ok(_) => None,
@@ -326,15 +376,25 @@ impl SessionHttp for Owner {
         }
         Ok(known(sid).is_ok().then(|| sid.to_owned()))
     }
-    async fn get(&self, sid: &str, _: &CancellationToken) -> Result<Document> {
+    async fn get(&self, sid: &str, cancel: &CancellationToken) -> Result<Document> {
         self.get_calls.fetch_add(1, Ordering::SeqCst);
         let gate = self.get_gates.lock().unwrap().pop_front();
         if let Some(gate) = gate {
+            *gate.request.lock().unwrap() = Some(cancel.clone());
             gate.hold().await;
         }
         known(sid)?;
+        let messages = match sid {
+            "large-history" => Value::Array(vec![
+                json!({"role":"user", "content":"x".repeat(LARGE_HISTORY_BYTES)}),
+            ]),
+            "slow-reader" => Value::Array(vec![
+                json!({"role":"user", "content":"s".repeat(8 * 1024 * 1024)}),
+            ]),
+            _ => json!([]),
+        };
         Ok(doc(
-            json!({"session_id": sid, "name": null, "template_name": "default", "workspace": null, "status": "idle", "messages": [], "agent": null}),
+            json!({"session_id": sid, "name": null, "template_name": "default", "workspace": null, "status": "idle", "messages": messages, "agent": null}),
         ))
     }
     async fn info(&self, sid: &str, _: &CancellationToken) -> Result<Document> {
@@ -377,6 +437,10 @@ impl SessionHttp for Owner {
             return Err(error(ErrorKind::Unavailable, "disk I/O unavailable"));
         }
         self.filters.lock().unwrap().push(filter);
+        let gate = self.list_gates.lock().unwrap().pop_front();
+        if let Some(gate) = gate {
+            gate.hold().await;
+        }
         Ok(self
             .rows
             .lock()
@@ -493,6 +557,10 @@ impl SessionHttp for Owner {
         _: CancellationToken,
     ) -> Result<Document> {
         self.aside_calls.fetch_add(1, Ordering::SeqCst);
+        let gate = self.aside_gates.lock().unwrap().pop_front();
+        if let Some(gate) = gate {
+            gate.hold().await;
+        }
         known(&context.session_id)?;
         if context.session_id == "cancelled" {
             return Err(error(ErrorKind::Cancelled, "interrupted"));
