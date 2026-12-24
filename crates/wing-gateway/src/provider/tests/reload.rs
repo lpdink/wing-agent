@@ -5,6 +5,7 @@ use super::*;
 #[derive(Debug)]
 enum Seen {
     Retry(String, u32, FailureClass),
+    Usage(String, u64),
     Completed(String, u64, Duration, Option<Duration>),
     Failed(String, FailureClass),
     Cancelled(String),
@@ -22,6 +23,7 @@ impl ProviderObserver for ObservationLog {
         let model = call.model.clone();
         let entry = match observation {
             CallObservation::Retry(notice) => Seen::Retry(model, notice.attempt, notice.class),
+            CallObservation::Usage { usage, .. } => Seen::Usage(model, usage.prompt_tokens),
             CallObservation::Completed {
                 usage,
                 elapsed,
@@ -175,9 +177,10 @@ async fn retry_is_offered_before_backoff_and_retired_pool_keeps_the_same_call() 
     );
     assert!(matches!(&reports[1], Seen::Completed(model, 0, _, None) if model == "fresh-request"));
     assert!(
-        matches!(&reports[2], Seen::Completed(model, 11, elapsed, Some(through_usage)) if model == "old-request" && elapsed >= through_usage && *through_usage >= Duration::from_millis(700))
+        matches!(&reports[3], Seen::Completed(model, 11, elapsed, Some(through_usage)) if model == "old-request" && elapsed >= through_usage && *through_usage >= Duration::from_millis(700))
     );
-    assert_eq!(reports.len(), 3);
+    assert!(matches!(&reports[2], Seen::Usage(model, 11) if model == "old-request"));
+    assert_eq!(reports.len(), 4);
 }
 
 #[tokio::test]

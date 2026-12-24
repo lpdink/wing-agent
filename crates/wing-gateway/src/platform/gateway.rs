@@ -598,13 +598,17 @@ impl ProviderObserver for ProviderMetrics {
         match observation {
             CallObservation::Retry(_) => self.0.llm_retry("transport"),
             CallObservation::Failed { class, .. } => self.0.llm_failed(class.as_str()),
-            CallObservation::Completed {
-                usage,
-                usage_elapsed: Some(elapsed),
-                ..
-            } => {
+            CallObservation::Usage { usage, elapsed } if call.main => {
                 self.0
                     .llm_usage(&call.provider, &call.model, usage, elapsed);
+            }
+            CallObservation::Completed {
+                usage,
+                usage_elapsed: Some(_),
+                ..
+            } if call.main => {
+                self.0
+                    .llm_finished(usage.stop_reason.as_deref().unwrap_or_default());
             }
             _ => {}
         }

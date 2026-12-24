@@ -47,6 +47,7 @@ const FRAME_CAPACITY: usize = 8;
 pub use crate::boundary::provider::{
     FailureClass, ProviderCall, ProviderFrame, RetryDelivery, RetryNotice, RetryPolicy,
 };
+pub(crate) use observe::observe_generation;
 pub use observe::{CallIdentity, CallObservation, ProviderObserver};
 pub use pool::PreparedReload;
 
@@ -290,11 +291,13 @@ impl Provider {
         selected: Option<SelectedTransport>,
     ) -> Result<ProviderCall> {
         let started = Instant::now();
+        let evidence = observe::take_generation_evidence();
         let identity = CallIdentity {
             provider: request.model.provider_name.clone(),
             model: request.model.model_name.clone(),
             session_id: request.session_id.clone(),
             request_id,
+            main: request.tail.is_none(),
         };
         let observer = self.observer.clone();
         let observation = Observation {
@@ -401,7 +404,12 @@ impl Provider {
             drop(inflight);
             drop(slot);
             let terminal = match result {
-                Ok(completed) => Ok(completed.publish(&observation)),
+                Ok((completed, facts)) => {
+                    if let Some(evidence) = evidence {
+                        let _ = evidence.set(facts);
+                    }
+                    Ok(completed.publish(&observation))
+                }
                 Err(error) => {
                     observation.failed(&error);
                     Err(error)

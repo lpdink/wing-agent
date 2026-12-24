@@ -1,4 +1,9 @@
-use std::time::{Duration, Instant};
+use std::{
+    cell::RefCell,
+    future::Future,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
 
 use crate::boundary::{
     ErrorKind,
@@ -10,10 +15,15 @@ pub struct CallIdentity {
     pub model: String,
     pub session_id: Option<String>,
     pub request_id: Option<String>,
+    pub main: bool,
 }
 
 pub enum CallObservation<'a> {
     Retry(&'a RetryNotice),
+    Usage {
+        usage: &'a Usage,
+        elapsed: Duration,
+    },
     Completed {
         usage: &'a Usage,
         elapsed: Duration,
@@ -29,6 +39,33 @@ pub enum CallObservation<'a> {
     Cancelled {
         elapsed: Duration,
     },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct GenerationEvidence {
+    pub(crate) verified: bool,
+    pub(crate) tool_attempted: bool,
+}
+
+type EvidenceSlot = Arc<OnceLock<GenerationEvidence>>;
+
+tokio::task_local! {
+    static GENERATION_EVIDENCE: RefCell<Option<EvidenceSlot>>;
+}
+
+pub(crate) async fn observe_generation<T>(call: impl Future<Output = T>) -> (T, EvidenceSlot) {
+    let evidence = EvidenceSlot::default();
+    let result = GENERATION_EVIDENCE
+        .scope(RefCell::new(Some(evidence.clone())), call)
+        .await;
+    (result, evidence)
+}
+
+pub(super) fn take_generation_evidence() -> Option<EvidenceSlot> {
+    GENERATION_EVIDENCE
+        .try_with(|slot| slot.take())
+        .ok()
+        .flatten()
 }
 
 /// A synchronous, nonblocking handoff to a metrics owner.

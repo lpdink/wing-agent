@@ -461,9 +461,8 @@ impl Metrics {
         );
     }
 
-    /// Record usage and the stop reason from the Provider's authoritative completion.
+    /// Record a usage sample from the Provider.
     pub fn llm_usage(&self, provider: &str, model: &str, usage: &Usage, elapsed: Duration) {
-        self.llm_finished(usage.stop_reason.as_deref().unwrap_or_default());
         let config = self.config.snapshot();
         let (provider, model) = config.as_ref().map_or(("other", "other"), |cfg| {
             let config = cfg.effective();
