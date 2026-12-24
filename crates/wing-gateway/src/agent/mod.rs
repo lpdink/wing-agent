@@ -718,6 +718,9 @@ impl Runtime {
             }
             let used_tools = !calls.is_empty();
             if used_tools {
+                if !cancel.is_cancelled() {
+                    self.take_configuration_before_tools().await?;
+                }
                 let reservation = self
                     .journal
                     .reserve_tools(Space {

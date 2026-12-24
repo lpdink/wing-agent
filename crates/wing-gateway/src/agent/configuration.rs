@@ -214,7 +214,20 @@ impl Runtime {
             }
             control.discard_owner_settings();
         }
-        let pending = control.updates.state.lock().unwrap().pending.take();
+        self.take_queued_configuration(idle).await
+    }
+
+    pub(super) async fn take_configuration_before_tools(&mut self) -> Result<()> {
+        if self.control.updates.state.lock().unwrap().pending.is_none() {
+            return Ok(());
+        }
+        let control = self.control.clone();
+        let _serial = control.updates.serial.lock().await;
+        self.take_queued_configuration(false).await
+    }
+
+    async fn take_queued_configuration(&mut self, idle: bool) -> Result<()> {
+        let pending = self.control.updates.state.lock().unwrap().pending.take();
         if let Some(pending) = pending {
             let result = self
                 .apply_configuration(pending.context, pending.update, idle, &pending.cancel)
