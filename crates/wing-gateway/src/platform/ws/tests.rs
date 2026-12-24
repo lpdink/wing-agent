@@ -3053,82 +3053,77 @@ async fn tool_cancelled_before_sink_poll_leaves_the_same_connection_usable() {
     gateway.end().await;
 }
 
-#[test]
-fn queued_tool_encoding_and_decode_release_the_gateway_before_the_pool_is_unblocked() {
+#[tokio::test]
+async fn cancelled_prestart_tool_and_decode_release_gateway_ownership() {
     use tokio::sync::oneshot;
 
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .max_blocking_threads(1)
-        .build()
-        .unwrap()
-        .block_on(async {
-            let (entered, blocked) = oneshot::channel();
-            let (release, wait) = std::sync::mpsc::channel();
-            let blocker = tokio::task::spawn_blocking(move || {
-                entered.send(()).unwrap();
-                let _ = wait.recv();
-            });
-            timeout(WAIT, blocked).await.unwrap().unwrap();
+    let (posted, mut posts) = mpsc::unbounded_channel();
+    let hosts = Arc::new(Hosts::default());
+    let gateway = Harness::start(
+        Limits::default(),
+        Some(Arc::new(Sessions { posted, gate: None })),
+        Some(hosts.clone()),
+    )
+    .await;
+    let (mut peer, _) = gateway.peer("?client_id=prestart-input", "user").await;
+    let (_tool, _) = gateway
+        .peer("?client_id=prestart-tool", "tool_runtime")
+        .await;
 
-            let (posted, mut posts) = mpsc::unbounded_channel();
-            let hosts = Arc::new(Hosts::default());
-            let gateway = Harness::start(
-                Limits::default(),
-                Some(Arc::new(Sessions { posted, gate: None })),
-                Some(hosts.clone()),
-            )
-            .await;
-            let (mut peer, _) = gateway.peer("?client_id=queued-input", "user").await;
-            let (_tool, _) = gateway.peer("?client_id=queued-tool", "tool_runtime").await;
-            let (submitted, enqueued) = oneshot::channel();
-            *gateway
-                .registry
-                .connection_hooks
-                .after_cpu_submission
-                .lock()
-                .unwrap() = Some(Box::new(move || submitted.send(()).unwrap()));
-            send(
-                &mut peer,
-                json!({"session_id":"test","content":"must never reach the owner"}),
-            )
-            .await;
-            timeout(WAIT, enqueued).await.unwrap().unwrap();
+    let (entered, input_started) = oneshot::channel();
+    let (release_input, wait) = std::sync::mpsc::channel();
+    *gateway
+        .registry
+        .connection_hooks
+        .before_cpu_start
+        .lock()
+        .unwrap() = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        let _ = wait.recv();
+    }));
+    send(
+        &mut peer,
+        json!({"session_id":"test","content":"must never reach the owner"}),
+    )
+    .await;
+    timeout(WAIT, input_started).await.unwrap().unwrap();
 
-            let (submitted, enqueued) = oneshot::channel();
-            *gateway
-                .registry
-                .connection_hooks
-                .after_cpu_submission
-                .lock()
-                .unwrap() = Some(Box::new(move || submitted.send(()).unwrap()));
-            let endpoint = hosts.attached.lock().unwrap()["queued-tool"].clone();
-            let cancelled = CancellationToken::new();
-            let write = endpoint
-                .try_send(remote(
-                    "queued",
-                    Instant::now() + WAIT,
-                    cancelled.clone(),
-                    json!({}),
-                ))
-                .unwrap();
-            timeout(WAIT, enqueued).await.unwrap().unwrap();
-            cancelled.cancel();
-            assert_eq!(
-                timeout(WAIT, write)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .unwrap_err()
-                    .kind,
-                ErrorKind::Cancelled
-            );
-            gateway.end().await;
-            assert!(!blocker.is_finished());
-            assert!(posts.try_recv().is_err());
-            release.send(()).unwrap();
-            blocker.await.unwrap();
-        });
+    let (entered, tool_started) = oneshot::channel();
+    let (release_tool, wait) = std::sync::mpsc::channel();
+    *gateway
+        .registry
+        .connection_hooks
+        .before_cpu_start
+        .lock()
+        .unwrap() = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        let _ = wait.recv();
+    }));
+    let endpoint = hosts.attached.lock().unwrap()["prestart-tool"].clone();
+    let cancelled = CancellationToken::new();
+    let write = endpoint
+        .try_send(remote(
+            "cancelled",
+            Instant::now() + WAIT,
+            cancelled.clone(),
+            json!({}),
+        ))
+        .unwrap();
+    timeout(WAIT, tool_started).await.unwrap().unwrap();
+    cancelled.cancel();
+    assert_eq!(
+        timeout(WAIT, write)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err()
+            .kind,
+        ErrorKind::Cancelled
+    );
+    gateway.end().await;
+    assert!(posts.try_recv().is_err());
+    release_input.send(()).unwrap();
+    release_tool.send(()).unwrap();
 }
 
 #[tokio::test]

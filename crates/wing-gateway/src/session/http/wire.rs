@@ -9,7 +9,10 @@ use http_body_util::BodyExt;
 use serde::Serialize;
 use tokio_util::sync::DropGuard;
 
-use crate::boundary::{CancellationToken, ErrorKind, GatewayError};
+use crate::{
+    boundary::{CancellationToken, ErrorKind, GatewayError},
+    platform::blocking::{self, Jobs},
+};
 
 pub(super) type HttpResult<T = Response> = Result<T, HttpError>;
 
@@ -176,6 +179,7 @@ pub(super) fn ok() -> Response {
 
 pub(super) struct RequestCancel {
     pub(super) token: CancellationToken,
+    pub(super) jobs: Jobs,
     _guard: DropGuard,
 }
 
@@ -202,6 +206,7 @@ impl<S: Sync> FromRequestParts<S> for RequestCancel {
         let guard = token.clone().drop_guard();
         let request = Self {
             token,
+            jobs: parts.extensions.get::<Jobs>().cloned().unwrap_or_default(),
             _guard: guard,
         };
         request.check()?;
@@ -261,13 +266,20 @@ impl<T: super::dto::Input + Send + 'static, S: Sync> FromRequest<S> for Body<T> 
 
     async fn from_request(request: Request, _: &S) -> Result<Self, Self::Rejection> {
         let json = is_json(request.headers());
+        let jobs = request
+            .extensions()
+            .get::<Jobs>()
+            .cloned()
+            .unwrap_or_default();
         let collected = request
             .into_body()
             .collect()
             .await
             .map_err(|_| HttpError::bad("There was an error parsing the body"))?;
-        offload(move || extract_json(collected.aggregate(), json).map_err(BodyRejection::from))
-            .await?
+        offload(&jobs, move || {
+            extract_json(collected.aggregate(), json).map_err(BodyRejection::from)
+        })
+        .await?
     }
 }
 
@@ -285,14 +297,19 @@ fn extract_json<T: super::dto::Input>(mut body: impl Buf, json: bool) -> HttpRes
 }
 
 pub(super) async fn offload<T: Send + 'static>(
+    jobs: &Jobs,
     task: impl FnOnce() -> T + Send + 'static,
 ) -> HttpResult<T> {
-    crate::platform::blocking::spawn(task)
-        .await
-        .map_err(|error| {
-            tracing::error!(%error, "Session encoding task failed");
-            HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
-        })
+    let token = jobs.0.token();
+    blocking::spawn(move || {
+        let _token = token;
+        task()
+    })
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, "Session encoding task failed");
+        HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+    })
 }
 
 pub(super) fn encode(value: &impl Serialize) -> HttpResult<Vec<u8>> {
@@ -302,8 +319,8 @@ pub(super) fn encode(value: &impl Serialize) -> HttpResult<Vec<u8>> {
     })
 }
 
-pub(super) async fn json(value: impl Serialize + Send + 'static) -> HttpResult {
-    Ok(respond(offload(move || encode(&value)).await??))
+pub(super) async fn json(jobs: &Jobs, value: impl Serialize + Send + 'static) -> HttpResult {
+    Ok(respond(offload(jobs, move || encode(&value)).await??))
 }
 
 pub(super) fn respond(bytes: Vec<u8>) -> Response {

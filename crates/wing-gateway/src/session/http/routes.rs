@@ -70,7 +70,7 @@ pub(super) async fn fork(
         session_id: String,
         draft: Option<String>,
     }
-    wire::json(Forked { session_id, draft }).await
+    wire::json(&request.jobs, Forked { session_id, draft }).await
 }
 
 pub(super) async fn send(
@@ -179,7 +179,7 @@ pub(super) async fn subscribe(
             })?;
         initial.push(first);
     }
-    let prepare = wire::offload({
+    let prepare = wire::offload(&request.jobs, {
         let registry = state.connections.clone();
         let key = connection.key.clone();
         let session_id = session_id.clone();
@@ -201,6 +201,7 @@ pub(super) async fn subscribe(
         () = stream_cancel.cancelled() => return Err(subscription_cancelled(&connection.closed)),
         result = prepare => result??,
     };
+    let jobs = request.jobs.clone();
     #[cfg(test)]
     let before_refresh = state.before_refresh;
     let events = Box::pin(async_stream::stream! {
@@ -215,7 +216,7 @@ pub(super) async fn subscribe(
                     let (event, repeated) = if replay && matches!(event.kind.as_str(), "sync_session" | "session_history_refreshed") {
                         #[cfg(test)]
                         let before_capture = before_refresh.lock().unwrap().take();
-                        let snapshot = wire::offload(move || {
+                        let snapshot = wire::offload(&jobs, move || {
                             #[cfg(test)]
                             if let Some(before_capture) = before_capture {
                                 before_capture();
@@ -325,7 +326,7 @@ pub(super) async fn get_session(
         .get(&sid, &request.token)
         .await
         .map_err(HttpError::session_read)?;
-    wire::json(result).await
+    wire::json(&request.jobs, result).await
 }
 
 pub(super) async fn info(
@@ -339,7 +340,7 @@ pub(super) async fn info(
         .info(&sid, &request.token)
         .await
         .map_err(HttpError::session_read)?;
-    wire::json(result).await
+    wire::json(&request.jobs, result).await
 }
 
 pub(super) async fn status(
@@ -373,7 +374,7 @@ pub(super) async fn branches(
         .branches(&sid, &request.token)
         .await
         .map_err(HttpError::missing_session)?;
-    wire::json(result).await
+    wire::json(&request.jobs, result).await
 }
 
 pub(super) async fn cache(
@@ -383,7 +384,7 @@ pub(super) async fn cache(
 ) -> HttpResult {
     let (sid, limit) = dto::cache_query(&uri)?;
     let result = state.sessions.cache(&sid, limit, &request.token).await?;
-    wire::json(result).await
+    wire::json(&request.jobs, result).await
 }
 
 pub(super) async fn update(
@@ -465,7 +466,7 @@ pub(super) async fn rewind(
         ok: bool,
         draft: Option<String>,
     }
-    wire::json(Rewound { ok: true, draft }).await
+    wire::json(&request.jobs, Rewound { ok: true, draft }).await
 }
 
 pub(super) async fn archive(
@@ -492,7 +493,7 @@ pub(super) async fn archives(State(state): State<HttpState>, request: RequestCan
     struct ArchivedSessions {
         sessions: Vec<Document>,
     }
-    wire::json(ArchivedSessions { sessions }).await
+    wire::json(&request.jobs, ArchivedSessions { sessions }).await
 }
 
 pub(super) async fn compact(
@@ -556,5 +557,5 @@ pub(super) async fn aside(
             _ => HttpError::missing_session(error),
         })?;
     result.insert("request_id".to_owned(), Value::String(request_id));
-    wire::json(with_ok(result)).await
+    wire::json(&request.jobs, with_ok(result)).await
 }

@@ -26,7 +26,7 @@ use super::{
     Limits,
     delivery::Deliveries,
     queue::{AdmissionError, Outbox, Receipt, ToolWrite, Write},
-    wire::{Frames, Payload, direct_frame, event_frames, opaque_id},
+    wire::{Frames, Payload, direct_frame, encode, event_frames, opaque_id},
 };
 
 #[derive(Clone, Copy)]
@@ -257,10 +257,10 @@ impl Registry {
                 ));
             }
             event.session_id = Some(session_id.to_owned());
-            batch.push(event_frames(
+            batch.push(Frames::new(encode(
                 &Payload::Event(event),
                 self.limits.frame_bytes,
-            )?);
+            )?));
         }
         Ok(batch)
     }

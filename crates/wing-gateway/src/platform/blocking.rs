@@ -1,7 +1,14 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    io,
+    sync::{Arc, Mutex},
+    thread,
+};
 
-use tokio::task::JoinError;
-use tokio_util::task::AbortOnDropHandle;
+use tokio::sync::oneshot;
+use tokio_util::task::TaskTracker;
+
+#[derive(Clone, Default)]
+pub(crate) struct Jobs(pub(crate) TaskTracker);
 
 struct Pending<T>(Arc<Mutex<Option<T>>>);
 
@@ -14,29 +21,60 @@ impl<T> Drop for Pending<T> {
 
 pub(crate) fn spawn<T: Send + 'static>(
     job: impl FnOnce() -> T + Send + 'static,
-) -> impl Future<Output = Result<T, JoinError>> {
+) -> impl Future<Output = io::Result<T>> {
+    start(job, || {})
+}
+
+fn start<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+    before_start: impl FnOnce() + Send + 'static,
+) -> impl Future<Output = io::Result<T>> {
     let pending = Pending(Arc::new(Mutex::new(Some(job))));
     let worker = pending.0.clone();
-    let handle = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
-        let job = worker.lock().unwrap().take()?;
-        Some(job())
-    }));
+    let (send, receive) = oneshot::channel();
+    // Dispatch each job directly. There is no shared queue between independent requests.
+    let dispatched = thread::Builder::new()
+        .name("gateway wire".into())
+        .spawn(move || {
+            before_start();
+            let job = worker.lock().unwrap().take();
+            if let Some(job) = job {
+                let _ = send.send(job());
+            }
+        });
     async move {
-        // Dropping the waiter takes the inputs of a queued job. A running job owns them.
+        // Cancellation may reclaim inputs before the native worker takes ownership.
         let _pending = pending;
-        handle
-            .await
-            .map(|output| output.expect("a running waiter owns its blocking job"))
+        drop(dispatched?);
+        receive.await.map_err(io::Error::other)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_paused<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+    before_start: Option<Box<dyn FnOnce() + Send>>,
+) -> impl Future<Output = io::Result<T>> {
+    start(job, move || {
+        if let Some(before_start) = before_start {
+            before_start();
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::sync::oneshot;
 
-    #[test]
-    fn dropping_queued_work_releases_inputs_before_a_worker_is_free() {
+    #[tokio::test]
+    async fn native_worker_panic_reaches_the_waiter_as_an_error() {
+        let result: io::Result<()> = spawn(|| panic!("wire fixture worker panic")).await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Other);
+        assert_eq!(spawn(|| 42).await.unwrap(), 42);
+    }
+
+    #[tokio::test]
+    async fn dropping_work_before_native_start_reclaims_inputs() {
         struct Input(Option<oneshot::Sender<()>>);
         impl Drop for Input {
             fn drop(&mut self) {
@@ -44,28 +82,23 @@ mod tests {
             }
         }
 
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .max_blocking_threads(1)
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let (started, running) = oneshot::channel();
-            let (release, blocked) = std::sync::mpsc::channel();
-            let blocker = tokio::task::spawn_blocking(move || {
-                started.send(()).unwrap();
-                blocked.recv().unwrap();
-            });
-            running.await.unwrap();
-            let (dropped, mut reclaimed) = oneshot::channel();
-            let input = Input(Some(dropped));
-            let work = spawn(move || {
+        let (entered, running) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (dropped, mut reclaimed) = oneshot::channel();
+        let input = Input(Some(dropped));
+        let work = start(
+            move || {
                 drop(input);
                 panic!("cancelled job started");
-            });
-            drop(work);
-            assert_eq!(reclaimed.try_recv(), Ok(()));
-            release.send(()).unwrap();
-            blocker.await.unwrap();
-        });
+            },
+            move || {
+                entered.send(()).unwrap();
+                let _ = blocked.recv();
+            },
+        );
+        running.await.unwrap();
+        drop(work);
+        assert_eq!(reclaimed.try_recv(), Ok(()));
+        release.send(()).unwrap();
     }
 }

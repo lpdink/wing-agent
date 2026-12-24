@@ -168,7 +168,7 @@ impl Frames {
 
 pub(super) fn event_frames(payload: &Payload, frame_bytes: usize) -> Result<Arc<Frames>> {
     let encode = || encode(payload, frame_bytes).map(Frames::new);
-    // Publication and subscription ACKs are synchronous. Let Tokio hand off the worker during encoding.
+    // The synchronous EventSink must return the actual publication result.
     if tokio::runtime::Handle::try_current()
         .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
     {

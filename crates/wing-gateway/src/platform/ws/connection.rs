@@ -60,7 +60,7 @@ const KEEPALIVE_FAILED: Close = Close::new(1011, "keepalive ping timeout");
 #[cfg(test)]
 #[derive(Default)]
 pub(super) struct TestHooks {
-    pub(super) after_cpu_submission: TestHook,
+    pub(super) before_cpu_start: TestHook,
     pub(super) before_event_encoding: TestHook,
     pub(super) before_tool_write: TestHook,
     pub(super) read_flow: Mutex<Option<oneshot::Sender<Arc<super::io::ReadFlow>>>>,
@@ -86,14 +86,27 @@ struct Cpu<'a> {
 impl Cpu<'_> {
     async fn run<T: Send + 'static>(self, job: impl FnOnce() -> T + Send + 'static) -> Result<T> {
         let tokens = (self.registry.cpu_job(), self.upgrades.token());
-        let work = crate::platform::blocking::spawn(move || {
+        let work = move || {
             let _tokens = tokens;
             job()
-        });
+        };
+        #[cfg(not(test))]
+        let work = crate::platform::blocking::spawn(work);
         #[cfg(test)]
-        run_hook(&self.registry.connection_hooks.after_cpu_submission);
-        work.await
-            .map_err(|error| GatewayError::new(ErrorKind::Internal, error.to_string()))
+        let work = crate::platform::blocking::spawn_paused(
+            work,
+            self.registry
+                .connection_hooks
+                .before_cpu_start
+                .lock()
+                .unwrap()
+                .take(),
+        );
+        work.await.map_err(|error| GatewayError {
+            kind: ErrorKind::Internal,
+            detail: error.to_string(),
+            source: Some(error.into()),
+        })
     }
 
     async fn event(

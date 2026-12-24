@@ -654,12 +654,16 @@ async fn dropping_only_http_during_initial_preparation_keeps_the_active_socket_f
 
 #[tokio::test]
 async fn shutdown_while_preparing_initial_frames_cancels_the_subscription() {
+    use crate::boundary::event::ConnectionRegistry;
     use tokio_tungstenite::tungstenite::Message;
 
     let owner = Arc::new(Owner::default());
     let (live, registry) = websocket_app(&owner).await;
     let live = Arc::new(live);
     let mut peer = websocket_peer(&live, "client").await;
+    let terminated = registry
+        .termination(&registry.lookup("client").unwrap().key)
+        .unwrap();
     let (preparation, hold) = pause_work();
     *registry.before_initial_encoding.lock().unwrap() = Some(hold);
     let request = tokio::spawn({
@@ -678,9 +682,16 @@ async fn shutdown_while_preparing_initial_frames_cancels_the_subscription() {
     assert_eq!(u16::from(close.code), 1001);
     assert_eq!(timeout(LIMIT, request).await.unwrap().unwrap().0, 400);
     assert!(owner.subscribe_inputs.lock().unwrap()[0].1.is_cancelled());
+    timeout(LIMIT, terminated.cancelled()).await.unwrap();
+    let mut live = Arc::try_unwrap(live).ok().unwrap();
+    assert!(
+        timeout(Duration::from_millis(100), live.task.as_mut().unwrap())
+            .await
+            .is_err()
+    );
     preparation.release.send(()).unwrap();
     timeout(LIMIT, preparation.returned).await.unwrap().unwrap();
-    Arc::try_unwrap(live).ok().unwrap().close().await;
+    live.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

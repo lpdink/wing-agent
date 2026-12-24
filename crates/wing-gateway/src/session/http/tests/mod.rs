@@ -1208,7 +1208,7 @@ async fn session_http_extension_parent_and_concurrent_encoding() {
         let mut open = release.subscribe();
         let entered = entered.clone();
         jobs.push(tokio::spawn(async move {
-            offload(move || {
+            offload(&Default::default(), move || {
                 entered.blocking_send(()).unwrap();
                 open.blocking_recv().unwrap();
             })
@@ -1220,7 +1220,7 @@ async fn session_http_extension_parent_and_concurrent_encoding() {
         timeout(LIMIT, enters.recv()).await.unwrap().unwrap();
     }
     assert_eq!(
-        timeout(LIMIT, offload(|| "independent"))
+        timeout(LIMIT, offload(&Default::default(), || "independent"))
             .await
             .unwrap()
             .unwrap(),

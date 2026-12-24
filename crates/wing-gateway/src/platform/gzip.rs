@@ -17,16 +17,14 @@ use futures_util::{Stream, StreamExt, stream};
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
 use tokio::sync::{Semaphore, oneshot};
+#[cfg(test)]
 use tokio_util::task::TaskTracker;
 
-use super::cors::append_vary;
+use super::{blocking::Jobs, cors::append_vary};
 
 const MINIMUM: usize = 1024;
 const INLINE_MAX: usize = 128 * 1024;
 const WORKERS: usize = 40;
-
-#[derive(Clone)]
-pub(super) struct GzipJobs(pub(super) TaskTracker);
 
 #[derive(Clone)]
 pub(super) struct Workers {
@@ -38,7 +36,7 @@ pub(super) struct Workers {
 impl Workers {
     async fn run<T: Send + 'static>(
         &self,
-        jobs: Option<&GzipJobs>,
+        jobs: Option<&Jobs>,
         work: impl FnOnce() -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
         let permit = self
@@ -86,7 +84,7 @@ pub(super) async fn apply(
         .get(header::ACCEPT_ENCODING)
         .is_some_and(|value| value.as_bytes().windows(4).any(|token| token == b"gzip"));
     let head = request.method() == Method::HEAD;
-    let jobs = request.extensions().get::<GzipJobs>().cloned();
+    let jobs = request.extensions().get::<Jobs>().cloned();
     let response = next.run(request).await;
     if head
         || response.status().is_informational()
@@ -225,7 +223,7 @@ fn gzip_stream(
     first: Result<Frame<Bytes>, axum::Error>,
     body: Body,
     workers: Workers,
-    jobs: Option<GzipJobs>,
+    jobs: Option<Jobs>,
 ) -> impl Stream<Item = Result<Frame<Bytes>, BoxError>> {
     async_stream::try_stream! {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::new(6));
@@ -429,7 +427,7 @@ mod tests {
         let (entered, inside) = tokio::sync::oneshot::channel();
         let (release, blocked) = std::sync::mpsc::channel();
         let pool = workers.clone();
-        let jobs = GzipJobs(TaskTracker::new());
+        let jobs = Jobs(TaskTracker::new());
         let tracked = jobs.clone();
         let running = tokio::spawn(async move {
             pool.run(Some(&tracked), move || {

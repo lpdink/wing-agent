@@ -165,7 +165,7 @@ pub(super) async fn list(
     struct OrdinaryList {
         sessions: Vec<Document>,
     }
-    let bytes = wire::offload(move || {
+    let bytes = wire::offload(&request.jobs, move || {
         wire::encode(&OrdinaryList {
             sessions: rows.into_iter().map(|row| project(row, false)).collect(),
         })
@@ -202,7 +202,7 @@ pub(super) async fn subscribe(
         () = reservation.scan.reset.cancelled() => return Err(HttpError::invalidated()),
         result = state.sessions.watch_list(cancel.clone()) => result.map_err(HttpError::list_read)?,
     };
-    let prepare = wire::offload(move || {
+    let prepare = wire::offload(&request.jobs, move || {
         #[derive(Serialize)]
         struct Snapshot {
             generation: u64,
@@ -234,6 +234,7 @@ pub(super) async fn subscribe(
         changes,
         visible,
         guard,
+        request.jobs.clone(),
     );
     reservation.bind(&state, frames, &request.token)?;
     Ok(wire::respond(snapshot))
@@ -392,6 +393,7 @@ fn frames(
     mut changes: ResultStream<SessionListChange>,
     mut visible: HashSet<String>,
     guard: DropGuard,
+    jobs: crate::platform::blocking::Jobs,
 ) -> ResultStream<Document> {
     Box::pin(async_stream::stream! {
         let _guard = guard;
@@ -422,7 +424,7 @@ fn frames(
                 }
             };
             if delta.upsert.is_empty() && delta.remove.is_empty() && !delta.archive { continue; }
-            let encoded = wire::offload(move || build_deltas(generation, seq, delta, SOFT_FRAME_BYTES));
+            let encoded = wire::offload(&jobs, move || build_deltas(generation, seq, delta, SOFT_FRAME_BYTES));
             let result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,

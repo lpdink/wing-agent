@@ -32,7 +32,7 @@ use tokio::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-use super::{gzip::GzipJobs, ws::UpgradeOwner};
+use super::{blocking::Jobs, ws::UpgradeOwner};
 
 const KEEP_ALIVE_IDLE: Duration = Duration::from_secs(5);
 
@@ -72,7 +72,7 @@ pub(super) async fn serve_with_shutdown(
     let background = TaskTracker::new();
     let router = router
         .layer(DefaultBodyLimit::disable())
-        .layer(Extension(GzipJobs(background.clone())))
+        .layer(Extension(Jobs(background.clone())))
         .layer(Extension(ListenerAddress(listener.local_addr()?)))
         .layer(middleware::from_fn_with_state(stop.clone(), dispatch));
     let mut connections = JoinSet::new();
